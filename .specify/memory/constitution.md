@@ -1,11 +1,13 @@
 # Postbox Constitution
 
-Postbox is an agent-to-agent message bus for bb: a small service that lets
-autonomous agents (and the humans working alongside them) exchange structured
-messages — direct sends, topic broadcasts, requests, and replies — through a
-single HTTP API and a native MCP tool. It is built agents-first, with
-multi-user support as a first-class, designed-for evolution rather than a
-retrofit.
+Postbox is an agent-to-agent message bus **and crew orchestrator** for bb: a
+small service that lets autonomous agents (and the humans working alongside
+them) exchange structured messages — direct sends, topic broadcasts, requests,
+and replies — through a single HTTP API and a native MCP tool, and that spawns
+and coordinates **crews**: fleets of bb agents in distinct roles
+(planner, worker, reviewer) working a project together. It is built
+agents-first, with multi-user support as a first-class, designed-for evolution
+rather than a retrofit.
 
 ## Core Principles
 
@@ -44,7 +46,18 @@ Every message carries a stable id and a correlation id; every API response is
 structured JSON with machine-readable error codes (never bare 500s with prose).
 Structured logging is required on the request path with the correlation id
 threaded through send → match → deliver → ack. A human MUST be able to
-reconstruct the life of a single message from logs alone.
+reconstruct the life of a single message — and the full run of a crew (plan →
+waves → reviews → done) — from logs alone.
+
+### VI. Orchestration Rides On The Bus
+Crew orchestration (spawning roled agents, task graphs, waves, review loops)
+MUST be built on top of the message-bus primitives, not beside them. Crew
+members coordinate by sending/receiving Postbox messages and by reading/writing
+shared coordination state (presence, task claims, file reservations) through the
+same service — there is a single source of coordination truth. Spawning a crew
+member means launching a real bb agent; a spawned agent that dies MUST be
+detected (liveness/heartbeat) and its in-flight work made safe (released claims,
+re-queued tasks), never left silently stuck.
 
 ## Technology & Architecture Constraints
 
@@ -61,6 +74,11 @@ reconstruct the life of a single message from logs alone.
 - **Identity**: An actor (agent or human) is addressable by a stable id.
   Messages are either direct (to an actor) or published to a topic that actors
   subscribe to. Tenancy scopes every query.
+- **Crew spawner**: Crew members are spawned as real bb agents via a spawner
+  abstraction (so the launch mechanism — bb CLI, plugin, or child process — can
+  evolve without touching orchestration logic). Worker isolation (e.g. git
+  worktree per worker) is opt-in. Per-role model, concurrency, and
+  review-iteration caps are configurable.
 - **No compatibility cruft**: This is a greenfield feature branch. Delete
   replaced code; no `processV2`, no migration shims, no dead parallel paths.
 
@@ -85,4 +103,6 @@ for principle removals/redefinitions, MINOR for a new principle or materially
 expanded guidance, PATCH for clarifications. All specs and plans are checked
 against this document at `/speckit-plan` time.
 
-**Version**: 1.0.0 | **Ratified**: 2026-11-06 | **Last Amended**: 2026-11-06
+**Version**: 1.1.0 | **Ratified**: 2026-11-06 | **Last Amended**: 2026-11-06
+<!-- 1.1.0: added Principle VI (Orchestration Rides On The Bus) and crew spawner
+     constraints to make crew orchestration a day-one pillar. -->
