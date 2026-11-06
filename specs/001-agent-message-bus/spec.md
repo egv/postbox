@@ -57,6 +57,15 @@ The notable difference: pi-messenger coordinates through the filesystem with no
 daemon; Postbox coordinates through one central service, and crew members are
 spawned as real bb agents.
 
+## Clarifications
+
+### Session 2026-11-06
+
+- Q: How should Postbox spawn crew members (planner/worker/reviewer) as bb agents? → A: Via the **bb CLI** (e.g. `bb thread`/agent), behind a spawner adapter interface so the launch mechanism can evolve; crew members get real bb thread ids for observability.
+- Q: Default workspace isolation for parallel workers editing the same repo? → A: **Shared checkout + file reservations** by default; **git-worktree-per-worker is opt-in** per crew run (no merge step required in the default path).
+- Q: Transport for the blocking "wait for new messages" receive? → A: **Long-poll** (a blocking HTTP GET that returns promptly on arrival or after a server timeout); mirrored one-to-one as an MCP tool call.
+- Q: Concurrency scale v1 targets (max simultaneous agents/crew members)? → A: **Small — up to ~10 concurrent agents** (single-developer fleet / one crew); design must not preclude scaling later, but v1 optimizes for this and stays single-process with an embedded store.
+
 ## User Scenarios & Testing *(mandatory)*
 
 > Priorities reflect the user's directive that crew is a **day-one deliverable**.
@@ -320,7 +329,9 @@ with missing/invalid credentials are rejected.
   failing body/size validation, with a specific error code and no partial
   persistence.
 - **FR-010**: System MUST let an actor fetch pending messages via immediate poll
-  and blocking long-poll/stream that returns promptly on arrival.
+  and via blocking **long-poll** (a request that returns promptly when a message
+  arrives or after a server-side timeout); the long-poll MUST be expressible as a
+  single MCP tool call for transport parity.
 - **FR-011**: System MUST let an actor acknowledge a message by id (idempotent,
   recorded per recipient), after which it is no longer returned to that actor.
 - **FR-012**: System MUST prevent an actor from acknowledging or reading another
@@ -343,8 +354,11 @@ with missing/invalid credentials are rejected.
   (PRD/goal text and a target repo/working context), returning a durable crew-run
   id.
 - **FR-016**: System MUST support at least the roles **planner**, **worker**, and
-  **reviewer**, each spawned as a real bb agent via a spawner abstraction, each
-  registered as an actor on the bus for the duration of the run.
+  **reviewer**, each spawned as a real bb agent via a spawner adapter that
+  launches it through the **bb CLI** (capturing the resulting bb thread id for
+  observability), each registered as an actor on the bus for the duration of the
+  run. The spawner MUST be an interface so the launch mechanism can change
+  without touching orchestration logic.
 - **FR-017**: System MUST allow per-role configuration — model, concurrency limit
   (max simultaneous workers), and review-iteration cap — with documented defaults
   when unset.
@@ -384,7 +398,10 @@ with missing/invalid credentials are rejected.
   activities; liveness is tracked via heartbeat.
 - **FR-027**: System MUST provide file (path) reservations: an actor can reserve
   and release a path; a conflicting reservation is denied or queued until
-  release; reservations held by a dead actor are auto-released.
+  release; reservations held by a dead actor are auto-released. By default crew
+  workers share one checkout and rely on reservations to avoid concurrent edits;
+  the system MUST support an opt-in per-run mode that gives each worker its own
+  git worktree instead.
 
 **Transports (HTTP + MCP parity)**
 
@@ -477,7 +494,12 @@ with missing/invalid credentials are rejected.
   actors, topics, messages, or crews; 100% of unauthenticated requests are
   rejected before side effects.
 - **SC-008**: Every agent-visible operation over HTTP is available over MCP with
-  identical observable behavior (shared contract suite passes against both).
+  identical observable behavior (shared contract suite passes against both),
+  including the blocking long-poll receive.
+- **SC-011**: With up to ~10 concurrent agents (one crew) on a single-process
+  deployment, the system sustains the P1–P3 behaviors with no dropped messages
+  and no dependency-order violations, and a median direct send-to-available-
+  recipient delivery completes in under 1 second.
 - **SC-009**: For any message id and any crew-run id, an operator can reconstruct
   the full lifecycle (message: accepted→matched→delivered→acked; crew:
   plan→waves→reviews→done/stopped) from logs alone.
@@ -490,12 +512,20 @@ with missing/invalid credentials are rejected.
 - **Crew is day-one.** US1 (crew) and US2 (bus foundation) ship together as the
   first deliverable; presence/reservations (US3) follow closely to make parallel
   work safe at scale.
-- **Spawning is via bb.** Crew members are launched as real bb agents through a
-  spawner abstraction (bb CLI / plugin / child process); the exact mechanism is a
-  plan decision. The host must be able to run multiple bb agents concurrently.
-- **Worker isolation is opt-in.** Running each worker in its own git worktree to
-  avoid edit collisions is a supported option, not required for v1; reservations
-  cover the shared-workspace case.
+- **Spawning is via the bb CLI.** Crew members are launched as real bb agents
+  through a spawner adapter whose v1 implementation shells out to the bb CLI and
+  records each member's bb thread id; the adapter interface allows other
+  mechanisms later. The host must be able to run multiple bb agents concurrently.
+- **Shared workspace + reservations by default.** Crew workers share one checkout
+  and rely on file reservations to avoid concurrent edits; git-worktree-per-worker
+  isolation is an opt-in per-run mode, not the default (no merge step in the
+  default path).
+- **Blocking receive is long-poll.** The "wait for new messages" operation is a
+  long-poll (blocking HTTP GET with a server timeout), chosen for simplicity and
+  one-to-one MCP parity; SSE/WebSocket are out of scope for v1.
+- **v1 scale target is small — up to ~10 concurrent agents** (single-developer
+  fleet / one crew). The design must not preclude larger scale, but v1 optimizes
+  for this and does not add an external broker or horizontal scale to reach it.
 - **Planner/reviewer quality is bounded by the underlying model**; the spec
   guarantees the orchestration mechanics (graph validity, wave ordering, review
   loop, convergence/caps), not that a plan is optimal.
