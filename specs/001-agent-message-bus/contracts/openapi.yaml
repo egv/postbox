@@ -1,0 +1,355 @@
+openapi: 3.1.0
+info:
+  title: Postbox API
+  version: 0.1.0
+  description: >
+    Agent message bus and crew orchestrator for bb. The HTTP API is the source
+    of truth; the MCP tools in mcp-tools.json mirror these operations 1:1.
+    All operations are tenant-scoped. In AUTH_MODE=multi a Bearer credential is
+    required and determines the tenant+actor; in AUTH_MODE=local it is optional.
+servers:
+  - url: http://localhost:7000/v1
+security:
+  - bearerAuth: []
+tags: [messaging, topics, requestreply, presence, reservations, crew]
+
+paths:
+  /actors:
+    post:
+      tags: [messaging]
+      operationId: registerActor
+      summary: Register an addressable actor (agent or human).
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/RegisterActor' } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Actor' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /messages:
+    post:
+      tags: [messaging]
+      operationId: sendMessage
+      summary: Send a direct message or publish to a topic. Idempotent by idempotencyKey.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/SendMessage' } } }
+      responses:
+        '201': { description: Accepted & persisted, content: { application/json: { schema: { $ref: '#/components/schemas/SendResult' } } } }
+        '400': { $ref: '#/components/responses/Error' }   # INVALID_BODY / UNKNOWN_RECIPIENT
+        '401': { $ref: '#/components/responses/Error' }
+
+  /inbox:
+    get:
+      tags: [messaging]
+      operationId: fetchInbox
+      summary: Fetch pending deliveries for the calling actor. Long-polls when wait>0.
+      parameters:
+        - { name: wait, in: query, required: false, schema: { type: integer, minimum: 0, maximum: 60, default: 0 }, description: Seconds to block for new messages; 0 = immediate poll. }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        '200': { description: Pending deliveries (possibly empty), content: { application/json: { schema: { $ref: '#/components/schemas/InboxPage' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /inbox/ack:
+    post:
+      tags: [messaging]
+      operationId: ackMessages
+      summary: Acknowledge one or more deliveries by message id. Idempotent.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/AckRequest' } } }
+      responses:
+        '200': { description: Ack result, content: { application/json: { schema: { $ref: '#/components/schemas/AckResult' } } } }
+        '403': { $ref: '#/components/responses/Error' }   # FORBIDDEN (not your delivery)
+        '401': { $ref: '#/components/responses/Error' }
+
+  /topics/{name}/subscriptions:
+    put:
+      tags: [topics]
+      operationId: subscribeTopic
+      summary: Subscribe the calling actor to a topic (creates the topic if absent).
+      parameters: [ { name: name, in: path, required: true, schema: { type: string } } ]
+      responses: { '200': { description: Subscribed }, '401': { $ref: '#/components/responses/Error' } }
+    delete:
+      tags: [topics]
+      operationId: unsubscribeTopic
+      parameters: [ { name: name, in: path, required: true, schema: { type: string } } ]
+      responses: { '204': { description: Unsubscribed }, '401': { $ref: '#/components/responses/Error' } }
+
+  /subscriptions:
+    get:
+      tags: [topics]
+      operationId: listSubscriptions
+      summary: List topics the calling actor is subscribed to.
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: array, items: { type: string } } } } } }
+
+  /requests:
+    post:
+      tags: [requestreply]
+      operationId: sendRequestAwait
+      summary: Send a request and block up to the deadline for the correlated reply.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/SendRequest' } } }
+      responses:
+        '200': { description: Reply received, content: { application/json: { schema: { $ref: '#/components/schemas/Message' } } } }
+        '408': { description: Deadline reached with no reply, content: { application/json: { schema: { $ref: '#/components/schemas/Timeout' } } } }
+
+  /replies:
+    post:
+      tags: [requestreply]
+      operationId: sendReply
+      summary: Reply to a request, referencing its correlationId.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/SendReply' } } }
+      responses: { '201': { description: Reply recorded, content: { application/json: { schema: { $ref: '#/components/schemas/SendResult' } } } } }
+
+  /presence/heartbeat:
+    post:
+      tags: [presence]
+      operationId: heartbeat
+      summary: Join/refresh presence and set current activity. Also used by crew members to signal liveness.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/Heartbeat' } } }
+      responses: { '200': { description: OK } }
+  /presence:
+    get:
+      tags: [presence]
+      operationId: listPresence
+      summary: List online peers and their current activity within the tenant.
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Presence' } } } } } }
+
+  /reservations:
+    post:
+      tags: [reservations]
+      operationId: reservePath
+      summary: Reserve a file path. Conflicting active reservation is denied (409).
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/ReserveRequest' } } }
+      responses:
+        '201': { description: Reserved, content: { application/json: { schema: { $ref: '#/components/schemas/Reservation' } } } }
+        '409': { $ref: '#/components/responses/Error' }   # RESERVATION_CONFLICT
+  /reservations/{id}:
+    delete:
+      tags: [reservations]
+      operationId: releaseReservation
+      parameters: [ { name: id, in: path, required: true, schema: { type: string } } ]
+      responses: { '204': { description: Released } }
+
+  /crew/runs:
+    post:
+      tags: [crew]
+      operationId: startCrewRun
+      summary: Start a crew run from a brief. Spawns planner, then workers/reviewer per config.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/StartCrewRun' } } }
+      responses: { '201': { description: Run started, content: { application/json: { schema: { $ref: '#/components/schemas/CrewRun' } } } } }
+  /crew/runs/{id}:
+    get:
+      tags: [crew]
+      operationId: getCrewRun
+      summary: Get live crew-run state (task graph with per-task status, members, reviews).
+      parameters: [ { name: id, in: path, required: true, schema: { type: string } } ]
+      responses: { '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/CrewRunDetail' } } } } }
+  /crew/runs/{id}/cancel:
+    post:
+      tags: [crew]
+      operationId: cancelCrewRun
+      summary: Cancel a run; stops new work and brings in-flight agents to a safe stop.
+      parameters: [ { name: id, in: path, required: true, schema: { type: string } } ]
+      responses: { '202': { description: Cancelling } }
+  /crew/runs/{id}/guidance:
+    post:
+      tags: [crew]
+      operationId: steerCrewRun
+      summary: Inject operator guidance into a running crew.
+      parameters: [ { name: id, in: path, required: true, schema: { type: string } } ]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [guidance], properties: { guidance: { type: string } } } } } }
+      responses: { '202': { description: Accepted } }
+
+  # Crew-internal operations (used by spawned members; same auth model)
+  /crew/runs/{id}/plan:
+    put:
+      tags: [crew]
+      operationId: submitPlan
+      summary: Planner submits the task graph; server validates it is a DAG before execution.
+      parameters: [ { name: id, in: path, required: true, schema: { type: string } } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/PlanSubmission' } } } }
+      responses: { '200': { description: Accepted }, '400': { $ref: '#/components/responses/Error' } }  # INVALID_PLAN
+  /crew/runs/{id}/tasks/claim:
+    post:
+      tags: [crew]
+      operationId: claimTask
+      summary: Worker atomically claims one ready task (none → 204).
+      parameters: [ { name: id, in: path, required: true, schema: { type: string } } ]
+      responses:
+        '200': { description: Claimed, content: { application/json: { schema: { $ref: '#/components/schemas/Task' } } } }
+        '204': { description: No ready task }
+  /crew/runs/{id}/tasks/{taskId}/outcome:
+    post:
+      tags: [crew]
+      operationId: reportTaskOutcome
+      summary: Worker reports a task completed or failed.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: taskId, in: path, required: true, schema: { type: string } }
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [outcome], properties: { outcome: { type: string, enum: [completed, failed] }, note: { type: string } } } } } }
+      responses: { '200': { description: Recorded } }
+  /crew/runs/{id}/tasks/{taskId}/reviews:
+    post:
+      tags: [crew]
+      operationId: submitReview
+      summary: Reviewer records a decision; NEEDS_WORK/MAJOR_RETHINK re-queues until the iteration cap.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: taskId, in: path, required: true, schema: { type: string } }
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ReviewSubmission' } } } }
+      responses: { '200': { description: Recorded, content: { application/json: { schema: { $ref: '#/components/schemas/Task' } } } } }
+
+components:
+  securitySchemes:
+    bearerAuth: { type: http, scheme: bearer }
+  responses:
+    Error:
+      description: Structured error with a machine-readable code.
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+  schemas:
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string, enum: [UNKNOWN_RECIPIENT, INVALID_BODY, FORBIDDEN, UNAUTHENTICATED, RESERVATION_CONFLICT, INVALID_PLAN, NOT_FOUND, CONFLICT] }
+        message: { type: string }
+        correlationId: { type: string }
+    RegisterActor:
+      type: object
+      required: [displayName, kind]
+      properties: { displayName: { type: string }, kind: { type: string, enum: [agent, human] } }
+    Actor:
+      type: object
+      required: [id, tenantId, displayName, kind, createdAt]
+      properties: { id: { type: string }, tenantId: { type: string }, displayName: { type: string }, kind: { type: string, enum: [agent, human] }, createdAt: { type: string, format: date-time } }
+    SendMessage:
+      type: object
+      required: [destKind, dest, body]
+      properties:
+        destKind: { type: string, enum: [actor, topic] }
+        dest: { type: string, description: actor id or topic name }
+        body: { description: JSON-serializable payload below the configured size limit }
+        headers: { type: object, additionalProperties: true }
+        idempotencyKey: { type: string }
+    SendResult:
+      type: object
+      required: [messageId, correlationId, deliveredTo]
+      properties: { messageId: { type: string }, correlationId: { type: string }, deliveredTo: { type: integer, description: number of recipient deliveries created } }
+    Message:
+      type: object
+      required: [id, correlationId, senderActorId, type, body, createdAt]
+      properties:
+        id: { type: string }, correlationId: { type: string }, senderActorId: { type: string }
+        type: { type: string, enum: [message, request, reply, event] }
+        body: {}, headers: { type: object, additionalProperties: true }, createdAt: { type: string, format: date-time }
+    InboxPage:
+      type: object
+      required: [deliveries]
+      properties:
+        deliveries:
+          type: array
+          items:
+            type: object
+            required: [deliveryId, message]
+            properties: { deliveryId: { type: string }, message: { $ref: '#/components/schemas/Message' } }
+    AckRequest:
+      type: object
+      required: [messageIds]
+      properties: { messageIds: { type: array, items: { type: string }, minItems: 1 } }
+    AckResult:
+      type: object
+      required: [acknowledged]
+      properties: { acknowledged: { type: array, items: { type: string } } }
+    SendRequest:
+      type: object
+      required: [dest, body]
+      properties: { dest: { type: string, description: recipient actor id }, body: {}, deadlineSeconds: { type: integer, minimum: 1, maximum: 300, default: 30 } }
+    SendReply:
+      type: object
+      required: [correlationId, dest, body]
+      properties: { correlationId: { type: string }, dest: { type: string }, body: {} }
+    Timeout:
+      type: object
+      required: [timedOut, correlationId]
+      properties: { timedOut: { type: boolean, enum: [true] }, correlationId: { type: string } }
+    Heartbeat:
+      type: object
+      properties: { currentActivity: { type: string } }
+    Presence:
+      type: object
+      required: [actorId, online, lastHeartbeatAt]
+      properties: { actorId: { type: string }, online: { type: boolean }, currentActivity: { type: string }, lastHeartbeatAt: { type: string, format: date-time } }
+    ReserveRequest:
+      type: object
+      required: [path]
+      properties: { path: { type: string }, crewRunId: { type: string } }
+    Reservation:
+      type: object
+      required: [id, path, holderActorId, state]
+      properties: { id: { type: string }, path: { type: string }, holderActorId: { type: string }, crewRunId: { type: string }, state: { type: string, enum: [held, released] } }
+    StartCrewRun:
+      type: object
+      required: [brief, workingContext]
+      properties:
+        brief: { type: string }
+        workingContext:
+          type: object
+          required: [repoPath]
+          properties: { repoPath: { type: string }, baseBranch: { type: string }, isolation: { type: string, enum: [shared, worktree], default: shared } }
+        config:
+          type: object
+          properties:
+            mode: { type: string, enum: [autonomous, single_wave], default: autonomous }
+            workerConcurrency: { type: integer, minimum: 1, maximum: 10, default: 3 }
+            reviewIterationCap: { type: integer, minimum: 1, maximum: 10, default: 3 }
+            models: { type: object, properties: { planner: { type: string }, worker: { type: string }, reviewer: { type: string } } }
+    CrewRun:
+      type: object
+      required: [id, state, createdAt]
+      properties: { id: { type: string }, state: { type: string, enum: [planning, executing, reviewing, done, stopped, failed] }, createdAt: { type: string, format: date-time } }
+    CrewRunDetail:
+      allOf:
+        - $ref: '#/components/schemas/CrewRun'
+        - type: object
+          properties:
+            members: { type: array, items: { $ref: '#/components/schemas/CrewMember' } }
+            tasks: { type: array, items: { $ref: '#/components/schemas/Task' } }
+            summary: { type: object, additionalProperties: true }
+    CrewMember:
+      type: object
+      required: [id, role, state]
+      properties: { id: { type: string }, role: { type: string, enum: [planner, worker, reviewer] }, bbThreadId: { type: string }, state: { type: string, enum: [spawning, active, dead, finished] }, currentActivity: { type: string } }
+    PlanSubmission:
+      type: object
+      required: [tasks]
+      properties:
+        tasks:
+          type: array
+          items:
+            type: object
+            required: [id, description]
+            properties: { id: { type: string }, description: { type: string }, dependsOn: { type: array, items: { type: string }, default: [] } }
+    Task:
+      type: object
+      required: [id, description, state, dependsOn, attempt]
+      properties:
+        id: { type: string }, description: { type: string }
+        dependsOn: { type: array, items: { type: string } }
+        state: { type: string, enum: [blocked, ready, claimed, in_progress, completed, failed, needs_human] }
+        claimedBy: { type: string }, attempt: { type: integer }
+    ReviewSubmission:
+      type: object
+      required: [decision, feedback]
+      properties: { decision: { type: string, enum: [SHIP, NEEDS_WORK, MAJOR_RETHINK] }, feedback: { type: string } }

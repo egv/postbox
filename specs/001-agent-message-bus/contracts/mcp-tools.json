@@ -1,0 +1,125 @@
+{
+  "$comment": "MCP tool surface for Postbox. Each tool is a 1:1 adapter over the HTTP operation of the same operationId in openapi.yaml and calls the identical services/ function. inputSchema shapes mirror the HTTP request bodies/params; outputs mirror the HTTP responses. This file is the contract; in code both are generated from the shared TypeBox schemas in src/contracts/.",
+  "tools": [
+    {
+      "name": "postbox_register_actor",
+      "operationId": "registerActor",
+      "description": "Register an addressable actor (agent or human) and get its actor id.",
+      "inputSchema": { "type": "object", "required": ["displayName", "kind"], "properties": { "displayName": { "type": "string" }, "kind": { "type": "string", "enum": ["agent", "human"] } } }
+    },
+    {
+      "name": "postbox_send",
+      "operationId": "sendMessage",
+      "description": "Send a direct message to an actor, or publish to a topic. Idempotent by idempotencyKey.",
+      "inputSchema": { "type": "object", "required": ["destKind", "dest", "body"], "properties": { "destKind": { "type": "string", "enum": ["actor", "topic"] }, "dest": { "type": "string" }, "body": {}, "headers": { "type": "object" }, "idempotencyKey": { "type": "string" } } }
+    },
+    {
+      "name": "postbox_receive",
+      "operationId": "fetchInbox",
+      "description": "Fetch pending messages for the calling actor. Set wait>0 to block (long-poll) until a message arrives or the timeout elapses. This is the single blocking receive call (no streaming).",
+      "inputSchema": { "type": "object", "properties": { "wait": { "type": "integer", "minimum": 0, "maximum": 60, "default": 0 }, "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 } } }
+    },
+    {
+      "name": "postbox_ack",
+      "operationId": "ackMessages",
+      "description": "Acknowledge received messages by id so they are not redelivered. Idempotent.",
+      "inputSchema": { "type": "object", "required": ["messageIds"], "properties": { "messageIds": { "type": "array", "items": { "type": "string" }, "minItems": 1 } } }
+    },
+    {
+      "name": "postbox_subscribe",
+      "operationId": "subscribeTopic",
+      "description": "Subscribe the calling actor to a topic (created on demand).",
+      "inputSchema": { "type": "object", "required": ["topic"], "properties": { "topic": { "type": "string" } } }
+    },
+    {
+      "name": "postbox_unsubscribe",
+      "operationId": "unsubscribeTopic",
+      "description": "Unsubscribe the calling actor from a topic.",
+      "inputSchema": { "type": "object", "required": ["topic"], "properties": { "topic": { "type": "string" } } }
+    },
+    {
+      "name": "postbox_request",
+      "operationId": "sendRequestAwait",
+      "description": "Send a request to an actor and block up to deadlineSeconds for the correlated reply. Returns the reply or a timeout result.",
+      "inputSchema": { "type": "object", "required": ["dest", "body"], "properties": { "dest": { "type": "string" }, "body": {}, "deadlineSeconds": { "type": "integer", "minimum": 1, "maximum": 300, "default": 30 } } }
+    },
+    {
+      "name": "postbox_reply",
+      "operationId": "sendReply",
+      "description": "Reply to a request, referencing its correlationId.",
+      "inputSchema": { "type": "object", "required": ["correlationId", "dest", "body"], "properties": { "correlationId": { "type": "string" }, "dest": { "type": "string" }, "body": {} } }
+    },
+    {
+      "name": "postbox_heartbeat",
+      "operationId": "heartbeat",
+      "description": "Refresh presence/liveness and set current activity. Crew members call this on an interval.",
+      "inputSchema": { "type": "object", "properties": { "currentActivity": { "type": "string" } } }
+    },
+    {
+      "name": "postbox_list_presence",
+      "operationId": "listPresence",
+      "description": "List online peers and what each is currently working on.",
+      "inputSchema": { "type": "object", "properties": {} }
+    },
+    {
+      "name": "postbox_reserve",
+      "operationId": "reservePath",
+      "description": "Reserve a file path to prevent concurrent edits. Fails with RESERVATION_CONFLICT if already held.",
+      "inputSchema": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" }, "crewRunId": { "type": "string" } } }
+    },
+    {
+      "name": "postbox_release",
+      "operationId": "releaseReservation",
+      "description": "Release a reservation you hold.",
+      "inputSchema": { "type": "object", "required": ["reservationId"], "properties": { "reservationId": { "type": "string" } } }
+    },
+    {
+      "name": "postbox_crew_start",
+      "operationId": "startCrewRun",
+      "description": "Start a crew run from a project brief; spawns planner/worker/reviewer bb agents per config.",
+      "inputSchema": { "type": "object", "required": ["brief", "workingContext"], "properties": { "brief": { "type": "string" }, "workingContext": { "type": "object", "required": ["repoPath"], "properties": { "repoPath": { "type": "string" }, "baseBranch": { "type": "string" }, "isolation": { "type": "string", "enum": ["shared", "worktree"], "default": "shared" } } }, "config": { "type": "object", "properties": { "mode": { "type": "string", "enum": ["autonomous", "single_wave"], "default": "autonomous" }, "workerConcurrency": { "type": "integer", "minimum": 1, "maximum": 10, "default": 3 }, "reviewIterationCap": { "type": "integer", "minimum": 1, "maximum": 10, "default": 3 }, "models": { "type": "object", "properties": { "planner": { "type": "string" }, "worker": { "type": "string" }, "reviewer": { "type": "string" } } } } } } }
+    },
+    {
+      "name": "postbox_crew_status",
+      "operationId": "getCrewRun",
+      "description": "Get live crew-run state: task graph with per-task status, members, and reviews.",
+      "inputSchema": { "type": "object", "required": ["crewRunId"], "properties": { "crewRunId": { "type": "string" } } }
+    },
+    {
+      "name": "postbox_crew_cancel",
+      "operationId": "cancelCrewRun",
+      "description": "Cancel a crew run; stops new work and safely stops in-flight agents (claims released).",
+      "inputSchema": { "type": "object", "required": ["crewRunId"], "properties": { "crewRunId": { "type": "string" } } }
+    },
+    {
+      "name": "postbox_crew_steer",
+      "operationId": "steerCrewRun",
+      "description": "Inject operator guidance into a running crew.",
+      "inputSchema": { "type": "object", "required": ["crewRunId", "guidance"], "properties": { "crewRunId": { "type": "string" }, "guidance": { "type": "string" } } }
+    },
+    {
+      "name": "postbox_crew_submit_plan",
+      "operationId": "submitPlan",
+      "description": "Planner role: submit the task graph (validated as a DAG before execution).",
+      "inputSchema": { "type": "object", "required": ["crewRunId", "tasks"], "properties": { "crewRunId": { "type": "string" }, "tasks": { "type": "array", "items": { "type": "object", "required": ["id", "description"], "properties": { "id": { "type": "string" }, "description": { "type": "string" }, "dependsOn": { "type": "array", "items": { "type": "string" }, "default": [] } } } } } }
+    },
+    {
+      "name": "postbox_crew_claim_task",
+      "operationId": "claimTask",
+      "description": "Worker role: atomically claim one ready task (returns nothing if none are ready).",
+      "inputSchema": { "type": "object", "required": ["crewRunId"], "properties": { "crewRunId": { "type": "string" } } }
+    },
+    {
+      "name": "postbox_crew_report_outcome",
+      "operationId": "reportTaskOutcome",
+      "description": "Worker role: report a claimed task as completed or failed.",
+      "inputSchema": { "type": "object", "required": ["crewRunId", "taskId", "outcome"], "properties": { "crewRunId": { "type": "string" }, "taskId": { "type": "string" }, "outcome": { "type": "string", "enum": ["completed", "failed"] }, "note": { "type": "string" } } }
+    },
+    {
+      "name": "postbox_crew_submit_review",
+      "operationId": "submitReview",
+      "description": "Reviewer role: record SHIP, NEEDS_WORK, or MAJOR_RETHINK with feedback. NEEDS_WORK/MAJOR_RETHINK re-queue the task until the iteration cap.",
+      "inputSchema": { "type": "object", "required": ["crewRunId", "taskId", "decision", "feedback"], "properties": { "crewRunId": { "type": "string" }, "taskId": { "type": "string" }, "decision": { "type": "string", "enum": ["SHIP", "NEEDS_WORK", "MAJOR_RETHINK"] }, "feedback": { "type": "string" } } }
+    }
+  ]
+}
