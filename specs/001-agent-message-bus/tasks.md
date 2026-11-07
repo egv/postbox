@@ -93,18 +93,18 @@ description: "Task list for Postbox — Agent Message Bus & Crew Orchestrator"
 
 ### Tests for User Story 3 (write first, MUST FAIL) ⚠️
 
-- [ ] T030 [P] [US3] Contract test for `heartbeat`/`listPresence`/`reservePath`/`releaseReservation` via the parity harness in `tests/contract/coordination.contract.test.ts`
-- [ ] T031 [P] [US3] Integration test in `tests/integration/presence.test.ts`: heartbeat sets online + activity; liveness flips to offline/dead after the missed-beat threshold (time advanced via injected clock) (FR-026)
-- [ ] T032 [P] [US3] Integration test in `tests/integration/reservations.test.ts`: conflicting reserve on a held path → `RESERVATION_CONFLICT`; release frees it; dead-holder reaper auto-releases (FR-027, SC-004)
+- [X] T030 [P] [US3] Contract test for `heartbeat`/`listPresence`/`reservePath`/`releaseReservation` via the parity harness in `tests/contract/coordination.contract.test.ts`
+- [X] T031 [P] [US3] Integration test in `tests/integration/presence.test.ts`: heartbeat sets online + activity; liveness flips to offline/dead after the missed-beat threshold (time advanced via injected clock) (FR-026)
+- [X] T032 [P] [US3] Integration test in `tests/integration/reservations.test.ts`: conflicting reserve on a held path → `RESERVATION_CONFLICT`; release frees it; dead-holder reaper auto-releases (FR-027, SC-004)
 
 ### Implementation for User Story 3
 
-- [ ] T033 [P] [US3] Define presence + reservation TypeBox schemas in `src/contracts/coordination.ts` (`Heartbeat`, `Presence`, `ReserveRequest`, `Reservation`)
-- [ ] T034 [US3] Implement Presence persistence + service in `src/services/presence.ts` (join/refresh via heartbeat, set `current_activity`, list online peers; injectable clock for liveness)
-- [ ] T035 [US3] Implement Reservation persistence + service in `src/services/reservations.ts` (reserve/release; enforce one `held` per `(tenant,path)` via the partial unique index; deny/`409` on conflict)
-- [ ] T036 [US3] Implement the liveness reaper in `src/services/reaper.ts`: mark members/actors dead after N missed heartbeats, release their held reservations (re-queue of claimed tasks is wired in US1/T049)
-- [ ] T037 [US3] Implement HTTP routes `POST /presence/heartbeat`, `GET /presence`, `POST /reservations`, `DELETE /reservations/{id}` in `src/http/routes/coordination.ts`
-- [ ] T038 [US3] Register MCP tools `postbox_heartbeat`, `postbox_list_presence`, `postbox_reserve`, `postbox_release` in `src/mcp/tools/coordination.ts`
+- [X] T033 [P] [US3] Define presence + reservation TypeBox schemas in `src/contracts/coordination.ts` (`Heartbeat`, `Presence`, `ReserveRequest`, `Reservation`)
+- [X] T034 [US3] Implement Presence persistence + service in `src/services/presence.ts` (join/refresh via heartbeat, set `current_activity`, list online peers; injectable clock for liveness)
+- [X] T035 [US3] Implement Reservation persistence + service in `src/services/reservations.ts` (reserve/release; enforce one `held` per `(tenant,path)` via the partial unique index; deny/`409` on conflict)
+- [X] T036 [US3] Implement the liveness reaper in `src/services/reaper.ts`: mark members/actors dead after N missed heartbeats, release their held reservations (re-queue of claimed tasks is wired in US1/T049)
+- [X] T037 [US3] Implement HTTP routes `POST /presence/heartbeat`, `GET /presence`, `POST /reservations`, `DELETE /reservations/{id}` in `src/http/routes/coordination.ts`
+- [X] T038 [US3] Register MCP tools `postbox_heartbeat`, `postbox_list_presence`, `postbox_reserve`, `postbox_release` in `src/mcp/tools/coordination.ts`
 
 **Checkpoint**: Presence + reservations work independently; reaper releases dead holders' reservations.
 

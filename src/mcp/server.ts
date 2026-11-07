@@ -8,10 +8,11 @@ import { PostboxError } from '../domain/errors';
 import type { AuthContext } from '../http/auth';
 import type { Services } from '../services/container';
 import { messagingTools } from './tools/messaging';
+import { coordinationTools } from './tools/coordination';
 import type { ToolDef } from './tools/registry';
 
-/** The full MCP tool set. Grows per user story; US2 ships messaging + actors. */
-export const allTools: ToolDef[] = [...messagingTools];
+/** The full MCP tool set. Grows per user story. */
+export const allTools: ToolDef[] = [...messagingTools, ...coordinationTools];
 
 /**
  * Build an MCP server bound to a caller context (the agent it serves). Each tool

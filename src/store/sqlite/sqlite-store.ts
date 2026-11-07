@@ -6,6 +6,8 @@ import type {
   Delivery,
   DeliveryState,
   Message,
+  Presence,
+  Reservation,
   Tenant,
 } from '../../domain/types';
 import type { InboxEntry, Store } from '../store';
@@ -62,6 +64,50 @@ function toDelivery(r: DeliveryRow): Delivery {
     state: r.state as DeliveryState,
     createdAt: r.created_at,
     ackedAt: r.acked_at,
+  };
+}
+
+interface PresenceRow {
+  actor_id: string;
+  tenant_id: string;
+  online: number;
+  current_activity: string | null;
+  last_heartbeat_at: string;
+  updated_at: string;
+}
+
+function toPresence(r: PresenceRow): Presence {
+  return {
+    actorId: r.actor_id,
+    tenantId: r.tenant_id,
+    online: r.online === 1,
+    currentActivity: r.current_activity,
+    lastHeartbeatAt: r.last_heartbeat_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+interface ReservationRow {
+  id: string;
+  tenant_id: string;
+  path: string;
+  holder_actor_id: string;
+  crew_run_id: string | null;
+  state: string;
+  created_at: string;
+  released_at: string | null;
+}
+
+function toReservation(r: ReservationRow): Reservation {
+  return {
+    id: r.id,
+    tenantId: r.tenant_id,
+    path: r.path,
+    holderActorId: r.holder_actor_id,
+    crewRunId: r.crew_run_id,
+    state: r.state as Reservation['state'],
+    createdAt: r.created_at,
+    releasedAt: r.released_at,
   };
 }
 
@@ -222,6 +268,98 @@ export class SqliteStore implements Store {
     this.db
       .prepare('UPDATE delivery SET state = ?, acked_at = ? WHERE id = ?')
       .run(state, ackedAt, id);
+  }
+
+  upsertPresence(p: Presence): void {
+    this.db
+      .prepare(
+        `INSERT INTO presence (actor_id, tenant_id, online, current_activity, last_heartbeat_at, updated_at)
+         VALUES (@actorId, @tenantId, @online, @currentActivity, @lastHeartbeatAt, @updatedAt)
+         ON CONFLICT(actor_id) DO UPDATE SET
+           online = @online, current_activity = @currentActivity,
+           last_heartbeat_at = @lastHeartbeatAt, updated_at = @updatedAt`,
+      )
+      .run({
+        actorId: p.actorId,
+        tenantId: p.tenantId,
+        online: p.online ? 1 : 0,
+        currentActivity: p.currentActivity,
+        lastHeartbeatAt: p.lastHeartbeatAt,
+        updatedAt: p.updatedAt,
+      });
+  }
+  getPresence(tenantId: string, actorId: string): Presence | undefined {
+    const r = this.db
+      .prepare('SELECT * FROM presence WHERE tenant_id = ? AND actor_id = ?')
+      .get(tenantId, actorId) as PresenceRow | undefined;
+    return r ? toPresence(r) : undefined;
+  }
+  listPresence(tenantId: string): Presence[] {
+    const rows = this.db
+      .prepare('SELECT * FROM presence WHERE tenant_id = ?')
+      .all(tenantId) as PresenceRow[];
+    return rows.map(toPresence);
+  }
+  listOnlinePresenceAllTenants(): Presence[] {
+    const rows = this.db.prepare('SELECT * FROM presence WHERE online = 1').all() as PresenceRow[];
+    return rows.map(toPresence);
+  }
+  setPresenceOnline(actorId: string, online: boolean, updatedAt: string): void {
+    this.db
+      .prepare('UPDATE presence SET online = ?, updated_at = ? WHERE actor_id = ?')
+      .run(online ? 1 : 0, updatedAt, actorId);
+  }
+
+  insertReservation(r: Reservation): void {
+    this.db
+      .prepare(
+        `INSERT INTO reservation (id, tenant_id, path, holder_actor_id, crew_run_id, state, created_at, released_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        r.id,
+        r.tenantId,
+        r.path,
+        r.holderActorId,
+        r.crewRunId,
+        r.state,
+        r.createdAt,
+        r.releasedAt,
+      );
+  }
+  getReservation(tenantId: string, id: string): Reservation | undefined {
+    const r = this.db
+      .prepare('SELECT * FROM reservation WHERE tenant_id = ? AND id = ?')
+      .get(tenantId, id) as ReservationRow | undefined;
+    return r ? toReservation(r) : undefined;
+  }
+  getHeldReservationByPath(tenantId: string, path: string): Reservation | undefined {
+    const r = this.db
+      .prepare("SELECT * FROM reservation WHERE tenant_id = ? AND path = ? AND state = 'held'")
+      .get(tenantId, path) as ReservationRow | undefined;
+    return r ? toReservation(r) : undefined;
+  }
+  listHeldReservations(tenantId: string): Reservation[] {
+    const rows = this.db
+      .prepare("SELECT * FROM reservation WHERE tenant_id = ? AND state = 'held'")
+      .all(tenantId) as ReservationRow[];
+    return rows.map(toReservation);
+  }
+  releaseReservation(id: string, releasedAt: string): void {
+    this.db
+      .prepare("UPDATE reservation SET state = 'released', released_at = ? WHERE id = ?")
+      .run(releasedAt, id);
+  }
+  releaseHeldReservationsByHolder(holderActorId: string, releasedAt: string): string[] {
+    const rows = this.db
+      .prepare("SELECT path FROM reservation WHERE holder_actor_id = ? AND state = 'held'")
+      .all(holderActorId) as Array<{ path: string }>;
+    this.db
+      .prepare(
+        "UPDATE reservation SET state = 'released', released_at = ? WHERE holder_actor_id = ? AND state = 'held'",
+      )
+      .run(releasedAt, holderActorId);
+    return rows.map((r) => r.path);
   }
 
   close(): void {

@@ -1,4 +1,13 @@
-import type { Actor, Credential, Delivery, DeliveryState, Message, Tenant } from '../domain/types';
+import type {
+  Actor,
+  Credential,
+  Delivery,
+  DeliveryState,
+  Message,
+  Presence,
+  Reservation,
+  Tenant,
+} from '../domain/types';
 
 /** A pending inbox entry joined with its message. */
 export interface InboxEntry {
@@ -41,6 +50,23 @@ export interface Store {
   messageHasAnyDelivery(tenantId: string, messageId: string): boolean;
   countDeliveriesForMessage(tenantId: string, messageId: string): number;
   setDeliveryState(id: string, state: DeliveryState, ackedAt: string | null): void;
+
+  // Presence
+  upsertPresence(presence: Presence): void;
+  getPresence(tenantId: string, actorId: string): Presence | undefined;
+  listPresence(tenantId: string): Presence[];
+  /** All presence rows currently flagged online, across tenants (reaper input). */
+  listOnlinePresenceAllTenants(): Presence[];
+  setPresenceOnline(actorId: string, online: boolean, updatedAt: string): void;
+
+  // Reservations
+  insertReservation(reservation: Reservation): void;
+  getReservation(tenantId: string, id: string): Reservation | undefined;
+  getHeldReservationByPath(tenantId: string, path: string): Reservation | undefined;
+  listHeldReservations(tenantId: string): Reservation[];
+  releaseReservation(id: string, releasedAt: string): void;
+  /** Release every held reservation for a holder; returns the released paths. */
+  releaseHeldReservationsByHolder(holderActorId: string, releasedAt: string): string[];
 
   /** Release resources (e.g. close the DB handle). */
   close(): void;

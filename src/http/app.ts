@@ -5,6 +5,7 @@ import { logger } from '../obs/logger';
 import type { Services } from '../services/container';
 import { registerActorRoutes } from './routes/actors';
 import { registerMessagingRoutes } from './routes/messaging';
+import { registerCoordinationRoutes } from './routes/coordination';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -55,6 +56,7 @@ export function buildApp(services: Services): FastifyInstance {
     async (v1) => {
       registerActorRoutes(v1, services);
       registerMessagingRoutes(v1, services);
+      registerCoordinationRoutes(v1, services);
     },
     { prefix: '/v1' },
   );

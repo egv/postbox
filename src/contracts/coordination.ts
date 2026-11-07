@@ -1,0 +1,37 @@
+import { Type, type Static } from '@sinclair/typebox';
+
+export const HeartbeatSchema = Type.Object(
+  { currentActivity: Type.Optional(Type.String()) },
+  { $id: 'Heartbeat', additionalProperties: false },
+);
+export type HeartbeatInput = Static<typeof HeartbeatSchema>;
+
+export const PresenceSchema = Type.Object(
+  {
+    actorId: Type.String(),
+    online: Type.Boolean(),
+    currentActivity: Type.Optional(Type.String()),
+    lastHeartbeatAt: Type.String(),
+  },
+  { $id: 'Presence' },
+);
+
+export const ReserveRequestSchema = Type.Object(
+  {
+    path: Type.String({ minLength: 1 }),
+    crewRunId: Type.Optional(Type.String()),
+  },
+  { $id: 'ReserveRequest', additionalProperties: false },
+);
+export type ReserveRequestInput = Static<typeof ReserveRequestSchema>;
+
+export const ReservationSchema = Type.Object(
+  {
+    id: Type.String(),
+    path: Type.String(),
+    holderActorId: Type.String(),
+    crewRunId: Type.Optional(Type.String()),
+    state: Type.Union([Type.Literal('held'), Type.Literal('released')]),
+  },
+  { $id: 'Reservation' },
+);

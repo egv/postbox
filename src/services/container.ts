@@ -4,6 +4,9 @@ import type { Config } from '../config/config';
 import type { Store } from '../store/store';
 import { ActorService, ensureDefaultTenant } from './actors';
 import { BusService } from './bus';
+import { PresenceService } from './presence';
+import { ReservationService } from './reservations';
+import { LivenessReaper } from './reaper';
 import { WakeupRegistry } from './wakeup';
 
 /** Wired application services shared by the HTTP and MCP transports. */
@@ -14,6 +17,9 @@ export interface Services {
   wakeup: WakeupRegistry;
   actors: ActorService;
   bus: BusService;
+  presence: PresenceService;
+  reservations: ReservationService;
+  reaper: LivenessReaper;
 }
 
 export function buildServices(config: Config, store: Store, clock: Clock = systemClock): Services {
@@ -21,5 +27,9 @@ export function buildServices(config: Config, store: Store, clock: Clock = syste
   const wakeup = new WakeupRegistry();
   const actors = new ActorService(store, clock);
   const bus = new BusService(store, clock, wakeup, config.maxBodyBytes);
-  return { config, store, clock, wakeup, actors, bus };
+  const livenessWindowMs = config.missedHeartbeatsThreshold * config.heartbeatIntervalMs;
+  const presence = new PresenceService(store, clock, livenessWindowMs);
+  const reservations = new ReservationService(store, clock);
+  const reaper = new LivenessReaper(store, clock, livenessWindowMs);
+  return { config, store, clock, wakeup, actors, bus, presence, reservations, reaper };
 }

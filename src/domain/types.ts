@@ -59,6 +59,28 @@ export interface Delivery {
   ackedAt: string | null;
 }
 
+export type ReservationState = 'held' | 'released';
+
+export interface Presence {
+  actorId: string;
+  tenantId: string;
+  online: boolean;
+  currentActivity: string | null;
+  lastHeartbeatAt: string;
+  updatedAt: string;
+}
+
+export interface Reservation {
+  id: string;
+  tenantId: string;
+  path: string;
+  holderActorId: string;
+  crewRunId: string | null;
+  state: ReservationState;
+  createdAt: string;
+  releasedAt: string | null;
+}
+
 /** The authenticated caller resolved by the auth middleware. */
 export interface Caller {
   tenantId: string;
