@@ -39,8 +39,32 @@ export class BbCliSpawner implements Spawner {
   spawn(request: SpawnRequest): Promise<SpawnResult> {
     const goal = buildRolePrompt(request);
     const repoPath = canonicalizeRepoPath(request.workingContext.repoPath);
+    // Isolation: shared → run in the repo as an unmanaged workspace; worktree →
+    // a fresh git worktree environment off the base branch (research D9).
+    const envArgs =
+      request.workingContext.isolation === 'worktree'
+        ? [
+            '--new-environment',
+            'worktree',
+            '--base-branch',
+            request.workingContext.baseBranch ?? 'main',
+          ]
+        : ['--environment', repoPath];
+    const modelArgs = request.model ? ['--model', request.model] : [];
+    const args = [
+      'thread',
+      'spawn',
+      '--json',
+      '--parent-self',
+      '--title',
+      `postbox ${request.role} ${request.crewRunId}`,
+      '--prompt-file',
+      '-',
+      ...envArgs,
+      ...modelArgs,
+    ];
     return new Promise<SpawnResult>((resolvePromise, reject) => {
-      const child = spawn(this.bbBin, ['agent', 'start', '--json'], {
+      const child = spawn(this.bbBin, args, {
         cwd: repoPath,
         env: {
           ...process.env,
@@ -48,28 +72,42 @@ export class BbCliSpawner implements Spawner {
           POSTBOX_ACTOR: request.memberActorId,
           POSTBOX_CREW_RUN: request.crewRunId,
           POSTBOX_ROLE: request.role,
-          POSTBOX_GOAL: goal,
         },
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: ['pipe', 'pipe', 'pipe'],
       });
+      // Pass the role goal as the thread's initial prompt via stdin (avoids
+      // shell interpolation of the prompt text).
+      child.stdin.end(goal);
       let out = '';
       child.stdout.on('data', (d: Buffer) => (out += d.toString()));
       child.on('error', (err) => reject(err));
       child.on('close', () => {
-        let bbThreadId: string | null = null;
-        try {
-          const parsed = JSON.parse(out) as { threadId?: string };
-          bbThreadId = parsed.threadId ?? null;
-        } catch {
-          bbThreadId = null;
-        }
         logger.info(
-          { role: request.role, memberActorId: request.memberActorId, bbThreadId },
+          {
+            role: request.role,
+            memberActorId: request.memberActorId,
+            bbThreadId: parseThreadId(out),
+          },
           'spawned crew member',
         );
-        resolvePromise({ bbThreadId });
+        resolvePromise({ bbThreadId: parseThreadId(out) });
       });
     });
+  }
+}
+
+/** Extract the new thread id from `bb thread spawn --json` output, tolerating
+ *  minor shape differences across bb versions. */
+function parseThreadId(out: string): string | null {
+  try {
+    const parsed = JSON.parse(out) as {
+      id?: string;
+      threadId?: string;
+      thread?: { id?: string };
+    };
+    return parsed.id ?? parsed.threadId ?? parsed.thread?.id ?? null;
+  } catch {
+    return null;
   }
 }
 
