@@ -24,10 +24,10 @@ description: "Task list for Postbox — Agent Message Bus & Crew Orchestrator"
 
 **Purpose**: Project initialization and tooling
 
-- [ ] T001 Create the source/test directory tree per plan.md (`src/{contracts,domain,store,services,http,mcp,obs,config}`, `tests/{contract,integration,unit}`)
-- [ ] T002 Initialize Node/TS project: `package.json` (ESM, `"type":"module"`, Node ≥ 20 engines), runtime deps (`fastify`, `@modelcontextprotocol/sdk`, `@sinclair/typebox`, `better-sqlite3`, `pino`, `ulid`) and dev deps (`typescript`, `vitest`, `eslint`, `typescript-eslint`, `prettier`), plus `tsconfig.json` with `strict: true`
-- [ ] T003 [P] Configure ESLint (typescript-eslint strict + `@typescript-eslint/no-explicit-any: error`) and Prettier in `.eslintrc.*` / `.prettierrc`, and add npm scripts `lint`, `typecheck`, `build`, `test`, `start`
-- [ ] T004 [P] Configure Vitest in `vitest.config.ts` with separate globs for `tests/unit`, `tests/integration`, `tests/contract`
+- [X] T001 Create the source/test directory tree per plan.md (`src/{contracts,domain,store,services,http,mcp,obs,config}`, `tests/{contract,integration,unit}`)
+- [X] T002 Initialize Node/TS project: `package.json` (ESM, `"type":"module"`, Node ≥ 20 engines), runtime deps (`fastify`, `@modelcontextprotocol/sdk`, `@sinclair/typebox`, `better-sqlite3`, `pino`, `ulid`) and dev deps (`typescript`, `vitest`, `eslint`, `typescript-eslint`, `prettier`), plus `tsconfig.json` with `strict: true`
+- [X] T003 [P] Configure ESLint (typescript-eslint strict + `@typescript-eslint/no-explicit-any: error`) and Prettier in `.eslintrc.*` / `.prettierrc`, and add npm scripts `lint`, `typecheck`, `build`, `test`, `start`
+- [X] T004 [P] Configure Vitest in `vitest.config.ts` with separate globs for `tests/unit`, `tests/integration`, `tests/contract`
 
 **Checkpoint**: `npm ci && npm run lint && npm run typecheck` runs clean on the empty skeleton.
 
@@ -39,19 +39,19 @@ description: "Task list for Postbox — Agent Message Bus & Crew Orchestrator"
 
 **⚠️ CRITICAL**: No user story work begins until this phase is complete.
 
-- [ ] T005 [P] Implement ULID generation in `src/domain/ids.ts` (sortable ids for messages/deliveries/crew/tasks + correlation ids, per research D5)
-- [ ] T006 [P] Define typed error codes + `Error` envelope `{code,message,correlationId}` in `src/domain/errors.ts`; codes exactly: `UNKNOWN_RECIPIENT, INVALID_BODY, FORBIDDEN, UNAUTHENTICATED, RESERVATION_CONFLICT, INVALID_PLAN, NOT_FOUND, CONFLICT`
-- [ ] T007 [P] Implement pino logger + `correlationId` propagation helper in `src/obs/logger.ts`
-- [ ] T008 [P] Implement config loader in `src/config/config.ts`: `POSTBOX_DB`, `AUTH_MODE` (`local`|`multi`, default `local`), HTTP port (default 7000), max long-poll `wait` (≤60s), message body size limit, heartbeat interval + missed-beat threshold, spawn-join timeout (FR-018), retention policy, per-role model defaults
-- [ ] T009 Define base TypeBox schemas in `src/contracts/common.ts` (id types, tenant/actor refs, the `Error` envelope) — the single schema source consumed by HTTP, MCP, and OpenAPI (Principle I)
-- [ ] T010 Define the `Store` interface in `src/store/store.ts` covering every entity in data-model.md (tenant, actor, credential, message, delivery, topic, subscription, crew_run, crew_member, task, review, presence, reservation)
-- [ ] T011 [P] Write the Store contract test in `tests/integration/store.contract.test.ts` (one suite exercised against BOTH store impls) — MUST FAIL before T012/T013
-- [ ] T012 [P] Implement the in-memory `Store` in `src/store/memory.ts` (fast test backend)
-- [ ] T013 Implement the SQLite `Store` + migrations in `src/store/sqlite/` using the exact DDL/indexes/CHECK constraints from data-model.md (WAL, `ux_message_idem` partial unique, `ux_reservation_held` partial unique, `ix_delivery_inbox`); make T011 green for both impls
-- [ ] T014 Implement Tenant + Actor + Credential persistence (fields/constraints per data-model.md: `actor.kind IN ('agent','human')`, `credential.token_hash` UNIQUE and never raw) and seed the well-known `default` tenant
-- [ ] T015 Implement the Fastify app skeleton in `src/http/app.ts`: correlationId middleware, structured error handler (maps error codes → status + `Error` envelope, never bare 500s), pino wiring
-- [ ] T016 Implement auth/tenant-resolution middleware in `src/http/auth.ts`: in `local` use the `default` tenant and an actor id from a dev header; in `multi` resolve Bearer → credential → actor+tenant and reject missing/invalid with `UNAUTHENTICATED` before any side effect (tenant derived from credential, never request body)
-- [ ] T017 Implement `registerActor` (`POST /actors`) in `src/http/routes/actors.ts` + service in `src/services/actors.ts`, validated by the T009 schema
+- [X] T005 [P] Implement ULID generation in `src/domain/ids.ts` (sortable ids for messages/deliveries/crew/tasks + correlation ids, per research D5)
+- [X] T006 [P] Define typed error codes + `Error` envelope `{code,message,correlationId}` in `src/domain/errors.ts`; codes exactly: `UNKNOWN_RECIPIENT, INVALID_BODY, FORBIDDEN, UNAUTHENTICATED, RESERVATION_CONFLICT, INVALID_PLAN, NOT_FOUND, CONFLICT`
+- [X] T007 [P] Implement pino logger + `correlationId` propagation helper in `src/obs/logger.ts`
+- [X] T008 [P] Implement config loader in `src/config/config.ts`: `POSTBOX_DB`, `AUTH_MODE` (`local`|`multi`, default `local`), HTTP port (default 7000), max long-poll `wait` (≤60s), message body size limit, heartbeat interval + missed-beat threshold, spawn-join timeout (FR-018), retention policy, per-role model defaults
+- [X] T009 Define base TypeBox schemas in `src/contracts/common.ts` (id types, tenant/actor refs, the `Error` envelope) — the single schema source consumed by HTTP, MCP, and OpenAPI (Principle I)
+- [X] T010 Define the `Store` interface in `src/store/store.ts` covering every entity in data-model.md (tenant, actor, credential, message, delivery, topic, subscription, crew_run, crew_member, task, review, presence, reservation)
+- [X] T011 [P] Write the Store contract test in `tests/integration/store.contract.test.ts` (one suite exercised against BOTH store impls) — MUST FAIL before T012/T013
+- [X] T012 [P] Implement the in-memory `Store` in `src/store/memory.ts` (fast test backend)
+- [X] T013 Implement the SQLite `Store` + migrations in `src/store/sqlite/` using the exact DDL/indexes/CHECK constraints from data-model.md (WAL, `ux_message_idem` partial unique, `ux_reservation_held` partial unique, `ix_delivery_inbox`); make T011 green for both impls
+- [X] T014 Implement Tenant + Actor + Credential persistence (fields/constraints per data-model.md: `actor.kind IN ('agent','human')`, `credential.token_hash` UNIQUE and never raw) and seed the well-known `default` tenant
+- [X] T015 Implement the Fastify app skeleton in `src/http/app.ts`: correlationId middleware, structured error handler (maps error codes → status + `Error` envelope, never bare 500s), pino wiring
+- [X] T016 Implement auth/tenant-resolution middleware in `src/http/auth.ts`: in `local` use the `default` tenant and an actor id from a dev header; in `multi` resolve Bearer → credential → actor+tenant and reject missing/invalid with `UNAUTHENTICATED` before any side effect (tenant derived from credential, never request body)
+- [X] T017 Implement `registerActor` (`POST /actors`) in `src/http/routes/actors.ts` + service in `src/services/actors.ts`, validated by the T009 schema
 - [ ] T018 Implement the MCP server skeleton in `src/mcp/server.ts` (stdio transport) with a tool-registration helper that binds a tool name → the same service function an HTTP route calls; register `postbox_register_actor`
 - [ ] T019 Implement OpenAPI generation from the TypeBox schemas in `src/contracts/openapi.ts`; add a test asserting the generated document matches the operations/shapes in `contracts/openapi.yaml`
 - [ ] T020 Build the shared contract-test harness in `tests/contract/harness.ts` that runs a scenario against BOTH HTTP (`app.inject`) and the in-process MCP client, so every later contract test proves parity (Principle I, SC-008)
@@ -69,16 +69,16 @@ description: "Task list for Postbox — Agent Message Bus & Crew Orchestrator"
 ### Tests for User Story 2 (write first, MUST FAIL) ⚠️
 
 - [ ] T021 [P] [US2] Contract test for `sendMessage`/`fetchInbox`/`ackMessages` via the parity harness in `tests/contract/messaging.contract.test.ts`
-- [ ] T022 [P] [US2] Integration test in `tests/integration/messaging.test.ts`: offline-then-deliver (FR-007), idempotency dedupe (FR-008), unknown-recipient `UNKNOWN_RECIPIENT` (FR-009), over-size `INVALID_BODY`, cross-actor ack `FORBIDDEN` (FR-012), double-ack idempotent (FR-011)
-- [ ] T023 [P] [US2] Integration test in `tests/integration/longpoll.test.ts`: `GET /inbox?wait=N` blocks then returns promptly when a message arrives, and returns empty on timeout (FR-010)
+- [X] T022 [P] [US2] Integration test in `tests/integration/messaging.test.ts`: offline-then-deliver (FR-007), idempotency dedupe (FR-008), unknown-recipient `UNKNOWN_RECIPIENT` (FR-009), over-size `INVALID_BODY`, cross-actor ack `FORBIDDEN` (FR-012), double-ack idempotent (FR-011)
+- [X] T023 [P] [US2] Integration test in `tests/integration/longpoll.test.ts`: `GET /inbox?wait=N` blocks then returns promptly when a message arrives, and returns empty on timeout (FR-010)
 
 ### Implementation for User Story 2
 
-- [ ] T024 [P] [US2] Define messaging TypeBox schemas in `src/contracts/messaging.ts` (`SendMessage`, `SendResult`, `Message`, `InboxPage`, `AckRequest`, `AckResult`) matching `contracts/openapi.yaml`
-- [ ] T025 [US2] Implement Message + Delivery persistence in the Store (immutable message; per-recipient `delivery` with `state IN ('pending','acknowledged','aged_out')`; unique `(message_id,recipient_actor_id)`)
-- [ ] T026 [US2] Implement the in-memory per-actor wakeup registry in `src/services/wakeup.ts` (signal on delivery; used by long-poll per research D6)
-- [ ] T027 [US2] Implement the bus service in `src/services/bus.ts`: `send` (validate recipient/body/size, persist message, create direct delivery, honor idempotency key in one transaction, signal wakeup), `fetch` (poll + long-poll racing wakeup vs `wait` timeout), `ack` (idempotent, per-recipient, ownership-checked) — log lifecycle accepted→matched→delivered→acked with correlationId (FR-034)
-- [ ] T028 [US2] Implement HTTP routes `POST /messages`, `GET /inbox`, `POST /inbox/ack` in `src/http/routes/messaging.ts` (bound to the bus service)
+- [X] T024 [P] [US2] Define messaging TypeBox schemas in `src/contracts/messaging.ts` (`SendMessage`, `SendResult`, `Message`, `InboxPage`, `AckRequest`, `AckResult`) matching `contracts/openapi.yaml`
+- [X] T025 [US2] Implement Message + Delivery persistence in the Store (immutable message; per-recipient `delivery` with `state IN ('pending','acknowledged','aged_out')`; unique `(message_id,recipient_actor_id)`)
+- [X] T026 [US2] Implement the in-memory per-actor wakeup registry in `src/services/wakeup.ts` (signal on delivery; used by long-poll per research D6)
+- [X] T027 [US2] Implement the bus service in `src/services/bus.ts`: `send` (validate recipient/body/size, persist message, create direct delivery, honor idempotency key in one transaction, signal wakeup), `fetch` (poll + long-poll racing wakeup vs `wait` timeout), `ack` (idempotent, per-recipient, ownership-checked) — log lifecycle accepted→matched→delivered→acked with correlationId (FR-034)
+- [X] T028 [US2] Implement HTTP routes `POST /messages`, `GET /inbox`, `POST /inbox/ack` in `src/http/routes/messaging.ts` (bound to the bus service)
 - [ ] T029 [US2] Register MCP tools `postbox_send`, `postbox_receive`, `postbox_ack` in `src/mcp/tools/messaging.ts` delegating to the same bus service
 
 **Checkpoint**: US2 fully functional and independently testable over both transports.
