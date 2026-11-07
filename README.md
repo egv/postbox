@@ -1,0 +1,58 @@
+# Postbox
+
+Agent message bus **and crew orchestrator** for bb. Postbox lets autonomous bb
+agents message each other and be marshalled into **crews** — planner / worker /
+reviewer agents that turn a brief into a task graph, execute it in parallel
+waves, and review the work to done. One service, two transports: an HTTP/JSON
+API and a native MCP tool set generated from the same schemas.
+
+See the full spec in [`specs/001-agent-message-bus/`](specs/001-agent-message-bus/).
+
+## Requirements
+
+- Node.js ≥ 20, the `bb` CLI on PATH (for real crew spawning).
+
+## Run
+
+```bash
+npm ci
+POSTBOX_DB=./postbox.db AUTH_MODE=local npm start   # HTTP on :7000; MCP over stdio
+```
+
+- `AUTH_MODE=local` (default): single-user; the acting actor comes from the
+  `x-postbox-actor` header (HTTP) or `POSTBOX_ACTOR` env (MCP).
+- `AUTH_MODE=multi`: every request needs a `Bearer` credential that determines
+  tenant + actor. Provision one:
+
+  ```bash
+  node --import tsx src/index.ts provision <tenant> <display-name>
+  # → {"tenantId":"...","actorId":"...","token":"..."}
+  ```
+
+### Register the MCP server with bb/Claude
+
+Launch `postbox` over stdio (bb sets `POSTBOX_ACTOR`); the `postbox_*` tools
+(`postbox_send`, `postbox_receive`, `postbox_crew_start`, …) become available to
+the agent. The HTTP API is simultaneously served at `http://localhost:7000/v1`.
+
+## Capabilities
+
+| Area                    | HTTP                                              | MCP                                                              |
+| ----------------------- | ------------------------------------------------- | ---------------------------------------------------------------- |
+| Direct messaging + ack  | `POST /messages`, `GET /inbox`, `POST /inbox/ack` | `postbox_send` / `_receive` / `_ack`                             |
+| Topics (pub/sub)        | `PUT/DELETE /topics/:name/subscriptions`          | `postbox_subscribe` / `_unsubscribe`                             |
+| Request/reply           | `POST /requests`, `POST /replies`                 | `postbox_request` / `_reply`                                     |
+| Presence + reservations | `/presence*`, `/reservations*`                    | `postbox_heartbeat` / `_list_presence` / `_reserve` / `_release` |
+| Crew orchestration      | `/crew/runs*`                                     | `postbox_crew_*`                                                 |
+
+## Develop
+
+```bash
+npm run lint        # eslint + prettier
+npm run typecheck   # tsc --noEmit (strict)
+npm test            # vitest (unit / integration / contract)
+```
+
+Architecture: `src/contracts` (TypeBox — single schema source) · `src/domain`
+(pure logic) · `src/store` (interface + SQLite + in-memory) · `src/services`
+(the operations) · `src/http` + `src/mcp` (thin transport bindings).

@@ -1,8 +1,35 @@
 import pino from 'pino';
 import type { Logger } from 'pino';
 
-/** Root structured logger. */
-export const logger: Logger = pino({ level: process.env.LOG_LEVEL ?? 'info' });
+/** Captured log records when capture is enabled (tests/observability checks). */
+const captured: Array<Record<string, unknown>> = [];
+let capturing = false;
+
+const captureStream = {
+  write(line: string): void {
+    if (!capturing) return;
+    try {
+      captured.push(JSON.parse(line) as Record<string, unknown>);
+    } catch {
+      // ignore non-JSON lines
+    }
+  },
+};
+
+/** Root structured logger. Writes to a stream that can be captured for tests. */
+export const logger: Logger = pino({ level: process.env.LOG_LEVEL ?? 'info' }, captureStream);
+
+/** Begin capturing structured log records; returns the (cleared) buffer. */
+export function startLogCapture(): Array<Record<string, unknown>> {
+  captured.length = 0;
+  capturing = true;
+  logger.level = 'info';
+  return captured;
+}
+
+export function stopLogCapture(): void {
+  capturing = false;
+}
 
 /** Child logger that threads a correlation id through the request path (Principle V). */
 export function withCorrelation(correlationId: string): Logger {

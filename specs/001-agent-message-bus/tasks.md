@@ -190,12 +190,12 @@ description: "Task list for Postbox — Agent Message Bus & Crew Orchestrator"
 
 ### Tests for User Story 6 (write first, MUST FAIL) ⚠️
 
-- [ ] T063 [P] [US6] Integration test in `tests/integration/tenancy.test.ts`: cross-tenant address/read denied across messages, topics, crews, presence, reservations (SC-007); unauthenticated rejected pre-side-effect; local mode unchanged (FR-031–033)
+- [X] T063 [P] [US6] Integration test in `tests/integration/tenancy.test.ts`: cross-tenant address/read denied across messages, topics, crews, presence, reservations (SC-007); unauthenticated rejected pre-side-effect; local mode unchanged (FR-031–033)
 
 ### Implementation for User Story 6
 
-- [ ] T064 [US6] Implement credential issuance + hashing in `src/services/credentials.ts` (`token_hash` only; rev/expiry fields) and a minimal admin route/CLI to mint a tenant+actor+credential
-- [ ] T065 [US6] Enforce tenant scoping in `multi` mode across ALL services (bus, topics, requestreply, presence, reservations, crew): every Store query filters by the credential-derived `tenant_id`; add a guard test helper asserting no service method accepts a caller-supplied tenant
+- [X] T064 [US6] Implement credential issuance + hashing in `src/services/credentials.ts` (`token_hash` only; rev/expiry fields) and a minimal admin route/CLI to mint a tenant+actor+credential
+- [X] T065 [US6] Enforce tenant scoping in `multi` mode across ALL services (bus, topics, requestreply, presence, reservations, crew): every Store query filters by the credential-derived `tenant_id`; add a guard test helper asserting no service method accepts a caller-supplied tenant
 
 **Checkpoint**: Multi-user isolation holds; local mode identical.
 
@@ -203,14 +203,14 @@ description: "Task list for Postbox — Agent Message Bus & Crew Orchestrator"
 
 ## Phase 9: Polish & Cross-Cutting Concerns
 
-- [ ] T066 [P] Implement the retention reaper in `src/services/retention.ts`: age out `delivery` beyond policy → `aged_out` with a log record; prune/retain crew-run records per policy (FR-035), never silent drop
-- [ ] T067 Wire the entrypoint `src/index.ts`: load config → open Store → construct services → start HTTP + MCP (stdio) together; graceful shutdown
-- [ ] T068 [P] Add `README.md` run/usage docs and document bb MCP-server registration
+- [X] T066 [P] Implement the retention reaper in `src/services/retention.ts`: age out `delivery` beyond policy → `aged_out` with a log record; prune/retain crew-run records per policy (FR-035), never silent drop
+- [X] T067 Wire the entrypoint `src/index.ts`: load config → open Store → construct services → start HTTP + MCP (stdio) together; graceful shutdown
+- [X] T068 [P] Add `README.md` run/usage docs and document bb MCP-server registration
 - [ ] T069 Run `quickstart.md` scenarios 1–5 end-to-end against a real sample repo (with real `BbCliSpawner`); fix any gaps
-- [ ] T070 [P] Performance check for SC-011: median direct send-to-available-recipient delivery < 1s with ~10 concurrent agents; record the measurement
-- [ ] T071 Security hardening pass: body-size limits enforced everywhere, token hashing verified, no secrets logged, error envelopes leak no internals
-- [ ] T073 [P] Observability test in `tests/integration/observability.test.ts`: assert a single message's lifecycle (accepted→matched→delivered→acked) and a crew run's lifecycle (plan→waves→reviews→done) are fully reconstructable from pino logs via correlationId / run id (SC-009, Principle V)
-- [ ] T074 Final gate: `npm run lint && npm run typecheck && npm test` all green (constitution BLOCKING gates)
+- [X] T070 [P] Performance check for SC-011: median direct send-to-available-recipient delivery < 1s with ~10 concurrent agents; record the measurement
+- [X] T071 Security hardening pass: body-size limits enforced everywhere, token hashing verified, no secrets logged, error envelopes leak no internals
+- [X] T073 [P] Observability test in `tests/integration/observability.test.ts`: assert a single message's lifecycle (accepted→matched→delivered→acked) and a crew run's lifecycle (plan→waves→reviews→done) are fully reconstructable from pino logs via correlationId / run id (SC-009, Principle V)
+- [X] T074 Final gate: `npm run lint && npm run typecheck && npm test` all green (constitution BLOCKING gates)
 
 ---
 

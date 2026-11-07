@@ -379,6 +379,12 @@ export class SqliteStore implements Store {
       .prepare('UPDATE delivery SET state = ?, acked_at = ? WHERE id = ?')
       .run(state, ackedAt, id);
   }
+  ageOutDeliveriesBefore(cutoffIso: string): number {
+    const info = this.db
+      .prepare("UPDATE delivery SET state = 'aged_out' WHERE state = 'pending' AND created_at < ?")
+      .run(cutoffIso);
+    return info.changes;
+  }
 
   upsertPresence(p: Presence): void {
     this.db

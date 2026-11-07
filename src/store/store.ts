@@ -56,6 +56,8 @@ export interface Store {
   messageHasAnyDelivery(tenantId: string, messageId: string): boolean;
   countDeliveriesForMessage(tenantId: string, messageId: string): number;
   setDeliveryState(id: string, state: DeliveryState, ackedAt: string | null): void;
+  /** Age out pending deliveries created before the cutoff; returns the count (FR-035). */
+  ageOutDeliveriesBefore(cutoffIso: string): number;
 
   // Presence
   upsertPresence(presence: Presence): void;
