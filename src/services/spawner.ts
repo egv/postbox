@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { isAbsolute, resolve } from 'node:path';
+import { delimiter, isAbsolute, resolve, sep } from 'node:path';
 import type { CrewRole, CrewWorkingContext } from '../domain/types';
 import { PostboxError } from '../domain/errors';
 import { logger } from '../obs/logger';
@@ -31,26 +31,33 @@ export interface Spawner {
  * the bus as `memberActorId`.
  */
 export class BbCliSpawner implements Spawner {
+  private readonly repoRoots: string[];
+
   constructor(
     private readonly bbBin: string = process.env.BB_CLI ?? 'bb',
     private readonly postboxUrl: string = process.env.POSTBOX_URL ?? 'http://localhost:7000',
-  ) {}
+    repoRoots: string[] = parseRepoRoots(process.env.POSTBOX_REPO_ROOTS),
+  ) {
+    this.repoRoots = repoRoots;
+  }
 
   spawn(request: SpawnRequest): Promise<SpawnResult> {
     const goal = buildRolePrompt(request);
-    const repoPath = canonicalizeRepoPath(request.workingContext.repoPath);
+    const repoPath = canonicalizeRepoPath(request.workingContext.repoPath, this.repoRoots);
     // Isolation: shared → run in the repo as an unmanaged workspace; worktree →
     // a fresh git worktree environment off the base branch (research D9).
+    // baseBranch/model are caller-influenced, so validate them as safe,
+    // non-flag tokens before they reach the argv (no CLI option injection).
     const envArgs =
       request.workingContext.isolation === 'worktree'
         ? [
             '--new-environment',
             'worktree',
             '--base-branch',
-            request.workingContext.baseBranch ?? 'main',
+            safeRef(request.workingContext.baseBranch ?? 'main', 'baseBranch'),
           ]
         : ['--environment', repoPath];
-    const modelArgs = request.model ? ['--model', request.model] : [];
+    const modelArgs = request.model ? ['--model', safeToken(request.model, 'model')] : [];
     const args = [
       'thread',
       'spawn',
@@ -76,7 +83,9 @@ export class BbCliSpawner implements Spawner {
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       // Pass the role goal as the thread's initial prompt via stdin (avoids
-      // shell interpolation of the prompt text).
+      // shell interpolation of the prompt text). Handle EPIPE so a child that
+      // exits early rejects the promise instead of crashing the process.
+      child.stdin.on('error', (err) => reject(err));
       child.stdin.end(goal);
       let out = '';
       child.stdout.on('data', (d: Buffer) => (out += d.toString()));
@@ -111,19 +120,53 @@ function parseThreadId(out: string): string | null {
   }
 }
 
+/** Parse POSTBOX_REPO_ROOTS (OS-path-separated) into a canonical allowlist. */
+export function parseRepoRoots(value: string | undefined): string[] {
+  if (!value) return [];
+  return value
+    .split(delimiter)
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0)
+    .map((p) => resolve(p));
+}
+
 /**
- * Canonicalize an operator-supplied repo path before using it as a child cwd.
- * Rejects null bytes and relative paths. A full base-directory allowlist is
- * applied in the security-hardening pass (tasks T071) and is config-driven.
+ * Canonicalize an operator-supplied repo path before using it as a child cwd /
+ * `--environment`. Rejects null bytes and relative paths, and — when a
+ * base-directory allowlist is configured (POSTBOX_REPO_ROOTS) — requires the
+ * resolved path to live within one of the approved roots.
  */
-function canonicalizeRepoPath(repoPath: string): string {
+export function canonicalizeRepoPath(repoPath: string, repoRoots: string[] = []): string {
   if (repoPath.includes('\0')) {
     throw new PostboxError('INVALID_BODY', 'repoPath contains a null byte');
   }
   if (!isAbsolute(repoPath)) {
     throw new PostboxError('INVALID_BODY', 'repoPath must be an absolute path');
   }
-  return resolve(repoPath);
+  const resolved = resolve(repoPath);
+  if (repoRoots.length > 0) {
+    const allowed = repoRoots.some((root) => resolved === root || resolved.startsWith(root + sep));
+    if (!allowed) {
+      throw new PostboxError('FORBIDDEN', 'repoPath is outside the allowed roots');
+    }
+  }
+  return resolved;
+}
+
+/** A git ref: letters/digits/._/- only, no leading '-' (cannot be read as a flag). */
+export function safeRef(value: string, field: string): string {
+  if (!/^[A-Za-z0-9._/-]+$/.test(value) || value.startsWith('-')) {
+    throw new PostboxError('INVALID_BODY', `invalid ${field}`);
+  }
+  return value;
+}
+
+/** A model/opaque token: safe charset, no leading '-'. */
+export function safeToken(value: string, field: string): string {
+  if (!/^[A-Za-z0-9._:/-]+$/.test(value) || value.startsWith('-')) {
+    throw new PostboxError('INVALID_BODY', `invalid ${field}`);
+  }
+  return value;
 }
 
 function buildRolePrompt(request: SpawnRequest): string {
