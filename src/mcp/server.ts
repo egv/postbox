@@ -1,0 +1,71 @@
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import {
+  CallToolRequestSchema,
+  ListToolsRequestSchema,
+  type Tool,
+} from '@modelcontextprotocol/sdk/types.js';
+import { PostboxError } from '../domain/errors';
+import type { AuthContext } from '../http/auth';
+import type { Services } from '../services/container';
+import { messagingTools } from './tools/messaging';
+import type { ToolDef } from './tools/registry';
+
+/** The full MCP tool set. Grows per user story; US2 ships messaging + actors. */
+export const allTools: ToolDef[] = [...messagingTools];
+
+/**
+ * Build an MCP server bound to a caller context (the agent it serves). Each tool
+ * delegates to the same services function its HTTP twin calls. Errors are
+ * returned as structured, machine-readable isError results (never thrown over
+ * the wire).
+ */
+export function createMcpServer(
+  services: Services,
+  ctx: AuthContext,
+  tools: ToolDef[] = allTools,
+): Server {
+  const server = new Server({ name: 'postbox', version: '0.1.0' }, { capabilities: { tools: {} } });
+  const byName = new Map(tools.map((t) => [t.name, t]));
+
+  server.setRequestHandler(ListToolsRequestSchema, () => ({
+    tools: tools.map((t): Tool => ({
+      name: t.name,
+      description: t.description,
+      inputSchema: t.inputSchema as unknown as Tool['inputSchema'],
+    })),
+  }));
+
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const tool = byName.get(request.params.name);
+    if (!tool) {
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: JSON.stringify({ code: 'NOT_FOUND', message: 'unknown tool' }),
+          },
+        ],
+        isError: true,
+      };
+    }
+    try {
+      const result = await tool.handler(services, ctx, request.params.arguments ?? {});
+      return { content: [{ type: 'text' as const, text: JSON.stringify(result ?? null) }] };
+    } catch (error) {
+      if (error instanceof PostboxError) {
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text: JSON.stringify({ code: error.code, message: error.message }),
+            },
+          ],
+          isError: true,
+        };
+      }
+      throw error;
+    }
+  });
+
+  return server;
+}

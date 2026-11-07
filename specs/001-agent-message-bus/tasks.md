@@ -52,9 +52,9 @@ description: "Task list for Postbox — Agent Message Bus & Crew Orchestrator"
 - [X] T015 Implement the Fastify app skeleton in `src/http/app.ts`: correlationId middleware, structured error handler (maps error codes → status + `Error` envelope, never bare 500s), pino wiring
 - [X] T016 Implement auth/tenant-resolution middleware in `src/http/auth.ts`: in `local` use the `default` tenant and an actor id from a dev header; in `multi` resolve Bearer → credential → actor+tenant and reject missing/invalid with `UNAUTHENTICATED` before any side effect (tenant derived from credential, never request body)
 - [X] T017 Implement `registerActor` (`POST /actors`) in `src/http/routes/actors.ts` + service in `src/services/actors.ts`, validated by the T009 schema
-- [ ] T018 Implement the MCP server skeleton in `src/mcp/server.ts` (stdio transport) with a tool-registration helper that binds a tool name → the same service function an HTTP route calls; register `postbox_register_actor`
-- [ ] T019 Implement OpenAPI generation from the TypeBox schemas in `src/contracts/openapi.ts`; add a test asserting the generated document matches the operations/shapes in `contracts/openapi.yaml`
-- [ ] T020 Build the shared contract-test harness in `tests/contract/harness.ts` that runs a scenario against BOTH HTTP (`app.inject`) and the in-process MCP client, so every later contract test proves parity (Principle I, SC-008)
+- [X] T018 Implement the MCP server skeleton in `src/mcp/server.ts` (stdio transport) with a tool-registration helper that binds a tool name → the same service function an HTTP route calls; register `postbox_register_actor`
+- [X] T019 Implement OpenAPI generation from the TypeBox schemas in `src/contracts/openapi.ts`; add a test asserting the generated document matches the operations/shapes in `contracts/openapi.yaml`
+- [X] T020 Build the shared contract-test harness in `tests/contract/harness.ts` that runs a scenario against BOTH HTTP (`app.inject`) and the in-process MCP client, so every later contract test proves parity (Principle I, SC-008)
 
 **Checkpoint**: Foundation ready — actors can be registered over HTTP and MCP; both stores pass the contract suite; parity harness works.
 
@@ -68,7 +68,7 @@ description: "Task list for Postbox — Agent Message Bus & Crew Orchestrator"
 
 ### Tests for User Story 2 (write first, MUST FAIL) ⚠️
 
-- [ ] T021 [P] [US2] Contract test for `sendMessage`/`fetchInbox`/`ackMessages` via the parity harness in `tests/contract/messaging.contract.test.ts`
+- [X] T021 [P] [US2] Contract test for `sendMessage`/`fetchInbox`/`ackMessages` via the parity harness in `tests/contract/messaging.contract.test.ts`
 - [X] T022 [P] [US2] Integration test in `tests/integration/messaging.test.ts`: offline-then-deliver (FR-007), idempotency dedupe (FR-008), unknown-recipient `UNKNOWN_RECIPIENT` (FR-009), over-size `INVALID_BODY`, cross-actor ack `FORBIDDEN` (FR-012), double-ack idempotent (FR-011)
 - [X] T023 [P] [US2] Integration test in `tests/integration/longpoll.test.ts`: `GET /inbox?wait=N` blocks then returns promptly when a message arrives, and returns empty on timeout (FR-010)
 
@@ -79,7 +79,7 @@ description: "Task list for Postbox — Agent Message Bus & Crew Orchestrator"
 - [X] T026 [US2] Implement the in-memory per-actor wakeup registry in `src/services/wakeup.ts` (signal on delivery; used by long-poll per research D6)
 - [X] T027 [US2] Implement the bus service in `src/services/bus.ts`: `send` (validate recipient/body/size, persist message, create direct delivery, honor idempotency key in one transaction, signal wakeup), `fetch` (poll + long-poll racing wakeup vs `wait` timeout), `ack` (idempotent, per-recipient, ownership-checked) — log lifecycle accepted→matched→delivered→acked with correlationId (FR-034)
 - [X] T028 [US2] Implement HTTP routes `POST /messages`, `GET /inbox`, `POST /inbox/ack` in `src/http/routes/messaging.ts` (bound to the bus service)
-- [ ] T029 [US2] Register MCP tools `postbox_send`, `postbox_receive`, `postbox_ack` in `src/mcp/tools/messaging.ts` delegating to the same bus service
+- [X] T029 [US2] Register MCP tools `postbox_send`, `postbox_receive`, `postbox_ack` in `src/mcp/tools/messaging.ts` delegating to the same bus service
 
 **Checkpoint**: US2 fully functional and independently testable over both transports.
 
