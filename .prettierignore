@@ -1,0 +1,7 @@
+node_modules/
+dist/
+coverage/
+.specify/
+.claude/
+specs/
+package-lock.json

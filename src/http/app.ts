@@ -1,0 +1,63 @@
+import Fastify, { type FastifyInstance } from 'fastify';
+import { newCorrelationId } from '../domain/ids';
+import { PostboxError, httpStatusForCode } from '../domain/errors';
+import { logger } from '../obs/logger';
+import type { Services } from '../services/container';
+import { registerActorRoutes } from './routes/actors';
+import { registerMessagingRoutes } from './routes/messaging';
+
+declare module 'fastify' {
+  interface FastifyRequest {
+    correlationId: string;
+  }
+}
+
+export function buildApp(services: Services): FastifyInstance {
+  // Fastify's own request logging is disabled; lifecycle logging is done
+  // explicitly via the structured `logger` (Principle V), keeping the instance
+  // type free of a specialized logger provider.
+  const app = Fastify({ logger: false });
+
+  app.decorateRequest('correlationId', '');
+  app.addHook('onRequest', (request, _reply, done) => {
+    const header = request.headers['x-correlation-id'];
+    request.correlationId = typeof header === 'string' && header ? header : newCorrelationId();
+    done();
+  });
+
+  app.setErrorHandler((error: Error & { validation?: unknown }, request, reply) => {
+    if (error instanceof PostboxError) {
+      void reply.status(httpStatusForCode[error.code]).send({
+        code: error.code,
+        message: error.message,
+        correlationId: request.correlationId,
+      });
+      return;
+    }
+    // Fastify schema validation failure → structured INVALID_BODY (never bare 400).
+    if (error.validation) {
+      void reply.status(400).send({
+        code: 'INVALID_BODY',
+        message: error.message,
+        correlationId: request.correlationId,
+      });
+      return;
+    }
+    logger.error({ err: error, correlationId: request.correlationId }, 'unhandled error');
+    void reply.status(500).send({
+      code: 'INTERNAL',
+      message: 'internal error',
+      correlationId: request.correlationId,
+    });
+  });
+
+  app.register(
+    async (v1) => {
+      registerActorRoutes(v1, services);
+      registerMessagingRoutes(v1, services);
+    },
+    { prefix: '/v1' },
+  );
+
+  return app;
+}

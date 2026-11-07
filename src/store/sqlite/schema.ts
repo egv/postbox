@@ -1,0 +1,87 @@
+/** Full v1 schema (data-model.md). Applied once at open; all tables created up front. */
+export const SCHEMA_SQL = `
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS tenant (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS actor (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL,
+  display_name TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('agent','human')),
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS credential (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, actor_id TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, revoked_at TEXT
+);
+CREATE TABLE IF NOT EXISTS message (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, correlation_id TEXT NOT NULL,
+  sender_actor_id TEXT NOT NULL, dest_kind TEXT NOT NULL CHECK (dest_kind IN ('actor','topic')),
+  dest TEXT NOT NULL, type TEXT NOT NULL CHECK (type IN ('message','request','reply','event')),
+  body TEXT NOT NULL, headers TEXT, idempotency_key TEXT, reply_deadline TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_message_idem ON message(tenant_id, idempotency_key)
+  WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_message_corr ON message(tenant_id, correlation_id);
+
+CREATE TABLE IF NOT EXISTS delivery (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, message_id TEXT NOT NULL,
+  recipient_actor_id TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('pending','acknowledged','aged_out')),
+  created_at TEXT NOT NULL, acked_at TEXT,
+  UNIQUE (message_id, recipient_actor_id)
+);
+CREATE INDEX IF NOT EXISTS ix_delivery_inbox
+  ON delivery(tenant_id, recipient_actor_id, state, id);
+
+CREATE TABLE IF NOT EXISTS topic (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, name TEXT NOT NULL, created_at TEXT NOT NULL,
+  UNIQUE (tenant_id, name)
+);
+CREATE TABLE IF NOT EXISTS subscription (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, topic_id TEXT NOT NULL,
+  actor_id TEXT NOT NULL, created_at TEXT NOT NULL,
+  UNIQUE (topic_id, actor_id)
+);
+
+CREATE TABLE IF NOT EXISTS crew_run (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, brief TEXT NOT NULL,
+  working_context TEXT NOT NULL, config TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('planning','executing','reviewing','paused','done','stopped','failed')),
+  summary TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS crew_member (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, crew_run_id TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('planner','worker','reviewer')), bb_thread_id TEXT,
+  state TEXT NOT NULL CHECK (state IN ('spawning','active','dead','finished')),
+  last_heartbeat_at TEXT, current_activity TEXT, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, crew_run_id TEXT NOT NULL,
+  description TEXT NOT NULL, depends_on TEXT NOT NULL DEFAULT '[]',
+  state TEXT NOT NULL CHECK (state IN ('blocked','ready','claimed','in_progress','completed','failed','needs_human')),
+  claimed_by TEXT, attempt INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_task_run ON task(crew_run_id, state);
+CREATE TABLE IF NOT EXISTS review (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, crew_run_id TEXT NOT NULL,
+  task_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+  decision TEXT NOT NULL CHECK (decision IN ('SHIP','NEEDS_WORK','MAJOR_RETHINK')),
+  feedback TEXT NOT NULL, created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS presence (
+  actor_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, online INTEGER NOT NULL,
+  current_activity TEXT, last_heartbeat_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reservation (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, path TEXT NOT NULL,
+  holder_actor_id TEXT NOT NULL, crew_run_id TEXT,
+  state TEXT NOT NULL CHECK (state IN ('held','released')),
+  created_at TEXT NOT NULL, released_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_reservation_held
+  ON reservation(tenant_id, path) WHERE state = 'held';
+`;
