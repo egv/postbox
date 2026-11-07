@@ -1,11 +1,15 @@
 import type {
   Actor,
   Credential,
+  CrewMember,
+  CrewRun,
   Delivery,
   DeliveryState,
   Message,
   Presence,
   Reservation,
+  Review,
+  Task,
   Tenant,
 } from '../domain/types';
 
@@ -67,6 +71,29 @@ export interface Store {
   releaseReservation(id: string, releasedAt: string): void;
   /** Release every held reservation for a holder; returns the released paths. */
   releaseHeldReservationsByHolder(holderActorId: string, releasedAt: string): string[];
+
+  // Crew runs
+  insertCrewRun(run: CrewRun): void;
+  getCrewRun(tenantId: string, id: string): CrewRun | undefined;
+  updateCrewRun(run: CrewRun): void;
+
+  // Crew members (member id === its actor id)
+  insertCrewMember(member: CrewMember): void;
+  getCrewMember(tenantId: string, id: string): CrewMember | undefined;
+  listCrewMembers(crewRunId: string): CrewMember[];
+  updateCrewMember(member: CrewMember): void;
+
+  // Tasks
+  insertTask(task: Task): void;
+  getTask(tenantId: string, id: string): Task | undefined;
+  listTasks(crewRunId: string): Task[];
+  updateTask(task: Task): void;
+  /** Atomically claim the lowest-id ready task for a worker (none → undefined). */
+  claimOneReadyTask(crewRunId: string, workerActorId: string, now: string): Task | undefined;
+
+  // Reviews
+  insertReview(review: Review): void;
+  listReviewsForTask(taskId: string): Review[];
 
   /** Release resources (e.g. close the DB handle). */
   close(): void;

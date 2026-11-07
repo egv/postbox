@@ -4,11 +4,13 @@ import { FakeClock } from '../src/domain/clock';
 import { MemoryStore } from '../src/store/memory';
 import { buildServices, type Services } from '../src/services/container';
 import { buildApp } from '../src/http/app';
+import { FakeSpawner } from '../src/services/spawner';
 
 export interface TestHarness {
   app: FastifyInstance;
   services: Services;
   clock: FakeClock;
+  spawner: FakeSpawner;
   registerActor(displayName: string): Promise<string>;
 }
 
@@ -16,7 +18,8 @@ export async function makeHarness(overrides: Partial<Config> = {}): Promise<Test
   const config: Config = { ...loadConfig({ AUTH_MODE: 'local' }), ...overrides };
   const clock = new FakeClock();
   const store = new MemoryStore();
-  const services = buildServices(config, store, clock);
+  const spawner = new FakeSpawner();
+  const services = buildServices(config, store, clock, spawner);
   const app = buildApp(services);
   await app.ready();
 
@@ -29,5 +32,5 @@ export async function makeHarness(overrides: Partial<Config> = {}): Promise<Test
     return (res.json() as { id: string }).id;
   }
 
-  return { app, services, clock, registerActor };
+  return { app, services, clock, spawner, registerActor };
 }

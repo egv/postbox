@@ -1,0 +1,433 @@
+import type { Clock } from '../domain/clock';
+import type { Config } from '../config/config';
+import { PostboxError } from '../domain/errors';
+import { newId } from '../domain/ids';
+import { applyReview, type ReviewDecision } from '../domain/review';
+import { readyTaskIds, validatePlan, type PlanTask } from '../domain/taskgraph';
+import { withCrewRun } from '../obs/logger';
+import type {
+  Actor,
+  Caller,
+  CrewMember,
+  CrewRole,
+  CrewRun,
+  CrewRunConfig,
+  Task,
+} from '../domain/types';
+import type { Store } from '../store/store';
+import type { Spawner } from './spawner';
+
+export interface StartCrewInput {
+  brief: string;
+  workingContext: { repoPath: string; baseBranch?: string; isolation?: 'shared' | 'worktree' };
+  config?: Partial<CrewRunConfig>;
+}
+
+export interface PlanTaskInput {
+  id: string;
+  description: string;
+  dependsOn?: string[];
+}
+
+export interface CrewRunView {
+  id: string;
+  state: string;
+  createdAt: string;
+  summary: Record<string, unknown> | null;
+  members: Array<{
+    id: string;
+    role: CrewRole;
+    state: string;
+    bbThreadId: string | null;
+    currentActivity: string | null;
+  }>;
+  tasks: Array<{
+    id: string;
+    description: string;
+    dependsOn: string[];
+    state: string;
+    claimedBy: string | null;
+    attempt: number;
+  }>;
+}
+
+/** The flat run view returned identically by the HTTP route and the MCP tool. */
+export function crewRunView(detail: {
+  run: CrewRun;
+  members: CrewMember[];
+  tasks: Task[];
+}): CrewRunView {
+  return {
+    id: detail.run.id,
+    state: detail.run.state,
+    createdAt: detail.run.createdAt,
+    summary: detail.run.summary,
+    members: detail.members.map((m) => ({
+      id: m.id,
+      role: m.role,
+      state: m.state,
+      bbThreadId: m.bbThreadId,
+      currentActivity: m.currentActivity,
+    })),
+    tasks: detail.tasks.map((t) => ({
+      id: t.id,
+      description: t.description,
+      dependsOn: t.dependsOn,
+      state: t.state,
+      claimedBy: t.claimedBy,
+      attempt: t.attempt,
+    })),
+  };
+}
+
+export class CrewService {
+  constructor(
+    private readonly store: Store,
+    private readonly clock: Clock,
+    private readonly spawner: Spawner,
+    private readonly config: Config,
+  ) {}
+
+  async start(caller: Caller, input: StartCrewInput): Promise<CrewRun> {
+    const now = this.clock.now().toISOString();
+    const runConfig: CrewRunConfig = {
+      mode: input.config?.mode ?? 'autonomous',
+      workerConcurrency: input.config?.workerConcurrency ?? 3,
+      reviewIterationCap: input.config?.reviewIterationCap ?? 3,
+      models: input.config?.models ?? this.config.defaultModels,
+    };
+    const run: CrewRun = {
+      id: newId(),
+      tenantId: caller.tenantId,
+      brief: input.brief,
+      workingContext: {
+        repoPath: input.workingContext.repoPath,
+        ...(input.workingContext.baseBranch ? { baseBranch: input.workingContext.baseBranch } : {}),
+        isolation: input.workingContext.isolation ?? 'shared',
+      },
+      config: runConfig,
+      state: 'planning',
+      summary: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.store.insertCrewRun(run);
+    withCrewRun(run.id).info({ brief: input.brief }, 'crew run started; spawning planner');
+    await this.spawnMember(run, 'planner', runConfig.models.planner);
+    return run;
+  }
+
+  async submitPlan(caller: Caller, runId: string, tasks: PlanTaskInput[]): Promise<void> {
+    const run = this.requireRun(caller, runId);
+    if (run.state !== 'planning') {
+      throw new PostboxError(
+        'CONFLICT',
+        `run ${runId} is not accepting a plan (state ${run.state})`,
+      );
+    }
+    this.activateMember(caller);
+    const planTasks: PlanTask[] = tasks.map((t) => ({
+      id: t.id,
+      description: t.description,
+      dependsOn: t.dependsOn ?? [],
+    }));
+    try {
+      validatePlan(planTasks);
+    } catch (err) {
+      this.transitionRun(run, 'failed', { reason: 'invalid plan' });
+      throw err;
+    }
+
+    const now = this.clock.now().toISOString();
+    for (const t of planTasks) {
+      const task: Task = {
+        id: `${run.id}:${t.id}`,
+        tenantId: run.tenantId,
+        crewRunId: run.id,
+        description: t.description,
+        dependsOn: t.dependsOn.map((d) => `${run.id}:${d}`),
+        state: t.dependsOn.length === 0 ? 'ready' : 'blocked',
+        claimedBy: null,
+        attempt: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.store.insertTask(task);
+    }
+    this.transitionRun(run, 'executing');
+    withCrewRun(run.id).info({ taskCount: planTasks.length }, 'plan accepted; executing waves');
+
+    // Spawn the worker pool + a reviewer.
+    for (let i = 0; i < run.config.workerConcurrency; i += 1) {
+      await this.spawnMember(run, 'worker', run.config.models.worker);
+    }
+    await this.spawnMember(run, 'reviewer', run.config.models.reviewer);
+  }
+
+  claimTask(caller: Caller, runId: string): Task | null {
+    const run = this.requireRun(caller, runId);
+    if (run.state !== 'executing') return null;
+    this.activateMember(caller);
+    const claimedCount = this.store.listTasks(run.id).filter((t) => t.state === 'claimed').length;
+    if (claimedCount >= run.config.workerConcurrency) return null;
+    const now = this.clock.now().toISOString();
+    const task = this.store.claimOneReadyTask(run.id, caller.actorId, now);
+    return task ?? null;
+  }
+
+  reportOutcome(
+    caller: Caller,
+    runId: string,
+    taskId: string,
+    outcome: 'completed' | 'failed',
+  ): void {
+    const run = this.requireRun(caller, runId);
+    const task = this.store.getTask(run.tenantId, taskId);
+    if (!task || task.crewRunId !== run.id) {
+      throw new PostboxError('NOT_FOUND', `unknown task: ${taskId}`);
+    }
+    if (task.claimedBy !== caller.actorId || task.state !== 'claimed') {
+      throw new PostboxError('FORBIDDEN', 'task not claimed by caller');
+    }
+    const now = this.clock.now().toISOString();
+    // completed → awaiting review (does not unblock dependents until SHIP).
+    this.store.updateTask({ ...task, state: outcome, updatedAt: now });
+    withCrewRun(run.id).info({ taskId, outcome }, 'task outcome reported');
+    this.maybeCompleteRun(run);
+  }
+
+  submitReview(
+    caller: Caller,
+    runId: string,
+    taskId: string,
+    decision: ReviewDecision,
+    feedback: string,
+  ): Task {
+    const run = this.requireRun(caller, runId);
+    const task = this.store.getTask(run.tenantId, taskId);
+    if (!task || task.crewRunId !== run.id) {
+      throw new PostboxError('NOT_FOUND', `unknown task: ${taskId}`);
+    }
+    if (task.state !== 'completed') {
+      throw new PostboxError('CONFLICT', `task ${taskId} is not awaiting review`);
+    }
+    this.activateMember(caller);
+    const now = this.clock.now().toISOString();
+    this.store.insertReview({
+      id: newId(),
+      tenantId: run.tenantId,
+      crewRunId: run.id,
+      taskId,
+      attempt: task.attempt,
+      decision,
+      feedback,
+      createdAt: now,
+    });
+    const outcome = applyReview(decision, task.attempt, run.config.reviewIterationCap);
+    const updated: Task = {
+      ...task,
+      state: outcome.state,
+      attempt: outcome.attempt,
+      updatedAt: now,
+    };
+    this.store.updateTask(updated);
+    withCrewRun(run.id).info({ taskId, decision, newState: outcome.state }, 'review recorded');
+
+    // Only a SHIP (terminal success) unblocks dependents — and only in autonomous mode.
+    if (decision === 'SHIP' && run.config.mode === 'autonomous') {
+      this.recomputeReady(run.id, now);
+    }
+    this.maybeCompleteRun(run);
+    return this.store.getTask(run.tenantId, taskId) ?? updated;
+  }
+
+  cancel(caller: Caller, runId: string): void {
+    const run = this.requireRun(caller, runId);
+    const now = this.clock.now().toISOString();
+    for (const member of this.store.listCrewMembers(run.id)) {
+      this.store.releaseHeldReservationsByHolder(member.id, now);
+      this.store.updateCrewMember({ ...member, state: 'finished' });
+    }
+    // Return any in-flight claims so nothing dangles (SC-010).
+    for (const task of this.store.listTasks(run.id)) {
+      if (task.state === 'claimed') {
+        this.store.updateTask({ ...task, state: 'ready', claimedBy: null, updatedAt: now });
+      }
+    }
+    this.transitionRun(run, 'stopped', { reason: 'cancelled' });
+    withCrewRun(run.id).info('crew run cancelled; in-flight work safely stopped');
+  }
+
+  pause(caller: Caller, runId: string): void {
+    const run = this.requireRun(caller, runId);
+    if (run.state === 'executing' || run.state === 'reviewing') {
+      this.transitionRun(run, 'paused');
+    }
+  }
+
+  resume(caller: Caller, runId: string): void {
+    const run = this.requireRun(caller, runId);
+    if (run.state === 'paused') this.transitionRun(run, 'executing');
+  }
+
+  steer(caller: Caller, runId: string, guidance: string): void {
+    const run = this.requireRun(caller, runId);
+    withCrewRun(run.id).info({ guidance }, 'operator guidance injected');
+  }
+
+  getRunDetail(
+    caller: Caller,
+    runId: string,
+  ): { run: CrewRun; members: CrewMember[]; tasks: Task[] } {
+    const run = this.requireRun(caller, runId);
+    return {
+      run,
+      members: this.store.listCrewMembers(run.id),
+      tasks: this.store.listTasks(run.id),
+    };
+  }
+
+  /** Mark crew members still 'spawning' past the join timeout as dead (FR-018). */
+  checkSpawnTimeouts(caller: Caller, runId: string): { deadMembers: string[] } {
+    const run = this.requireRun(caller, runId);
+    const nowMs = this.clock.now().getTime();
+    const deadMembers: string[] = [];
+    for (const member of this.store.listCrewMembers(run.id)) {
+      if (member.state !== 'spawning') continue;
+      const age = nowMs - new Date(member.createdAt).getTime();
+      if (age > this.config.spawnJoinTimeoutMs) {
+        this.store.updateCrewMember({ ...member, state: 'dead' });
+        deadMembers.push(member.id);
+        withCrewRun(run.id).warn(
+          { memberId: member.id, role: member.role },
+          'crew member failed to join within spawn timeout; degrading run',
+        );
+      }
+    }
+    if (deadMembers.length > 0 && run.state === 'planning') {
+      this.transitionRun(run, 'failed', { reason: 'planner failed to join' });
+    }
+    return { deadMembers };
+  }
+
+  /** Reaper hook: a dead actor's claimed task is re-queued so work is never stuck. */
+  handleActorDead(actorId: string, tenantId: string): void {
+    const member = this.store.getCrewMember(tenantId, actorId);
+    if (!member) return;
+    this.store.updateCrewMember({ ...member, state: 'dead' });
+    const now = this.clock.now().toISOString();
+    for (const task of this.store.listTasks(member.crewRunId)) {
+      if (task.state === 'claimed' && task.claimedBy === actorId) {
+        this.store.updateTask({ ...task, state: 'ready', claimedBy: null, updatedAt: now });
+        withCrewRun(member.crewRunId).info(
+          { taskId: task.id, deadWorker: actorId },
+          're-queued dead worker task',
+        );
+      }
+    }
+  }
+
+  // ---- internals ----
+
+  private requireRun(caller: Caller, runId: string): CrewRun {
+    const run = this.store.getCrewRun(caller.tenantId, runId);
+    if (!run) throw new PostboxError('NOT_FOUND', `unknown crew run: ${runId}`);
+    return run;
+  }
+
+  private transitionRun(
+    run: CrewRun,
+    state: CrewRun['state'],
+    summary?: Record<string, unknown>,
+  ): void {
+    this.store.updateCrewRun({
+      ...run,
+      state,
+      summary: summary ?? run.summary,
+      updatedAt: this.clock.now().toISOString(),
+    });
+  }
+
+  private recomputeReady(runId: string, now: string): void {
+    const tasks = this.store.listTasks(runId);
+    const nowReady = new Set(readyTaskIds(tasks));
+    for (const task of tasks) {
+      if (nowReady.has(task.id)) {
+        this.store.updateTask({ ...task, state: 'ready', updatedAt: now });
+      }
+    }
+  }
+
+  private maybeCompleteRun(run: CrewRun): void {
+    const tasks = this.store.listTasks(run.id);
+    // Runnable = still startable or in flight, or finished-but-not-yet-reviewed.
+    const runnable = tasks.filter(
+      (t) =>
+        t.state === 'ready' ||
+        t.state === 'claimed' ||
+        (t.state === 'completed' && !this.isShipped(t)),
+    );
+    if (runnable.length > 0) return;
+    const summary = {
+      shipped: tasks.filter((t) => t.state === 'completed').length,
+      needsHuman: tasks.filter((t) => t.state === 'needs_human').length,
+      failed: tasks.filter((t) => t.state === 'failed').length,
+      blocked: tasks.filter((t) => t.state === 'blocked').length,
+      reviews: tasks.reduce((n, t) => n + this.store.listReviewsForTask(t.id).length, 0),
+    };
+    this.transitionRun(run, 'done', summary);
+    withCrewRun(run.id).info(summary, 'crew run complete');
+  }
+
+  private isShipped(task: Task): boolean {
+    return this.store.listReviewsForTask(task.id).some((r) => r.decision === 'SHIP');
+  }
+
+  private activateMember(caller: Caller): void {
+    const member = this.store.getCrewMember(caller.tenantId, caller.actorId);
+    if (member && member.state === 'spawning') {
+      this.store.updateCrewMember({
+        ...member,
+        state: 'active',
+        lastHeartbeatAt: this.clock.now().toISOString(),
+      });
+    }
+  }
+
+  private async spawnMember(run: CrewRun, role: CrewRole, model?: string): Promise<CrewMember> {
+    const now = this.clock.now().toISOString();
+    const memberActorId = newId();
+    const actor: Actor = {
+      id: memberActorId,
+      tenantId: run.tenantId,
+      displayName: `${role}:${run.id}`,
+      kind: 'agent',
+      createdAt: now,
+    };
+    this.store.insertActor(actor);
+    const member: CrewMember = {
+      id: memberActorId,
+      tenantId: run.tenantId,
+      crewRunId: run.id,
+      role,
+      bbThreadId: null,
+      state: 'spawning',
+      lastHeartbeatAt: null,
+      currentActivity: null,
+      createdAt: now,
+    };
+    this.store.insertCrewMember(member);
+    const result = await this.spawner.spawn({
+      crewRunId: run.id,
+      tenantId: run.tenantId,
+      role,
+      memberActorId,
+      brief: run.brief,
+      workingContext: run.workingContext,
+      model,
+    });
+    const withThread: CrewMember = { ...member, bbThreadId: result.bbThreadId };
+    this.store.updateCrewMember(withThread);
+    return withThread;
+  }
+}

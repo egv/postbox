@@ -61,6 +61,72 @@ export interface Delivery {
 
 export type ReservationState = 'held' | 'released';
 
+export type CrewRunState =
+  'planning' | 'executing' | 'reviewing' | 'paused' | 'done' | 'stopped' | 'failed';
+export type CrewRole = 'planner' | 'worker' | 'reviewer';
+export type CrewMemberState = 'spawning' | 'active' | 'dead' | 'finished';
+
+export interface CrewRunConfig {
+  mode: 'autonomous' | 'single_wave';
+  workerConcurrency: number;
+  reviewIterationCap: number;
+  models: { planner?: string; worker?: string; reviewer?: string };
+}
+
+export interface CrewWorkingContext {
+  repoPath: string;
+  baseBranch?: string;
+  isolation: 'shared' | 'worktree';
+}
+
+export interface CrewRun {
+  id: string;
+  tenantId: string;
+  brief: string;
+  workingContext: CrewWorkingContext;
+  config: CrewRunConfig;
+  state: CrewRunState;
+  summary: Record<string, unknown> | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CrewMember {
+  id: string;
+  tenantId: string;
+  crewRunId: string;
+  role: CrewRole;
+  bbThreadId: string | null;
+  state: CrewMemberState;
+  lastHeartbeatAt: string | null;
+  currentActivity: string | null;
+  createdAt: string;
+}
+
+export interface Task {
+  id: string;
+  tenantId: string;
+  crewRunId: string;
+  description: string;
+  dependsOn: string[];
+  state: 'blocked' | 'ready' | 'claimed' | 'in_progress' | 'completed' | 'failed' | 'needs_human';
+  claimedBy: string | null;
+  attempt: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Review {
+  id: string;
+  tenantId: string;
+  crewRunId: string;
+  taskId: string;
+  attempt: number;
+  decision: 'SHIP' | 'NEEDS_WORK' | 'MAJOR_RETHINK';
+  feedback: string;
+  createdAt: string;
+}
+
 export interface Presence {
   actorId: string;
   tenantId: string;

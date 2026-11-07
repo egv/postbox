@@ -8,6 +8,7 @@ import { buildServices, type Services } from '../../src/services/container';
 import { buildApp } from '../../src/http/app';
 import type { AuthContext } from '../../src/http/auth';
 import { createMcpServer } from '../../src/mcp/server';
+import { FakeSpawner } from '../../src/services/spawner';
 
 /**
  * Parity harness: one shared services/store instance with both an HTTP app and
@@ -27,7 +28,7 @@ export async function makeParityHarness(overrides: Partial<Config> = {}): Promis
   const config: Config = { ...loadConfig({ AUTH_MODE: 'local' }), ...overrides };
   const clock = new FakeClock();
   const store = new MemoryStore();
-  const services = buildServices(config, store, clock);
+  const services = buildServices(config, store, clock, new FakeSpawner());
   const app = buildApp(services);
   await app.ready();
 

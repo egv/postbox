@@ -9,10 +9,11 @@ import type { AuthContext } from '../http/auth';
 import type { Services } from '../services/container';
 import { messagingTools } from './tools/messaging';
 import { coordinationTools } from './tools/coordination';
+import { crewTools } from './tools/crew';
 import type { ToolDef } from './tools/registry';
 
 /** The full MCP tool set. Grows per user story. */
-export const allTools: ToolDef[] = [...messagingTools, ...coordinationTools];
+export const allTools: ToolDef[] = [...messagingTools, ...coordinationTools, ...crewTools];
 
 /**
  * Build an MCP server bound to a caller context (the agent it serves). Each tool

@@ -1,0 +1,113 @@
+import type { FastifyInstance } from 'fastify';
+import {
+  GuidanceSchema,
+  OutcomeSchema,
+  PlanSubmissionSchema,
+  ReviewSubmissionSchema,
+  StartCrewRunSchema,
+  type OutcomeInput,
+  type PlanSubmissionInput,
+  type ReviewSubmissionInput,
+  type StartCrewRunInput,
+} from '../../contracts/crew';
+import type { Services } from '../../services/container';
+import { crewRunView } from '../../services/crew';
+import { requireCaller, resolveAuth } from '../auth';
+
+export function registerCrewRoutes(app: FastifyInstance, services: Services): void {
+  app.post<{ Body: StartCrewRunInput }>(
+    '/crew/runs',
+    { schema: { body: StartCrewRunSchema } },
+    async (request, reply) => {
+      const caller = requireCaller(resolveAuth(services, request));
+      const run = await services.crew.start(caller, request.body);
+      void reply.status(201).send({ id: run.id, state: run.state, createdAt: run.createdAt });
+    },
+  );
+
+  app.get<{ Params: { id: string } }>('/crew/runs/:id', (request, reply) => {
+    const caller = requireCaller(resolveAuth(services, request));
+    void reply.status(200).send(crewRunView(services.crew.getRunDetail(caller, request.params.id)));
+  });
+
+  app.post<{ Params: { id: string } }>('/crew/runs/:id/cancel', (request, reply) => {
+    const caller = requireCaller(resolveAuth(services, request));
+    services.crew.cancel(caller, request.params.id);
+    void reply.status(202).send({ ok: true });
+  });
+
+  app.post<{ Params: { id: string } }>('/crew/runs/:id/pause', (request, reply) => {
+    const caller = requireCaller(resolveAuth(services, request));
+    services.crew.pause(caller, request.params.id);
+    void reply.status(202).send({ ok: true });
+  });
+
+  app.post<{ Params: { id: string } }>('/crew/runs/:id/resume', (request, reply) => {
+    const caller = requireCaller(resolveAuth(services, request));
+    services.crew.resume(caller, request.params.id);
+    void reply.status(202).send({ ok: true });
+  });
+
+  app.post<{ Params: { id: string }; Body: { guidance: string } }>(
+    '/crew/runs/:id/guidance',
+    { schema: { body: GuidanceSchema } },
+    (request, reply) => {
+      const caller = requireCaller(resolveAuth(services, request));
+      services.crew.steer(caller, request.params.id, request.body.guidance);
+      void reply.status(202).send({ ok: true });
+    },
+  );
+
+  app.put<{ Params: { id: string }; Body: PlanSubmissionInput }>(
+    '/crew/runs/:id/plan',
+    { schema: { body: PlanSubmissionSchema } },
+    async (request, reply) => {
+      const caller = requireCaller(resolveAuth(services, request));
+      await services.crew.submitPlan(caller, request.params.id, request.body.tasks);
+      void reply.status(200).send({ ok: true });
+    },
+  );
+
+  app.post<{ Params: { id: string } }>('/crew/runs/:id/tasks/claim', (request, reply) => {
+    const caller = requireCaller(resolveAuth(services, request));
+    const task = services.crew.claimTask(caller, request.params.id);
+    if (!task) {
+      void reply.status(204).send();
+      return;
+    }
+    void reply
+      .status(200)
+      .send({ id: task.id, description: task.description, attempt: task.attempt });
+  });
+
+  app.post<{ Params: { id: string; taskId: string }; Body: OutcomeInput }>(
+    '/crew/runs/:id/tasks/:taskId/outcome',
+    { schema: { body: OutcomeSchema } },
+    (request, reply) => {
+      const caller = requireCaller(resolveAuth(services, request));
+      services.crew.reportOutcome(
+        caller,
+        request.params.id,
+        request.params.taskId,
+        request.body.outcome,
+      );
+      void reply.status(200).send({ ok: true });
+    },
+  );
+
+  app.post<{ Params: { id: string; taskId: string }; Body: ReviewSubmissionInput }>(
+    '/crew/runs/:id/tasks/:taskId/reviews',
+    { schema: { body: ReviewSubmissionSchema } },
+    (request, reply) => {
+      const caller = requireCaller(resolveAuth(services, request));
+      const task = services.crew.submitReview(
+        caller,
+        request.params.id,
+        request.params.taskId,
+        request.body.decision,
+        request.body.feedback,
+      );
+      void reply.status(200).send({ id: task.id, state: task.state, attempt: task.attempt });
+    },
+  );
+}

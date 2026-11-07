@@ -3,11 +3,15 @@ import type { Database as DB } from 'better-sqlite3';
 import type {
   Actor,
   Credential,
+  CrewMember,
+  CrewRun,
   Delivery,
   DeliveryState,
   Message,
   Presence,
   Reservation,
+  Review,
+  Task,
   Tenant,
 } from '../../domain/types';
 import type { InboxEntry, Store } from '../store';
@@ -108,6 +112,110 @@ function toReservation(r: ReservationRow): Reservation {
     state: r.state as Reservation['state'],
     createdAt: r.created_at,
     releasedAt: r.released_at,
+  };
+}
+
+interface CrewRunRow {
+  id: string;
+  tenant_id: string;
+  brief: string;
+  working_context: string;
+  config: string;
+  state: string;
+  summary: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+function toCrewRun(r: CrewRunRow): CrewRun {
+  return {
+    id: r.id,
+    tenantId: r.tenant_id,
+    brief: r.brief,
+    workingContext: JSON.parse(r.working_context) as CrewRun['workingContext'],
+    config: JSON.parse(r.config) as CrewRun['config'],
+    state: r.state as CrewRun['state'],
+    summary: r.summary === null ? null : (JSON.parse(r.summary) as Record<string, unknown>),
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+interface CrewMemberRow {
+  id: string;
+  tenant_id: string;
+  crew_run_id: string;
+  role: string;
+  bb_thread_id: string | null;
+  state: string;
+  last_heartbeat_at: string | null;
+  current_activity: string | null;
+  created_at: string;
+}
+
+function toCrewMember(r: CrewMemberRow): CrewMember {
+  return {
+    id: r.id,
+    tenantId: r.tenant_id,
+    crewRunId: r.crew_run_id,
+    role: r.role as CrewMember['role'],
+    bbThreadId: r.bb_thread_id,
+    state: r.state as CrewMember['state'],
+    lastHeartbeatAt: r.last_heartbeat_at,
+    currentActivity: r.current_activity,
+    createdAt: r.created_at,
+  };
+}
+
+interface TaskRow {
+  id: string;
+  tenant_id: string;
+  crew_run_id: string;
+  description: string;
+  depends_on: string;
+  state: string;
+  claimed_by: string | null;
+  attempt: number;
+  created_at: string;
+  updated_at: string;
+}
+
+function toTask(r: TaskRow): Task {
+  return {
+    id: r.id,
+    tenantId: r.tenant_id,
+    crewRunId: r.crew_run_id,
+    description: r.description,
+    dependsOn: JSON.parse(r.depends_on) as string[],
+    state: r.state as Task['state'],
+    claimedBy: r.claimed_by,
+    attempt: r.attempt,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+interface ReviewRow {
+  id: string;
+  tenant_id: string;
+  crew_run_id: string;
+  task_id: string;
+  attempt: number;
+  decision: string;
+  feedback: string;
+  created_at: string;
+}
+
+function toReview(r: ReviewRow): Review {
+  return {
+    id: r.id,
+    tenantId: r.tenant_id,
+    crewRunId: r.crew_run_id,
+    taskId: r.task_id,
+    attempt: r.attempt,
+    decision: r.decision as Review['decision'],
+    feedback: r.feedback,
+    createdAt: r.created_at,
   };
 }
 
@@ -360,6 +468,161 @@ export class SqliteStore implements Store {
       )
       .run(releasedAt, holderActorId);
     return rows.map((r) => r.path);
+  }
+
+  insertCrewRun(run: CrewRun): void {
+    this.db
+      .prepare(
+        `INSERT INTO crew_run (id, tenant_id, brief, working_context, config, state, summary, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        run.id,
+        run.tenantId,
+        run.brief,
+        JSON.stringify(run.workingContext),
+        JSON.stringify(run.config),
+        run.state,
+        run.summary === null ? null : JSON.stringify(run.summary),
+        run.createdAt,
+        run.updatedAt,
+      );
+  }
+  getCrewRun(tenantId: string, id: string): CrewRun | undefined {
+    const r = this.db
+      .prepare('SELECT * FROM crew_run WHERE tenant_id = ? AND id = ?')
+      .get(tenantId, id) as CrewRunRow | undefined;
+    return r ? toCrewRun(r) : undefined;
+  }
+  updateCrewRun(run: CrewRun): void {
+    this.db
+      .prepare(
+        `UPDATE crew_run SET brief = ?, working_context = ?, config = ?, state = ?, summary = ?, updated_at = ? WHERE id = ?`,
+      )
+      .run(
+        run.brief,
+        JSON.stringify(run.workingContext),
+        JSON.stringify(run.config),
+        run.state,
+        run.summary === null ? null : JSON.stringify(run.summary),
+        run.updatedAt,
+        run.id,
+      );
+  }
+
+  insertCrewMember(m: CrewMember): void {
+    this.db
+      .prepare(
+        `INSERT INTO crew_member (id, tenant_id, crew_run_id, role, bb_thread_id, state, last_heartbeat_at, current_activity, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        m.id,
+        m.tenantId,
+        m.crewRunId,
+        m.role,
+        m.bbThreadId,
+        m.state,
+        m.lastHeartbeatAt,
+        m.currentActivity,
+        m.createdAt,
+      );
+  }
+  getCrewMember(tenantId: string, id: string): CrewMember | undefined {
+    const r = this.db
+      .prepare('SELECT * FROM crew_member WHERE tenant_id = ? AND id = ?')
+      .get(tenantId, id) as CrewMemberRow | undefined;
+    return r ? toCrewMember(r) : undefined;
+  }
+  listCrewMembers(crewRunId: string): CrewMember[] {
+    const rows = this.db
+      .prepare('SELECT * FROM crew_member WHERE crew_run_id = ?')
+      .all(crewRunId) as CrewMemberRow[];
+    return rows.map(toCrewMember);
+  }
+  updateCrewMember(m: CrewMember): void {
+    this.db
+      .prepare(
+        `UPDATE crew_member SET role = ?, bb_thread_id = ?, state = ?, last_heartbeat_at = ?, current_activity = ? WHERE id = ?`,
+      )
+      .run(m.role, m.bbThreadId, m.state, m.lastHeartbeatAt, m.currentActivity, m.id);
+  }
+
+  insertTask(t: Task): void {
+    this.db
+      .prepare(
+        `INSERT INTO task (id, tenant_id, crew_run_id, description, depends_on, state, claimed_by, attempt, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        t.id,
+        t.tenantId,
+        t.crewRunId,
+        t.description,
+        JSON.stringify(t.dependsOn),
+        t.state,
+        t.claimedBy,
+        t.attempt,
+        t.createdAt,
+        t.updatedAt,
+      );
+  }
+  getTask(tenantId: string, id: string): Task | undefined {
+    const r = this.db
+      .prepare('SELECT * FROM task WHERE tenant_id = ? AND id = ?')
+      .get(tenantId, id) as TaskRow | undefined;
+    return r ? toTask(r) : undefined;
+  }
+  listTasks(crewRunId: string): Task[] {
+    const rows = this.db
+      .prepare('SELECT * FROM task WHERE crew_run_id = ? ORDER BY id ASC')
+      .all(crewRunId) as TaskRow[];
+    return rows.map(toTask);
+  }
+  updateTask(t: Task): void {
+    this.db
+      .prepare(
+        `UPDATE task SET description = ?, depends_on = ?, state = ?, claimed_by = ?, attempt = ?, updated_at = ? WHERE id = ?`,
+      )
+      .run(
+        t.description,
+        JSON.stringify(t.dependsOn),
+        t.state,
+        t.claimedBy,
+        t.attempt,
+        t.updatedAt,
+        t.id,
+      );
+  }
+  claimOneReadyTask(crewRunId: string, workerActorId: string, now: string): Task | undefined {
+    const claim = this.db.transaction((): Task | undefined => {
+      const row = this.db
+        .prepare(
+          "SELECT * FROM task WHERE crew_run_id = ? AND state = 'ready' ORDER BY id ASC LIMIT 1",
+        )
+        .get(crewRunId) as TaskRow | undefined;
+      if (!row) return undefined;
+      this.db
+        .prepare("UPDATE task SET state = 'claimed', claimed_by = ?, updated_at = ? WHERE id = ?")
+        .run(workerActorId, now, row.id);
+      return toTask({ ...row, state: 'claimed', claimed_by: workerActorId, updated_at: now });
+    });
+    return claim();
+  }
+
+  insertReview(r: Review): void {
+    this.db
+      .prepare(
+        `INSERT INTO review (id, tenant_id, crew_run_id, task_id, attempt, decision, feedback, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(r.id, r.tenantId, r.crewRunId, r.taskId, r.attempt, r.decision, r.feedback, r.createdAt);
+  }
+  listReviewsForTask(taskId: string): Review[] {
+    const rows = this.db
+      .prepare('SELECT * FROM review WHERE task_id = ? ORDER BY created_at ASC')
+      .all(taskId) as ReviewRow[];
+    return rows.map(toReview);
   }
 
   close(): void {
