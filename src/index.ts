@@ -33,9 +33,16 @@ async function main(): Promise<void> {
   services.reaper.start(config.heartbeatIntervalMs);
   services.retention.start(Math.max(config.retentionMs, 60_000));
 
+  // Guard: unauthenticated (local) mode may only be exposed on loopback.
+  if (config.authMode === 'local' && config.host !== '127.0.0.1' && config.host !== '::1') {
+    throw new Error('local auth mode may only listen on loopback; set AUTH_MODE=multi to expose');
+  }
   const app = buildApp(services);
-  await app.listen({ port: config.port, host: '0.0.0.0' });
-  logger.info({ port: config.port, authMode: config.authMode }, 'postbox HTTP listening');
+  await app.listen({ port: config.port, host: config.host });
+  logger.info(
+    { port: config.port, host: config.host, authMode: config.authMode },
+    'postbox HTTP listening',
+  );
 
   // Serve MCP over stdio when attached to a pipe (e.g. launched by bb/Claude),
   // bound to the actor named in POSTBOX_ACTOR (default tenant in local mode).

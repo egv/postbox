@@ -4,6 +4,8 @@ export interface Config {
   dbPath: string;
   authMode: AuthMode;
   port: number;
+  /** Bind address. In local (unauthenticated) mode this is forced to loopback. */
+  host: string;
   /** Max seconds a long-poll inbox fetch may block (FR-010). */
   maxLongPollSeconds: number;
   /** Max accepted message body size in bytes (FR-009). */
@@ -32,6 +34,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     dbPath: env.POSTBOX_DB ?? ':memory:',
     authMode,
     port: intFromEnv(env.PORT, 7000),
+    // Local mode is unauthenticated, so it MUST stay on loopback; multi mode may
+    // bind elsewhere (default all interfaces) since every request is credentialed.
+    host: authMode === 'local' ? '127.0.0.1' : (env.HOST ?? '0.0.0.0'),
     maxLongPollSeconds: intFromEnv(env.MAX_LONGPOLL_SECONDS, 60),
     maxBodyBytes: intFromEnv(env.MAX_BODY_BYTES, 256 * 1024),
     heartbeatIntervalMs: intFromEnv(env.HEARTBEAT_INTERVAL_MS, 5000),
