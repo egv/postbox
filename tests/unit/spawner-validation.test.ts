@@ -30,4 +30,10 @@ describe('spawner input validation (CLI option-injection + path allowlist)', () 
     // Prefix-boundary: /srv/reposX must not pass as inside /srv/repos.
     expect(() => canonicalizeRepoPath('/srv/reposX/a', roots)).toThrowError(PostboxError);
   });
+
+  it('fails closed when an allowlist is required but none is configured', () => {
+    expect(() => canonicalizeRepoPath('/tmp/repo', [], true)).toThrowError(PostboxError);
+    // Not required → permitted (local mode, operator-trusted).
+    expect(canonicalizeRepoPath('/tmp/repo', [], false)).toBe('/tmp/repo');
+  });
 });

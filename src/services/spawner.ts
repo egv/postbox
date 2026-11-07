@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import { delimiter, isAbsolute, resolve, sep } from 'node:path';
 import type { CrewRole, CrewWorkingContext } from '../domain/types';
 import { PostboxError } from '../domain/errors';
@@ -33,17 +34,26 @@ export interface Spawner {
 export class BbCliSpawner implements Spawner {
   private readonly repoRoots: string[];
 
+  private readonly requireAllowlist: boolean;
+
   constructor(
     private readonly bbBin: string = process.env.BB_CLI ?? 'bb',
     private readonly postboxUrl: string = process.env.POSTBOX_URL ?? 'http://localhost:7000',
     repoRoots: string[] = parseRepoRoots(process.env.POSTBOX_REPO_ROOTS),
+    // In multi-tenant mode an allowlist is mandatory (fail closed if absent).
+    requireAllowlist: boolean = process.env.AUTH_MODE === 'multi',
   ) {
     this.repoRoots = repoRoots;
+    this.requireAllowlist = requireAllowlist;
   }
 
   spawn(request: SpawnRequest): Promise<SpawnResult> {
     const goal = buildRolePrompt(request);
-    const repoPath = canonicalizeRepoPath(request.workingContext.repoPath, this.repoRoots);
+    const repoPath = canonicalizeRepoPath(
+      request.workingContext.repoPath,
+      this.repoRoots,
+      this.requireAllowlist,
+    );
     // Isolation: shared → run in the repo as an unmanaged workspace; worktree →
     // a fresh git worktree environment off the base branch (research D9).
     // baseBranch/model are caller-influenced, so validate them as safe,
@@ -130,27 +140,46 @@ export function parseRepoRoots(value: string | undefined): string[] {
     .map((p) => resolve(p));
 }
 
+/** Resolve symlinks when the path exists; fall back to the lexical path
+ *  (e.g. not-yet-created dirs) so validation still runs. */
+function realOrResolved(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
 /**
  * Canonicalize an operator-supplied repo path before using it as a child cwd /
- * `--environment`. Rejects null bytes and relative paths, and — when a
- * base-directory allowlist is configured (POSTBOX_REPO_ROOTS) — requires the
- * resolved path to live within one of the approved roots.
+ * `--environment`. Rejects null bytes and relative paths. When `requireAllowlist`
+ * is set (multi-tenant mode) an allowlist MUST be configured — absence fails
+ * closed. When roots are configured, the path (with symlinks resolved on both
+ * sides, to defeat symlink escapes) MUST live within an approved root.
  */
-export function canonicalizeRepoPath(repoPath: string, repoRoots: string[] = []): string {
+export function canonicalizeRepoPath(
+  repoPath: string,
+  repoRoots: string[] = [],
+  requireAllowlist = false,
+): string {
   if (repoPath.includes('\0')) {
     throw new PostboxError('INVALID_BODY', 'repoPath contains a null byte');
   }
   if (!isAbsolute(repoPath)) {
     throw new PostboxError('INVALID_BODY', 'repoPath must be an absolute path');
   }
-  const resolved = resolve(repoPath);
+  if (requireAllowlist && repoRoots.length === 0) {
+    throw new PostboxError('FORBIDDEN', 'POSTBOX_REPO_ROOTS must be configured');
+  }
+  const real = realOrResolved(resolve(repoPath));
   if (repoRoots.length > 0) {
-    const allowed = repoRoots.some((root) => resolved === root || resolved.startsWith(root + sep));
+    const realRoots = repoRoots.map(realOrResolved);
+    const allowed = realRoots.some((root) => real === root || real.startsWith(root + sep));
     if (!allowed) {
       throw new PostboxError('FORBIDDEN', 'repoPath is outside the allowed roots');
     }
   }
-  return resolved;
+  return real;
 }
 
 /** A git ref: letters/digits/._/- only, no leading '-' (cannot be read as a flag). */
