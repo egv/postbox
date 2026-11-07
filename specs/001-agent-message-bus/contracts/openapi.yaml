@@ -171,6 +171,20 @@ paths:
       parameters: [ { name: id, in: path, required: true, schema: { type: string } } ]
       requestBody: { required: true, content: { application/json: { schema: { type: object, required: [guidance], properties: { guidance: { type: string } } } } } }
       responses: { '202': { description: Accepted } }
+  /crew/runs/{id}/pause:
+    post:
+      tags: [crew]
+      operationId: pauseCrewRun
+      summary: Pause dispatch — stop starting new waves/workers; in-flight tasks continue.
+      parameters: [ { name: id, in: path, required: true, schema: { type: string } } ]
+      responses: { '202': { description: Pausing } }
+  /crew/runs/{id}/resume:
+    post:
+      tags: [crew]
+      operationId: resumeCrewRun
+      summary: Resume a paused run; wave dispatch continues.
+      parameters: [ { name: id, in: path, required: true, schema: { type: string } } ]
+      responses: { '202': { description: Resuming } }
 
   # Crew-internal operations (used by spawned members; same auth model)
   /crew/runs/{id}/plan:
@@ -318,7 +332,7 @@ components:
     CrewRun:
       type: object
       required: [id, state, createdAt]
-      properties: { id: { type: string }, state: { type: string, enum: [planning, executing, reviewing, done, stopped, failed] }, createdAt: { type: string, format: date-time } }
+      properties: { id: { type: string }, state: { type: string, enum: [planning, executing, reviewing, paused, done, stopped, failed] }, createdAt: { type: string, format: date-time } }
     CrewRunDetail:
       allOf:
         - $ref: '#/components/schemas/CrewRun'

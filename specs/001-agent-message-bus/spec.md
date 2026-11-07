@@ -384,8 +384,10 @@ with missing/invalid credentials are rejected.
   run summary (shipped, stuck/needs-human, reviews performed).
 - **FR-024**: System MUST let an operator observe a crew run's live state (task
   graph with per-task status, active workers, review decisions) and MUST let an
-  operator pause, cancel, or inject guidance; cancellation stops new work and
-  brings in-flight agents to a safe stop with claims released.
+  operator pause, cancel, or inject guidance; pause stops dispatching new
+  waves/workers while in-flight tasks continue, and resume continues dispatch;
+  cancellation stops new work and brings in-flight agents to a safe stop with
+  claims released.
 - **FR-025**: System MUST detect a crew member that stops heartbeating and make
   its in-flight work safe: release its file reservations and re-queue its claimed
   task (bounded retries); a task failing its dependencies permanently halts its

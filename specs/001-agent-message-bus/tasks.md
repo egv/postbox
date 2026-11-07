@@ -42,7 +42,7 @@ description: "Task list for Postbox — Agent Message Bus & Crew Orchestrator"
 - [ ] T005 [P] Implement ULID generation in `src/domain/ids.ts` (sortable ids for messages/deliveries/crew/tasks + correlation ids, per research D5)
 - [ ] T006 [P] Define typed error codes + `Error` envelope `{code,message,correlationId}` in `src/domain/errors.ts`; codes exactly: `UNKNOWN_RECIPIENT, INVALID_BODY, FORBIDDEN, UNAUTHENTICATED, RESERVATION_CONFLICT, INVALID_PLAN, NOT_FOUND, CONFLICT`
 - [ ] T007 [P] Implement pino logger + `correlationId` propagation helper in `src/obs/logger.ts`
-- [ ] T008 [P] Implement config loader in `src/config/config.ts`: `POSTBOX_DB`, `AUTH_MODE` (`local`|`multi`, default `local`), HTTP port (default 7000), max long-poll `wait` (≤60s), message body size limit, heartbeat interval + missed-beat threshold, retention policy, per-role model defaults
+- [ ] T008 [P] Implement config loader in `src/config/config.ts`: `POSTBOX_DB`, `AUTH_MODE` (`local`|`multi`, default `local`), HTTP port (default 7000), max long-poll `wait` (≤60s), message body size limit, heartbeat interval + missed-beat threshold, spawn-join timeout (FR-018), retention policy, per-role model defaults
 - [ ] T009 Define base TypeBox schemas in `src/contracts/common.ts` (id types, tenant/actor refs, the `Error` envelope) — the single schema source consumed by HTTP, MCP, and OpenAPI (Principle I)
 - [ ] T010 Define the `Store` interface in `src/store/store.ts` covering every entity in data-model.md (tenant, actor, credential, message, delivery, topic, subscription, crew_run, crew_member, task, review, presence, reservation)
 - [ ] T011 [P] Write the Store contract test in `tests/integration/store.contract.test.ts` (one suite exercised against BOTH store impls) — MUST FAIL before T012/T013
@@ -121,8 +121,8 @@ description: "Task list for Postbox — Agent Message Bus & Crew Orchestrator"
 - [ ] T039 [P] [US1] Unit test in `tests/unit/taskgraph.test.ts`: DAG validation rejects cycles + dangling deps (`INVALID_PLAN`); ready/wave computation unblocks a task only when all deps are `completed` (FR-019, FR-020)
 - [ ] T040 [P] [US1] Unit test in `tests/unit/review.test.ts`: SHIP terminates; NEEDS_WORK/MAJOR_RETHINK re-queue with `attempt+1` until `reviewIterationCap`, then `needs_human` (FR-022, SC-003)
 - [ ] T041 [P] [US1] Contract test for the crew endpoints/tools (start/status/cancel/steer, plan, claim, outcome, review) via the parity harness in `tests/contract/crew.contract.test.ts`
-- [ ] T042 [P] [US1] Integration e2e in `tests/integration/crew.e2e.test.ts` using `FakeSpawner`: full plan→waves→review→done; assert concurrency never exceeds `workerConcurrency` (SC-002) and no task starts before its deps complete
-- [ ] T043 [P] [US1] Integration test in `tests/integration/crew.recovery.test.ts`: cancel brings in-flight members to a safe stop with 0 held reservations + 0 claimed tasks (SC-010); a worker that stops heartbeating has its task re-queued (FR-025)
+- [ ] T042 [P] [US1] Integration e2e in `tests/integration/crew.e2e.test.ts` using `FakeSpawner`: full plan→waves→review→done; assert concurrency never exceeds `workerConcurrency` (SC-002) and no task starts before its deps complete; and a `single_wave` run executes exactly one wave then stops with a summary (FR-023)
+- [ ] T043 [P] [US1] Integration test in `tests/integration/crew.recovery.test.ts`: cancel brings in-flight members to a safe stop with 0 held reservations + 0 claimed tasks (SC-010); a worker that stops heartbeating has its task re-queued (FR-025); a crew member that never joins within the spawn-join timeout is reported and the run degrades rather than hanging (FR-018); pause halts new-wave dispatch while in-flight tasks finish and resume continues dispatch (FR-024)
 
 ### Implementation for User Story 1
 
@@ -131,9 +131,9 @@ description: "Task list for Postbox — Agent Message Bus & Crew Orchestrator"
 - [ ] T046 [US1] Implement crew persistence in the Store (`crew_run`, `crew_member`, `task`, `review`) with exact state enums from data-model.md; implement **atomic task claim** as a conditional UPDATE `state='ready'→'claimed'` (FR-021)
 - [ ] T047 [P] [US1] Define crew TypeBox schemas in `src/contracts/crew.ts` (`StartCrewRun`, `CrewRun`, `CrewRunDetail`, `CrewMember`, `PlanSubmission`, `Task`, `ReviewSubmission`) matching `contracts/openapi.yaml`
 - [ ] T048 [US1] Implement the `Spawner` interface + `FakeSpawner` (records spawns; lets tests drive fake agents over the real bus) + `BbCliSpawner` (shells out to the bb CLI via `node:child_process`, captures `bb_thread_id`) in `src/services/spawner.ts` (research D8; pin exact bb subcommand against `bb guide` here)
-- [ ] T049 [US1] Implement the crew orchestrator in `src/services/crew.ts`: start run → spawn planner → accept+validate plan (`INVALID_PLAN` on bad DAG, run→`failed`) → `executing` waves (spawn/assign workers up to `workerConcurrency`, honor `shared` vs opt-in `worktree` isolation) → reviewer loop → `done`/`stopped`/`failed` with a summary; wire the T036 reaper to re-queue a dead worker's claimed task (bounded by `attempt`); log lifecycle plan→wave→review→done (FR-015–025, FR-034)
-- [ ] T050 [US1] Implement crew HTTP routes in `src/http/routes/crew.ts`: `POST /crew/runs`, `GET /crew/runs/{id}`, `POST /crew/runs/{id}/cancel`, `POST /crew/runs/{id}/guidance`, `PUT /crew/runs/{id}/plan`, `POST /crew/runs/{id}/tasks/claim`, `POST /crew/runs/{id}/tasks/{taskId}/outcome`, `POST /crew/runs/{id}/tasks/{taskId}/reviews`
-- [ ] T051 [US1] Register MCP tools `postbox_crew_start/status/cancel/steer/submit_plan/claim_task/report_outcome/submit_review` in `src/mcp/tools/crew.ts` delegating to the orchestrator
+- [ ] T049 [US1] Implement the crew orchestrator in `src/services/crew.ts`: start run → spawn planner → (detect a member that fails to start/join within the configured spawn-join timeout → mark it failed, report it, and degrade the run rather than hang, FR-018) → accept+validate plan (`INVALID_PLAN` on bad DAG, run→`failed`) → `executing` waves (spawn/assign workers up to `workerConcurrency`, honor `shared` vs opt-in `worktree` isolation) in both `autonomous` (consecutive waves) and `single_wave` (one wave then stop) modes → reviewer loop → `paused`/`done`/`stopped`/`failed` with a summary; support pause (stop dispatch, in-flight continues) + resume; wire the T036 reaper to re-queue a dead worker's claimed task (bounded by `attempt`); log lifecycle plan→wave→review→done (FR-015–025, FR-034)
+- [ ] T050 [US1] Implement crew HTTP routes in `src/http/routes/crew.ts`: `POST /crew/runs`, `GET /crew/runs/{id}`, `POST /crew/runs/{id}/cancel`, `POST /crew/runs/{id}/guidance`, `POST /crew/runs/{id}/pause`, `POST /crew/runs/{id}/resume`, `PUT /crew/runs/{id}/plan`, `POST /crew/runs/{id}/tasks/claim`, `POST /crew/runs/{id}/tasks/{taskId}/outcome`, `POST /crew/runs/{id}/tasks/{taskId}/reviews`
+- [ ] T051 [US1] Register MCP tools `postbox_crew_start/status/cancel/steer/pause/resume/submit_plan/claim_task/report_outcome/submit_review` in `src/mcp/tools/crew.ts` delegating to the orchestrator
 
 **Checkpoint**: Day-one MVP complete — a brief becomes a planned, parallel-executed, reviewed crew run over HTTP and MCP.
 
@@ -203,13 +203,14 @@ description: "Task list for Postbox — Agent Message Bus & Crew Orchestrator"
 
 ## Phase 9: Polish & Cross-Cutting Concerns
 
-- [ ] T066 [P] Implement the retention reaper in `src/services/retention.ts`: age out `delivery` beyond policy → `aged_out` with a log record; prune/retain crew-run records per policy (FR-024/FR-035), never silent drop
+- [ ] T066 [P] Implement the retention reaper in `src/services/retention.ts`: age out `delivery` beyond policy → `aged_out` with a log record; prune/retain crew-run records per policy (FR-035), never silent drop
 - [ ] T067 Wire the entrypoint `src/index.ts`: load config → open Store → construct services → start HTTP + MCP (stdio) together; graceful shutdown
 - [ ] T068 [P] Add `README.md` run/usage docs and document bb MCP-server registration
 - [ ] T069 Run `quickstart.md` scenarios 1–5 end-to-end against a real sample repo (with real `BbCliSpawner`); fix any gaps
 - [ ] T070 [P] Performance check for SC-011: median direct send-to-available-recipient delivery < 1s with ~10 concurrent agents; record the measurement
 - [ ] T071 Security hardening pass: body-size limits enforced everywhere, token hashing verified, no secrets logged, error envelopes leak no internals
-- [ ] T072 Final gate: `npm run lint && npm run typecheck && npm test` all green (constitution BLOCKING gates)
+- [ ] T073 [P] Observability test in `tests/integration/observability.test.ts`: assert a single message's lifecycle (accepted→matched→delivered→acked) and a crew run's lifecycle (plan→waves→reviews→done) are fully reconstructable from pino logs via correlationId / run id (SC-009, Principle V)
+- [ ] T074 Final gate: `npm run lint && npm run typecheck && npm test` all green (constitution BLOCKING gates)
 
 ---
 

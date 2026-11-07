@@ -45,8 +45,8 @@ One orchestrated effort (FR-015). Fields: `id`, `tenant_id`, `brief` (text),
 `working_context` (JSON: repo path, base branch, `isolation` = `shared` |
 `worktree`), `config` (JSON: per-role model, `worker_concurrency`,
 `review_iteration_cap`, `mode` = `autonomous` | `single_wave`), `state`
-(`planning` | `executing` | `reviewing` | `done` | `stopped` | `failed`),
-`summary` (JSON, nullable), `created_at`, `updated_at`.
+(`planning` | `executing` | `reviewing` | `paused` | `done` | `stopped` |
+`failed`), `summary` (JSON, nullable), `created_at`, `updated_at`.
 
 ### CrewMember
 An actor spawned for a run (FR-016). Fields: `id` (= its actor id), `tenant_id`,
@@ -93,8 +93,10 @@ permanently `failed`/`needs_human` stays `blocked` and is reported (FR-025).
 
 **CrewRun**: `planning` (planner builds + validates graph) → `executing`
 (waves) ↔ `reviewing` → `done` (all tasks terminal-success/needs_human) ·
-`→ stopped` (operator cancel, FR-024) · `→ failed` (planning invalid / unspawnable
-crew). Terminal: `done`, `stopped`, `failed`.
+`executing`/`reviewing` → `paused` (operator pause: new-wave dispatch stops,
+in-flight tasks continue) → `executing` (resume) · `→ stopped` (operator cancel,
+FR-024) · `→ failed` (planning invalid / unspawnable crew). Non-terminal:
+`paused`. Terminal: `done`, `stopped`, `failed`.
 
 **CrewMember**: `spawning → active` (joined + heartbeating) → `finished` (run
 ends) · `active → dead` (reaper after N missed heartbeats → release reservations,
@@ -152,7 +154,7 @@ CREATE TABLE subscription (
 CREATE TABLE crew_run (
   id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, brief TEXT NOT NULL,
   working_context TEXT NOT NULL, config TEXT NOT NULL,
-  state TEXT NOT NULL CHECK (state IN ('planning','executing','reviewing','done','stopped','failed')),
+  state TEXT NOT NULL CHECK (state IN ('planning','executing','reviewing','paused','done','stopped','failed')),
   summary TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 CREATE TABLE crew_member (

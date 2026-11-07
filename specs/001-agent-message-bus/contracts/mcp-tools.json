@@ -98,6 +98,18 @@
       "inputSchema": { "type": "object", "required": ["crewRunId", "guidance"], "properties": { "crewRunId": { "type": "string" }, "guidance": { "type": "string" } } }
     },
     {
+      "name": "postbox_crew_pause",
+      "operationId": "pauseCrewRun",
+      "description": "Pause dispatch; in-flight tasks continue, no new waves start.",
+      "inputSchema": { "type": "object", "required": ["crewRunId"], "properties": { "crewRunId": { "type": "string" } } }
+    },
+    {
+      "name": "postbox_crew_resume",
+      "operationId": "resumeCrewRun",
+      "description": "Resume a paused crew run.",
+      "inputSchema": { "type": "object", "required": ["crewRunId"], "properties": { "crewRunId": { "type": "string" } } }
+    },
+    {
       "name": "postbox_crew_submit_plan",
       "operationId": "submitPlan",
       "description": "Planner role: submit the task graph (validated as a DAG before execution).",
