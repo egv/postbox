@@ -9,8 +9,10 @@ import type {
   Presence,
   Reservation,
   Review,
+  Subscription,
   Task,
   Tenant,
+  Topic,
 } from '../domain/types';
 
 /** A pending inbox entry joined with its message. */
@@ -94,6 +96,14 @@ export interface Store {
   // Reviews
   insertReview(review: Review): void;
   listReviewsForTask(taskId: string): Review[];
+
+  // Topics & subscriptions
+  getTopicByName(tenantId: string, name: string): Topic | undefined;
+  insertTopic(topic: Topic): void;
+  insertSubscription(subscription: Subscription): void;
+  deleteSubscription(topicId: string, actorId: string): void;
+  listSubscribedTopicNames(tenantId: string, actorId: string): string[];
+  listSubscriberActorIds(tenantId: string, topicName: string): string[];
 
   /** Release resources (e.g. close the DB handle). */
   close(): void;

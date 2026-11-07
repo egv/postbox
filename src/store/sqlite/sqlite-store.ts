@@ -11,8 +11,10 @@ import type {
   Presence,
   Reservation,
   Review,
+  Subscription,
   Task,
   Tenant,
+  Topic,
 } from '../../domain/types';
 import type { InboxEntry, Store } from '../store';
 import { SCHEMA_SQL } from './schema';
@@ -623,6 +625,52 @@ export class SqliteStore implements Store {
       .prepare('SELECT * FROM review WHERE task_id = ? ORDER BY created_at ASC')
       .all(taskId) as ReviewRow[];
     return rows.map(toReview);
+  }
+
+  getTopicByName(tenantId: string, name: string): Topic | undefined {
+    const r = this.db
+      .prepare('SELECT * FROM topic WHERE tenant_id = ? AND name = ?')
+      .get(tenantId, name) as
+      { id: string; tenant_id: string; name: string; created_at: string } | undefined;
+    return r
+      ? { id: r.id, tenantId: r.tenant_id, name: r.name, createdAt: r.created_at }
+      : undefined;
+  }
+  insertTopic(topic: Topic): void {
+    this.db
+      .prepare('INSERT INTO topic (id, tenant_id, name, created_at) VALUES (?, ?, ?, ?)')
+      .run(topic.id, topic.tenantId, topic.name, topic.createdAt);
+  }
+  insertSubscription(s: Subscription): void {
+    this.db
+      .prepare(
+        `INSERT INTO subscription (id, tenant_id, topic_id, actor_id, created_at)
+         VALUES (?, ?, ?, ?, ?) ON CONFLICT(topic_id, actor_id) DO NOTHING`,
+      )
+      .run(s.id, s.tenantId, s.topicId, s.actorId, s.createdAt);
+  }
+  deleteSubscription(topicId: string, actorId: string): void {
+    this.db
+      .prepare('DELETE FROM subscription WHERE topic_id = ? AND actor_id = ?')
+      .run(topicId, actorId);
+  }
+  listSubscribedTopicNames(tenantId: string, actorId: string): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT t.name AS name FROM subscription s JOIN topic t ON t.id = s.topic_id
+         WHERE s.tenant_id = ? AND s.actor_id = ?`,
+      )
+      .all(tenantId, actorId) as Array<{ name: string }>;
+    return rows.map((r) => r.name);
+  }
+  listSubscriberActorIds(tenantId: string, topicName: string): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT s.actor_id AS actor_id FROM subscription s JOIN topic t ON t.id = s.topic_id
+         WHERE t.tenant_id = ? AND t.name = ?`,
+      )
+      .all(tenantId, topicName) as Array<{ actor_id: string }>;
+    return rows.map((r) => r.actor_id);
   }
 
   close(): void {

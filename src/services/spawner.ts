@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
+import { isAbsolute, resolve } from 'node:path';
 import type { CrewRole, CrewWorkingContext } from '../domain/types';
+import { PostboxError } from '../domain/errors';
 import { logger } from '../obs/logger';
 
 export interface SpawnRequest {
@@ -36,9 +38,10 @@ export class BbCliSpawner implements Spawner {
 
   spawn(request: SpawnRequest): Promise<SpawnResult> {
     const goal = buildRolePrompt(request);
-    return new Promise<SpawnResult>((resolve, reject) => {
+    const repoPath = canonicalizeRepoPath(request.workingContext.repoPath);
+    return new Promise<SpawnResult>((resolvePromise, reject) => {
       const child = spawn(this.bbBin, ['agent', 'start', '--json'], {
-        cwd: request.workingContext.repoPath,
+        cwd: repoPath,
         env: {
           ...process.env,
           POSTBOX_URL: this.postboxUrl,
@@ -64,10 +67,25 @@ export class BbCliSpawner implements Spawner {
           { role: request.role, memberActorId: request.memberActorId, bbThreadId },
           'spawned crew member',
         );
-        resolve({ bbThreadId });
+        resolvePromise({ bbThreadId });
       });
     });
   }
+}
+
+/**
+ * Canonicalize an operator-supplied repo path before using it as a child cwd.
+ * Rejects null bytes and relative paths. A full base-directory allowlist is
+ * applied in the security-hardening pass (tasks T071) and is config-driven.
+ */
+function canonicalizeRepoPath(repoPath: string): string {
+  if (repoPath.includes('\0')) {
+    throw new PostboxError('INVALID_BODY', 'repoPath contains a null byte');
+  }
+  if (!isAbsolute(repoPath)) {
+    throw new PostboxError('INVALID_BODY', 'repoPath must be an absolute path');
+  }
+  return resolve(repoPath);
 }
 
 function buildRolePrompt(request: SpawnRequest): string {

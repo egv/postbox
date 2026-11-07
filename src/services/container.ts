@@ -4,6 +4,8 @@ import type { Config } from '../config/config';
 import type { Store } from '../store/store';
 import { ActorService, ensureDefaultTenant } from './actors';
 import { BusService } from './bus';
+import { TopicService } from './topics';
+import { RequestReplyService } from './requestreply';
 import { PresenceService } from './presence';
 import { ReservationService } from './reservations';
 import { LivenessReaper } from './reaper';
@@ -19,6 +21,8 @@ export interface Services {
   wakeup: WakeupRegistry;
   actors: ActorService;
   bus: BusService;
+  topics: TopicService;
+  requestReply: RequestReplyService;
   presence: PresenceService;
   reservations: ReservationService;
   reaper: LivenessReaper;
@@ -34,7 +38,9 @@ export function buildServices(
   ensureDefaultTenant(store, clock);
   const wakeup = new WakeupRegistry();
   const actors = new ActorService(store, clock);
-  const bus = new BusService(store, clock, wakeup, config.maxBodyBytes);
+  const topics = new TopicService(store, clock);
+  const bus = new BusService(store, clock, wakeup, config.maxBodyBytes, topics);
+  const requestReply = new RequestReplyService(store, bus, wakeup);
   const livenessWindowMs = config.missedHeartbeatsThreshold * config.heartbeatIntervalMs;
   const presence = new PresenceService(store, clock, livenessWindowMs);
   const reservations = new ReservationService(store, clock);
@@ -42,5 +48,18 @@ export function buildServices(
   const crew = new CrewService(store, clock, spawner, config);
   // A reaped actor's claimed crew task is re-queued so work is never stuck (FR-025).
   reaper.onActorDead((actorId, tenantId) => crew.handleActorDead(actorId, tenantId));
-  return { config, store, clock, wakeup, actors, bus, presence, reservations, reaper, crew };
+  return {
+    config,
+    store,
+    clock,
+    wakeup,
+    actors,
+    bus,
+    topics,
+    requestReply,
+    presence,
+    reservations,
+    reaper,
+    crew,
+  };
 }

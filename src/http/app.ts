@@ -7,6 +7,8 @@ import { registerActorRoutes } from './routes/actors';
 import { registerMessagingRoutes } from './routes/messaging';
 import { registerCoordinationRoutes } from './routes/coordination';
 import { registerCrewRoutes } from './routes/crew';
+import { registerTopicRoutes } from './routes/topics';
+import { registerRequestReplyRoutes } from './routes/requestreply';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -59,6 +61,8 @@ export function buildApp(services: Services): FastifyInstance {
       registerMessagingRoutes(v1, services);
       registerCoordinationRoutes(v1, services);
       registerCrewRoutes(v1, services);
+      registerTopicRoutes(v1, services);
+      registerRequestReplyRoutes(v1, services);
     },
     { prefix: '/v1' },
   );

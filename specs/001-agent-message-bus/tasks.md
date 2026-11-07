@@ -147,15 +147,15 @@ description: "Task list for Postbox — Agent Message Bus & Crew Orchestrator"
 
 ### Tests for User Story 4 (write first, MUST FAIL) ⚠️
 
-- [ ] T052 [P] [US4] Contract test for `subscribeTopic`/`unsubscribeTopic`/`listSubscriptions` + topic publish via the parity harness in `tests/contract/topics.contract.test.ts`
-- [ ] T053 [P] [US4] Integration test in `tests/integration/topics.test.ts`: N subscribers → N independent copies (SC-003/SC-006); no-subscriber publish succeeds + retained (FR-013/FR-014); per-recipient ack independence
+- [X] T052 [P] [US4] Contract test for `subscribeTopic`/`unsubscribeTopic`/`listSubscriptions` + topic publish via the parity harness in `tests/contract/topics.contract.test.ts`
+- [X] T053 [P] [US4] Integration test in `tests/integration/topics.test.ts`: N subscribers → N independent copies (SC-003/SC-006); no-subscriber publish succeeds + retained (FR-013/FR-014); per-recipient ack independence
 
 ### Implementation for User Story 4
 
-- [ ] T054 [P] [US4] Define topic/subscription TypeBox schemas in `src/contracts/topics.ts`
-- [ ] T055 [US4] Implement Topic + Subscription persistence (normalized-lowercase unique topic name per tenant; unique `(topic_id,actor_id)`)
-- [ ] T056 [US4] Implement the topics service in `src/services/topics.ts` (subscribe/unsubscribe/list) and extend `bus.send` to fan out `destKind:topic` to each subscriber's delivery at publish time
-- [ ] T057 [US4] Implement HTTP routes (`PUT/DELETE /topics/{name}/subscriptions`, `GET /subscriptions`) in `src/http/routes/topics.ts` and MCP tools `postbox_subscribe`/`postbox_unsubscribe` in `src/mcp/tools/topics.ts`
+- [X] T054 [P] [US4] Define topic/subscription TypeBox schemas in `src/contracts/topics.ts`
+- [X] T055 [US4] Implement Topic + Subscription persistence (normalized-lowercase unique topic name per tenant; unique `(topic_id,actor_id)`)
+- [X] T056 [US4] Implement the topics service in `src/services/topics.ts` (subscribe/unsubscribe/list) and extend `bus.send` to fan out `destKind:topic` to each subscriber's delivery at publish time
+- [X] T057 [US4] Implement HTTP routes (`PUT/DELETE /topics/{name}/subscriptions`, `GET /subscriptions`) in `src/http/routes/topics.ts` and MCP tools `postbox_subscribe`/`postbox_unsubscribe` in `src/mcp/tools/topics.ts`
 
 **Checkpoint**: Topics work; US1–US3 unaffected.
 
@@ -169,14 +169,14 @@ description: "Task list for Postbox — Agent Message Bus & Crew Orchestrator"
 
 ### Tests for User Story 5 (write first, MUST FAIL) ⚠️
 
-- [ ] T058 [P] [US5] Contract test for `sendRequestAwait`/`sendReply` via the parity harness in `tests/contract/requestreply.contract.test.ts`
-- [ ] T059 [P] [US5] Integration test in `tests/integration/requestreply.test.ts`: correlated reply before deadline; `408` timeout result; late reply recorded (FR-014, SC-006)
+- [X] T058 [P] [US5] Contract test for `sendRequestAwait`/`sendReply` via the parity harness in `tests/contract/requestreply.contract.test.ts`
+- [X] T059 [P] [US5] Integration test in `tests/integration/requestreply.test.ts`: correlated reply before deadline; `408` timeout result; late reply recorded (FR-014, SC-006)
 
 ### Implementation for User Story 5
 
-- [ ] T060 [P] [US5] Define request/reply TypeBox schemas in `src/contracts/requestreply.ts` (`SendRequest`, `SendReply`, `Timeout`)
-- [ ] T061 [US5] Implement the request/reply service in `src/services/requestreply.ts` (send request with `type:request` + correlationId + server-side deadline; await reply via the wakeup registry; record late replies) reusing the bus
-- [ ] T062 [US5] Implement HTTP routes `POST /requests`, `POST /replies` in `src/http/routes/requestreply.ts` and MCP tools `postbox_request`/`postbox_reply` in `src/mcp/tools/requestreply.ts`
+- [X] T060 [P] [US5] Define request/reply TypeBox schemas in `src/contracts/requestreply.ts` (`SendRequest`, `SendReply`, `Timeout`)
+- [X] T061 [US5] Implement the request/reply service in `src/services/requestreply.ts` (send request with `type:request` + correlationId + server-side deadline; await reply via the wakeup registry; record late replies) reusing the bus
+- [X] T062 [US5] Implement HTTP routes `POST /requests`, `POST /replies` in `src/http/routes/requestreply.ts` and MCP tools `postbox_request`/`postbox_reply` in `src/mcp/tools/requestreply.ts`
 
 **Checkpoint**: Request/reply works; earlier stories unaffected.
 

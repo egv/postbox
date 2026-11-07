@@ -125,6 +125,7 @@ export class CrewService {
         `run ${runId} is not accepting a plan (state ${run.state})`,
       );
     }
+    this.requireMemberRole(caller, run, 'planner');
     this.activateMember(caller);
     const planTasks: PlanTask[] = tasks.map((t) => ({
       id: t.id,
@@ -166,6 +167,7 @@ export class CrewService {
 
   claimTask(caller: Caller, runId: string): Task | null {
     const run = this.requireRun(caller, runId);
+    this.requireMemberRole(caller, run, 'worker');
     if (run.state !== 'executing') return null;
     this.activateMember(caller);
     const claimedCount = this.store.listTasks(run.id).filter((t) => t.state === 'claimed').length;
@@ -210,6 +212,11 @@ export class CrewService {
     }
     if (task.state !== 'completed') {
       throw new PostboxError('CONFLICT', `task ${taskId} is not awaiting review`);
+    }
+    this.requireMemberRole(caller, run, 'reviewer');
+    // Separation of duties: a reviewer may not review work they performed.
+    if (task.claimedBy === caller.actorId) {
+      throw new PostboxError('FORBIDDEN', 'cannot review your own work');
     }
     this.activateMember(caller);
     const now = this.clock.now().toISOString();
@@ -333,6 +340,15 @@ export class CrewService {
     const run = this.store.getCrewRun(caller.tenantId, runId);
     if (!run) throw new PostboxError('NOT_FOUND', `unknown crew run: ${runId}`);
     return run;
+  }
+
+  /** Require the caller to be a crew member of this run holding the given role. */
+  private requireMemberRole(caller: Caller, run: CrewRun, role: CrewRole): CrewMember {
+    const member = this.store.getCrewMember(caller.tenantId, caller.actorId);
+    if (!member || member.crewRunId !== run.id || member.role !== role) {
+      throw new PostboxError('FORBIDDEN', `caller is not the ${role} of run ${run.id}`);
+    }
+    return member;
   }
 
   private transitionRun(

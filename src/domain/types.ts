@@ -61,6 +61,21 @@ export interface Delivery {
 
 export type ReservationState = 'held' | 'released';
 
+export interface Topic {
+  id: string;
+  tenantId: string;
+  name: string;
+  createdAt: string;
+}
+
+export interface Subscription {
+  id: string;
+  tenantId: string;
+  topicId: string;
+  actorId: string;
+  createdAt: string;
+}
+
 export type CrewRunState =
   'planning' | 'executing' | 'reviewing' | 'paused' | 'done' | 'stopped' | 'failed';
 export type CrewRole = 'planner' | 'worker' | 'reviewer';
