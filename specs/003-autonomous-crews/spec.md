@@ -44,6 +44,14 @@ file reservations stop two workers clobbering the same file, liveness detection
 re-queues a dead agent's task, and the whole thing is bounded by the review cap
 and by operator **pause / cancel / steer**.
 
+## Clarifications
+
+### Session 2026-11-08
+
+- Q: How do spawned agents get Postbox's tools? → A: **Each crew thread is spawned with the Postbox MCP server attached** (per-thread, pointing at the engine) — scoped to the crew, no project-wide/global MCP change.
+- Q: What happens to the code the crew produces? → A: **Changes are left in the run's working checkout/worktree** for the operator to review; **no auto-commit, branch, or PR in v1**.
+- Q: When is a worker's task "done"? → A: **The worker must make the change AND run the project's available checks (build/tests); it reports `completed` only if they pass** — the reviewer is a second gate. If a project has no runnable checks, the change alone suffices.
+
 ## User Scenarios & Testing *(mandatory)*
 
 ### User Story 1 - A crew runs itself from a brief (Priority: P1)
@@ -194,15 +202,19 @@ touch files inside the run's working context.
 
 - **FR-001**: When the engine spawns a crew member, that agent MUST be given
   access to the Postbox orchestration tools needed for its role (the plan /
-  claim / report / review / heartbeat operations it must call).
+  claim / report / review / heartbeat operations it must call), by **attaching
+  the Postbox MCP server to that spawned thread** (scoped to the crew; no
+  project-wide or global MCP configuration is required).
 - **FR-002**: Each spawned agent MUST be given a role-specific brief that
   instructs it how to act autonomously (planner, worker, or reviewer), including
   the project brief and the location of the run's working context.
 - **FR-003**: The planner agent MUST, without human intervention, examine the
   brief and repo and submit a task graph to the run.
 - **FR-004**: Each worker agent MUST autonomously loop — claim a ready task, do
-  the task's work within the working context, and report it completed or failed —
-  until no claimable work remains for it.
+  the task's work within the working context, **run the project's available
+  checks (build/tests) and report `completed` only if they pass** (or `failed`
+  otherwise) — until no claimable work remains for it. When a project exposes no
+  runnable checks, making the change is sufficient to report `completed`.
 - **FR-005**: The reviewer agent MUST autonomously review completed work and
   record a SHIP / NEEDS_WORK / MAJOR_RETHINK decision for each.
 - **FR-006**: An autonomous run MUST progress through planning → execution →
