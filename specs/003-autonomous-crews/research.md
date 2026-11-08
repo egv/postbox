@@ -139,5 +139,13 @@ surfaced two issues worth recording so they don't recur:
   a snappy self-driving run needs the engine to **wake the relevant idle member
   the instant its work is available** (task ready → wake a worker; task
   completed → wake the reviewer; review SHIP unblocks a task → wake a worker).
-  Tracked as a follow-up enhancement; until then runs progress on the agents'
-  own poll cadence (or with operator nudges).
+  **Implemented (T018):** `src/services/waker.ts` defines a `Waker` interface
+  (mirroring `Spawner`) with `BbCliWaker` shelling `bb thread tell <id> --mode
+  auto` — which starts a turn on an idle thread or harmlessly steers a live one,
+  so the engine needn't track idleness — plus a `NoopWaker` default so tests and
+  non-bb deployments never shell out. `CrewService.wakeRole` fires it
+  fire-and-forget and autonomous-only at the three transitions (completed →
+  reviewer; task-now-ready → workers; resume → both). **Why the engine, not the
+  plugin:** the engine is already bb-coupled via `BbCliSpawner`, and the backend
+  plugin SDK exposes no thread-send, so a plugin bridge would also have to shell
+  out to `bb` behind an extra poll loop — more moving parts for no benefit.

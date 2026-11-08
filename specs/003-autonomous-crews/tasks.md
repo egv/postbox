@@ -102,7 +102,7 @@ spec priority after Foundational: US1 (P1) → US2 (P1) → US3 (P2) → US4 (P2
 - [ ] T015 [P] Update `bb-plugin-postbox/skills/postbox/SKILL.md` + `README.md` with the crew tools, role briefs, and the `bb postbox crew` starter
 - [ ] T016 Regression gate: engine `npm test` green (incl. T002 read + empty-JSON-body regression); `bb plugin build` clean; features 001 + 002 behavior unchanged (SC-008)
 - [ ] T017 Run `quickstart.md` scenarios 1–3 live and record results
-- [ ] T018 Message-wake for idle members (research D8): because bb agents are turn-based, the engine should wake the relevant idle member the instant its work is available (task `ready` → wake a worker; task `completed` → wake the reviewer; review SHIP unblocks a task → wake a worker), removing the operator nudges the first live run needed. Until done, runs progress on the agents' own poll cadence.
+- [X] T018 Message-wake for idle members (research D8): because bb agents are turn-based, the engine wakes the relevant idle member the instant its work is available (task `completed` → wake the reviewer; review SHIP/NEEDS_WORK leaves a task `ready` → wake workers; `resume` → wake both), removing the operator nudges the first live run needed. **DONE** 2026-11-08: `src/services/waker.ts` (`Waker` interface + `BbCliWaker` via `bb thread tell <id> --mode auto`, which wakes an idle thread or harmlessly steers a live one, + `NoopWaker` default); `CrewService.wakeRole` fires fire-and-forget, autonomous-only, at the three transitions; wired real waker↔real spawner in `src/index.ts`. Tests: `tests/integration/crew.wake.test.ts` (right member woken per transition; no wakes for a non-autonomous run).
 
 ---
 

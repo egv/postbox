@@ -17,6 +17,7 @@ import type {
 } from '../domain/types';
 import type { Store } from '../store/store';
 import type { Spawner } from './spawner';
+import type { Waker } from './waker';
 
 export interface StartCrewInput {
   brief: string;
@@ -87,7 +88,28 @@ export class CrewService {
     private readonly clock: Clock,
     private readonly spawner: Spawner,
     private readonly config: Config,
+    private readonly waker: Waker,
   ) {}
+
+  /**
+   * Wake the idle members of a role so they act the instant their work is ready,
+   * rather than on their own poll cadence (research D8). Fire-and-forget and
+   * autonomous-only: it must never block or break the protocol call, and a
+   * manual-protocol run drives itself. Waking a live member harmlessly steers it.
+   */
+  private wakeRole(run: CrewRun, role: CrewRole, reason: string): void {
+    if (run.config.mode !== 'autonomous') return;
+    for (const member of this.store.listCrewMembers(run.id)) {
+      if (
+        member.role === role &&
+        member.bbThreadId &&
+        member.state !== 'finished' &&
+        member.state !== 'dead'
+      ) {
+        void this.waker.wake(member.bbThreadId, reason);
+      }
+    }
+  }
 
   async start(caller: Caller, input: StartCrewInput): Promise<CrewRun> {
     const now = this.clock.now().toISOString();
@@ -196,6 +218,14 @@ export class CrewService {
     // completed → awaiting review (does not unblock dependents until SHIP).
     this.store.updateTask({ ...task, state: outcome, updatedAt: now });
     withCrewRun(run.id).info({ taskId, outcome }, 'task outcome reported');
+    // A completed task is now awaiting review — wake the reviewer immediately.
+    if (outcome === 'completed') {
+      this.wakeRole(
+        run,
+        'reviewer',
+        'A task is completed and awaiting your review. Call crew_status, inspect the change, then crew_submit_review.',
+      );
+    }
     this.maybeCompleteRun(run);
   }
 
@@ -245,6 +275,11 @@ export class CrewService {
     if (decision === 'SHIP' && run.config.mode === 'autonomous') {
       this.recomputeReady(run.id, now);
     }
+    // A review either unblocked dependents (SHIP) or re-queued this task
+    // (NEEDS_WORK). If anything is now claimable, wake the workers to claim it.
+    if (this.store.listTasks(run.id).some((t) => t.state === 'ready')) {
+      this.wakeRole(run, 'worker', 'A task is ready to claim. Call crew_claim_task.');
+    }
     this.maybeCompleteRun(run);
     return this.store.getTask(run.tenantId, taskId) ?? updated;
   }
@@ -275,7 +310,16 @@ export class CrewService {
 
   resume(caller: Caller, runId: string): void {
     const run = this.requireRun(caller, runId);
-    if (run.state === 'paused') this.transitionRun(run, 'executing');
+    if (run.state === 'paused') {
+      this.transitionRun(run, 'executing');
+      // Members went idle while paused — wake them so work resumes at once.
+      this.wakeRole(run, 'worker', 'The run resumed. Call crew_claim_task for any ready task.');
+      this.wakeRole(
+        run,
+        'reviewer',
+        'The run resumed. Review any completed tasks awaiting review.',
+      );
+    }
   }
 
   steer(caller: Caller, runId: string, guidance: string): void {

@@ -5,12 +5,23 @@ import { MemoryStore } from '../src/store/memory';
 import { buildServices, type Services } from '../src/services/container';
 import { buildApp } from '../src/http/app';
 import { FakeSpawner } from '../src/services/spawner';
+import type { Waker } from '../src/services/waker';
+
+/** Records wake calls instead of shelling out, so tests can assert on them. */
+export class FakeWaker implements Waker {
+  readonly wakes: Array<{ bbThreadId: string; reason: string }> = [];
+  wake(bbThreadId: string, reason: string): Promise<void> {
+    this.wakes.push({ bbThreadId, reason });
+    return Promise.resolve();
+  }
+}
 
 export interface TestHarness {
   app: FastifyInstance;
   services: Services;
   clock: FakeClock;
   spawner: FakeSpawner;
+  waker: FakeWaker;
   registerActor(displayName: string): Promise<string>;
 }
 
@@ -19,7 +30,8 @@ export async function makeHarness(overrides: Partial<Config> = {}): Promise<Test
   const clock = new FakeClock();
   const store = new MemoryStore();
   const spawner = new FakeSpawner();
-  const services = buildServices(config, store, clock, spawner);
+  const waker = new FakeWaker();
+  const services = buildServices(config, store, clock, spawner, waker);
   const app = buildApp(services);
   await app.ready();
 
@@ -32,5 +44,5 @@ export async function makeHarness(overrides: Partial<Config> = {}): Promise<Test
     return (res.json() as { id: string }).id;
   }
 
-  return { app, services, clock, spawner, registerActor };
+  return { app, services, clock, spawner, waker, registerActor };
 }

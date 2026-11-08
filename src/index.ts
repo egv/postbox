@@ -3,6 +3,7 @@ import { systemClock } from './domain/clock';
 import { SqliteStore } from './store/sqlite/sqlite-store';
 import { buildServices } from './services/container';
 import { BbCliSpawner, FakeSpawner } from './services/spawner';
+import { BbCliWaker, NoopWaker } from './services/waker';
 import { buildApp } from './http/app';
 import { createMcpServer } from './mcp/server';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -19,8 +20,12 @@ async function main(): Promise<void> {
   const store = new SqliteStore(config.dbPath);
   // POSTBOX_SPAWNER=none uses a fake spawner that records crew members without
   // launching real bb agents — for demos/dev where you drive the run via the API.
-  const spawner = process.env.POSTBOX_SPAWNER === 'none' ? new FakeSpawner() : new BbCliSpawner();
-  const services = buildServices(config, store, systemClock, spawner);
+  // The real spawner/waker both drive bb agents via the bb CLI; the fake pair is
+  // for demos/dev where the run is driven through the API with no real agents.
+  const useFake = process.env.POSTBOX_SPAWNER === 'none';
+  const spawner = useFake ? new FakeSpawner() : new BbCliSpawner();
+  const waker = useFake ? new NoopWaker() : new BbCliWaker();
+  const services = buildServices(config, store, systemClock, spawner, waker);
 
   const [subcommand, ...rest] = process.argv.slice(2);
 
