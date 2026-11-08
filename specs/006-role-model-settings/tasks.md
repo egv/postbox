@@ -25,7 +25,7 @@ to their kinds (non-deletable). **Depends on:** T0
 
 ## T2 — engine: role contracts · FR-002, FR-003
 In `src/contracts/crew.ts` add `RoleKindSchema`, `RoleDefinitionSchema`,
-`RolesResponseSchema`, and `RoleUpsertSchema` (label `minLength: 1`,
+`RoleListSchema`, and `RoleUpsertSchema` (label `minLength: 1`,
 `model: string | null`). In `src/contracts/models.ts` add `ModelsResponseSchema`
 (`{ models: string[] }`). **Depends on:** T1
 

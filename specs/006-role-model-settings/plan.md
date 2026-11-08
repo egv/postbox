@@ -82,7 +82,7 @@ HTTP routes (`src/http/routes/crew.ts`): `GET /crew/roles` → `{ roles }`;
 `PUT /crew/roles/:key` (body validated by `RoleUpsertSchema`, key from the path)
 → upsert → the stored role; `DELETE /crew/roles/:key` → 204. Contracts
 (`src/contracts/crew.ts`): `RoleKindSchema`, `RoleDefinitionSchema`,
-`RolesResponseSchema`, `RoleUpsertSchema` (label `minLength: 1`,
+`RoleListSchema`, `RoleUpsertSchema` (label `minLength: 1`,
 `model: string | null`).
 
 ### Available models — `/models` source resolution (FR-003)
