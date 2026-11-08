@@ -30,6 +30,27 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
     void reply.status(200).send(services.crew.listRuns(caller));
   });
 
+  // Feature 003: resolve a crew member by its bb thread id (identity for agent tools).
+  app.get<{ Params: { threadId: string } }>(
+    '/crew/members/by-thread/:threadId',
+    (request, reply) => {
+      const caller = requireCaller(resolveAuth(services, request));
+      const member = services.crew.memberByThreadId(caller, request.params.threadId);
+      if (!member) {
+        void reply.status(404).send({ code: 'NOT_FOUND', message: 'no crew member for thread' });
+        return;
+      }
+      void reply
+        .status(200)
+        .send({
+          id: member.id,
+          role: member.role,
+          crewRunId: member.crewRunId,
+          state: member.state,
+        });
+    },
+  );
+
   app.get<{ Params: { id: string } }>('/crew/runs/:id', (request, reply) => {
     const caller = requireCaller(resolveAuth(services, request));
     void reply.status(200).send(crewRunView(services.crew.getRunDetail(caller, request.params.id)));

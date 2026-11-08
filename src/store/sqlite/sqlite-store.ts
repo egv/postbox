@@ -585,6 +585,12 @@ export class SqliteStore implements Store {
       .all(crewRunId) as CrewMemberRow[];
     return rows.map(toCrewMember);
   }
+  getCrewMemberByThreadId(tenantId: string, bbThreadId: string): CrewMember | undefined {
+    const r = this.db
+      .prepare('SELECT * FROM crew_member WHERE tenant_id = ? AND bb_thread_id = ?')
+      .get(tenantId, bbThreadId) as CrewMemberRow | undefined;
+    return r ? toCrewMember(r) : undefined;
+  }
   updateCrewMember(m: CrewMember): void {
     this.db
       .prepare(

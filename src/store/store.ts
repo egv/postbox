@@ -92,6 +92,8 @@ export interface Store {
   getCrewMember(tenantId: string, id: string): CrewMember | undefined;
   listCrewMembers(crewRunId: string): CrewMember[];
   updateCrewMember(member: CrewMember): void;
+  /** Resolve a crew member by its bb thread id (feature 003 identity). */
+  getCrewMemberByThreadId(tenantId: string, bbThreadId: string): CrewMember | undefined;
 
   // Tasks
   insertTask(task: Task): void;

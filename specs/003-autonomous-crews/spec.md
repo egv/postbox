@@ -202,9 +202,11 @@ touch files inside the run's working context.
 
 - **FR-001**: When the engine spawns a crew member, that agent MUST be given
   access to the Postbox orchestration tools needed for its role (the plan /
-  claim / report / review / heartbeat operations it must call), by **attaching
-  the Postbox MCP server to that spawned thread** (scoped to the crew; no
-  project-wide or global MCP configuration is required).
+  claim / report / review / heartbeat operations it must call). The tools are
+  granted via the **Postbox plugin's bb agent-tool surface** (crew-scoped by
+  resolving the calling thread to its member); no project-wide or global MCP
+  configuration is required. *(Refined from "attach the MCP server" after the
+  implementation spike confirmed the agent-tool mechanism — see research D1.)*
 - **FR-002**: Each spawned agent MUST be given a role-specific brief that
   instructs it how to act autonomously (planner, worker, or reviewer), including
   the project brief and the location of the run's working context.

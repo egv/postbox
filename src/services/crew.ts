@@ -295,6 +295,11 @@ export class CrewService {
     };
   }
 
+  /** Resolve a crew member by its bb thread id (feature 003 identity). */
+  memberByThreadId(caller: Caller, bbThreadId: string): CrewMember | undefined {
+    return this.store.getCrewMemberByThreadId(caller.tenantId, bbThreadId);
+  }
+
   /** Read-only: list the tenant's crew runs as summaries (feature 002). */
   listRuns(caller: Caller): CrewRunSummary[] {
     return this.store.listCrewRuns(caller.tenantId).map((run) => {

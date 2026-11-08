@@ -27,7 +27,7 @@ spec priority after Foundational: US1 (P1) → US2 (P1) → US3 (P2) → US4 (P2
 
 ## Phase 1: Setup — the spike (GATING)
 
-- [ ] T001 SPIKE: in `bb-plugin-postbox/`, register a trivial bb **agent tool** via the Plugin SDK and confirm (1) a crew/agent thread can call it, (2) the handler can read the **calling thread's id**, and (3) it can be scoped to (or harmlessly available for) crew threads. Record the result + exact API in `research.md`. **If it fails**, switch to the fallback (working-context MCP config + per-worker worktrees) and update `plan.md`/`research.md` before proceeding.
+- [X] T001 SPIKE: in `bb-plugin-postbox/`, register a trivial bb **agent tool** via the Plugin SDK and confirm (1) a crew/agent thread can call it, (2) the handler can read the **calling thread's id**, and (3) it can be scoped to (or harmlessly available for) crew threads. Record the result + exact API in `research.md`. **If it fails**, switch to the fallback (working-context MCP config + per-worker worktrees) and update `plan.md`/`research.md` before proceeding.
 
 **Checkpoint**: the tool-attachment + identity mechanism is proven (or the fallback is adopted). Nothing else proceeds until this is settled.
 
@@ -35,7 +35,7 @@ spec priority after Foundational: US1 (P1) → US2 (P1) → US3 (P2) → US4 (P2
 
 ## Phase 2: Foundational (Blocking Prerequisites)
 
-- [ ] T002 [P] Additive engine read: `getMemberByThreadId(tenantId, bbThreadId)` in `src/store/store.ts` + `src/store/memory.ts` + `src/store/sqlite/sqlite-store.ts`, with `CrewService` accessor; integration test; existing 001 suite stays green (SC-008)
+- [X] T002 [P] Additive engine read: `getMemberByThreadId(tenantId, bbThreadId)` in `src/store/store.ts` + `src/store/memory.ts` + `src/store/sqlite/sqlite-store.ts`, with `CrewService` accessor; integration test; existing 001 suite stays green (SC-008)
 - [ ] T003 Identity resolver in `bb-plugin-postbox/crew-tools.ts`: map calling thread id → crew member (via T002 or a start-run map) → an "act as this member's actor" engine client; unit test resolution + **wrong-role / non-member rejection**
 - [ ] T004 Register the crew agent tools in `bb-plugin-postbox/server.ts` (`crew_submit_plan`, `crew_claim_task`, `crew_report_outcome`, `crew_submit_review`, `crew_status`, `crew_heartbeat`, `crew_reserve`, `crew_release`) per `contracts/crew-agent-tools.md`, each proxying the 001 engine op as the resolved member; a test per tool (faked tool-context + engine harness)
 - [ ] T005 [P] Role briefs in `bb-plugin-postbox/role-briefs.ts` (planner / worker / reviewer), parameterized by `{runId, workingContextPath, brief}`, including the reserve-before-edit, stay-in-context, and **run-checks-before-reporting-done** rules

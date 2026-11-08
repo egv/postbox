@@ -17,11 +17,16 @@ other design points.
   which is exactly what we need to resolve identity (D2). This refines FR-001's
   "attach the MCP server" wording to "grant the tools via the plugin's agent-tool
   surface" — same capability, cleaner mechanism.
-- **SPIKE (do first in implementation)**: confirm against the installed Plugin
-  SDK that (1) a plugin can register agent tools, (2) a tool handler can read the
-  **calling thread's id**, and (3) tools can be limited to crew threads (or are
-  harmlessly available to all). Reference: `bb guide agent-configuration` +
-  plugin-authoring `backend-cli-agents.md` (agent tools).
+- **SPIKE RESULT (confirmed 2026-11-08) ✅**: The Plugin SDK exposes
+  `bb.agents.registerTool({ name, description, instructions?, parameters,
+  execute(params, ctx) })`. The per-call context **`PluginAgentToolContext`
+  carries `threadId` and `projectId`** (plus an abort `signal`). So a crew agent
+  tool's `execute(params, ctx)` gets the **calling thread id** directly — exactly
+  what identity resolution (D2) needs. Tools are offered to agent threads
+  generally; a non-member thread calling a crew tool is rejected because its
+  `threadId` maps to no crew member (D2). `instructions` can append per-tool usage
+  guidance to the session. **No MCP config files needed — the plugin agent-tool
+  approach is confirmed feasible; the fallback is not required.**
 - **Alternatives**:
   - *Working-context MCP config file* (write a provider MCP config, e.g.
     `.mcp.json`, into the run's checkout so the agent loads the Postbox stdio MCP
