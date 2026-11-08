@@ -53,7 +53,7 @@ spec priority after Foundational: US1 (P1) → US2 (P1) → US3 (P2) → US4 (P2
 
 - [ ] T007 [US1] Integration test (deterministic, no real agents) in `bb-plugin-postbox/`: drive a run entirely through the **crew agent tools** (submit_plan → claim → reserve → report completed → submit_review SHIP), asserting the engine run reaches `done` — proves the agent-tool surface fully drives the engine (SC-003)
 - [ ] T008 [US1] Confirm a spawned crew thread actually loads the crew tools end-to-end (depends on T001 mechanism); document the wiring in the plugin skill
-- [ ] T009 [US1] Live e2e: run `bb postbox crew "<tiny brief>" --repo <sample>`; observe planner→workers→reviewer→**done** with the change present in the working tree and **zero** manual protocol calls (SC-001/002/003)
+- [X] T009 [US1] Live e2e: run `bb postbox crew "<tiny brief>" --repo <sample>`; observe planner→workers→reviewer→**done** with the change present in the working tree and **zero** manual protocol calls (SC-001/002/003). **DONE** 2026-11-08: run `01M6XRDMATZ2EJNPZTFFRDQ4JG` against `/tmp/crew-demo` reached `done` (3 shipped, 0 failed); agents made every crew protocol call themselves (plan→claim→reserve→report→review SHIP per stage); `add.js`+`add.test.js` present, `npm test` green. Caveat: agents are turn-based, so I sent "take your turn now" steer nudges to beat the poll backoff — the agents still made all tool calls; a message-wake (future) would remove the nudges.
 
 **Checkpoint**: the crew drives itself for a simple brief.
 
@@ -100,8 +100,9 @@ spec priority after Foundational: US1 (P1) → US2 (P1) → US3 (P2) → US4 (P2
 ## Phase 7: Polish & Cross-Cutting
 
 - [ ] T015 [P] Update `bb-plugin-postbox/skills/postbox/SKILL.md` + `README.md` with the crew tools, role briefs, and the `bb postbox crew` starter
-- [ ] T016 Regression gate: engine `npm test` green (incl. T002 read); `bb plugin build` clean; features 001 + 002 behavior unchanged (SC-008)
+- [ ] T016 Regression gate: engine `npm test` green (incl. T002 read + empty-JSON-body regression); `bb plugin build` clean; features 001 + 002 behavior unchanged (SC-008)
 - [ ] T017 Run `quickstart.md` scenarios 1–3 live and record results
+- [ ] T018 Message-wake for idle members (research D8): because bb agents are turn-based, the engine should wake the relevant idle member the instant its work is available (task `ready` → wake a worker; task `completed` → wake the reviewer; review SHIP unblocks a task → wake a worker), removing the operator nudges the first live run needed. Until done, runs progress on the agents' own poll cadence.
 
 ---
 

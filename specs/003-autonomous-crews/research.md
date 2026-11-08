@@ -112,3 +112,32 @@ All design points fixed. The one residual *mechanism* risk (D1 spike) is the
 first implementation step; the fallback (working-context MCP config + worktrees)
 keeps the feature feasible within the same principles if the agent-tool surface
 can't see the calling thread id.
+
+## D8 — Live-run learnings (first autonomous e2e, 2026-11-08)
+
+The first real planner→worker→reviewer run (T009, run
+`01M6XRDMATZ2EJNPZTFFRDQ4JG` against `/tmp/crew-demo`) reached `done`, but
+surfaced two issues worth recording so they don't recur:
+
+- **Bodyless POSTs must not advertise a JSON body.** The crew agent tools (and
+  the panel RPC proxy) set `content-type: application/json` on *every* request,
+  including bodyless POSTs like `crew_claim_task` / pause / resume / cancel.
+  Fastify rejects an empty body under that content-type
+  (`FST_ERR_CTP_EMPTY_JSON_BODY`, HTTP **400**), and the engine's error handler
+  had no branch for a Fastify client error, so it **masked the 400 as a
+  `500 INTERNAL`** — which read like a backend crash and only hit POST tools
+  (GET-based `crew_status` was fine). Fix: the HTTP clients only send the JSON
+  content-type when there is a body, and `app.ts` now surfaces any Fastify 4xx
+  as a client error (`INVALID_BODY`) instead of a fake `INTERNAL`. Regression:
+  `tests/integration/empty-json-body.test.ts`.
+
+- **bb agents are turn-based, so the crew needs a message-wake.** An idle member
+  only acts on its next scheduled turn, so after a task becomes
+  claimable/reviewable the pipeline can stall for the member's whole poll
+  backoff (minutes). In the live run this was worked around with "take your turn
+  now" steer nudges — the agents still made every protocol call themselves, but
+  a snappy self-driving run needs the engine to **wake the relevant idle member
+  the instant its work is available** (task ready → wake a worker; task
+  completed → wake the reviewer; review SHIP unblocks a task → wake a worker).
+  Tracked as a follow-up enhancement; until then runs progress on the agents'
+  own poll cadence (or with operator nudges).

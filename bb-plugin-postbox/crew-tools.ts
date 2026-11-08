@@ -36,7 +36,11 @@ export function registerCrewTools(
     path: string,
     opts: { method?: string; body?: unknown; actorId: string },
   ): Promise<{ status: number; data: unknown }> {
-    const headers: Record<string, string> = { "content-type": "application/json" };
+    // Only advertise a JSON body when we actually send one — Fastify rejects an
+    // empty body under `content-type: application/json` (FST_ERR_CTP_EMPTY_JSON_BODY),
+    // which would turn a bodyless POST (e.g. claim) into a 400 the engine masks.
+    const headers: Record<string, string> = {};
+    if (opts.body !== undefined) headers["content-type"] = "application/json";
     if (cfg.token) headers.authorization = `Bearer ${cfg.token}`;
     else headers["x-postbox-actor"] = opts.actorId;
     const res = await fetch(`${base}/v1${path}`, {

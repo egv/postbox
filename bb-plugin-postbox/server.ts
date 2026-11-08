@@ -107,7 +107,10 @@ export default async function plugin(bb: BbPluginApi) {
     path: string,
     init?: { method?: string; body?: unknown },
   ): Promise<EngineResult<T>> {
-    const headers: Record<string, string> = { "content-type": "application/json" };
+    // Only send a JSON content-type with an actual body (bodyless POSTs like
+    // pause/resume/cancel would otherwise trip Fastify's empty-JSON-body guard).
+    const headers: Record<string, string> = {};
+    if (init?.body !== undefined) headers["content-type"] = "application/json";
     if (engineToken) {
       headers.authorization = `Bearer ${engineToken}`;
     } else {

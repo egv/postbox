@@ -29,31 +29,48 @@ export function buildApp(services: Services): FastifyInstance {
     done();
   });
 
-  app.setErrorHandler((error: Error & { validation?: unknown }, request, reply) => {
-    if (error instanceof PostboxError) {
-      void reply.status(httpStatusForCode[error.code]).send({
-        code: error.code,
-        message: error.message,
+  app.setErrorHandler(
+    (error: Error & { validation?: unknown; statusCode?: number }, request, reply) => {
+      if (error instanceof PostboxError) {
+        void reply.status(httpStatusForCode[error.code]).send({
+          code: error.code,
+          message: error.message,
+          correlationId: request.correlationId,
+        });
+        return;
+      }
+      // Fastify schema validation failure → structured INVALID_BODY (never bare 400).
+      if (error.validation) {
+        void reply.status(400).send({
+          code: 'INVALID_BODY',
+          message: error.message,
+          correlationId: request.correlationId,
+        });
+        return;
+      }
+      // A Fastify error carrying a 4xx status is a client error (bad body, empty
+      // JSON, unsupported media type) — surface it as such instead of masking it
+      // as a 500 that reads like an engine crash.
+      if (
+        typeof error.statusCode === 'number' &&
+        error.statusCode >= 400 &&
+        error.statusCode < 500
+      ) {
+        void reply.status(error.statusCode).send({
+          code: 'INVALID_BODY',
+          message: error.message,
+          correlationId: request.correlationId,
+        });
+        return;
+      }
+      logger.error({ err: error, correlationId: request.correlationId }, 'unhandled error');
+      void reply.status(500).send({
+        code: 'INTERNAL',
+        message: 'internal error',
         correlationId: request.correlationId,
       });
-      return;
-    }
-    // Fastify schema validation failure → structured INVALID_BODY (never bare 400).
-    if (error.validation) {
-      void reply.status(400).send({
-        code: 'INVALID_BODY',
-        message: error.message,
-        correlationId: request.correlationId,
-      });
-      return;
-    }
-    logger.error({ err: error, correlationId: request.correlationId }, 'unhandled error');
-    void reply.status(500).send({
-      code: 'INTERNAL',
-      message: 'internal error',
-      correlationId: request.correlationId,
-    });
-  });
+    },
+  );
 
   app.register(
     async (v1) => {
