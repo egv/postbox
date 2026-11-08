@@ -36,6 +36,14 @@ token stored as a **secret setting**; it proxies the panel's calls so the
 credential never reaches the browser/mobile client. The experience is
 **read-first** (observing a crew is the headline), with **controls second**.
 
+## Clarifications
+
+### Session 2026-11-08
+
+- Q: The panel needs to list crew runs, list actors, and read a chosen actor's inbox, but 001 only exposes get-one-run-by-id and the caller's own inbox — how to reconcile with "don't change 001"? → A: **Add additive, read-only query endpoints to the 001 engine** (list crew runs, list actors, read a given actor's inbox). They are non-breaking; 001's existing operations/behavior/tests are unchanged. The "client of 001" boundary is refined to **"additive reads only — no change to existing 001 behavior."**
+- Q: How does the panel stay current (SC-002 ≤ 5s)? → A: **Periodic polling** from the plugin/panel (every few seconds). No streaming is added to the engine.
+- Q: Whose inboxes can the inbox browser show? → A: **Any actor within the connection's tenant** (operator view), bounded by tenant (never cross-tenant).
+
 ## User Scenarios & Testing *(mandatory)*
 
 ### User Story 1 - Watch crew runs live from the sidebar (Priority: P1)
@@ -197,7 +205,8 @@ traffic or the client bundle.
   native bb navigation when the member has an associated thread.
 - **FR-006**: The open run-detail and run-list views MUST reflect state changes
   (task status, new reviews, run state) within a few seconds without a manual
-  reload.
+  reload, via **periodic polling** of the engine (no streaming added to the
+  engine).
 
 **Crew controls**
 
@@ -208,9 +217,16 @@ traffic or the client bundle.
 
 **Inboxes**
 
-- **FR-009**: The panel MUST let the operator select an actor and view that
-  actor's messages (sender, type, body preview, newest-first), with a full-body
-  view for a selected message.
+- **FR-009**: The panel MUST let the operator select **any actor within the
+  connection's tenant** and view that actor's messages (sender, type, body
+  preview, newest-first), with a full-body view for a selected message.
+
+**Engine read endpoints (additive to 001)**
+
+- **FR-009a**: The 001 engine MUST gain additive, read-only query endpoints the
+  panel depends on — at minimum: list crew runs (for the tenant), list actors
+  (for the tenant), and read a given actor's inbox — without changing any
+  existing 001 operation, response, or behavior.
 
 **Connection & security**
 
@@ -232,8 +248,9 @@ traffic or the client bundle.
 
 **Boundaries**
 
-- **FR-015**: The feature MUST be a client of the 001 engine only — it MUST NOT
-  change the engine's API, data, or behavior.
+- **FR-015**: The feature MUST be a client of the 001 engine, extending it with
+  **additive read-only endpoints only** (FR-009a); it MUST NOT change any
+  existing 001 operation, response shape, data, or behavior.
 
 ### Key Entities *(include if feature involves data)*
 
@@ -265,14 +282,16 @@ from the engine. Its own persisted state is limited to:
   scenario (engine up, down, unauthorized, empty).
 - **SC-007**: Against a default local engine, the panel works with zero
   configuration on first install.
-- **SC-008**: The feature introduces no change to feature 001's API or behavior
-  (the 001 test suite remains green and unmodified).
+- **SC-008**: The feature changes none of feature 001's existing behavior — the
+  existing 001 test suite remains green — and any 001 additions are strictly new
+  read-only endpoints covered by their own tests.
 
 ## Assumptions
 
-- **Client of 001.** The engine (feature 001) provides all data and actions over
-  its existing HTTP API; this feature adds no engine capability. A running
-  engine is a prerequisite.
+- **Client of 001, plus additive reads.** The engine (feature 001) provides the
+  data and actions over its HTTP API; this feature adds only new read-only query
+  endpoints to it (FR-009a) and changes no existing behavior. A running engine is
+  a prerequisite.
 - **bb plugin UI surfaces exist.** bb's plugin system can contribute a sidebar
   entry and a rendered panel/screen across desktop, web, and mobile; the exact
   surfaces are chosen at plan time against the installed SDK.
@@ -280,9 +299,9 @@ from the engine. Its own persisted state is limited to:
   reads inboxes. Starting a new crew run, sending arbitrary messages, or managing
   topics/subscriptions from the UI is out of scope for v1 (agents and the CLI/MCP
   do that); it may be a later feature.
-- **Live updates are near-real-time.** "Reflects within a few seconds" is met by
-  periodic refresh or a realtime channel — chosen at plan time; sub-second
-  latency is not required.
+- **Live updates are near-real-time via polling.** "Reflects within a few
+  seconds" is met by periodic polling of the engine; no streaming is added to
+  the engine, and sub-second latency is not required.
 - **Default local engine.** With no configuration the panel targets the engine's
   default local address; configuration is only needed for a non-default or
   multi-user engine.
