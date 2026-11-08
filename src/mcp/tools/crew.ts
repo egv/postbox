@@ -35,7 +35,7 @@ const ReviewToolSchema = Type.Intersect([
 
 interface PlanArgs {
   crewRunId: string;
-  tasks: Array<{ id: string; description: string; dependsOn?: string[] }>;
+  tasks: Array<{ id: string; description: string; dependsOn?: string[]; role?: string }>;
 }
 
 /** Crew orchestration tools (US1), mirroring the HTTP operations. */

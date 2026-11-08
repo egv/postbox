@@ -57,7 +57,31 @@ export interface ActivityItem {
   createdAt: string;
 }
 
+/** The orchestration behavior a role plugs into (feature 006 FR-001). */
+export type RoleKind = "coordinator" | "worker" | "reviewer";
+
+/** An editable role definition mirrored from the engine (feature 006). */
+export interface RoleDef {
+  key: string;
+  label: string;
+  kind: RoleKind;
+  description: string;
+  prompt: string;
+  model: string | null;
+}
+
 const runIdInput = z.object({ runId: z.string().min(1) });
+
+// Feature 006 (FR-006): the fields the settings pane may write. `kind` is only
+// honored for new custom roles; the engine rejects changing a built-in's kind.
+const roleUpsertInput = z.object({
+  key: z.string().min(1),
+  label: z.string().min(1),
+  kind: z.enum(["coordinator", "worker", "reviewer"]),
+  description: z.string(),
+  prompt: z.string(),
+  model: z.union([z.string(), z.null()]),
+});
 
 export const rpcContract = defineRpcContract({
   listRuns: { input: z.null(), output: z.unknown() },
@@ -70,6 +94,11 @@ export const rpcContract = defineRpcContract({
     input: runIdInput.extend({ guidance: z.string().trim().min(1).max(4000) }),
     output: z.unknown(),
   },
+  // Feature 006 (FR-006): role + model settings.
+  listRoles: { input: z.null(), output: z.unknown() },
+  listModels: { input: z.null(), output: z.unknown() },
+  upsertRole: { input: roleUpsertInput, output: z.unknown() },
+  deleteRole: { input: z.object({ key: z.string().min(1) }), output: z.unknown() },
 });
 
 export default async function plugin(bb: BbPluginApi) {
@@ -147,6 +176,12 @@ export default async function plugin(bb: BbPluginApi) {
         method: "POST",
         body: { guidance },
       }),
+    listRoles: () => engineFetch<{ roles: RoleDef[] }>("/crew/roles"),
+    listModels: () => engineFetch<{ models: string[] }>("/models"),
+    upsertRole: ({ key, ...body }) =>
+      engineFetch<RoleDef>(`/crew/roles/${encodeURIComponent(key)}`, { method: "PUT", body }),
+    deleteRole: ({ key }) =>
+      engineFetch(`/crew/roles/${encodeURIComponent(key)}`, { method: "DELETE" }),
   });
 
   // Feature 003: contribute the crew agent tools so spawned crew agents can

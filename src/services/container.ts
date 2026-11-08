@@ -12,6 +12,7 @@ import { PresenceService } from './presence';
 import { ReservationService } from './reservations';
 import { LivenessReaper } from './reaper';
 import { CrewService } from './crew';
+import { CrewRolesService } from './crew-roles';
 import { BbCliSpawner, type Spawner } from './spawner';
 import { NoopWaker, type Waker } from './waker';
 import { WakeupRegistry } from './wakeup';
@@ -32,6 +33,7 @@ export interface Services {
   reaper: LivenessReaper;
   retention: RetentionService;
   crew: CrewService;
+  crewRoles: CrewRolesService;
 }
 
 export function buildServices(
@@ -53,7 +55,8 @@ export function buildServices(
   const reservations = new ReservationService(store, clock);
   const reaper = new LivenessReaper(store, clock, livenessWindowMs);
   const retention = new RetentionService(store, clock, config.retentionMs);
-  const crew = new CrewService(store, clock, spawner, config, waker);
+  const crewRoles = new CrewRolesService(store);
+  const crew = new CrewService(store, clock, spawner, config, waker, crewRoles);
   // A reaped actor's claimed crew task is re-queued so work is never stuck (FR-025).
   reaper.onActorDead((actorId, tenantId) => crew.handleActorDead(actorId, tenantId));
   return {
@@ -71,5 +74,6 @@ export function buildServices(
     reaper,
     retention,
     crew,
+    crewRoles,
   };
 }

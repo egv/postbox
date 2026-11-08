@@ -144,7 +144,12 @@ export interface CrewMember {
   id: string;
   tenantId: string;
   crewRunId: string;
-  role: CrewRole;
+  /**
+   * The role key this member fills: a built-in slot (`planner`/`worker`/
+   * `reviewer`) or a custom role key. The orchestration slot it plugs into is
+   * derived from the role definition's {@link RoleKind} (feature 006 FR-005).
+   */
+  role: string;
   bbThreadId: string | null;
   state: CrewMemberState;
   lastHeartbeatAt: string | null;

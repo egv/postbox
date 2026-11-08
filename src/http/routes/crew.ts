@@ -4,10 +4,12 @@ import {
   OutcomeSchema,
   PlanSubmissionSchema,
   ReviewSubmissionSchema,
+  RoleUpsertSchema,
   StartCrewRunSchema,
   type OutcomeInput,
   type PlanSubmissionInput,
   type ReviewSubmissionInput,
+  type RoleUpsertInput,
   type StartCrewRunInput,
 } from '../../contracts/crew';
 import type { Services } from '../../services/container';
@@ -28,6 +30,36 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
   app.get('/crew/runs', (request, reply) => {
     const caller = requireCaller(resolveAuth(services, request));
     void reply.status(200).send(services.crew.listRuns(caller));
+  });
+
+  // Feature 006 (FR-002): manage the per-tenant role definitions the orchestrator
+  // draws on. PostboxError codes map to HTTP status via the shared error handler.
+  app.get('/crew/roles', (request, reply) => {
+    const caller = requireCaller(resolveAuth(services, request));
+    void reply.status(200).send({ roles: services.crewRoles.list(caller.tenantId) });
+  });
+
+  app.put<{ Params: { key: string }; Body: RoleUpsertInput }>(
+    '/crew/roles/:key',
+    { schema: { body: RoleUpsertSchema } },
+    (request, reply) => {
+      const caller = requireCaller(resolveAuth(services, request));
+      const role = services.crewRoles.upsert(caller.tenantId, {
+        key: request.params.key,
+        label: request.body.label,
+        kind: request.body.kind,
+        description: request.body.description,
+        prompt: request.body.prompt,
+        model: request.body.model,
+      });
+      void reply.status(200).send(role);
+    },
+  );
+
+  app.delete<{ Params: { key: string } }>('/crew/roles/:key', (request, reply) => {
+    const caller = requireCaller(resolveAuth(services, request));
+    services.crewRoles.delete(caller.tenantId, request.params.key);
+    void reply.status(204).send();
   });
 
   // Feature 003: resolve a crew member by its bb thread id (identity for agent tools).

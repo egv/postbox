@@ -5,11 +5,13 @@
 // chat-first conversation with compact controls + a steer composer). Data is
 // kept current by periodic polling (≤5s).
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import type { ReactNode, TextareaHTMLAttributes } from "react";
 import { definePluginApp, useRpc, useBbNavigate } from "@get-bb/plugin-sdk/app";
 import type {
   ActivityItem,
   EngineResult,
+  RoleDef,
+  RoleKind,
   RunDetail,
   RunSummary,
   rpcContract,
@@ -597,6 +599,361 @@ function RunDetailView({ rpc, runId, onBack }: { rpc: Rpc; runId: string; onBack
   );
 }
 
+// ---- Feature 006: role & model settings -----------------------------------
+
+/** The built-in roles the engine seeds; their kind/key cannot change and they
+ *  cannot be deleted (only label/description/prompt/model are editable). */
+const BUILTIN_ROLE_KEYS = new Set(["planner", "worker", "reviewer"]);
+const MODELS_DATALIST_ID = "postbox-model-suggestions";
+
+/** A multi-line text field styled like {@link Input} (no Textarea in the kit). */
+function TextArea({
+  value,
+  onChange,
+  rows = 6,
+  ...props
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  rows?: number;
+} & Omit<TextareaHTMLAttributes<HTMLTextAreaElement>, "value" | "onChange">) {
+  return (
+    <textarea
+      value={value}
+      rows={rows}
+      onChange={(e) => onChange(e.target.value)}
+      className="flex w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+      {...props}
+    />
+  );
+}
+
+function Field({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <label className="block space-y-1 text-sm">
+      <span className="text-xs font-medium text-muted-foreground">{label}</span>
+      {children}
+    </label>
+  );
+}
+
+/** A pinned-model picker: free text with the engine's models as suggestions. */
+function ModelInput({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  return (
+    <Input
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      list={MODELS_DATALIST_ID}
+      placeholder="Run/default model (leave blank)"
+      className="h-9"
+    />
+  );
+}
+
+/** Load roles + models once, with a manual reload — settings edits are stateful
+ *  so we deliberately do not poll and clobber in-progress typing. */
+function useRolesAndModels(rpc: Rpc): {
+  roles: RoleDef[] | null;
+  models: string[];
+  status: PollStatus;
+  reload: () => void;
+} {
+  const [roles, setRoles] = useState<RoleDef[] | null>(null);
+  const [models, setModels] = useState<string[]>([]);
+  const [status, setStatus] = useState<PollStatus>("loading");
+  const [nonce, setNonce] = useState(0);
+  useEffect(() => {
+    let stop = false;
+    void (async () => {
+      const [rolesRes, modelsRes] = (await Promise.all([
+        rpc.call("listRoles", null),
+        rpc.call("listModels", null),
+      ])) as [EngineResult<{ roles: RoleDef[] }>, EngineResult<{ models: string[] }>];
+      if (stop) return;
+      if (rolesRes.ok) {
+        setRoles(rolesRes.data.roles);
+        setModels(modelsRes.ok ? modelsRes.data.models : []);
+        setStatus("ok");
+      } else {
+        setStatus(
+          rolesRes.error.code === "unreachable"
+            ? "unreachable"
+            : rolesRes.error.code === "unauthorized"
+              ? "unauthorized"
+              : "error",
+        );
+      }
+    })();
+    return () => {
+      stop = true;
+    };
+  }, [rpc, nonce]);
+  return { roles, models, status, reload: () => setNonce((n) => n + 1) };
+}
+
+/** Edit one role: label/description/prompt/model (+ delete for custom roles). */
+function RoleEditor({
+  rpc,
+  role,
+  onChanged,
+}: {
+  rpc: Rpc;
+  role: RoleDef;
+  onChanged: () => void;
+}) {
+  const [label, setLabel] = useState(role.label);
+  const [description, setDescription] = useState(role.description);
+  const [prompt, setPrompt] = useState(role.prompt);
+  const [model, setModel] = useState(role.model ?? "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+  const builtin = BUILTIN_ROLE_KEYS.has(role.key);
+
+  const run = useCallback(
+    async (fn: () => Promise<unknown>, after: () => void) => {
+      setBusy(true);
+      setError(null);
+      setSaved(false);
+      try {
+        const res = (await fn()) as EngineResult<unknown>;
+        if (res.ok) after();
+        else setError(res.error.message);
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [],
+  );
+
+  const save = () =>
+    void run(
+      () =>
+        rpc.call("upsertRole", {
+          key: role.key,
+          label: label.trim(),
+          kind: role.kind,
+          description,
+          prompt,
+          model: model.trim() === "" ? null : model.trim(),
+        }),
+      () => {
+        setSaved(true);
+        onChanged();
+      },
+    );
+
+  const remove = () => {
+    if (!confirm(`Delete custom role "${role.label}"?`)) return;
+    void run(() => rpc.call("deleteRole", { key: role.key }), onChanged);
+  };
+
+  return (
+    <div className="space-y-3 rounded-lg border border-border bg-card p-4">
+      <div className="flex items-center gap-2">
+        <span className="rounded bg-muted px-2 py-0.5 font-mono text-xs">{role.key}</span>
+        <span className="text-xs text-muted-foreground">{role.kind}</span>
+        {builtin ? (
+          <span className="text-xs text-muted-foreground">(built-in)</span>
+        ) : (
+          <span className="rounded bg-blue-500/15 px-2 py-0.5 text-xs text-blue-600">custom</span>
+        )}
+      </div>
+      <Field label="Label">
+        <Input value={label} onChange={(e) => setLabel(e.target.value)} className="h-9" />
+      </Field>
+      <Field label="Description">
+        <Input
+          value={description}
+          onChange={(e) => setDescription(e.target.value)}
+          className="h-9"
+        />
+      </Field>
+      <Field label="Prompt">
+        <TextArea value={prompt} onChange={setPrompt} rows={8} />
+      </Field>
+      <Field label="Model">
+        <ModelInput value={model} onChange={setModel} />
+      </Field>
+      {error ? (
+        <p role="alert" className="text-sm text-destructive">
+          {error}
+        </p>
+      ) : null}
+      <div className="flex items-center gap-2">
+        <Button type="button" size="sm" disabled={busy || label.trim() === ""} onClick={save}>
+          Save
+        </Button>
+        {!builtin ? (
+          <Button type="button" size="sm" variant="outline" disabled={busy} onClick={remove}>
+            Delete
+          </Button>
+        ) : null}
+        {saved ? <span className="text-xs text-green-600">Saved</span> : null}
+      </div>
+    </div>
+  );
+}
+
+/** Create a new custom (worker- or reviewer-kind) role. */
+function AddRoleForm({ rpc, onAdded }: { rpc: Rpc; onAdded: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [key, setKey] = useState("");
+  const [label, setLabel] = useState("");
+  const [kind, setKind] = useState<RoleKind>("worker");
+  const [description, setDescription] = useState("");
+  const [prompt, setPrompt] = useState("");
+  const [model, setModel] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const reset = () => {
+    setKey("");
+    setLabel("");
+    setKind("worker");
+    setDescription("");
+    setPrompt("");
+    setModel("");
+    setError(null);
+  };
+
+  const create = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = (await rpc.call("upsertRole", {
+        key: key.trim(),
+        label: label.trim(),
+        kind,
+        description,
+        prompt,
+        model: model.trim() === "" ? null : model.trim(),
+      })) as EngineResult<unknown>;
+      if (res.ok) {
+        reset();
+        setOpen(false);
+        onAdded();
+      } else {
+        setError(res.error.message);
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!open) {
+    return (
+      <Button type="button" variant="outline" size="sm" onClick={() => setOpen(true)}>
+        <Icon name="Plus" className="mr-1 size-4" /> Add custom role
+      </Button>
+    );
+  }
+  return (
+    <div className="space-y-3 rounded-lg border border-dashed border-border bg-card p-4">
+      <h3 className="text-sm font-semibold">New custom role</h3>
+      <Field label="Key (safe slug, e.g. security-reviewer)">
+        <Input value={key} onChange={(e) => setKey(e.target.value)} className="h-9" />
+      </Field>
+      <Field label="Label">
+        <Input value={label} onChange={(e) => setLabel(e.target.value)} className="h-9" />
+      </Field>
+      <Field label="Kind">
+        <select
+          value={kind}
+          onChange={(e) => setKind(e.target.value as RoleKind)}
+          className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        >
+          <option value="worker">worker</option>
+          <option value="reviewer">reviewer</option>
+        </select>
+      </Field>
+      <Field label="Description">
+        <Input
+          value={description}
+          onChange={(e) => setDescription(e.target.value)}
+          className="h-9"
+        />
+      </Field>
+      <Field label="Prompt">
+        <TextArea value={prompt} onChange={setPrompt} rows={8} />
+      </Field>
+      <Field label="Model">
+        <ModelInput value={model} onChange={setModel} />
+      </Field>
+      {error ? (
+        <p role="alert" className="text-sm text-destructive">
+          {error}
+        </p>
+      ) : null}
+      <div className="flex items-center gap-2">
+        <Button
+          type="button"
+          size="sm"
+          disabled={busy || key.trim() === "" || label.trim() === ""}
+          onClick={() => void create()}
+        >
+          Create
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          disabled={busy}
+          onClick={() => {
+            reset();
+            setOpen(false);
+          }}
+        >
+          Cancel
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function SettingsPage() {
+  const rpc = useRpc<typeof rpcContract>();
+  const { roles, models, status, reload } = useRolesAndModels(rpc);
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="mx-auto box-border flex min-h-0 w-full max-w-3xl flex-1 flex-col px-4 pb-4 pt-3 md:px-5 md:pt-4">
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto">
+          <div>
+            <h2 className="text-sm font-semibold">Crew roles</h2>
+            <p className="text-xs text-muted-foreground">
+              Edit each role's prompt and pinned model. Built-in roles can be tuned but not removed;
+              add custom worker/reviewer roles the planner can assign work to.
+            </p>
+          </div>
+          <datalist id={MODELS_DATALIST_ID}>
+            {models.map((m) => (
+              <option key={m} value={m} />
+            ))}
+          </datalist>
+          {status !== "ok" && !roles ? (
+            status === "loading" ? (
+              <Empty>Loading roles…</Empty>
+            ) : (
+              <StatusNote status={status} />
+            )
+          ) : roles ? (
+            <>
+              {roles.map((role) => (
+                <RoleEditor key={role.key} rpc={rpc} role={role} onChanged={reload} />
+              ))}
+              <AddRoleForm rpc={rpc} onAdded={reload} />
+            </>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function PostboxPage() {
   const rpc = useRpc<typeof rpcContract>();
   const [openRun, setOpenRun] = useState<string | null>(null);
@@ -622,5 +979,12 @@ export default definePluginApp((app) => {
     icon: "./assets/postbox.svg",
     path: "postbox",
     component: PostboxPage,
+  });
+  app.slots.navPanel({
+    id: "postbox-settings",
+    title: "Postbox Settings",
+    icon: "./assets/postbox.svg",
+    path: "postbox-settings",
+    component: SettingsPage,
   });
 });

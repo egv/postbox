@@ -284,7 +284,23 @@ export class SqliteStore implements Store {
   constructor(dbPath: string) {
     this.db = new Database(dbPath);
     this.db.exec(SCHEMA_SQL);
+    this.migrate();
     this.seedBuiltinRoles(DEFAULT_TENANT);
+  }
+
+  /**
+   * Idempotent column additions for databases created before a column existed.
+   * `CREATE TABLE IF NOT EXISTS` never alters an existing table, so new columns
+   * added to an existing table (e.g. task.role in feature 006) must be applied
+   * here or pre-existing databases error with "no such column".
+   */
+  private migrate(): void {
+    const taskColumns = (
+      this.db.prepare('PRAGMA table_info(task)').all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    if (!taskColumns.includes('role')) {
+      this.db.exec('ALTER TABLE task ADD COLUMN role TEXT');
+    }
   }
 
   /** Seed the built-in role presets for a tenant, leaving any edited role intact. */

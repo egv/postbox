@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { delimiter, isAbsolute, resolve, sep } from 'node:path';
-import type { CrewRole, CrewWorkingContext } from '../domain/types';
+import type { CrewWorkingContext } from '../domain/types';
 import { PostboxError } from '../domain/errors';
 import { buildRoleBrief } from './role-briefs';
 import { logger } from '../obs/logger';
@@ -9,10 +9,15 @@ import { logger } from '../obs/logger';
 export interface SpawnRequest {
   crewRunId: string;
   tenantId: string;
-  role: CrewRole;
+  /** The member's role key (built-in slot or custom role key). */
+  role: string;
   memberActorId: string;
   brief: string;
   workingContext: CrewWorkingContext;
+  /** The role's prompt template (RoleDefinition.prompt), interpolated at spawn. */
+  promptTemplate: string;
+  /** The planner's available-roles roster block, injected at {roleRoster}. */
+  roleRoster?: string | undefined;
   model?: string | undefined;
 }
 
@@ -215,10 +220,11 @@ export function safeToken(value: string, field: string): string {
 
 function buildRolePrompt(request: SpawnRequest): string {
   return buildRoleBrief({
-    role: request.role,
+    prompt: request.promptTemplate,
     crewRunId: request.crewRunId,
     workingContextPath: request.workingContext.repoPath,
     brief: request.brief,
+    roleRoster: request.roleRoster,
   });
 }
 

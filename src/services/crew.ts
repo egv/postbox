@@ -17,8 +17,10 @@ import type {
   CrewRunConfig,
   Task,
 } from '../domain/types';
+import { BUILTIN_ROLE_KEYS } from '../domain/types';
 import { monotonicFactory } from 'ulid';
 import type { Store } from '../store/store';
+import type { CrewRolesService } from './crew-roles';
 import type { Spawner } from './spawner';
 import type { Waker } from './waker';
 
@@ -32,6 +34,8 @@ export interface PlanTaskInput {
   id: string;
   description: string;
   dependsOn?: string[];
+  /** The role key to tag this task for (FR-005); omit for the default worker. */
+  role?: string;
 }
 
 export interface CrewRunView {
@@ -41,7 +45,7 @@ export interface CrewRunView {
   summary: Record<string, unknown> | null;
   members: Array<{
     id: string;
-    role: CrewRole;
+    role: string;
     state: string;
     bbThreadId: string | null;
     currentActivity: string | null;
@@ -110,6 +114,7 @@ export class CrewService {
     private readonly spawner: Spawner,
     private readonly config: Config,
     private readonly waker: Waker,
+    private readonly crewRoles: CrewRolesService,
   ) {}
 
   /** Monotonic id source for activity events so several recorded in the same
@@ -158,7 +163,7 @@ export class CrewService {
     if (run.config.mode !== 'autonomous') return;
     for (const member of this.store.listCrewMembers(run.id)) {
       if (
-        member.role === role &&
+        this.slotForRoleKey(run.tenantId, member.role) === role &&
         member.bbThreadId &&
         member.state !== 'finished' &&
         member.state !== 'dead'
@@ -200,7 +205,12 @@ export class CrewService {
       summary: 'started the crew run',
       detail: input.brief,
     });
-    await this.spawnMember(run, 'planner', runConfig.models.planner);
+    await this.spawnMember(
+      run,
+      'planner',
+      runConfig.models.planner,
+      this.buildRoleRoster(run.tenantId),
+    );
     return run;
   }
 
@@ -226,15 +236,32 @@ export class CrewService {
       throw err;
     }
 
+    // Resolve each task's effective worker role: a tag naming a worker-kind
+    // custom role is kept; untagged, 'worker', or anything else (unknown /
+    // non-worker) becomes a plain built-in worker task (role undefined), so
+    // backward compatibility holds (FR-005).
+    const roleDefs = this.crewRoles.list(run.tenantId);
+    const workerRoleKeys = new Set(
+      roleDefs.filter((r) => r.kind === 'worker' && r.key !== 'worker').map((r) => r.key),
+    );
+    const effectiveRole = (tag: string | undefined): string | undefined =>
+      tag && workerRoleKeys.has(tag) ? tag : undefined;
+
     const now = this.clock.now().toISOString();
-    for (const t of planTasks) {
+    const requestedWorkerRoles = new Set<string>();
+    let hasDefaultWorkerTask = false;
+    for (const t of tasks) {
+      const role = effectiveRole(t.role);
+      if (role) requestedWorkerRoles.add(role);
+      else hasDefaultWorkerTask = true;
       const task: Task = {
         id: `${run.id}:${t.id}`,
         tenantId: run.tenantId,
         crewRunId: run.id,
         description: t.description,
-        dependsOn: t.dependsOn.map((d) => `${run.id}:${d}`),
-        state: t.dependsOn.length === 0 ? 'ready' : 'blocked',
+        dependsOn: (t.dependsOn ?? []).map((d) => `${run.id}:${d}`),
+        ...(role ? { role } : {}),
+        state: (t.dependsOn ?? []).length === 0 ? 'ready' : 'blocked',
         claimedBy: null,
         attempt: 0,
         createdAt: now,
@@ -257,11 +284,22 @@ export class CrewService {
         .join('\n'),
     });
 
-    // Spawn the worker pool + a reviewer.
-    for (let i = 0; i < run.config.workerConcurrency; i += 1) {
-      await this.spawnMember(run, 'worker', run.config.models.worker);
+    // Spawn the configured roster (FR-005): the built-in worker pool for the
+    // default-worker tasks, one member per requested custom worker role, and
+    // every reviewer-kind role. The built-in worker/reviewer honor the run's
+    // per-role model override; custom roles use their own pinned model.
+    if (hasDefaultWorkerTask) {
+      for (let i = 0; i < run.config.workerConcurrency; i += 1) {
+        await this.spawnMember(run, 'worker', run.config.models.worker);
+      }
     }
-    await this.spawnMember(run, 'reviewer', run.config.models.reviewer);
+    for (const key of requestedWorkerRoles) {
+      await this.spawnMember(run, key);
+    }
+    for (const def of roleDefs.filter((r) => r.kind === 'reviewer')) {
+      const override = def.key === 'reviewer' ? run.config.models.reviewer : undefined;
+      await this.spawnMember(run, def.key, override);
+    }
   }
 
   claimTask(caller: Caller, runId: string): Task | null {
@@ -567,13 +605,56 @@ export class CrewService {
     return run;
   }
 
-  /** Require the caller to be a crew member of this run holding the given role. */
+  /**
+   * Require the caller to be a crew member of this run filling the given
+   * orchestration slot. A custom worker-/reviewer-kind role satisfies the
+   * `worker`/`reviewer` slot via its definition's kind (FR-005).
+   */
   private requireMemberRole(caller: Caller, run: CrewRun, role: CrewRole): CrewMember {
     const member = this.store.getCrewMember(caller.tenantId, caller.actorId);
-    if (!member || member.crewRunId !== run.id || member.role !== role) {
+    if (
+      !member ||
+      member.crewRunId !== run.id ||
+      this.slotForRoleKey(run.tenantId, member.role) !== role
+    ) {
       throw new PostboxError('FORBIDDEN', `caller is not the ${role} of run ${run.id}`);
     }
     return member;
+  }
+
+  /**
+   * The orchestration slot a role key fills, derived from its definition's kind
+   * (coordinator → planner). Falls back to the built-in map then `worker` so a
+   * lookup never throws in the wake/claim hot paths (FR-005).
+   */
+  private slotForRoleKey(tenantId: string, roleKey: string): CrewRole {
+    const kind =
+      this.store.getRoleDefinition(tenantId, roleKey)?.kind ?? BUILTIN_ROLE_KEYS[roleKey];
+    if (kind === 'coordinator') return 'planner';
+    if (kind === 'reviewer') return 'reviewer';
+    return 'worker';
+  }
+
+  /**
+   * The planner's available-roles block (FR-005): the worker-/reviewer-kind role
+   * keys + descriptions the planner can tag tasks with. A leading blank line lets
+   * it append cleanly after the planner prompt's `{roleRoster}` placeholder.
+   */
+  private buildRoleRoster(tenantId: string): string {
+    // Only list CUSTOM worker/reviewer roles: with just the built-ins (the
+    // default), the roster is empty and the planner's brief stays byte-equal to
+    // pre-006 — the orchestration is fully dormant until a custom role is added.
+    const roles = this.crewRoles
+      .list(tenantId)
+      .filter(
+        (r) => (r.kind === 'worker' || r.kind === 'reviewer') && !(r.key in BUILTIN_ROLE_KEYS),
+      );
+    if (roles.length === 0) return '';
+    const lines = roles.map((r) => `- ${r.key} (${r.kind}): ${r.description}`).join('\n');
+    return (
+      `\n\nAvailable roles you can tag a task with (set crew_submit_plan task.role; ` +
+      `omit for the default worker). Reviewer-kind roles review any completed task:\n${lines}`
+    );
   }
 
   private transitionRun(
@@ -640,8 +721,16 @@ export class CrewService {
     }
   }
 
-  private async spawnMember(run: CrewRun, role: CrewRole, model?: string): Promise<CrewMember> {
+  private async spawnMember(
+    run: CrewRun,
+    role: string,
+    model?: string,
+    roleRoster?: string,
+  ): Promise<CrewMember> {
     const now = this.clock.now().toISOString();
+    // Read the (seeded, editable) role definition: its prompt is the agent's
+    // brief template and its pinned model is used unless the run overrode it.
+    const roleDef = this.crewRoles.get(run.tenantId, role);
     const memberActorId = newId();
     const actor: Actor = {
       id: memberActorId,
@@ -670,7 +759,9 @@ export class CrewService {
       memberActorId,
       brief: run.brief,
       workingContext: run.workingContext,
-      model,
+      promptTemplate: roleDef.prompt,
+      roleRoster,
+      model: model ?? roleDef.model ?? undefined,
     });
     const withThread: CrewMember = { ...member, bbThreadId: result.bbThreadId };
     this.store.updateCrewMember(withThread);

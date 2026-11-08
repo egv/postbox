@@ -34,6 +34,9 @@ export const PlanSubmissionSchema = Type.Object(
         id: Type.String({ minLength: 1 }),
         description: Type.String(),
         dependsOn: Type.Optional(Type.Array(Type.String())),
+        // The role key to tag this task for (feature 006 FR-005); omit for the
+        // default built-in worker.
+        role: Type.Optional(Type.String()),
       }),
       { minItems: 1 },
     ),
@@ -68,6 +71,51 @@ export const GuidanceSchema = Type.Object(
   { guidance: Type.String({ minLength: 1 }) },
   { $id: 'Guidance', additionalProperties: false },
 );
+
+/** The orchestration kind a role plugs into (feature 006 FR-001). */
+const RoleKindSchema = Type.Union([
+  Type.Literal('coordinator'),
+  Type.Literal('worker'),
+  Type.Literal('reviewer'),
+]);
+
+/** A role definition as returned by GET /crew/roles (feature 006 FR-002). */
+export const RoleDefinitionSchema = Type.Object(
+  {
+    key: Type.String(),
+    label: Type.String(),
+    kind: RoleKindSchema,
+    description: Type.String(),
+    prompt: Type.String(),
+    model: Type.Union([Type.String(), Type.Null()]),
+  },
+  { $id: 'RoleDefinition', additionalProperties: false },
+);
+export type RoleDefinitionView = Static<typeof RoleDefinitionSchema>;
+
+/** The role list returned by GET /crew/roles. */
+export const RoleListSchema = Type.Object(
+  { roles: Type.Array(RoleDefinitionSchema) },
+  { $id: 'RoleList', additionalProperties: false },
+);
+export type RoleList = Static<typeof RoleListSchema>;
+
+/**
+ * Upsert body for PUT /crew/roles/:key (the key comes from the path). A built-in
+ * role rejects a kind change; a custom role must be worker- or reviewer-kind —
+ * both enforced by CrewRolesService.
+ */
+export const RoleUpsertSchema = Type.Object(
+  {
+    label: Type.String({ minLength: 1 }),
+    kind: RoleKindSchema,
+    description: Type.String(),
+    prompt: Type.String(),
+    model: Type.Union([Type.String(), Type.Null()]),
+  },
+  { $id: 'RoleUpsert', additionalProperties: false },
+);
+export type RoleUpsertInput = Static<typeof RoleUpsertSchema>;
 
 /** A crew-run list item (feature 002 read). */
 export const CrewRunSummarySchema = Type.Object(

@@ -7,7 +7,12 @@ import {
   SendMessageSchema,
   SendResultSchema,
 } from './messaging';
-import { CrewRunSummarySchema } from './crew';
+import {
+  CrewRunSummarySchema,
+  RoleDefinitionSchema,
+  RoleListSchema,
+  RoleUpsertSchema,
+} from './crew';
 import { ModelsResponseSchema } from './models';
 
 /**
@@ -89,6 +94,33 @@ export function buildOpenApiDocument(): Record<string, unknown> {
           },
         },
       },
+      '/crew/roles': {
+        get: {
+          operationId: 'listCrewRoles',
+          responses: {
+            '200': { description: 'Role definitions (tenant)', content: json(RoleListSchema) },
+          },
+        },
+      },
+      '/crew/roles/{key}': {
+        put: {
+          operationId: 'upsertCrewRole',
+          requestBody: { required: true, content: json(RoleUpsertSchema) },
+          responses: {
+            '200': { description: 'Upserted role', content: json(RoleDefinitionSchema) },
+            '400': errorResponse,
+            '403': errorResponse,
+          },
+        },
+        delete: {
+          operationId: 'deleteCrewRole',
+          responses: {
+            '204': { description: 'Deleted' },
+            '403': errorResponse,
+            '404': errorResponse,
+          },
+        },
+      },
       '/actors/{actorId}/inbox': {
         get: {
           operationId: 'readActorInbox',
@@ -127,6 +159,9 @@ export function buildOpenApiDocument(): Record<string, unknown> {
         AckResult: AckResultSchema,
         CrewRunSummary: CrewRunSummarySchema,
         ModelsResponse: ModelsResponseSchema,
+        RoleDefinition: RoleDefinitionSchema,
+        RoleList: RoleListSchema,
+        RoleUpsert: RoleUpsertSchema,
         ActorSummary: ActorSummarySchema,
         InboxItemView: InboxItemViewSchema,
       },
