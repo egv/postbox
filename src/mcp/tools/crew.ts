@@ -50,6 +50,12 @@ export const crewTools: ToolDef[] = [
     },
   },
   {
+    name: 'postbox_crew_list',
+    description: "List the tenant's crew runs as summaries (newest first).",
+    inputSchema: Type.Object({}, { $id: 'CrewListArgs' }),
+    handler: (services, ctx) => services.crew.listRuns(requireCaller(ctx)),
+  },
+  {
     name: 'postbox_crew_status',
     description: 'Get live crew-run state: task graph, members, reviews.',
     inputSchema: RunIdSchema,

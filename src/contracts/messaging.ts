@@ -38,3 +38,38 @@ export const InboxQuerySchema = Type.Object({
   wait: Type.Optional(Type.Integer({ minimum: 0, maximum: 60 })),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200 })),
 });
+
+/** An actor list item (feature 002 read). */
+export const ActorSummarySchema = Type.Object(
+  {
+    id: Type.String(),
+    displayName: Type.String(),
+    kind: Type.Union([Type.Literal('agent'), Type.Literal('human')]),
+  },
+  { $id: 'ActorSummary' },
+);
+export type ActorSummary = Static<typeof ActorSummarySchema>;
+
+/** A row in a per-actor inbox browse (feature 002 read). */
+export const InboxItemViewSchema = Type.Object(
+  {
+    deliveryId: Type.String(),
+    messageId: Type.String(),
+    senderActorId: Type.String(),
+    type: Type.Union([
+      Type.Literal('message'),
+      Type.Literal('request'),
+      Type.Literal('reply'),
+      Type.Literal('event'),
+    ]),
+    bodyPreview: Type.String(),
+    state: Type.Union([
+      Type.Literal('pending'),
+      Type.Literal('acknowledged'),
+      Type.Literal('aged_out'),
+    ]),
+    createdAt: Type.String(),
+  },
+  { $id: 'InboxItemView' },
+);
+export type InboxItemView = Static<typeof InboxItemViewSchema>;

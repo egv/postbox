@@ -40,13 +40,13 @@ after that follow spec priority: US1 (P1) → US2 (P2) → US4 (P2) → US3 (P3)
 
 ### (A) Engine additive read endpoints — in the existing `src/` package
 
-- [ ] T004 [P] Add read-shape TypeBox schemas: `CrewRunSummary` in `src/contracts/crew.ts`; `ActorSummary` + `InboxItemView` in `src/contracts/messaging.ts`, matching `contracts/engine-reads.openapi.yaml`
-- [ ] T005 Write contract test (HTTP + MCP parity) for `listCrewRuns` / `listActors` / `readActorInbox` in `tests/contract/reads.contract.test.ts` — MUST FAIL before T006–T009
-- [ ] T006 [P] Extend the `Store` with read methods in `src/store/store.ts` + `src/store/memory.ts` + `src/store/sqlite/sqlite-store.ts`: `listCrewRuns(tenantId)` (newest-first), `listActors(tenantId)`, `listInboxForActor(tenantId, actorId, limit)` (all delivery states, newest-first, bounded)
-- [ ] T007 Add read-only service methods: `CrewService.listRuns` (returns summaries with `counts {tasks,shipped,needsHuman,failed,blocked}`), `ActorService.list`, and an actor-inbox read in `src/services/bus.ts` (or `actors.ts`) — all tenant-scoped
-- [ ] T008 Implement HTTP routes `GET /crew/runs`, `GET /actors`, `GET /actors/:id/inbox` in `src/http/routes/` (reuse auth/tenant resolution; `:id` outside tenant → 404)
-- [ ] T009 Register MCP tools `postbox_crew_list`, `postbox_list_actors`, `postbox_actor_inbox` in `src/mcp/tools/` and add to `allTools`; make T005 green over both transports
-- [ ] T010 Regression gate: run the existing 001 suite (`npm test`) and confirm no existing operation/response/behavior changed (SC-008)
+- [X] T004 [P] Add read-shape TypeBox schemas: `CrewRunSummary` in `src/contracts/crew.ts`; `ActorSummary` + `InboxItemView` in `src/contracts/messaging.ts`, matching `contracts/engine-reads.openapi.yaml`
+- [X] T005 Write contract test (HTTP + MCP parity) for `listCrewRuns` / `listActors` / `readActorInbox` in `tests/contract/reads.contract.test.ts` — MUST FAIL before T006–T009
+- [X] T006 [P] Extend the `Store` with read methods in `src/store/store.ts` + `src/store/memory.ts` + `src/store/sqlite/sqlite-store.ts`: `listCrewRuns(tenantId)` (newest-first), `listActors(tenantId)`, `listInboxForActor(tenantId, actorId, limit)` (all delivery states, newest-first, bounded)
+- [X] T007 Add read-only service methods: `CrewService.listRuns` (returns summaries with `counts {tasks,shipped,needsHuman,failed,blocked}`), `ActorService.list`, and an actor-inbox read in `src/services/bus.ts` (or `actors.ts`) — all tenant-scoped
+- [X] T008 Implement HTTP routes `GET /crew/runs`, `GET /actors`, `GET /actors/:id/inbox` in `src/http/routes/` (reuse auth/tenant resolution; `:id` outside tenant → 404)
+- [X] T009 Register MCP tools `postbox_crew_list`, `postbox_list_actors`, `postbox_actor_inbox` in `src/mcp/tools/` and add to `allTools`; make T005 green over both transports
+- [X] T010 Regression gate: run the existing 001 suite (`npm test`) and confirm no existing operation/response/behavior changed (SC-008)
 
 ### (B) Plugin server proxy + frontend plumbing — in `bb-plugin-postbox/`
 

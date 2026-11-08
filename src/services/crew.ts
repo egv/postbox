@@ -4,6 +4,7 @@ import { PostboxError } from '../domain/errors';
 import { newId } from '../domain/ids';
 import { applyReview, type ReviewDecision } from '../domain/review';
 import { readyTaskIds, validatePlan, type PlanTask } from '../domain/taskgraph';
+import type { CrewRunSummary } from '../contracts/crew';
 import { withCrewRun } from '../obs/logger';
 import type {
   Actor,
@@ -292,6 +293,25 @@ export class CrewService {
       members: this.store.listCrewMembers(run.id),
       tasks: this.store.listTasks(run.id),
     };
+  }
+
+  /** Read-only: list the tenant's crew runs as summaries (feature 002). */
+  listRuns(caller: Caller): CrewRunSummary[] {
+    return this.store.listCrewRuns(caller.tenantId).map((run) => {
+      const tasks = this.store.listTasks(run.id);
+      return {
+        id: run.id,
+        state: run.state,
+        createdAt: run.createdAt,
+        counts: {
+          tasks: tasks.length,
+          shipped: tasks.filter((t) => t.state === 'completed').length,
+          needsHuman: tasks.filter((t) => t.state === 'needs_human').length,
+          failed: tasks.filter((t) => t.state === 'failed').length,
+          blocked: tasks.filter((t) => t.state === 'blocked').length,
+        },
+      };
+    });
   }
 
   /** Mark crew members still 'spawning' past the join timeout as dead (FR-018). */

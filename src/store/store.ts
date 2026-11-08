@@ -34,6 +34,10 @@ export interface Store {
   // Actors
   getActor(tenantId: string, id: string): Actor | undefined;
   insertActor(actor: Actor): void;
+  /** List a tenant's actors (feature 002 read). */
+  listActors(tenantId: string): Actor[];
+  /** A given actor's deliveries joined with messages, all states, newest-first, bounded (feature 002 read). */
+  listInboxForActor(tenantId: string, actorId: string, limit: number): InboxEntry[];
 
   // Credentials
   insertCredential(credential: Credential): void;
@@ -80,6 +84,8 @@ export interface Store {
   insertCrewRun(run: CrewRun): void;
   getCrewRun(tenantId: string, id: string): CrewRun | undefined;
   updateCrewRun(run: CrewRun): void;
+  /** List a tenant's crew runs, newest-first (feature 002 read). */
+  listCrewRuns(tenantId: string): CrewRun[];
 
   // Crew members (member id === its actor id)
   insertCrewMember(member: CrewMember): void;

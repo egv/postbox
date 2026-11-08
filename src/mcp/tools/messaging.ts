@@ -1,3 +1,4 @@
+import { Type } from '@sinclair/typebox';
 import { RegisterActorSchema, type RegisterActorInput } from '../../contracts/common';
 import {
   AckRequestSchema,
@@ -53,5 +54,28 @@ export const messagingTools: ToolDef[] = [
       const input = args as unknown as AckRequestInput;
       return { acknowledged: services.bus.ack(requireCaller(ctx), input.messageIds) };
     },
+  },
+  {
+    name: 'postbox_list_actors',
+    description: "List the tenant's actors (feature 002 read).",
+    inputSchema: Type.Object({}, { $id: 'ListActorsArgs' }),
+    handler: (services, ctx) => services.actors.list(ctx.tenantId),
+  },
+  {
+    name: 'postbox_actor_inbox',
+    description: "Read a given actor's messages (all states, newest-first, bounded).",
+    inputSchema: Type.Object(
+      {
+        actorId: Type.String(),
+        limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200 })),
+      },
+      { $id: 'ActorInboxArgs' },
+    ),
+    handler: (services, ctx, args) =>
+      services.bus.readActorInbox(
+        requireCaller(ctx),
+        args.actorId as string,
+        typeof args.limit === 'number' ? args.limit : 50,
+      ),
   },
 ];

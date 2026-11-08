@@ -15,6 +15,12 @@ export interface TopicResolver {
 
 const emptyTopicResolver: TopicResolver = { recipients: () => [] };
 
+/** A short, printable preview of a message body for inbox list rows. */
+function previewOf(body: unknown): string {
+  const text = typeof body === 'string' ? body : JSON.stringify(body ?? null);
+  return text.length > 140 ? `${text.slice(0, 140)}…` : text;
+}
+
 export interface SendInput {
   destKind: 'actor' | 'topic';
   dest: string;
@@ -167,6 +173,35 @@ export class BusService {
       acknowledged.push(item.messageId);
     }
     return acknowledged;
+  }
+
+  /** Read-only: a given actor's messages, all states, newest-first, bounded
+   *  (feature 002). Throws NOT_FOUND if the actor is not in the tenant. */
+  readActorInbox(
+    caller: Caller,
+    actorId: string,
+    limit: number,
+  ): Array<{
+    deliveryId: string;
+    messageId: string;
+    senderActorId: string;
+    type: MessageType;
+    bodyPreview: string;
+    state: 'pending' | 'acknowledged' | 'aged_out';
+    createdAt: string;
+  }> {
+    if (!this.store.getActor(caller.tenantId, actorId)) {
+      throw new PostboxError('NOT_FOUND', `unknown actor: ${actorId}`);
+    }
+    return this.store.listInboxForActor(caller.tenantId, actorId, limit).map((e) => ({
+      deliveryId: e.delivery.id,
+      messageId: e.message.id,
+      senderActorId: e.message.senderActorId,
+      type: e.message.type,
+      bodyPreview: previewOf(e.message.body),
+      state: e.delivery.state,
+      createdAt: e.message.createdAt,
+    }));
   }
 
   private toItem(deliveryId: string, m: Message): InboxItem {

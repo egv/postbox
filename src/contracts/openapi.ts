@@ -2,9 +2,12 @@ import { ActorSchema, ErrorSchema, RegisterActorSchema } from './common';
 import {
   AckRequestSchema,
   AckResultSchema,
+  ActorSummarySchema,
+  InboxItemViewSchema,
   SendMessageSchema,
   SendResultSchema,
 } from './messaging';
+import { CrewRunSummarySchema } from './crew';
 
 /**
  * Assemble the OpenAPI document from the single TypeBox schema source. The HTTP
@@ -32,6 +35,19 @@ export function buildOpenApiDocument(): Record<string, unknown> {
           requestBody: { required: true, content: json(RegisterActorSchema) },
           responses: { '201': { description: 'Created', content: json(ActorSchema) } },
         },
+        get: {
+          operationId: 'listActors',
+          responses: {
+            '200': {
+              description: 'Actor summaries (tenant)',
+              content: {
+                'application/json': {
+                  schema: { type: 'array', items: { $ref: '#/components/schemas/ActorSummary' } },
+                },
+              },
+            },
+          },
+        },
       },
       '/messages': {
         post: {
@@ -47,6 +63,37 @@ export function buildOpenApiDocument(): Record<string, unknown> {
         get: {
           operationId: 'fetchInbox',
           responses: { '200': { description: 'Pending deliveries' } },
+        },
+      },
+      '/crew/runs': {
+        get: {
+          operationId: 'listCrewRuns',
+          responses: {
+            '200': {
+              description: 'Crew run summaries (tenant)',
+              content: {
+                'application/json': {
+                  schema: { type: 'array', items: { $ref: '#/components/schemas/CrewRunSummary' } },
+                },
+              },
+            },
+          },
+        },
+      },
+      '/actors/{actorId}/inbox': {
+        get: {
+          operationId: 'readActorInbox',
+          responses: {
+            '200': {
+              description: "An actor's inbox items",
+              content: {
+                'application/json': {
+                  schema: { type: 'array', items: { $ref: '#/components/schemas/InboxItemView' } },
+                },
+              },
+            },
+            '404': errorResponse,
+          },
         },
       },
       '/inbox/ack': {
@@ -69,6 +116,9 @@ export function buildOpenApiDocument(): Record<string, unknown> {
         SendResult: SendResultSchema,
         AckRequest: AckRequestSchema,
         AckResult: AckResultSchema,
+        CrewRunSummary: CrewRunSummarySchema,
+        ActorSummary: ActorSummarySchema,
+        InboxItemView: InboxItemViewSchema,
       },
     },
   };

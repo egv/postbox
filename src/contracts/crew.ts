@@ -68,3 +68,29 @@ export const GuidanceSchema = Type.Object(
   { guidance: Type.String({ minLength: 1 }) },
   { $id: 'Guidance', additionalProperties: false },
 );
+
+/** A crew-run list item (feature 002 read). */
+export const CrewRunSummarySchema = Type.Object(
+  {
+    id: Type.String(),
+    state: Type.Union([
+      Type.Literal('planning'),
+      Type.Literal('executing'),
+      Type.Literal('reviewing'),
+      Type.Literal('paused'),
+      Type.Literal('done'),
+      Type.Literal('stopped'),
+      Type.Literal('failed'),
+    ]),
+    createdAt: Type.String(),
+    counts: Type.Object({
+      tasks: Type.Integer(),
+      shipped: Type.Integer(),
+      needsHuman: Type.Integer(),
+      failed: Type.Integer(),
+      blocked: Type.Integer(),
+    }),
+  },
+  { $id: 'CrewRunSummary' },
+);
+export type CrewRunSummary = Static<typeof CrewRunSummarySchema>;

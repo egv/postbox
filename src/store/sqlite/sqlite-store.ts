@@ -264,6 +264,37 @@ export class SqliteStore implements Store {
       )
       .run(a.id, a.tenantId, a.displayName, a.kind, a.createdAt);
   }
+  listActors(tenantId: string): Actor[] {
+    const rows = this.db
+      .prepare('SELECT * FROM actor WHERE tenant_id = ? ORDER BY id ASC')
+      .all(tenantId) as Array<{
+      id: string;
+      tenant_id: string;
+      display_name: string;
+      kind: string;
+      created_at: string;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      tenantId: r.tenant_id,
+      displayName: r.display_name,
+      kind: r.kind as Actor['kind'],
+      createdAt: r.created_at,
+    }));
+  }
+  listInboxForActor(tenantId: string, actorId: string, limit: number): InboxEntry[] {
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM delivery WHERE tenant_id = ? AND recipient_actor_id = ? ORDER BY id DESC LIMIT ?',
+      )
+      .all(tenantId, actorId, limit) as DeliveryRow[];
+    const out: InboxEntry[] = [];
+    for (const row of rows) {
+      const message = this.getMessage(tenantId, row.message_id);
+      if (message) out.push({ delivery: toDelivery(row), message });
+    }
+    return out;
+  }
 
   insertCredential(c: Credential): void {
     this.db
@@ -516,6 +547,12 @@ export class SqliteStore implements Store {
         run.updatedAt,
         run.id,
       );
+  }
+  listCrewRuns(tenantId: string): CrewRun[] {
+    const rows = this.db
+      .prepare('SELECT * FROM crew_run WHERE tenant_id = ? ORDER BY id DESC')
+      .all(tenantId) as CrewRunRow[];
+    return rows.map(toCrewRun);
   }
 
   insertCrewMember(m: CrewMember): void {

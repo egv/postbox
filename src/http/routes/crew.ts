@@ -25,6 +25,11 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
     },
   );
 
+  app.get('/crew/runs', (request, reply) => {
+    const caller = requireCaller(resolveAuth(services, request));
+    void reply.status(200).send(services.crew.listRuns(caller));
+  });
+
   app.get<{ Params: { id: string } }>('/crew/runs/:id', (request, reply) => {
     const caller = requireCaller(resolveAuth(services, request));
     void reply.status(200).send(crewRunView(services.crew.getRunDetail(caller, request.params.id)));

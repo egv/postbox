@@ -25,6 +25,13 @@ export class ActorService {
     this.store.insertActor(actor);
     return actor;
   }
+
+  /** Read-only: list the tenant's actors as summaries (feature 002). */
+  list(tenantId: string): Array<{ id: string; displayName: string; kind: Actor['kind'] }> {
+    return this.store
+      .listActors(tenantId)
+      .map((a) => ({ id: a.id, displayName: a.displayName, kind: a.kind }));
+  }
 }
 
 /** Ensure the well-known default tenant exists (single-user/local mode). */
