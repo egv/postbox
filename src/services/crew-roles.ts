@@ -55,7 +55,11 @@ export class CrewRolesService {
   upsert(tenantId: string, def: RoleDefinition): RoleDefinition {
     this.ensureSeeded(tenantId);
     safeToken(def.key, 'key');
-    if (def.model !== null) safeToken(def.model, 'model');
+    // An empty model means "use the run/default model" — normalize to null.
+    // (Fastify's ajv coerces a JSON null in the model union to "", so without
+    // this an operator can't clear a role's pinned model via the API or UI.)
+    const model = def.model === '' ? null : def.model;
+    if (model !== null) safeToken(model, 'model');
     if (!VALID_KINDS.includes(def.kind)) {
       throw new PostboxError('INVALID_BODY', `invalid role kind: ${def.kind}`);
     }
@@ -73,7 +77,7 @@ export class CrewRolesService {
       throw new PostboxError('INVALID_BODY', 'custom roles must be worker- or reviewer-kind');
     }
 
-    this.store.upsertRoleDefinition(tenantId, { ...def, tags });
+    this.store.upsertRoleDefinition(tenantId, { ...def, model, tags });
     return this.get(tenantId, def.key);
   }
 

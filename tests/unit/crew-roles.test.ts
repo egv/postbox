@@ -31,6 +31,12 @@ const custom = (over: Partial<RoleDefinition>): RoleDefinition => ({
 });
 
 describe('CrewRolesService CRUD guards (006 FR-002)', () => {
+  it('normalizes an empty model to null (use the default model)', () => {
+    const s = svc();
+    const saved = s.upsert(DEFAULT_TENANT, custom({ key: 'analyzer', model: '' }));
+    expect(saved.model).toBeNull();
+  });
+
   it('seeds the three built-ins on first read', () => {
     const s = svc();
     expect(
