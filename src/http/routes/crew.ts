@@ -40,14 +40,12 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
         void reply.status(404).send({ code: 'NOT_FOUND', message: 'no crew member for thread' });
         return;
       }
-      void reply
-        .status(200)
-        .send({
-          id: member.id,
-          role: member.role,
-          crewRunId: member.crewRunId,
-          state: member.state,
-        });
+      void reply.status(200).send({
+        id: member.id,
+        role: member.role,
+        crewRunId: member.crewRunId,
+        state: member.state,
+      });
     },
   );
 
