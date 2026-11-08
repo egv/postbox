@@ -1,0 +1,109 @@
+openapi: 3.1.0
+info:
+  title: Postbox API — additive read endpoints (feature 002)
+  version: 0.2.0
+  description: >
+    New READ-ONLY operations added to the 001 engine so the sidebar panel can
+    list crew runs, list actors, and read a chosen actor's inbox. These are
+    additive: no existing 001 operation, response, or behavior changes. All
+    operations are tenant-scoped exactly like 001 (credential-derived tenant in
+    multi mode; default tenant in local). Errors reuse the 001 `Error` envelope.
+servers:
+  - url: http://localhost:7000/v1
+security:
+  - bearerAuth: []
+tags: [crew, messaging]
+
+paths:
+  /crew/runs:
+    get:
+      tags: [crew]
+      operationId: listCrewRuns
+      summary: List crew-run summaries for the tenant (newest first).
+      responses:
+        '200':
+          description: Crew run summaries
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/CrewRunSummary' } }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /actors:
+    get:
+      tags: [messaging]
+      operationId: listActors
+      summary: List actors for the tenant.
+      responses:
+        '200':
+          description: Actor summaries
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/ActorSummary' } }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /actors/{actorId}/inbox:
+    get:
+      tags: [messaging]
+      operationId: readActorInbox
+      summary: Read a given actor's messages (all states, newest first, bounded).
+      parameters:
+        - { name: actorId, in: path, required: true, schema: { type: string } }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        '200':
+          description: Inbox items
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/InboxItemView' } }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }   # unknown actor in tenant
+
+components:
+  securitySchemes:
+    bearerAuth: { type: http, scheme: bearer }
+  responses:
+    Error:
+      description: Structured error (reuses the 001 Error envelope)
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+  schemas:
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }
+        correlationId: { type: string }
+    CrewRunSummary:
+      type: object
+      required: [id, state, createdAt, counts]
+      properties:
+        id: { type: string }
+        state: { type: string, enum: [planning, executing, reviewing, paused, done, stopped, failed] }
+        createdAt: { type: string, format: date-time }
+        counts:
+          type: object
+          required: [tasks, shipped, needsHuman, failed, blocked]
+          properties:
+            tasks: { type: integer }
+            shipped: { type: integer }
+            needsHuman: { type: integer }
+            failed: { type: integer }
+            blocked: { type: integer }
+    ActorSummary:
+      type: object
+      required: [id, displayName, kind]
+      properties:
+        id: { type: string }
+        displayName: { type: string }
+        kind: { type: string, enum: [agent, human] }
+    InboxItemView:
+      type: object
+      required: [deliveryId, messageId, senderActorId, type, state, createdAt]
+      properties:
+        deliveryId: { type: string }
+        messageId: { type: string }
+        senderActorId: { type: string }
+        type: { type: string, enum: [message, request, reply, event] }
+        bodyPreview: { type: string }
+        state: { type: string, enum: [pending, acknowledged, aged_out] }
+        createdAt: { type: string, format: date-time }
