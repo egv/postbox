@@ -122,8 +122,8 @@ after that follow spec priority: US1 (P1) → US2 (P2) → US4 (P2) → US3 (P3)
 
 ## Phase 7: Polish & Cross-Cutting
 
-- [ ] T032 [P] Finalize `bb-plugin-postbox/skills/postbox/SKILL.md` (settings, operating constraints, how the panel maps to the engine)
-- [ ] T033 [P] Add `bb-plugin-postbox/README.md` (install, settings, dev loop)
+- [X] T032 [P] Finalize `bb-plugin-postbox/skills/postbox/SKILL.md` (settings, operating constraints, how the panel maps to the engine)
+- [X] T033 [P] Add `bb-plugin-postbox/README.md` (install, settings, dev loop)
 - [ ] T034 Run `bb plugin types` + `bb plugin build` clean; large-list guard — run list / task graph / inbox stay navigable (paging or virtualization) for big data (FR-014)
 - [ ] T035 Final gate: engine `npm test` green (incl. new reads), plugin builds, and `quickstart.md` scenarios 1–4 pass
 
