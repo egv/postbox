@@ -2,6 +2,7 @@ import { loadConfig } from './config/config';
 import { systemClock } from './domain/clock';
 import { SqliteStore } from './store/sqlite/sqlite-store';
 import { buildServices } from './services/container';
+import { BbCliSpawner, FakeSpawner } from './services/spawner';
 import { buildApp } from './http/app';
 import { createMcpServer } from './mcp/server';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -16,7 +17,10 @@ import { logger } from './obs/logger';
 async function main(): Promise<void> {
   const config = loadConfig();
   const store = new SqliteStore(config.dbPath);
-  const services = buildServices(config, store, systemClock);
+  // POSTBOX_SPAWNER=none uses a fake spawner that records crew members without
+  // launching real bb agents — for demos/dev where you drive the run via the API.
+  const spawner = process.env.POSTBOX_SPAWNER === 'none' ? new FakeSpawner() : new BbCliSpawner();
+  const services = buildServices(config, store, systemClock, spawner);
 
   const [subcommand, ...rest] = process.argv.slice(2);
 
