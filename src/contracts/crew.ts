@@ -73,6 +73,7 @@ export const GuidanceSchema = Type.Object(
 export const CrewRunSummarySchema = Type.Object(
   {
     id: Type.String(),
+    title: Type.String(),
     state: Type.Union([
       Type.Literal('planning'),
       Type.Literal('executing'),

@@ -20,6 +20,7 @@ export type EngineResult<T> =
 // source of truth and already validated these shapes).
 export interface RunSummary {
   id: string;
+  title: string;
   state: string;
   createdAt: string;
   counts: { tasks: number; shipped: number; needsHuman: number; failed: number; blocked: number };
@@ -45,21 +46,6 @@ export interface RunDetail {
     attempt: number;
   }>;
 }
-export interface ActorSummary {
-  id: string;
-  displayName: string;
-  kind: string;
-}
-export interface InboxItem {
-  deliveryId: string;
-  messageId: string;
-  senderActorId: string;
-  type: string;
-  bodyPreview: string;
-  body: unknown;
-  state: string;
-  createdAt: string;
-}
 export interface ActivityItem {
   id: string;
   kind: string;
@@ -77,14 +63,6 @@ export const rpcContract = defineRpcContract({
   listRuns: { input: z.null(), output: z.unknown() },
   getRun: { input: runIdInput, output: z.unknown() },
   getActivity: { input: runIdInput, output: z.unknown() },
-  listActors: { input: z.null(), output: z.unknown() },
-  getInbox: {
-    input: z.object({
-      actorId: z.string().min(1),
-      limit: z.number().int().min(1).max(200).optional(),
-    }),
-    output: z.unknown(),
-  },
   pauseRun: { input: runIdInput, output: z.unknown() },
   resumeRun: { input: runIdInput, output: z.unknown() },
   cancelRun: { input: runIdInput, output: z.unknown() },
@@ -158,9 +136,6 @@ export default async function plugin(bb: BbPluginApi) {
     getRun: ({ runId }) => engineFetch<RunDetail>(`/crew/runs/${encodeURIComponent(runId)}`),
     getActivity: ({ runId }) =>
       engineFetch<ActivityItem[]>(`/crew/runs/${encodeURIComponent(runId)}/activity`),
-    listActors: () => engineFetch<ActorSummary[]>("/actors"),
-    getInbox: ({ actorId, limit }) =>
-      engineFetch<InboxItem[]>(`/actors/${encodeURIComponent(actorId)}/inbox?limit=${limit ?? 50}`),
     pauseRun: ({ runId }) =>
       engineFetch(`/crew/runs/${encodeURIComponent(runId)}/pause`, { method: "POST" }),
     resumeRun: ({ runId }) =>

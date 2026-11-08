@@ -1,17 +1,15 @@
 // bb-plugin-postbox — frontend entry (the Postbox sidebar panel).
 //
 // Renders natively in bb desktop/web/mobile. Talks ONLY to the plugin server
-// RPC (no engine URL or token here). Views: crew-run list, run detail (task
-// graph + members + reviews + controls), and a per-actor inbox browser. Data is
+// RPC (no engine URL or token here). Views: crew-run list and run detail (a
+// chat-first conversation with compact controls + a steer composer). Data is
 // kept current by periodic polling (≤5s).
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { definePluginApp, useRpc, useBbNavigate } from "@get-bb/plugin-sdk/app";
 import type {
   ActivityItem,
-  ActorSummary,
   EngineResult,
-  InboxItem,
   RunDetail,
   RunSummary,
   rpcContract,
@@ -110,6 +108,28 @@ function StateChip({ state }: { state: string }) {
   );
 }
 
+/** Compact color-coded status dot for the run list (FR-002). */
+function StatusDot({ state }: { state: string }) {
+  const color =
+    state === "done"
+      ? "bg-green-500"
+      : state === "paused"
+        ? "bg-amber-500"
+        : state === "failed"
+          ? "bg-destructive"
+          : state === "stopped"
+            ? "bg-muted-foreground"
+            : "bg-blue-500"; // executing / planning / reviewing
+  return (
+    <span
+      role="img"
+      aria-label={state}
+      title={state}
+      className={cn("size-2.5 shrink-0 rounded-full", color)}
+    />
+  );
+}
+
 function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
     <div>
@@ -121,55 +141,140 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
+const WORKING_STATES = new Set(["planning", "executing", "reviewing", "paused"]);
+
+/** Split runs into Working / Finished groups, newest-first within each (FR-003). */
+function groupRuns(runs: RunSummary[]): Array<{ title: string; runs: RunSummary[] }> {
+  const byNewest = (a: RunSummary, b: RunSummary) => b.createdAt.localeCompare(a.createdAt);
+  const working = runs.filter((r) => WORKING_STATES.has(r.state)).sort(byNewest);
+  const finished = runs.filter((r) => !WORKING_STATES.has(r.state)).sort(byNewest);
+  return [
+    { title: "Working", runs: working },
+    { title: "Finished", runs: finished },
+  ].filter((group) => group.runs.length > 0);
+}
+
+function RunRow({ run, onOpen }: { run: RunSummary; onOpen: (id: string) => void }) {
+  return (
+    <li>
+      <button
+        className="flex w-full items-center gap-3 px-4 py-3 text-left text-sm hover:bg-muted/50"
+        onClick={() => onOpen(run.id)}
+      >
+        <StatusDot state={run.state} />
+        <span className="min-w-0 flex-1 truncate">{run.title}</span>
+        <span className="shrink-0 text-xs text-muted-foreground">
+          {run.counts.shipped}/{run.counts.tasks}
+        </span>
+        <Icon name="ChevronRight" className="size-4 shrink-0 text-muted-foreground" />
+      </button>
+    </li>
+  );
+}
+
 function RunList({ rpc, onOpen }: { rpc: Rpc; onOpen: (id: string) => void }) {
   const { data, status } = usePoll<RunSummary[]>(() => rpc.call("listRuns", null), []);
   if (status !== "ok" && !data)
     return status === "loading" ? <Empty>Loading crew runs…</Empty> : <StatusNote status={status} />;
   if (!data || data.length === 0) return <Empty>No crew runs yet.</Empty>;
   return (
-    <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
-      {data.map((run) => (
-        <li key={run.id}>
-          <button
-            className="flex w-full items-center gap-3 px-4 py-3 text-left text-sm hover:bg-muted/50"
-            onClick={() => onOpen(run.id)}
-          >
-            <StateChip state={run.state} />
-            <span className="min-w-0 flex-1 truncate font-mono text-xs">{run.id}</span>
-            <span className="text-xs text-muted-foreground">
-              {run.counts.shipped}/{run.counts.tasks} shipped
-            </span>
-            <Icon name="ChevronRight" className="size-4 text-muted-foreground" />
-          </button>
-        </li>
+    <div className="space-y-4">
+      {groupRuns(data).map((group) => (
+        <Section key={group.title} title={group.title}>
+          <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
+            {group.runs.map((run) => (
+              <RunRow key={run.id} run={run} onOpen={onOpen} />
+            ))}
+          </ul>
+        </Section>
       ))}
-    </ul>
+    </div>
   );
 }
 
-function SteerControl({ busy, onSteer }: { busy: boolean; onSteer: (g: string) => void }) {
-  const [g, setG] = useState("");
+/** A compact header control: an icon button with an accessible label + tooltip. */
+function IconControl({
+  label,
+  icon,
+  onClick,
+  disabled,
+  variant = "outline",
+  pressed,
+}: {
+  label: string;
+  icon: string;
+  onClick: () => void;
+  disabled?: boolean;
+  variant?: "outline" | "ghost";
+  pressed?: boolean;
+}) {
   return (
-    <form
-      className="flex items-center gap-2"
-      onSubmit={(e) => {
-        e.preventDefault();
-        if (g.trim()) {
-          onSteer(g.trim());
-          setG("");
-        }
-      }}
-    >
-      <Input
-        value={g}
-        onChange={(e) => setG(e.target.value)}
-        placeholder="Guidance…"
-        className="h-8 w-40"
-      />
-      <Button size="sm" variant="outline" type="submit" disabled={busy || g.trim() === ""}>
-        Steer
+    <span title={label}>
+      <Button
+        type="button"
+        size="icon"
+        variant={variant}
+        className="size-8"
+        disabled={disabled}
+        aria-label={label}
+        aria-pressed={pressed}
+        onClick={onClick}
+      >
+        <Icon name={icon} className="size-4" />
       </Button>
-    </form>
+    </span>
+  );
+}
+
+/** Bottom message composer — sending steers the crew (FR-005). Disabled with a
+ *  hint when the run is terminal. */
+function Composer({
+  busy,
+  terminal,
+  onSend,
+}: {
+  busy: boolean;
+  terminal: boolean;
+  onSend: (guidance: string) => void;
+}) {
+  const [text, setText] = useState("");
+  const disabled = busy || terminal;
+  return (
+    <div className="shrink-0 space-y-1 pt-1">
+      <form
+        className="flex items-center gap-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const g = text.trim();
+          if (g) {
+            onSend(g);
+            setText("");
+          }
+        }}
+      >
+        <Input
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          placeholder={terminal ? "Run ended — steering disabled" : "Message the crew…"}
+          disabled={disabled}
+          className="h-9 flex-1"
+        />
+        <Button
+          size="icon"
+          type="submit"
+          className="size-9"
+          disabled={disabled || text.trim() === ""}
+          aria-label="Send guidance"
+        >
+          <Icon name="Send" className="size-4" />
+        </Button>
+      </form>
+      {terminal ? (
+        <p className="px-1 text-xs text-muted-foreground">
+          This run has ended; you can no longer steer the crew.
+        </p>
+      ) : null}
+    </div>
   );
 }
 
@@ -319,6 +424,7 @@ function Conversation({
 function RunDetailView({ rpc, runId, onBack }: { rpc: Rpc; runId: string; onBack: () => void }) {
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [showDetails, setShowDetails] = useState(false);
   const nav = useBbNavigate();
   const { data, status } = usePoll<RunDetail>(() => rpc.call("getRun", { runId }), [runId]);
 
@@ -349,16 +455,52 @@ function RunDetailView({ rpc, runId, onBack }: { rpc: Rpc; runId: string; onBack
 
   const terminal = data ? TERMINAL.has(data.state) : true;
   return (
-    <div className="space-y-4">
-      <div className="flex items-center gap-2">
-        <Button variant="ghost" size="sm" onClick={onBack}>
-          <Icon name="ChevronLeft" className="size-4" /> Runs
-        </Button>
+    <div className="flex h-full min-h-0 flex-col gap-3">
+      <div className="flex shrink-0 items-center gap-2">
+        <IconControl label="Back to runs" icon="ChevronLeft" variant="ghost" onClick={onBack} />
         {data ? <StateChip state={data.state} /> : null}
         <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">
           {runId}
         </span>
+        {data ? (
+          <div className="flex items-center gap-1">
+            <IconControl
+              label="Pause run"
+              icon="Pause"
+              disabled={busy || terminal}
+              onClick={() => void act(() => rpc.call("pauseRun", { runId }))}
+            />
+            <IconControl
+              label="Resume run"
+              icon="Play"
+              disabled={busy || data.state !== "paused"}
+              onClick={() => void act(() => rpc.call("resumeRun", { runId }))}
+            />
+            <IconControl
+              label="Cancel run"
+              icon="X"
+              disabled={busy || terminal}
+              onClick={() => {
+                if (confirm("Cancel this crew run?")) {
+                  void act(() => rpc.call("cancelRun", { runId }));
+                }
+              }}
+            />
+            <IconControl
+              label={showDetails ? "Hide run details" : "Show run details"}
+              icon="PanelRightOpen"
+              pressed={showDetails}
+              onClick={() => setShowDetails((v) => !v)}
+            />
+          </div>
+        ) : null}
       </div>
+
+      {actionError ? (
+        <p role="alert" className="shrink-0 text-sm text-destructive">
+          {actionError}
+        </p>
+      ) : null}
 
       {status !== "ok" && !data ? (
         status === "loading" ? (
@@ -368,47 +510,7 @@ function RunDetailView({ rpc, runId, onBack }: { rpc: Rpc; runId: string; onBack
         )
       ) : data ? (
         <>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={busy || terminal}
-              onClick={() => void act(() => rpc.call("pauseRun", { runId }))}
-            >
-              Pause
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={busy || data.state !== "paused"}
-              onClick={() => void act(() => rpc.call("resumeRun", { runId }))}
-            >
-              Resume
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={busy || terminal}
-              onClick={() => {
-                if (confirm("Cancel this crew run?")) {
-                  void act(() => rpc.call("cancelRun", { runId }));
-                }
-              }}
-            >
-              Cancel
-            </Button>
-            <SteerControl
-              busy={busy}
-              onSteer={(g) => void act(() => rpc.call("steerRun", { runId, guidance: g }))}
-            />
-          </div>
-          {actionError ? (
-            <p role="alert" className="text-sm text-destructive">
-              {actionError}
-            </p>
-          ) : null}
-
-          <Section title="Conversation">
+          <div className="min-h-0 flex-1 overflow-y-auto">
             <Conversation
               rpc={rpc}
               runId={runId}
@@ -416,187 +518,97 @@ function RunDetailView({ rpc, runId, onBack }: { rpc: Rpc; runId: string; onBack
               threadFor={threadFor}
               onOpenThread={openThread}
             />
-          </Section>
+          </div>
 
-          <Section title="Tasks">
-            {data.tasks.length === 0 ? (
-              <Empty>No tasks yet (planner working).</Empty>
-            ) : (
-              <ul className="divide-y divide-border rounded-lg border border-border bg-card">
-                {data.tasks.map((t) => (
-                  <li key={t.id} className="flex items-center gap-3 px-3 py-2 text-sm">
-                    <StateChip state={t.state} />
-                    <span className="min-w-0 flex-1 truncate">{t.description || t.id}</span>
-                    {t.attempt > 0 ? (
-                      <span className="text-xs text-muted-foreground">a{t.attempt}</span>
-                    ) : null}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </Section>
+          {showDetails ? (
+            <div className="max-h-64 shrink-0 space-y-3 overflow-y-auto rounded-lg border border-border bg-muted/20 p-3">
+              <Section title="Tasks">
+                {data.tasks.length === 0 ? (
+                  <Empty>No tasks yet (planner working).</Empty>
+                ) : (
+                  <ul className="divide-y divide-border rounded-lg border border-border bg-card">
+                    {data.tasks.map((t) => (
+                      <li key={t.id} className="flex items-center gap-3 px-3 py-2 text-sm">
+                        <StateChip state={t.state} />
+                        <span className="min-w-0 flex-1 truncate">{t.description || t.id}</span>
+                        {t.attempt > 0 ? (
+                          <span className="text-xs text-muted-foreground">a{t.attempt}</span>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </Section>
 
-          <Section title="Members">
-            <ul className="divide-y divide-border rounded-lg border border-border bg-card">
-              {data.members.map((m) => {
-                const canOpen = !!m.bbThreadId;
-                return (
-                  <li key={m.id}>
-                    <button
-                      type="button"
-                      disabled={!canOpen}
-                      onClick={() => m.bbThreadId && openThread(m.bbThreadId)}
-                      className={cn(
-                        "flex w-full items-center gap-3 px-3 py-2 text-left text-sm",
-                        canOpen && "hover:bg-muted/50",
-                      )}
-                      title={canOpen ? "Open this agent's bb thread" : undefined}
-                    >
-                      <span className="w-16 text-xs font-medium text-muted-foreground">
-                        {m.role}
-                      </span>
-                      <span className="min-w-0 flex-1 truncate">
-                        {m.currentActivity ?? m.state}
-                      </span>
-                      {canOpen ? (
-                        <span className="flex items-center gap-1 text-xs text-blue-600">
-                          Open <Icon name="ChevronRight" className="size-4" />
-                        </span>
-                      ) : (
-                        <span className="text-xs text-muted-foreground">—</span>
-                      )}
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          </Section>
+              <Section title="Members">
+                <ul className="divide-y divide-border rounded-lg border border-border bg-card">
+                  {data.members.map((m) => {
+                    const canOpen = !!m.bbThreadId;
+                    return (
+                      <li key={m.id}>
+                        <button
+                          type="button"
+                          disabled={!canOpen}
+                          onClick={() => m.bbThreadId && openThread(m.bbThreadId)}
+                          className={cn(
+                            "flex w-full items-center gap-3 px-3 py-2 text-left text-sm",
+                            canOpen && "hover:bg-muted/50",
+                          )}
+                          title={canOpen ? "Open this agent's bb thread" : undefined}
+                        >
+                          <span className="w-16 text-xs font-medium text-muted-foreground">
+                            {m.role}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate">
+                            {m.currentActivity ?? m.state}
+                          </span>
+                          {canOpen ? (
+                            <span className="flex items-center gap-1 text-xs text-blue-600">
+                              Open <Icon name="ChevronRight" className="size-4" />
+                            </span>
+                          ) : (
+                            <span className="text-xs text-muted-foreground">—</span>
+                          )}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </Section>
 
-          {data.summary ? (
-            <Section title="Summary">
-              <pre className="overflow-x-auto rounded-lg border border-border bg-card p-3 text-xs">
-                {JSON.stringify(data.summary, null, 2)}
-              </pre>
-            </Section>
+              {data.summary ? (
+                <Section title="Summary">
+                  <pre className="overflow-x-auto rounded-lg border border-border bg-card p-3 text-xs">
+                    {JSON.stringify(data.summary, null, 2)}
+                  </pre>
+                </Section>
+              ) : null}
+            </div>
           ) : null}
+
+          <Composer
+            busy={busy}
+            terminal={terminal}
+            onSend={(g) => void act(() => rpc.call("steerRun", { runId, guidance: g }))}
+          />
         </>
       ) : null}
     </div>
   );
 }
 
-/** Show a human line for a message body: the `text` field if present,
- *  otherwise a compact rendering. */
-function bodyLine(body: unknown): string {
-  if (body && typeof body === "object" && !Array.isArray(body)) {
-    const text = (body as Record<string, unknown>).text;
-    if (typeof text === "string") return text;
-  }
-  if (typeof body === "string") return body;
-  return JSON.stringify(body);
-}
-
-function InboxView({ rpc }: { rpc: Rpc }) {
-  const { data: actors, status } = usePoll<ActorSummary[]>(() => rpc.call("listActors", null), []);
-  const [actorId, setActorId] = useState<string | null>(null);
-  const [open, setOpen] = useState<string | null>(null);
-  const inbox = usePoll<InboxItem[]>(
-    () => rpc.call("getInbox", { actorId: actorId ?? "" }),
-    [actorId],
-    actorId !== null,
-  );
-  const nameOf = (id: string) => actors?.find((a) => a.id === id)?.displayName ?? id;
-  if (status !== "ok" && !actors)
-    return status === "loading" ? <Empty>Loading actors…</Empty> : <StatusNote status={status} />;
-  return (
-    <div className="space-y-3">
-      <div className="flex flex-wrap gap-1.5">
-        {(actors ?? []).map((a) => (
-          <Button
-            key={a.id}
-            size="sm"
-            variant={a.id === actorId ? "default" : "outline"}
-            onClick={() => {
-              setActorId(a.id);
-              setOpen(null);
-            }}
-          >
-            {a.displayName}
-          </Button>
-        ))}
-      </div>
-      {actorId === null ? (
-        <Empty>Pick an actor to read its inbox.</Empty>
-      ) : inbox.status === "loading" ? (
-        <Empty>Loading inbox…</Empty>
-      ) : !inbox.data || inbox.data.length === 0 ? (
-        <Empty>Inbox is empty.</Empty>
-      ) : (
-        <ul className="divide-y divide-border rounded-lg border border-border bg-card">
-          {inbox.data.map((m) => (
-            <li key={m.deliveryId}>
-              <button
-                className="w-full px-3 py-2 text-left text-sm hover:bg-muted/50"
-                onClick={() => setOpen((cur) => (cur === m.deliveryId ? null : m.deliveryId))}
-              >
-                <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                  <span className="rounded bg-muted px-1.5 py-0.5">{m.type}</span>
-                  <span className="truncate">from {nameOf(m.senderActorId)}</span>
-                  <span className="ml-auto">{m.state}</span>
-                  <Icon
-                    name={open === m.deliveryId ? "ChevronDown" : "ChevronRight"}
-                    className="size-4"
-                  />
-                </div>
-                <p className="mt-1 break-words">{bodyLine(m.body)}</p>
-              </button>
-              {open === m.deliveryId ? (
-                <pre className="mx-3 mb-2 overflow-x-auto rounded-md border border-border bg-muted/40 p-2 text-xs">
-                  {JSON.stringify(m.body, null, 2)}
-                </pre>
-              ) : null}
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
-  );
-}
-
 function PostboxPage() {
   const rpc = useRpc<typeof rpcContract>();
-  const [tab, setTab] = useState<"runs" | "inbox">("runs");
   const [openRun, setOpenRun] = useState<string | null>(null);
   return (
-    <div className="h-full min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto box-border w-full max-w-3xl px-4 pb-4 pt-3 md:px-5 md:pt-4">
-        <div className="mb-4 flex gap-2">
-          <Button
-            size="sm"
-            variant={tab === "runs" ? "default" : "ghost"}
-            onClick={() => {
-              setTab("runs");
-              setOpenRun(null);
-            }}
-          >
-            Crew runs
-          </Button>
-          <Button
-            size="sm"
-            variant={tab === "inbox" ? "default" : "ghost"}
-            onClick={() => setTab("inbox")}
-          >
-            Inboxes
-          </Button>
-        </div>
-        {tab === "runs" ? (
-          openRun ? (
-            <RunDetailView rpc={rpc} runId={openRun} onBack={() => setOpenRun(null)} />
-          ) : (
-            <RunList rpc={rpc} onOpen={setOpenRun} />
-          )
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="mx-auto box-border flex min-h-0 w-full max-w-3xl flex-1 flex-col px-4 pb-4 pt-3 md:px-5 md:pt-4">
+        {openRun ? (
+          <RunDetailView rpc={rpc} runId={openRun} onBack={() => setOpenRun(null)} />
         ) : (
-          <InboxView rpc={rpc} />
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <RunList rpc={rpc} onOpen={setOpenRun} />
+          </div>
         )}
       </div>
     </div>

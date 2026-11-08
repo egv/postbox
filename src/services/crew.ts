@@ -56,6 +56,24 @@ export interface CrewRunView {
   }>;
 }
 
+/** Max length of a derived run title before it is truncated with an ellipsis. */
+const RUN_TITLE_MAX = 60;
+
+/**
+ * Derive a human-readable run title from its brief (FR-001): the first
+ * non-empty line, trimmed to {@link RUN_TITLE_MAX} chars with an ellipsis when
+ * longer. Falls back to a short id suffix when the brief is empty/whitespace.
+ */
+export function deriveRunTitle(brief: string, runId: string): string {
+  const firstLine = brief
+    .split('\n')
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (!firstLine) return `run ${runId.slice(-6)}`;
+  if (firstLine.length <= RUN_TITLE_MAX) return firstLine;
+  return `${firstLine.slice(0, RUN_TITLE_MAX - 1).trimEnd()}…`;
+}
+
 /** The flat run view returned identically by the HTTP route and the MCP tool. */
 export function crewRunView(detail: {
   run: CrewRun;
@@ -473,6 +491,7 @@ export class CrewService {
       const tasks = this.store.listTasks(run.id);
       return {
         id: run.id,
+        title: deriveRunTitle(run.brief, run.id),
         state: run.state,
         createdAt: run.createdAt,
         counts: {
