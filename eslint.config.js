@@ -2,7 +2,9 @@ import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
   {
-    ignores: ['node_modules/', 'dist/', 'coverage/', '.specify/', 'specs/'],
+    // bb-plugin-postbox is a separate package with its own build (`bb plugin
+    // build`) and toolchain; the root engine gate does not lint it.
+    ignores: ['node_modules/', 'dist/', 'coverage/', '.specify/', 'specs/', 'bb-plugin-postbox/'],
   },
   ...tseslint.configs.recommended,
   {

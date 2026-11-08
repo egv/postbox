@@ -5,3 +5,4 @@ coverage/
 .claude/
 specs/
 package-lock.json
+bb-plugin-postbox/
