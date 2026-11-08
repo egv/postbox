@@ -32,17 +32,17 @@ export class BbCliWaker implements Waker {
 
   wake(bbThreadId: string, reason: string): Promise<void> {
     return new Promise<void>((resolvePromise) => {
-      // The id comes from our own spawn, but validate defensively so it can
-      // never be read as a flag or inject argv.
-      if (!/^[A-Za-z0-9_:-]{1,100}$/.test(bbThreadId)) {
+      // The id comes from our own spawn, but validate defensively: bb thread ids
+      // are `thr_…` (alphanumerics/underscore/colon, no dash), so disallowing
+      // dashes entirely means the value can never be read as a flag. The `--`
+      // separator below is belt-and-suspenders on top of that.
+      if (!/^[A-Za-z0-9_:]{1,100}$/.test(bbThreadId)) {
         logger.warn({ bbThreadId }, 'refusing to wake: invalid thread id');
         resolvePromise();
         return;
       }
-      const args = ['thread', 'tell', bbThreadId, '--mode', 'auto', '--message-file', '-'];
-      const child = spawn(this.bbBin, args, { stdio: ['pipe', 'ignore', 'pipe'] });
-      let errOut = '';
-      child.stderr.on('data', (d: Buffer) => (errOut += d.toString()));
+      const args = ['thread', 'tell', '--mode', 'auto', '--message-file', '-', '--', bbThreadId];
+      const child = spawn(this.bbBin, args, { stdio: ['pipe', 'ignore', 'ignore'] });
       // Swallow EPIPE if the child exits before reading stdin.
       child.stdin.on('error', () => {});
       child.stdin.end(reason);
@@ -51,8 +51,10 @@ export class BbCliWaker implements Waker {
         resolvePromise();
       });
       child.on('close', (code) => {
+        // Log only the id + exit code — never raw subprocess stderr, which can
+        // carry sensitive data into the log sink.
         if (code !== 0) {
-          logger.warn({ bbThreadId, code, errOut }, 'wake exited non-zero');
+          logger.warn({ bbThreadId, code }, 'wake exited non-zero');
         }
         resolvePromise();
       });
