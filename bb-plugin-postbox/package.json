@@ -10,7 +10,7 @@
     "name": "Postbox",
     "description": "Watch and steer Postbox crew runs and browse agent inboxes, inside bb.",
     "branding": {
-      "icon": "Inbox"
+      "icon": "./assets/postbox.svg"
     },
     "server": "./server.ts",
     "app": "./app.tsx",

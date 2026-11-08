@@ -187,6 +187,7 @@ export class BusService {
     senderActorId: string;
     type: MessageType;
     bodyPreview: string;
+    body: unknown;
     state: 'pending' | 'acknowledged' | 'aged_out';
     createdAt: string;
   }> {
@@ -199,6 +200,7 @@ export class BusService {
       senderActorId: e.message.senderActorId,
       type: e.message.type,
       bodyPreview: previewOf(e.message.body),
+      body: e.message.body,
       state: e.delivery.state,
       createdAt: e.message.createdAt,
     }));

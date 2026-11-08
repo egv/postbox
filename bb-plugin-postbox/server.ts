@@ -55,6 +55,7 @@ export interface InboxItem {
   senderActorId: string;
   type: string;
   bodyPreview: string;
+  body: unknown;
   state: string;
   createdAt: string;
 }

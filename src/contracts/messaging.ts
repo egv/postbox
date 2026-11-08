@@ -63,6 +63,7 @@ export const InboxItemViewSchema = Type.Object(
       Type.Literal('event'),
     ]),
     bodyPreview: Type.String(),
+    body: Type.Unknown(),
     state: Type.Union([
       Type.Literal('pending'),
       Type.Literal('acknowledged'),

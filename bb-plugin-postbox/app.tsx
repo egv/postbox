@@ -300,14 +300,27 @@ function RunDetailView({ rpc, runId, onBack }: { rpc: Rpc; runId: string; onBack
   );
 }
 
+/** Show a human line for a message body: the `text` field if present,
+ *  otherwise a compact rendering. */
+function bodyLine(body: unknown): string {
+  if (body && typeof body === "object" && !Array.isArray(body)) {
+    const text = (body as Record<string, unknown>).text;
+    if (typeof text === "string") return text;
+  }
+  if (typeof body === "string") return body;
+  return JSON.stringify(body);
+}
+
 function InboxView({ rpc }: { rpc: Rpc }) {
   const { data: actors, status } = usePoll<ActorSummary[]>(() => rpc.call("listActors", null), []);
   const [actorId, setActorId] = useState<string | null>(null);
+  const [open, setOpen] = useState<string | null>(null);
   const inbox = usePoll<InboxItem[]>(
     () => rpc.call("getInbox", { actorId: actorId ?? "" }),
     [actorId],
     actorId !== null,
   );
+  const nameOf = (id: string) => actors?.find((a) => a.id === id)?.displayName ?? id;
   if (status !== "ok" && !actors)
     return status === "loading" ? <Empty>Loading actors…</Empty> : <StatusNote status={status} />;
   return (
@@ -318,7 +331,10 @@ function InboxView({ rpc }: { rpc: Rpc }) {
             key={a.id}
             size="sm"
             variant={a.id === actorId ? "default" : "outline"}
-            onClick={() => setActorId(a.id)}
+            onClick={() => {
+              setActorId(a.id);
+              setOpen(null);
+            }}
           >
             {a.displayName}
           </Button>
@@ -333,13 +349,27 @@ function InboxView({ rpc }: { rpc: Rpc }) {
       ) : (
         <ul className="divide-y divide-border rounded-lg border border-border bg-card">
           {inbox.data.map((m) => (
-            <li key={m.deliveryId} className="px-3 py-2 text-sm">
-              <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                <span className="rounded bg-muted px-1.5 py-0.5">{m.type}</span>
-                <span className="truncate">from {m.senderActorId}</span>
-                <span className="ml-auto">{m.state}</span>
-              </div>
-              <p className="mt-1 break-words">{m.bodyPreview}</p>
+            <li key={m.deliveryId}>
+              <button
+                className="w-full px-3 py-2 text-left text-sm hover:bg-muted/50"
+                onClick={() => setOpen((cur) => (cur === m.deliveryId ? null : m.deliveryId))}
+              >
+                <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <span className="rounded bg-muted px-1.5 py-0.5">{m.type}</span>
+                  <span className="truncate">from {nameOf(m.senderActorId)}</span>
+                  <span className="ml-auto">{m.state}</span>
+                  <Icon
+                    name={open === m.deliveryId ? "ChevronDown" : "ChevronRight"}
+                    className="size-4"
+                  />
+                </div>
+                <p className="mt-1 break-words">{bodyLine(m.body)}</p>
+              </button>
+              {open === m.deliveryId ? (
+                <pre className="mx-3 mb-2 overflow-x-auto rounded-md border border-border bg-muted/40 p-2 text-xs">
+                  {JSON.stringify(m.body, null, 2)}
+                </pre>
+              ) : null}
             </li>
           ))}
         </ul>
@@ -392,7 +422,7 @@ export default definePluginApp((app) => {
   app.slots.navPanel({
     id: "postbox",
     title: "Postbox",
-    icon: "Inbox",
+    icon: "./assets/postbox.svg",
     path: "postbox",
     component: PostboxPage,
   });
