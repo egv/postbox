@@ -6,8 +6,9 @@
 // kept current by periodic polling (≤5s).
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { definePluginApp, useRpc } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, useRpc, useBbNavigate } from "@get-bb/plugin-sdk/app";
 import type {
+  ActivityItem,
   ActorSummary,
   EngineResult,
   InboxItem,
@@ -172,10 +173,166 @@ function SteerControl({ busy, onSteer }: { busy: boolean; onSteer: (g: string) =
   );
 }
 
+/** Display metadata per crew role: label, avatar initial, and bubble accent. */
+function roleMeta(role: string | null): { label: string; initial: string; accent: string } {
+  switch (role) {
+    case "planner":
+      return { label: "Planner", initial: "P", accent: "bg-indigo-500/15 text-indigo-600" };
+    case "worker":
+      return { label: "Worker", initial: "W", accent: "bg-blue-500/15 text-blue-600" };
+    case "reviewer":
+      return { label: "Reviewer", initial: "R", accent: "bg-purple-500/15 text-purple-600" };
+    case "operator":
+      return { label: "You", initial: "Y", accent: "bg-green-500/15 text-green-600" };
+    default:
+      return { label: "System", initial: "·", accent: "bg-muted text-muted-foreground" };
+  }
+}
+
+function shortTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+/** One chat entry. Operator ("You") is right-aligned like your own messages;
+ *  clicking an agent entry opens that member's bb thread (if we know it). */
+function ChatBubble({
+  event,
+  threadId,
+  onOpenThread,
+}: {
+  event: ActivityItem;
+  threadId: string | null;
+  onOpenThread: (threadId: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const meta = roleMeta(event.role);
+  const mine = event.role === "operator";
+  const system = event.role === "system" || event.role === null;
+  const clickable = threadId !== null;
+
+  if (system) {
+    return (
+      <div className="my-2 flex justify-center">
+        <span className="rounded-full bg-muted px-3 py-1 text-xs text-muted-foreground">
+          {event.summary} · {shortTime(event.createdAt)}
+        </span>
+      </div>
+    );
+  }
+
+  return (
+    <div className={cn("flex gap-2", mine ? "flex-row-reverse" : "flex-row")}>
+      <span
+        className={cn(
+          "mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full text-xs font-semibold",
+          meta.accent,
+        )}
+      >
+        {meta.initial}
+      </span>
+      <div className={cn("flex min-w-0 max-w-[85%] flex-col", mine && "items-end")}>
+        <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+          <button
+            type="button"
+            disabled={!clickable}
+            onClick={() => threadId && onOpenThread(threadId)}
+            className={cn("font-medium", clickable && "text-foreground hover:underline")}
+            title={clickable ? "Open this agent's bb thread" : undefined}
+          >
+            {meta.label}
+          </button>
+          <span>{shortTime(event.createdAt)}</span>
+        </div>
+        <button
+          type="button"
+          onClick={() => event.detail && setOpen((v) => !v)}
+          className={cn(
+            "mt-0.5 rounded-lg px-3 py-1.5 text-left text-sm",
+            mine ? "bg-primary/10" : "bg-card border border-border",
+            event.detail ? "cursor-pointer" : "cursor-default",
+          )}
+        >
+          <span className="break-words">{event.summary}</span>
+          {event.detail ? (
+            <span className="ml-1 text-xs text-muted-foreground">{open ? "▲" : "▼"}</span>
+          ) : null}
+          {open && event.detail ? (
+            <pre className="mt-1.5 max-w-full overflow-x-auto whitespace-pre-wrap border-t border-border/50 pt-1.5 text-xs text-muted-foreground">
+              {event.detail}
+            </pre>
+          ) : null}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** The conversation view — the run as a readable group chat. */
+function Conversation({
+  rpc,
+  runId,
+  active,
+  threadFor,
+  onOpenThread,
+}: {
+  rpc: Rpc;
+  runId: string;
+  active: boolean;
+  threadFor: (actorId: string | null) => string | null;
+  onOpenThread: (threadId: string) => void;
+}) {
+  const { data, status } = usePoll<ActivityItem[]>(
+    () => rpc.call("getActivity", { runId }),
+    [runId],
+    active,
+  );
+  const endRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ block: "nearest" });
+  }, [data?.length]);
+
+  if (status !== "ok" && !data)
+    return status === "loading" ? (
+      <Empty>Loading conversation…</Empty>
+    ) : (
+      <StatusNote status={status} />
+    );
+  if (!data || data.length === 0)
+    return <Empty>No activity yet — the crew is getting started.</Empty>;
+  return (
+    <div className="space-y-2.5 rounded-lg border border-border bg-muted/20 p-3">
+      {data.map((e) => (
+        <ChatBubble
+          key={e.id}
+          event={e}
+          threadId={threadFor(e.actorId)}
+          onOpenThread={onOpenThread}
+        />
+      ))}
+      <div ref={endRef} />
+    </div>
+  );
+}
+
 function RunDetailView({ rpc, runId, onBack }: { rpc: Rpc; runId: string; onBack: () => void }) {
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const nav = useBbNavigate();
   const { data, status } = usePoll<RunDetail>(() => rpc.call("getRun", { runId }), [runId]);
+
+  // Resolve an activity author (actor id) to its bb thread, so chat entries and
+  // member rows can open the agent's actual thread in bb.
+  const threadFor = useCallback(
+    (actorId: string | null): string | null =>
+      (actorId && data?.members.find((m) => m.id === actorId)?.bbThreadId) || null,
+    [data],
+  );
+  const openThread = useCallback(
+    (threadId: string) => nav.toThread(threadId, { split: true }),
+    [nav],
+  );
 
   const act = useCallback(async (fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -251,6 +408,16 @@ function RunDetailView({ rpc, runId, onBack }: { rpc: Rpc; runId: string; onBack
             </p>
           ) : null}
 
+          <Section title="Conversation">
+            <Conversation
+              rpc={rpc}
+              runId={runId}
+              active={!!data}
+              threadFor={threadFor}
+              onOpenThread={openThread}
+            />
+          </Section>
+
           <Section title="Tasks">
             {data.tasks.length === 0 ? (
               <Empty>No tasks yet (planner working).</Empty>
@@ -271,19 +438,37 @@ function RunDetailView({ rpc, runId, onBack }: { rpc: Rpc; runId: string; onBack
 
           <Section title="Members">
             <ul className="divide-y divide-border rounded-lg border border-border bg-card">
-              {data.members.map((m) => (
-                <li key={m.id} className="flex items-center gap-3 px-3 py-2 text-sm">
-                  <span className="w-16 text-xs font-medium text-muted-foreground">{m.role}</span>
-                  <span className="min-w-0 flex-1 truncate">{m.currentActivity ?? m.state}</span>
-                  {m.bbThreadId ? (
-                    <span className="font-mono text-xs text-blue-600" title="bb thread id">
-                      {m.bbThreadId}
-                    </span>
-                  ) : (
-                    <span className="text-xs text-muted-foreground">—</span>
-                  )}
-                </li>
-              ))}
+              {data.members.map((m) => {
+                const canOpen = !!m.bbThreadId;
+                return (
+                  <li key={m.id}>
+                    <button
+                      type="button"
+                      disabled={!canOpen}
+                      onClick={() => m.bbThreadId && openThread(m.bbThreadId)}
+                      className={cn(
+                        "flex w-full items-center gap-3 px-3 py-2 text-left text-sm",
+                        canOpen && "hover:bg-muted/50",
+                      )}
+                      title={canOpen ? "Open this agent's bb thread" : undefined}
+                    >
+                      <span className="w-16 text-xs font-medium text-muted-foreground">
+                        {m.role}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate">
+                        {m.currentActivity ?? m.state}
+                      </span>
+                      {canOpen ? (
+                        <span className="flex items-center gap-1 text-xs text-blue-600">
+                          Open <Icon name="ChevronRight" className="size-4" />
+                        </span>
+                      ) : (
+                        <span className="text-xs text-muted-foreground">—</span>
+                      )}
+                    </button>
+                  </li>
+                );
+              })}
             </ul>
           </Section>
 

@@ -71,6 +71,12 @@ CREATE TABLE IF NOT EXISTS review (
   decision TEXT NOT NULL CHECK (decision IN ('SHIP','NEEDS_WORK','MAJOR_RETHINK')),
   feedback TEXT NOT NULL, created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS crew_activity (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, crew_run_id TEXT NOT NULL,
+  kind TEXT NOT NULL, actor_id TEXT, role TEXT, task_id TEXT,
+  summary TEXT NOT NULL, detail TEXT, created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_crew_activity_run ON crew_activity(crew_run_id, id);
 
 CREATE TABLE IF NOT EXISTS presence (
   actor_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, online INTEGER NOT NULL,

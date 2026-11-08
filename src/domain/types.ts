@@ -142,6 +142,44 @@ export interface Review {
   createdAt: string;
 }
 
+export type CrewActivityKind =
+  | 'run_started'
+  | 'member_joined'
+  | 'plan_submitted'
+  | 'task_claimed'
+  | 'task_completed'
+  | 'task_failed'
+  | 'review'
+  | 'guidance'
+  | 'run_paused'
+  | 'run_resumed'
+  | 'run_cancelled'
+  | 'member_dead'
+  | 'run_complete';
+
+/**
+ * An append-only, human-readable entry in a crew run's activity timeline — the
+ * data behind the panel's conversation view. One is recorded at each meaningful
+ * transition so the run reads top-to-bottom like a group chat (feature 004).
+ */
+export interface CrewActivityEvent {
+  id: string;
+  tenantId: string;
+  crewRunId: string;
+  kind: CrewActivityKind;
+  /** The member/operator who caused it, or null for system events. */
+  actorId: string | null;
+  /** planner | worker | reviewer | operator | system — for display + grouping. */
+  role: string | null;
+  /** The task this concerns, when applicable. */
+  taskId: string | null;
+  /** A ready-to-render sentence, e.g. "claimed task impl". */
+  summary: string;
+  /** Longer free text (review feedback, guidance, brief), when applicable. */
+  detail: string | null;
+  createdAt: string;
+}
+
 export interface Presence {
   actorId: string;
   tenantId: string;

@@ -54,6 +54,12 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
     void reply.status(200).send(crewRunView(services.crew.getRunDetail(caller, request.params.id)));
   });
 
+  // Feature 004: the run's activity timeline (the panel's conversation view).
+  app.get<{ Params: { id: string } }>('/crew/runs/:id/activity', (request, reply) => {
+    const caller = requireCaller(resolveAuth(services, request));
+    void reply.status(200).send(services.crew.listActivity(caller, request.params.id));
+  });
+
   app.post<{ Params: { id: string } }>('/crew/runs/:id/cancel', (request, reply) => {
     const caller = requireCaller(resolveAuth(services, request));
     services.crew.cancel(caller, request.params.id);

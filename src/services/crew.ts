@@ -9,12 +9,15 @@ import { withCrewRun } from '../obs/logger';
 import type {
   Actor,
   Caller,
+  CrewActivityEvent,
+  CrewActivityKind,
   CrewMember,
   CrewRole,
   CrewRun,
   CrewRunConfig,
   Task,
 } from '../domain/types';
+import { monotonicFactory } from 'ulid';
 import type { Store } from '../store/store';
 import type { Spawner } from './spawner';
 import type { Waker } from './waker';
@@ -91,6 +94,42 @@ export class CrewService {
     private readonly waker: Waker,
   ) {}
 
+  /** Monotonic id source for activity events so several recorded in the same
+   *  millisecond still sort in insertion order (the timeline must read in order). */
+  private readonly nextActivityId = monotonicFactory();
+
+  /** Append one human-readable entry to the run's activity timeline (feature 004). */
+  private recordActivity(
+    run: CrewRun,
+    e: {
+      kind: CrewActivityKind;
+      summary: string;
+      actorId?: string | null;
+      role?: string | null;
+      taskId?: string | null;
+      detail?: string | null;
+    },
+  ): void {
+    this.store.insertCrewActivity({
+      id: this.nextActivityId(),
+      tenantId: run.tenantId,
+      crewRunId: run.id,
+      kind: e.kind,
+      actorId: e.actorId ?? null,
+      role: e.role ?? null,
+      taskId: e.taskId ?? null,
+      summary: e.summary,
+      detail: e.detail ?? null,
+      createdAt: this.clock.now().toISOString(),
+    });
+  }
+
+  /** Short task label for timeline text: the plan-local suffix after `runId:`. */
+  private shortTask(taskId: string): string {
+    const idx = taskId.lastIndexOf(':');
+    return idx >= 0 ? taskId.slice(idx + 1) : taskId;
+  }
+
   /**
    * Wake the idle members of a role so they act the instant their work is ready,
    * rather than on their own poll cadence (research D8). Fire-and-forget and
@@ -136,6 +175,13 @@ export class CrewService {
     };
     this.store.insertCrewRun(run);
     withCrewRun(run.id).info({ brief: input.brief }, 'crew run started; spawning planner');
+    this.recordActivity(run, {
+      kind: 'run_started',
+      role: 'operator',
+      actorId: caller.actorId,
+      summary: 'started the crew run',
+      detail: input.brief,
+    });
     await this.spawnMember(run, 'planner', runConfig.models.planner);
     return run;
   }
@@ -180,6 +226,18 @@ export class CrewService {
     }
     this.transitionRun(run, 'executing');
     withCrewRun(run.id).info({ taskCount: planTasks.length }, 'plan accepted; executing waves');
+    this.recordActivity(run, {
+      kind: 'plan_submitted',
+      role: 'planner',
+      actorId: caller.actorId,
+      summary: `proposed a plan of ${planTasks.length} task${planTasks.length === 1 ? '' : 's'}`,
+      detail: planTasks
+        .map(
+          (t) =>
+            `• ${t.id}: ${t.description}${t.dependsOn.length ? ` (after ${t.dependsOn.join(', ')})` : ''}`,
+        )
+        .join('\n'),
+    });
 
     // Spawn the worker pool + a reviewer.
     for (let i = 0; i < run.config.workerConcurrency; i += 1) {
@@ -197,6 +255,16 @@ export class CrewService {
     if (claimedCount >= run.config.workerConcurrency) return null;
     const now = this.clock.now().toISOString();
     const task = this.store.claimOneReadyTask(run.id, caller.actorId, now);
+    if (task) {
+      this.recordActivity(run, {
+        kind: 'task_claimed',
+        role: 'worker',
+        actorId: caller.actorId,
+        taskId: task.id,
+        summary: `claimed task ${this.shortTask(task.id)}`,
+        detail: task.description,
+      });
+    }
     return task ?? null;
   }
 
@@ -218,6 +286,16 @@ export class CrewService {
     // completed → awaiting review (does not unblock dependents until SHIP).
     this.store.updateTask({ ...task, state: outcome, updatedAt: now });
     withCrewRun(run.id).info({ taskId, outcome }, 'task outcome reported');
+    this.recordActivity(run, {
+      kind: outcome === 'completed' ? 'task_completed' : 'task_failed',
+      role: 'worker',
+      actorId: caller.actorId,
+      taskId,
+      summary:
+        outcome === 'completed'
+          ? `finished task ${this.shortTask(taskId)} — awaiting review`
+          : `could not complete task ${this.shortTask(taskId)}`,
+    });
     // A completed task is now awaiting review — wake the reviewer immediately.
     if (outcome === 'completed') {
       this.wakeRole(
@@ -270,6 +348,20 @@ export class CrewService {
     };
     this.store.updateTask(updated);
     withCrewRun(run.id).info({ taskId, decision, newState: outcome.state }, 'review recorded');
+    const verdict =
+      decision === 'SHIP'
+        ? 'shipped'
+        : decision === 'NEEDS_WORK'
+          ? 'sent back for rework'
+          : 'flagged for a rethink';
+    this.recordActivity(run, {
+      kind: 'review',
+      role: 'reviewer',
+      actorId: caller.actorId,
+      taskId,
+      summary: `reviewed ${this.shortTask(taskId)}: ${decision} — ${verdict}`,
+      detail: feedback,
+    });
 
     // Only a SHIP (terminal success) unblocks dependents — and only in autonomous mode.
     if (decision === 'SHIP' && run.config.mode === 'autonomous') {
@@ -299,12 +391,24 @@ export class CrewService {
     }
     this.transitionRun(run, 'stopped', { reason: 'cancelled' });
     withCrewRun(run.id).info('crew run cancelled; in-flight work safely stopped');
+    this.recordActivity(run, {
+      kind: 'run_cancelled',
+      role: 'operator',
+      actorId: caller.actorId,
+      summary: 'cancelled the run — in-flight work safely stopped',
+    });
   }
 
   pause(caller: Caller, runId: string): void {
     const run = this.requireRun(caller, runId);
     if (run.state === 'executing' || run.state === 'reviewing') {
       this.transitionRun(run, 'paused');
+      this.recordActivity(run, {
+        kind: 'run_paused',
+        role: 'operator',
+        actorId: caller.actorId,
+        summary: 'paused the run',
+      });
     }
   }
 
@@ -312,6 +416,12 @@ export class CrewService {
     const run = this.requireRun(caller, runId);
     if (run.state === 'paused') {
       this.transitionRun(run, 'executing');
+      this.recordActivity(run, {
+        kind: 'run_resumed',
+        role: 'operator',
+        actorId: caller.actorId,
+        summary: 'resumed the run',
+      });
       // Members went idle while paused — wake them so work resumes at once.
       this.wakeRole(run, 'worker', 'The run resumed. Call crew_claim_task for any ready task.');
       this.wakeRole(
@@ -325,6 +435,13 @@ export class CrewService {
   steer(caller: Caller, runId: string, guidance: string): void {
     const run = this.requireRun(caller, runId);
     withCrewRun(run.id).info({ guidance }, 'operator guidance injected');
+    this.recordActivity(run, {
+      kind: 'guidance',
+      role: 'operator',
+      actorId: caller.actorId,
+      summary: 'sent guidance to the crew',
+      detail: guidance,
+    });
   }
 
   getRunDetail(
@@ -342,6 +459,12 @@ export class CrewService {
   /** Resolve a crew member by its bb thread id (feature 003 identity). */
   memberByThreadId(caller: Caller, bbThreadId: string): CrewMember | undefined {
     return this.store.getCrewMemberByThreadId(caller.tenantId, bbThreadId);
+  }
+
+  /** The run's activity timeline in chronological order (feature 004). */
+  listActivity(caller: Caller, runId: string): CrewActivityEvent[] {
+    const run = this.requireRun(caller, runId);
+    return this.store.listCrewActivity(run.id);
   }
 
   /** Read-only: list the tenant's crew runs as summaries (feature 002). */
@@ -399,6 +522,16 @@ export class CrewService {
           { taskId: task.id, deadWorker: actorId },
           're-queued dead worker task',
         );
+        const run = this.store.getCrewRun(tenantId, member.crewRunId);
+        if (run) {
+          this.recordActivity(run, {
+            kind: 'member_dead',
+            role: member.role,
+            actorId,
+            taskId: task.id,
+            summary: `${member.role} went offline — task ${this.shortTask(task.id)} re-queued`,
+          });
+        }
       }
     }
   }
@@ -462,6 +595,11 @@ export class CrewService {
     };
     this.transitionRun(run, 'done', summary);
     withCrewRun(run.id).info(summary, 'crew run complete');
+    this.recordActivity(run, {
+      kind: 'run_complete',
+      role: 'system',
+      summary: `run complete — ${summary.shipped} shipped, ${summary.needsHuman} need a human, ${summary.failed} failed`,
+    });
   }
 
   private isShipped(task: Task): boolean {
@@ -513,6 +651,12 @@ export class CrewService {
     });
     const withThread: CrewMember = { ...member, bbThreadId: result.bbThreadId };
     this.store.updateCrewMember(withThread);
+    this.recordActivity(run, {
+      kind: 'member_joined',
+      role,
+      actorId: memberActorId,
+      summary: `${role} joined the crew`,
+    });
     return withThread;
   }
 }

@@ -11,6 +11,7 @@ import type {
   Presence,
   Reservation,
   Review,
+  CrewActivityEvent,
   Subscription,
   Task,
   Tenant,
@@ -217,6 +218,34 @@ function toReview(r: ReviewRow): Review {
     attempt: r.attempt,
     decision: r.decision as Review['decision'],
     feedback: r.feedback,
+    createdAt: r.created_at,
+  };
+}
+
+interface CrewActivityRow {
+  id: string;
+  tenant_id: string;
+  crew_run_id: string;
+  kind: string;
+  actor_id: string | null;
+  role: string | null;
+  task_id: string | null;
+  summary: string;
+  detail: string | null;
+  created_at: string;
+}
+
+function toCrewActivity(r: CrewActivityRow): CrewActivityEvent {
+  return {
+    id: r.id,
+    tenantId: r.tenant_id,
+    crewRunId: r.crew_run_id,
+    kind: r.kind as CrewActivityEvent['kind'],
+    actorId: r.actor_id,
+    role: r.role,
+    taskId: r.task_id,
+    summary: r.summary,
+    detail: r.detail,
     createdAt: r.created_at,
   };
 }
@@ -674,6 +703,33 @@ export class SqliteStore implements Store {
       .prepare('SELECT * FROM review WHERE task_id = ? ORDER BY created_at ASC')
       .all(taskId) as ReviewRow[];
     return rows.map(toReview);
+  }
+
+  insertCrewActivity(e: CrewActivityEvent): void {
+    this.db
+      .prepare(
+        `INSERT INTO crew_activity (id, tenant_id, crew_run_id, kind, actor_id, role, task_id, summary, detail, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        e.id,
+        e.tenantId,
+        e.crewRunId,
+        e.kind,
+        e.actorId,
+        e.role,
+        e.taskId,
+        e.summary,
+        e.detail,
+        e.createdAt,
+      );
+  }
+  listCrewActivity(crewRunId: string): CrewActivityEvent[] {
+    // id is a ULID, so ascending id order is chronological insertion order.
+    const rows = this.db
+      .prepare('SELECT * FROM crew_activity WHERE crew_run_id = ? ORDER BY id ASC')
+      .all(crewRunId) as CrewActivityRow[];
+    return rows.map(toCrewActivity);
   }
 
   getTopicByName(tenantId: string, name: string): Topic | undefined {

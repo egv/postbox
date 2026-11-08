@@ -60,12 +60,23 @@ export interface InboxItem {
   state: string;
   createdAt: string;
 }
+export interface ActivityItem {
+  id: string;
+  kind: string;
+  actorId: string | null;
+  role: string | null;
+  taskId: string | null;
+  summary: string;
+  detail: string | null;
+  createdAt: string;
+}
 
 const runIdInput = z.object({ runId: z.string().min(1) });
 
 export const rpcContract = defineRpcContract({
   listRuns: { input: z.null(), output: z.unknown() },
   getRun: { input: runIdInput, output: z.unknown() },
+  getActivity: { input: runIdInput, output: z.unknown() },
   listActors: { input: z.null(), output: z.unknown() },
   getInbox: {
     input: z.object({
@@ -145,6 +156,8 @@ export default async function plugin(bb: BbPluginApi) {
   bb.rpc.register(rpcContract, {
     listRuns: () => engineFetch<RunSummary[]>("/crew/runs"),
     getRun: ({ runId }) => engineFetch<RunDetail>(`/crew/runs/${encodeURIComponent(runId)}`),
+    getActivity: ({ runId }) =>
+      engineFetch<ActivityItem[]>(`/crew/runs/${encodeURIComponent(runId)}/activity`),
     listActors: () => engineFetch<ActorSummary[]>("/actors"),
     getInbox: ({ actorId, limit }) =>
       engineFetch<InboxItem[]>(`/actors/${encodeURIComponent(actorId)}/inbox?limit=${limit ?? 50}`),

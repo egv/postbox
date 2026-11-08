@@ -9,6 +9,7 @@ import type {
   Presence,
   Reservation,
   Review,
+  CrewActivityEvent,
   Subscription,
   Task,
   Tenant,
@@ -106,6 +107,11 @@ export interface Store {
   // Reviews
   insertReview(review: Review): void;
   listReviewsForTask(taskId: string): Review[];
+
+  // Crew activity timeline (append-only, feature 004)
+  insertCrewActivity(event: CrewActivityEvent): void;
+  /** A run's activity events in chronological (insertion) order. */
+  listCrewActivity(crewRunId: string): CrewActivityEvent[];
 
   // Topics & subscriptions
   getTopicByName(tenantId: string, name: string): Topic | undefined;
