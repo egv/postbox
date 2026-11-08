@@ -20,6 +20,12 @@ function err(text: string): ToolResult {
   return { content: [{ type: "text" as const, text }], isError: true };
 }
 
+/** Our ids are ULIDs and task ids like `<ulid>:<short>` — allow those chars
+ *  only, so an agent-supplied id can never inject a URL path segment. */
+function validId(v: unknown): v is string {
+  return typeof v === "string" && /^[A-Za-z0-9_:.-]{1,200}$/.test(v);
+}
+
 export function registerCrewTools(
   bb: BbPluginApi,
   cfg: { baseUrl: string; token: string },
@@ -140,11 +146,15 @@ export function registerCrewTools(
     execute: (params: unknown, ctx: { threadId: string }) =>
       withMember(ctx.threadId, async (m) => {
         const p = params as { taskId: string; outcome: string; note?: string };
-        const r = await call(`/crew/runs/${m.crewRunId}/tasks/${p.taskId}/outcome`, {
-          method: "POST",
-          body: { outcome: p.outcome, ...(p.note ? { note: p.note } : {}) },
-          actorId: m.id,
-        });
+        if (!validId(p.taskId)) return err("invalid taskId");
+        const r = await call(
+          `/crew/runs/${encodeURIComponent(m.crewRunId)}/tasks/${encodeURIComponent(p.taskId)}/outcome`,
+          {
+            method: "POST",
+            body: { outcome: p.outcome, ...(p.note ? { note: p.note } : {}) },
+            actorId: m.id,
+          },
+        );
         if (r.status >= 400) return err(ok(r.data));
         return `Task ${p.taskId} reported ${p.outcome}.`;
       }),
@@ -165,11 +175,15 @@ export function registerCrewTools(
     execute: (params: unknown, ctx: { threadId: string }) =>
       withMember(ctx.threadId, async (m) => {
         const p = params as { taskId: string; decision: string; feedback: string };
-        const r = await call(`/crew/runs/${m.crewRunId}/tasks/${p.taskId}/reviews`, {
-          method: "POST",
-          body: { decision: p.decision, feedback: p.feedback },
-          actorId: m.id,
-        });
+        if (!validId(p.taskId)) return err("invalid taskId");
+        const r = await call(
+          `/crew/runs/${encodeURIComponent(m.crewRunId)}/tasks/${encodeURIComponent(p.taskId)}/reviews`,
+          {
+            method: "POST",
+            body: { decision: p.decision, feedback: p.feedback },
+            actorId: m.id,
+          },
+        );
         if (r.status >= 400) return err(ok(r.data));
         return ok(r.data);
       }),
@@ -223,7 +237,9 @@ export function registerCrewTools(
     },
     execute: (params: unknown, ctx: { threadId: string }) =>
       withMember(ctx.threadId, async (m) => {
-        await call(`/reservations/${(params as { reservationId: string }).reservationId}`, {
+        const id = (params as { reservationId: string }).reservationId;
+        if (!validId(id)) return err("invalid reservationId");
+        await call(`/reservations/${encodeURIComponent(id)}`, {
           method: "DELETE",
           actorId: m.id,
         });
