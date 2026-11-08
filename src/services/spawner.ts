@@ -3,6 +3,7 @@ import { realpathSync } from 'node:fs';
 import { delimiter, isAbsolute, resolve, sep } from 'node:path';
 import type { CrewRole, CrewWorkingContext } from '../domain/types';
 import { PostboxError } from '../domain/errors';
+import { buildRoleBrief } from './role-briefs';
 import { logger } from '../obs/logger';
 
 export interface SpawnRequest {
@@ -199,7 +200,12 @@ export function safeToken(value: string, field: string): string {
 }
 
 function buildRolePrompt(request: SpawnRequest): string {
-  return `You are the ${request.role} for crew run ${request.crewRunId}. Brief: ${request.brief}. Coordinate via Postbox as actor ${request.memberActorId}.`;
+  return buildRoleBrief({
+    role: request.role,
+    crewRunId: request.crewRunId,
+    workingContextPath: request.workingContext.repoPath,
+    brief: request.brief,
+  });
 }
 
 /** Records spawn requests and never launches a process (tests drive the agents). */

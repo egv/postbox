@@ -1,0 +1,235 @@
+// Feature 003 — the crew agent tools.
+//
+// Registered via bb.agents.registerTool so any spawned crew agent can drive its
+// run. Each tool resolves the CALLING THREAD (ctx.threadId) → its crew member
+// (engine GET /crew/members/by-thread/:threadId), then calls the 001 engine op
+// AS that member. The agent never passes its own id or the run id — identity
+// comes from the thread (research D1/D2).
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+
+interface Member {
+  id: string;
+  role: "planner" | "worker" | "reviewer";
+  crewRunId: string;
+  state: string;
+}
+
+type ToolResult = string | { content: Array<{ type: "text"; text: string }>; isError?: boolean };
+
+function err(text: string): ToolResult {
+  return { content: [{ type: "text" as const, text }], isError: true };
+}
+
+export function registerCrewTools(
+  bb: BbPluginApi,
+  cfg: { baseUrl: string; token: string },
+): void {
+  const base = cfg.baseUrl.replace(/\/+$/, "");
+
+  async function call(
+    path: string,
+    opts: { method?: string; body?: unknown; actorId: string },
+  ): Promise<{ status: number; data: unknown }> {
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (cfg.token) headers.authorization = `Bearer ${cfg.token}`;
+    else headers["x-postbox-actor"] = opts.actorId;
+    const res = await fetch(`${base}/v1${path}`, {
+      method: opts.method ?? "GET",
+      headers,
+      ...(opts.body === undefined ? {} : { body: JSON.stringify(opts.body) }),
+    });
+    const data = res.status === 204 ? null : await res.json().catch(() => null);
+    return { status: res.status, data };
+  }
+
+  /** Resolve the calling thread to its crew member, or null. */
+  async function member(threadId: string): Promise<Member | null> {
+    const res = await call(`/crew/members/by-thread/${encodeURIComponent(threadId)}`, {
+      actorId: "postbox-crew",
+    });
+    return res.status === 200 ? (res.data as Member) : null;
+  }
+
+  // Helper: run a tool body with the resolved member, or return a clear error.
+  async function withMember(
+    threadId: string,
+    fn: (m: Member) => Promise<ToolResult>,
+  ): Promise<ToolResult> {
+    const m = await member(threadId);
+    if (!m) return err("You are not a member of a Postbox crew run; there is nothing to drive.");
+    try {
+      return await fn(m);
+    } catch (e) {
+      return err(`crew tool failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  const ok = (data: unknown): string => (typeof data === "string" ? data : JSON.stringify(data));
+
+  bb.agents.registerTool({
+    name: "crew_status",
+    description: "Show your crew run's live state: task graph, members, and review decisions.",
+    parameters: { type: "object", properties: {} },
+    execute: (_params: unknown, ctx: { threadId: string }) =>
+      withMember(ctx.threadId, async (m) => {
+        const r = await call(`/crew/runs/${m.crewRunId}`, { actorId: m.id });
+        return ok(r.data);
+      }),
+  });
+
+  bb.agents.registerTool({
+    name: "crew_submit_plan",
+    description: "PLANNER: submit the task graph for your run (tasks with dependencies).",
+    parameters: {
+      type: "object",
+      properties: {
+        tasks: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              description: { type: "string" },
+              dependsOn: { type: "array", items: { type: "string" } },
+            },
+            required: ["id", "description"],
+          },
+        },
+      },
+      required: ["tasks"],
+    },
+    execute: (params: unknown, ctx: { threadId: string }) =>
+      withMember(ctx.threadId, async (m) => {
+        const r = await call(`/crew/runs/${m.crewRunId}/plan`, {
+          method: "PUT",
+          body: { tasks: (params as { tasks: unknown[] }).tasks },
+          actorId: m.id,
+        });
+        if (r.status >= 400) return err(ok(r.data));
+        return "Plan submitted; the run is now executing.";
+      }),
+  });
+
+  bb.agents.registerTool({
+    name: "crew_claim_task",
+    description: "WORKER: claim the next ready task in your run (returns the task, or none).",
+    parameters: { type: "object", properties: {} },
+    execute: (_params: unknown, ctx: { threadId: string }) =>
+      withMember(ctx.threadId, async (m) => {
+        const r = await call(`/crew/runs/${m.crewRunId}/tasks/claim`, {
+          method: "POST",
+          actorId: m.id,
+        });
+        if (r.status === 204) return "No ready tasks right now. If the run is still executing, wait and try again; otherwise stop.";
+        return ok(r.data);
+      }),
+  });
+
+  bb.agents.registerTool({
+    name: "crew_report_outcome",
+    description: "WORKER: report a claimed task as completed (change done + checks pass) or failed.",
+    parameters: {
+      type: "object",
+      properties: {
+        taskId: { type: "string" },
+        outcome: { type: "string", enum: ["completed", "failed"] },
+        note: { type: "string" },
+      },
+      required: ["taskId", "outcome"],
+    },
+    execute: (params: unknown, ctx: { threadId: string }) =>
+      withMember(ctx.threadId, async (m) => {
+        const p = params as { taskId: string; outcome: string; note?: string };
+        const r = await call(`/crew/runs/${m.crewRunId}/tasks/${p.taskId}/outcome`, {
+          method: "POST",
+          body: { outcome: p.outcome, ...(p.note ? { note: p.note } : {}) },
+          actorId: m.id,
+        });
+        if (r.status >= 400) return err(ok(r.data));
+        return `Task ${p.taskId} reported ${p.outcome}.`;
+      }),
+  });
+
+  bb.agents.registerTool({
+    name: "crew_submit_review",
+    description: "REVIEWER: record SHIP / NEEDS_WORK / MAJOR_RETHINK for a completed task.",
+    parameters: {
+      type: "object",
+      properties: {
+        taskId: { type: "string" },
+        decision: { type: "string", enum: ["SHIP", "NEEDS_WORK", "MAJOR_RETHINK"] },
+        feedback: { type: "string" },
+      },
+      required: ["taskId", "decision", "feedback"],
+    },
+    execute: (params: unknown, ctx: { threadId: string }) =>
+      withMember(ctx.threadId, async (m) => {
+        const p = params as { taskId: string; decision: string; feedback: string };
+        const r = await call(`/crew/runs/${m.crewRunId}/tasks/${p.taskId}/reviews`, {
+          method: "POST",
+          body: { decision: p.decision, feedback: p.feedback },
+          actorId: m.id,
+        });
+        if (r.status >= 400) return err(ok(r.data));
+        return ok(r.data);
+      }),
+  });
+
+  bb.agents.registerTool({
+    name: "crew_heartbeat",
+    description: "Signal you are alive and set your current activity.",
+    parameters: {
+      type: "object",
+      properties: { currentActivity: { type: "string" } },
+    },
+    execute: (params: unknown, ctx: { threadId: string }) =>
+      withMember(ctx.threadId, async (m) => {
+        await call(`/presence/heartbeat`, {
+          method: "POST",
+          body: { currentActivity: (params as { currentActivity?: string }).currentActivity ?? "" },
+          actorId: m.id,
+        });
+        return "ok";
+      }),
+  });
+
+  bb.agents.registerTool({
+    name: "crew_reserve",
+    description: "WORKER: reserve a file path before editing it (prevents clobbering).",
+    parameters: {
+      type: "object",
+      properties: { path: { type: "string" } },
+      required: ["path"],
+    },
+    execute: (params: unknown, ctx: { threadId: string }) =>
+      withMember(ctx.threadId, async (m) => {
+        const r = await call(`/reservations`, {
+          method: "POST",
+          body: { path: (params as { path: string }).path, crewRunId: m.crewRunId },
+          actorId: m.id,
+        });
+        if (r.status >= 400) return err(ok(r.data));
+        return ok(r.data);
+      }),
+  });
+
+  bb.agents.registerTool({
+    name: "crew_release",
+    description: "WORKER: release a file reservation you hold.",
+    parameters: {
+      type: "object",
+      properties: { reservationId: { type: "string" } },
+      required: ["reservationId"],
+    },
+    execute: (params: unknown, ctx: { threadId: string }) =>
+      withMember(ctx.threadId, async (m) => {
+        await call(`/reservations/${(params as { reservationId: string }).reservationId}`, {
+          method: "DELETE",
+          actorId: m.id,
+        });
+        return "released";
+      }),
+  });
+
+  bb.log.info("postbox crew agent tools registered");
+}

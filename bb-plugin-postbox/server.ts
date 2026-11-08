@@ -8,6 +8,7 @@
 // render explicit connected / unreachable / unauthorized states (FR-013).
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { registerCrewTools } from "./crew-tools";
 
 /** Result envelope: the raw engine payload, or a typed connection error. */
 export type ConnectionErrorCode = "unreachable" | "unauthorized" | "engineError";
@@ -155,6 +156,75 @@ export default async function plugin(bb: BbPluginApi) {
         method: "POST",
         body: { guidance },
       }),
+  });
+
+  // Feature 003: contribute the crew agent tools so spawned crew agents can
+  // drive their run, and a one-liner starter.
+  registerCrewTools(bb, { baseUrl: base, token: engineToken });
+
+  const crewUsage = [
+    "Usage:",
+    '  bb postbox crew "<brief>" --repo <path> [--workers N] [--isolation shared|worktree]',
+    "              [--model-planner X --model-worker Y --model-reviewer Z]",
+    "Starts a self-driving crew: spawns planner/worker/reviewer agents that plan,",
+    "work, and review the brief in <path> until done. Watch it in the Postbox panel.",
+  ].join("\n");
+
+  bb.cli.register({
+    name: "postbox",
+    summary: "Postbox crew control",
+    commands: [
+      {
+        name: "crew",
+        summary: "Start a self-driving crew from a brief + repo",
+        usage: 'bb postbox crew "<brief>" --repo <path> [--workers N] [--isolation shared|worktree]',
+      },
+    ],
+    async run(argv) {
+      const [command, ...rest] = argv;
+      if (command !== "crew") return { exitCode: 0, stdout: crewUsage };
+
+      const flag = (name: string): string | undefined => {
+        const i = rest.indexOf(name);
+        return i >= 0 && i + 1 < rest.length ? rest[i + 1] : undefined;
+      };
+      const positional = rest.filter((a, i) => !a.startsWith("--") && !rest[i - 1]?.startsWith("--"));
+      const brief = positional.join(" ").trim();
+      const repo = flag("--repo");
+      if (brief === "" || repo === undefined || repo.trim() === "") {
+        return { exitCode: 1, stderr: `A brief and --repo are required.\n\n${crewUsage}` };
+      }
+      const workers = Number.parseInt(flag("--workers") ?? "2", 10);
+      const isolation = flag("--isolation") === "worktree" ? "worktree" : "shared";
+      const models: Record<string, string> = {};
+      for (const [k, v] of [
+        ["planner", flag("--model-planner")],
+        ["worker", flag("--model-worker")],
+        ["reviewer", flag("--model-reviewer")],
+      ] as const) {
+        if (v) models[k] = v;
+      }
+
+      const body = {
+        brief,
+        workingContext: { repoPath: repo, isolation },
+        config: {
+          mode: "autonomous",
+          workerConcurrency: Number.isFinite(workers) ? workers : 2,
+          ...(Object.keys(models).length ? { models } : {}),
+        },
+      };
+      const res = await engineFetch<{ id: string }>("/crew/runs", { method: "POST", body });
+      if (!res.ok) {
+        return { exitCode: 1, stderr: `Could not start the crew: ${res.error.message}` };
+      }
+      const runId = res.data.id;
+      const link = `the Postbox panel → Crew runs → ${runId}`;
+      return {
+        exitCode: 0,
+        stdout: `Started crew run ${runId}. Watch it in ${link}.`,
+      };
+    },
   });
 
   bb.onDispose(() => bb.log.info("postbox panel disposed"));
