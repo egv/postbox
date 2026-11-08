@@ -32,7 +32,11 @@ export class RequestReplyService {
 
     const deadline = Date.now() + deadlineSeconds * 1000;
     for (;;) {
-      const found = this.findReply(caller, correlationId);
+      // Only accept a reply that genuinely came from the actor we addressed
+      // (`dest`): senderActorId is stamped by the bus from the authenticated
+      // caller, so a third party cannot spoof the correlated reply even if the
+      // correlation id leaks.
+      const found = this.findReply(caller, correlationId, dest);
       if (found) return { correlationId, reply: found, timedOut: false };
       const remaining = deadline - Date.now();
       if (remaining <= 0) return { correlationId, timedOut: true };
@@ -47,10 +51,14 @@ export class RequestReplyService {
   private findReply(
     caller: Caller,
     correlationId: string,
+    expectedResponder: string,
   ): { senderActorId: string; body: unknown } | undefined {
     const inbox = this.store.listPendingInbox(caller.tenantId, caller.actorId, 200);
     const match = inbox.find(
-      (e) => e.message.type === 'reply' && e.message.correlationId === correlationId,
+      (e) =>
+        e.message.type === 'reply' &&
+        e.message.correlationId === correlationId &&
+        e.message.senderActorId === expectedResponder,
     );
     if (!match) return undefined;
     // Consume the reply so it does not linger in the inbox.

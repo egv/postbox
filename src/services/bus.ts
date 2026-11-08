@@ -58,6 +58,10 @@ export class BusService {
     private readonly wakeup: WakeupRegistry,
     private readonly maxBodyBytes: number,
     private readonly topics: TopicResolver = emptyTopicResolver,
+    // In 'multi' mode the caller's actor id is authenticated (bearer credential),
+    // so cross-actor inbox reads are a real privilege boundary; in 'local' mode
+    // the x-postbox-actor header is self-asserted and the engine is loopback-only.
+    private readonly authMode: 'local' | 'multi' = 'local',
   ) {}
 
   send(caller: Caller, input: SendInput): SendResult {
@@ -191,6 +195,12 @@ export class BusService {
     state: 'pending' | 'acknowledged' | 'aged_out';
     createdAt: string;
   }> {
+    // Authorization: when actor identity is authenticated (multi mode), a caller
+    // may read only its own inbox. Browsing another actor's inbox is an operator
+    // capability (not yet modelled), so it is denied rather than left open (IDOR).
+    if (this.authMode === 'multi' && caller.actorId !== actorId) {
+      throw new PostboxError('FORBIDDEN', "cannot read another actor's inbox");
+    }
     if (!this.store.getActor(caller.tenantId, actorId)) {
       throw new PostboxError('NOT_FOUND', `unknown actor: ${actorId}`);
     }

@@ -45,7 +45,7 @@ export function buildServices(
   const wakeup = new WakeupRegistry();
   const actors = new ActorService(store, clock);
   const topics = new TopicService(store, clock);
-  const bus = new BusService(store, clock, wakeup, config.maxBodyBytes, topics);
+  const bus = new BusService(store, clock, wakeup, config.maxBodyBytes, topics, config.authMode);
   const requestReply = new RequestReplyService(store, bus, wakeup);
   const credentials = new CredentialService(store, clock);
   const livenessWindowMs = config.missedHeartbeatsThreshold * config.heartbeatIntervalMs;
