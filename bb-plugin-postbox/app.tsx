@@ -691,7 +691,67 @@ function useRolesAndModels(rpc: Rpc): {
   return { roles, models, status, reload: () => setNonce((n) => n + 1) };
 }
 
-/** Edit one role: label/description/prompt/model (+ delete for custom roles). */
+/** Client-side mirror of the engine's safe-token rule for a tag slug. */
+function isSafeTag(slug: string): boolean {
+  return /^[A-Za-z0-9._:/-]+$/.test(slug) && !slug.startsWith("-");
+}
+
+/**
+ * Edit a role's capability tags (feature 007 FR-004): removable chips plus an
+ * add-tag input that trims, safe-slugs, and dedupes client-side. The engine
+ * re-validates/dedupes on write; tags only inform the planner's routing.
+ */
+function TagsField({ tags, onChange }: { tags: string[]; onChange: (next: string[]) => void }) {
+  const [draft, setDraft] = useState("");
+  const addTag = () => {
+    const slug = draft.trim();
+    setDraft("");
+    if (!isSafeTag(slug) || tags.includes(slug)) return;
+    onChange([...tags, slug]);
+  };
+  return (
+    <div className="block space-y-1 text-sm">
+      <span className="text-xs font-medium text-muted-foreground">Tags</span>
+      <div className="space-y-2">
+        {tags.length > 0 ? (
+          <div className="flex flex-wrap gap-1.5">
+            {tags.map((t) => (
+              <span
+                key={t}
+                className="inline-flex items-center gap-1 rounded bg-muted px-2 py-0.5 font-mono text-xs"
+              >
+                {t}
+                <button
+                  type="button"
+                  aria-label={`Remove tag ${t}`}
+                  onClick={() => onChange(tags.filter((x) => x !== t))}
+                  className="text-muted-foreground hover:text-foreground"
+                >
+                  <Icon name="X" className="size-3" />
+                </button>
+              </span>
+            ))}
+          </div>
+        ) : null}
+        <Input
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              addTag();
+            }
+          }}
+          onBlur={addTag}
+          placeholder="Add a tag, press Enter"
+          className="h-9"
+        />
+      </div>
+    </div>
+  );
+}
+
+/** Edit one role: label/description/prompt/model/tags (+ delete for custom). */
 function RoleEditor({
   rpc,
   role,
@@ -705,6 +765,7 @@ function RoleEditor({
   const [description, setDescription] = useState(role.description);
   const [prompt, setPrompt] = useState(role.prompt);
   const [model, setModel] = useState(role.model ?? "");
+  const [tags, setTags] = useState<string[]>(role.tags);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
@@ -738,6 +799,7 @@ function RoleEditor({
           description,
           prompt,
           model: model.trim() === "" ? null : model.trim(),
+          tags,
         }),
       () => {
         setSaved(true);
@@ -777,6 +839,7 @@ function RoleEditor({
       <Field label="Model">
         <ModelInput value={model} onChange={setModel} />
       </Field>
+      <TagsField tags={tags} onChange={setTags} />
       {error ? (
         <p role="alert" className="text-sm text-destructive">
           {error}
@@ -806,6 +869,7 @@ function AddRoleForm({ rpc, onAdded }: { rpc: Rpc; onAdded: () => void }) {
   const [description, setDescription] = useState("");
   const [prompt, setPrompt] = useState("");
   const [model, setModel] = useState("");
+  const [tags, setTags] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -816,6 +880,7 @@ function AddRoleForm({ rpc, onAdded }: { rpc: Rpc; onAdded: () => void }) {
     setDescription("");
     setPrompt("");
     setModel("");
+    setTags([]);
     setError(null);
   };
 
@@ -830,6 +895,7 @@ function AddRoleForm({ rpc, onAdded }: { rpc: Rpc; onAdded: () => void }) {
         description,
         prompt,
         model: model.trim() === "" ? null : model.trim(),
+        tags,
       })) as EngineResult<unknown>;
       if (res.ok) {
         reset();
@@ -884,6 +950,7 @@ function AddRoleForm({ rpc, onAdded }: { rpc: Rpc; onAdded: () => void }) {
       <Field label="Model">
         <ModelInput value={model} onChange={setModel} />
       </Field>
+      <TagsField tags={tags} onChange={setTags} />
       {error ? (
         <p role="alert" className="text-sm text-destructive">
           {error}
@@ -915,40 +982,42 @@ function AddRoleForm({ rpc, onAdded }: { rpc: Rpc; onAdded: () => void }) {
   );
 }
 
-function SettingsPage() {
-  const rpc = useRpc<typeof rpcContract>();
+/** Settings shown INSIDE the Postbox panel (FR-004) — opened by the header gear,
+ *  not a separate nav panel. Edits role prompts/models/tags + custom roles. */
+function SettingsView({ rpc, onBack }: { rpc: Rpc; onBack: () => void }) {
   const { roles, models, status, reload } = useRolesAndModels(rpc);
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <div className="mx-auto box-border flex min-h-0 w-full max-w-3xl flex-1 flex-col px-4 pb-4 pt-3 md:px-5 md:pt-4">
-        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto">
-          <div>
-            <h2 className="text-sm font-semibold">Crew roles</h2>
-            <p className="text-xs text-muted-foreground">
-              Edit each role's prompt and pinned model. Built-in roles can be tuned but not removed;
-              add custom worker/reviewer roles the planner can assign work to.
-            </p>
-          </div>
-          <datalist id={MODELS_DATALIST_ID}>
-            {models.map((m) => (
-              <option key={m} value={m} />
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="mb-3 flex items-center gap-2">
+        <Button variant="ghost" size="sm" onClick={onBack}>
+          <Icon name="ChevronLeft" className="size-4" /> Runs
+        </Button>
+        <span className="text-sm font-semibold">Settings</span>
+      </div>
+      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto">
+        <p className="text-xs text-muted-foreground">
+          Edit each role's prompt, pinned model, and tags. Built-in roles can be tuned but not
+          removed; add custom worker/reviewer roles the planner can assign work to.
+        </p>
+        <datalist id={MODELS_DATALIST_ID}>
+          {models.map((m) => (
+            <option key={m} value={m} />
+          ))}
+        </datalist>
+        {status !== "ok" && !roles ? (
+          status === "loading" ? (
+            <Empty>Loading roles…</Empty>
+          ) : (
+            <StatusNote status={status} />
+          )
+        ) : roles ? (
+          <>
+            {roles.map((role) => (
+              <RoleEditor key={role.key} rpc={rpc} role={role} onChanged={reload} />
             ))}
-          </datalist>
-          {status !== "ok" && !roles ? (
-            status === "loading" ? (
-              <Empty>Loading roles…</Empty>
-            ) : (
-              <StatusNote status={status} />
-            )
-          ) : roles ? (
-            <>
-              {roles.map((role) => (
-                <RoleEditor key={role.key} rpc={rpc} role={role} onChanged={reload} />
-              ))}
-              <AddRoleForm rpc={rpc} onAdded={reload} />
-            </>
-          ) : null}
-        </div>
+            <AddRoleForm rpc={rpc} onAdded={reload} />
+          </>
+        ) : null}
       </div>
     </div>
   );
@@ -957,15 +1026,29 @@ function SettingsPage() {
 function PostboxPage() {
   const rpc = useRpc<typeof rpcContract>();
   const [openRun, setOpenRun] = useState<string | null>(null);
+  const [showSettings, setShowSettings] = useState(false);
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="mx-auto box-border flex min-h-0 w-full max-w-3xl flex-1 flex-col px-4 pb-4 pt-3 md:px-5 md:pt-4">
-        {openRun ? (
+        {showSettings ? (
+          <SettingsView rpc={rpc} onBack={() => setShowSettings(false)} />
+        ) : openRun ? (
           <RunDetailView rpc={rpc} runId={openRun} onBack={() => setOpenRun(null)} />
         ) : (
-          <div className="min-h-0 flex-1 overflow-y-auto">
-            <RunList rpc={rpc} onOpen={setOpenRun} />
-          </div>
+          <>
+            <div className="mb-3 flex items-center justify-between">
+              <span className="text-sm font-semibold">Crew runs</span>
+              <IconControl
+                label="Settings"
+                icon="Settings"
+                variant="ghost"
+                onClick={() => setShowSettings(true)}
+              />
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              <RunList rpc={rpc} onOpen={setOpenRun} />
+            </div>
+          </>
         )}
       </div>
     </div>
@@ -979,12 +1062,5 @@ export default definePluginApp((app) => {
     icon: "./assets/postbox.svg",
     path: "postbox",
     component: PostboxPage,
-  });
-  app.slots.navPanel({
-    id: "postbox-settings",
-    title: "Postbox Settings",
-    icon: "./assets/postbox.svg",
-    path: "postbox-settings",
-    component: SettingsPage,
   });
 });

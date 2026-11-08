@@ -106,6 +106,12 @@ export interface RoleDefinition {
   prompt: string;
   /** Model pinned for this role, or null to use the run/default model. */
   model: string | null;
+  /**
+   * Capability tags (safe-token slugs, deduped) the planner reasons over when
+   * choosing the best-fit role for a task (feature 007). Empty array is valid;
+   * the engine never scores or matches these — selection is the planner's.
+   */
+  tags: string[];
 }
 
 /** The built-in role keys and their kinds; these roles cannot be deleted. */

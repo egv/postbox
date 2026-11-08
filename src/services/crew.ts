@@ -650,10 +650,14 @@ export class CrewService {
         (r) => (r.kind === 'worker' || r.kind === 'reviewer') && !(r.key in BUILTIN_ROLE_KEYS),
       );
     if (roles.length === 0) return '';
-    const lines = roles.map((r) => `- ${r.key} (${r.kind}): ${r.description}`).join('\n');
+    const lines = roles
+      .map((r) => `- ${r.key} (${r.kind}) — tags: [${r.tags.join(', ')}] — ${r.description}`)
+      .join('\n');
     return (
-      `\n\nAvailable roles you can tag a task with (set crew_submit_plan task.role; ` +
-      `omit for the default worker). Reviewer-kind roles review any completed task:\n${lines}`
+      `\n\nAvailable roles you can assign tasks to (set crew_submit_plan task.role; omit for ` +
+      `the default worker). For each task, pick the best-fit role by your own judgment, ` +
+      `reasoning over each role's tags and description against what the task needs — there is ` +
+      `no automatic matching. Reviewer-kind roles review any completed task:\n${lines}`
     );
   }
 

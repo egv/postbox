@@ -7,6 +7,23 @@ import { safeToken } from './spawner';
 const VALID_KINDS: RoleKind[] = ['coordinator', 'worker', 'reviewer'];
 
 /**
+ * Validate and canonicalize a role's capability tags (feature 007 FR-001): each
+ * tag must be a safe token, and duplicates are dropped while preserving first-
+ * seen order. The engine never scores these — they only inform the planner.
+ */
+function normalizeTags(tags: string[]): string[] {
+  if (!Array.isArray(tags)) {
+    throw new PostboxError('INVALID_BODY', 'role tags must be an array of strings');
+  }
+  const deduped: string[] = [];
+  for (const tag of tags) {
+    safeToken(tag, 'tag');
+    if (!deduped.includes(tag)) deduped.push(tag);
+  }
+  return deduped;
+}
+
+/**
  * CRUD + validation over the per-tenant role definitions (feature 006 FR-002).
  * Wraps the store's role methods, seeding the built-in presets on first read so
  * every tenant has planner/worker/reviewer, and enforcing the invariants: the
@@ -45,6 +62,7 @@ export class CrewRolesService {
     if (typeof def.label !== 'string' || def.label.trim() === '') {
       throw new PostboxError('INVALID_BODY', 'role label is required');
     }
+    const tags = normalizeTags(def.tags);
 
     const builtinKind = BUILTIN_ROLE_KEYS[def.key];
     if (builtinKind !== undefined) {
@@ -55,7 +73,7 @@ export class CrewRolesService {
       throw new PostboxError('INVALID_BODY', 'custom roles must be worker- or reviewer-kind');
     }
 
-    this.store.upsertRoleDefinition(tenantId, def);
+    this.store.upsertRoleDefinition(tenantId, { ...def, tags });
     return this.get(tenantId, def.key);
   }
 

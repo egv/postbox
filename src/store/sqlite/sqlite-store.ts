@@ -212,6 +212,7 @@ interface CrewRoleRow {
   description: string;
   prompt: string;
   model: string | null;
+  tags: string;
 }
 
 function toRoleDefinition(r: CrewRoleRow): RoleDefinition {
@@ -222,6 +223,7 @@ function toRoleDefinition(r: CrewRoleRow): RoleDefinition {
     description: r.description,
     prompt: r.prompt,
     model: r.model,
+    tags: JSON.parse(r.tags) as string[],
   };
 }
 
@@ -301,16 +303,59 @@ export class SqliteStore implements Store {
     if (!taskColumns.includes('role')) {
       this.db.exec('ALTER TABLE task ADD COLUMN role TEXT');
     }
+    const roleColumns = (
+      this.db.prepare('PRAGMA table_info(crew_role)').all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    if (!roleColumns.includes('tags')) {
+      this.db.exec("ALTER TABLE crew_role ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'");
+    }
+    this.dropCrewMemberRoleCheck();
+  }
+
+  /**
+   * Feature 007 FR-003: drop the old `CHECK (role IN ('planner','worker',
+   * 'reviewer'))` on crew_member so custom role keys persist and run. SQLite
+   * cannot alter a column constraint, so we rebuild the table. Guarded on the
+   * stored DDL so it only runs once (idempotent): after the rebuild the new
+   * table's DDL no longer contains the CHECK.
+   */
+  private dropCrewMemberRoleCheck(): void {
+    const row = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'crew_member'")
+      .get() as { sql: string } | undefined;
+    if (!row || !row.sql.includes('CHECK (role IN')) return;
+    this.db.transaction(() => {
+      this.db.exec(
+        `CREATE TABLE crew_member_new (
+           id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, crew_run_id TEXT NOT NULL,
+           role TEXT NOT NULL, bb_thread_id TEXT,
+           state TEXT NOT NULL CHECK (state IN ('spawning','active','dead','finished')),
+           last_heartbeat_at TEXT, current_activity TEXT, created_at TEXT NOT NULL
+         );
+         INSERT INTO crew_member_new SELECT * FROM crew_member;
+         DROP TABLE crew_member;
+         ALTER TABLE crew_member_new RENAME TO crew_member;`,
+      );
+    })();
   }
 
   /** Seed the built-in role presets for a tenant, leaving any edited role intact. */
   private seedBuiltinRoles(tenantId: string): void {
     const insert = this.db.prepare(
-      `INSERT OR IGNORE INTO crew_role (tenant_id, key, label, kind, description, prompt, model)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT OR IGNORE INTO crew_role (tenant_id, key, label, kind, description, prompt, model, tags)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     for (const def of BUILTIN_ROLE_PRESETS) {
-      insert.run(tenantId, def.key, def.label, def.kind, def.description, def.prompt, def.model);
+      insert.run(
+        tenantId,
+        def.key,
+        def.label,
+        def.kind,
+        def.description,
+        def.prompt,
+        def.model,
+        JSON.stringify(def.tags),
+      );
     }
   }
 
@@ -786,14 +831,23 @@ export class SqliteStore implements Store {
   upsertRoleDefinition(tenantId: string, def: RoleDefinition): void {
     this.db
       .prepare(
-        `INSERT INTO crew_role (tenant_id, key, label, kind, description, prompt, model)
-           VALUES (?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO crew_role (tenant_id, key, label, kind, description, prompt, model, tags)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(tenant_id, key) DO UPDATE SET
            label = excluded.label, kind = excluded.kind, description = excluded.description,
-           prompt = excluded.prompt, model = excluded.model,
+           prompt = excluded.prompt, model = excluded.model, tags = excluded.tags,
            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')`,
       )
-      .run(tenantId, def.key, def.label, def.kind, def.description, def.prompt, def.model);
+      .run(
+        tenantId,
+        def.key,
+        def.label,
+        def.kind,
+        def.description,
+        def.prompt,
+        def.model,
+        JSON.stringify(def.tags),
+      );
   }
   deleteRoleDefinition(tenantId: string, key: string): void {
     this.db.prepare('DELETE FROM crew_role WHERE tenant_id = ? AND key = ?').run(tenantId, key);

@@ -70,6 +70,7 @@ export const BUILTIN_ROLE_PRESETS: RoleDefinition[] = [
     description: 'Reads the spec and breaks the work into a minimal, dependency-ordered task plan.',
     prompt: PLANNER_PROMPT,
     model: null,
+    tags: [],
   },
   {
     key: 'worker',
@@ -79,6 +80,7 @@ export const BUILTIN_ROLE_PRESETS: RoleDefinition[] = [
       'Claims ready tasks, implements them against the spec, and runs the project checks.',
     prompt: WORKER_PROMPT,
     model: null,
+    tags: ['implementation'],
   },
   {
     key: 'reviewer',
@@ -88,5 +90,6 @@ export const BUILTIN_ROLE_PRESETS: RoleDefinition[] = [
       'Reviews completed tasks against the spec and decides SHIP / NEEDS_WORK / MAJOR_RETHINK.',
     prompt: REVIEWER_PROMPT,
     model: null,
+    tags: ['review'],
   },
 ];

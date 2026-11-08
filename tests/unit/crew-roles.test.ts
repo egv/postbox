@@ -26,6 +26,7 @@ const custom = (over: Partial<RoleDefinition>): RoleDefinition => ({
   description: 'writes docs',
   prompt: 'do the docs',
   model: null,
+  tags: [],
   ...over,
 });
 
@@ -114,6 +115,30 @@ describe('CrewRolesService CRUD guards (006 FR-002)', () => {
     expect(caught(() => s.upsert(DEFAULT_TENANT, custom({ key: 'bad key' }))).code).toBe(
       'INVALID_BODY',
     );
+  });
+
+  it('persists tags and dedupes them order-preserving (007 FR-001)', () => {
+    const s = svc();
+    const saved = s.upsert(
+      DEFAULT_TENANT,
+      custom({ key: 'doc-writer', tags: ['docs', 'security', 'docs'] }),
+    );
+    expect(saved.tags).toEqual(['docs', 'security']);
+    // Persisted on re-read.
+    expect(s.get(DEFAULT_TENANT, 'doc-writer').tags).toEqual(['docs', 'security']);
+  });
+
+  it('rejects an unsafe tag token (INVALID_BODY)', () => {
+    const s = svc();
+    expect(
+      caught(() => s.upsert(DEFAULT_TENANT, custom({ key: 'doc-writer', tags: ['bad tag!'] })))
+        .code,
+    ).toBe('INVALID_BODY');
+  });
+
+  it('accepts an empty tags array', () => {
+    const s = svc();
+    expect(s.upsert(DEFAULT_TENANT, custom({ key: 'doc-writer', tags: [] })).tags).toEqual([]);
   });
 
   it('deletes a custom role', () => {

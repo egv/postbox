@@ -88,6 +88,7 @@ export const RoleDefinitionSchema = Type.Object(
     description: Type.String(),
     prompt: Type.String(),
     model: Type.Union([Type.String(), Type.Null()]),
+    tags: Type.Array(Type.String()),
   },
   { $id: 'RoleDefinition', additionalProperties: false },
 );
@@ -112,6 +113,7 @@ export const RoleUpsertSchema = Type.Object(
     description: Type.String(),
     prompt: Type.String(),
     model: Type.Union([Type.String(), Type.Null()]),
+    tags: Type.Array(Type.String()),
   },
   { $id: 'RoleUpsert', additionalProperties: false },
 );

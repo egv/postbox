@@ -40,9 +40,15 @@ over those tags + descriptions — with **nothing hard-coded** in the engine.
   role spawns that role (its prompt + pinned model) and routes its tasks to it;
   untagged tasks stay plain `worker` (backward compatible). This is the bug that
   kept 006's orchestration dormant.
-- **FR-004 Settings: edit tags.** The "Postbox Settings" panel edits a role's
-  **tags** (add/remove tag chips) alongside label/description/prompt/model, for
-  built-in and custom roles. Writes go through the existing role RPC.
+- **FR-004 Settings: location + edit tags.** Settings must live **inside the main
+  Postbox nav panel**, NOT as a separate nav panel — remove the standalone
+  "Postbox Settings" `app.slots.navPanel` added in 006 (it adds a second sidebar
+  icon, which is clutter). Instead, add a **gear icon button in the Postbox panel
+  header** (where the Inbox tab used to be) that opens an inline Settings view
+  within the same panel (with a back affordance to the run list). In that view,
+  the role editor edits a role's **tags** (add/remove tag chips) alongside
+  label/description/prompt/model, for built-in and custom roles. Writes go
+  through the existing role RPC (no new sidebar surface).
 - **FR-005 No hard-coded matching.** The engine MUST NOT score, embed, or
   keyword-match tags to tasks; all role selection is the planner's. The engine's
   only role-aware behavior is delivering a task to the role the planner named and

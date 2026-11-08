@@ -54,7 +54,7 @@ CREATE TABLE IF NOT EXISTS crew_run (
 );
 CREATE TABLE IF NOT EXISTS crew_member (
   id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, crew_run_id TEXT NOT NULL,
-  role TEXT NOT NULL CHECK (role IN ('planner','worker','reviewer')), bb_thread_id TEXT,
+  role TEXT NOT NULL, bb_thread_id TEXT,
   state TEXT NOT NULL CHECK (state IN ('spawning','active','dead','finished')),
   last_heartbeat_at TEXT, current_activity TEXT, created_at TEXT NOT NULL
 );
@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS crew_role (
   tenant_id TEXT NOT NULL, key TEXT NOT NULL, label TEXT NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN ('coordinator','worker','reviewer')),
   description TEXT NOT NULL, prompt TEXT NOT NULL, model TEXT,
+  tags TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   PRIMARY KEY (tenant_id, key)

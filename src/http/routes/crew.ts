@@ -51,6 +51,7 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
         description: request.body.description,
         prompt: request.body.prompt,
         model: request.body.model,
+        tags: request.body.tags,
       });
       void reply.status(200).send(role);
     },

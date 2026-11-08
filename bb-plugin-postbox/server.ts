@@ -68,6 +68,7 @@ export interface RoleDef {
   description: string;
   prompt: string;
   model: string | null;
+  tags: string[];
 }
 
 const runIdInput = z.object({ runId: z.string().min(1) });
@@ -81,6 +82,10 @@ const roleUpsertInput = z.object({
   description: z.string(),
   prompt: z.string(),
   model: z.union([z.string(), z.null()]),
+  // Feature 007 (FR-001): capability tags the planner routes over; forwarded
+  // unchanged to the engine, which validates/dedupes them. Defaults to [] so a
+  // caller that omits tags still sends the array the engine requires.
+  tags: z.array(z.string()).default([]),
 });
 
 export const rpcContract = defineRpcContract({

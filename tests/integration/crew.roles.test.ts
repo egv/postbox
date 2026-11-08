@@ -26,6 +26,7 @@ const customRole = (over: Partial<RoleDefinition>): RoleDefinition => ({
   description: 'writes docs',
   prompt: 'do the docs',
   model: null,
+  tags: [],
   ...over,
 });
 

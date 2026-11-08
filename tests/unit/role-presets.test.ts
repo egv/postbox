@@ -83,3 +83,19 @@ describe('built-in role presets are byte-equal to pre-006 briefs (006 acceptance
     expect(got).toBe(legacyBrief(role, p));
   });
 });
+
+describe('built-in role presets carry default tags (007 FR-001)', () => {
+  const tagsFor = (key: string): string[] => {
+    const preset = BUILTIN_ROLE_PRESETS.find((p) => p.key === key);
+    if (!preset) throw new Error(`missing preset: ${key}`);
+    return preset.tags;
+  };
+
+  it.each<[string, string[]]>([
+    ['planner', []],
+    ['worker', ['implementation']],
+    ['reviewer', ['review']],
+  ])('%s preset has tags %j', (key, expected) => {
+    expect(tagsFor(key)).toEqual(expected);
+  });
+});
