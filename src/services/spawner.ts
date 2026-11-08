@@ -43,6 +43,8 @@ export class BbCliSpawner implements Spawner {
     repoRoots: string[] = parseRepoRoots(process.env.POSTBOX_REPO_ROOTS),
     // In multi-tenant mode an allowlist is mandatory (fail closed if absent).
     requireAllowlist: boolean = process.env.AUTH_MODE === 'multi',
+    // The bb project crew threads are created in (bb thread spawn requires it).
+    private readonly bbProject: string | undefined = process.env.POSTBOX_BB_PROJECT,
   ) {
     this.repoRoots = repoRoots;
     this.requireAllowlist = requireAllowlist;
@@ -69,11 +71,17 @@ export class BbCliSpawner implements Spawner {
           ]
         : ['--environment', repoPath];
     const modelArgs = request.model ? ['--model', safeToken(request.model, 'model')] : [];
+    // Parent the new thread to this process's bb thread only when the engine is
+    // itself running inside one (BB_THREAD_ID set); otherwise bb rejects
+    // --parent-self. The engine normally runs standalone, so this is usually off.
+    const parentArgs = process.env.BB_THREAD_ID ? ['--parent-self'] : [];
+    const projectArgs = this.bbProject ? ['--project', safeToken(this.bbProject, 'bbProject')] : [];
     const args = [
       'thread',
       'spawn',
       '--json',
-      '--parent-self',
+      ...parentArgs,
+      ...projectArgs,
       '--title',
       `postbox ${request.role} ${request.crewRunId}`,
       '--prompt-file',
@@ -99,18 +107,24 @@ export class BbCliSpawner implements Spawner {
       child.stdin.on('error', (err) => reject(err));
       child.stdin.end(goal);
       let out = '';
+      let errOut = '';
       child.stdout.on('data', (d: Buffer) => (out += d.toString()));
+      child.stderr.on('data', (d: Buffer) => (errOut += d.toString()));
       child.on('error', (err) => reject(err));
-      child.on('close', () => {
-        logger.info(
-          {
-            role: request.role,
-            memberActorId: request.memberActorId,
-            bbThreadId: parseThreadId(out),
-          },
-          'spawned crew member',
-        );
-        resolvePromise({ bbThreadId: parseThreadId(out) });
+      child.on('close', (code) => {
+        const bbThreadId = parseThreadId(out);
+        if (bbThreadId === null) {
+          logger.warn(
+            { role: request.role, memberActorId: request.memberActorId, code, out, errOut },
+            'crew member spawn did not return a thread id',
+          );
+        } else {
+          logger.info(
+            { role: request.role, memberActorId: request.memberActorId, bbThreadId },
+            'spawned crew member',
+          );
+        }
+        resolvePromise({ bbThreadId });
       });
     });
   }

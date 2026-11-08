@@ -7,6 +7,8 @@ let capturing = false;
 
 const captureStream = {
   write(line: string): void {
+    // Always emit to stdout (production logging); also capture when a test asked.
+    process.stdout.write(line);
     if (!capturing) return;
     try {
       captured.push(JSON.parse(line) as Record<string, unknown>);
