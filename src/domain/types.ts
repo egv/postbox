@@ -81,6 +81,40 @@ export type CrewRunState =
 export type CrewRole = 'planner' | 'worker' | 'reviewer';
 export type CrewMemberState = 'spawning' | 'active' | 'dead' | 'finished';
 
+/**
+ * The orchestration behavior a role plugs into: a coordinator plans the run,
+ * a worker claims and executes tasks, a reviewer judges completed work.
+ */
+export type RoleKind = 'coordinator' | 'worker' | 'reviewer';
+
+/**
+ * A per-tenant, editable role definition (feature 006). Built-in roles
+ * (planner/worker/reviewer) are seeded from the current briefs and are editable
+ * but not deletable; custom roles are worker- or reviewer-kind variants with
+ * their own prompt and pinned model.
+ */
+export interface RoleDefinition {
+  /** Safe slug identifying the role (e.g. "planner", "security-reviewer"). */
+  key: string;
+  /** Human-readable name for the settings UI. */
+  label: string;
+  /** The orchestration behavior this role plugs into. */
+  kind: RoleKind;
+  /** Short description shown to the planner when assigning tasks. */
+  description: string;
+  /** The agent brief template (run/brief/context interpolated at spawn). */
+  prompt: string;
+  /** Model pinned for this role, or null to use the run/default model. */
+  model: string | null;
+}
+
+/** The built-in role keys and their kinds; these roles cannot be deleted. */
+export const BUILTIN_ROLE_KEYS: Record<string, RoleKind> = {
+  planner: 'coordinator',
+  worker: 'worker',
+  reviewer: 'reviewer',
+};
+
 export interface CrewRunConfig {
   mode: 'autonomous' | 'single_wave';
   workerConcurrency: number;
@@ -124,6 +158,8 @@ export interface Task {
   crewRunId: string;
   description: string;
   dependsOn: string[];
+  /** The role key this task is tagged for; null/undefined = plain worker. */
+  role?: string;
   state: 'blocked' | 'ready' | 'claimed' | 'in_progress' | 'completed' | 'failed' | 'needs_human';
   claimedBy: string | null;
   attempt: number;

@@ -8,6 +8,7 @@ import {
   SendResultSchema,
 } from './messaging';
 import { CrewRunSummarySchema } from './crew';
+import { ModelsResponseSchema } from './models';
 
 /**
  * Assemble the OpenAPI document from the single TypeBox schema source. The HTTP
@@ -80,6 +81,14 @@ export function buildOpenApiDocument(): Record<string, unknown> {
           },
         },
       },
+      '/models': {
+        get: {
+          operationId: 'listModels',
+          responses: {
+            '200': { description: 'Selectable models', content: json(ModelsResponseSchema) },
+          },
+        },
+      },
       '/actors/{actorId}/inbox': {
         get: {
           operationId: 'readActorInbox',
@@ -117,6 +126,7 @@ export function buildOpenApiDocument(): Record<string, unknown> {
         AckRequest: AckRequestSchema,
         AckResult: AckResultSchema,
         CrewRunSummary: CrewRunSummarySchema,
+        ModelsResponse: ModelsResponseSchema,
         ActorSummary: ActorSummarySchema,
         InboxItemView: InboxItemViewSchema,
       },

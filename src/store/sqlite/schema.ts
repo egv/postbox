@@ -61,10 +61,23 @@ CREATE TABLE IF NOT EXISTS crew_member (
 CREATE TABLE IF NOT EXISTS task (
   id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, crew_run_id TEXT NOT NULL,
   description TEXT NOT NULL, depends_on TEXT NOT NULL DEFAULT '[]',
+  role TEXT,
   state TEXT NOT NULL CHECK (state IN ('blocked','ready','claimed','in_progress','completed','failed','needs_human')),
   claimed_by TEXT, attempt INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_task_run ON task(crew_run_id, state);
+
+-- Editable per-tenant crew role definitions (feature 006). Built-ins
+-- (planner/worker/reviewer) are seeded on first open; custom roles are
+-- worker-/reviewer-kind variants with their own prompt and pinned model.
+CREATE TABLE IF NOT EXISTS crew_role (
+  tenant_id TEXT NOT NULL, key TEXT NOT NULL, label TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('coordinator','worker','reviewer')),
+  description TEXT NOT NULL, prompt TEXT NOT NULL, model TEXT,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  PRIMARY KEY (tenant_id, key)
+);
 CREATE TABLE IF NOT EXISTS review (
   id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, crew_run_id TEXT NOT NULL,
   task_id TEXT NOT NULL, attempt INTEGER NOT NULL,

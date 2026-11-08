@@ -1,4 +1,16 @@
+import { delimiter } from 'node:path';
+
 export type AuthMode = 'local' | 'multi';
+
+/**
+ * Curated fallback models offered when POSTBOX_MODELS is unset. A free-typed
+ * model is still accepted everywhere; this is only the suggestion list.
+ */
+export const DEFAULT_MODELS: string[] = [
+  'claude-opus-4-8',
+  'claude-sonnet-4-6',
+  'claude-haiku-4-5',
+];
 
 export interface Config {
   dbPath: string;
@@ -20,12 +32,33 @@ export interface Config {
   retentionMs: number;
   /** Default per-role models used when a crew run does not specify them. */
   defaultModels: { planner?: string; worker?: string; reviewer?: string };
+  /** Models the operator can pick from in the settings UI (FR-003). */
+  models: string[];
 }
 
 function intFromEnv(value: string | undefined, fallback: number): number {
   if (value === undefined || value === '') return fallback;
   const n = Number.parseInt(value, 10);
   return Number.isFinite(n) ? n : fallback;
+}
+
+/**
+ * Parse POSTBOX_MODELS, accepting either OS-path-separated or comma-separated
+ * entries, trimming and de-duplicating. Falls back to the curated defaults when
+ * unset or empty after parsing.
+ */
+function modelsFromEnv(value: string | undefined): string[] {
+  if (value === undefined || value.trim() === '') return [...DEFAULT_MODELS];
+  const seen = new Set<string>();
+  const models: string[] = [];
+  for (const raw of value.split(delimiter).flatMap((part) => part.split(','))) {
+    const model = raw.trim();
+    if (model && !seen.has(model)) {
+      seen.add(model);
+      models.push(model);
+    }
+  }
+  return models.length > 0 ? models : [...DEFAULT_MODELS];
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -48,5 +81,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       worker: env.MODEL_WORKER,
       reviewer: env.MODEL_REVIEWER,
     },
+    models: modelsFromEnv(env.POSTBOX_MODELS),
   };
 }

@@ -12,13 +12,16 @@ import type {
   Reservation,
   Review,
   CrewActivityEvent,
+  RoleDefinition,
   Subscription,
   Task,
   Tenant,
   Topic,
 } from '../../domain/types';
+import { DEFAULT_TENANT } from '../../domain/types';
 import type { InboxEntry, Store } from '../store';
 import { SCHEMA_SQL } from './schema';
+import { BUILTIN_ROLE_PRESETS } from '../../services/role-presets';
 
 interface MessageRow {
   id: string;
@@ -176,6 +179,7 @@ interface TaskRow {
   crew_run_id: string;
   description: string;
   depends_on: string;
+  role: string | null;
   state: string;
   claimed_by: string | null;
   attempt: number;
@@ -184,7 +188,7 @@ interface TaskRow {
 }
 
 function toTask(r: TaskRow): Task {
-  return {
+  const task: Task = {
     id: r.id,
     tenantId: r.tenant_id,
     crewRunId: r.crew_run_id,
@@ -195,6 +199,29 @@ function toTask(r: TaskRow): Task {
     attempt: r.attempt,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
+  };
+  if (r.role !== null) task.role = r.role;
+  return task;
+}
+
+interface CrewRoleRow {
+  tenant_id: string;
+  key: string;
+  label: string;
+  kind: string;
+  description: string;
+  prompt: string;
+  model: string | null;
+}
+
+function toRoleDefinition(r: CrewRoleRow): RoleDefinition {
+  return {
+    key: r.key,
+    label: r.label,
+    kind: r.kind as RoleDefinition['kind'],
+    description: r.description,
+    prompt: r.prompt,
+    model: r.model,
   };
 }
 
@@ -257,6 +284,18 @@ export class SqliteStore implements Store {
   constructor(dbPath: string) {
     this.db = new Database(dbPath);
     this.db.exec(SCHEMA_SQL);
+    this.seedBuiltinRoles(DEFAULT_TENANT);
+  }
+
+  /** Seed the built-in role presets for a tenant, leaving any edited role intact. */
+  private seedBuiltinRoles(tenantId: string): void {
+    const insert = this.db.prepare(
+      `INSERT OR IGNORE INTO crew_role (tenant_id, key, label, kind, description, prompt, model)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (const def of BUILTIN_ROLE_PRESETS) {
+      insert.run(tenantId, def.key, def.label, def.kind, def.description, def.prompt, def.model);
+    }
   }
 
   getTenant(id: string): Tenant | undefined {
@@ -631,8 +670,8 @@ export class SqliteStore implements Store {
   insertTask(t: Task): void {
     this.db
       .prepare(
-        `INSERT INTO task (id, tenant_id, crew_run_id, description, depends_on, state, claimed_by, attempt, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO task (id, tenant_id, crew_run_id, description, depends_on, role, state, claimed_by, attempt, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         t.id,
@@ -640,6 +679,7 @@ export class SqliteStore implements Store {
         t.crewRunId,
         t.description,
         JSON.stringify(t.dependsOn),
+        t.role ?? null,
         t.state,
         t.claimedBy,
         t.attempt,
@@ -662,11 +702,12 @@ export class SqliteStore implements Store {
   updateTask(t: Task): void {
     this.db
       .prepare(
-        `UPDATE task SET description = ?, depends_on = ?, state = ?, claimed_by = ?, attempt = ?, updated_at = ? WHERE id = ?`,
+        `UPDATE task SET description = ?, depends_on = ?, role = ?, state = ?, claimed_by = ?, attempt = ?, updated_at = ? WHERE id = ?`,
       )
       .run(
         t.description,
         JSON.stringify(t.dependsOn),
+        t.role ?? null,
         t.state,
         t.claimedBy,
         t.attempt,
@@ -674,13 +715,22 @@ export class SqliteStore implements Store {
         t.id,
       );
   }
-  claimOneReadyTask(crewRunId: string, workerActorId: string, now: string): Task | undefined {
+  claimOneReadyTask(
+    crewRunId: string,
+    workerActorId: string,
+    roleKey: string,
+    now: string,
+  ): Task | undefined {
     const claim = this.db.transaction((): Task | undefined => {
+      // A task with no role is a plain `worker` task; a tagged task is claimable
+      // only by a member whose role key matches (feature 006 FR-005).
       const row = this.db
         .prepare(
-          "SELECT * FROM task WHERE crew_run_id = ? AND state = 'ready' ORDER BY id ASC LIMIT 1",
+          `SELECT * FROM task WHERE crew_run_id = ? AND state = 'ready'
+             AND ((role IS NULL AND ? = 'worker') OR role = ?)
+           ORDER BY id ASC LIMIT 1`,
         )
-        .get(crewRunId) as TaskRow | undefined;
+        .get(crewRunId, roleKey, roleKey) as TaskRow | undefined;
       if (!row) return undefined;
       this.db
         .prepare("UPDATE task SET state = 'claimed', claimed_by = ?, updated_at = ? WHERE id = ?")
@@ -703,6 +753,34 @@ export class SqliteStore implements Store {
       .prepare('SELECT * FROM review WHERE task_id = ? ORDER BY created_at ASC')
       .all(taskId) as ReviewRow[];
     return rows.map(toReview);
+  }
+
+  listRoleDefinitions(tenantId: string): RoleDefinition[] {
+    const rows = this.db
+      .prepare('SELECT * FROM crew_role WHERE tenant_id = ? ORDER BY key ASC')
+      .all(tenantId) as CrewRoleRow[];
+    return rows.map(toRoleDefinition);
+  }
+  getRoleDefinition(tenantId: string, key: string): RoleDefinition | undefined {
+    const r = this.db
+      .prepare('SELECT * FROM crew_role WHERE tenant_id = ? AND key = ?')
+      .get(tenantId, key) as CrewRoleRow | undefined;
+    return r ? toRoleDefinition(r) : undefined;
+  }
+  upsertRoleDefinition(tenantId: string, def: RoleDefinition): void {
+    this.db
+      .prepare(
+        `INSERT INTO crew_role (tenant_id, key, label, kind, description, prompt, model)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(tenant_id, key) DO UPDATE SET
+           label = excluded.label, kind = excluded.kind, description = excluded.description,
+           prompt = excluded.prompt, model = excluded.model,
+           updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')`,
+      )
+      .run(tenantId, def.key, def.label, def.kind, def.description, def.prompt, def.model);
+  }
+  deleteRoleDefinition(tenantId: string, key: string): void {
+    this.db.prepare('DELETE FROM crew_role WHERE tenant_id = ? AND key = ?').run(tenantId, key);
   }
 
   insertCrewActivity(e: CrewActivityEvent): void {

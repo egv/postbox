@@ -10,6 +10,7 @@ import type {
   Reservation,
   Review,
   CrewActivityEvent,
+  RoleDefinition,
   Subscription,
   Task,
   Tenant,
@@ -101,8 +102,23 @@ export interface Store {
   getTask(tenantId: string, id: string): Task | undefined;
   listTasks(crewRunId: string): Task[];
   updateTask(task: Task): void;
-  /** Atomically claim the lowest-id ready task for a worker (none → undefined). */
-  claimOneReadyTask(crewRunId: string, workerActorId: string, now: string): Task | undefined;
+  /**
+   * Atomically claim the lowest-id ready task whose role matches the worker's
+   * role key (a task with no role is claimable only by the built-in `worker`
+   * role); none → undefined (feature 006 FR-005).
+   */
+  claimOneReadyTask(
+    crewRunId: string,
+    workerActorId: string,
+    roleKey: string,
+    now: string,
+  ): Task | undefined;
+
+  // Crew role definitions (feature 006; editable per-tenant role config)
+  listRoleDefinitions(tenantId: string): RoleDefinition[];
+  getRoleDefinition(tenantId: string, key: string): RoleDefinition | undefined;
+  upsertRoleDefinition(tenantId: string, def: RoleDefinition): void;
+  deleteRoleDefinition(tenantId: string, key: string): void;
 
   // Reviews
   insertReview(review: Review): void;

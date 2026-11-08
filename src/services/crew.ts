@@ -272,7 +272,11 @@ export class CrewService {
     const claimedCount = this.store.listTasks(run.id).filter((t) => t.state === 'claimed').length;
     if (claimedCount >= run.config.workerConcurrency) return null;
     const now = this.clock.now().toISOString();
-    const task = this.store.claimOneReadyTask(run.id, caller.actorId, now);
+    // Match tasks to this worker's role key; a built-in worker (role 'worker')
+    // claims untagged tasks, a custom-role worker claims only its tagged tasks.
+    const member = this.store.getCrewMember(run.tenantId, caller.actorId);
+    const roleKey = member?.role ?? 'worker';
+    const task = this.store.claimOneReadyTask(run.id, caller.actorId, roleKey, now);
     if (task) {
       this.recordActivity(run, {
         kind: 'task_claimed',
