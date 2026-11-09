@@ -27,6 +27,7 @@ export interface RunSummary {
 }
 export interface RunDetail {
   id: string;
+  title: string;
   state: string;
   createdAt: string;
   summary: Record<string, unknown> | null;

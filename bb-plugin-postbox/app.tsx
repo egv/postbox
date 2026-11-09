@@ -461,8 +461,11 @@ function RunDetailView({ rpc, runId, onBack }: { rpc: Rpc; runId: string; onBack
       <div className="flex shrink-0 items-center gap-2">
         <IconControl label="Back to runs" icon="ChevronLeft" variant="ghost" onClick={onBack} />
         {data ? <StateChip state={data.state} /> : null}
-        <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">
-          {runId}
+        <span
+          className="min-w-0 flex-1 truncate text-sm font-medium"
+          title={data?.title ?? runId}
+        >
+          {data?.title ?? "Loading…"}
         </span>
         {data ? (
           <div className="flex items-center gap-1">

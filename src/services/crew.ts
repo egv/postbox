@@ -40,6 +40,7 @@ export interface PlanTaskInput {
 
 export interface CrewRunView {
   id: string;
+  title: string;
   state: string;
   createdAt: string;
   summary: Record<string, unknown> | null;
@@ -86,6 +87,7 @@ export function crewRunView(detail: {
 }): CrewRunView {
   return {
     id: detail.run.id,
+    title: deriveRunTitle(detail.run.brief, detail.run.id),
     state: detail.run.state,
     createdAt: detail.run.createdAt,
     summary: detail.run.summary,
