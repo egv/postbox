@@ -52,7 +52,7 @@ describe('Observability: lifecycle reconstructable from logs (T073, SC-009)', ()
     const worker = ids('worker')[0]!;
     const reviewer = ids('reviewer')[0]!;
     const task = h.services.crew.claimTask({ tenantId: DEFAULT_TENANT, actorId: worker }, run.id)!;
-    h.services.crew.reportOutcome(
+    await h.services.crew.reportOutcome(
       { tenantId: DEFAULT_TENANT, actorId: worker },
       run.id,
       task.id,

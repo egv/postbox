@@ -340,9 +340,9 @@ export class CrewService {
       const override = def.key === 'reviewer' ? run.config.models.reviewer : undefined;
       await this.spawnMember(run, def.key, override);
     }
-    // Elastic worker spawn (FR-005): match ready, claimable work per worker role,
-    // bounded by the per-run effective cap and the global live-worker headroom.
-    await this.scaleWorkers(run);
+    // Heal the roster (feature 011): spawn the initial worker fan-out now, and on
+    // every later transition re-spawn any reviewer/worker that was idle-reaped.
+    await this.healRoster(run);
   }
 
   /**
@@ -384,6 +384,37 @@ export class CrewService {
     }
   }
 
+  /**
+   * Ensure every role with pending work has the live members it needs (feature
+   * 011) — re-spawning members that were idle-reaped, within the caps. Reviewers
+   * act on completed-but-unshipped tasks (not ready ones), so `scaleWorkers`
+   * never covers them: ensure ≥1 live member per reviewer-kind role whenever
+   * there is review work. Then run the worker fan-out. Called on every transition
+   * and from the reaper, so a dead member is replaced the moment there is work
+   * for its role; a healthy roster spawns nothing.
+   */
+  private async healRoster(run: CrewRun): Promise<void> {
+    if (run.config.mode === 'autonomous') {
+      const hasReviewWork = this.store
+        .listTasks(run.id)
+        .some((t) => t.state === 'completed' && !this.isShipped(t));
+      if (hasReviewWork) {
+        const members = this.store.listCrewMembers(run.id);
+        for (const def of this.rolesForRun(run).filter((r) => r.kind === 'reviewer')) {
+          const live = members.some(
+            (m) => m.role === def.key && (m.state === 'spawning' || m.state === 'active'),
+          );
+          if (live) continue;
+          // Reviewers count against the global cap too (009 FR-007).
+          if (this.store.countLiveCrewWorkers(run.tenantId) >= this.config.maxWorkers) break;
+          const override = def.key === 'reviewer' ? run.config.models.reviewer : undefined;
+          await this.spawnMember(run, def.key, override);
+        }
+      }
+    }
+    await this.scaleWorkers(run);
+  }
+
   claimTask(caller: Caller, runId: string): Task | null {
     const run = this.requireRun(caller, runId);
     this.requireMemberRole(caller, run, 'worker');
@@ -410,12 +441,12 @@ export class CrewService {
     return task ?? null;
   }
 
-  reportOutcome(
+  async reportOutcome(
     caller: Caller,
     runId: string,
     taskId: string,
     outcome: 'completed' | 'failed',
-  ): void {
+  ): Promise<void> {
     const run = this.requireRun(caller, runId);
     const task = this.store.getTask(run.tenantId, taskId);
     if (!task || task.crewRunId !== run.id) {
@@ -438,8 +469,10 @@ export class CrewService {
           ? `finished task ${this.shortTask(taskId)} — awaiting review`
           : `could not complete task ${this.shortTask(taskId)}`,
     });
-    // A completed task is now awaiting review — wake the reviewer immediately.
+    // A completed task is now awaiting review — ensure a live reviewer exists
+    // (re-spawn one if it was idle-reaped, feature 011) and wake it.
     if (outcome === 'completed') {
+      await this.healRoster(run);
       this.wakeRole(
         run,
         'reviewer',
@@ -513,7 +546,7 @@ export class CrewService {
     // (NEEDS_WORK). If anything is now claimable, elastically spawn workers to
     // match the newly ready work (FR-005) and wake the idle ones to claim it.
     if (this.store.listTasks(run.id).some((t) => t.state === 'ready')) {
-      await this.scaleWorkers(run);
+      await this.healRoster(run);
       this.wakeRole(run, 'worker', 'A task is ready to claim. Call crew_claim_task.');
     }
     this.maybeCompleteRun(run);
@@ -581,7 +614,7 @@ export class CrewService {
       });
       // Workers may have stopped on an empty claim while paused — re-scale to the
       // ready work (FR-005), then wake any that are still live.
-      await this.scaleWorkers(run);
+      await this.healRoster(run);
       // Members went idle while paused — wake them so work resumes at once.
       this.wakeRole(run, 'worker', 'The run resumed. Call crew_claim_task for any ready task.');
       this.wakeRole(
@@ -675,6 +708,7 @@ export class CrewService {
     const member = this.store.getCrewMember(tenantId, actorId);
     if (!member) return;
     this.store.updateCrewMember({ ...member, state: 'dead' });
+    const run = this.store.getCrewRun(tenantId, member.crewRunId);
     const now = this.clock.now().toISOString();
     for (const task of this.store.listTasks(member.crewRunId)) {
       if (task.state === 'claimed' && task.claimedBy === actorId) {
@@ -683,7 +717,6 @@ export class CrewService {
           { taskId: task.id, deadWorker: actorId },
           're-queued dead worker task',
         );
-        const run = this.store.getCrewRun(tenantId, member.crewRunId);
         if (run) {
           this.recordActivity(run, {
             kind: 'member_dead',
@@ -694,6 +727,14 @@ export class CrewService {
           });
         }
       }
+    }
+    // Self-heal (feature 011): a dead member — worker OR reviewer, whether or not
+    // it held a task — is replaced the moment there is pending work for its role.
+    // Fire-and-forget so the reaper is never blocked and never sees a rejection.
+    if (run && (run.state === 'executing' || run.state === 'reviewing')) {
+      void this.healRoster(run).catch((err: unknown) =>
+        withCrewRun(run.id).warn({ err }, 'roster heal after member death failed'),
+      );
     }
   }
 

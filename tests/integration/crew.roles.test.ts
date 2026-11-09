@@ -139,9 +139,9 @@ describe('role-matched claiming + roster spawning (006 FR-005)', () => {
     const reviewer = membersByRoleKey(run.id, 'reviewer')[0]!;
 
     const code = h.services.crew.claimTask(caller(worker), run.id)!;
-    h.services.crew.reportOutcome(caller(worker), run.id, code.id, 'completed');
+    await h.services.crew.reportOutcome(caller(worker), run.id, code.id, 'completed');
     const docs = h.services.crew.claimTask(caller(docWriter), run.id)!;
-    h.services.crew.reportOutcome(caller(docWriter), run.id, docs.id, 'completed');
+    await h.services.crew.reportOutcome(caller(docWriter), run.id, docs.id, 'completed');
 
     // The built-in reviewer ships both tasks — including the doc-writer's work.
     await h.services.crew.submitReview(caller(reviewer), run.id, code.id, 'SHIP', 'ok');

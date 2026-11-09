@@ -194,9 +194,9 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
   app.post<{ Params: { id: string; taskId: string }; Body: OutcomeInput }>(
     '/crew/runs/:id/tasks/:taskId/outcome',
     { schema: { body: OutcomeSchema } },
-    (request, reply) => {
+    async (request, reply) => {
       const caller = requireCaller(resolveAuth(services, request));
-      services.crew.reportOutcome(
+      await services.crew.reportOutcome(
         caller,
         request.params.id,
         request.params.taskId,

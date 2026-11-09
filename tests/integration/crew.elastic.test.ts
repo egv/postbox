@@ -123,7 +123,7 @@ describe('elastic worker spawn (009 FR-005/FR-006/FR-007)', () => {
       h.services.store.listCrewMembers(run.id).find((m) => m.role === role)!.id;
     await h.services.crew.submitPlan(caller(member('planner')), run.id, independentTasks(1));
     const task = h.services.crew.claimTask(caller(member('worker')), run.id)!;
-    h.services.crew.reportOutcome(caller(member('worker')), run.id, task.id, 'completed');
+    await h.services.crew.reportOutcome(caller(member('worker')), run.id, task.id, 'completed');
     await h.services.crew.submitReview(caller(member('reviewer')), run.id, task.id, 'SHIP', 'ok');
 
     // The run is done, and every member is finished — none still counts as live,
@@ -156,7 +156,7 @@ describe('elastic worker spawn (009 FR-005/FR-006/FR-007)', () => {
       .listCrewMembers(run.id)
       .find((m) => m.role === 'reviewer')!.id;
     const a = h.services.crew.claimTask(caller(worker), run.id)!;
-    h.services.crew.reportOutcome(caller(worker), run.id, a.id, 'completed');
+    await h.services.crew.reportOutcome(caller(worker), run.id, a.id, 'completed');
     // SHIP 'a' frees b and c (two ready) → a second worker spawns (cap 3).
     await h.services.crew.submitReview(caller(reviewer), run.id, a.id, 'SHIP', 'ok');
     expect(liveWorkers(run.id)).toBe(2);

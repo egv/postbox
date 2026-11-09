@@ -65,7 +65,7 @@ describe('US1: crew run end-to-end (FakeSpawner)', () => {
         const task = h.services.crew.claimTask(caller(w), run.id);
         if (task) {
           seenOrder.push(task.id);
-          h.services.crew.reportOutcome(caller(w), run.id, task.id, 'completed');
+          await h.services.crew.reportOutcome(caller(w), run.id, task.id, 'completed');
         }
       }
       // Reviewer ships everything awaiting review.
@@ -103,7 +103,7 @@ describe('US1: crew run end-to-end (FakeSpawner)', () => {
 
     const t = h.services.crew.claimTask(caller(worker), run.id)!;
     expect(t.id).toBe(`${run.id}:a`);
-    h.services.crew.reportOutcome(caller(worker), run.id, t.id, 'completed');
+    await h.services.crew.reportOutcome(caller(worker), run.id, t.id, 'completed');
     await h.services.crew.submitReview(caller(reviewer), run.id, t.id, 'SHIP', 'ok');
 
     const detail = h.services.crew.getRunDetail(op, run.id);

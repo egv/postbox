@@ -99,7 +99,7 @@ describe('custom-role orchestration on the sqlite store (007 FR-002, FR-003)', (
     // The custom-role worker claims only its tagged task and drives it to done.
     const docs = services.crew.claimTask(caller(docWriter), run.id)!;
     expect(docs.id).toBe(`${run.id}:docs`);
-    services.crew.reportOutcome(caller(docWriter), run.id, docs.id, 'completed');
+    await services.crew.reportOutcome(caller(docWriter), run.id, docs.id, 'completed');
 
     const reviewer = membersByRoleKey(store, run.id, 'reviewer')[0]!;
     await services.crew.submitReview(caller(reviewer), run.id, docs.id, 'SHIP', 'ok');

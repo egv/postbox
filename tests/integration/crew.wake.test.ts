@@ -42,7 +42,7 @@ describe('message-wake: the engine wakes the right member at each transition', (
     // Worker completes task `a` → the reviewer must be woken to review it.
     const taskA = h.services.crew.claimTask(caller(worker), run.id)!;
     h.waker.wakes.length = 0;
-    h.services.crew.reportOutcome(caller(worker), run.id, taskA.id, 'completed');
+    await h.services.crew.reportOutcome(caller(worker), run.id, taskA.id, 'completed');
     expect(h.waker.wakes.map((w) => w.bbThreadId)).toContain(reviewerThread);
 
     // Reviewer SHIPs `a` → dependent `b` becomes ready → a worker must be woken.
@@ -65,7 +65,7 @@ describe('message-wake: the engine wakes the right member at each transition', (
     const worker = byRole(run.id, 'worker')[0]!;
     const taskA = h.services.crew.claimTask(caller(worker), run.id)!;
     h.waker.wakes.length = 0;
-    h.services.crew.reportOutcome(caller(worker), run.id, taskA.id, 'completed');
+    await h.services.crew.reportOutcome(caller(worker), run.id, taskA.id, 'completed');
     expect(h.waker.wakes).toHaveLength(0);
   });
 });

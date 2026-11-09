@@ -119,8 +119,8 @@ export const crewTools: ToolDef[] = [
     name: 'postbox_crew_report_outcome',
     description: 'Worker role: report a claimed task as completed or failed.',
     inputSchema: OutcomeToolSchema,
-    handler: (services, ctx, args) => {
-      services.crew.reportOutcome(
+    handler: async (services, ctx, args) => {
+      await services.crew.reportOutcome(
         requireCaller(ctx),
         args.crewRunId as string,
         args.taskId as string,
