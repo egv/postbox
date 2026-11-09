@@ -710,6 +710,9 @@ export class CrewService {
     this.store.updateCrewMember({ ...member, state: 'dead' });
     const run = this.store.getCrewRun(tenantId, member.crewRunId);
     const now = this.clock.now().toISOString();
+    // Free the dead member's file reservations so a replacement worker isn't
+    // blocked by RESERVATION_CONFLICT on files held by an actor that is gone.
+    this.store.releaseHeldReservationsByHolder(actorId, now);
     for (const task of this.store.listTasks(member.crewRunId)) {
       if (task.state === 'claimed' && task.claimedBy === actorId) {
         this.store.updateTask({ ...task, state: 'ready', claimedBy: null, updatedAt: now });

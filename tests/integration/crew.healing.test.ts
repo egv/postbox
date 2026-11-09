@@ -84,6 +84,20 @@ describe('self-healing roster (011)', () => {
     expect(liveOfRole(run.id, 'worker')).toBeGreaterThanOrEqual(1);
   });
 
+  it("releases a dead member's file reservations so a replacement isn't blocked", async () => {
+    h = await makeHarness();
+    const run = await startAndPlan([{ id: 'a', description: 'a', dependsOn: [] }]);
+    const worker = member(run.id, 'worker');
+    h.services.crew.claimTask(caller(worker.id), run.id);
+    h.services.reservations.reserve(caller(worker.id), 'src/a.ts', run.id);
+    expect(h.services.store.getHeldReservationByPath(DEFAULT_TENANT, 'src/a.ts')).toBeDefined();
+
+    // The worker dies: the reaper frees its reservation (no lingering
+    // RESERVATION_CONFLICT for the worker that re-claims the re-queued task).
+    h.services.crew.handleActorDead(worker.id, DEFAULT_TENANT);
+    expect(h.services.store.getHeldReservationByPath(DEFAULT_TENANT, 'src/a.ts')).toBeUndefined();
+  });
+
   it('a healthy run spawns nothing extra on report', async () => {
     h = await makeHarness();
     const run = await startAndPlan([{ id: 'a', description: 'a', dependsOn: [] }]);
