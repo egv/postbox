@@ -22,6 +22,11 @@ import { monotonicFactory } from 'ulid';
 import type { Store } from '../store/store';
 import type { CrewRolesService } from './crew-roles';
 import type { CrewProjectsService } from './crew-projects';
+import {
+  mergeCrewConfig,
+  type MergedCrewConfig,
+  type ProjectConfigService,
+} from './project-config';
 import type { RoleDefinition } from '../domain/types';
 import type { Spawner } from './spawner';
 import type { Waker } from './waker';
@@ -122,6 +127,7 @@ export class CrewService {
     private readonly waker: Waker,
     private readonly crewRoles: CrewRolesService,
     private readonly crewProjects: CrewProjectsService,
+    private readonly projectConfig: ProjectConfigService,
   ) {}
 
   /** Monotonic id source for activity events so several recorded in the same
@@ -186,16 +192,35 @@ export class CrewService {
     // once on start so later project/role lookups are stable and identical to the
     // key a Settings write lands on.
     const repoPath = this.crewProjects.canonicalize(input.workingContext.repoPath);
-    // Effective per-run worker cap (FR-006): an explicit workerConcurrency on the
-    // start request wins; else the project's max; else the global default (4).
-    const projectMax = this.crewProjects.get(caller.tenantId, repoPath).maxParallelWorkers;
+    // Feature 010 FR-001/FR-005: the per-project config lives in the repo, at
+    // `<repo>/.postbox/crew.yaml`. Resolve the run's roles (global ← file, merged
+    // by key, patch semantics) and worker cap from that file — the DB per-project
+    // store is no longer read. A missing file resolves byte-identically to today;
+    // a malformed/invalid file falls back to global and records a warning below,
+    // and NEVER fails the run.
+    const globalRoles = this.crewRoles.list(caller.tenantId);
+    let merged: MergedCrewConfig = { roles: globalRoles, maxParallelWorkers: null };
+    let configWarning: string | null = null;
+    try {
+      merged = mergeCrewConfig(globalRoles, this.projectConfig.read(repoPath));
+    } catch (err) {
+      configWarning = err instanceof Error ? err.message : String(err);
+    }
+    // Effective per-run worker cap (FR-006/FR-001): an explicit workerConcurrency on
+    // the start request wins; else the file's maxParallelWorkers; else the global
+    // default (4).
     const effectiveMax =
-      input.config?.workerConcurrency ?? projectMax ?? this.config.defaultProjectMaxWorkers;
+      input.config?.workerConcurrency ??
+      merged.maxParallelWorkers ??
+      this.config.defaultProjectMaxWorkers;
     const runConfig: CrewRunConfig = {
       mode: input.config?.mode ?? 'autonomous',
       workerConcurrency: effectiveMax,
       reviewIterationCap: input.config?.reviewIterationCap ?? 3,
       models: input.config?.models ?? this.config.defaultModels,
+      // The run's effective role roster, resolved once at start and carried on the
+      // run so orchestration never re-reads the file per task (FR-001/FR-005).
+      roles: merged.roles,
     };
     const run: CrewRun = {
       id: newId(),
@@ -221,6 +246,21 @@ export class CrewService {
       summary: 'started the crew run',
       detail: input.brief,
     });
+    // FR-001: a malformed/invalid .postbox/crew.yaml never fails the run — it fell
+    // back to the global roster above; surface it as a warning on the timeline so
+    // the operator can see the file was ignored.
+    if (configWarning) {
+      withCrewRun(run.id).warn(
+        { error: configWarning },
+        'ignored an invalid .postbox/crew.yaml; using global defaults',
+      );
+      this.recordActivity(run, {
+        kind: 'guidance',
+        role: 'system',
+        summary: 'ignored an invalid .postbox/crew.yaml — using global defaults',
+        detail: configWarning,
+      });
+    }
     await this.spawnMember(run, 'planner', runConfig.models.planner, this.buildRoleRoster(run));
     return run;
   }
@@ -696,12 +736,15 @@ export class CrewService {
   }
 
   /**
-   * The merged role config for a run's project (feature 009 FR-003): global
-   * roles overlaid by the run's project overrides. A run with no project
-   * overrides resolves to the global roles, i.e. exactly today's behavior.
+   * The run's effective role roster (feature 010 FR-001/FR-005): the global roles
+   * overlaid by the repo's `.postbox/crew.yaml`, resolved once at {@link start}
+   * and carried on the run — so orchestration never re-reads the file per task and
+   * the roster is stable for the run's lifetime. A run with no file (or started
+   * before this field existed) falls back to the global roster, i.e. exactly
+   * today's behavior.
    */
   private rolesForRun(run: CrewRun): RoleDefinition[] {
-    return this.crewRoles.resolveForProject(run.tenantId, run.workingContext.repoPath);
+    return run.config.roles ?? this.crewRoles.list(run.tenantId);
   }
 
   /** The effective per-run worker cap (FR-006), baked into the config at start. */

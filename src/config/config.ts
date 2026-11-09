@@ -45,6 +45,13 @@ export interface Config {
    * `max_parallel_workers` and the run gave no override (FR-006).
    */
   defaultProjectMaxWorkers: number;
+  /**
+   * Max bytes of a repo's `.postbox/crew.yaml` the engine will read/parse
+   * (feature 010 FR-002/FR-006). A larger file is rejected (treated as a parse
+   * error → fallback to global + warning) so a pathological file can neither
+   * exhaust memory nor crash the engine.
+   */
+  crewFileMaxBytes: number;
 }
 
 function intFromEnv(value: string | undefined, fallback: number): number {
@@ -95,5 +102,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     models: modelsFromEnv(env.POSTBOX_MODELS),
     maxWorkers: intFromEnv(env.POSTBOX_MAX_WORKERS, 16),
     defaultProjectMaxWorkers: intFromEnv(env.POSTBOX_PROJECT_MAX_WORKERS, 4),
+    crewFileMaxBytes: intFromEnv(env.POSTBOX_CREW_FILE_MAX_BYTES, 64 * 1024),
   };
 }

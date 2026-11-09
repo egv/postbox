@@ -1,0 +1,325 @@
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
+
+import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
+
+import type { Config } from '../config/config';
+import { PostboxError } from '../domain/errors';
+import {
+  BUILTIN_ROLE_KEYS,
+  type CrewFileConfig,
+  type RoleDefinition,
+  type RoleKind,
+  type RolePatch,
+} from '../domain/types';
+import { canonicalizeRepoPath, parseRepoRoots, safeToken } from './spawner';
+
+/** The namespaced dir and file the per-project crew config lives in. */
+const CONFIG_DIR = '.postbox';
+const CONFIG_FILE = 'crew.yaml';
+
+const VALID_KINDS: RoleKind[] = ['coordinator', 'worker', 'reviewer'];
+
+/** The run-ready result of folding a file config over the global role roster. */
+export interface MergedCrewConfig {
+  /** Effective roles (global, overlaid by the file's per-key patches), key-sorted. */
+  roles: RoleDefinition[];
+  /** The file's project worker cap, or null to use the global default. */
+  maxParallelWorkers: number | null;
+}
+
+function isErrno(err: unknown): err is NodeJS.ErrnoException {
+  return err instanceof Error && 'code' in err;
+}
+
+/**
+ * Validate a role's `kind` reusing the exact {@link CrewRolesService} invariant:
+ * the value must be a known kind, a built-in's kind cannot change, and a custom
+ * role must be worker- or reviewer-kind (never a coordinator).
+ */
+function validateKind(key: string, kind: unknown): RoleKind {
+  if (typeof kind !== 'string' || !VALID_KINDS.includes(kind as RoleKind)) {
+    throw new PostboxError('INVALID_BODY', `role ${key}: invalid kind ${String(kind)}`);
+  }
+  const builtin = BUILTIN_ROLE_KEYS[key];
+  if (builtin !== undefined) {
+    if (kind !== builtin) {
+      throw new PostboxError('FORBIDDEN', `cannot change kind of built-in role: ${key}`);
+    }
+  } else if (kind === 'coordinator') {
+    throw new PostboxError('INVALID_BODY', 'custom roles must be worker- or reviewer-kind');
+  }
+  return kind as RoleKind;
+}
+
+/** An empty/omitted model clears the pin; otherwise it must be a safe token. */
+function validateModel(key: string, model: unknown): string | null {
+  if (model === null || model === '') return null;
+  if (typeof model !== 'string') {
+    throw new PostboxError('INVALID_BODY', `role ${key}: model must be a string`);
+  }
+  safeToken(model, 'model');
+  return model;
+}
+
+/** Each tag must be a safe token; duplicates are dropped, first-seen order kept. */
+function validateTags(key: string, tags: unknown): string[] {
+  if (!Array.isArray(tags)) {
+    throw new PostboxError('INVALID_BODY', `role ${key}: tags must be an array`);
+  }
+  const deduped: string[] = [];
+  for (const tag of tags) {
+    if (typeof tag !== 'string') {
+      throw new PostboxError('INVALID_BODY', `role ${key}: each tag must be a string`);
+    }
+    safeToken(tag, 'tag');
+    if (!deduped.includes(tag)) deduped.push(tag);
+  }
+  return deduped;
+}
+
+/** Validate one `roles[key]` entry into a {@link RolePatch} (only set fields kept). */
+function validatePatch(key: string, value: unknown): RolePatch {
+  safeToken(key, 'role key');
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new PostboxError('INVALID_BODY', `role ${key} must be a mapping of fields`);
+  }
+  const obj = value as Record<string, unknown>;
+  const patch: RolePatch = {};
+  if (obj.kind !== undefined && obj.kind !== null) {
+    patch.kind = validateKind(key, obj.kind);
+  }
+  if (obj.model !== undefined) {
+    patch.model = validateModel(key, obj.model);
+  }
+  for (const field of ['label', 'description', 'prompt'] as const) {
+    const raw = obj[field];
+    if (raw !== undefined && raw !== null) {
+      if (typeof raw !== 'string') {
+        throw new PostboxError('INVALID_BODY', `role ${key}: ${field} must be a string`);
+      }
+      patch[field] = raw;
+    }
+  }
+  if (obj.tags !== undefined && obj.tags !== null) {
+    patch.tags = validateTags(key, obj.tags);
+  }
+  return patch;
+}
+
+/**
+ * Validate an arbitrary parsed value into a {@link CrewFileConfig}, enforcing the
+ * same invariants {@link CrewRolesService} applies to DB roles (safe-token model/
+ * key/tags, kind rules). A `null`/empty document is an empty config. Throws a
+ * typed {@link PostboxError} on any violation — callers decide whether to fall
+ * back to global.
+ */
+export function validateCrewFileConfig(parsed: unknown): CrewFileConfig {
+  if (parsed === null || parsed === undefined) return {};
+  if (typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new PostboxError('INVALID_BODY', '.postbox/crew.yaml must be a mapping');
+  }
+  const obj = parsed as Record<string, unknown>;
+  const config: CrewFileConfig = {};
+  const max = obj.maxParallelWorkers;
+  if (max !== undefined && max !== null) {
+    if (typeof max !== 'number' || !Number.isInteger(max) || max < 1) {
+      throw new PostboxError('INVALID_BODY', 'maxParallelWorkers must be a positive integer');
+    }
+    config.maxParallelWorkers = max;
+  }
+  const roles = obj.roles;
+  if (roles !== undefined && roles !== null) {
+    if (typeof roles !== 'object' || Array.isArray(roles)) {
+      throw new PostboxError('INVALID_BODY', 'roles must be a mapping of role key to overrides');
+    }
+    const out: Record<string, RolePatch> = {};
+    for (const [key, value] of Object.entries(roles as Record<string, unknown>)) {
+      out[key] = validatePatch(key, value);
+    }
+    config.roles = out;
+  }
+  return config;
+}
+
+/** Apply a patch over an existing global role; only set fields override. */
+function applyPatch(base: RoleDefinition, patch: RolePatch): RoleDefinition {
+  return {
+    key: base.key,
+    label: patch.label ?? base.label,
+    kind: patch.kind ?? base.kind,
+    description: patch.description ?? base.description,
+    prompt: patch.prompt ?? base.prompt,
+    model: 'model' in patch ? (patch.model ?? null) : base.model,
+    tags: patch.tags ?? base.tags,
+  };
+}
+
+/** Build a brand-new custom role from a patch (a key with no global role). */
+function roleFromPatch(key: string, patch: RolePatch): RoleDefinition {
+  if (patch.kind === undefined) {
+    throw new PostboxError(
+      'INVALID_BODY',
+      `custom role ${key} requires a kind (worker or reviewer)`,
+    );
+  }
+  return {
+    key,
+    label: patch.label ?? key,
+    kind: patch.kind,
+    description: patch.description ?? '',
+    prompt: patch.prompt ?? '',
+    model: patch.model ?? null,
+    tags: patch.tags ?? [],
+  };
+}
+
+/**
+ * Pure fold of a parsed file config over the global role roster (feature 010
+ * FR-001/FR-003): patch each matching global role per key, add any new custom
+ * role, and carry the file's `maxParallelWorkers`. Merge is by key only — the
+ * engine never scores tags (007). Consumed by both run resolution and the config
+ * endpoint, so a repo with no file resolves byte-identically to today.
+ */
+export function mergeCrewConfig(
+  globalRoles: RoleDefinition[],
+  file: CrewFileConfig,
+): MergedCrewConfig {
+  const byKey = new Map<string, RoleDefinition>();
+  for (const role of globalRoles) byKey.set(role.key, role);
+  for (const [key, patch] of Object.entries(file.roles ?? {})) {
+    const existing = byKey.get(key);
+    byKey.set(key, existing ? applyPatch(existing, patch) : roleFromPatch(key, patch));
+  }
+  const roles = [...byKey.values()].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  return { roles, maxParallelWorkers: file.maxParallelWorkers ?? null };
+}
+
+/**
+ * Reads and writes a repo's `.postbox/crew.yaml` — the single per-project crew
+ * config (feature 010 FR-002/FR-006). Every access is confined to
+ * `<canonical repoPath>/.postbox/crew.yaml`: the repo root is resolved and
+ * allowlist-checked via the spawner's `canonicalizeRepoPath` (reject null bytes,
+ * require absolute, resolve symlinks, enforce the repo-root allowlist), AND the
+ * `.postbox` dir and `crew.yaml` file are opened without following symlinks
+ * (`lstat` on the dir + `O_NOFOLLOW` on the file), so a symlinked `.postbox` or
+ * `crew.yaml` planted in a repo cannot redirect a read/write outside the repo. A
+ * symlink is rejected, not followed. Reads are size-bounded and a malformed/
+ * oversize/invalid file surfaces a typed {@link PostboxError} (with no raw parser
+ * text that might echo file contents) instead of an uncaught throw, so bad YAML
+ * can never crash a run or the engine.
+ */
+export class ProjectConfigService {
+  constructor(
+    private readonly config: Config,
+    private readonly repoRoots: string[] = parseRepoRoots(process.env.POSTBOX_REPO_ROOTS),
+    private readonly requireAllowlist: boolean = process.env.AUTH_MODE === 'multi',
+  ) {}
+
+  /** The confined absolute path of the repo's crew config file (for display). */
+  configPath(repoPath: string): string {
+    const repo = canonicalizeRepoPath(repoPath, this.repoRoots, this.requireAllowlist);
+    return join(repo, CONFIG_DIR, CONFIG_FILE);
+  }
+
+  /**
+   * The parsed, validated config for a repo. A missing file (or missing
+   * `.postbox/`) returns an empty config (today's global behavior). An oversize,
+   * unreadable, malformed, or invalid file — or a symlinked `.postbox`/`crew.yaml`
+   * — throws a {@link PostboxError}, never an uncaught error.
+   */
+  read(repoPath: string): CrewFileConfig {
+    const path = this.configPath(repoPath);
+    if (!this.dirIsRealOrAbsent(dirname(path))) return {};
+    let fd: number;
+    try {
+      fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    } catch (err) {
+      if (isErrno(err) && err.code === 'ENOENT') return {};
+      if (isErrno(err) && (err.code === 'ELOOP' || err.code === 'EMLINK')) {
+        throw new PostboxError('FORBIDDEN', '.postbox/crew.yaml must not be a symlink');
+      }
+      throw new PostboxError('INVALID_BODY', 'cannot read .postbox/crew.yaml');
+    }
+    let raw: string;
+    try {
+      if (fstatSync(fd).size > this.config.crewFileMaxBytes) {
+        throw new PostboxError(
+          'INVALID_BODY',
+          `.postbox/crew.yaml exceeds the ${this.config.crewFileMaxBytes}-byte limit`,
+        );
+      }
+      raw = readFileSync(fd, 'utf8');
+    } finally {
+      closeSync(fd);
+    }
+    let parsed: unknown;
+    try {
+      parsed = parseYaml(raw);
+    } catch {
+      // Deliberately generic: the raw parser message can echo file contents.
+      throw new PostboxError('INVALID_BODY', 'invalid YAML in .postbox/crew.yaml');
+    }
+    return validateCrewFileConfig(parsed);
+  }
+
+  /**
+   * Validate and write the config to `<repo>/.postbox/crew.yaml`, creating the
+   * `.postbox/` dir as needed. The dir must be a real directory (a symlinked
+   * `.postbox` is rejected) and the file is opened with `O_NOFOLLOW` (a symlinked
+   * `crew.yaml` is rejected), so a write can only ever touch that one real file.
+   */
+  write(repoPath: string, config: CrewFileConfig): void {
+    const validated = validateCrewFileConfig(config);
+    const path = this.configPath(repoPath);
+    this.ensureRealDir(dirname(path));
+    let fd: number;
+    try {
+      fd = openSync(
+        path,
+        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | fsConstants.O_NOFOLLOW,
+        0o644,
+      );
+    } catch (err) {
+      if (isErrno(err) && (err.code === 'ELOOP' || err.code === 'EMLINK')) {
+        throw new PostboxError('FORBIDDEN', '.postbox/crew.yaml must not be a symlink');
+      }
+      throw new PostboxError('INVALID_BODY', 'cannot write .postbox/crew.yaml');
+    }
+    try {
+      writeFileSync(fd, stringifyYaml(validated), 'utf8');
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  /** True if `.postbox` is a real directory or absent; throws if it is a symlink. */
+  private dirIsRealOrAbsent(dir: string): boolean {
+    try {
+      const st = lstatSync(dir);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new PostboxError('FORBIDDEN', '.postbox must be a real directory, not a symlink');
+      }
+      return true;
+    } catch (err) {
+      if (err instanceof PostboxError) throw err;
+      if (isErrno(err) && err.code === 'ENOENT') return false;
+      throw new PostboxError('INVALID_BODY', 'cannot access the .postbox directory');
+    }
+  }
+
+  /** Ensure `.postbox` exists as a real directory (never a symlink) for a write. */
+  private ensureRealDir(dir: string): void {
+    if (this.dirIsRealOrAbsent(dir)) return;
+    mkdirSync(dir);
+  }
+}

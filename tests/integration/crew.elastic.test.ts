@@ -59,34 +59,10 @@ describe('elastic worker spawn (009 FR-005/FR-006/FR-007)', () => {
     expect(liveWorkers(run.id)).toBe(1);
   });
 
-  it('honors the per-run effective cap from the project max (no run override)', async () => {
-    h = await makeHarness();
-    // Project sets max 2; the run gives NO workerConcurrency override → cap 2.
-    h.services.crewProjects.upsert(DEFAULT_TENANT, '/tmp/capped', 2);
-    const run = await h.services.crew.start(op, {
-      brief: 'x',
-      workingContext: { repoPath: '/tmp/capped', isolation: 'shared' },
-      config: { mode: 'autonomous', reviewIterationCap: 3 },
-    });
-    expect(run.config.workerConcurrency).toBe(2); // project max resolved at start
-    const planner = h.services.store.listCrewMembers(run.id).find((m) => m.role === 'planner')!.id;
-    await h.services.crew.submitPlan(caller(planner), run.id, independentTasks(6));
-    expect(liveWorkers(run.id)).toBe(2);
-  });
-
-  it('a run override beats the project max (FR-006 precedence)', async () => {
-    h = await makeHarness();
-    h.services.crewProjects.upsert(DEFAULT_TENANT, '/tmp/ov', 2);
-    const run = await h.services.crew.start(op, {
-      brief: 'x',
-      workingContext: { repoPath: '/tmp/ov', isolation: 'shared' },
-      config: { mode: 'autonomous', workerConcurrency: 4, reviewIterationCap: 3 },
-    });
-    expect(run.config.workerConcurrency).toBe(4);
-    const planner = h.services.store.listCrewMembers(run.id).find((m) => m.role === 'planner')!.id;
-    await h.services.crew.submitPlan(caller(planner), run.id, independentTasks(6));
-    expect(liveWorkers(run.id)).toBe(4);
-  });
+  // Note: the per-project worker cap now comes from the repo's `.postbox/crew.yaml`
+  // (feature 010 FR-005), not the DB per-project store — see
+  // crew.file-config.test.ts for the file-driven cap + precedence cases. The run
+  // override and global-cap behavior below are orthogonal and unchanged.
 
   it('a run with no project overrides behaves exactly as today (default cap 4)', async () => {
     h = await makeHarness(); // POSTBOX_PROJECT_MAX_WORKERS default 4

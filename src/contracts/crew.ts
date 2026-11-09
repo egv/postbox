@@ -120,36 +120,62 @@ export const RoleUpsertSchema = Type.Object(
 export type RoleUpsertInput = Static<typeof RoleUpsertSchema>;
 
 /**
- * Per-project settings as returned by the project routes (feature 009 FR-002).
- * `maxParallelWorkers` null means "use the global default"; `effectiveMaxWorkers`
- * is the resolved value (the project max or the engine default) for display.
+ * A single role override from a repo's `.postbox/crew.yaml` (feature 010): every
+ * field is optional (a patch, not a replace). The service enforces the same
+ * invariants as the DB roles (safe-token model/key/tags, kind rules), so the
+ * schema itself stays permissive.
  */
-export const ProjectSettingsSchema = Type.Object(
+export const RolePatchSchema = Type.Object(
   {
-    projectPath: Type.String(),
+    label: Type.Optional(Type.String()),
+    kind: Type.Optional(RoleKindSchema),
+    description: Type.Optional(Type.String()),
+    prompt: Type.Optional(Type.String()),
+    model: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+    tags: Type.Optional(Type.Array(Type.String())),
+  },
+  { additionalProperties: false },
+);
+
+/**
+ * The parsed shape of a repo's `.postbox/crew.yaml` (feature 010 FR-002):
+ * a top-level `maxParallelWorkers` knob and per-key role patches.
+ */
+export const CrewFileConfigSchema = Type.Object(
+  {
+    maxParallelWorkers: Type.Optional(Type.Integer({ minimum: 1 })),
+    roles: Type.Optional(Type.Record(Type.String(), RolePatchSchema)),
+  },
+  { additionalProperties: false },
+);
+export type CrewFileConfigInput = Static<typeof CrewFileConfigSchema>;
+
+/**
+ * GET /crew/projects/config response (feature 010 FR-003): the parsed file config
+ * plus the merged effective roles the panel shows and the resolved file path (so
+ * the UI can display the scope is file-backed).
+ */
+export const CrewProjectConfigSchema = Type.Object(
+  {
+    repoPath: Type.String(),
+    configPath: Type.String(),
+    config: CrewFileConfigSchema,
+    roles: Type.Array(RoleDefinitionSchema),
     maxParallelWorkers: Type.Union([Type.Integer(), Type.Null()]),
-    effectiveMaxWorkers: Type.Integer(),
   },
-  { $id: 'ProjectSettings', additionalProperties: false },
+  { $id: 'CrewProjectConfig', additionalProperties: false },
 );
-export type ProjectSettingsView = Static<typeof ProjectSettingsSchema>;
+export type CrewProjectConfigView = Static<typeof CrewProjectConfigSchema>;
 
-/** The known-projects list returned by GET /crew/projects (the scope picker). */
-export const ProjectListSchema = Type.Object(
-  { projects: Type.Array(ProjectSettingsSchema) },
-  { $id: 'ProjectList', additionalProperties: false },
-);
-export type ProjectList = Static<typeof ProjectListSchema>;
-
-/** Upsert body for PUT /crew/projects/settings (feature 009 FR-004 backend). */
-export const ProjectSettingsUpsertSchema = Type.Object(
+/** PUT /crew/projects/config body (feature 010 FR-003): write the repo's file. */
+export const ProjectConfigUpsertSchema = Type.Object(
   {
-    projectPath: Type.String({ minLength: 1 }),
-    maxParallelWorkers: Type.Union([Type.Integer({ minimum: 1 }), Type.Null()]),
+    repoPath: Type.String({ minLength: 1 }),
+    config: CrewFileConfigSchema,
   },
-  { $id: 'ProjectSettingsUpsert', additionalProperties: false },
+  { $id: 'ProjectConfigUpsert', additionalProperties: false },
 );
-export type ProjectSettingsUpsertInput = Static<typeof ProjectSettingsUpsertSchema>;
+export type ProjectConfigUpsertInput = Static<typeof ProjectConfigUpsertSchema>;
 
 /** A crew-run list item (feature 002 read). */
 export const CrewRunSummarySchema = Type.Object(

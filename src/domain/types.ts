@@ -129,6 +129,34 @@ export interface ProjectSettings {
   maxParallelWorkers: number | null;
 }
 
+/**
+ * A single role override from `.postbox/crew.yaml` (feature 010). Only the fields
+ * present are applied over the matching global role (patch, not replace); a key
+ * naming a new role adds a custom role (which must then carry a `kind`). `model`
+ * may be explicitly `null`/empty to clear a pinned model. The engine never scores
+ * `tags` — they only inform the planner (007).
+ */
+export interface RolePatch {
+  label?: string;
+  kind?: RoleKind;
+  description?: string;
+  prompt?: string;
+  model?: string | null;
+  tags?: string[];
+}
+
+/**
+ * The parsed-and-validated shape of a repo's `.postbox/crew.yaml` (feature 010).
+ * It is the single per-project source of truth: the engine reads it at crew
+ * start and the Settings UI writes it. `maxParallelWorkers` is a top-level
+ * project knob (absent = use the global default); `roles` maps a role key to its
+ * override. An empty object means "no project config" — identical to today.
+ */
+export interface CrewFileConfig {
+  maxParallelWorkers?: number;
+  roles?: Record<string, RolePatch>;
+}
+
 /** The built-in role keys and their kinds; these roles cannot be deleted. */
 export const BUILTIN_ROLE_KEYS: Record<string, RoleKind> = {
   planner: 'coordinator',
@@ -141,6 +169,13 @@ export interface CrewRunConfig {
   workerConcurrency: number;
   reviewIterationCap: number;
   models: { planner?: string; worker?: string; reviewer?: string };
+  /**
+   * The run's effective role roster (feature 010 FR-001/FR-005): the global roles
+   * overlaid by the repo's `.postbox/crew.yaml`, resolved once at crew start and
+   * carried here so orchestration never re-reads the file per task. Absent on runs
+   * created before this field existed — callers fall back to the global roster.
+   */
+  roles?: RoleDefinition[];
 }
 
 export interface CrewWorkingContext {

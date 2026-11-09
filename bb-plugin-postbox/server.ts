@@ -73,25 +73,44 @@ export interface RoleDef {
 }
 
 /**
- * Per-project settings mirrored from the engine (feature 009 FR-002).
- * `maxParallelWorkers` null means "use the global default"; `effectiveMaxWorkers`
- * is the resolved value the panel displays.
+ * A single role override from a repo's `.postbox/crew.yaml` (feature 010): every
+ * field is optional — a patch over the matching global role, not a replace.
  */
-export interface ProjectSettingsView {
-  projectPath: string;
+export interface RolePatch {
+  label?: string;
+  kind?: RoleKind;
+  description?: string;
+  prompt?: string;
+  model?: string | null;
+  tags?: string[];
+}
+
+/** The parsed shape of a repo's `.postbox/crew.yaml` (feature 010 FR-002). */
+export interface CrewFileConfig {
+  maxParallelWorkers?: number;
+  roles?: Record<string, RolePatch>;
+}
+
+/**
+ * GET/PUT `/crew/projects/config` view (feature 010 FR-003): the parsed file
+ * config, the resolved file path (so the panel can show the scope is file-backed),
+ * and the merged effective roles + worker cap the engine would run with.
+ */
+export interface ProjectConfigView {
+  repoPath: string;
+  configPath: string;
+  config: CrewFileConfig;
+  roles: RoleDef[];
   maxParallelWorkers: number | null;
-  effectiveMaxWorkers: number;
 }
 
 const runIdInput = z.object({ runId: z.string().min(1) });
 
-// Feature 009 (FR-001/FR-004): an optional project scope. Absent = the global
-// defaults (today's behavior); a canonical repo path scopes the role read/write
-// to that project. The engine canonicalizes the path, so we forward it verbatim.
-const projectScope = { projectPath: z.string().min(1).optional() };
-
-// Feature 006 (FR-006): the fields the settings pane may write. `kind` is only
-// honored for new custom roles; the engine rejects changing a built-in's kind.
+// Feature 006 (FR-006): the fields the GLOBAL settings pane may write. `kind` is
+// only honored for new custom roles; the engine rejects changing a built-in's
+// kind. (Feature 010 FR-005: per-project role overrides now live in the repo's
+// .postbox/crew.yaml, edited via the config RPCs below — these role RPCs are
+// global-only.)
 const roleUpsertInput = z.object({
   key: z.string().min(1),
   label: z.string().min(1),
@@ -103,8 +122,23 @@ const roleUpsertInput = z.object({
   // unchanged to the engine, which validates/dedupes them. Defaults to [] so a
   // caller that omits tags still sends the array the engine requires.
   tags: z.array(z.string()).default([]),
-  // Feature 009 (FR-004): writes to this scope (global when omitted).
-  ...projectScope,
+});
+
+// Feature 010 (FR-003): the per-project crew config written to the repo's
+// `.postbox/crew.yaml`. Every role field is an optional patch over the matching
+// global role; the engine re-validates tokens/kinds, so the schema stays
+// permissive. `maxParallelWorkers` omitted = use the global default.
+const rolePatchInput = z.object({
+  label: z.string().optional(),
+  kind: z.enum(["coordinator", "worker", "reviewer"]).optional(),
+  description: z.string().optional(),
+  prompt: z.string().optional(),
+  model: z.union([z.string(), z.null()]).optional(),
+  tags: z.array(z.string()).optional(),
+});
+const crewFileConfigInput = z.object({
+  maxParallelWorkers: z.number().int().min(1).optional(),
+  roles: z.record(z.string(), rolePatchInput).optional(),
 });
 
 export const rpcContract = defineRpcContract({
@@ -118,31 +152,22 @@ export const rpcContract = defineRpcContract({
     input: runIdInput.extend({ guidance: z.string().trim().min(1).max(4000) }),
     output: z.unknown(),
   },
-  // Feature 006 (FR-006): role + model settings. Feature 009 (FR-004): an
-  // optional projectPath scopes the read/write to a project (merged/effective
-  // roles on read, override/revert on write); omit it for the global defaults.
-  listRoles: {
-    input: z.object({ ...projectScope }).nullable().default(null),
-    output: z.unknown(),
-  },
+  // Feature 006 (FR-006): the GLOBAL role + model defaults (feature 010 FR-005:
+  // no project scope — the project config is file-backed, see below).
+  listRoles: { input: z.null(), output: z.unknown() },
   listModels: { input: z.null(), output: z.unknown() },
   upsertRole: { input: roleUpsertInput, output: z.unknown() },
-  deleteRole: {
-    input: z.object({ key: z.string().min(1), ...projectScope }),
+  deleteRole: { input: z.object({ key: z.string().min(1) }), output: z.unknown() },
+  // Feature 010 (FR-003/FR-004): the per-project crew config lives in the repo at
+  // <repo>/.postbox/crew.yaml — the single source of truth. GET returns the parsed
+  // file + the merged effective roles the panel shows + the resolved file path;
+  // PUT validates and writes the file (an uncommitted change the operator commits).
+  getProjectConfig: {
+    input: z.object({ repoPath: z.string().min(1) }),
     output: z.unknown(),
   },
-  // Feature 009 (FR-002/FR-004): per-project settings keyed by canonical repo
-  // path — the Settings scope picker and max-workers field.
-  listProjects: { input: z.null(), output: z.unknown() },
-  getProjectSettings: {
-    input: z.object({ projectPath: z.string().min(1) }),
-    output: z.unknown(),
-  },
-  setProjectSettings: {
-    input: z.object({
-      projectPath: z.string().min(1),
-      maxParallelWorkers: z.union([z.number().int().min(1), z.null()]),
-    }),
+  setProjectConfig: {
+    input: z.object({ repoPath: z.string().min(1), config: crewFileConfigInput }),
     output: z.unknown(),
   },
 });
@@ -206,10 +231,6 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  /** A `?projectPath=` query for a scoped request, or "" for the global scope. */
-  const scopeQuery = (projectPath?: string): string =>
-    projectPath ? `?projectPath=${encodeURIComponent(projectPath)}` : "";
-
   bb.rpc.register(rpcContract, {
     listRuns: () => engineFetch<RunSummary[]>("/crew/runs"),
     getRun: ({ runId }) => engineFetch<RunDetail>(`/crew/runs/${encodeURIComponent(runId)}`),
@@ -226,25 +247,20 @@ export default async function plugin(bb: BbPluginApi) {
         method: "POST",
         body: { guidance },
       }),
-    listRoles: (input) =>
-      engineFetch<{ roles: RoleDef[] }>(`/crew/roles${scopeQuery(input?.projectPath)}`),
+    listRoles: () => engineFetch<{ roles: RoleDef[] }>("/crew/roles"),
     listModels: () => engineFetch<{ models: string[] }>("/models"),
-    upsertRole: ({ key, projectPath, ...body }) =>
-      engineFetch<RoleDef>(
-        `/crew/roles/${encodeURIComponent(key)}${scopeQuery(projectPath)}`,
-        { method: "PUT", body },
+    upsertRole: ({ key, ...body }) =>
+      engineFetch<RoleDef>(`/crew/roles/${encodeURIComponent(key)}`, { method: "PUT", body }),
+    deleteRole: ({ key }) =>
+      engineFetch(`/crew/roles/${encodeURIComponent(key)}`, { method: "DELETE" }),
+    getProjectConfig: ({ repoPath }) =>
+      engineFetch<ProjectConfigView>(
+        `/crew/projects/config?repoPath=${encodeURIComponent(repoPath)}`,
       ),
-    deleteRole: ({ key, projectPath }) =>
-      engineFetch(`/crew/roles/${encodeURIComponent(key)}${scopeQuery(projectPath)}`, {
-        method: "DELETE",
-      }),
-    listProjects: () => engineFetch<{ projects: ProjectSettingsView[] }>("/crew/projects"),
-    getProjectSettings: ({ projectPath }) =>
-      engineFetch<ProjectSettingsView>(`/crew/projects/settings${scopeQuery(projectPath)}`),
-    setProjectSettings: ({ projectPath, maxParallelWorkers }) =>
-      engineFetch<ProjectSettingsView>("/crew/projects/settings", {
+    setProjectConfig: ({ repoPath, config }) =>
+      engineFetch<ProjectConfigView>("/crew/projects/config", {
         method: "PUT",
-        body: { projectPath, maxParallelWorkers },
+        body: { repoPath, config },
       }),
   });
 

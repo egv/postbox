@@ -1,31 +1,37 @@
+import { dirname } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import {
   GuidanceSchema,
   OutcomeSchema,
   PlanSubmissionSchema,
-  ProjectSettingsUpsertSchema,
+  ProjectConfigUpsertSchema,
   ReviewSubmissionSchema,
   RoleUpsertSchema,
   StartCrewRunSchema,
   type OutcomeInput,
   type PlanSubmissionInput,
-  type ProjectSettingsUpsertInput,
-  type ProjectSettingsView,
+  type ProjectConfigUpsertInput,
   type RoleUpsertInput,
   type ReviewSubmissionInput,
   type StartCrewRunInput,
 } from '../../contracts/crew';
-import type { ProjectSettings } from '../../domain/types';
 import type { Services } from '../../services/container';
 import { crewRunView } from '../../services/crew';
+import { mergeCrewConfig } from '../../services/project-config';
 import { requireCaller, resolveAuth } from '../auth';
 
-/** Shape a stored/defaulted project row for the API, folding in the effective max. */
-function projectView(services: Services, project: ProjectSettings): ProjectSettingsView {
+/** The GET/PUT config response: the parsed file + the merged effective roles. */
+function projectConfigView(services: Services, tenantId: string, repoPath: string) {
+  const configPath = services.projectConfig.configPath(repoPath);
+  const file = services.projectConfig.read(repoPath);
+  const merged = mergeCrewConfig(services.crewRoles.list(tenantId), file);
   return {
-    projectPath: project.projectPath,
-    maxParallelWorkers: project.maxParallelWorkers,
-    effectiveMaxWorkers: services.crewProjects.effectiveMaxWorkers(project),
+    // The config file is <repo>/.postbox/crew.yaml, so the repo is its grandparent.
+    repoPath: dirname(dirname(configPath)),
+    configPath,
+    config: file,
+    roles: merged.roles,
+    maxParallelWorkers: merged.maxParallelWorkers,
   };
 }
 
@@ -45,35 +51,21 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
     void reply.status(200).send(services.crew.listRuns(caller));
   });
 
-  // Feature 006 (FR-002): manage the per-tenant role definitions the orchestrator
-  // draws on. PostboxError codes map to HTTP status via the shared error handler.
-  // Feature 009 (FR-001/FR-004): an optional `projectPath` scopes the request —
-  // GET returns the merged/effective roles for that project (global unless
-  // overridden); PUT/DELETE write/revert at that scope. Absent = global (today).
-  app.get<{ Querystring: { projectPath?: string } }>('/crew/roles', (request, reply) => {
+  // Feature 006 (FR-002): manage the per-tenant GLOBAL role definitions the
+  // orchestrator draws on. PostboxError codes map to HTTP status via the shared
+  // error handler. (Feature 010 FR-005: per-project role overrides now live in
+  // the repo's .postbox/crew.yaml, not a DB scope — these routes are global only.)
+  app.get('/crew/roles', (request, reply) => {
     const caller = requireCaller(resolveAuth(services, request));
-    const projectPath = request.query.projectPath;
-    const roles = projectPath
-      ? services.crewRoles.resolveForProject(
-          caller.tenantId,
-          services.crewProjects.canonicalize(projectPath),
-        )
-      : services.crewRoles.list(caller.tenantId);
-    void reply.status(200).send({ roles });
+    void reply.status(200).send({ roles: services.crewRoles.list(caller.tenantId) });
   });
 
-  app.put<{
-    Params: { key: string };
-    Querystring: { projectPath?: string };
-    Body: RoleUpsertInput;
-  }>('/crew/roles/:key', { schema: { body: RoleUpsertSchema } }, (request, reply) => {
-    const caller = requireCaller(resolveAuth(services, request));
-    const projectPath = request.query.projectPath
-      ? services.crewProjects.canonicalize(request.query.projectPath)
-      : '';
-    const role = services.crewRoles.upsert(
-      caller.tenantId,
-      {
+  app.put<{ Params: { key: string }; Body: RoleUpsertInput }>(
+    '/crew/roles/:key',
+    { schema: { body: RoleUpsertSchema } },
+    (request, reply) => {
+      const caller = requireCaller(resolveAuth(services, request));
+      const role = services.crewRoles.upsert(caller.tenantId, {
         key: request.params.key,
         label: request.body.label,
         kind: request.body.kind,
@@ -81,62 +73,41 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
         prompt: request.body.prompt,
         model: request.body.model,
         tags: request.body.tags,
-      },
-      projectPath,
-    );
-    void reply.status(200).send(role);
-  });
-
-  app.delete<{ Params: { key: string }; Querystring: { projectPath?: string } }>(
-    '/crew/roles/:key',
-    (request, reply) => {
-      const caller = requireCaller(resolveAuth(services, request));
-      const projectPath = request.query.projectPath
-        ? services.crewProjects.canonicalize(request.query.projectPath)
-        : '';
-      services.crewRoles.delete(caller.tenantId, request.params.key, projectPath);
-      void reply.status(204).send();
+      });
+      void reply.status(200).send(role);
     },
   );
 
-  // Feature 009 (FR-002/FR-004 backend): per-project settings keyed by canonical
-  // repo path. GET lists known projects (the Settings scope picker); GET/PUT read
-  // and write a project's max_parallel_workers.
-  app.get('/crew/projects', (request, reply) => {
+  app.delete<{ Params: { key: string } }>('/crew/roles/:key', (request, reply) => {
     const caller = requireCaller(resolveAuth(services, request));
-    const projects = services.crewProjects
-      .list(caller.tenantId)
-      .map((p) => projectView(services, p));
-    void reply.status(200).send({ projects });
+    services.crewRoles.delete(caller.tenantId, request.params.key);
+    void reply.status(204).send();
   });
 
-  app.get<{ Querystring: { projectPath?: string } }>(
-    '/crew/projects/settings',
-    (request, reply) => {
-      const caller = requireCaller(resolveAuth(services, request));
-      const projectPath = request.query.projectPath;
-      if (!projectPath) {
-        void reply
-          .status(400)
-          .send({ code: 'INVALID_BODY', message: 'projectPath query is required' });
-        return;
-      }
-      const project = services.crewProjects.get(caller.tenantId, projectPath);
-      void reply.status(200).send(projectView(services, project));
-    },
-  );
+  // Feature 010 (FR-003): the per-project crew config lives in the repo at
+  // <repo>/.postbox/crew.yaml — the single source of truth. GET returns the parsed
+  // file plus the merged effective roles the panel shows; PUT validates and writes
+  // the file (an uncommitted change the operator commits). These replace the 009
+  // DB-backed project-settings + project-scoped role routes.
+  app.get<{ Querystring: { repoPath?: string } }>('/crew/projects/config', (request, reply) => {
+    const caller = requireCaller(resolveAuth(services, request));
+    const repoPath = request.query.repoPath;
+    if (!repoPath) {
+      void reply.status(400).send({ code: 'INVALID_BODY', message: 'repoPath query is required' });
+      return;
+    }
+    void reply.status(200).send(projectConfigView(services, caller.tenantId, repoPath));
+  });
 
-  app.put<{ Body: ProjectSettingsUpsertInput }>(
-    '/crew/projects/settings',
-    { schema: { body: ProjectSettingsUpsertSchema } },
+  app.put<{ Body: ProjectConfigUpsertInput }>(
+    '/crew/projects/config',
+    { schema: { body: ProjectConfigUpsertSchema } },
     (request, reply) => {
       const caller = requireCaller(resolveAuth(services, request));
-      const project = services.crewProjects.upsert(
-        caller.tenantId,
-        request.body.projectPath,
-        request.body.maxParallelWorkers,
-      );
-      void reply.status(200).send(projectView(services, project));
+      services.projectConfig.write(request.body.repoPath, request.body.config);
+      void reply
+        .status(200)
+        .send(projectConfigView(services, caller.tenantId, request.body.repoPath));
     },
   );
 
