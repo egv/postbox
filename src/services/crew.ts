@@ -480,13 +480,26 @@ export class CrewService {
     return this.store.getTask(run.tenantId, taskId) ?? updated;
   }
 
+  /**
+   * Mark a terminal run's members `finished` and release their reservations.
+   * Essential for the global worker cap (feature 009 FR-007): a done/stopped run
+   * must not keep counting its idle members as live, or stale members from past
+   * runs exhaust `POSTBOX_MAX_WORKERS` and throttle new runs until the reaper
+   * eventually kills them.
+   */
+  private finishRunMembers(run: CrewRun, now: string): void {
+    for (const member of this.store.listCrewMembers(run.id)) {
+      this.store.releaseHeldReservationsByHolder(member.id, now);
+      if (member.state !== 'finished' && member.state !== 'dead') {
+        this.store.updateCrewMember({ ...member, state: 'finished' });
+      }
+    }
+  }
+
   cancel(caller: Caller, runId: string): void {
     const run = this.requireRun(caller, runId);
     const now = this.clock.now().toISOString();
-    for (const member of this.store.listCrewMembers(run.id)) {
-      this.store.releaseHeldReservationsByHolder(member.id, now);
-      this.store.updateCrewMember({ ...member, state: 'finished' });
-    }
+    this.finishRunMembers(run, now);
     // Return any in-flight claims so nothing dangles (SC-010).
     for (const task of this.store.listTasks(run.id)) {
       if (task.state === 'claimed') {
@@ -761,6 +774,9 @@ export class CrewService {
       reviews: tasks.reduce((n, t) => n + this.store.listReviewsForTask(t.id).length, 0),
     };
     this.transitionRun(run, 'done', summary);
+    // Free the run's members from the global worker cap the moment it completes
+    // (feature 009 FR-007) — otherwise idle members of done runs keep counting.
+    this.finishRunMembers(run, this.clock.now().toISOString());
     withCrewRun(run.id).info(summary, 'crew run complete');
     this.recordActivity(run, {
       kind: 'run_complete',

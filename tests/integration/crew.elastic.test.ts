@@ -136,6 +136,29 @@ describe('elastic worker spawn (009 FR-005/FR-006/FR-007)', () => {
     expect(liveWorkers(runA.id)).toBeGreaterThan(0);
   });
 
+  it('a completed run finishes its members so they free the global cap (FR-007)', async () => {
+    h = await makeHarness();
+    const run = await h.services.crew.start(op, {
+      brief: 'x',
+      workingContext: { repoPath: '/tmp/done', isolation: 'shared' },
+      config: { mode: 'autonomous', workerConcurrency: 4, reviewIterationCap: 3 },
+    });
+    const member = (role: string) =>
+      h.services.store.listCrewMembers(run.id).find((m) => m.role === role)!.id;
+    await h.services.crew.submitPlan(caller(member('planner')), run.id, independentTasks(1));
+    const task = h.services.crew.claimTask(caller(member('worker')), run.id)!;
+    h.services.crew.reportOutcome(caller(member('worker')), run.id, task.id, 'completed');
+    await h.services.crew.submitReview(caller(member('reviewer')), run.id, task.id, 'SHIP', 'ok');
+
+    // The run is done, and every member is finished — none still counts as live,
+    // so stale members of past runs cannot exhaust POSTBOX_MAX_WORKERS.
+    expect(h.services.crew.getRunDetail(op, run.id).run.state).toBe('done');
+    expect(liveWorkers(run.id)).toBe(0);
+    expect(h.services.store.listCrewMembers(run.id).every((m) => m.state === 'finished')).toBe(
+      true,
+    );
+  });
+
   it('elastically spawns more workers as a SHIP unblocks dependents', async () => {
     h = await makeHarness();
     const run = await h.services.crew.start(op, {
