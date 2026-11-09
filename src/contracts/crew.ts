@@ -27,6 +27,25 @@ export const StartCrewRunSchema = Type.Object(
 );
 export type StartCrewRunInput = Static<typeof StartCrewRunSchema>;
 
+/**
+ * Body for POST /crew/runs/from-thread (feature 012 FR-002): start a crew for a
+ * bb thread's own repo without typing a path. The engine resolves the repo from
+ * `threadId` (ThreadResolver), then starts exactly as POST /crew/runs would.
+ * `workers` maps to `config.workerConcurrency` and `isolation` to
+ * `workingContext.isolation`. A `minLength: 1` brief means a bad/empty brief
+ * starts nothing.
+ */
+export const StartCrewFromThreadSchema = Type.Object(
+  {
+    threadId: Type.String({ minLength: 1 }),
+    brief: Type.String({ minLength: 1 }),
+    workers: Type.Optional(Type.Integer({ minimum: 1, maximum: 10 })),
+    isolation: Type.Optional(Type.Union([Type.Literal('shared'), Type.Literal('worktree')])),
+  },
+  { $id: 'StartCrewFromThread', additionalProperties: false },
+);
+export type StartCrewFromThreadInput = Static<typeof StartCrewFromThreadSchema>;
+
 export const PlanSubmissionSchema = Type.Object(
   {
     tasks: Type.Array(

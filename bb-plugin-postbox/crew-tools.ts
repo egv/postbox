@@ -251,5 +251,56 @@ export function registerCrewTools(
       }),
   });
 
+  // Feature 012 (FR-003): start a crew for THIS thread's repo in plain language.
+  // Unlike the tools above, the caller need not be a crew member — any chatting
+  // agent can run it. The engine resolves the repo from the calling thread id
+  // (ctx.threadId), so no repo path is passed; a bad/empty brief starts nothing.
+  bb.agents.registerTool({
+    name: "postbox_start_crew",
+    description:
+      "Start a self-driving Postbox crew for THIS thread's repo from a brief. Spawns planner/worker/reviewer agents that plan, work, and review the brief until done; watch it in the Postbox panel.",
+    parameters: {
+      type: "object",
+      properties: {
+        brief: { type: "string", description: "What the crew should accomplish." },
+        workers: { type: "number", description: "Max parallel workers (1-10)." },
+        isolation: {
+          type: "string",
+          enum: ["shared", "worktree"],
+          description: "shared = run in the repo; worktree = a fresh git worktree.",
+        },
+      },
+      required: ["brief"],
+    },
+    execute: async (params: unknown, ctx: { threadId: string }) => {
+      if (!ctx.threadId)
+        return err("No calling thread id is available, so the repo cannot be resolved.");
+      const p = params as { brief?: unknown; workers?: unknown; isolation?: unknown };
+      const brief = typeof p.brief === "string" ? p.brief.trim() : "";
+      if (brief === "") return err("A non-empty brief is required to start a crew.");
+      const body: {
+        threadId: string;
+        brief: string;
+        workers?: number;
+        isolation?: "shared" | "worktree";
+      } = { threadId: ctx.threadId, brief };
+      if (typeof p.workers === "number" && Number.isFinite(p.workers))
+        body.workers = Math.trunc(p.workers);
+      if (p.isolation === "shared" || p.isolation === "worktree") body.isolation = p.isolation;
+      try {
+        const r = await call("/crew/runs/from-thread", {
+          method: "POST",
+          body,
+          actorId: "postbox-crew",
+        });
+        if (r.status >= 400) return err(`Could not start the crew: ${ok(r.data)}`);
+        const runId = (r.data as { id?: string } | null)?.id ?? "(unknown)";
+        return `Started crew run ${runId} for this thread's repo. Watch it in the Postbox panel → Crew runs → ${runId}.`;
+      } catch (e) {
+        return err(`Could not start the crew: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    },
+  });
+
   bb.log.info("postbox crew agent tools registered");
 }

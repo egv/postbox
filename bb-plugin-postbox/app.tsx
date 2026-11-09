@@ -1491,4 +1491,25 @@ export default definePluginApp((app) => {
     path: "postbox",
     component: PostboxPage,
   });
+
+  // Feature 012 (FR-004): a `/crew` composer command. SPIKE outcome (see
+  // specs/012-start-crew-from-chat/research.md): the run handler can read the
+  // thread id (composer.scope) and the draft (composer.text), but it has NO
+  // imperative RPC client — `useRpc` is a React hook, uncallable from a run()
+  // callback, and the handler ctx exposes only `{ composer }` — so it cannot
+  // start the crew directly. Fallback path: rewrite the draft into a
+  // ready-to-send prompt the chatting agent runs via the `postbox_start_crew`
+  // tool (FR-003), which resolves THIS thread's repo from ctx.threadId. The user
+  // reviews the prompt and presses Enter (a live operator check, not a blocker).
+  app.composer.experimental_registerCommand({
+    id: "crew",
+    title: "Start a Postbox crew for this repo",
+    run({ composer }) {
+      const brief = composer.text.trim();
+      const prompt = brief
+        ? `Start a Postbox crew for this repo using the postbox_start_crew tool with this brief: ${brief}`
+        : "Start a Postbox crew for this repo using the postbox_start_crew tool. Ask me for the brief first.";
+      composer.replace({ text: prompt, mentions: [] });
+    },
+  });
 });

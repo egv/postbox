@@ -170,6 +170,20 @@ export const rpcContract = defineRpcContract({
     input: z.object({ repoPath: z.string().min(1), config: crewFileConfigInput }),
     output: z.unknown(),
   },
+  // Feature 012 (FR-002/FR-003/FR-004): start a crew for a bb thread's own repo.
+  // The engine resolves the repo from `threadId` (no path typed), then starts as
+  // POST /crew/runs would. Used by the postbox_start_crew agent tool and the
+  // /crew composer command. `workers` maps to workerConcurrency, `isolation` to
+  // the working context's isolation; a bad/empty brief is rejected by the engine.
+  startCrewFromThread: {
+    input: z.object({
+      threadId: z.string().min(1),
+      brief: z.string().min(1),
+      workers: z.number().int().min(1).max(10).optional(),
+      isolation: z.enum(["shared", "worktree"]).optional(),
+    }),
+    output: z.unknown(),
+  },
 });
 
 export default async function plugin(bb: BbPluginApi) {
@@ -261,6 +275,16 @@ export default async function plugin(bb: BbPluginApi) {
       engineFetch<ProjectConfigView>("/crew/projects/config", {
         method: "PUT",
         body: { repoPath, config },
+      }),
+    startCrewFromThread: ({ threadId, brief, workers, isolation }) =>
+      engineFetch<{ id: string; state: string; createdAt: string }>("/crew/runs/from-thread", {
+        method: "POST",
+        body: {
+          threadId,
+          brief,
+          ...(workers ? { workers } : {}),
+          ...(isolation ? { isolation } : {}),
+        },
       }),
   });
 

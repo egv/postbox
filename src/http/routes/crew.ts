@@ -7,12 +7,14 @@ import {
   ProjectConfigUpsertSchema,
   ReviewSubmissionSchema,
   RoleUpsertSchema,
+  StartCrewFromThreadSchema,
   StartCrewRunSchema,
   type OutcomeInput,
   type PlanSubmissionInput,
   type ProjectConfigUpsertInput,
   type RoleUpsertInput,
   type ReviewSubmissionInput,
+  type StartCrewFromThreadInput,
   type StartCrewRunInput,
 } from '../../contracts/crew';
 import type { Services } from '../../services/container';
@@ -42,6 +44,30 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
     async (request, reply) => {
       const caller = requireCaller(resolveAuth(services, request));
       const run = await services.crew.start(caller, request.body);
+      void reply.status(201).send({ id: run.id, state: run.state, createdAt: run.createdAt });
+    },
+  );
+
+  // Feature 012 (FR-002): start a crew for a bb thread's own repo. The engine
+  // resolves the repo from the thread id (ThreadResolver, which validates the id
+  // and confines the path), then delegates to the same CrewService.start — this
+  // handler holds no start logic of its own. `workers` maps to
+  // config.workerConcurrency, `isolation` to workingContext.isolation (each
+  // omitted when unset so the 010 file config / defaults still apply). An
+  // unknown/unresolvable thread surfaces the resolver's typed PostboxError; an
+  // empty brief is rejected by schema validation (nothing starts).
+  app.post<{ Body: StartCrewFromThreadInput }>(
+    '/crew/runs/from-thread',
+    { schema: { body: StartCrewFromThreadSchema } },
+    async (request, reply) => {
+      const caller = requireCaller(resolveAuth(services, request));
+      const { threadId, brief, workers, isolation } = request.body;
+      const { repoPath } = await services.threadResolver.resolve(threadId);
+      const run = await services.crew.start(caller, {
+        brief,
+        workingContext: { repoPath, ...(isolation ? { isolation } : {}) },
+        ...(workers ? { config: { workerConcurrency: workers } } : {}),
+      });
       void reply.status(201).send({ id: run.id, state: run.state, createdAt: run.createdAt });
     },
   );

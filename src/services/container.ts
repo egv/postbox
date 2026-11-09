@@ -16,6 +16,7 @@ import { CrewRolesService } from './crew-roles';
 import { CrewProjectsService } from './crew-projects';
 import { ProjectConfigService } from './project-config';
 import { BbCliSpawner, type Spawner } from './spawner';
+import { BbCliThreadResolver, type ThreadResolver } from './thread-resolver';
 import { NoopWaker, type Waker } from './waker';
 import { WakeupRegistry } from './wakeup';
 
@@ -38,6 +39,7 @@ export interface Services {
   crewRoles: CrewRolesService;
   crewProjects: CrewProjectsService;
   projectConfig: ProjectConfigService;
+  threadResolver: ThreadResolver;
 }
 
 export function buildServices(
@@ -46,6 +48,7 @@ export function buildServices(
   clock: Clock = systemClock,
   spawner: Spawner = new BbCliSpawner(),
   waker: Waker = new NoopWaker(),
+  threadResolver: ThreadResolver = new BbCliThreadResolver(),
 ): Services {
   ensureDefaultTenant(store, clock);
   const wakeup = new WakeupRegistry();
@@ -92,5 +95,6 @@ export function buildServices(
     crewRoles,
     crewProjects,
     projectConfig,
+    threadResolver,
   };
 }
