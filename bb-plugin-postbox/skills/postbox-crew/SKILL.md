@@ -1,0 +1,95 @@
+---
+name: postbox-crew
+description: Configure Postbox for a project and start/drive crews — the in-repo `.postbox/crew.yaml` (worker cap + per-role overrides), the plugin's engine setting, and how to launch a self-driving planner/worker/reviewer crew. Use when asked to "configure Postbox", "set up a crew", "change crew workers/roles/model", edit `.postbox/crew.yaml`, or "start a crew" for this repo.
+---
+
+# Configuring Postbox & running crews
+
+Postbox marshals bb agents into **crews** (planner → workers → reviewer) that
+turn a brief into a task graph, run it in parallel, and review it to done. The
+engine runs **embedded in the bb plugin process** — there is no daemon to start
+(feature 013).
+
+## Two places configuration lives
+
+1. **Plugin setting `engineBaseUrl`** — leave it **blank** (the default): the
+   engine runs in-process. Only set it to point at an *external* engine (the
+   remote / multi-user opt-in).
+   - `bb plugin config postbox` — show settings.
+   - `bb plugin config postbox set engineBaseUrl <url>` / `... unset engineBaseUrl`.
+   - After changing settings, reload the plugin.
+
+2. **Per-project `.postbox/crew.yaml`** (committed, in the repo) — read when a
+   crew starts (feature 010). **This is the main thing you configure per project.**
+   The Settings panel edits this same file, so there is no drift — editing the
+   file by hand and editing it in the UI are equivalent.
+
+## `.postbox/crew.yaml` schema
+
+A mapping with two optional top-level keys:
+
+- `maxParallelWorkers: <positive int>` — this project's worker cap. Omitted →
+  default **4**. A global hard cap (**16**) always applies, so a run can never
+  spawn hundreds of agents.
+- `roles:` — a mapping of **role key → overrides**. Each entry is a *patch* over
+  the matching global role; set only the fields you want to change. Built-in keys
+  are `planner` (coordinator), `worker`, and `reviewer`; you may also add custom
+  keys (which must be `worker`- or `reviewer`-kind). Patch fields (all optional):
+  - `label` — display name.
+  - `kind` — `coordinator` | `worker` | `reviewer`. A built-in's kind cannot
+    change; a custom role cannot be `coordinator`.
+  - `description` — short summary.
+  - `prompt` — the role's system prompt (what this role should do).
+  - `model` — a model id (e.g. `claude-opus-4-8`), or omit/null to use the default.
+  - `tags: [..]` — capability tags used to route tasks to roles (feature 007).
+
+### Example
+
+```yaml
+# .postbox/crew.yaml — crew config for this repo
+maxParallelWorkers: 6
+
+roles:
+  worker:
+    model: claude-sonnet-4-6
+    prompt: >
+      Implement one task at a time. Reserve files before editing. Run
+      `make test && make lint` before reporting a task completed.
+    tags: [implementation]
+  reviewer:
+    model: claude-opus-4-8
+    prompt: >
+      Review each completed task against the brief. SHIP only if tests pass and
+      the change is minimal; otherwise NEEDS_WORK with specific feedback.
+  # A custom extra worker role, routed by tag:
+  docs-writer:
+    kind: worker
+    label: Docs writer
+    description: Writes and updates documentation.
+    tags: [docs]
+```
+
+To change config: edit the file (then commit it) or use the Settings panel —
+either way it is the single source of truth, applied the next time a crew starts.
+
+## Starting a crew
+
+- **From chat (this thread's repo):** ask the agent to "start a Postbox crew to
+  do X" (it calls the `postbox_start_crew` tool), or type `/crew <brief>` in the
+  composer. No repo path needed — it resolves this thread's repo.
+- **From the CLI (any repo):**
+  ```bash
+  bb postbox crew "<brief>" --repo <path> [--workers N] \
+    [--isolation shared|worktree] \
+    [--model-planner X --model-worker Y --model-reviewer Z]
+  ```
+
+Watch progress in the **Postbox** sidebar panel (task graph, members, review
+decisions; Pause / Resume / Cancel / Steer).
+
+## Constraints to know
+
+- Crew work stays in the working checkout — agents do **not** auto-commit, branch,
+  or open PRs. You commit.
+- File reservations are advisory coordination between crew members.
+- `--isolation worktree` runs the crew in a fresh git worktree instead of the repo.
