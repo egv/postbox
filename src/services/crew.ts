@@ -61,8 +61,10 @@ export interface CrewRunView {
   }>;
 }
 
-/** Max length of a derived run title before it is truncated with an ellipsis. */
-const RUN_TITLE_MAX = 60;
+/** Max length of a derived run title. Generous on purpose — the panel truncates
+ *  with CSS to the actual available width, so this only bounds pathological
+ *  single-line briefs rather than dictating how much shows on screen. */
+const RUN_TITLE_MAX = 160;
 
 /**
  * Derive a human-readable run title from its brief (FR-001): the first

@@ -14,17 +14,23 @@ describe('deriveRunTitle (005 / FR-001)', () => {
     expect(deriveRunTitle('\n\n   Implement FR-001   \nrest', runId)).toBe('Implement FR-001');
   });
 
-  it('truncates a long first line to ~60 chars with an ellipsis', () => {
-    const long = 'x'.repeat(100);
+  it('truncates a very long first line to the max with an ellipsis', () => {
+    const long = 'x'.repeat(300);
     const title = deriveRunTitle(long, runId);
-    expect(title.length).toBe(60);
+    expect(title.length).toBe(160);
     expect(title.endsWith('…')).toBe(true);
-    expect(title).toBe(`${'x'.repeat(59)}…`);
+    expect(title).toBe(`${'x'.repeat(159)}…`);
   });
 
   it('keeps a first line that is exactly the max length intact', () => {
-    const exact = 'y'.repeat(60);
+    const exact = 'y'.repeat(160);
     expect(deriveRunTitle(exact, runId)).toBe(exact);
+  });
+
+  it('keeps a typical one-line brief intact (no premature clipping)', () => {
+    const brief =
+      'Backfill the missing Spec Kit artifacts for the already-shipped features 004-006';
+    expect(deriveRunTitle(brief, runId)).toBe(brief);
   });
 
   it('falls back to a short id suffix when the brief is empty', () => {
