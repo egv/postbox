@@ -70,14 +70,27 @@ CREATE INDEX IF NOT EXISTS ix_task_run ON task(crew_run_id, state);
 -- Editable per-tenant crew role definitions (feature 006). Built-ins
 -- (planner/worker/reviewer) are seeded on first open; custom roles are
 -- worker-/reviewer-kind variants with their own prompt and pinned model.
+-- Project scope (feature 009): a nullable project_path (stored as '' for the
+-- global default, since SQLite does not enforce PK uniqueness across NULLs).
+-- A global row and a project-scoped row may share the same key.
 CREATE TABLE IF NOT EXISTS crew_role (
-  tenant_id TEXT NOT NULL, key TEXT NOT NULL, label TEXT NOT NULL,
+  tenant_id TEXT NOT NULL, project_path TEXT NOT NULL DEFAULT '', key TEXT NOT NULL, label TEXT NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN ('coordinator','worker','reviewer')),
   description TEXT NOT NULL, prompt TEXT NOT NULL, model TEXT,
   tags TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-  PRIMARY KEY (tenant_id, key)
+  PRIMARY KEY (tenant_id, project_path, key)
+);
+-- Per-project knobs (feature 009), keyed by canonical repo path. A missing row
+-- means "use global defaults"; max_parallel_workers NULL means "use the engine
+-- default per-project max".
+CREATE TABLE IF NOT EXISTS crew_project (
+  tenant_id TEXT NOT NULL, project_path TEXT NOT NULL,
+  max_parallel_workers INTEGER,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  PRIMARY KEY (tenant_id, project_path)
 );
 CREATE TABLE IF NOT EXISTS review (
   id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, crew_run_id TEXT NOT NULL,

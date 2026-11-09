@@ -33,7 +33,7 @@ describe('crew activity timeline records each transition in order', () => {
     const reviewer = byRole(run.id, 'reviewer')[0]!;
     const task = h.services.crew.claimTask(caller(worker), run.id)!;
     h.services.crew.reportOutcome(caller(worker), run.id, task.id, 'completed');
-    h.services.crew.submitReview(caller(reviewer), run.id, task.id, 'SHIP', 'looks good');
+    await h.services.crew.submitReview(caller(reviewer), run.id, task.id, 'SHIP', 'looks good');
 
     const feed = h.services.crew.listActivity(op, run.id);
     const kinds = feed.map((e) => e.kind);

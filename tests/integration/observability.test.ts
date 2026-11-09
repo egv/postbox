@@ -58,7 +58,7 @@ describe('Observability: lifecycle reconstructable from logs (T073, SC-009)', ()
       task.id,
       'completed',
     );
-    h.services.crew.submitReview(
+    await h.services.crew.submitReview(
       { tenantId: DEFAULT_TENANT, actorId: reviewer },
       run.id,
       task.id,

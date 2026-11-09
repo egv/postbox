@@ -33,8 +33,10 @@ const PLANNER_PROMPT =
   `and submit them with crew_submit_plan (tasks: [{ id, description, dependsOn? }] — ids are ` +
   `short strings like "engine-title" or "ui-runlist", dependsOn lists other ids). Make each task ` +
   `description reference the FR(s) it satisfies and name the files to touch. Keep tasks small and ` +
-  `independently reviewable; put UI and engine work in separate tasks when possible. Do NOT ` +
-  `implement anything. After submitting, call crew_status to confirm, then stop.{roleRoster}`;
+  `independently reviewable; put UI and engine work in separate tasks when possible. Express ` +
+  `independent work as independent tasks — only add dependsOn for a genuine ordering constraint — ` +
+  `so the engine can fan the work out across parallel workers. Do NOT implement anything. After ` +
+  `submitting, call crew_status to confirm, then stop.{roleRoster}`;
 
 const WORKER_PROMPT =
   COMMON_PREFIX +

@@ -9,6 +9,7 @@ import type {
   DeliveryState,
   Message,
   Presence,
+  ProjectSettings,
   Reservation,
   Review,
   CrewActivityEvent,
@@ -227,6 +228,22 @@ function toRoleDefinition(r: CrewRoleRow): RoleDefinition {
   };
 }
 
+interface CrewProjectRow {
+  tenant_id: string;
+  project_path: string;
+  max_parallel_workers: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+function toProjectSettings(r: CrewProjectRow): ProjectSettings {
+  return {
+    tenantId: r.tenant_id,
+    projectPath: r.project_path,
+    maxParallelWorkers: r.max_parallel_workers,
+  };
+}
+
 interface ReviewRow {
   id: string;
   tenant_id: string;
@@ -309,7 +326,38 @@ export class SqliteStore implements Store {
     if (!roleColumns.includes('tags')) {
       this.db.exec("ALTER TABLE crew_role ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'");
     }
+    if (!roleColumns.includes('project_path')) {
+      this.addCrewRoleProjectPath();
+    }
     this.dropCrewMemberRoleCheck();
+  }
+
+  /**
+   * Feature 009 FR-001: give `crew_role` a nullable `project_path` (stored as ''
+   * for global) and rebuild the primary key to `(tenant_id, project_path, key)`.
+   * SQLite cannot alter a primary key, so we rebuild the table (like
+   * `dropCrewMemberRoleCheck`). Existing rows copy over with `project_path = ''`,
+   * leaving them global per FR-001. Guarded on the column's absence so it runs
+   * once (after the rebuild `PRAGMA table_info` reports `project_path`).
+   */
+  private addCrewRoleProjectPath(): void {
+    this.db.transaction(() => {
+      this.db.exec(
+        `CREATE TABLE crew_role_new (
+           tenant_id TEXT NOT NULL, project_path TEXT NOT NULL DEFAULT '', key TEXT NOT NULL, label TEXT NOT NULL,
+           kind TEXT NOT NULL CHECK (kind IN ('coordinator','worker','reviewer')),
+           description TEXT NOT NULL, prompt TEXT NOT NULL, model TEXT,
+           tags TEXT NOT NULL DEFAULT '[]',
+           created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+           updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+           PRIMARY KEY (tenant_id, project_path, key)
+         );
+         INSERT INTO crew_role_new (tenant_id, project_path, key, label, kind, description, prompt, model, tags, created_at, updated_at)
+           SELECT tenant_id, '', key, label, kind, description, prompt, model, tags, created_at, updated_at FROM crew_role;
+         DROP TABLE crew_role;
+         ALTER TABLE crew_role_new RENAME TO crew_role;`,
+      );
+    })();
   }
 
   /**
@@ -342,8 +390,8 @@ export class SqliteStore implements Store {
   /** Seed the built-in role presets for a tenant, leaving any edited role intact. */
   private seedBuiltinRoles(tenantId: string): void {
     const insert = this.db.prepare(
-      `INSERT OR IGNORE INTO crew_role (tenant_id, key, label, kind, description, prompt, model, tags)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT OR IGNORE INTO crew_role (tenant_id, project_path, key, label, kind, description, prompt, model, tags)
+       VALUES (?, '', ?, ?, ?, ?, ?, ?, ?)`,
     );
     for (const def of BUILTIN_ROLE_PRESETS) {
       insert.run(
@@ -816,30 +864,31 @@ export class SqliteStore implements Store {
     return rows.map(toReview);
   }
 
-  listRoleDefinitions(tenantId: string): RoleDefinition[] {
+  listRoleDefinitions(tenantId: string, projectPath = ''): RoleDefinition[] {
     const rows = this.db
-      .prepare('SELECT * FROM crew_role WHERE tenant_id = ? ORDER BY key ASC')
-      .all(tenantId) as CrewRoleRow[];
+      .prepare('SELECT * FROM crew_role WHERE tenant_id = ? AND project_path = ? ORDER BY key ASC')
+      .all(tenantId, projectPath) as CrewRoleRow[];
     return rows.map(toRoleDefinition);
   }
-  getRoleDefinition(tenantId: string, key: string): RoleDefinition | undefined {
+  getRoleDefinition(tenantId: string, key: string, projectPath = ''): RoleDefinition | undefined {
     const r = this.db
-      .prepare('SELECT * FROM crew_role WHERE tenant_id = ? AND key = ?')
-      .get(tenantId, key) as CrewRoleRow | undefined;
+      .prepare('SELECT * FROM crew_role WHERE tenant_id = ? AND project_path = ? AND key = ?')
+      .get(tenantId, projectPath, key) as CrewRoleRow | undefined;
     return r ? toRoleDefinition(r) : undefined;
   }
-  upsertRoleDefinition(tenantId: string, def: RoleDefinition): void {
+  upsertRoleDefinition(tenantId: string, def: RoleDefinition, projectPath = ''): void {
     this.db
       .prepare(
-        `INSERT INTO crew_role (tenant_id, key, label, kind, description, prompt, model, tags)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(tenant_id, key) DO UPDATE SET
+        `INSERT INTO crew_role (tenant_id, project_path, key, label, kind, description, prompt, model, tags)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(tenant_id, project_path, key) DO UPDATE SET
            label = excluded.label, kind = excluded.kind, description = excluded.description,
            prompt = excluded.prompt, model = excluded.model, tags = excluded.tags,
            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')`,
       )
       .run(
         tenantId,
+        projectPath,
         def.key,
         def.label,
         def.kind,
@@ -849,8 +898,42 @@ export class SqliteStore implements Store {
         JSON.stringify(def.tags),
       );
   }
-  deleteRoleDefinition(tenantId: string, key: string): void {
-    this.db.prepare('DELETE FROM crew_role WHERE tenant_id = ? AND key = ?').run(tenantId, key);
+  deleteRoleDefinition(tenantId: string, key: string, projectPath = ''): void {
+    this.db
+      .prepare('DELETE FROM crew_role WHERE tenant_id = ? AND project_path = ? AND key = ?')
+      .run(tenantId, projectPath, key);
+  }
+
+  getProject(tenantId: string, projectPath: string): ProjectSettings | undefined {
+    const r = this.db
+      .prepare('SELECT * FROM crew_project WHERE tenant_id = ? AND project_path = ?')
+      .get(tenantId, projectPath) as CrewProjectRow | undefined;
+    return r ? toProjectSettings(r) : undefined;
+  }
+  upsertProject(project: ProjectSettings): void {
+    this.db
+      .prepare(
+        `INSERT INTO crew_project (tenant_id, project_path, max_parallel_workers)
+           VALUES (?, ?, ?)
+         ON CONFLICT(tenant_id, project_path) DO UPDATE SET
+           max_parallel_workers = excluded.max_parallel_workers,
+           updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')`,
+      )
+      .run(project.tenantId, project.projectPath, project.maxParallelWorkers);
+  }
+  listProjects(tenantId: string): ProjectSettings[] {
+    const rows = this.db
+      .prepare('SELECT * FROM crew_project WHERE tenant_id = ? ORDER BY project_path ASC')
+      .all(tenantId) as CrewProjectRow[];
+    return rows.map(toProjectSettings);
+  }
+  countLiveCrewWorkers(tenantId: string): number {
+    const r = this.db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM crew_member WHERE tenant_id = ? AND state IN ('spawning','active')",
+      )
+      .get(tenantId) as { n: number };
+    return r.n;
   }
 
   insertCrewActivity(e: CrewActivityEvent): void {

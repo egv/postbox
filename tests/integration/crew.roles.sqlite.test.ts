@@ -102,7 +102,7 @@ describe('custom-role orchestration on the sqlite store (007 FR-002, FR-003)', (
     services.crew.reportOutcome(caller(docWriter), run.id, docs.id, 'completed');
 
     const reviewer = membersByRoleKey(store, run.id, 'reviewer')[0]!;
-    services.crew.submitReview(caller(reviewer), run.id, docs.id, 'SHIP', 'ok');
+    await services.crew.submitReview(caller(reviewer), run.id, docs.id, 'SHIP', 'ok');
 
     const final = services.crew.getRunDetail(op, run.id);
     expect(final.run.state).toBe('done');

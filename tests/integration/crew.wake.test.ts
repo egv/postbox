@@ -47,7 +47,7 @@ describe('message-wake: the engine wakes the right member at each transition', (
 
     // Reviewer SHIPs `a` → dependent `b` becomes ready → a worker must be woken.
     h.waker.wakes.length = 0;
-    h.services.crew.submitReview(caller(reviewer), run.id, taskA.id, 'SHIP', 'lgtm');
+    await h.services.crew.submitReview(caller(reviewer), run.id, taskA.id, 'SHIP', 'lgtm');
     expect(h.waker.wakes.map((w) => w.bbThreadId)).toContain(workerThread);
   });
 

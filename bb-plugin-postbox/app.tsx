@@ -10,6 +10,7 @@ import { definePluginApp, useRpc, useBbNavigate } from "@get-bb/plugin-sdk/app";
 import type {
   ActivityItem,
   EngineResult,
+  ProjectSettingsView,
   RoleDef,
   RoleKind,
   RunDetail,
@@ -653,28 +654,45 @@ function ModelInput({ value, onChange }: { value: string; onChange: (v: string) 
   );
 }
 
-/** Load roles + models once, with a manual reload — settings edits are stateful
- *  so we deliberately do not poll and clobber in-progress typing. */
-function useRolesAndModels(rpc: Rpc): {
+/**
+ * Load roles + models once, with a manual reload — settings edits are stateful
+ * so we deliberately do not poll and clobber in-progress typing. Feature 009
+ * (FR-004): `scope` is "" for the global defaults or a project path; a project
+ * scope returns the MERGED/effective roles and also fetches the global roles as
+ * the baseline so the editor can show override/revert state.
+ */
+function useRolesAndModels(
+  rpc: Rpc,
+  scope: string,
+  nonce: number,
+): {
   roles: RoleDef[] | null;
+  globalRoles: RoleDef[];
   models: string[];
   status: PollStatus;
-  reload: () => void;
 } {
   const [roles, setRoles] = useState<RoleDef[] | null>(null);
+  const [globalRoles, setGlobalRoles] = useState<RoleDef[]>([]);
   const [models, setModels] = useState<string[]>([]);
   const [status, setStatus] = useState<PollStatus>("loading");
-  const [nonce, setNonce] = useState(0);
   useEffect(() => {
     let stop = false;
     void (async () => {
-      const [rolesRes, modelsRes] = (await Promise.all([
-        rpc.call("listRoles", null),
+      const [rolesRes, modelsRes, globalRes] = (await Promise.all([
+        rpc.call("listRoles", scope ? { projectPath: scope } : null),
         rpc.call("listModels", null),
-      ])) as [EngineResult<{ roles: RoleDef[] }>, EngineResult<{ models: string[] }>];
+        scope ? rpc.call("listRoles", null) : Promise.resolve(null),
+      ])) as [
+        EngineResult<{ roles: RoleDef[] }>,
+        EngineResult<{ models: string[] }>,
+        EngineResult<{ roles: RoleDef[] }> | null,
+      ];
       if (stop) return;
       if (rolesRes.ok) {
         setRoles(rolesRes.data.roles);
+        setGlobalRoles(
+          scope ? (globalRes && globalRes.ok ? globalRes.data.roles : []) : rolesRes.data.roles,
+        );
         setModels(modelsRes.ok ? modelsRes.data.models : []);
         setStatus("ok");
       } else {
@@ -690,8 +708,22 @@ function useRolesAndModels(rpc: Rpc): {
     return () => {
       stop = true;
     };
-  }, [rpc, nonce]);
-  return { roles, models, status, reload: () => setNonce((n) => n + 1) };
+  }, [rpc, scope, nonce]);
+  return { roles, globalRoles, models, status };
+}
+
+/** True when two role definitions carry identical editable fields (feature 009:
+ *  used to tell a project override apart from the inherited global value). */
+function roleEquals(a: RoleDef, b: RoleDef): boolean {
+  return (
+    a.label === b.label &&
+    a.kind === b.kind &&
+    a.description === b.description &&
+    a.prompt === b.prompt &&
+    (a.model ?? "") === (b.model ?? "") &&
+    a.tags.length === b.tags.length &&
+    a.tags.every((t, i) => t === b.tags[i])
+  );
 }
 
 /** Client-side mirror of the engine's safe-token rule for a tag slug. */
@@ -754,14 +786,23 @@ function TagsField({ tags, onChange }: { tags: string[]; onChange: (next: string
   );
 }
 
-/** Edit one role: label/description/prompt/model/tags (+ delete for custom). */
+/**
+ * Edit one role: label/description/prompt/model/tags. In the global scope, Save
+ * writes the global default and custom roles can be deleted. In a project scope
+ * (feature 009 FR-004), Save writes an override for that project and "Revert to
+ * global" removes it; a badge marks roles overridden in the current scope.
+ */
 function RoleEditor({
   rpc,
   role,
+  scope,
+  globalRole,
   onChanged,
 }: {
   rpc: Rpc;
   role: RoleDef;
+  scope: string;
+  globalRole?: RoleDef | undefined;
   onChanged: () => void;
 }) {
   const [label, setLabel] = useState(role.label);
@@ -773,6 +814,9 @@ function RoleEditor({
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const builtin = BUILTIN_ROLE_KEYS.has(role.key);
+  // In a project scope, a role is "overridden" when its effective value differs
+  // from the global baseline, or it exists only in the project (no global row).
+  const overridden = scope !== "" && (!globalRole || !roleEquals(role, globalRole));
 
   const run = useCallback(
     async (fn: () => Promise<unknown>, after: () => void) => {
@@ -803,6 +847,7 @@ function RoleEditor({
           prompt,
           model: model.trim() === "" ? null : model.trim(),
           tags,
+          ...(scope ? { projectPath: scope } : {}),
         }),
       () => {
         setSaved(true);
@@ -815,6 +860,11 @@ function RoleEditor({
     void run(() => rpc.call("deleteRole", { key: role.key }), onChanged);
   };
 
+  const revert = () => {
+    if (!confirm(`Revert "${role.label}" to the global default for this project?`)) return;
+    void run(() => rpc.call("deleteRole", { key: role.key, projectPath: scope }), onChanged);
+  };
+
   return (
     <div className="space-y-3 rounded-lg border border-border bg-card p-4">
       <div className="flex items-center gap-2">
@@ -825,6 +875,11 @@ function RoleEditor({
         ) : (
           <span className="rounded bg-blue-500/15 px-2 py-0.5 text-xs text-blue-600">custom</span>
         )}
+        {overridden ? (
+          <span className="rounded bg-amber-500/15 px-2 py-0.5 text-xs text-amber-600">
+            overridden
+          </span>
+        ) : null}
       </div>
       <Field label="Label">
         <Input value={label} onChange={(e) => setLabel(e.target.value)} className="h-9" />
@@ -850,9 +905,19 @@ function RoleEditor({
       ) : null}
       <div className="flex items-center gap-2">
         <Button type="button" size="sm" disabled={busy || label.trim() === ""} onClick={save}>
-          Save
+          {scope ? "Save override" : "Save"}
         </Button>
-        {!builtin ? (
+        {scope ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={busy || !overridden}
+            onClick={revert}
+          >
+            Revert to global
+          </Button>
+        ) : !builtin ? (
           <Button type="button" size="sm" variant="outline" disabled={busy} onClick={remove}>
             Delete
           </Button>
@@ -863,8 +928,16 @@ function RoleEditor({
   );
 }
 
-/** Create a new custom (worker- or reviewer-kind) role. */
-function AddRoleForm({ rpc, onAdded }: { rpc: Rpc; onAdded: () => void }) {
+/** Create a new custom (worker- or reviewer-kind) role at the current scope. */
+function AddRoleForm({
+  rpc,
+  scope,
+  onAdded,
+}: {
+  rpc: Rpc;
+  scope: string;
+  onAdded: () => void;
+}) {
   const [open, setOpen] = useState(false);
   const [key, setKey] = useState("");
   const [label, setLabel] = useState("");
@@ -899,6 +972,7 @@ function AddRoleForm({ rpc, onAdded }: { rpc: Rpc; onAdded: () => void }) {
         prompt,
         model: model.trim() === "" ? null : model.trim(),
         tags,
+        ...(scope ? { projectPath: scope } : {}),
       })) as EngineResult<unknown>;
       if (res.ok) {
         reset();
@@ -917,13 +991,16 @@ function AddRoleForm({ rpc, onAdded }: { rpc: Rpc; onAdded: () => void }) {
   if (!open) {
     return (
       <Button type="button" variant="outline" size="sm" onClick={() => setOpen(true)}>
-        <Icon name="Plus" className="mr-1 size-4" /> Add custom role
+        <Icon name="Plus" className="mr-1 size-4" />{" "}
+        {scope ? "Add project role" : "Add custom role"}
       </Button>
     );
   }
   return (
     <div className="space-y-3 rounded-lg border border-dashed border-border bg-card p-4">
-      <h3 className="text-sm font-semibold">New custom role</h3>
+      <h3 className="text-sm font-semibold">
+        {scope ? "New project role" : "New custom role"}
+      </h3>
       <Field label="Key (safe slug, e.g. security-reviewer)">
         <Input value={key} onChange={(e) => setKey(e.target.value)} className="h-9" />
       </Field>
@@ -985,10 +1062,202 @@ function AddRoleForm({ rpc, onAdded }: { rpc: Rpc; onAdded: () => void }) {
   );
 }
 
+/** Load the known project paths (feature 009 FR-004) for the scope picker. */
+function useProjects(rpc: Rpc, nonce: number): ProjectSettingsView[] {
+  const [projects, setProjects] = useState<ProjectSettingsView[]>([]);
+  useEffect(() => {
+    let stop = false;
+    void (async () => {
+      const res = (await rpc.call("listProjects", null)) as EngineResult<{
+        projects: ProjectSettingsView[];
+      }>;
+      if (!stop && res.ok) setProjects(res.data.projects);
+    })();
+    return () => {
+      stop = true;
+    };
+  }, [rpc, nonce]);
+  return projects;
+}
+
+/**
+ * The scope picker (feature 009 FR-004): choose Global defaults, a known project,
+ * or add a new project path. The chosen scope drives which roles/settings edit.
+ */
+function ScopePicker({
+  scope,
+  projects,
+  onScope,
+}: {
+  scope: string;
+  projects: ProjectSettingsView[];
+  onScope: (scope: string) => void;
+}) {
+  const [adding, setAdding] = useState(false);
+  const [draft, setDraft] = useState("");
+  // Include the current scope even if it is not (yet) a saved project.
+  const known = projects.map((p) => p.projectPath);
+  const paths = known.includes(scope) || scope === "" ? known : [...known, scope];
+  const add = () => {
+    const path = draft.trim();
+    setDraft("");
+    setAdding(false);
+    if (path !== "") onScope(path);
+  };
+  return (
+    <div className="space-y-2 rounded-lg border border-border bg-card p-3">
+      <Field label="Scope">
+        <select
+          value={scope}
+          onChange={(e) => onScope(e.target.value)}
+          className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        >
+          <option value="">Global defaults</option>
+          {paths.map((p) => (
+            <option key={p} value={p}>
+              {p}
+            </option>
+          ))}
+        </select>
+      </Field>
+      {adding ? (
+        <div className="flex items-center gap-2">
+          <Input
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                add();
+              }
+            }}
+            placeholder="Absolute repo path, e.g. /Users/me/project"
+            className="h-9"
+          />
+          <Button type="button" size="sm" onClick={add}>
+            Use
+          </Button>
+          <Button type="button" size="sm" variant="ghost" onClick={() => setAdding(false)}>
+            Cancel
+          </Button>
+        </div>
+      ) : (
+        <Button type="button" size="sm" variant="outline" onClick={() => setAdding(true)}>
+          <Icon name="Plus" className="mr-1 size-4" /> Add project path
+        </Button>
+      )}
+    </div>
+  );
+}
+
+/** Per-project max parallel workers (feature 009 FR-004). Blank = the global
+ *  default; the effective value is shown for reference. */
+function ProjectMaxWorkers({
+  rpc,
+  scope,
+  nonce,
+  onChanged,
+}: {
+  rpc: Rpc;
+  scope: string;
+  nonce: number;
+  onChanged: () => void;
+}) {
+  const [settings, setSettings] = useState<ProjectSettingsView | null>(null);
+  const [value, setValue] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+  useEffect(() => {
+    let stop = false;
+    void (async () => {
+      const res = (await rpc.call("getProjectSettings", {
+        projectPath: scope,
+      })) as EngineResult<ProjectSettingsView>;
+      if (stop) return;
+      if (res.ok) {
+        setSettings(res.data);
+        setValue(res.data.maxParallelWorkers === null ? "" : String(res.data.maxParallelWorkers));
+      }
+    })();
+    return () => {
+      stop = true;
+    };
+  }, [rpc, scope, nonce]);
+
+  const save = async () => {
+    const trimmed = value.trim();
+    const max = trimmed === "" ? null : Number.parseInt(trimmed, 10);
+    if (max !== null && (!Number.isInteger(max) || max < 1)) {
+      setError("Enter a positive whole number, or leave blank for the global default.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setSaved(false);
+    try {
+      const res = (await rpc.call("setProjectSettings", {
+        projectPath: scope,
+        maxParallelWorkers: max,
+      })) as EngineResult<ProjectSettingsView>;
+      if (res.ok) {
+        setSettings(res.data);
+        setSaved(true);
+        onChanged();
+      } else {
+        setError(res.error.message);
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-2 rounded-lg border border-border bg-card p-4">
+      <Field label="Max parallel workers (blank = global default)">
+        <Input
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          inputMode="numeric"
+          placeholder={
+            settings ? `Effective: ${settings.effectiveMaxWorkers}` : "Global default"
+          }
+          className="h-9"
+        />
+      </Field>
+      {error ? (
+        <p role="alert" className="text-sm text-destructive">
+          {error}
+        </p>
+      ) : null}
+      <div className="flex items-center gap-2">
+        <Button type="button" size="sm" disabled={busy} onClick={() => void save()}>
+          Save
+        </Button>
+        {settings ? (
+          <span className="text-xs text-muted-foreground">
+            Effective: {settings.effectiveMaxWorkers}
+          </span>
+        ) : null}
+        {saved ? <span className="text-xs text-green-600">Saved</span> : null}
+      </div>
+    </div>
+  );
+}
+
 /** Settings shown INSIDE the Postbox panel (FR-004) — opened by the header gear,
- *  not a separate nav panel. Edits role prompts/models/tags + custom roles. */
+ *  not a separate nav panel. A scope picker (Global defaults or a project path)
+ *  drives role prompt/model/tag edits; a project scope adds override/revert plus
+ *  a per-project max-workers field. */
 function SettingsView({ rpc, onBack }: { rpc: Rpc; onBack: () => void }) {
-  const { roles, models, status, reload } = useRolesAndModels(rpc);
+  const [scope, setScope] = useState("");
+  const [nonce, setNonce] = useState(0);
+  const reload = () => setNonce((n) => n + 1);
+  const { roles, globalRoles, models, status } = useRolesAndModels(rpc, scope, nonce);
+  const projects = useProjects(rpc, nonce);
+  const globalByKey = new Map(globalRoles.map((r) => [r.key, r]));
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="mb-3 flex items-center gap-2">
@@ -999,9 +1268,14 @@ function SettingsView({ rpc, onBack }: { rpc: Rpc; onBack: () => void }) {
       </div>
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto">
         <p className="text-xs text-muted-foreground">
-          Edit each role's prompt, pinned model, and tags. Built-in roles can be tuned but not
-          removed; add custom worker/reviewer roles the planner can assign work to.
+          {scope === ""
+            ? "Edit each role's prompt, pinned model, and tags. Built-in roles can be tuned but not removed; add custom worker/reviewer roles the planner can assign work to."
+            : "Editing this project's overrides. Each role shows its effective value (global unless overridden); Save writes an override and Revert restores the global default."}
         </p>
+        <ScopePicker scope={scope} projects={projects} onScope={setScope} />
+        {scope !== "" ? (
+          <ProjectMaxWorkers rpc={rpc} scope={scope} nonce={nonce} onChanged={reload} />
+        ) : null}
         <datalist id={MODELS_DATALIST_ID}>
           {models.map((m) => (
             <option key={m} value={m} />
@@ -1016,9 +1290,16 @@ function SettingsView({ rpc, onBack }: { rpc: Rpc; onBack: () => void }) {
         ) : roles ? (
           <>
             {roles.map((role) => (
-              <RoleEditor key={role.key} rpc={rpc} role={role} onChanged={reload} />
+              <RoleEditor
+                key={`${scope}:${role.key}`}
+                rpc={rpc}
+                role={role}
+                scope={scope}
+                globalRole={globalByKey.get(role.key)}
+                onChanged={reload}
+              />
             ))}
-            <AddRoleForm rpc={rpc} onAdded={reload} />
+            <AddRoleForm rpc={rpc} scope={scope} onAdded={reload} />
           </>
         ) : null}
       </div>

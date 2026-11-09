@@ -7,6 +7,7 @@ import type {
   DeliveryState,
   Message,
   Presence,
+  ProjectSettings,
   Reservation,
   Review,
   CrewActivityEvent,
@@ -114,11 +115,27 @@ export interface Store {
     now: string,
   ): Task | undefined;
 
-  // Crew role definitions (feature 006; editable per-tenant role config)
-  listRoleDefinitions(tenantId: string): RoleDefinition[];
-  getRoleDefinition(tenantId: string, key: string): RoleDefinition | undefined;
-  upsertRoleDefinition(tenantId: string, def: RoleDefinition): void;
-  deleteRoleDefinition(tenantId: string, key: string): void;
+  // Crew role definitions (feature 006; editable per-tenant role config).
+  // Feature 009: an optional `projectPath` scopes the row; '' (default) is the
+  // global scope, a canonical repo path is a project override.
+  listRoleDefinitions(tenantId: string, projectPath?: string): RoleDefinition[];
+  getRoleDefinition(
+    tenantId: string,
+    key: string,
+    projectPath?: string,
+  ): RoleDefinition | undefined;
+  upsertRoleDefinition(tenantId: string, def: RoleDefinition, projectPath?: string): void;
+  deleteRoleDefinition(tenantId: string, key: string, projectPath?: string): void;
+
+  // Crew projects (feature 009; per-project knobs keyed by canonical repo path)
+  getProject(tenantId: string, projectPath: string): ProjectSettings | undefined;
+  upsertProject(project: ProjectSettings): void;
+  listProjects(tenantId: string): ProjectSettings[];
+  /**
+   * Total live (`spawning`/`active`) crew members across ALL of a tenant's runs
+   * — the input to the global `POSTBOX_MAX_WORKERS` cap (feature 009 FR-007).
+   */
+  countLiveCrewWorkers(tenantId: string): number;
 
   // Reviews
   insertReview(review: Review): void;

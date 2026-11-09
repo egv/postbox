@@ -42,8 +42,9 @@ describe('US1: crew run end-to-end (FakeSpawner)', () => {
       { id: 'd', description: 'wire', dependsOn: ['b', 'c'] },
     ]);
 
-    const workers = membersByRole(run.id, 'worker');
-    expect(workers.length).toBe(2);
+    // Elastic spawn (009 FR-005): the diamond's only ready task is 'a', so one
+    // worker starts; more spawn as SHIPs unblock 'b'/'c' (see the loop below).
+    expect(membersByRole(run.id, 'worker').length).toBe(1);
     expect(membersByRole(run.id, 'reviewer').length).toBe(1);
     const reviewer = membersByRole(run.id, 'reviewer')[0]!;
 
@@ -58,8 +59,9 @@ describe('US1: crew run end-to-end (FakeSpawner)', () => {
       const claimed = detail.tasks.filter((t) => t.state === 'claimed');
       expect(claimed.length).toBeLessThanOrEqual(2);
 
-      // Try to claim with each worker (respects the cap internally).
-      for (const w of workers) {
+      // Try to claim with each worker (respects the cap internally). Re-read the
+      // roster each pass so elastically-spawned workers join the drive.
+      for (const w of membersByRole(run.id, 'worker')) {
         const task = h.services.crew.claimTask(caller(w), run.id);
         if (task) {
           seenOrder.push(task.id);
@@ -69,7 +71,7 @@ describe('US1: crew run end-to-end (FakeSpawner)', () => {
       // Reviewer ships everything awaiting review.
       for (const t of h.services.crew.getRunDetail(op, run.id).tasks) {
         if (t.state === 'completed') {
-          h.services.crew.submitReview(caller(reviewer), run.id, t.id, 'SHIP', 'lgtm');
+          await h.services.crew.submitReview(caller(reviewer), run.id, t.id, 'SHIP', 'lgtm');
         }
       }
     }
@@ -102,7 +104,7 @@ describe('US1: crew run end-to-end (FakeSpawner)', () => {
     const t = h.services.crew.claimTask(caller(worker), run.id)!;
     expect(t.id).toBe(`${run.id}:a`);
     h.services.crew.reportOutcome(caller(worker), run.id, t.id, 'completed');
-    h.services.crew.submitReview(caller(reviewer), run.id, t.id, 'SHIP', 'ok');
+    await h.services.crew.submitReview(caller(reviewer), run.id, t.id, 'SHIP', 'ok');
 
     const detail = h.services.crew.getRunDetail(op, run.id);
     expect(detail.run.state).toBe('done');

@@ -34,6 +34,17 @@ export interface Config {
   defaultModels: { planner?: string; worker?: string; reviewer?: string };
   /** Models the operator can pick from in the settings UI (FR-003). */
   models: string[];
+  /**
+   * Engine-wide hard cap on the total number of concurrently-live crew workers
+   * across every run (FR-007). Elastic scaling only spawns within the remaining
+   * global headroom, so a run (or many) can never spawn hundreds of agents.
+   */
+  maxWorkers: number;
+  /**
+   * Default per-project max parallel workers used when a project has no explicit
+   * `max_parallel_workers` and the run gave no override (FR-006).
+   */
+  defaultProjectMaxWorkers: number;
 }
 
 function intFromEnv(value: string | undefined, fallback: number): number {
@@ -82,5 +93,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       reviewer: env.MODEL_REVIEWER,
     },
     models: modelsFromEnv(env.POSTBOX_MODELS),
+    maxWorkers: intFromEnv(env.POSTBOX_MAX_WORKERS, 16),
+    defaultProjectMaxWorkers: intFromEnv(env.POSTBOX_PROJECT_MAX_WORKERS, 4),
   };
 }

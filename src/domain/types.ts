@@ -114,6 +114,21 @@ export interface RoleDefinition {
   tags: string[];
 }
 
+/**
+ * Per-project settings keyed by the canonical repo path (feature 009). A run's
+ * `workingContext.repoPath` canonicalizes to `projectPath`, and the project
+ * carries its own knobs — initially just `maxParallelWorkers`, with room to grow
+ * (e.g. default models). `maxParallelWorkers === null` means "use the global
+ * default"; the scope is "global" when no row exists at all.
+ */
+export interface ProjectSettings {
+  tenantId: string;
+  /** Canonical repo path (absolute, symlinks resolved) — the project key. */
+  projectPath: string;
+  /** Per-project worker fan-out cap, or null to fall back to the global default. */
+  maxParallelWorkers: number | null;
+}
+
 /** The built-in role keys and their kinds; these roles cannot be deleted. */
 export const BUILTIN_ROLE_KEYS: Record<string, RoleKind> = {
   planner: 'coordinator',

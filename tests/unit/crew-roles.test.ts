@@ -159,3 +159,63 @@ describe('CrewRolesService CRUD guards (006 FR-002)', () => {
     expect(caught(() => s.get(DEFAULT_TENANT, 'ghost')).code).toBe('NOT_FOUND');
   });
 });
+
+describe('CrewRolesService project scope (009 FR-001/FR-003)', () => {
+  const PROJ = '/repo/alpha';
+
+  it('resolveForProject with no overrides returns the global roles (back-compat)', () => {
+    const s = svc();
+    const global = s.list(DEFAULT_TENANT);
+    expect(s.resolveForProject(DEFAULT_TENANT).map((r) => r.key)).toEqual(global.map((r) => r.key));
+    expect(s.resolveForProject(DEFAULT_TENANT, PROJ).map((r) => r.key)).toEqual(
+      global.map((r) => r.key),
+    );
+  });
+
+  it('merges a project override over the global role (project wins per key)', () => {
+    const s = svc();
+    // Override the built-in worker's prompt at the project scope only.
+    const worker = s.get(DEFAULT_TENANT, 'worker');
+    s.upsert(DEFAULT_TENANT, { ...worker, prompt: 'alpha worker prompt' }, PROJ);
+
+    // Global is untouched; the project-merged view sees the override.
+    expect(s.get(DEFAULT_TENANT, 'worker').prompt).toBe(worker.prompt);
+    const merged = s.resolveForProject(DEFAULT_TENANT, PROJ);
+    expect(merged.find((r) => r.key === 'worker')?.prompt).toBe('alpha worker prompt');
+    // Other roles still come from global, and no duplicate worker row appears.
+    expect(merged.filter((r) => r.key === 'worker')).toHaveLength(1);
+    expect(merged.map((r) => r.key)).toContain('planner');
+  });
+
+  it('adds a project-only custom role on top of the global roles', () => {
+    const s = svc();
+    s.upsert(DEFAULT_TENANT, custom({ key: 'alpha-doc', prompt: 'alpha only' }), PROJ);
+    // Global scope does not see it; the project-merged view does.
+    expect(s.list(DEFAULT_TENANT).map((r) => r.key)).not.toContain('alpha-doc');
+    expect(s.resolveForProject(DEFAULT_TENANT, PROJ).map((r) => r.key)).toContain('alpha-doc');
+  });
+
+  it('reverts a project override by deleting it (falls back to global)', () => {
+    const s = svc();
+    const worker = s.get(DEFAULT_TENANT, 'worker');
+    s.upsert(DEFAULT_TENANT, { ...worker, prompt: 'temp override' }, PROJ);
+    expect(s.resolveForProject(DEFAULT_TENANT, PROJ).find((r) => r.key === 'worker')?.prompt).toBe(
+      'temp override',
+    );
+    // Deleting a built-in override at project scope IS allowed (revert).
+    s.delete(DEFAULT_TENANT, 'worker', PROJ);
+    expect(s.resolveForProject(DEFAULT_TENANT, PROJ).find((r) => r.key === 'worker')?.prompt).toBe(
+      worker.prompt,
+    );
+  });
+
+  it('rejects reverting an override that does not exist (NOT_FOUND)', () => {
+    const s = svc();
+    expect(caught(() => s.delete(DEFAULT_TENANT, 'worker', PROJ)).code).toBe('NOT_FOUND');
+  });
+
+  it('still forbids deleting a built-in role at the GLOBAL scope', () => {
+    const s = svc();
+    expect(caught(() => s.delete(DEFAULT_TENANT, 'worker')).code).toBe('FORBIDDEN');
+  });
+});

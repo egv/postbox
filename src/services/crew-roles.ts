@@ -33,26 +33,48 @@ function normalizeTags(tags: string[]): string[] {
 export class CrewRolesService {
   constructor(private readonly store: Store) {}
 
-  /** All role definitions for the tenant, built-ins seeded, sorted by key. */
-  list(tenantId: string): RoleDefinition[] {
+  /**
+   * All role definitions at a scope, sorted by key. Global scope (the default)
+   * seeds the built-ins; a project scope returns only that project's override
+   * rows (the merged/effective view is {@link resolveForProject}).
+   */
+  list(tenantId: string, projectPath = ''): RoleDefinition[] {
     this.ensureSeeded(tenantId);
-    return this.store.listRoleDefinitions(tenantId);
+    return this.store.listRoleDefinitions(tenantId, projectPath);
   }
 
-  /** A single role definition; throws NOT_FOUND if the key is unknown. */
-  get(tenantId: string, key: string): RoleDefinition {
+  /**
+   * The merged role config for a run's project (feature 009 FR-001/FR-003):
+   * the global roles overlaid by the project's overrides (project row wins per
+   * key). An absent/empty `projectPath` returns the global roles unchanged, so a
+   * repo with no overrides behaves exactly as today.
+   */
+  resolveForProject(tenantId: string, projectPath = ''): RoleDefinition[] {
     this.ensureSeeded(tenantId);
-    const def = this.store.getRoleDefinition(tenantId, key);
+    const global = this.store.listRoleDefinitions(tenantId);
+    if (!projectPath) return global;
+    const byKey = new Map<string, RoleDefinition>();
+    for (const def of global) byKey.set(def.key, def);
+    for (const def of this.store.listRoleDefinitions(tenantId, projectPath)) {
+      byKey.set(def.key, def);
+    }
+    return [...byKey.values()].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  }
+
+  /** A single role definition at a scope; throws NOT_FOUND if the key is unknown. */
+  get(tenantId: string, key: string, projectPath = ''): RoleDefinition {
+    this.ensureSeeded(tenantId);
+    const def = this.store.getRoleDefinition(tenantId, key, projectPath);
     if (!def) throw new PostboxError('NOT_FOUND', `unknown role: ${key}`);
     return def;
   }
 
   /**
-   * Create or update a role definition. Validates the model/key tokens and kind,
-   * rejects changing a built-in's kind, and requires custom roles to be worker-
-   * or reviewer-kind.
+   * Create or update a role definition at a scope (global by default, or a
+   * project override). Validates the model/key tokens and kind, rejects changing
+   * a built-in's kind, and requires custom roles to be worker- or reviewer-kind.
    */
-  upsert(tenantId: string, def: RoleDefinition): RoleDefinition {
+  upsert(tenantId: string, def: RoleDefinition, projectPath = ''): RoleDefinition {
     this.ensureSeeded(tenantId);
     safeToken(def.key, 'key');
     // An empty model means "use the run/default model" — normalize to null.
@@ -77,19 +99,31 @@ export class CrewRolesService {
       throw new PostboxError('INVALID_BODY', 'custom roles must be worker- or reviewer-kind');
     }
 
-    this.store.upsertRoleDefinition(tenantId, { ...def, model, tags });
-    return this.get(tenantId, def.key);
+    this.store.upsertRoleDefinition(tenantId, { ...def, model, tags }, projectPath);
+    return this.get(tenantId, def.key, projectPath);
   }
 
-  /** Delete a custom role; built-in keys and unknown keys are rejected. */
-  delete(tenantId: string, key: string): void {
-    if (BUILTIN_ROLE_KEYS[key] !== undefined) {
-      throw new PostboxError('FORBIDDEN', `built-in role cannot be deleted: ${key}`);
+  /**
+   * Delete a role at a scope. At global scope this removes a custom role
+   * (built-in and unknown keys are rejected). At a project scope it reverts an
+   * override row (built-in or custom), falling back to the global value — the
+   * override must exist.
+   */
+  delete(tenantId: string, key: string, projectPath = ''): void {
+    if (!projectPath) {
+      if (BUILTIN_ROLE_KEYS[key] !== undefined) {
+        throw new PostboxError('FORBIDDEN', `built-in role cannot be deleted: ${key}`);
+      }
+      if (!this.store.getRoleDefinition(tenantId, key)) {
+        throw new PostboxError('NOT_FOUND', `unknown role: ${key}`);
+      }
+      this.store.deleteRoleDefinition(tenantId, key);
+      return;
     }
-    if (!this.store.getRoleDefinition(tenantId, key)) {
-      throw new PostboxError('NOT_FOUND', `unknown role: ${key}`);
+    if (!this.store.getRoleDefinition(tenantId, key, projectPath)) {
+      throw new PostboxError('NOT_FOUND', `no project override for role: ${key}`);
     }
-    this.store.deleteRoleDefinition(tenantId, key);
+    this.store.deleteRoleDefinition(tenantId, key, projectPath);
   }
 
   /** Insert any built-in preset the tenant is missing, leaving edits intact. */

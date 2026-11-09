@@ -21,6 +21,8 @@ import { BUILTIN_ROLE_KEYS } from '../domain/types';
 import { monotonicFactory } from 'ulid';
 import type { Store } from '../store/store';
 import type { CrewRolesService } from './crew-roles';
+import type { CrewProjectsService } from './crew-projects';
+import type { RoleDefinition } from '../domain/types';
 import type { Spawner } from './spawner';
 import type { Waker } from './waker';
 
@@ -119,6 +121,7 @@ export class CrewService {
     private readonly config: Config,
     private readonly waker: Waker,
     private readonly crewRoles: CrewRolesService,
+    private readonly crewProjects: CrewProjectsService,
   ) {}
 
   /** Monotonic id source for activity events so several recorded in the same
@@ -179,9 +182,18 @@ export class CrewService {
 
   async start(caller: Caller, input: StartCrewInput): Promise<CrewRun> {
     const now = this.clock.now().toISOString();
+    // A run's project is its canonical repo path (feature 009 FR-003). Canonicalize
+    // once on start so later project/role lookups are stable and identical to the
+    // key a Settings write lands on.
+    const repoPath = this.crewProjects.canonicalize(input.workingContext.repoPath);
+    // Effective per-run worker cap (FR-006): an explicit workerConcurrency on the
+    // start request wins; else the project's max; else the global default (4).
+    const projectMax = this.crewProjects.get(caller.tenantId, repoPath).maxParallelWorkers;
+    const effectiveMax =
+      input.config?.workerConcurrency ?? projectMax ?? this.config.defaultProjectMaxWorkers;
     const runConfig: CrewRunConfig = {
       mode: input.config?.mode ?? 'autonomous',
-      workerConcurrency: input.config?.workerConcurrency ?? 3,
+      workerConcurrency: effectiveMax,
       reviewIterationCap: input.config?.reviewIterationCap ?? 3,
       models: input.config?.models ?? this.config.defaultModels,
     };
@@ -190,7 +202,7 @@ export class CrewService {
       tenantId: caller.tenantId,
       brief: input.brief,
       workingContext: {
-        repoPath: input.workingContext.repoPath,
+        repoPath,
         ...(input.workingContext.baseBranch ? { baseBranch: input.workingContext.baseBranch } : {}),
         isolation: input.workingContext.isolation ?? 'shared',
       },
@@ -209,12 +221,7 @@ export class CrewService {
       summary: 'started the crew run',
       detail: input.brief,
     });
-    await this.spawnMember(
-      run,
-      'planner',
-      runConfig.models.planner,
-      this.buildRoleRoster(run.tenantId),
-    );
+    await this.spawnMember(run, 'planner', runConfig.models.planner, this.buildRoleRoster(run));
     return run;
   }
 
@@ -243,8 +250,9 @@ export class CrewService {
     // Resolve each task's effective worker role: a tag naming a worker-kind
     // custom role is kept; untagged, 'worker', or anything else (unknown /
     // non-worker) becomes a plain built-in worker task (role undefined), so
-    // backward compatibility holds (FR-005).
-    const roleDefs = this.crewRoles.list(run.tenantId);
+    // backward compatibility holds (FR-005). Roles are the run's project-merged
+    // config (feature 009 FR-003).
+    const roleDefs = this.rolesForRun(run);
     const workerRoleKeys = new Set(
       roleDefs.filter((r) => r.kind === 'worker' && r.key !== 'worker').map((r) => r.key),
     );
@@ -252,12 +260,8 @@ export class CrewService {
       tag && workerRoleKeys.has(tag) ? tag : undefined;
 
     const now = this.clock.now().toISOString();
-    const requestedWorkerRoles = new Set<string>();
-    let hasDefaultWorkerTask = false;
     for (const t of tasks) {
       const role = effectiveRole(t.role);
-      if (role) requestedWorkerRoles.add(role);
-      else hasDefaultWorkerTask = true;
       const task: Task = {
         id: `${run.id}:${t.id}`,
         tenantId: run.tenantId,
@@ -288,21 +292,55 @@ export class CrewService {
         .join('\n'),
     });
 
-    // Spawn the configured roster (FR-005): the built-in worker pool for the
-    // default-worker tasks, one member per requested custom worker role, and
-    // every reviewer-kind role. The built-in worker/reviewer honor the run's
-    // per-role model override; custom roles use their own pinned model.
-    if (hasDefaultWorkerTask) {
-      for (let i = 0; i < run.config.workerConcurrency; i += 1) {
-        await this.spawnMember(run, 'worker', run.config.models.worker);
-      }
-    }
-    for (const key of requestedWorkerRoles) {
-      await this.spawnMember(run, key);
-    }
+    // Reviewer-kind roles are spawned once each, as before — the global worker
+    // cap governs only the elastic worker fan-out (FR-005/FR-007). The built-in
+    // reviewer honors the run's per-role model override; custom roles use their
+    // own pinned model.
     for (const def of roleDefs.filter((r) => r.kind === 'reviewer')) {
       const override = def.key === 'reviewer' ? run.config.models.reviewer : undefined;
       await this.spawnMember(run, def.key, override);
+    }
+    // Elastic worker spawn (FR-005): match ready, claimable work per worker role,
+    // bounded by the per-run effective cap and the global live-worker headroom.
+    await this.scaleWorkers(run);
+  }
+
+  /**
+   * Spawn workers to match the currently ready, claimable tasks per worker role
+   * (feature 009 FR-005/FR-006/FR-007). For each worker role with ready work,
+   * the target is `min(readyForRole, effectiveMax) − liveForRole`, floored at 0 —
+   * never more than there is ready work for, never past the per-run cap. Each
+   * spawn also checks the global `POSTBOX_MAX_WORKERS` headroom (live workers
+   * across ALL runs); when the global cap is hit, spawning stops and the idle
+   * work simply waits for a slot. Idle workers are never proactively killed — a
+   * worker stops on its own when `crew_claim_task` returns nothing.
+   *
+   * Called at plan time and on every unblock (a SHIP that frees dependents, a
+   * NEEDS_WORK requeue, or a resume), wherever `wakeRole('worker', …)` fires.
+   */
+  private async scaleWorkers(run: CrewRun): Promise<void> {
+    const effectiveMax = this.maxParallelWorkers(run);
+    const members = this.store.listCrewMembers(run.id);
+    // Ready, claimable tasks grouped by the worker role that may claim them: an
+    // untagged task is the built-in `worker`'s; a tagged task is its role's.
+    const readyByRole = new Map<string, number>();
+    for (const task of this.store.listTasks(run.id)) {
+      if (task.state !== 'ready') continue;
+      const roleKey = task.role ?? 'worker';
+      readyByRole.set(roleKey, (readyByRole.get(roleKey) ?? 0) + 1);
+    }
+    for (const [roleKey, readyCount] of readyByRole) {
+      const liveForRole = members.filter(
+        (m) => m.role === roleKey && (m.state === 'spawning' || m.state === 'active'),
+      ).length;
+      let target = Math.min(readyCount, effectiveMax) - liveForRole;
+      const model = roleKey === 'worker' ? run.config.models.worker : undefined;
+      while (target > 0) {
+        // Global hard cap across ALL runs (FR-007): only spawn within headroom.
+        if (this.store.countLiveCrewWorkers(run.tenantId) >= this.config.maxWorkers) return;
+        await this.spawnMember(run, roleKey, model);
+        target -= 1;
+      }
     }
   }
 
@@ -371,13 +409,13 @@ export class CrewService {
     this.maybeCompleteRun(run);
   }
 
-  submitReview(
+  async submitReview(
     caller: Caller,
     runId: string,
     taskId: string,
     decision: ReviewDecision,
     feedback: string,
-  ): Task {
+  ): Promise<Task> {
     const run = this.requireRun(caller, runId);
     const task = this.store.getTask(run.tenantId, taskId);
     if (!task || task.crewRunId !== run.id) {
@@ -432,8 +470,10 @@ export class CrewService {
       this.recomputeReady(run.id, now);
     }
     // A review either unblocked dependents (SHIP) or re-queued this task
-    // (NEEDS_WORK). If anything is now claimable, wake the workers to claim it.
+    // (NEEDS_WORK). If anything is now claimable, elastically spawn workers to
+    // match the newly ready work (FR-005) and wake the idle ones to claim it.
     if (this.store.listTasks(run.id).some((t) => t.state === 'ready')) {
+      await this.scaleWorkers(run);
       this.wakeRole(run, 'worker', 'A task is ready to claim. Call crew_claim_task.');
     }
     this.maybeCompleteRun(run);
@@ -476,7 +516,7 @@ export class CrewService {
     }
   }
 
-  resume(caller: Caller, runId: string): void {
+  async resume(caller: Caller, runId: string): Promise<void> {
     const run = this.requireRun(caller, runId);
     if (run.state === 'paused') {
       this.transitionRun(run, 'executing');
@@ -486,6 +526,9 @@ export class CrewService {
         actorId: caller.actorId,
         summary: 'resumed the run',
       });
+      // Workers may have stopped on an empty claim while paused — re-scale to the
+      // ready work (FR-005), then wake any that are still live.
+      await this.scaleWorkers(run);
       // Members went idle while paused — wake them so work resumes at once.
       this.wakeRole(run, 'worker', 'The run resumed. Call crew_claim_task for any ready task.');
       this.wakeRole(
@@ -640,19 +683,31 @@ export class CrewService {
   }
 
   /**
+   * The merged role config for a run's project (feature 009 FR-003): global
+   * roles overlaid by the run's project overrides. A run with no project
+   * overrides resolves to the global roles, i.e. exactly today's behavior.
+   */
+  private rolesForRun(run: CrewRun): RoleDefinition[] {
+    return this.crewRoles.resolveForProject(run.tenantId, run.workingContext.repoPath);
+  }
+
+  /** The effective per-run worker cap (FR-006), baked into the config at start. */
+  private maxParallelWorkers(run: CrewRun): number {
+    return run.config.workerConcurrency;
+  }
+
+  /**
    * The planner's available-roles block (FR-005): the worker-/reviewer-kind role
    * keys + descriptions the planner can tag tasks with. A leading blank line lets
    * it append cleanly after the planner prompt's `{roleRoster}` placeholder.
    */
-  private buildRoleRoster(tenantId: string): string {
+  private buildRoleRoster(run: CrewRun): string {
     // Only list CUSTOM worker/reviewer roles: with just the built-ins (the
     // default), the roster is empty and the planner's brief stays byte-equal to
     // pre-006 — the orchestration is fully dormant until a custom role is added.
-    const roles = this.crewRoles
-      .list(tenantId)
-      .filter(
-        (r) => (r.kind === 'worker' || r.kind === 'reviewer') && !(r.key in BUILTIN_ROLE_KEYS),
-      );
+    const roles = this.rolesForRun(run).filter(
+      (r) => (r.kind === 'worker' || r.kind === 'reviewer') && !(r.key in BUILTIN_ROLE_KEYS),
+    );
     if (roles.length === 0) return '';
     const lines = roles
       .map((r) => `- ${r.key} (${r.kind}) — tags: [${r.tags.join(', ')}] — ${r.description}`)
@@ -736,9 +791,11 @@ export class CrewService {
     roleRoster?: string,
   ): Promise<CrewMember> {
     const now = this.clock.now().toISOString();
-    // Read the (seeded, editable) role definition: its prompt is the agent's
-    // brief template and its pinned model is used unless the run overrode it.
-    const roleDef = this.crewRoles.get(run.tenantId, role);
+    // Read the (seeded, editable) role definition for the run's project: its
+    // prompt is the agent's brief template and its pinned model is used unless the
+    // run overrode it. Project overrides win over the global role (feature 009).
+    const roleDef =
+      this.rolesForRun(run).find((r) => r.key === role) ?? this.crewRoles.get(run.tenantId, role);
     const memberActorId = newId();
     const actor: Actor = {
       id: memberActorId,

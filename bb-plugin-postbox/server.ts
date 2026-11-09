@@ -72,7 +72,23 @@ export interface RoleDef {
   tags: string[];
 }
 
+/**
+ * Per-project settings mirrored from the engine (feature 009 FR-002).
+ * `maxParallelWorkers` null means "use the global default"; `effectiveMaxWorkers`
+ * is the resolved value the panel displays.
+ */
+export interface ProjectSettingsView {
+  projectPath: string;
+  maxParallelWorkers: number | null;
+  effectiveMaxWorkers: number;
+}
+
 const runIdInput = z.object({ runId: z.string().min(1) });
+
+// Feature 009 (FR-001/FR-004): an optional project scope. Absent = the global
+// defaults (today's behavior); a canonical repo path scopes the role read/write
+// to that project. The engine canonicalizes the path, so we forward it verbatim.
+const projectScope = { projectPath: z.string().min(1).optional() };
 
 // Feature 006 (FR-006): the fields the settings pane may write. `kind` is only
 // honored for new custom roles; the engine rejects changing a built-in's kind.
@@ -87,6 +103,8 @@ const roleUpsertInput = z.object({
   // unchanged to the engine, which validates/dedupes them. Defaults to [] so a
   // caller that omits tags still sends the array the engine requires.
   tags: z.array(z.string()).default([]),
+  // Feature 009 (FR-004): writes to this scope (global when omitted).
+  ...projectScope,
 });
 
 export const rpcContract = defineRpcContract({
@@ -100,11 +118,33 @@ export const rpcContract = defineRpcContract({
     input: runIdInput.extend({ guidance: z.string().trim().min(1).max(4000) }),
     output: z.unknown(),
   },
-  // Feature 006 (FR-006): role + model settings.
-  listRoles: { input: z.null(), output: z.unknown() },
+  // Feature 006 (FR-006): role + model settings. Feature 009 (FR-004): an
+  // optional projectPath scopes the read/write to a project (merged/effective
+  // roles on read, override/revert on write); omit it for the global defaults.
+  listRoles: {
+    input: z.object({ ...projectScope }).nullable().default(null),
+    output: z.unknown(),
+  },
   listModels: { input: z.null(), output: z.unknown() },
   upsertRole: { input: roleUpsertInput, output: z.unknown() },
-  deleteRole: { input: z.object({ key: z.string().min(1) }), output: z.unknown() },
+  deleteRole: {
+    input: z.object({ key: z.string().min(1), ...projectScope }),
+    output: z.unknown(),
+  },
+  // Feature 009 (FR-002/FR-004): per-project settings keyed by canonical repo
+  // path — the Settings scope picker and max-workers field.
+  listProjects: { input: z.null(), output: z.unknown() },
+  getProjectSettings: {
+    input: z.object({ projectPath: z.string().min(1) }),
+    output: z.unknown(),
+  },
+  setProjectSettings: {
+    input: z.object({
+      projectPath: z.string().min(1),
+      maxParallelWorkers: z.union([z.number().int().min(1), z.null()]),
+    }),
+    output: z.unknown(),
+  },
 });
 
 export default async function plugin(bb: BbPluginApi) {
@@ -166,6 +206,10 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  /** A `?projectPath=` query for a scoped request, or "" for the global scope. */
+  const scopeQuery = (projectPath?: string): string =>
+    projectPath ? `?projectPath=${encodeURIComponent(projectPath)}` : "";
+
   bb.rpc.register(rpcContract, {
     listRuns: () => engineFetch<RunSummary[]>("/crew/runs"),
     getRun: ({ runId }) => engineFetch<RunDetail>(`/crew/runs/${encodeURIComponent(runId)}`),
@@ -182,12 +226,26 @@ export default async function plugin(bb: BbPluginApi) {
         method: "POST",
         body: { guidance },
       }),
-    listRoles: () => engineFetch<{ roles: RoleDef[] }>("/crew/roles"),
+    listRoles: (input) =>
+      engineFetch<{ roles: RoleDef[] }>(`/crew/roles${scopeQuery(input?.projectPath)}`),
     listModels: () => engineFetch<{ models: string[] }>("/models"),
-    upsertRole: ({ key, ...body }) =>
-      engineFetch<RoleDef>(`/crew/roles/${encodeURIComponent(key)}`, { method: "PUT", body }),
-    deleteRole: ({ key }) =>
-      engineFetch(`/crew/roles/${encodeURIComponent(key)}`, { method: "DELETE" }),
+    upsertRole: ({ key, projectPath, ...body }) =>
+      engineFetch<RoleDef>(
+        `/crew/roles/${encodeURIComponent(key)}${scopeQuery(projectPath)}`,
+        { method: "PUT", body },
+      ),
+    deleteRole: ({ key, projectPath }) =>
+      engineFetch(`/crew/roles/${encodeURIComponent(key)}${scopeQuery(projectPath)}`, {
+        method: "DELETE",
+      }),
+    listProjects: () => engineFetch<{ projects: ProjectSettingsView[] }>("/crew/projects"),
+    getProjectSettings: ({ projectPath }) =>
+      engineFetch<ProjectSettingsView>(`/crew/projects/settings${scopeQuery(projectPath)}`),
+    setProjectSettings: ({ projectPath, maxParallelWorkers }) =>
+      engineFetch<ProjectSettingsView>("/crew/projects/settings", {
+        method: "PUT",
+        body: { projectPath, maxParallelWorkers },
+      }),
   });
 
   // Feature 003: contribute the crew agent tools so spawned crew agents can

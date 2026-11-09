@@ -119,6 +119,38 @@ export const RoleUpsertSchema = Type.Object(
 );
 export type RoleUpsertInput = Static<typeof RoleUpsertSchema>;
 
+/**
+ * Per-project settings as returned by the project routes (feature 009 FR-002).
+ * `maxParallelWorkers` null means "use the global default"; `effectiveMaxWorkers`
+ * is the resolved value (the project max or the engine default) for display.
+ */
+export const ProjectSettingsSchema = Type.Object(
+  {
+    projectPath: Type.String(),
+    maxParallelWorkers: Type.Union([Type.Integer(), Type.Null()]),
+    effectiveMaxWorkers: Type.Integer(),
+  },
+  { $id: 'ProjectSettings', additionalProperties: false },
+);
+export type ProjectSettingsView = Static<typeof ProjectSettingsSchema>;
+
+/** The known-projects list returned by GET /crew/projects (the scope picker). */
+export const ProjectListSchema = Type.Object(
+  { projects: Type.Array(ProjectSettingsSchema) },
+  { $id: 'ProjectList', additionalProperties: false },
+);
+export type ProjectList = Static<typeof ProjectListSchema>;
+
+/** Upsert body for PUT /crew/projects/settings (feature 009 FR-004 backend). */
+export const ProjectSettingsUpsertSchema = Type.Object(
+  {
+    projectPath: Type.String({ minLength: 1 }),
+    maxParallelWorkers: Type.Union([Type.Integer({ minimum: 1 }), Type.Null()]),
+  },
+  { $id: 'ProjectSettingsUpsert', additionalProperties: false },
+);
+export type ProjectSettingsUpsertInput = Static<typeof ProjectSettingsUpsertSchema>;
+
 /** A crew-run list item (feature 002 read). */
 export const CrewRunSummarySchema = Type.Object(
   {

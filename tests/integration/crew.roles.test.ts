@@ -51,9 +51,9 @@ describe('role-matched claiming + roster spawning (006 FR-005)', () => {
       { id: 'docs', description: 'write docs', dependsOn: [], role: 'doc-writer' },
     ]);
 
-    // Default-worker tasks exist → the built-in worker pool is spawned.
-    expect(membersByRoleKey(run.id, 'worker').length).toBe(2);
-    // Exactly one member per requested custom worker role.
+    // Elastic spawn (009 FR-005): one ready untagged task → one built-in worker.
+    expect(membersByRoleKey(run.id, 'worker').length).toBe(1);
+    // One ready doc-writer task → one member of that custom worker role.
     expect(membersByRoleKey(run.id, 'doc-writer').length).toBe(1);
     // Every reviewer-kind role is spawned, even with no task tagged for it.
     expect(membersByRoleKey(run.id, 'reviewer').length).toBe(1);
@@ -100,17 +100,18 @@ describe('role-matched claiming + roster spawning (006 FR-005)', () => {
       { id: 'docs', description: 'write docs', dependsOn: [], role: 'doc-writer' },
     ]);
 
+    // Elastic spawn: one ready untagged task → one built-in worker (cap is 3).
     const workers = membersByRoleKey(run.id, 'worker');
-    expect(workers.length).toBe(3);
+    expect(workers.length).toBe(1);
     const docWriter = membersByRoleKey(run.id, 'doc-writer')[0]!;
 
     // A built-in worker claims the untagged task, never the doc-writer task.
     const code = h.services.crew.claimTask(caller(workers[0]!), run.id)!;
     expect(code.id).toBe(`${run.id}:code`);
 
-    // With only the tagged 'docs' task left, another built-in worker gets nothing
+    // With only the tagged 'docs' task left, the built-in worker gets nothing
     // (cap is 3, just 1 claimed — so this is role isolation, not the cap).
-    expect(h.services.crew.claimTask(caller(workers[1]!), run.id)).toBeNull();
+    expect(h.services.crew.claimTask(caller(workers[0]!), run.id)).toBeNull();
 
     // The custom-role worker claims its tagged task.
     const docs = h.services.crew.claimTask(caller(docWriter), run.id)!;
@@ -143,8 +144,8 @@ describe('role-matched claiming + roster spawning (006 FR-005)', () => {
     h.services.crew.reportOutcome(caller(docWriter), run.id, docs.id, 'completed');
 
     // The built-in reviewer ships both tasks — including the doc-writer's work.
-    h.services.crew.submitReview(caller(reviewer), run.id, code.id, 'SHIP', 'ok');
-    h.services.crew.submitReview(caller(reviewer), run.id, docs.id, 'SHIP', 'ok');
+    await h.services.crew.submitReview(caller(reviewer), run.id, code.id, 'SHIP', 'ok');
+    await h.services.crew.submitReview(caller(reviewer), run.id, docs.id, 'SHIP', 'ok');
 
     const final = h.services.crew.getRunDetail(op, run.id);
     expect(final.run.state).toBe('done');
@@ -163,8 +164,8 @@ describe('role-matched claiming + roster spawning (006 FR-005)', () => {
     await h.services.crew.submitPlan(caller(planner), run.id, [
       { id: 'a', description: 'first', dependsOn: [] },
     ]);
-    // Only the built-in slots are spawned; the task carries no role.
-    expect(membersByRoleKey(run.id, 'worker').length).toBe(2);
+    // Elastic spawn: one ready untagged task → one built-in worker, no role tag.
+    expect(membersByRoleKey(run.id, 'worker').length).toBe(1);
     expect(membersByRoleKey(run.id, 'reviewer').length).toBe(1);
     const task = h.services.crew
       .getRunDetail(op, run.id)

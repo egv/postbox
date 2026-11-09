@@ -87,7 +87,7 @@ describe('US1: crew recovery, cancel, pause (FR-018/024/025, SC-010)', () => {
     expect(h.services.crew.getRunDetail(op, run.id).run.state).toBe('paused');
     expect(h.services.crew.claimTask(caller(worker), run.id)).toBeNull();
 
-    h.services.crew.resume(op, run.id);
+    await h.services.crew.resume(op, run.id);
     expect(h.services.crew.claimTask(caller(worker), run.id)).not.toBeNull();
   });
 });

@@ -84,8 +84,8 @@ export const crewTools: ToolDef[] = [
     name: 'postbox_crew_resume',
     description: 'Resume a paused crew run.',
     inputSchema: RunIdSchema,
-    handler: (services, ctx, args) => {
-      services.crew.resume(requireCaller(ctx), args.crewRunId as string);
+    handler: async (services, ctx, args) => {
+      await services.crew.resume(requireCaller(ctx), args.crewRunId as string);
       return { ok: true };
     },
   },
