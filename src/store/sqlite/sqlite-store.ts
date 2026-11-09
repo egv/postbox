@@ -302,6 +302,11 @@ export class SqliteStore implements Store {
 
   constructor(dbPath: string) {
     this.db = new Database(dbPath);
+    // WAL + a busy timeout so a file-backed DB tolerates concurrent access
+    // (e.g. the embedded engine plus any ad-hoc CLI/dev connection). Harmless
+    // no-ops for the in-memory DB used in tests.
+    this.db.pragma('journal_mode = WAL');
+    this.db.pragma('busy_timeout = 5000');
     this.db.exec(SCHEMA_SQL);
     this.migrate();
     this.seedBuiltinRoles(DEFAULT_TENANT);

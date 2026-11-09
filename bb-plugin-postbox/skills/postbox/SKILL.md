@@ -21,16 +21,20 @@ Views refresh by polling every few seconds.
 
 ## Settings
 
-- `engineBaseUrl` — the Postbox engine base URL (default `http://127.0.0.1:7000`).
-- `engineToken` — **secret**, server-only. Required only when the engine runs in
-  multi-user mode (`AUTH_MODE=multi`). It is injected by the plugin server and is
-  never sent to the browser/mobile client.
+- `engineBaseUrl` — **blank by default**, which runs the engine embedded in the
+  plugin process (feature 013): no separate daemon. Set it to an external engine's
+  base URL to use that instead (the remote / multi-user opt-in).
+- `engineToken` — **secret**, server-only. Used only with an external multi-user
+  engine (`AUTH_MODE=multi`). It is injected by the plugin server and is never sent
+  to the browser/mobile client.
 
 Change settings with `bb plugin config postbox`, then reload the plugin.
 
 ## Operating constraints
 
-- The frontend calls only the plugin server RPC; the engine URL and token live
-  on the server.
-- All data is read live from the engine; the plugin stores nothing but settings.
+- The frontend calls only the plugin server RPC; by default the engine runs
+  in-process (its loopback URL, and any external token, live on the server — never
+  the client).
+- All data is read live from the engine; the plugin stores nothing but settings
+  and the engine's own SQLite store under its data dir.
 - The panel shows only what the configured connection's tenant can see.

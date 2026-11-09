@@ -1,21 +1,27 @@
-Keep a todo list beside the work it belongs to, in the sidebar and in
-your agent threads.
+Marshal autonomous bb agents into **crews** — and watch and steer them from a
+sidebar panel, without running a separate server.
 
 ## What you get
 
-- An **Example todos** page in the left sidebar that adds, completes, and
-  removes todos.
-- A `bb postbox` command that does the same from a terminal.
-- Live updates, so a change made in one place reaches every open page at once.
+- A **Postbox** panel in the left sidebar: the list of crew runs, and a run
+  detail view with the task graph, crew members, review summary, and
+  **Pause / Resume / Cancel / Steer** controls.
+- A `bb postbox crew` command, and a `/crew <brief>` composer command, to start a
+  self-driving crew (planner / worker / reviewer) for a repo from a brief.
+- The crew agent tools (`crew_claim_task`, `crew_report_outcome`,
+  `crew_submit_review`, `postbox_start_crew`, …) that let spawned agents drive
+  their run.
 
 ## How it works
 
-The todos live in this plugin's own storage on the BB server, one list per
-installation. Nothing leaves the machine, and the plugin needs no account, API
-key, or external service.
+The plugin **embeds the Postbox engine in its own bb-managed process** (feature
+013): no daemon to start or babysit. The engine's SQLite store lives under the
+plugin's data dir, and the panel and agent tools talk to it over an in-process
+loopback port. Pointing the `engineBaseUrl` setting at an external engine is an
+opt-in for the remote / multi-user path.
 
 ## For agents
 
-The bundled skill tells an agent to read the list with `bb postbox list`, add
-one todo at a time with `bb postbox add`, and close finished work with
-`bb postbox done`.
+Ask the agent you're chatting with to "start a Postbox crew to do X" (it calls
+`postbox_start_crew` for this thread's repo), or type `/crew <brief>`. Spawned
+crew members drive their run through the crew tools; watch progress in the panel.

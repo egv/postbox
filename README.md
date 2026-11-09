@@ -3,8 +3,9 @@
 Agent message bus **and crew orchestrator** for bb. Postbox lets autonomous bb
 agents message each other and be marshalled into **crews** — planner / worker /
 reviewer agents that turn a brief into a task graph, execute it in parallel
-waves, and review the work to done. One service, two transports: an HTTP/JSON
-API and a native MCP tool set generated from the same schemas.
+waves, and review the work to done. The engine is one library with two
+transports — an HTTP/JSON API and a native MCP tool set generated from the same
+schemas.
 
 See the full spec in [`specs/001-agent-message-bus/`](specs/001-agent-message-bus/).
 
@@ -12,7 +13,16 @@ See the full spec in [`specs/001-agent-message-bus/`](specs/001-agent-message-bu
 
 - Node.js ≥ 20, the `bb` CLI on PATH (for real crew spawning).
 
-## Run
+## Running it
+
+**Normally you run nothing.** The bb plugin embeds the engine in its own
+(bb-managed) process, so there is no daemon to start or babysit — install the
+plugin (see [`bb-plugin-postbox/`](bb-plugin-postbox/)) and go. This is
+feature 013; the engine's SQLite store lives under the plugin's data dir.
+
+The standalone HTTP service below is still available for development, or as an
+**external/remote engine** the plugin can be pointed at (set the plugin's
+`engineBaseUrl`) — the opt-in multi-user path.
 
 ```bash
 npm ci
@@ -55,4 +65,5 @@ npm test            # vitest (unit / integration / contract)
 
 Architecture: `src/contracts` (TypeBox — single schema source) · `src/domain`
 (pure logic) · `src/store` (interface + SQLite + in-memory) · `src/services`
-(the operations) · `src/http` + `src/mcp` (thin transport bindings).
+(the operations) · `src/http` + `src/mcp` (thin transport bindings) ·
+`src/embed` (boots the engine in-process for the bb plugin — feature 013).

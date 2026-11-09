@@ -6,9 +6,51 @@
 // token, which it injects server-side. The token is never returned to the
 // client (SC-005). Every method returns a typed EngineResult so the panel can
 // render explicit connected / unreachable / unauthorized states (FR-013).
+import { dirname, join } from "node:path";
+import { mkdirSync } from "node:fs";
+import { homedir } from "node:os";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { registerCrewTools } from "./crew-tools";
+// Feature 013: run the engine embedded in this (bb-managed) plugin process by
+// default — no separate daemon to start or babysit. The engine is vendored into
+// the plugin as a self-contained bundle (`bb plugin install` forbids server
+// imports that escape the plugin dir), with `better-sqlite3` kept external and
+// resolved from the plugin's own node_modules. Regenerate with
+// `npm run build:plugin-engine` (see root package.json) whenever src/ changes.
+import { startEmbeddedEngine } from "./vendor/engine.mjs";
+
+/**
+ * Resolve the embedded engine's SQLite path. Prefer an explicit `POSTBOX_DB`,
+ * else a `postbox.db` sibling of this plugin's own bb-managed database (a
+ * sanctioned, writable, persistent, plugin-scoped dir), else a home fallback.
+ */
+function resolveEmbeddedDbPath(bb: BbPluginApi): string {
+  const chosen =
+    process.env.POSTBOX_DB ??
+    (() => {
+      try {
+        return join(dirname(bb.storage.database().name), "postbox.db");
+      } catch {
+        return join(homedir(), ".postbox", "postbox.db");
+      }
+    })();
+  mkdirSync(dirname(chosen), { recursive: true });
+  return chosen;
+}
+
+/**
+ * Boot the embedded engine in THIS process and wire its teardown to the plugin
+ * lifecycle. Returns the in-process base URL the panel RPCs and crew tools talk
+ * to — so there is no external daemon in the normal path.
+ */
+async function bootEmbeddedEngine(bb: BbPluginApi): Promise<string> {
+  const dbPath = resolveEmbeddedDbPath(bb);
+  const engine = await startEmbeddedEngine(dbPath);
+  bb.onDispose(engine.dispose);
+  bb.log.info(`postbox engine embedded (db ${dbPath}) listening at ${engine.baseUrl}`);
+  return engine.baseUrl;
+}
 
 /** Result envelope: the raw engine payload, or a typed connection error. */
 export type ConnectionErrorCode = "unreachable" | "unauthorized" | "engineError";
@@ -192,18 +234,29 @@ export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
     engineBaseUrl: {
       type: "string",
-      label: "Postbox engine base URL",
-      default: "http://127.0.0.1:7000",
+      label: "External engine base URL (blank = run the engine in-process)",
+      default: "",
     },
     engineToken: {
       type: "string",
-      label: "Engine bearer token (multi-user mode only)",
+      label: "Engine bearer token (external multi-user engine only)",
       secret: true,
       default: "",
     },
   });
   const { engineBaseUrl, engineToken } = await settings.get();
-  const base = engineBaseUrl.replace(/\/+$/, "");
+
+  // Feature 013: by default run the engine embedded in this process (no daemon).
+  // A non-blank engineBaseUrl overrides that and points at an external engine
+  // (the remote / multi-user path), which can be re-introduced deliberately.
+  const override = engineBaseUrl.trim();
+  let base: string;
+  if (override === "") {
+    base = await bootEmbeddedEngine(bb);
+  } else {
+    base = override.replace(/\/+$/, "");
+    bb.log.info(`postbox using external engine at ${base}`);
+  }
 
   /** Call the engine HTTP API with the credential injected server-side. */
   async function engineFetch<T>(

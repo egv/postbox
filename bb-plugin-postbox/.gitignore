@@ -1,2 +1,6 @@
 dist/
 node_modules/
+
+# 013: generated engine bundle (regenerate with npm run build:plugin-engine)
+vendor/*.mjs
+vendor/*.mjs.map
