@@ -59,7 +59,9 @@ export function buildServices(
   const bus = new BusService(store, clock, wakeup, config.maxBodyBytes, topics, config.authMode);
   const requestReply = new RequestReplyService(store, bus, wakeup);
   const credentials = new CredentialService(store, clock);
-  const livenessWindowMs = config.missedHeartbeatsThreshold * config.heartbeatIntervalMs;
+  // Minutes-scale (config.livenessWindowMs), not the old ~15s — an LLM crew
+  // member goes silent for minutes doing real work and must not be reaped.
+  const livenessWindowMs = config.livenessWindowMs;
   const presence = new PresenceService(store, clock, livenessWindowMs);
   const reservations = new ReservationService(store, clock);
   const reaper = new LivenessReaper(store, clock, livenessWindowMs);
@@ -76,6 +78,7 @@ export function buildServices(
     crewRoles,
     crewProjects,
     projectConfig,
+    presence,
     projectResolver,
   );
   // A reaped actor's claimed crew task is re-queued so work is never stuck (FR-025).

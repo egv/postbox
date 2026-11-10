@@ -27,6 +27,7 @@ import {
   type MergedCrewConfig,
   type ProjectConfigService,
 } from './project-config';
+import type { PresenceService } from './presence';
 import type { RoleDefinition } from '../domain/types';
 import type { Spawner, SpawnResult } from './spawner';
 import { type ProjectResolver, BbCliProjectResolver } from './project-resolver';
@@ -134,8 +135,18 @@ export class CrewService {
     private readonly crewRoles: CrewRolesService,
     private readonly crewProjects: CrewProjectsService,
     private readonly projectConfig: ProjectConfigService,
+    private readonly presence: PresenceService,
     private readonly projectResolver: ProjectResolver = new BbCliProjectResolver(),
   ) {}
+
+  /**
+   * Refresh a crew member's presence on any tool call (claim/report/review/…), so
+   * an agent actively driving its run is kept alive between its own heartbeats —
+   * liveness no longer depends on the agent remembering to call crew_heartbeat.
+   */
+  private touch(caller: Caller): void {
+    this.presence.heartbeat(caller);
+  }
 
   /** Monotonic id source for activity events so several recorded in the same
    *  millisecond still sort in insertion order (the timeline must read in order). */
@@ -288,6 +299,7 @@ export class CrewService {
 
   async submitPlan(caller: Caller, runId: string, tasks: PlanTaskInput[]): Promise<void> {
     const run = this.requireRun(caller, runId);
+    this.touch(caller);
     if (run.state !== 'planning') {
       throw new PostboxError(
         'CONFLICT',
@@ -444,6 +456,7 @@ export class CrewService {
 
   claimTask(caller: Caller, runId: string): Task | null {
     const run = this.requireRun(caller, runId);
+    this.touch(caller);
     this.requireMemberRole(caller, run, 'worker');
     if (run.state !== 'executing') return null;
     this.activateMember(caller);
@@ -475,6 +488,7 @@ export class CrewService {
     outcome: 'completed' | 'failed',
   ): Promise<void> {
     const run = this.requireRun(caller, runId);
+    this.touch(caller);
     const task = this.store.getTask(run.tenantId, taskId);
     if (!task || task.crewRunId !== run.id) {
       throw new PostboxError('NOT_FOUND', `unknown task: ${taskId}`);
@@ -517,6 +531,7 @@ export class CrewService {
     feedback: string,
   ): Promise<Task> {
     const run = this.requireRun(caller, runId);
+    this.touch(caller);
     const task = this.store.getTask(run.tenantId, taskId);
     if (!task || task.crewRunId !== run.id) {
       throw new PostboxError('NOT_FOUND', `unknown task: ${taskId}`);
@@ -737,6 +752,14 @@ export class CrewService {
     this.store.updateCrewMember({ ...member, state: 'dead' });
     const run = this.store.getCrewRun(tenantId, member.crewRunId);
     const now = this.clock.now().toISOString();
+    // Best-effort: tell a reaped member's thread to stop so a zombie agent cannot
+    // keep editing the worktree a replacement will also edit. Fire-and-forget.
+    if (member.bbThreadId) {
+      void this.waker.wake(
+        member.bbThreadId,
+        'You have been removed from this Postbox crew (declared offline). Stop now and make no further edits.',
+      );
+    }
     // Free the dead member's file reservations so a replacement worker isn't
     // blocked by RESERVATION_CONFLICT on files held by an actor that is gone.
     this.store.releaseHeldReservationsByHolder(actorId, now);
