@@ -112,6 +112,12 @@ export interface RoleDefinition {
    * the engine never scores or matches these — selection is the planner's.
    */
   tags: string[];
+  /**
+   * Reasoning level id the model lists (e.g. low/medium/high/xhigh/max), passed
+   * through to `bb thread spawn --reasoning-level`. Optional; set per role via
+   * `.postbox/crew.yaml`. Undefined (the default) leaves the model's own default.
+   */
+  reasoningLevel?: string;
 }
 
 /**
@@ -143,6 +149,7 @@ export interface RolePatch {
   prompt?: string;
   model?: string | null;
   tags?: string[];
+  reasoningLevel?: string;
 }
 
 /**

@@ -21,7 +21,7 @@ import {
   type RoleKind,
   type RolePatch,
 } from '../domain/types';
-import { canonicalizeRepoPath, parseRepoRoots, safeToken } from './spawner';
+import { canonicalizeRepoPath, parseRepoRoots, safeModel, safeToken } from './spawner';
 
 /** The namespaced dir and file the per-project crew config lives in. */
 const CONFIG_DIR = '.postbox';
@@ -67,8 +67,18 @@ function validateModel(key: string, model: unknown): string | null {
   if (typeof model !== 'string') {
     throw new PostboxError('INVALID_BODY', `role ${key}: model must be a string`);
   }
-  safeToken(model, 'model');
+  safeModel(model, 'model');
   return model;
+}
+
+/** An empty/omitted reasoning level is unset; otherwise a safe token. */
+function validateReasoningLevel(key: string, level: unknown): string | undefined {
+  if (level === null || level === '') return undefined;
+  if (typeof level !== 'string') {
+    throw new PostboxError('INVALID_BODY', `role ${key}: reasoningLevel must be a string`);
+  }
+  safeToken(level, 'reasoningLevel');
+  return level;
 }
 
 /** Each tag must be a safe token; duplicates are dropped, first-seen order kept. */
@@ -112,6 +122,9 @@ function validatePatch(key: string, value: unknown): RolePatch {
   }
   if (obj.tags !== undefined && obj.tags !== null) {
     patch.tags = validateTags(key, obj.tags);
+  }
+  if (obj.reasoningLevel !== undefined) {
+    patch.reasoningLevel = validateReasoningLevel(key, obj.reasoningLevel);
   }
   return patch;
 }
@@ -161,6 +174,7 @@ function applyPatch(base: RoleDefinition, patch: RolePatch): RoleDefinition {
     prompt: patch.prompt ?? base.prompt,
     model: 'model' in patch ? (patch.model ?? null) : base.model,
     tags: patch.tags ?? base.tags,
+    reasoningLevel: 'reasoningLevel' in patch ? patch.reasoningLevel : base.reasoningLevel,
   };
 }
 
@@ -180,6 +194,7 @@ function roleFromPatch(key: string, patch: RolePatch): RoleDefinition {
     prompt: patch.prompt ?? '',
     model: patch.model ?? null,
     tags: patch.tags ?? [],
+    reasoningLevel: patch.reasoningLevel,
   };
 }
 

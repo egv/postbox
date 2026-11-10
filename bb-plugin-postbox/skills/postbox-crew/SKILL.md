@@ -40,7 +40,12 @@ A mapping with two optional top-level keys:
     change; a custom role cannot be `coordinator`.
   - `description` — short summary.
   - `prompt` — the role's system prompt (what this role should do).
-  - `model` — a model id (e.g. `claude-opus-4-8`), or omit/null to use the default.
+  - `model` — a model id, or omit/null to use the default. Use the ids from
+    `bb provider models <provider>` exactly, **including bracket suffixes** like
+    `opus[1m]` or `claude-fable-5[1m]` (the 1M-context variants).
+  - `reasoningLevel` — a reasoning level the model lists (e.g. `low`, `medium`,
+    `high`, `xhigh`, `max`); omit to use the model's default. Passed through to
+    `bb thread spawn --reasoning-level`.
   - `tags: [..]` — capability tags used to route tasks to roles (feature 007).
 
 ### Example
@@ -51,13 +56,15 @@ maxParallelWorkers: 6
 
 roles:
   worker:
-    model: claude-sonnet-4-6
+    model: claude-fable-5[1m]
+    reasoningLevel: xhigh
     prompt: >
       Implement one task at a time. Reserve files before editing. Run
       `make test && make lint` before reporting a task completed.
     tags: [implementation]
   reviewer:
-    model: claude-opus-4-8
+    model: opus[1m]
+    reasoningLevel: high
     prompt: >
       Review each completed task against the brief. SHIP only if tests pass and
       the change is minimal; otherwise NEEDS_WORK with specific feedback.

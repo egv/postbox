@@ -19,6 +19,9 @@ export interface SpawnRequest {
   /** The planner's available-roles roster block, injected at {roleRoster}. */
   roleRoster?: string | undefined;
   model?: string | undefined;
+  /** Reasoning level id the model lists (e.g. low/medium/high/xhigh/max),
+   *  passed to `bb thread spawn --reasoning-level`. */
+  reasoningLevel?: string | undefined;
 }
 
 export interface SpawnResult {
@@ -75,7 +78,10 @@ export class BbCliSpawner implements Spawner {
             safeRef(request.workingContext.baseBranch ?? 'main', 'baseBranch'),
           ]
         : ['--environment', repoPath];
-    const modelArgs = request.model ? ['--model', safeToken(request.model, 'model')] : [];
+    const modelArgs = request.model ? ['--model', safeModel(request.model, 'model')] : [];
+    const reasoningArgs = request.reasoningLevel
+      ? ['--reasoning-level', safeToken(request.reasoningLevel, 'reasoningLevel')]
+      : [];
     // Parent the new thread to this process's bb thread only when the engine is
     // itself running inside one (BB_THREAD_ID set); otherwise bb rejects
     // --parent-self. The engine normally runs standalone, so this is usually off.
@@ -93,6 +99,7 @@ export class BbCliSpawner implements Spawner {
       '-',
       ...envArgs,
       ...modelArgs,
+      ...reasoningArgs,
     ];
     return new Promise<SpawnResult>((resolvePromise, reject) => {
       const child = spawn(this.bbBin, args, {
@@ -213,6 +220,18 @@ export function safeRef(value: string, field: string): string {
 /** A model/opaque token: safe charset, no leading '-'. */
 export function safeToken(value: string, field: string): string {
   if (!/^[A-Za-z0-9._:/-]+$/.test(value) || value.startsWith('-')) {
+    throw new PostboxError('INVALID_BODY', `invalid ${field}`);
+  }
+  return value;
+}
+
+/**
+ * A model id: like {@link safeToken} but also allows the `[` and `]` of bb's
+ * context-window model ids (e.g. `opus[1m]`, `claude-fable-5[1m]`). Still no
+ * leading '-' and no shell/whitespace metacharacters, so it is a safe argv token.
+ */
+export function safeModel(value: string, field: string): string {
+  if (!/^[A-Za-z0-9._:/[\]-]+$/.test(value) || value.startsWith('-')) {
     throw new PostboxError('INVALID_BODY', `invalid ${field}`);
   }
   return value;

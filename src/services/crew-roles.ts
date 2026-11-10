@@ -2,7 +2,7 @@ import { PostboxError } from '../domain/errors';
 import { BUILTIN_ROLE_KEYS, type RoleDefinition, type RoleKind } from '../domain/types';
 import type { Store } from '../store/store';
 import { BUILTIN_ROLE_PRESETS } from './role-presets';
-import { safeToken } from './spawner';
+import { safeModel, safeToken } from './spawner';
 
 const VALID_KINDS: RoleKind[] = ['coordinator', 'worker', 'reviewer'];
 
@@ -81,7 +81,7 @@ export class CrewRolesService {
     // (Fastify's ajv coerces a JSON null in the model union to "", so without
     // this an operator can't clear a role's pinned model via the API or UI.)
     const model = def.model === '' ? null : def.model;
-    if (model !== null) safeToken(model, 'model');
+    if (model !== null) safeModel(model, 'model');
     if (!VALID_KINDS.includes(def.kind)) {
       throw new PostboxError('INVALID_BODY', `invalid role kind: ${def.kind}`);
     }

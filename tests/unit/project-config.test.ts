@@ -85,6 +85,33 @@ describe('ProjectConfigService (010 FR-002/FR-006)', () => {
     }
   });
 
+  it('carries a bracketed model id and a reasoning level through the merge', () => {
+    const repo = tmpRepo();
+    try {
+      writeCrewFile(
+        repo,
+        [
+          'roles:',
+          '  worker:',
+          '    model: claude-fable-5[1m]',
+          '    reasoningLevel: xhigh',
+          '  reviewer:',
+          '    model: opus[1m]',
+          '    reasoningLevel: high',
+        ].join('\n'),
+      );
+      const merged = mergeCrewConfig(globalRoles(), svc().read(repo));
+      const worker = merged.roles.find((r) => r.key === 'worker');
+      expect(worker?.model).toBe('claude-fable-5[1m]');
+      expect(worker?.reasoningLevel).toBe('xhigh');
+      const reviewer = merged.roles.find((r) => r.key === 'reviewer');
+      expect(reviewer?.model).toBe('opus[1m]');
+      expect(reviewer?.reasoningLevel).toBe('high');
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
   it("returns an empty config when the file is missing (today's global behavior)", () => {
     const repo = tmpRepo();
     try {

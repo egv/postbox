@@ -930,6 +930,7 @@ export class CrewService {
       promptTemplate: roleDef.prompt,
       roleRoster,
       model: model ?? roleDef.model ?? undefined,
+      reasoningLevel: roleDef.reasoningLevel,
     });
     const withThread: CrewMember = { ...member, bbThreadId: result.bbThreadId };
     this.store.updateCrewMember(withThread);

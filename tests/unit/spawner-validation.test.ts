@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   canonicalizeRepoPath,
   parseRepoRoots,
+  safeModel,
   safeRef,
   safeToken,
 } from '../../src/services/spawner';
@@ -15,6 +16,16 @@ describe('spawner input validation (CLI option-injection + path allowlist)', () 
     expect(() => safeRef('a b', 'baseBranch')).toThrowError(PostboxError);
     expect(safeToken('anthropic/claude', 'model')).toBe('anthropic/claude');
     expect(() => safeToken('-rf', 'model')).toThrowError(PostboxError);
+  });
+
+  it('safeModel allows bracketed model ids but still rejects flags/whitespace', () => {
+    // bb's context-window model ids carry brackets (safeToken rejects these).
+    expect(safeModel('claude-fable-5[1m]', 'model')).toBe('claude-fable-5[1m]');
+    expect(safeModel('opus[1m]', 'model')).toBe('opus[1m]');
+    expect(safeModel('sonnet', 'model')).toBe('sonnet');
+    expect(() => safeModel('-rf', 'model')).toThrowError(PostboxError);
+    expect(() => safeModel('a b', 'model')).toThrowError(PostboxError);
+    expect(() => safeModel('m;rm -rf', 'model')).toThrowError(PostboxError);
   });
 
   it('requires absolute paths and rejects null bytes', () => {
