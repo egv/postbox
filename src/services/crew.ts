@@ -498,8 +498,17 @@ export class CrewService {
     }
     const now = this.clock.now().toISOString();
     // completed → awaiting review (does not unblock dependents until SHIP).
-    this.store.updateTask({ ...task, state: outcome, updatedAt: now });
-    withCrewRun(run.id).info({ taskId, outcome }, 'task outcome reported');
+    // failed → parked as needs_human (feature 016 FR-001): a failed report is
+    // usually a correct refusal (over-tight scope), not a dead end — it must not
+    // kill the run. It becomes a human-actionable task; the run keeps running
+    // independent work and pauses (not dies) if nothing else is runnable (FR-002).
+    const nextState = outcome === 'completed' ? 'completed' : 'needs_human';
+    this.store.updateTask({ ...task, state: nextState, updatedAt: now });
+    // Release the reporting member's file reservations (FR-003): the worker is
+    // done editing this task's files, so a retrying worker isn't blocked by a
+    // RESERVATION_CONFLICT on paths the reporter still nominally held.
+    this.store.releaseHeldReservationsByHolder(caller.actorId, now);
+    withCrewRun(run.id).info({ taskId, outcome, nextState }, 'task outcome reported');
     this.recordActivity(run, {
       kind: outcome === 'completed' ? 'task_completed' : 'task_failed',
       role: 'worker',
@@ -508,7 +517,7 @@ export class CrewService {
       summary:
         outcome === 'completed'
           ? `finished task ${this.shortTask(taskId)} — awaiting review`
-          : `could not complete task ${this.shortTask(taskId)}`,
+          : `could not complete task ${this.shortTask(taskId)} — needs a human`,
     });
     // A completed task is now awaiting review — ensure a live reviewer exists
     // (re-spawn one if it was idle-reaped, feature 011) and wake it.
@@ -910,10 +919,26 @@ export class CrewService {
       blocked: tasks.filter((t) => t.state === 'blocked').length,
       reviews: tasks.reduce((n, t) => n + this.store.listReviewsForTask(t.id).length, 0),
     };
+    // Feature 016 FR-002: if nothing is runnable but tasks are parked for a human
+    // (needs_human, e.g. a worker's correct refusal), the run is NOT done — pause
+    // it so an operator can re-scope/resume instead of it dying silently as
+    // "0 shipped". Members are still finished to free the worker cap; a paused run
+    // re-spawns its roster on resume (feature 011). Blocked-only (e.g. a review
+    // MAJOR_RETHINK) still completes `done` as before — that path is unchanged.
+    const needsHuman = summary.needsHuman > 0;
+    const now = this.clock.now().toISOString();
+    this.finishRunMembers(run, now);
+    if (needsHuman) {
+      this.transitionRun(run, 'paused', { ...summary, reason: 'needs_human' });
+      withCrewRun(run.id).info(summary, 'crew run paused — needs a human');
+      this.recordActivity(run, {
+        kind: 'run_paused',
+        role: 'system',
+        summary: `run paused — ${summary.shipped} shipped, ${summary.needsHuman} need a human, ${summary.blocked} blocked`,
+      });
+      return;
+    }
     this.transitionRun(run, 'done', summary);
-    // Free the run's members from the global worker cap the moment it completes
-    // (feature 009 FR-007) — otherwise idle members of done runs keep counting.
-    this.finishRunMembers(run, this.clock.now().toISOString());
     withCrewRun(run.id).info(summary, 'crew run complete');
     this.recordActivity(run, {
       kind: 'run_complete',
