@@ -347,8 +347,10 @@ export default async function plugin(bb: BbPluginApi) {
 
   const crewUsage = [
     "Usage:",
-    '  bb postbox crew "<brief>" --repo <path> [--workers N] [--isolation shared|worktree]',
+    '  bb postbox crew "<brief>" --repo <path> [--project <id>] [--workers N] [--isolation shared|worktree]',
     "              [--model-planner X --model-worker Y --model-reviewer Z]",
+    "--project is usually auto-resolved from --repo; pass it for a worktree whose",
+    "path is not a registered project source (see `bb project list`).",
     "Starts a self-driving crew: spawns planner/worker/reviewer agents that plan,",
     "work, and review the brief in <path> until done. Watch it in the Postbox panel.",
   ].join("\n");
@@ -379,6 +381,10 @@ export default async function plugin(bb: BbPluginApi) {
       }
       const workers = Number.parseInt(flag("--workers") ?? "2", 10);
       const isolation = flag("--isolation") === "worktree" ? "worktree" : "shared";
+      // `bb thread spawn` requires a project; the engine resolves it from --repo
+      // when possible, but a worktree whose path isn't a registered project source
+      // needs it explicitly. `bb project list` shows the ids.
+      const bbProject = flag("--project");
       const models: Record<string, string> = {};
       for (const [k, v] of [
         ["planner", flag("--model-planner")],
@@ -390,7 +396,7 @@ export default async function plugin(bb: BbPluginApi) {
 
       const body = {
         brief,
-        workingContext: { repoPath: repo, isolation },
+        workingContext: { repoPath: repo, isolation, ...(bbProject ? { bbProject } : {}) },
         config: {
           mode: "autonomous",
           workerConcurrency: Number.isFinite(workers) ? workers : 2,

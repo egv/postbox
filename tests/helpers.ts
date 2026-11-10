@@ -5,6 +5,8 @@ import { MemoryStore } from '../src/store/memory';
 import { buildServices, type Services } from '../src/services/container';
 import { buildApp } from '../src/http/app';
 import { FakeSpawner } from '../src/services/spawner';
+import { FakeProjectResolver } from '../src/services/project-resolver';
+import { FakeThreadResolver } from '../src/services/thread-resolver';
 import type { Waker } from '../src/services/waker';
 
 /** Records wake calls instead of shelling out, so tests can assert on them. */
@@ -31,7 +33,17 @@ export async function makeHarness(overrides: Partial<Config> = {}): Promise<Test
   const store = new MemoryStore();
   const spawner = new FakeSpawner();
   const waker = new FakeWaker();
-  const services = buildServices(config, store, clock, spawner, waker);
+  // Fake resolvers so crew.start never shells `bb`/`git` in tests (from-thread
+  // tests reassign services.threadResolver to a seeded fake as needed).
+  const services = buildServices(
+    config,
+    store,
+    clock,
+    spawner,
+    waker,
+    new FakeThreadResolver(),
+    new FakeProjectResolver(),
+  );
   const app = buildApp(services);
   await app.ready();
 

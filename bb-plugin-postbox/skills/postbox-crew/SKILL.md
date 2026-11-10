@@ -94,10 +94,15 @@ either way it is the single source of truth, applied the next time a crew starts
   composer. No repo path needed — it resolves this thread's repo.
 - **From the CLI (any repo):**
   ```bash
-  bb postbox crew "<brief>" --repo <path> [--workers N] \
+  bb postbox crew "<brief>" --repo <path> [--project <id>] [--workers N] \
     [--isolation shared|worktree] \
     [--model-planner X --model-worker Y --model-reviewer Z]
   ```
+  The engine spawns members with `bb thread spawn`, which **requires a bb
+  project**. It auto-resolves the project from `--repo` (and from the calling
+  thread for a chat start). Pass `--project <id>` only when the repo is a git
+  worktree whose path is not a registered project source — `bb project list`
+  shows the ids.
 
 Watch progress in the **Postbox** sidebar panel (task graph, members, review
 decisions; Pause / Resume / Cancel / Steer).
@@ -108,3 +113,11 @@ decisions; Pause / Resume / Cancel / Steer).
   or open PRs. You commit.
 - File reservations are advisory coordination between crew members.
 - `--isolation worktree` runs the crew in a fresh git worktree instead of the repo.
+
+## Notes / troubleshooting
+
+- Engine HTTP routes are under the **`/v1`** prefix (e.g. `…/v1/crew/runs`); an
+  un-prefixed path 404s.
+- If a member fails to spawn (e.g. a missing/invalid project), it is marked
+  **dead** with the reason on the run timeline, and a run whose planner can't
+  spawn goes to **failed** — it no longer sits silently in `planning`.
