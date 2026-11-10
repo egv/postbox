@@ -90,12 +90,16 @@ describe('self-healing roster (011)', () => {
     const worker = member(run.id, 'worker');
     h.services.crew.claimTask(caller(worker.id), run.id);
     h.services.reservations.reserve(caller(worker.id), 'src/a.ts', run.id);
-    expect(h.services.store.getHeldReservationByPath(DEFAULT_TENANT, 'src/a.ts')).toBeDefined();
+    expect(
+      h.services.store.getHeldReservationByPath(DEFAULT_TENANT, 'src/a.ts', run.id),
+    ).toBeDefined();
 
     // The worker dies: the reaper frees its reservation (no lingering
     // RESERVATION_CONFLICT for the worker that re-claims the re-queued task).
     h.services.crew.handleActorDead(worker.id, DEFAULT_TENANT);
-    expect(h.services.store.getHeldReservationByPath(DEFAULT_TENANT, 'src/a.ts')).toBeUndefined();
+    expect(
+      h.services.store.getHeldReservationByPath(DEFAULT_TENANT, 'src/a.ts', run.id),
+    ).toBeUndefined();
   });
 
   it('a healthy run spawns nothing extra on report', async () => {

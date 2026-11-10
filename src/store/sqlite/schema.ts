@@ -115,6 +115,10 @@ CREATE TABLE IF NOT EXISTS reservation (
   state TEXT NOT NULL CHECK (state IN ('held','released')),
   created_at TEXT NOT NULL, released_at TEXT
 );
+-- Held-reservation uniqueness is scoped to the crew run (feature 017): two crews
+-- isolated in different worktrees must not collide on the same relative path,
+-- while members of one run (sharing a checkout) still coordinate. COALESCE keeps
+-- non-crew (bus) reservations — crew_run_id NULL — globally unique per path.
 CREATE UNIQUE INDEX IF NOT EXISTS ux_reservation_held
-  ON reservation(tenant_id, path) WHERE state = 'held';
+  ON reservation(tenant_id, COALESCE(crew_run_id, ''), path) WHERE state = 'held';
 `;

@@ -202,9 +202,21 @@ export class MemoryStore implements Store {
     const r = this.reservations.get(id);
     return r && r.tenantId === tenantId ? r : undefined;
   }
-  getHeldReservationByPath(tenantId: string, path: string): Reservation | undefined {
+  getHeldReservationByPath(
+    tenantId: string,
+    path: string,
+    crewRunId?: string | null,
+  ): Reservation | undefined {
+    const scope = crewRunId ?? '';
     for (const r of this.reservations.values()) {
-      if (r.tenantId === tenantId && r.path === path && r.state === 'held') return r;
+      if (
+        r.tenantId === tenantId &&
+        r.path === path &&
+        (r.crewRunId ?? '') === scope &&
+        r.state === 'held'
+      ) {
+        return r;
+      }
     }
     return undefined;
   }
