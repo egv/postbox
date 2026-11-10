@@ -77,7 +77,14 @@ export interface Store {
   // Reservations
   insertReservation(reservation: Reservation): void;
   getReservation(tenantId: string, id: string): Reservation | undefined;
-  getHeldReservationByPath(tenantId: string, path: string): Reservation | undefined;
+  /** A held reservation for this path within the given crew-run scope (feature
+   *  017). `crewRunId` null/undefined is the non-crew (bus) scope. Reservations in
+   *  other runs' scopes do not count — isolated worktrees don't collide. */
+  getHeldReservationByPath(
+    tenantId: string,
+    path: string,
+    crewRunId?: string | null,
+  ): Reservation | undefined;
   listHeldReservations(tenantId: string): Reservation[];
   releaseReservation(id: string, releasedAt: string): void;
   /** Release every held reservation for a holder; returns the released paths. */

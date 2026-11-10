@@ -11,7 +11,10 @@ export class ReservationService {
   ) {}
 
   reserve(caller: Caller, path: string, crewRunId?: string): Reservation {
-    if (this.store.getHeldReservationByPath(caller.tenantId, path)) {
+    // Scope the conflict to the crew run (feature 017): members of one run share a
+    // checkout and must coordinate, but two runs isolated in different worktrees
+    // must not collide on the same relative path.
+    if (this.store.getHeldReservationByPath(caller.tenantId, path, crewRunId)) {
       throw new PostboxError('RESERVATION_CONFLICT', `path already reserved: ${path}`);
     }
     const reservation: Reservation = {

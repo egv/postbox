@@ -335,6 +335,25 @@ export class SqliteStore implements Store {
       this.addCrewRoleProjectPath();
     }
     this.dropCrewMemberRoleCheck();
+    this.rescopeHeldReservationIndex();
+  }
+
+  /**
+   * Feature 017: older DBs have `ux_reservation_held` on `(tenant_id, path)`,
+   * which makes two crews in different worktrees collide on the same relative
+   * path. Re-scope it to include the crew run. Detected by the absence of
+   * COALESCE in the stored index SQL, so this runs once.
+   */
+  private rescopeHeldReservationIndex(): void {
+    const existing = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='ux_reservation_held'")
+      .get() as { sql: string | null } | undefined;
+    if (existing && existing.sql && !existing.sql.includes('COALESCE')) {
+      this.db.exec('DROP INDEX ux_reservation_held');
+      this.db.exec(
+        "CREATE UNIQUE INDEX ux_reservation_held ON reservation(tenant_id, COALESCE(crew_run_id, ''), path) WHERE state = 'held'",
+      );
+    }
   }
 
   /**
@@ -662,10 +681,18 @@ export class SqliteStore implements Store {
       .get(tenantId, id) as ReservationRow | undefined;
     return r ? toReservation(r) : undefined;
   }
-  getHeldReservationByPath(tenantId: string, path: string): Reservation | undefined {
+  getHeldReservationByPath(
+    tenantId: string,
+    path: string,
+    crewRunId?: string | null,
+  ): Reservation | undefined {
+    // Scope the check to the crew run (feature 017): a hold in another run's scope
+    // does not count. COALESCE('') makes null (bus) reservations one shared scope.
     const r = this.db
-      .prepare("SELECT * FROM reservation WHERE tenant_id = ? AND path = ? AND state = 'held'")
-      .get(tenantId, path) as ReservationRow | undefined;
+      .prepare(
+        "SELECT * FROM reservation WHERE tenant_id = ? AND path = ? AND COALESCE(crew_run_id, '') = ? AND state = 'held'",
+      )
+      .get(tenantId, path, crewRunId ?? '') as ReservationRow | undefined;
     return r ? toReservation(r) : undefined;
   }
   listHeldReservations(tenantId: string): Reservation[] {
