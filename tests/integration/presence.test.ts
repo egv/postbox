@@ -34,11 +34,11 @@ describe('US3: presence/mesh (FR-026)', () => {
   });
 
   it('drops an actor from the online list after the liveness window elapses', async () => {
-    h = await makeHarness({ heartbeatIntervalMs: 1000, missedHeartbeatsThreshold: 3 });
+    h = await makeHarness({ livenessWindowMs: 3000 });
     const a = await h.registerActor('A');
     await heartbeat(a, 'working');
 
-    // Within the window (3 * 1000ms): still online.
+    // Within the window (3000ms): still online.
     h.clock.advanceMs(2000);
     let res = await h.app.inject({
       method: 'GET',

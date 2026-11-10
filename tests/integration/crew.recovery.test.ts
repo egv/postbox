@@ -48,7 +48,7 @@ describe('US1: crew recovery, cancel, pause (FR-018/024/025, SC-010)', () => {
   });
 
   it("re-queues a dead worker's claimed task via the reaper (FR-025)", async () => {
-    h = await makeHarness({ heartbeatIntervalMs: 1000, missedHeartbeatsThreshold: 3 });
+    h = await makeHarness({ livenessWindowMs: 3000 });
     const run = await startWithPlan();
     const worker = byRole(run.id, 'worker')[0]!;
     // Worker joins (heartbeat) and claims a task.

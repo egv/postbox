@@ -50,7 +50,7 @@ describe('US3: file reservations (FR-027, SC-004)', () => {
   });
 
   it("auto-releases a dead holder's reservation via the reaper", async () => {
-    h = await makeHarness({ heartbeatIntervalMs: 1000, missedHeartbeatsThreshold: 3 });
+    h = await makeHarness({ livenessWindowMs: 3000 });
     const a = await h.registerActor('A');
     const b = await h.registerActor('B');
     await heartbeat(a);

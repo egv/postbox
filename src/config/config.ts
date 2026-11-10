@@ -26,6 +26,14 @@ export interface Config {
   heartbeatIntervalMs: number;
   /** Missed heartbeats before an actor/member is considered dead (FR-025). */
   missedHeartbeatsThreshold: number;
+  /**
+   * How long an actor may be silent before the reaper declares it dead. Crew
+   * members are LLM agents that go silent for minutes doing real work (reading a
+   * repo, running a test suite), so this must be minutes — not the old
+   * `missedHeartbeatsThreshold * heartbeatIntervalMs` (~15s), which reaped every
+   * working member. Any crew tool call also refreshes the member's presence.
+   */
+  livenessWindowMs: number;
   /** How long to wait for a spawned crew member to join before degrading (FR-018). */
   spawnJoinTimeoutMs: number;
   /** Retention window before deliveries/crew runs are aged out (FR-035). */
@@ -92,7 +100,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     maxBodyBytes: intFromEnv(env.MAX_BODY_BYTES, 256 * 1024),
     heartbeatIntervalMs: intFromEnv(env.HEARTBEAT_INTERVAL_MS, 5000),
     missedHeartbeatsThreshold: intFromEnv(env.MISSED_HEARTBEATS_THRESHOLD, 3),
-    spawnJoinTimeoutMs: intFromEnv(env.SPAWN_JOIN_TIMEOUT_MS, 60000),
+    // 30 min: comfortably covers an LLM agent reading a large repo or running a
+    // multi-minute test suite between tool calls. A genuinely dead member is still
+    // detected and healed within this window.
+    livenessWindowMs: intFromEnv(env.POSTBOX_LIVENESS_WINDOW_MS, 30 * 60 * 1000),
+    // 5 min: a planner reading a big repo before it first checks in.
+    spawnJoinTimeoutMs: intFromEnv(env.SPAWN_JOIN_TIMEOUT_MS, 5 * 60 * 1000),
     retentionMs: intFromEnv(env.RETENTION_MS, 7 * 24 * 60 * 60 * 1000),
     defaultModels: {
       planner: env.MODEL_PLANNER,
