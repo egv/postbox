@@ -109,6 +109,7 @@ export const RoleDefinitionSchema = Type.Object(
     model: Type.Union([Type.String(), Type.Null()]),
     tags: Type.Array(Type.String()),
     reasoningLevel: Type.Optional(Type.String()),
+    provider: Type.Optional(Type.String()),
   },
   { $id: 'RoleDefinition', additionalProperties: false },
 );
@@ -154,6 +155,7 @@ export const RolePatchSchema = Type.Object(
     model: Type.Optional(Type.Union([Type.String(), Type.Null()])),
     tags: Type.Optional(Type.Array(Type.String())),
     reasoningLevel: Type.Optional(Type.String()),
+    provider: Type.Optional(Type.String()),
   },
   { additionalProperties: false },
 );

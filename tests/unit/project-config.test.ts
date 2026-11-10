@@ -85,7 +85,7 @@ describe('ProjectConfigService (010 FR-002/FR-006)', () => {
     }
   });
 
-  it('carries a bracketed model id and a reasoning level through the merge', () => {
+  it('carries a bracketed model id, reasoning level, and provider through the merge', () => {
     const repo = tmpRepo();
     try {
       writeCrewFile(
@@ -93,20 +93,27 @@ describe('ProjectConfigService (010 FR-002/FR-006)', () => {
         [
           'roles:',
           '  worker:',
-          '    model: claude-fable-5[1m]',
+          '    provider: codex',
+          '    model: gpt-6.1-terra',
           '    reasoningLevel: xhigh',
           '  reviewer:',
-          '    model: opus[1m]',
+          '    provider: claude-code',
+          '    model: claude-fable-5[1m]',
           '    reasoningLevel: high',
         ].join('\n'),
       );
       const merged = mergeCrewConfig(globalRoles(), svc().read(repo));
       const worker = merged.roles.find((r) => r.key === 'worker');
-      expect(worker?.model).toBe('claude-fable-5[1m]');
+      expect(worker?.provider).toBe('codex');
+      expect(worker?.model).toBe('gpt-6.1-terra');
       expect(worker?.reasoningLevel).toBe('xhigh');
       const reviewer = merged.roles.find((r) => r.key === 'reviewer');
-      expect(reviewer?.model).toBe('opus[1m]');
+      expect(reviewer?.provider).toBe('claude-code');
+      expect(reviewer?.model).toBe('claude-fable-5[1m]');
       expect(reviewer?.reasoningLevel).toBe('high');
+      // A role with no provider keeps today's behavior (bb's remembered provider).
+      const planner = merged.roles.find((r) => r.key === 'planner');
+      expect(planner?.provider).toBeUndefined();
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }

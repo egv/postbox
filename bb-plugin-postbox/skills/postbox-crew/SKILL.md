@@ -40,6 +40,11 @@ A mapping with two optional top-level keys:
     change; a custom role cannot be `coordinator`.
   - `description` — short summary.
   - `prompt` — the role's system prompt (what this role should do).
+  - `provider` — a bb provider id (e.g. `claude-code`, `codex`). Omit to use the
+    project's remembered provider. Set it to **mix providers in one crew** (e.g.
+    coordinator/reviewer on `claude-code`, workers on `codex`) — required when a
+    role's `model` belongs to a different provider than the project default, or bb
+    resolves the model against the wrong provider and the thread errors.
   - `model` — a model id, or omit/null to use the default. Use the ids from
     `bb provider models <provider>` exactly, **including bracket suffixes** like
     `opus[1m]` or `claude-fable-5[1m]` (the 1M-context variants).
@@ -55,15 +60,18 @@ A mapping with two optional top-level keys:
 maxParallelWorkers: 6
 
 roles:
+  # Mixed-provider crew: coordinator/reviewer on claude-code, workers on codex.
   worker:
-    model: claude-fable-5[1m]
+    provider: codex
+    model: gpt-6.1-terra
     reasoningLevel: xhigh
     prompt: >
       Implement one task at a time. Reserve files before editing. Run
       `make test && make lint` before reporting a task completed.
     tags: [implementation]
   reviewer:
-    model: opus[1m]
+    provider: claude-code
+    model: claude-fable-5[1m]
     reasoningLevel: high
     prompt: >
       Review each completed task against the brief. SHIP only if tests pass and

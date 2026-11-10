@@ -931,6 +931,7 @@ export class CrewService {
       roleRoster,
       model: model ?? roleDef.model ?? undefined,
       reasoningLevel: roleDef.reasoningLevel,
+      provider: roleDef.provider,
     });
     const withThread: CrewMember = { ...member, bbThreadId: result.bbThreadId };
     this.store.updateCrewMember(withThread);

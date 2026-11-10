@@ -81,6 +81,16 @@ function validateReasoningLevel(key: string, level: unknown): string | undefined
   return level;
 }
 
+/** An empty/omitted provider is unset (bb's remembered provider); else a safe token. */
+function validateProvider(key: string, provider: unknown): string | undefined {
+  if (provider === null || provider === '') return undefined;
+  if (typeof provider !== 'string') {
+    throw new PostboxError('INVALID_BODY', `role ${key}: provider must be a string`);
+  }
+  safeToken(provider, 'provider');
+  return provider;
+}
+
 /** Each tag must be a safe token; duplicates are dropped, first-seen order kept. */
 function validateTags(key: string, tags: unknown): string[] {
   if (!Array.isArray(tags)) {
@@ -125,6 +135,9 @@ function validatePatch(key: string, value: unknown): RolePatch {
   }
   if (obj.reasoningLevel !== undefined) {
     patch.reasoningLevel = validateReasoningLevel(key, obj.reasoningLevel);
+  }
+  if (obj.provider !== undefined) {
+    patch.provider = validateProvider(key, obj.provider);
   }
   return patch;
 }
@@ -175,6 +188,7 @@ function applyPatch(base: RoleDefinition, patch: RolePatch): RoleDefinition {
     model: 'model' in patch ? (patch.model ?? null) : base.model,
     tags: patch.tags ?? base.tags,
     reasoningLevel: 'reasoningLevel' in patch ? patch.reasoningLevel : base.reasoningLevel,
+    provider: 'provider' in patch ? patch.provider : base.provider,
   };
 }
 
@@ -195,6 +209,7 @@ function roleFromPatch(key: string, patch: RolePatch): RoleDefinition {
     model: patch.model ?? null,
     tags: patch.tags ?? [],
     reasoningLevel: patch.reasoningLevel,
+    provider: patch.provider,
   };
 }
 

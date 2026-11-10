@@ -118,6 +118,12 @@ export interface RoleDefinition {
    * `.postbox/crew.yaml`. Undefined (the default) leaves the model's own default.
    */
   reasoningLevel?: string;
+  /**
+   * bb provider id (e.g. `codex`, `claude-code`) the member is spawned on, so one
+   * crew can mix providers. Passed to `bb thread spawn --provider`. Optional; set
+   * per role via `.postbox/crew.yaml`. Undefined uses bb's remembered provider.
+   */
+  provider?: string;
 }
 
 /**
@@ -150,6 +156,7 @@ export interface RolePatch {
   model?: string | null;
   tags?: string[];
   reasoningLevel?: string;
+  provider?: string;
 }
 
 /**

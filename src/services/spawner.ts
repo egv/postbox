@@ -22,6 +22,9 @@ export interface SpawnRequest {
   /** Reasoning level id the model lists (e.g. low/medium/high/xhigh/max),
    *  passed to `bb thread spawn --reasoning-level`. */
   reasoningLevel?: string | undefined;
+  /** bb provider id (e.g. `codex`, `claude-code`), passed to
+   *  `bb thread spawn --provider`. Undefined uses bb's remembered provider. */
+  provider?: string | undefined;
 }
 
 export interface SpawnResult {
@@ -78,6 +81,12 @@ export class BbCliSpawner implements Spawner {
             safeRef(request.workingContext.baseBranch ?? 'main', 'baseBranch'),
           ]
         : ['--environment', repoPath];
+    // A per-role provider lets one crew mix providers (e.g. coordinator on
+    // claude-code, workers on codex). Without it bb resolves the project's
+    // remembered provider, so a cross-provider model would land on the wrong one.
+    const providerArgs = request.provider
+      ? ['--provider', safeToken(request.provider, 'provider')]
+      : [];
     const modelArgs = request.model ? ['--model', safeModel(request.model, 'model')] : [];
     const reasoningArgs = request.reasoningLevel
       ? ['--reasoning-level', safeToken(request.reasoningLevel, 'reasoningLevel')]
@@ -98,6 +107,7 @@ export class BbCliSpawner implements Spawner {
       '--prompt-file',
       '-',
       ...envArgs,
+      ...providerArgs,
       ...modelArgs,
       ...reasoningArgs,
     ];
