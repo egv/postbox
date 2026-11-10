@@ -95,7 +95,12 @@ export class BbCliSpawner implements Spawner {
     // itself running inside one (BB_THREAD_ID set); otherwise bb rejects
     // --parent-self. The engine normally runs standalone, so this is usually off.
     const parentArgs = process.env.BB_THREAD_ID ? ['--parent-self'] : [];
-    const projectArgs = this.bbProject ? ['--project', safeToken(this.bbProject, 'bbProject')] : [];
+    // `bb thread spawn` requires --project. Prefer the per-run project resolved at
+    // start (from the calling thread or the repo path); fall back to the process
+    // env only as a last resort. If neither is set the spawn fails — and now does
+    // so visibly (the close handler rejects), rather than hanging in "spawning".
+    const project = request.workingContext.bbProject ?? this.bbProject;
+    const projectArgs = project ? ['--project', safeToken(project, 'bbProject')] : [];
     const args = [
       'thread',
       'spawn',
@@ -135,17 +140,25 @@ export class BbCliSpawner implements Spawner {
       child.on('error', (err) => reject(err));
       child.on('close', (code) => {
         const bbThreadId = parseThreadId(out);
-        if (bbThreadId === null) {
-          logger.warn(
-            { role: request.role, memberActorId: request.memberActorId, code, out, errOut },
-            'crew member spawn did not return a thread id',
+        if (code !== 0 || bbThreadId === null) {
+          // Reject (do not resolve with a null id): the caller marks the member
+          // failed and records the reason on the run, so a failed spawn is never
+          // an invisible "spawning forever" (e.g. a missing/invalid --project).
+          const detail = errOut.trim() || out.trim();
+          reject(
+            new PostboxError(
+              'INTERNAL',
+              `bb thread spawn (${request.role}) exited ${code ?? 'null'}${
+                bbThreadId === null && code === 0 ? ' with no thread id in output' : ''
+              }${detail ? `: ${detail}` : ''}`,
+            ),
           );
-        } else {
-          logger.info(
-            { role: request.role, memberActorId: request.memberActorId, bbThreadId },
-            'spawned crew member',
-          );
+          return;
         }
+        logger.info(
+          { role: request.role, memberActorId: request.memberActorId, bbThreadId },
+          'spawned crew member',
+        );
         resolvePromise({ bbThreadId });
       });
     });

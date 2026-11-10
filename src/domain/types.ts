@@ -196,6 +196,9 @@ export interface CrewWorkingContext {
   repoPath: string;
   baseBranch?: string;
   isolation: 'shared' | 'worktree';
+  /** bb project id for the spawn (`bb thread spawn --project`). Resolved at start
+   *  from the calling thread or the repo path; `bb thread spawn` requires it. */
+  bbProject?: string;
 }
 
 export interface CrewRun {

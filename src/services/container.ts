@@ -16,6 +16,7 @@ import { CrewRolesService } from './crew-roles';
 import { CrewProjectsService } from './crew-projects';
 import { ProjectConfigService } from './project-config';
 import { BbCliSpawner, type Spawner } from './spawner';
+import { BbCliProjectResolver, type ProjectResolver } from './project-resolver';
 import { BbCliThreadResolver, type ThreadResolver } from './thread-resolver';
 import { NoopWaker, type Waker } from './waker';
 import { WakeupRegistry } from './wakeup';
@@ -49,6 +50,7 @@ export function buildServices(
   spawner: Spawner = new BbCliSpawner(),
   waker: Waker = new NoopWaker(),
   threadResolver: ThreadResolver = new BbCliThreadResolver(),
+  projectResolver: ProjectResolver = new BbCliProjectResolver(),
 ): Services {
   ensureDefaultTenant(store, clock);
   const wakeup = new WakeupRegistry();
@@ -74,6 +76,7 @@ export function buildServices(
     crewRoles,
     crewProjects,
     projectConfig,
+    projectResolver,
   );
   // A reaped actor's claimed crew task is re-queued so work is never stuck (FR-025).
   reaper.onActorDead((actorId, tenantId) => crew.handleActorDead(actorId, tenantId));

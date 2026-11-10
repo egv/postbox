@@ -28,12 +28,18 @@ import {
   type ProjectConfigService,
 } from './project-config';
 import type { RoleDefinition } from '../domain/types';
-import type { Spawner } from './spawner';
+import type { Spawner, SpawnResult } from './spawner';
+import { type ProjectResolver, BbCliProjectResolver } from './project-resolver';
 import type { Waker } from './waker';
 
 export interface StartCrewInput {
   brief: string;
-  workingContext: { repoPath: string; baseBranch?: string; isolation?: 'shared' | 'worktree' };
+  workingContext: {
+    repoPath: string;
+    baseBranch?: string;
+    isolation?: 'shared' | 'worktree';
+    bbProject?: string;
+  };
   config?: Partial<CrewRunConfig>;
 }
 
@@ -128,6 +134,7 @@ export class CrewService {
     private readonly crewRoles: CrewRolesService,
     private readonly crewProjects: CrewProjectsService,
     private readonly projectConfig: ProjectConfigService,
+    private readonly projectResolver: ProjectResolver = new BbCliProjectResolver(),
   ) {}
 
   /** Monotonic id source for activity events so several recorded in the same
@@ -192,6 +199,11 @@ export class CrewService {
     // once on start so later project/role lookups are stable and identical to the
     // key a Settings write lands on.
     const repoPath = this.crewProjects.canonicalize(input.workingContext.repoPath);
+    // `bb thread spawn` requires a --project. Prefer an explicit project passed in
+    // (from the calling thread for a chat start, or the CLI --project flag); else
+    // resolve it from the repo path (handles a git worktree of a project's repo).
+    const bbProject =
+      input.workingContext.bbProject ?? (await this.projectResolver.resolve(repoPath));
     // Feature 010 FR-001/FR-005: the per-project config lives in the repo, at
     // `<repo>/.postbox/crew.yaml`. Resolve the run's roles (global ← file, merged
     // by key, patch semantics) and worker cap from that file — the DB per-project
@@ -230,6 +242,7 @@ export class CrewService {
         repoPath,
         ...(input.workingContext.baseBranch ? { baseBranch: input.workingContext.baseBranch } : {}),
         isolation: input.workingContext.isolation ?? 'shared',
+        ...(bbProject ? { bbProject } : {}),
       },
       config: runConfig,
       state: 'planning',
@@ -261,7 +274,15 @@ export class CrewService {
         detail: configWarning,
       });
     }
-    await this.spawnMember(run, 'planner', runConfig.models.planner, this.buildRoleRoster(run));
+    try {
+      await this.spawnMember(run, 'planner', runConfig.models.planner, this.buildRoleRoster(run));
+    } catch (err) {
+      // No planner means no run: fail it visibly (the member is already marked
+      // dead with the reason on the timeline) instead of sitting in "planning".
+      const reason = err instanceof Error ? err.message : String(err);
+      this.transitionRun(run, 'failed', { reason: `planner spawn failed: ${reason}` });
+      throw err;
+    }
     return run;
   }
 
@@ -338,7 +359,9 @@ export class CrewService {
     // own pinned model.
     for (const def of roleDefs.filter((r) => r.kind === 'reviewer')) {
       const override = def.key === 'reviewer' ? run.config.models.reviewer : undefined;
-      await this.spawnMember(run, def.key, override);
+      // A reviewer that fails to spawn is recorded (member_dead + timeline) by
+      // spawnMember; swallow here so one failure doesn't abort the whole flow.
+      await this.spawnMember(run, def.key, override).catch(() => undefined);
     }
     // Heal the roster (feature 011): spawn the initial worker fan-out now, and on
     // every later transition re-spawn any reviewer/worker that was idle-reaped.
@@ -378,7 +401,9 @@ export class CrewService {
       while (target > 0) {
         // Global hard cap across ALL runs (FR-007): only spawn within headroom.
         if (this.store.countLiveCrewWorkers(run.tenantId) >= this.config.maxWorkers) return;
-        await this.spawnMember(run, roleKey, model);
+        // A worker that fails to spawn is recorded by spawnMember; swallow so the
+        // fan-out loop continues (degraded, but visible on the timeline).
+        await this.spawnMember(run, roleKey, model).catch(() => undefined);
         target -= 1;
       }
     }
@@ -408,7 +433,9 @@ export class CrewService {
           // Reviewers count against the global cap too (009 FR-007).
           if (this.store.countLiveCrewWorkers(run.tenantId) >= this.config.maxWorkers) break;
           const override = def.key === 'reviewer' ? run.config.models.reviewer : undefined;
-          await this.spawnMember(run, def.key, override);
+          // A reviewer that fails to spawn is recorded (member_dead + timeline) by
+          // spawnMember; swallow here so one failure doesn't abort the whole flow.
+          await this.spawnMember(run, def.key, override).catch(() => undefined);
         }
       }
     }
@@ -920,19 +947,37 @@ export class CrewService {
       createdAt: now,
     };
     this.store.insertCrewMember(member);
-    const result = await this.spawner.spawn({
-      crewRunId: run.id,
-      tenantId: run.tenantId,
-      role,
-      memberActorId,
-      brief: run.brief,
-      workingContext: run.workingContext,
-      promptTemplate: roleDef.prompt,
-      roleRoster,
-      model: model ?? roleDef.model ?? undefined,
-      reasoningLevel: roleDef.reasoningLevel,
-      provider: roleDef.provider,
-    });
+    let result: SpawnResult;
+    try {
+      result = await this.spawner.spawn({
+        crewRunId: run.id,
+        tenantId: run.tenantId,
+        role,
+        memberActorId,
+        brief: run.brief,
+        workingContext: run.workingContext,
+        promptTemplate: roleDef.prompt,
+        roleRoster,
+        model: model ?? roleDef.model ?? undefined,
+        reasoningLevel: roleDef.reasoningLevel,
+        provider: roleDef.provider,
+      });
+    } catch (err) {
+      // A failed spawn must be visible: mark the member dead and record why on the
+      // run timeline, never leave it hanging in "spawning" (feature: spawn-failure
+      // surfacing). The caller decides whether this is fatal (planner) or degraded.
+      const detail = err instanceof Error ? err.message : String(err);
+      this.store.updateCrewMember({ ...member, state: 'dead' });
+      this.recordActivity(run, {
+        kind: 'member_dead',
+        role,
+        actorId: memberActorId,
+        summary: `${role} failed to spawn`,
+        detail,
+      });
+      withCrewRun(run.id).error({ role, error: detail }, 'crew member spawn failed');
+      throw err instanceof PostboxError ? err : new PostboxError('INTERNAL', detail);
+    }
     const withThread: CrewMember = { ...member, bbThreadId: result.bbThreadId };
     this.store.updateCrewMember(withThread);
     this.recordActivity(run, {
