@@ -7,6 +7,7 @@ export const StartCrewRunSchema = Type.Object(
       repoPath: Type.String({ minLength: 1 }),
       baseBranch: Type.Optional(Type.String()),
       isolation: Type.Optional(Type.Union([Type.Literal('shared'), Type.Literal('worktree')])),
+      bbProject: Type.Optional(Type.String()),
     }),
     config: Type.Optional(
       Type.Object({

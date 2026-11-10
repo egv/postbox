@@ -5,6 +5,8 @@ import { canonicalizeRepoPath, parseRepoRoots, safeToken } from './spawner';
 export interface ThreadResolveResult {
   /** The thread's working repo, canonicalized and confined to the allowlist. */
   repoPath: string;
+  /** The thread's bb project id (for `bb thread spawn --project`), if present. */
+  projectId?: string;
 }
 
 /** Resolves the working repo of a bb thread from its id. Mirrors {@link Spawner}:
@@ -50,7 +52,11 @@ export class BbCliThreadResolver implements ThreadResolver {
     // Confine the resolved path (null-byte/absolute/symlink/allowlist) just like
     // an operator-supplied repoPath, so a from-thread start can never touch a
     // repo outside the approved roots.
-    return { repoPath: canonicalizeRepoPath(path, this.repoRoots, this.requireAllowlist) };
+    const projectId = parseProjectId(out);
+    return {
+      repoPath: canonicalizeRepoPath(path, this.repoRoots, this.requireAllowlist),
+      ...(projectId ? { projectId } : {}),
+    };
   }
 
   /** Runs `bb thread show <threadId> --json` and returns stdout. Rejects with a
@@ -96,6 +102,19 @@ function parseEnvironmentPath(out: string): string | null {
   }
 }
 
+/** Extract the thread's bb project id from `bb thread show --json` output. */
+function parseProjectId(out: string): string | null {
+  try {
+    const parsed = JSON.parse(out) as {
+      thread?: { projectId?: string };
+      projectId?: string;
+    };
+    return parsed.thread?.projectId ?? parsed.projectId ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Resolves threads from an in-memory `threadId → repoPath` map without shelling
  * `bb`. It applies the same token validation and path confinement as
@@ -105,6 +124,8 @@ function parseEnvironmentPath(out: string): string | null {
 export class FakeThreadResolver implements ThreadResolver {
   private readonly paths: Map<string, string>;
 
+  private readonly projects: Map<string, string>;
+
   private readonly repoRoots: string[];
 
   private readonly requireAllowlist: boolean;
@@ -113,8 +134,10 @@ export class FakeThreadResolver implements ThreadResolver {
     paths: Record<string, string> | Map<string, string> = {},
     repoRoots: string[] = [],
     requireAllowlist = false,
+    projects: Record<string, string> | Map<string, string> = {},
   ) {
     this.paths = paths instanceof Map ? new Map(paths) : new Map(Object.entries(paths));
+    this.projects = projects instanceof Map ? new Map(projects) : new Map(Object.entries(projects));
     this.repoRoots = repoRoots;
     this.requireAllowlist = requireAllowlist;
   }
@@ -125,6 +148,10 @@ export class FakeThreadResolver implements ThreadResolver {
     if (path === undefined) {
       throw new PostboxError('NOT_FOUND', `unknown thread ${safeThreadId}`);
     }
-    return { repoPath: canonicalizeRepoPath(path, this.repoRoots, this.requireAllowlist) };
+    const projectId = this.projects.get(safeThreadId);
+    return {
+      repoPath: canonicalizeRepoPath(path, this.repoRoots, this.requireAllowlist),
+      ...(projectId ? { projectId } : {}),
+    };
   }
 }

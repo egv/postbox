@@ -62,10 +62,17 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
     async (request, reply) => {
       const caller = requireCaller(resolveAuth(services, request));
       const { threadId, brief, workers, isolation } = request.body;
-      const { repoPath } = await services.threadResolver.resolve(threadId);
+      // The thread resolves both its repo AND its bb project id — the latter is
+      // what `bb thread spawn --project` needs, so a chat-started crew needs no
+      // flag (the project is authoritative from the calling thread).
+      const { repoPath, projectId } = await services.threadResolver.resolve(threadId);
       const run = await services.crew.start(caller, {
         brief,
-        workingContext: { repoPath, ...(isolation ? { isolation } : {}) },
+        workingContext: {
+          repoPath,
+          ...(isolation ? { isolation } : {}),
+          ...(projectId ? { bbProject: projectId } : {}),
+        },
         ...(workers ? { config: { workerConcurrency: workers } } : {}),
       });
       void reply.status(201).send({ id: run.id, state: run.state, createdAt: run.createdAt });
