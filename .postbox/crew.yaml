@@ -1,0 +1,24 @@
+maxParallelWorkers: 2
+roles:
+  planner:
+    provider: codex
+    model: gpt-6-astra
+    reasoningLevel: xhigh
+  worker:
+    provider: codex
+    model: gpt-6.1-sol
+    reasoningLevel: high
+  reviewer:
+    provider: codex
+    model: gpt-6-astra
+    reasoningLevel: xhigh
+  analyzer:
+    kind: worker
+    provider: codex
+    model: gpt-6.1-sol
+    reasoningLevel: xhigh
+  verifier:
+    kind: worker
+    provider: codex
+    model: gpt-6.1-sol
+    reasoningLevel: high
