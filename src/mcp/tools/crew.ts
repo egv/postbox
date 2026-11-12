@@ -3,7 +3,8 @@ import { Value } from '@sinclair/typebox/value';
 import { PostboxError } from '../../domain/errors';
 import {
   PlanSubmissionSchema,
-  BlockerSchema,
+  OutcomeSchema,
+  RetryTaskSchema,
   ChangeRequestSchema,
   AmendmentSchema,
   DecisionSchema,
@@ -22,14 +23,16 @@ import type { ToolDef } from './registry';
 const RunIdSchema = Type.Object({ crewRunId: Type.String() }, { $id: 'CrewRunId' });
 const ClaimSchema = Type.Object({ crewRunId: Type.String() }, { $id: 'CrewClaim' });
 const OutcomeToolSchema = Type.Object(
-  {
-    crewRunId: Type.String(),
-    taskId: Type.String(),
-    outcome: Type.Union([Type.Literal('completed'), Type.Literal('failed')]),
-    note: Type.Optional(Type.String()),
-    blocker: Type.Optional(BlockerSchema),
-  },
+  { crewRunId: Type.String(), taskId: Type.String(), ...OutcomeSchema.properties },
   { $id: 'CrewOutcomeTool', additionalProperties: false },
+);
+const RetryToolSchema = Type.Object(
+  {
+    crewRunId: Type.String({ minLength: 1 }),
+    taskId: Type.String({ minLength: 1 }),
+    ...RetryTaskSchema.properties,
+  },
+  { additionalProperties: false },
 );
 const SteerSchema = Type.Object(
   { crewRunId: Type.String(), guidance: Type.String() },
@@ -39,10 +42,10 @@ const PlanToolSchema = Type.Intersect([
   Type.Object({ crewRunId: Type.String() }),
   PlanSubmissionSchema,
 ]);
-const ReviewToolSchema = Type.Intersect([
-  Type.Object({ crewRunId: Type.String(), taskId: Type.String() }),
-  ReviewSubmissionSchema,
-]);
+const ReviewToolSchema = Type.Object(
+  { crewRunId: Type.String(), taskId: Type.String(), ...ReviewSubmissionSchema.properties },
+  { additionalProperties: false },
+);
 
 const RequestToolSchema = Type.Object(
   { crewRunId: Type.String(), ...ChangeRequestSchema.properties },
@@ -88,6 +91,48 @@ export const crewTools: ToolDef[] = [
     inputSchema: RunIdSchema,
     handler: (services, ctx, args) =>
       crewRunView(services.crew.getRunDetail(requireCaller(ctx), args.crewRunId as string)),
+  },
+  {
+    name: 'postbox_crew_registry',
+    description: 'List active crews in the same repository and tenant.',
+    inputSchema: Type.Object(
+      { repoPath: Type.String({ minLength: 1 }) },
+      { $id: 'CrewRegistryArgs', additionalProperties: false },
+    ),
+    handler: (services, ctx, args) => {
+      if (typeof args.repoPath !== 'string' || !args.repoPath)
+        throw new PostboxError('INVALID_BODY', 'repoPath is required');
+      return services.crew.registry(requireCaller(ctx), args.repoPath);
+    },
+  },
+  {
+    name: 'postbox_crew_overlaps',
+    description: 'Find active same-repository crews with overlapping territory.',
+    inputSchema: RunIdSchema,
+    handler: (services, ctx, args) =>
+      services.crew.overlaps(requireCaller(ctx), args.crewRunId as string),
+  },
+  {
+    name: 'postbox_crew_set_territory',
+    description: 'Coordinator: set the run territory once after planning.',
+    inputSchema: Type.Object(
+      { crewRunId: Type.String(), territory: Type.Array(Type.String()) },
+      { $id: 'CrewSetTerritoryArgs', additionalProperties: false },
+    ),
+    handler: (services, ctx, args) => {
+      if (
+        !Array.isArray(args.territory) ||
+        !args.territory.every((entry) => typeof entry === 'string')
+      )
+        throw new PostboxError('INVALID_BODY', 'territory must be an array of strings');
+      return {
+        territory: services.crew.setTerritory(
+          requireCaller(ctx),
+          args.crewRunId as string,
+          args.territory as string[],
+        ),
+      };
+    },
   },
   {
     name: 'postbox_crew_cancel',
@@ -136,6 +181,40 @@ export const crewTools: ToolDef[] = [
     },
   },
   {
+    name: 'postbox_crew_retry_task',
+    description: 'Recover a parked task with operator guidance.',
+    inputSchema: RetryToolSchema,
+    handler: (services, ctx, args) => {
+      validateTool(RetryToolSchema, args);
+      if (
+        typeof args.crewRunId !== 'string' ||
+        !args.crewRunId ||
+        typeof args.taskId !== 'string' ||
+        !args.taskId ||
+        typeof args.guidance !== 'string' ||
+        !args.guidance.trim() ||
+        (args.description !== undefined &&
+          (typeof args.description !== 'string' || !args.description.trim()))
+      ) {
+        throw new PostboxError(
+          'INVALID_BODY',
+          'run, task, guidance and any description must be nonempty strings',
+        );
+      }
+      return services.crew.retryTask(
+        requireCaller(ctx),
+        args.crewRunId as string,
+        args.taskId as string,
+        args.guidance as string,
+        args.description as string | undefined,
+        {
+          key: args.key as string | undefined,
+          expectedRevision: args.expectedRevision as number | undefined,
+        },
+      );
+    },
+  },
+  {
     name: 'postbox_crew_claim_task',
     description: 'Worker role: atomically claim one ready task (none → null).',
     inputSchema: ClaimSchema,
@@ -144,7 +223,7 @@ export const crewTools: ToolDef[] = [
   },
   {
     name: 'postbox_crew_report_outcome',
-    description: 'Worker role: report a claimed task as completed or failed.',
+    description: 'Worker role: report a claimed task; include expectedAttempt from the claim.',
     inputSchema: OutcomeToolSchema,
     handler: async (services, ctx, args) => {
       validateTool(OutcomeToolSchema, args);
@@ -155,6 +234,7 @@ export const crewTools: ToolDef[] = [
         args.outcome as 'completed' | 'failed',
         args.blocker as BlockerInput | undefined,
         args.note as string | undefined,
+        args.expectedAttempt as number | undefined,
       );
       return { ok: true };
     },
@@ -204,15 +284,19 @@ export const crewTools: ToolDef[] = [
   },
   {
     name: 'postbox_crew_submit_review',
-    description: 'Reviewer role: SHIP / NEEDS_WORK / MAJOR_RETHINK with feedback.',
+    description:
+      'Reviewer role: SHIP / NEEDS_WORK / MAJOR_RETHINK with feedback and expectedAttempt from the inspected task.',
     inputSchema: ReviewToolSchema,
-    handler: (services, ctx, args) =>
-      services.crew.submitReview(
+    handler: (services, ctx, args) => {
+      validateTool(ReviewToolSchema, args);
+      return services.crew.submitReview(
         requireCaller(ctx),
         args.crewRunId as string,
         args.taskId as string,
         args.decision as ReviewDecision,
         args.feedback as string,
-      ),
+        args.expectedAttempt as number | undefined,
+      );
+    },
   },
 ];

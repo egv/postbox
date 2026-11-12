@@ -1,3 +1,7 @@
+import { execFileSync } from 'node:child_process';
+import { realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { normalizeTerritory, territoryOverlap } from '../domain/territory';
 import type { Clock } from '../domain/clock';
 import type { Config } from '../config/config';
 import { PostboxError } from '../domain/errors';
@@ -48,6 +52,7 @@ import type { Waker } from './waker';
 
 export interface StartCrewInput {
   brief: string;
+  territory?: string[];
   workingContext: {
     repoPath: string;
     baseBranch?: string;
@@ -117,7 +122,7 @@ export function deriveRunTitle(brief: string, runId: string): string {
 export function crewRunView(detail: {
   run: CrewRun;
   members: CrewMember[];
-  tasks: Task[];
+  tasks: Array<Task & { awaitingReview: boolean }>;
   revision: number;
   changes: CrewChangeRecord[];
   requests: CrewChangeRecord[];
@@ -147,7 +152,7 @@ export function crewRunView(detail: {
       claimedBy: t.claimedBy,
       attempt: t.attempt,
       accepted: detail.acceptedTaskIds.includes(t.id),
-      awaitingReview: t.state === 'completed' && !detail.acceptedTaskIds.includes(t.id),
+      awaitingReview: t.awaitingReview,
     })),
   };
 }
@@ -173,6 +178,15 @@ export class CrewService {
    */
   private touch(caller: Caller): void {
     this.presence.heartbeat(caller);
+  }
+
+  private readonly activityListeners = new Set<() => void>();
+
+  onActivity(listener: () => void): () => void {
+    this.activityListeners.add(listener);
+    return () => {
+      this.activityListeners.delete(listener);
+    };
   }
 
   /** Monotonic id source for activity events so several recorded in the same
@@ -203,6 +217,15 @@ export class CrewService {
       detail: e.detail ?? null,
       createdAt: this.clock.now().toISOString(),
     });
+    this.store.afterCommit(() => {
+      for (const listener of this.activityListeners) {
+        try {
+          listener();
+        } catch {
+          /* observers never affect orchestration */
+        }
+      }
+    });
   }
 
   /** Short task label for timeline text: the plan-local suffix after `runId:`. */
@@ -232,6 +255,7 @@ export class CrewService {
   }
 
   async start(caller: Caller, input: StartCrewInput): Promise<CrewRun> {
+    const territory = this.validateTerritory(input.territory);
     const now = this.clock.now().toISOString();
     // A run's project is its canonical repo path (feature 009 FR-003). Canonicalize
     // once on start so later project/role lookups are stable and identical to the
@@ -276,6 +300,8 @@ export class CrewService {
       id: newId(),
       tenantId: caller.tenantId,
       brief: input.brief,
+      territory,
+      territoryUpdated: false,
       workingContext: {
         repoPath,
         ...(input.workingContext.baseBranch ? { baseBranch: input.workingContext.baseBranch } : {}),
@@ -288,7 +314,10 @@ export class CrewService {
       createdAt: now,
       updatedAt: now,
     };
-    this.store.insertCrewRun(run);
+    this.store.transaction(() => {
+      this.store.insertCrewRun(run);
+      this.recordNewOverlaps(run, []);
+    });
     withCrewRun(run.id).info({ brief: input.brief }, 'crew run started; spawning planner');
     this.recordActivity(run, {
       kind: 'run_started',
@@ -322,6 +351,112 @@ export class CrewService {
       throw err;
     }
     return run;
+  }
+
+  private validateTerritory(entries?: string[]): string[] {
+    if (
+      entries !== undefined &&
+      (!Array.isArray(entries) || !entries.every((entry) => typeof entry === 'string'))
+    ) {
+      throw new PostboxError('INVALID_BODY', 'territory must be an array of strings');
+    }
+    try {
+      return normalizeTerritory(entries);
+    } catch {
+      throw new PostboxError('INVALID_BODY', 'invalid territory prefix');
+    }
+  }
+
+  private projectIdentity(repoPath: string): string {
+    const checkout = this.crewProjects.canonicalize(repoPath);
+    try {
+      const common = execFileSync('git', ['rev-parse', '--git-common-dir'], {
+        cwd: checkout,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+      return realpathSync(resolve(checkout, common));
+    } catch {
+      return checkout;
+    }
+  }
+
+  private activeRuns(tenantId: string, repoPath: string): CrewRun[] {
+    const project = this.projectIdentity(repoPath);
+    return this.store
+      .listCrewRuns(tenantId)
+      .filter(
+        (run) =>
+          !['done', 'stopped', 'failed'].includes(run.state) &&
+          this.projectIdentity(run.workingContext.repoPath) === project,
+      );
+  }
+
+  private registryView(run: CrewRun) {
+    const coordinator = this.store
+      .listCrewMembers(run.id)
+      .find((m) => this.slotForRoleKey(run.tenantId, m.role) === 'planner');
+    return {
+      id: run.id,
+      title: deriveRunTitle(run.brief, run.id),
+      state: run.state,
+      territory: run.territory ?? [],
+      coordinatorMemberId: coordinator?.id ?? null,
+    };
+  }
+
+  registry(caller: Caller, repoPath: string) {
+    return this.activeRuns(caller.tenantId, repoPath).map((run) => this.registryView(run));
+  }
+
+  overlaps(caller: Caller, runId: string) {
+    const run = this.requireRun(caller, runId);
+    if (['done', 'stopped', 'failed'].includes(run.state)) return [];
+    return this.activeRuns(run.tenantId, run.workingContext.repoPath)
+      .filter((peer) => peer.id !== run.id)
+      .map((peer) => ({
+        ...this.registryView(peer),
+        overlaps: territoryOverlap(run.territory, peer.territory),
+      }))
+      .filter((peer) => peer.overlaps.length > 0);
+  }
+
+  private recordNewOverlaps(run: CrewRun, previous: string[]): void {
+    for (const peer of this.activeRuns(run.tenantId, run.workingContext.repoPath)) {
+      if (peer.id === run.id || territoryOverlap(previous, peer.territory).length) continue;
+      const pairs = territoryOverlap(run.territory, peer.territory);
+      if (!pairs.length) continue;
+      const detail = JSON.stringify(pairs);
+      this.recordActivity(run, {
+        kind: 'territory_overlap',
+        role: 'system',
+        summary: `overlaps crew ${peer.id}`,
+        detail,
+      });
+      this.recordActivity(peer, {
+        kind: 'territory_overlap',
+        role: 'system',
+        summary: `overlaps crew ${run.id}`,
+        detail,
+      });
+    }
+  }
+
+  setTerritory(caller: Caller, runId: string, entries: string[]): string[] {
+    const territory = this.validateTerritory(entries);
+    return this.store.withCrewTransaction(caller.tenantId, runId, null, () => {
+      const run = this.requireRun(caller, runId);
+      this.requireMemberRole(caller, run, 'planner');
+      if (['planning', 'done', 'stopped', 'failed'].includes(run.state) || run.territoryUpdated) {
+        throw new PostboxError('CONFLICT', 'territory update unavailable');
+      }
+      const previous = run.territory ?? [];
+      run.territory = territory;
+      run.territoryUpdated = true;
+      this.store.updateCrewRun(run);
+      this.recordNewOverlaps(run, previous);
+      return territory;
+    });
   }
 
   async submitPlan(caller: Caller, runId: string, tasks: PlanTaskInput[]): Promise<void> {
@@ -952,12 +1087,23 @@ export class CrewService {
           evidence: request.payload.evidence,
           decision: request.result.decision,
         }));
-      return context.length
-        ? {
-            ...task,
-            description: `${task.description}\n\nDependency context: ${JSON.stringify(context)}`,
-          }
-        : task;
+      const feedback = this.store
+        .listReviewsForTask(task.id)
+        .filter((review) => review.attempt < task.attempt && review.decision !== 'SHIP')
+        .sort((a, b) => b.attempt - a.attempt)[0]?.feedback;
+      const guidance = this.store
+        .listCrewActivity(run.id)
+        .filter((event) => event.kind === 'guidance' && event.taskId === task.id)
+        .map((event) => event.detail)
+        .filter(Boolean);
+      const suffix = [
+        feedback ? `Review feedback: ${feedback}` : '',
+        ...guidance,
+        context.length ? `Dependency context: ${JSON.stringify(context)}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+      return suffix ? { ...task, description: `${task.description}\n\n${suffix}` } : task;
     });
     this.touch(caller);
     return claimed;
@@ -970,6 +1116,7 @@ export class CrewService {
     outcome: 'completed' | 'failed',
     blocker?: BlockerInput,
     note?: string,
+    expectedAttempt?: number,
   ): Promise<void> {
     const run = this.store.withCrewTransaction(caller.tenantId, runId, null, () => {
       const current = this.requireRun(caller, runId);
@@ -978,6 +1125,7 @@ export class CrewService {
         throw new PostboxError('FORBIDDEN', 'retired member');
       const task = this.store.getTask(current.tenantId, taskId);
       if (!task || task.crewRunId !== runId) throw new PostboxError('NOT_FOUND', 'unknown task');
+      this.checkAttempt(task, expectedAttempt);
       if (task.claimedBy !== caller.actorId || task.state !== 'claimed')
         throw new PostboxError('FORBIDDEN', 'task not claimed by caller');
       if (blocker && outcome !== 'failed')
@@ -1062,12 +1210,14 @@ export class CrewService {
     taskId: string,
     decision: ReviewDecision,
     feedback: string,
+    expectedAttempt?: number,
   ): Promise<Task> {
     const updated = this.store.withCrewTransaction(caller.tenantId, runId, null, () => {
       const run = this.requireRun(caller, runId);
       const task = this.store.getTask(run.tenantId, taskId);
       if (!task || task.crewRunId !== run.id)
         throw new PostboxError('NOT_FOUND', `unknown task: ${taskId}`);
+      this.checkAttempt(task, expectedAttempt);
       if (task.state !== 'completed')
         throw new PostboxError('CONFLICT', `task ${taskId} is not awaiting review`);
       const member = this.requireMemberRole(caller, run, 'reviewer');
@@ -1201,9 +1351,115 @@ export class CrewService {
     }
   }
 
+  async retryTask(
+    caller: Caller,
+    runId: string,
+    taskId: string,
+    guidance: string,
+    description?: string,
+    command?: { key?: string; expectedRevision?: number },
+  ): Promise<Task> {
+    if (
+      typeof guidance !== 'string' ||
+      !guidance.trim() ||
+      (description !== undefined && (typeof description !== 'string' || !description.trim()))
+    ) {
+      throw new PostboxError('INVALID_BODY', 'guidance and any description must be nonempty');
+    }
+    const hasKey = command?.key !== undefined;
+    const hasRevision = command?.expectedRevision !== undefined;
+    if (
+      hasKey !== hasRevision ||
+      (hasKey &&
+        (typeof command?.key !== 'string' ||
+          !command.key.trim() ||
+          !Number.isSafeInteger(command.expectedRevision) ||
+          command.expectedRevision! < 0))
+    )
+      throw new PostboxError('INVALID_BODY', 'key and expectedRevision must be supplied together');
+    const payload = {
+      taskId,
+      guidance,
+      description: description ?? null,
+      expectedRevision: command?.expectedRevision ?? null,
+    };
+    const updated = this.store.withCrewTransaction(caller.tenantId, runId, null, () => {
+      const run = this.requireRun(caller, runId);
+      if (hasKey) {
+        const previous = this.matchingRecord(run, 'retry', command!.key!, payload);
+        if (previous) return previous.result.task as unknown as Task;
+        if (this.store.getCrewRevision(run.tenantId, run.id) !== command!.expectedRevision)
+          throw new PostboxError('CONFLICT', 'stale crew revision');
+      }
+      if (this.pendingAffected(run.id).has(taskId))
+        throw new PostboxError(
+          'CONFLICT',
+          'resolve the structured coordination request before retrying',
+        );
+      const task = this.store.getTask(run.tenantId, taskId);
+      if (!task || task.crewRunId !== run.id)
+        throw new PostboxError('NOT_FOUND', `unknown task: ${taskId}`);
+      if ((run.state !== 'paused' && run.state !== 'executing') || task.state !== 'needs_human') {
+        throw new PostboxError('CONFLICT', 'task cannot be retried in its current state');
+      }
+      const tasks = this.store.listTasks(run.id);
+      const ready = task.dependsOn.every((id) => {
+        const dependency = tasks.find((item) => item.id === id);
+        return dependency?.state === 'completed' && this.isShipped(dependency);
+      });
+      const result: Task = {
+        ...task,
+        description: description?.trim() ?? task.description,
+        state: ready ? 'ready' : 'blocked',
+        claimedBy: null,
+        attempt: task.attempt + 1,
+        updatedAt: this.clock.now().toISOString(),
+      };
+      this.store.updateTask(result);
+      this.recordActivity(run, {
+        kind: 'guidance',
+        role: 'operator',
+        actorId: caller.actorId,
+        taskId,
+        summary: `retried task ${this.shortTask(taskId)}`,
+        detail: `Guidance: ${guidance.trim()}${description === undefined ? '' : `\nRevised description: ${description.trim()}`}`,
+      });
+      if (run.summary) {
+        const current = this.store.listTasks(run.id);
+        const needsHuman = current.filter((t) => t.state === 'needs_human').length;
+        const summary = { ...run.summary };
+        if (needsHuman === 0 && summary.reason === 'needs_human') delete summary.reason;
+        this.store.updateCrewRun({
+          ...run,
+          summary: {
+            ...summary,
+            needsHuman,
+            blocked: current.filter((t) => t.state === 'blocked').length,
+          },
+          updatedAt: result.updatedAt,
+        });
+      }
+      if (hasKey)
+        this.store.putCrewRecord({
+          tenantId: run.tenantId,
+          crewRunId: run.id,
+          kind: 'retry',
+          key: command!.key!,
+          payload,
+          result: { task: result },
+        });
+      return result;
+    });
+    const run = this.requireRun(caller, runId);
+    if (run.state === 'executing' && updated.state === 'ready') {
+      await this.healRoster(run);
+      this.wakeRole(run, 'worker', 'A task is ready to claim. Call crew_claim_task.');
+    }
+    return updated;
+  }
+
   steer(caller: Caller, runId: string, guidance: string): void {
     const run = this.requireRun(caller, runId);
-    withCrewRun(run.id).info({ guidance }, 'operator guidance injected');
     this.recordActivity(run, {
       kind: 'guidance',
       role: 'operator',
@@ -1211,6 +1467,9 @@ export class CrewService {
       summary: 'sent guidance to the crew',
       detail: guidance,
     });
+    this.store.afterCommit(() =>
+      withCrewRun(run.id).info({ guidance }, 'operator guidance injected'),
+    );
   }
 
   getRunDetail(
@@ -1219,7 +1478,7 @@ export class CrewService {
   ): {
     run: CrewRun;
     members: CrewMember[];
-    tasks: Task[];
+    tasks: Array<Task & { awaitingReview: boolean }>;
     revision: number;
     changes: CrewChangeRecord[];
     requests: CrewChangeRecord[];
@@ -1231,7 +1490,7 @@ export class CrewService {
       return {
         run,
         members: this.store.listCrewMembers(run.id),
-        tasks,
+        tasks: tasks.map((task) => ({ ...task, awaitingReview: this.awaitingReview(task) })),
         revision: this.store.getCrewRevision(run.tenantId, run.id),
         changes: this.store.listCrewRecords(run.tenantId, run.id),
         requests: this.changeRequests(run.id),
@@ -1513,12 +1772,26 @@ export class CrewService {
       return;
     }
     this.transitionRun(run, 'done', summary);
-    withCrewRun(run.id).info(summary, 'crew run complete');
+    this.store.afterCommit(() => withCrewRun(run.id).info(summary, 'crew run complete'));
     this.recordActivity(run, {
       kind: 'run_complete',
       role: 'system',
       summary: `run complete — ${summary.shipped} shipped, ${summary.needsHuman} need a human, ${summary.failed} failed`,
     });
+  }
+
+  private checkAttempt(task: Task, expectedAttempt?: number): void {
+    if (expectedAttempt === undefined) return;
+    if (!Number.isSafeInteger(expectedAttempt) || expectedAttempt < 0)
+      throw new PostboxError('INVALID_BODY', 'expectedAttempt must be a nonnegative integer');
+    if (expectedAttempt !== task.attempt) throw new PostboxError('CONFLICT', 'stale task attempt');
+  }
+
+  private awaitingReview(task: Task): boolean {
+    return (
+      task.state === 'completed' &&
+      !this.store.listReviewsForTask(task.id).some((review) => review.attempt === task.attempt)
+    );
   }
 
   private isShipped(task: Task): boolean {

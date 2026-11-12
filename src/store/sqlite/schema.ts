@@ -50,7 +50,8 @@ CREATE TABLE IF NOT EXISTS crew_run (
   id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, brief TEXT NOT NULL,
   working_context TEXT NOT NULL, config TEXT NOT NULL,
   state TEXT NOT NULL CHECK (state IN ('planning','executing','reviewing','paused','done','stopped','failed')),
-  summary TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  summary TEXT, territory TEXT NOT NULL DEFAULT '[]', territory_updated INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS crew_revision (
   tenant_id TEXT NOT NULL, run_id TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,

@@ -7,6 +7,7 @@
 export interface EmbeddedEngine {
   baseUrl: string;
   dispose: () => Promise<void>;
+  onActivity: (listener: () => void) => () => void;
 }
 
 /** Boot the engine embedded in the current process on an ephemeral loopback

@@ -205,6 +205,8 @@ export interface CrewRun {
   id: string;
   tenantId: string;
   brief: string;
+  territory?: string[];
+  territoryUpdated?: boolean;
   workingContext: CrewWorkingContext;
   config: CrewRunConfig;
   state: CrewRunState;
@@ -234,7 +236,7 @@ export interface CrewMember {
 export interface CrewChangeRecord {
   tenantId: string;
   crewRunId: string;
-  kind: 'blocker' | 'request' | 'decision' | 'amendment';
+  kind: 'blocker' | 'request' | 'decision' | 'amendment' | 'retry';
   key: string;
   payload: Record<string, unknown>;
   result: Record<string, unknown>;
@@ -267,6 +269,7 @@ export interface Review {
 }
 
 export type CrewActivityKind =
+  | 'territory_overlap'
   | 'run_started'
   | 'member_joined'
   | 'plan_submitted'

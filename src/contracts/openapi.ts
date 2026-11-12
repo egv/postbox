@@ -9,7 +9,15 @@ import {
 } from './messaging';
 import {
   CrewRunSummarySchema,
+  StartCrewRunSchema,
+  RetryTaskSchema,
+  TerritoryUpdateSchema,
+  RegistryEntrySchema,
+  RegistrySchema,
+  OverlapEntrySchema,
+  OverlapListSchema,
   OutcomeSchema,
+  ReviewSubmissionSchema,
   ChangeRequestSchema,
   AmendmentSchema,
   DecisionSchema,
@@ -82,6 +90,11 @@ export function buildOpenApiDocument(): Record<string, unknown> {
         },
       },
       '/crew/runs': {
+        post: {
+          operationId: 'startCrewRun',
+          requestBody: { required: true, content: json(StartCrewRunSchema) },
+          responses: { '201': { description: 'Started' }, '400': errorResponse },
+        },
         get: {
           operationId: 'listCrewRuns',
           responses: {
@@ -96,12 +109,76 @@ export function buildOpenApiDocument(): Record<string, unknown> {
           },
         },
       },
+      '/crew/projects/registry': {
+        get: {
+          operationId: 'crewRegistry',
+          parameters: [
+            { in: 'query', name: 'repoPath', required: true, schema: { type: 'string' } },
+          ],
+          responses: {
+            '200': { description: 'Active runs', content: json(RegistrySchema) },
+            '400': errorResponse,
+          },
+        },
+      },
+      '/crew/runs/{id}/tasks/{taskId}/retry': {
+        post: {
+          operationId: 'retryCrewTask',
+          parameters: [
+            { in: 'path', name: 'id', required: true, schema: { type: 'string' } },
+            { in: 'path', name: 'taskId', required: true, schema: { type: 'string' } },
+          ],
+          requestBody: { required: true, content: json(RetryTaskSchema) },
+          responses: {
+            '200': { description: 'Recovered task' },
+            '400': errorResponse,
+            '404': errorResponse,
+            '409': errorResponse,
+          },
+        },
+      },
+      '/crew/runs/{id}/overlaps': {
+        get: {
+          operationId: 'crewOverlaps',
+          parameters: [{ in: 'path', name: 'id', required: true, schema: { type: 'string' } }],
+          responses: {
+            '200': { description: 'Overlapping runs', content: json(OverlapListSchema) },
+            '404': errorResponse,
+          },
+        },
+      },
+      '/crew/runs/{id}/territory': {
+        put: {
+          operationId: 'updateCrewTerritory',
+          parameters: [{ in: 'path', name: 'id', required: true, schema: { type: 'string' } }],
+          requestBody: { required: true, content: json(TerritoryUpdateSchema) },
+          responses: {
+            '200': { description: 'Updated territory' },
+            '400': errorResponse,
+            '403': errorResponse,
+            '409': errorResponse,
+          },
+        },
+      },
       '/crew/runs/{id}/tasks/{taskId}/outcome': {
         post: {
           operationId: 'reportCrewOutcome',
           parameters: [pathParam('id'), pathParam('taskId')],
           requestBody: { required: true, content: json(OutcomeSchema) },
           responses: { '200': { description: 'Reported' }, '400': errorResponse },
+        },
+      },
+      '/crew/runs/{id}/tasks/{taskId}/reviews': {
+        post: {
+          operationId: 'submitCrewReview',
+          parameters: [pathParam('id'), pathParam('taskId')],
+          requestBody: { required: true, content: json(ReviewSubmissionSchema) },
+          responses: {
+            '200': { description: 'Reviewed' },
+            '400': errorResponse,
+            '403': errorResponse,
+            '409': errorResponse,
+          },
         },
       },
       '/crew/runs/{id}/change-requests': {
@@ -204,6 +281,14 @@ export function buildOpenApiDocument(): Record<string, unknown> {
         AckRequest: AckRequestSchema,
         AckResult: AckResultSchema,
         CrewRunSummary: CrewRunSummarySchema,
+        StartCrewRun: StartCrewRunSchema,
+        ReviewSubmission: ReviewSubmissionSchema,
+        RetryTask: RetryTaskSchema,
+        TerritoryUpdate: TerritoryUpdateSchema,
+        RegistryEntry: RegistryEntrySchema,
+        CrewRegistry: RegistrySchema,
+        CrewOverlapEntry: OverlapEntrySchema,
+        CrewOverlapList: OverlapListSchema,
         ModelsResponse: ModelsResponseSchema,
         RoleDefinition: RoleDefinitionSchema,
         RoleList: RoleListSchema,

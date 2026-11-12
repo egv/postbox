@@ -1,4 +1,23 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+
+const calls = vi.hoisted(() => [] as string[][]);
+vi.mock('node:child_process', () => ({
+  spawn: (_bin: string, args: string[]) => {
+    calls.push(args);
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+    });
+    queueMicrotask(() => {
+      child.stdout.emit('data', Buffer.from('{"id":"thread"}'));
+      child.emit('close', 0);
+    });
+    return child;
+  },
+}));
 import {
   canonicalizeRepoPath,
   parseRepoRoots,
@@ -47,4 +66,43 @@ describe('spawner input validation (CLI option-injection + path allowlist)', () 
     // Not required → permitted (local mode, operator-trusted).
     expect(canonicalizeRepoPath('/tmp/repo', [], false)).toBe('/tmp/repo');
   });
+});
+
+it('passes hidden native visibility for all role keys', async () => {
+  const { BbCliSpawner } = await import('../../src/services/spawner');
+  const spawner = new BbCliSpawner('fake');
+  calls.length = 0;
+  for (const role of ['planner', 'worker', 'reviewer', 'custom']) {
+    await spawner.spawn({
+      crewRunId: 'run',
+      tenantId: 'tenant',
+      role,
+      memberActorId: 'member',
+      brief: 'brief',
+      workingContext: { repoPath: '/tmp', isolation: 'shared' },
+      promptTemplate: 'prompt',
+    });
+  }
+  expect(calls).toHaveLength(4);
+  for (const args of calls)
+    expect(args.slice(args.indexOf('--visibility'), args.indexOf('--visibility') + 2)).toEqual([
+      '--visibility',
+      'hidden',
+    ]);
+});
+
+it('wakes a hidden member by its native thread id', async () => {
+  const { BbCliWaker } = await import('../../src/services/waker');
+  calls.length = 0;
+  await new BbCliWaker('fake').wake('hidden_member', 'work available');
+  expect(calls[0]).toEqual([
+    'thread',
+    'tell',
+    '--mode',
+    'auto',
+    '--message-file',
+    '-',
+    '--',
+    'hidden_member',
+  ]);
 });

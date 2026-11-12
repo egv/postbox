@@ -33,6 +33,11 @@ export interface InboxEntry {
  * interface grows per user story; this slice covers Foundational + messaging.
  */
 export interface Store {
+  /** Complete synchronous transaction, with nested savepoint semantics. */
+  transaction<T>(operation: () => T & (T extends PromiseLike<unknown> ? never : unknown)): T;
+  /** Run after outer commit; rollback discards queued callbacks. */
+  afterCommit(callback: () => void): void;
+
   // Tenants
   getTenant(id: string): Tenant | undefined;
   insertTenant(tenant: Tenant): void;

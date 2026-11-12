@@ -28,7 +28,7 @@ function validId(v: unknown): v is string {
 
 export function registerCrewTools(
   bb: BbPluginApi,
-  cfg: { baseUrl: string; token: string },
+  cfg: { baseUrl: string; token: string; onMutation?: () => void },
 ): void {
   const base = cfg.baseUrl.replace(/\/+$/, "");
 
@@ -48,6 +48,7 @@ export function registerCrewTools(
       headers,
       ...(opts.body === undefined ? {} : { body: JSON.stringify(opts.body) }),
     });
+    if (res.ok && opts.method && opts.method !== "GET") { try { cfg.onMutation?.(); } catch { /* observer only */ } }
     const data = res.status === 204 ? null : await res.json().catch(() => null);
     return { status: res.status, data };
   }
@@ -137,20 +138,21 @@ export function registerCrewTools(
 
   bb.agents.registerTool({
     name: "crew_report_outcome",
-    description: "WORKER: report a claimed task as completed or failed; use a structured blocker for a dependency, decision, or execution failure.",
+    description: "WORKER: report a claimed task as completed or failed; include expectedAttempt from the claim and a structured blocker for a dependency, decision, or execution failure.",
     parameters: {
       type: "object",
       properties: {
         taskId: { type: "string" },
         outcome: { type: "string", enum: ["completed", "failed"] },
         note: { type: "string" },
+        expectedAttempt: { type: "integer", minimum: 0 },
         blocker: { type: "object", properties: { kind: { type: "string", enum: ["technical_dependency", "owner_decision", "execution_failure"] }, reason: { type: "string" }, references: { type: "array", items: { type: "string" } }, evidence: { type: "array", items: { type: "string" } }, suggestedPrerequisite: { type: "string" } }, required: ["kind", "reason", "references", "evidence"], additionalProperties: false },
       },
       required: ["taskId", "outcome"],
     },
     execute: (params: unknown, ctx: { threadId: string }) =>
       withMember(ctx.threadId, async (m) => {
-        const { taskId, ...body } = params as { taskId: string; outcome: string; note?: string; blocker?: unknown };
+        const { taskId, ...body } = params as { taskId: string; outcome: string; note?: string; blocker?: unknown; expectedAttempt?: number };
         if (!validId(taskId)) return err("invalid taskId");
         const r = await call(
           `/crew/runs/${encodeURIComponent(m.crewRunId)}/tasks/${encodeURIComponent(taskId)}/outcome`,
@@ -188,25 +190,26 @@ export function registerCrewTools(
 
   bb.agents.registerTool({
     name: "crew_submit_review",
-    description: "REVIEWER: record SHIP / NEEDS_WORK / MAJOR_RETHINK for a completed task.",
+    description: "REVIEWER: record SHIP / NEEDS_WORK / MAJOR_RETHINK for a completed task; include expectedAttempt from the task inspected.",
     parameters: {
       type: "object",
       properties: {
         taskId: { type: "string" },
         decision: { type: "string", enum: ["SHIP", "NEEDS_WORK", "MAJOR_RETHINK"] },
         feedback: { type: "string" },
+        expectedAttempt: { type: "integer", minimum: 0 },
       },
       required: ["taskId", "decision", "feedback"],
     },
     execute: (params: unknown, ctx: { threadId: string }) =>
       withMember(ctx.threadId, async (m) => {
-        const p = params as { taskId: string; decision: string; feedback: string };
-        if (!validId(p.taskId)) return err("invalid taskId");
+        const { taskId, ...body } = params as { taskId: string; decision: string; feedback: string; expectedAttempt?: number };
+        if (!validId(taskId)) return err("invalid taskId");
         const r = await call(
-          `/crew/runs/${encodeURIComponent(m.crewRunId)}/tasks/${encodeURIComponent(p.taskId)}/reviews`,
+          `/crew/runs/${encodeURIComponent(m.crewRunId)}/tasks/${encodeURIComponent(taskId)}/reviews`,
           {
             method: "POST",
-            body: { decision: p.decision, feedback: p.feedback },
+            body,
             actorId: m.id,
           },
         );

@@ -105,6 +105,8 @@ export class BbCliSpawner implements Spawner {
       'thread',
       'spawn',
       '--json',
+      '--visibility',
+      'hidden',
       ...parentArgs,
       ...projectArgs,
       '--title',

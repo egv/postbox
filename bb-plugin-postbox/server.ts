@@ -1,3 +1,4 @@
+import { createOrganizerLifecycle } from "./organizer-lifecycle";
 // bb-plugin-postbox — backend entry.
 //
 // This is a thin, credential-holding proxy in front of the Postbox engine
@@ -12,6 +13,15 @@ import { homedir } from "node:os";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { registerCrewTools } from "./crew-tools";
+import { createEarlyEventWake, registerCrewThreadOrganizer } from "./crew-organizer-sdk";
+import { DEFAULT_HIDE_CREW_THREADS, type OrganizationResult, type RunSource } from "./crew-organizer";
+import {
+  auditCrewCoverage,
+  createHistoricalRunSource,
+  loadHistoricalCatalog,
+  type CrewCoverage,
+} from "./crew-organizer-history";
+import type { EmbeddedEngine } from "./vendor/engine.mjs";
 import { createCoordinationRpc, createEngineFetch } from "./lib/coordination-rpc";
 // Feature 013: run the engine embedded in this (bb-managed) plugin process by
 // default — no separate daemon to start or babysit. The engine is vendored into
@@ -45,12 +55,11 @@ function resolveEmbeddedDbPath(bb: BbPluginApi): string {
  * lifecycle. Returns the in-process base URL the panel RPCs and crew tools talk
  * to — so there is no external daemon in the normal path.
  */
-async function bootEmbeddedEngine(bb: BbPluginApi): Promise<string> {
+async function bootEmbeddedEngine(bb: BbPluginApi): Promise<EmbeddedEngine> {
   const dbPath = resolveEmbeddedDbPath(bb);
-  const engine = await startEmbeddedEngine(dbPath);
-  bb.onDispose(engine.dispose);
-  bb.log.info(`postbox engine embedded (db ${dbPath}) listening at ${engine.baseUrl}`);
-  return engine.baseUrl;
+  // Return the owned resource before any post-await SDK call: disposal may
+  // already have started, and the lifecycle must still be able to close it.
+  return startEmbeddedEngine(dbPath);
 }
 
 /** Result envelope: the raw engine payload, or a typed connection error. */
@@ -177,7 +186,7 @@ export interface ProjectConfigView {
   maxParallelWorkers: number | null;
 }
 
-const runIdInput = z.object({ runId: z.string().min(1) });
+const runIdInput = z.strictObject({ runId: z.string().min(1) });
 
 // Feature 006 (FR-006): the fields the GLOBAL settings pane may write. `kind` is
 // only honored for new custom roles; the engine rejects changing a built-in's
@@ -214,23 +223,112 @@ const crewFileConfigInput = z.object({
   roles: z.record(z.string(), rolePatchInput).optional(),
 });
 
+const safeCount = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
+const entrySchema = z.strictObject({
+  runId: z.string().min(1).max(256),
+  memberId: z.string().min(1).max(256),
+  threadId: z.string().min(1).max(256),
+  outcome: z.enum(["eligible", "updated", "archived", "skipped", "error"]),
+  reason: z.string().min(1).max(200),
+});
+const organizationResultSchema = z.strictObject({
+  version: z.literal(1),
+  examined: safeCount,
+  eligible: safeCount,
+  updated: safeCount,
+  archived: safeCount,
+  skipped: safeCount,
+  errors: safeCount,
+  entries: z.array(entrySchema).max(100),
+  omitted: safeCount,
+});
+const organizationResponseSchema = z.discriminatedUnion("ok", [
+  z.strictObject({ ok: z.literal(true), data: organizationResultSchema }),
+  z.strictObject({
+    ok: z.literal(false),
+    error: z.strictObject({
+      code: z.enum(["unreachable", "unauthorized", "engineError"]),
+      message: z.string().min(1).max(200),
+      status: z.number().int().min(100).max(599).optional(),
+    }),
+  }),
+]);
+
+const coverageSchema = z.strictObject({
+  version: z.literal(1),
+  scope: z.literal("visible unarchived Postbox-looking threads"),
+  candidates: safeCount,
+  matched: safeCount,
+  unmatched: safeCount,
+  entries: z.array(z.strictObject({ id: z.string().min(1).max(256), title: z.string().min(1).max(200) })).max(100),
+  omitted: safeCount,
+});
+const coverageResponseSchema = z.discriminatedUnion("ok", [
+  z.strictObject({ ok: z.literal(true), data: coverageSchema }),
+  z.strictObject({
+    ok: z.literal(false),
+    error: z.strictObject({
+      code: z.enum(["unreachable", "unauthorized", "engineError"]),
+      message: z.string().min(1).max(200),
+      status: z.number().int().min(100).max(599).optional(),
+    }),
+  }),
+]);
+
+/** Reload an explicitly imported catalog at the beginning of every operation. */
+export function createHostedHistorySource(live: RunSource, catalogPath: string): RunSource {
+  let source: RunSource | null = null;
+  async function current(): Promise<RunSource> {
+    if (!source) {
+      source = createHistoricalRunSource(live, await loadHistoricalCatalog(catalogPath));
+    }
+    return source;
+  }
+  return {
+    async listRuns() {
+      source = createHistoricalRunSource(live, await loadHistoricalCatalog(catalogPath));
+      return source.listRuns();
+    },
+    async getRun(id) {
+      return (await current()).getRun(id);
+    },
+    async refreshRun(id) {
+      const selected = await current();
+      return selected.refreshRun ? selected.refreshRun(id) : selected.getRun(id);
+    },
+  };
+}
+
 export const rpcContract = defineRpcContract({
+  auditCrewThreadCoverage: { input: z.null(), output: coverageResponseSchema },
+  previewFinishedCrewThreads: { input: z.null(), output: organizationResponseSchema },
+  cleanupFinishedCrewThreads: { input: z.null(), output: organizationResponseSchema },
   listRuns: { input: z.null(), output: z.unknown() },
   getRun: { input: runIdInput, output: z.unknown() },
   getActivity: { input: runIdInput, output: z.unknown() },
   pauseRun: { input: runIdInput, output: z.unknown() },
   resumeRun: { input: runIdInput, output: z.unknown() },
   cancelRun: { input: runIdInput, output: z.unknown() },
+  retryTask: {
+    input: runIdInput.extend({
+      taskId: z.string().min(1),
+      guidance: z.string().min(1).regex(/\S/),
+      description: z.string().min(1).regex(/\S/).optional(),
+      key: z.string().min(1).regex(/\S/).optional(),
+      expectedRevision: z.number().int().nonnegative().optional(),
+    }).refine((value) => (value.key === undefined) === (value.expectedRevision === undefined), "key and expectedRevision must be supplied together"),
+    output: z.unknown(),
+  },
   steerRun: {
-    input: runIdInput.extend({ guidance: z.string().trim().min(1).max(4000) }),
+    input: runIdInput.extend({ guidance: z.string().min(1).regex(/\S/).max(4000) }),
     output: z.unknown(),
   },
   requestChange: {
     input: runIdInput.extend({
       key: z.string().min(1),
       affectedTaskIds: z.array(z.string().min(1)).min(1),
-      scopeRationale: z.string().trim().min(1),
-      reason: z.string().trim().min(1),
+      scopeRationale: z.string().min(1).regex(/\S/),
+      reason: z.string().min(1).regex(/\S/),
       references: z.array(z.string()),
       evidence: z.array(z.string()),
       requiresDecision: z.boolean(),
@@ -243,7 +341,7 @@ export const rpcContract = defineRpcContract({
       key: z.string().min(1),
       expectedRevision: z.number().int().min(0),
       decision: z.enum(["authorize", "decline"]),
-      guidance: z.string().trim().min(1),
+      guidance: z.string().min(1).regex(/\S/),
       affectedTaskIds: z.array(z.string().min(1)).min(1),
     }),
     output: z.unknown(),
@@ -286,6 +384,16 @@ export default async function plugin(bb: BbPluginApi) {
   bb.log.info("postbox panel loaded");
 
   const settings = bb.settings.define({
+    organizeCrewThreads: {
+      type: "boolean",
+      label: "Organize and clean crew threads automatically",
+      default: true,
+    },
+    hideCrewThreads: {
+      type: "boolean",
+      label: "Hide crew threads from the sidebar",
+      default: DEFAULT_HIDE_CREW_THREADS,
+    },
     engineBaseUrl: {
       type: "string",
       label: "External engine base URL (blank = run the engine in-process)",
@@ -298,33 +406,151 @@ export default async function plugin(bb: BbPluginApi) {
       default: "",
     },
   });
-  const { engineBaseUrl, engineToken } = await settings.get();
+  const lifecycle = createOrganizerLifecycle(settings, (hook) => bb.onDispose(hook));
+  const { engineBaseUrl, engineToken } = await lifecycle.read();
 
   // Feature 013: by default run the engine embedded in this process (no daemon).
   // A non-blank engineBaseUrl overrides that and points at an external engine
   // (the remote / multi-user path), which can be re-introduced deliberately.
   const override = engineBaseUrl.trim();
   let base: string;
+  let embedded: EmbeddedEngine | undefined;
   if (override === "") {
-    base = await bootEmbeddedEngine(bb);
+    embedded = await lifecycle.startEngine(() => bootEmbeddedEngine(bb));
+    base = embedded.baseUrl;
+    bb.log.info(`postbox embedded engine listening at ${base}`);
   } else {
     base = override.replace(/\/+$/, "");
     bb.log.info(`postbox using external engine at ${base}`);
   }
 
-  const engineFetch = createEngineFetch(base, engineToken);
+  const engineListeners = new Set<() => void>();
+  const wakeEngine = () => { for (const listener of engineListeners) listener(); };
+  const fetchEngine = createEngineFetch(base, engineToken);
+  async function engineFetch<T>(path: string, init?: { method?: string; body?: unknown }): Promise<EngineResult<T>> {
+    const result = await fetchEngine<T>(path, init);
+    if (result.ok && init?.method && init.method !== "GET") wakeEngine();
+    return result;
+  }
+
+  class EngineFailure extends Error {
+    constructor(readonly failure: { code: ConnectionErrorCode; message: string; status?: number }) {
+      super(failure.message);
+    }
+  }
+  async function requireEngine<T>(result: Promise<EngineResult<T>>): Promise<T> {
+    const response = await result;
+    if (!response.ok) throw new EngineFailure(response.error);
+    return response.data;
+  }
+  const liveRuns: RunSource = {
+    listRuns: () => requireEngine(engineFetch<RunSummary[]>("/crew/runs")),
+    getRun: (id) => requireEngine(engineFetch<RunDetail>(`/crew/runs/${encodeURIComponent(id)}`)),
+  };
+  const catalogPath = join(dirname(bb.storage.database().name), "crew-history.json");
+  const runs = createHostedHistorySource(liveRuns, catalogPath);
+  const organizer = lifecycle.attach((preferences) => registerCrewThreadOrganizer({
+    sdk: bb.sdk,
+    runs,
+    ...preferences,
+    subscribeNative(wake) {
+      let enabled = true;
+      const handler = () => {
+        if (enabled) wake();
+      };
+      const early = createEarlyEventWake(handler);
+      bb.events.on("thread.created", () => {
+        if (enabled) {
+          handler();
+          early.schedule();
+        }
+      });
+      for (const event of [
+        "thread.active",
+        "thread.idle",
+        "thread.failed",
+        "thread.archived",
+        "thread.unarchived",
+        "thread.deleted",
+        "experimental_thread.events",
+        "experimental_thread.parentChanged",
+        "interaction.pending",
+        "message.queued",
+        "message.dispatched",
+        "message.cancelled",
+      ] as const)
+        bb.events.on(event, handler);
+      return () => {
+        enabled = false;
+        early.dispose();
+      };
+    },
+    subscribeEngine(wake) {
+      engineListeners.add(wake);
+      const off = embedded?.onActivity(wake);
+      return () => {
+        engineListeners.delete(wake);
+        off?.();
+      };
+    },
+    logError: (message) => bb.log.error(message),
+  }));
+  async function organizationCall(work: () => Promise<OrganizationResult>): Promise<EngineResult<OrganizationResult>> {
+    try {
+      return { ok: true, data: await work() };
+    } catch (error) {
+      return {
+        ok: false,
+        error:
+          error instanceof EngineFailure
+            ? error.failure
+            : { code: "engineError", message: "Unable to organize crew threads" },
+      };
+    }
+  }
 
   bb.rpc.register(rpcContract, {
+    auditCrewThreadCoverage: async (): Promise<EngineResult<CrewCoverage>> => {
+      try {
+        const rows = [];
+        for (let offset = 0; ; offset += 100) {
+          const page = await bb.sdk.threads.list({
+            archived: false,
+            includeHidden: false,
+            limit: 100,
+            offset,
+          });
+          rows.push(...page);
+          if (page.length < 100) break;
+          if (offset >= 100000) throw new Error("Thread inventory too large");
+        }
+        return {
+          ok: true,
+          data: await auditCrewCoverage(createHostedHistorySource(liveRuns, catalogPath), rows),
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          error:
+            error instanceof EngineFailure
+              ? error.failure
+              : { code: "engineError", message: "Unable to audit crew thread coverage" },
+        };
+      }
+    },
+    previewFinishedCrewThreads: () => organizationCall(organizer.previewCleanup),
+    cleanupFinishedCrewThreads: () => organizationCall(organizer.cleanup),
     listRuns: () => engineFetch<RunSummary[]>("/crew/runs"),
     getRun: ({ runId }) => engineFetch<RunDetail>(`/crew/runs/${encodeURIComponent(runId)}`),
-    getActivity: ({ runId }) =>
-      engineFetch<ActivityItem[]>(`/crew/runs/${encodeURIComponent(runId)}/activity`),
-    pauseRun: ({ runId }) =>
-      engineFetch(`/crew/runs/${encodeURIComponent(runId)}/pause`, { method: "POST" }),
-    resumeRun: ({ runId }) =>
-      engineFetch(`/crew/runs/${encodeURIComponent(runId)}/resume`, { method: "POST" }),
-    cancelRun: ({ runId }) =>
-      engineFetch(`/crew/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }),
+    getActivity: ({ runId }) => engineFetch<ActivityItem[]>(`/crew/runs/${encodeURIComponent(runId)}/activity`),
+    pauseRun: ({ runId }) => engineFetch(`/crew/runs/${encodeURIComponent(runId)}/pause`, { method: "POST" }),
+    resumeRun: ({ runId }) => engineFetch(`/crew/runs/${encodeURIComponent(runId)}/resume`, { method: "POST" }),
+    retryTask: ({ runId, taskId, ...body }) =>
+      engineFetch(`/crew/runs/${encodeURIComponent(runId)}/tasks/${encodeURIComponent(taskId)}/retry`, {
+        method: "POST",
+        body,
+      }),
+    cancelRun: ({ runId }) => engineFetch(`/crew/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }),
     steerRun: ({ runId, guidance }) =>
       engineFetch(`/crew/runs/${encodeURIComponent(runId)}/guidance`, {
         method: "POST",
@@ -335,12 +561,9 @@ export default async function plugin(bb: BbPluginApi) {
     listModels: () => engineFetch<{ models: string[] }>("/models"),
     upsertRole: ({ key, ...body }) =>
       engineFetch<RoleDef>(`/crew/roles/${encodeURIComponent(key)}`, { method: "PUT", body }),
-    deleteRole: ({ key }) =>
-      engineFetch(`/crew/roles/${encodeURIComponent(key)}`, { method: "DELETE" }),
+    deleteRole: ({ key }) => engineFetch(`/crew/roles/${encodeURIComponent(key)}`, { method: "DELETE" }),
     getProjectConfig: ({ repoPath }) =>
-      engineFetch<ProjectConfigView>(
-        `/crew/projects/config?repoPath=${encodeURIComponent(repoPath)}`,
-      ),
+      engineFetch<ProjectConfigView>(`/crew/projects/config?repoPath=${encodeURIComponent(repoPath)}`),
     setProjectConfig: ({ repoPath, config }) =>
       engineFetch<ProjectConfigView>("/crew/projects/config", {
         method: "PUT",
@@ -360,7 +583,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   // Feature 003: contribute the crew agent tools so spawned crew agents can
   // drive their run, and a one-liner starter.
-  registerCrewTools(bb, { baseUrl: base, token: engineToken });
+  registerCrewTools(bb, { baseUrl: base, token: engineToken, onMutation: wakeEngine });
 
   const crewUsage = [
     "Usage:",

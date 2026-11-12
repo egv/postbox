@@ -5,6 +5,10 @@ import { PostboxError } from '../../domain/errors';
 import type { FastifyInstance } from 'fastify';
 import {
   GuidanceSchema,
+  RetryTaskSchema,
+  type RetryTaskInput,
+  TerritoryUpdateSchema,
+  type TerritoryUpdateInput,
   ChangeRequestSchema,
   AmendmentSchema,
   DecisionSchema,
@@ -95,6 +99,29 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
         ...(workers ? { config: { workerConcurrency: workers } } : {}),
       });
       void reply.status(201).send({ id: run.id, state: run.state, createdAt: run.createdAt });
+    },
+  );
+
+  app.get<{ Querystring: { repoPath?: string } }>('/crew/projects/registry', (request, reply) => {
+    const caller = requireCaller(resolveAuth(services, request));
+    if (!request.query.repoPath)
+      return reply
+        .status(400)
+        .send({ code: 'INVALID_BODY', message: 'repoPath query is required' });
+    return reply.send(services.crew.registry(caller, request.query.repoPath));
+  });
+  app.get<{ Params: { id: string } }>('/crew/runs/:id/overlaps', (request, reply) => {
+    const caller = requireCaller(resolveAuth(services, request));
+    return reply.send(services.crew.overlaps(caller, request.params.id));
+  });
+  app.put<{ Params: { id: string }; Body: TerritoryUpdateInput }>(
+    '/crew/runs/:id/territory',
+    { schema: { body: TerritoryUpdateSchema } },
+    (request, reply) => {
+      const caller = requireCaller(resolveAuth(services, request));
+      return reply.send({
+        territory: services.crew.setTerritory(caller, request.params.id, request.body.territory),
+      });
     },
   );
 
@@ -243,6 +270,24 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
       .send({ id: task.id, description: task.description, attempt: task.attempt });
   });
 
+  app.post<{ Params: { id: string; taskId: string }; Body: RetryTaskInput }>(
+    '/crew/runs/:id/tasks/:taskId/retry',
+    { schema: { body: RetryTaskSchema }, preValidation: strictBody(RetryTaskSchema) },
+    async (request, reply) => {
+      const caller = requireCaller(resolveAuth(services, request));
+      return reply.send(
+        await services.crew.retryTask(
+          caller,
+          request.params.id,
+          request.params.taskId,
+          request.body.guidance,
+          request.body.description,
+          { key: request.body.key, expectedRevision: request.body.expectedRevision },
+        ),
+      );
+    },
+  );
+
   app.post<{ Params: { id: string; taskId: string }; Body: OutcomeInput }>(
     '/crew/runs/:id/tasks/:taskId/outcome',
     { schema: { body: OutcomeSchema }, preValidation: strictBody(OutcomeSchema) },
@@ -255,6 +300,7 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
         request.body.outcome,
         request.body.blocker,
         request.body.note,
+        request.body.expectedAttempt,
       );
       void reply.status(200).send({ ok: true });
     },
@@ -300,7 +346,7 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
 
   app.post<{ Params: { id: string; taskId: string }; Body: ReviewSubmissionInput }>(
     '/crew/runs/:id/tasks/:taskId/reviews',
-    { schema: { body: ReviewSubmissionSchema } },
+    { schema: { body: ReviewSubmissionSchema }, preValidation: strictBody(ReviewSubmissionSchema) },
     async (request, reply) => {
       const caller = requireCaller(resolveAuth(services, request));
       const task = await services.crew.submitReview(
@@ -309,6 +355,7 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
         request.params.taskId,
         request.body.decision,
         request.body.feedback,
+        request.body.expectedAttempt,
       );
       void reply.status(200).send({ id: task.id, state: task.state, attempt: task.attempt });
     },

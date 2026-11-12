@@ -1,0 +1,305 @@
+import { afterEach, expect, it } from 'vitest';
+import { makeHarness, type TestHarness } from '../helpers';
+import { DEFAULT_TENANT } from '../../src/domain/types';
+
+let h: TestHarness;
+afterEach(async () => {
+  await h?.app.close();
+});
+it('notifies after member linkage and task claims without propagating listener failures', async () => {
+  h = await makeHarness();
+  const crew = h.services.crew as unknown as { onActivity: (fn: () => void) => () => void };
+  let events = 0;
+  const off = crew.onActivity(() => {
+    events++;
+    throw new Error('observer failure');
+  });
+  const run = await h.services.crew.start(
+    { tenantId: DEFAULT_TENANT, actorId: 'operator' },
+    {
+      brief: 'task',
+      workingContext: { repoPath: '/tmp/s', isolation: 'shared' },
+      config: { workerConcurrency: 1, reviewIterationCap: 3 },
+    },
+  );
+  expect(h.services.store.listCrewMembers(run.id).some((m) => m.bbThreadId)).toBe(true);
+  expect(events).toBeGreaterThan(0);
+  const before = events;
+  off();
+  const planner = h.services.store.listCrewMembers(run.id).find((m) => m.role === 'planner')!;
+  await h.services.crew.submitPlan({ tenantId: DEFAULT_TENANT, actorId: planner.id }, run.id, [
+    { id: 'one', description: 'First task', dependsOn: [] },
+  ]);
+  expect(events).toBe(before);
+});
+
+it('recovers early linkage and archives only after native idle', async () => {
+  const testingPath =
+    '../../bb-plugin-postbox/node_modules/@get-bb/plugin-sdk/dist/testing/index.js';
+  const { createFakePluginHost, makeThreadResponse } = (await import(
+    testingPath
+  )) as typeof import('../../bb-plugin-postbox/node_modules/@get-bb/plugin-sdk/bundled-types/bb-plugin-sdk-testing');
+  const { default: plugin } = await import('../../bb-plugin-postbox/server');
+  const { vi } = await import('vitest');
+  const thread = makeThreadResponse({
+    id: 'member',
+    title: 'postbox worker run',
+    visibility: 'visible',
+    environmentId: 'env',
+    status: 'active',
+    runtime: { displayStatus: 'active' } as never,
+  });
+  const run = {
+    id: 'run',
+    title: 'Crew',
+    state: 'executing',
+    members: [{ id: 'm', role: 'worker', bbThreadId: null as string | null }],
+    tasks: [] as Array<{ id: string; description: string; state: string; claimedBy: string }>,
+  };
+  let archives = 0;
+  let meta: Record<string, unknown> = {};
+  const fake = createFakePluginHost({
+    settings: { engineBaseUrl: 'http://engine' },
+    sdk: {
+      threads: {
+        get: async () => thread,
+        getPluginMetadata: async () => meta,
+        updatePluginMetadata: async (args: { set?: Record<string, unknown> }) => {
+          meta = { ...meta, ...args.set };
+          return meta;
+        },
+        update: async (args: { title?: string | null; parentThreadId?: string | null }) => {
+          Object.assign(thread, args);
+          return thread;
+        },
+        list: async (args?: { threadIds?: readonly string[]; archived?: boolean }) =>
+          args?.archived
+            ? []
+            : [
+                {
+                  ...thread,
+                  activity: {
+                    activeBackgroundAgentCount: 0,
+                    activeBackgroundCommandCount: 0,
+                    activePlanModeCount: 0,
+                    activeWorkflowCount: 0,
+                  },
+                  hasPendingInteraction: false,
+                  queuedWork: 'none',
+                },
+              ],
+        queuedMessages: { list: async () => [] },
+        interactions: { list: async () => [] },
+        experimental_listDescendants: async () => ({
+          threads: [{ threadId: 'member', descendantIds: [] }],
+        }),
+        experimental_listCascade: async () => ({
+          threads: [{ threadId: 'member', cascadeThreadIds: [] }],
+        }),
+        archive: async () => {
+          archives++;
+          thread.archivedAt = 1;
+          return { ok: true, archivedThreadIds: ['member'] };
+        },
+      },
+      environments: { get: async () => ({ managed: false, workspaceProvisionType: 'unmanaged' }) },
+    },
+  });
+  let failure = false;
+  vi.stubGlobal(
+    'fetch',
+    async (url: string) =>
+      new Response(
+        JSON.stringify(
+          url.includes('/crew/members/by-thread/')
+            ? { id: 'm', role: 'worker', crewRunId: 'run', state: 'active' }
+            : url.endsWith('/tasks/claim')
+              ? { id: 'task' }
+              : url.endsWith('/crew/runs')
+                ? [run]
+                : run,
+        ),
+        {
+          status: failure ? 401 : 200,
+          headers: { 'content-type': 'application/json' },
+        },
+      ),
+  );
+  try {
+    await plugin(fake.bb);
+    await fake.harness.callRpc('previewFinishedCrewThreads', null);
+    vi.useFakeTimers();
+    await fake.harness.emitThreadEvent('thread.created', { thread });
+    await fake.harness.callRpc('previewFinishedCrewThreads', null);
+    expect(thread.title).toBe('postbox worker run');
+    run.members[0]!.bbThreadId = 'member';
+    await vi.advanceTimersByTimeAsync(250);
+    await fake.harness.callRpc('previewFinishedCrewThreads', null);
+    expect(thread.title).toContain('Crew');
+    expect(thread.visibility).toBe('hidden');
+    expect((await fake.bb.sdk.threads.get({ threadId: 'member' })).id).toBe('member');
+    expect(
+      await fake.harness.callAgentTool('crew_claim_task', {}, { threadId: 'member' }),
+    ).toContain('task');
+    await fake.harness.setSettings({ hideCrewThreads: false });
+    await fake.harness.callRpc('previewFinishedCrewThreads', null);
+    expect(thread.visibility).toBe('visible');
+    thread.title = 'Manual title';
+    await fake.harness.setSettings({ hideCrewThreads: true });
+    await fake.harness.callRpc('previewFinishedCrewThreads', null);
+    expect(thread.visibility).toBe('hidden');
+    expect(thread.title).toBe('Manual title');
+    thread.visibility = 'visible';
+    const beforePreview = fake.harness.sdk.callsTo('threads.update').length;
+    await fake.harness.callRpc('previewFinishedCrewThreads', null);
+    expect(thread.visibility).toBe('visible');
+    expect(fake.harness.sdk.callsTo('threads.update')).toHaveLength(beforePreview);
+    await fake.harness.emitThreadEvent('thread.active', { thread });
+    await fake.harness.callRpc('previewFinishedCrewThreads', null);
+    expect(thread.visibility).toBe('hidden');
+    vi.useRealTimers();
+    run.tasks.push({ id: 't', description: 'Fix #42', state: 'claimed', claimedBy: 'm' });
+    await fake.harness.emitThreadEvent('experimental_thread.events', { thread, sequence: 1 });
+    await fake.harness.callRpc('previewFinishedCrewThreads', null);
+    expect(thread.title).toBe('Manual title');
+    const writes = fake.harness.sdk.callsTo('threads.updatePluginMetadata').length;
+    const preview = await fake.harness.callRpc('previewFinishedCrewThreads', null);
+    expect(preview).toMatchObject({ ok: true, data: { archived: 0 } });
+    expect(fake.harness.sdk.callsTo('threads.updatePluginMetadata')).toHaveLength(writes);
+    await expect(fake.harness.callRpc('cleanupFinishedCrewThreads', {})).rejects.toThrow();
+    failure = true;
+    expect(await fake.harness.callRpc('cleanupFinishedCrewThreads', null)).toMatchObject({
+      ok: false,
+      error: { code: 'unauthorized' },
+    });
+    failure = false;
+    run.state = 'done';
+    await fake.harness.emitThreadEvent('thread.active', { thread });
+    await fake.harness.callRpc('previewFinishedCrewThreads', null);
+    expect(archives).toBe(0);
+    thread.status = 'idle';
+    thread.runtime.displayStatus = 'idle';
+    await fake.harness.emitThreadEvent('thread.idle', { thread, lastAssistantText: null });
+    await fake.harness.callRpc('previewFinishedCrewThreads', null);
+    expect(archives).toBe(1);
+  } finally {
+    await fake.harness.dispose();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('includes an explicitly imported historical member in the existing preview RPC', async () => {
+  const { writeFile, rm } = await import('node:fs/promises');
+  const { resolve } = await import('node:path');
+  const { vi } = await import('vitest');
+  const testingPath =
+    '../../bb-plugin-postbox/node_modules/@get-bb/plugin-sdk/dist/testing/index.js';
+  const { createFakePluginHost, makeThreadResponse } = (await import(
+    testingPath
+  )) as typeof import('../../bb-plugin-postbox/node_modules/@get-bb/plugin-sdk/bundled-types/bb-plugin-sdk-testing');
+  const { default: plugin } = await import('../../bb-plugin-postbox/server');
+  const path = resolve('tests/integration/crew-history.json');
+  const thread = makeThreadResponse({
+    id: 'legacy',
+    title: 'postbox worker old',
+    pinnedAt: 1,
+    environmentId: 'env',
+    status: 'idle',
+    runtime: { displayStatus: 'idle' } as never,
+  });
+  const fake = createFakePluginHost({
+    settings: { engineBaseUrl: 'http://engine' },
+    sdk: {
+      threads: {
+        get: async () => thread,
+        getPluginMetadata: async () => ({}),
+        updatePluginMetadata: async () => ({}),
+        list: async () => [
+          {
+            ...thread,
+            activity: {
+              activeBackgroundAgentCount: 0,
+              activeBackgroundCommandCount: 0,
+              activePlanModeCount: 0,
+              activeWorkflowCount: 0,
+            },
+            hasPendingInteraction: false,
+            queuedWork: 'none',
+          },
+          { ...thread, id: 'unknown', title: 'postbox worker mystery' },
+        ],
+        experimental_listDescendants: async () => ({
+          threads: [{ threadId: 'legacy', descendantIds: [] }],
+        }),
+        experimental_listCascade: async () => ({
+          threads: [{ threadId: 'legacy', cascadeThreadIds: [] }],
+        }),
+      },
+    },
+  });
+  vi.spyOn(fake.bb.storage, 'database').mockReturnValue({
+    name: resolve('tests/integration/data.db'),
+  } as never);
+  vi.stubGlobal(
+    'fetch',
+    async () =>
+      new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } }),
+  );
+  await writeFile(
+    path,
+    JSON.stringify({
+      version: 1,
+      source: {
+        databasePath: '/old/postbox.db',
+        sha256: 'a'.repeat(64),
+        capturedAt: '2026-01-01T00:00:00Z',
+      },
+      runs: [
+        {
+          id: 'old',
+          title: 'Old crew',
+          state: 'done',
+          createdAt: '2026-01-01T00:00:00Z',
+          summary: null,
+          members: [
+            {
+              id: 'm',
+              role: 'worker',
+              state: 'finished',
+              bbThreadId: 'legacy',
+              currentActivity: null,
+            },
+          ],
+          tasks: [],
+        },
+      ],
+    }),
+  );
+  try {
+    await plugin(fake.bb);
+    const response = await fake.harness.callRpc('previewFinishedCrewThreads', null);
+    expect(response).toMatchObject({
+      ok: true,
+      data: { examined: 1, skipped: 1, entries: [{ threadId: 'legacy', reason: 'Pinned' }] },
+    });
+    expect(await fake.harness.callRpc('auditCrewThreadCoverage', null)).toMatchObject({
+      ok: true,
+      data: { candidates: 2, matched: 1, unmatched: 1, entries: [{ id: 'unknown' }] },
+    });
+    await writeFile(path, 'invalid');
+    expect(await fake.harness.callRpc('previewFinishedCrewThreads', null)).toMatchObject({
+      ok: false,
+      error: { code: 'engineError' },
+    });
+    await rm(path);
+    expect(await fake.harness.callRpc('previewFinishedCrewThreads', null)).toMatchObject({
+      ok: true,
+      data: { examined: 0 },
+    });
+  } finally {
+    await fake.harness.dispose();
+    vi.unstubAllGlobals();
+    await rm(path, { force: true });
+  }
+});

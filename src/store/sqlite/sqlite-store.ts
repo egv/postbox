@@ -1,3 +1,4 @@
+import { TransactionEffects } from '../transaction-effects';
 import Database from 'better-sqlite3';
 import type { Database as DB } from 'better-sqlite3';
 import type {
@@ -139,6 +140,8 @@ interface CrewRunRow {
   config: string;
   state: string;
   summary: string | null;
+  territory: string;
+  territory_updated: number;
   created_at: string;
   updated_at: string;
 }
@@ -148,6 +151,8 @@ function toCrewRun(r: CrewRunRow): CrewRun {
     id: r.id,
     tenantId: r.tenant_id,
     brief: r.brief,
+    territory: JSON.parse(r.territory) as string[],
+    territoryUpdated: r.territory_updated !== 0,
     workingContext: JSON.parse(r.working_context) as CrewRun['workingContext'],
     config: JSON.parse(r.config) as CrewRun['config'],
     state: r.state as CrewRun['state'],
@@ -327,7 +332,36 @@ export class SqliteStore implements Store {
    * added to an existing table (e.g. task.role in feature 006) must be applied
    * here or pre-existing databases error with "no such column".
    */
+  private readonly effects = new TransactionEffects();
+
+  transaction<T>(operation: () => T & (T extends PromiseLike<unknown> ? never : unknown)): T {
+    assertCrewMutationAllowed();
+    assertSynchronousCrewCallback(operation);
+    this.effects.begin();
+    let result: T;
+    try {
+      result = this.db.transaction(() => runSynchronousCrewCallback(operation)).immediate();
+    } catch (error) {
+      this.effects.rollback();
+      throw error;
+    }
+    this.effects.commit();
+    return result;
+  }
+
+  afterCommit(callback: () => void): void {
+    assertCrewMutationAllowed();
+    this.effects.afterCommit(callback);
+  }
+
   private migrate(): void {
+    const runColumns = (
+      this.db.prepare('PRAGMA table_info(crew_run)').all() as Array<{ name: string }>
+    ).map((column) => column.name);
+    if (!runColumns.includes('territory'))
+      this.db.exec("ALTER TABLE crew_run ADD COLUMN territory TEXT NOT NULL DEFAULT '[]'");
+    if (!runColumns.includes('territory_updated'))
+      this.db.exec('ALTER TABLE crew_run ADD COLUMN territory_updated INTEGER NOT NULL DEFAULT 0');
     const taskColumns = (
       this.db.prepare('PRAGMA table_info(task)').all() as Array<{ name: string }>
     ).map((c) => c.name);
@@ -716,8 +750,8 @@ export class SqliteStore implements Store {
     assertCrewMutationAllowed();
     this.db
       .prepare(
-        `INSERT INTO crew_run (id, tenant_id, brief, working_context, config, state, summary, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO crew_run (id, tenant_id, brief, working_context, config, state, summary, territory, territory_updated, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         run.id,
@@ -727,6 +761,8 @@ export class SqliteStore implements Store {
         JSON.stringify(run.config),
         run.state,
         run.summary === null ? null : JSON.stringify(run.summary),
+        JSON.stringify(run.territory ?? []),
+        run.territoryUpdated ? 1 : 0,
         run.createdAt,
         run.updatedAt,
       );
@@ -741,7 +777,7 @@ export class SqliteStore implements Store {
     assertCrewMutationAllowed();
     this.db
       .prepare(
-        `UPDATE crew_run SET brief = ?, working_context = ?, config = ?, state = ?, summary = ?, updated_at = ? WHERE id = ?`,
+        `UPDATE crew_run SET brief = ?, working_context = ?, config = ?, state = ?, summary = ?, territory = ?, territory_updated = ?, updated_at = ? WHERE id = ?`,
       )
       .run(
         run.brief,
@@ -749,6 +785,8 @@ export class SqliteStore implements Store {
         JSON.stringify(run.config),
         run.state,
         run.summary === null ? null : JSON.stringify(run.summary),
+        JSON.stringify(run.territory ?? []),
+        run.territoryUpdated ? 1 : 0,
         run.updatedAt,
         run.id,
       );
@@ -820,13 +858,12 @@ export class SqliteStore implements Store {
     operation: () => T & (T extends PromiseLike<unknown> ? never : unknown),
   ): T {
     assertSynchronousCrewCallback(operation);
-    const transaction = this.db.transaction(() => {
+    return this.transaction(() => {
       const revision = this.getCrewRevision(tenantId, runId);
       if (expectedRevision !== null && expectedRevision !== revision)
         throw new PostboxError('CONFLICT', 'stale crew revision');
       return runSynchronousCrewCallback(operation);
     });
-    return transaction.immediate();
   }
 
   getCrewRecord(

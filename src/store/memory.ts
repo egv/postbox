@@ -28,6 +28,7 @@ import {
   type InboxEntry,
   type Store,
 } from './store';
+import { TransactionEffects } from './transaction-effects';
 import { BUILTIN_ROLE_PRESETS } from '../services/role-presets';
 
 /** In-memory Store for fast tests. Not durable. */
@@ -57,6 +58,66 @@ export class MemoryStore implements Store {
     for (const def of BUILTIN_ROLE_PRESETS) {
       this.roleDefinitions.set(this.roleKey(DEFAULT_TENANT, '', def.key), { ...def });
     }
+  }
+
+  private readonly effects = new TransactionEffects();
+
+  transaction<T>(operation: () => T & (T extends PromiseLike<unknown> ? never : unknown)): T {
+    assertCrewMutationAllowed();
+    assertSynchronousCrewCallback(operation);
+    const snapshot = structuredClone({
+      tenants: this.tenants,
+      actors: this.actors,
+      credentials: this.credentials,
+      messages: this.messages,
+      deliveries: this.deliveries,
+      presences: this.presences,
+      reservations: this.reservations,
+      crewRuns: this.crewRuns,
+      crewMembers: this.crewMembers,
+      tasks: this.tasks,
+      crewRevisions: this.crewRevisions,
+      crewRecords: this.crewRecords,
+      reviews: this.reviews,
+      crewActivity: this.crewActivity,
+      topics: this.topics,
+      subscriptions: this.subscriptions,
+      roleDefinitions: this.roleDefinitions,
+      projects: this.projects,
+    });
+    this.effects.begin();
+    let result: T;
+    try {
+      result = runSynchronousCrewCallback(operation);
+    } catch (error) {
+      this.tenants = snapshot.tenants;
+      this.actors = snapshot.actors;
+      this.credentials = snapshot.credentials;
+      this.messages = snapshot.messages;
+      this.deliveries = snapshot.deliveries;
+      this.presences = snapshot.presences;
+      this.reservations = snapshot.reservations;
+      this.crewRuns = snapshot.crewRuns;
+      this.crewMembers = snapshot.crewMembers;
+      this.tasks = snapshot.tasks;
+      this.crewRevisions = snapshot.crewRevisions;
+      this.crewRecords = snapshot.crewRecords;
+      this.reviews = snapshot.reviews;
+      this.crewActivity = snapshot.crewActivity;
+      this.topics = snapshot.topics;
+      this.subscriptions = snapshot.subscriptions;
+      this.roleDefinitions = snapshot.roleDefinitions;
+      this.projects = snapshot.projects;
+      this.effects.rollback();
+      throw error;
+    }
+    this.effects.commit();
+    return result;
+  }
+
+  afterCommit(callback: () => void): void {
+    assertCrewMutationAllowed();
+    this.effects.afterCommit(callback);
   }
 
   // Composite map key: tenant + project scope ('' = global) + role key. Tenant
@@ -309,34 +370,12 @@ export class MemoryStore implements Store {
     operation: () => T & (T extends PromiseLike<unknown> ? never : unknown),
   ): T {
     assertSynchronousCrewCallback(operation);
-    const revision = this.getCrewRevision(tenantId, runId);
-    if (expectedRevision !== null && expectedRevision !== revision)
-      throw new PostboxError('CONFLICT', 'stale crew revision');
-    const snapshot = structuredClone({
-      actors: this.actors,
-      crewRuns: this.crewRuns,
-      crewMembers: this.crewMembers,
-      tasks: this.tasks,
-      reviews: this.reviews,
-      crewActivity: this.crewActivity,
-      reservations: this.reservations,
-      crewRevisions: this.crewRevisions,
-      crewRecords: this.crewRecords,
-    });
-    try {
+    return this.transaction(() => {
+      const revision = this.getCrewRevision(tenantId, runId);
+      if (expectedRevision !== null && expectedRevision !== revision)
+        throw new PostboxError('CONFLICT', 'stale crew revision');
       return runSynchronousCrewCallback(operation);
-    } catch (error) {
-      this.actors = snapshot.actors;
-      this.crewRuns = snapshot.crewRuns;
-      this.crewMembers = snapshot.crewMembers;
-      this.tasks = snapshot.tasks;
-      this.reviews = snapshot.reviews;
-      this.crewActivity = snapshot.crewActivity;
-      this.reservations = snapshot.reservations;
-      this.crewRevisions = snapshot.crewRevisions;
-      this.crewRecords = snapshot.crewRecords;
-      throw error;
-    }
+    });
   }
 
   getCrewRecord(

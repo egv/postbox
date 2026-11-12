@@ -1,3 +1,8 @@
+import { openCrewMember } from "./member-navigation";
+import { createIdentityRegistry } from "./member-model";
+import { readMemberRuntime, type RuntimeObservation } from "./member-runtime";
+import { MemberOverview } from "./member-overview";
+import { createPollController, taskReviewLabel } from "./member-poll";
 // bb-plugin-postbox — frontend entry (the Postbox sidebar panel).
 //
 // Renders natively in bb desktop/web/mobile. Talks ONLY to the plugin server
@@ -6,7 +11,7 @@
 // kept current by periodic polling (≤5s).
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode, TextareaHTMLAttributes } from "react";
-import { definePluginApp, useRpc, useBbNavigate } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, useRpc, useBbNavigate, useSdk } from "@get-bb/plugin-sdk/app";
 import type {
   ActivityItem,
   CrewFileConfig,
@@ -23,6 +28,8 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
+import { RecoveryForm } from "./recovery-form";
+import { CleanupAction } from "./cleanup-action";
 import { CoordinationPanel, TaskStateLabel } from "./coordination";
 
 type Rpc = ReturnType<typeof useRpc<typeof rpcContract>>;
@@ -43,27 +50,28 @@ function usePoll<T>(
   loadRef.current = load;
   useEffect(() => {
     if (!active) return undefined;
-    let stop = false;
-    const tick = async () => {
-      const res = (await loadRef.current()) as EngineResult<T>;
-      if (stop) return;
-      if (res.ok) {
-        setData(res.data);
-        setStatus("ok");
-      } else {
-        setStatus(
-          res.error.code === "unreachable"
-            ? "unreachable"
-            : res.error.code === "unauthorized"
-              ? "unauthorized"
-              : "error",
-        );
-      }
-    };
-    void tick();
-    const timer = setInterval(() => void tick(), POLL_MS);
+    const poll = createPollController(
+      async () => (await loadRef.current()) as EngineResult<T>,
+      (res) => {
+        if (res.ok) {
+          setData(res.data);
+          setStatus("ok");
+        } else {
+          setStatus(
+            res.error.code === "unreachable"
+              ? "unreachable"
+              : res.error.code === "unauthorized"
+                ? "unauthorized"
+                : "error",
+          );
+        }
+      },
+      () => setStatus("error"),
+    );
+    void poll.tick();
+    const timer = setInterval(() => void poll.tick(), POLL_MS);
     return () => {
-      stop = true;
+      poll.stop();
       clearInterval(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -105,11 +113,10 @@ function StateChip({ state }: { state: string }) {
         state === "failed" && "bg-destructive/15 text-destructive",
         state === "stopped" && "bg-muted text-muted-foreground",
         state === "paused" && "bg-amber-500/15 text-amber-600",
-        (state === "executing" || state === "reviewing" || state === "planning") &&
-          "bg-blue-500/15 text-blue-600",
+        (state === "executing" || state === "reviewing" || state === "planning") && "bg-blue-500/15 text-blue-600",
       )}
     >
-      {state}
+      {state === "needs_human" ? "needs help" : state}
     </span>
   );
 }
@@ -126,22 +133,13 @@ function StatusDot({ state }: { state: string }) {
           : state === "stopped"
             ? "bg-muted-foreground"
             : "bg-blue-500"; // executing / planning / reviewing
-  return (
-    <span
-      role="img"
-      aria-label={state}
-      title={state}
-      className={cn("size-2.5 shrink-0 rounded-full", color)}
-    />
-  );
+  return <span role="img" aria-label={state} title={state} className={cn("size-2.5 shrink-0 rounded-full", color)} />;
 }
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
     <div>
-      <h3 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-        {title}
-      </h3>
+      <h3 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">{title}</h3>
       {children}
     </div>
   );
@@ -181,11 +179,8 @@ function RunRow({ run, onOpen }: { run: RunSummary; onOpen: (id: string) => void
 function RunList({ rpc, onOpen }: { rpc: Rpc; onOpen: (id: string) => void }) {
   const { data, status } = usePoll<RunSummary[]>(() => rpc.call("listRuns", null), []);
   if (status !== "ok" && !data)
-    return status === "loading" ? (
-      <Empty>Loading crew runs…</Empty>
-    ) : (
-      <StatusNote status={status} />
-    );
+    return status === "loading" ? <Empty>Loading crew runs…</Empty> : <StatusNote status={status} />;
+  if (status !== "ok" && data) return <StatusNote status={status} />;
   if (!data || data.length === 0) return <Empty>No crew runs yet.</Empty>;
   return (
     <div className="space-y-4">
@@ -280,9 +275,7 @@ function Composer({
         </Button>
       </form>
       {terminal ? (
-        <p className="px-1 text-xs text-muted-foreground">
-          This run has ended; you can no longer steer the crew.
-        </p>
+        <p className="px-1 text-xs text-muted-foreground">This run has ended; you can no longer steer the crew.</p>
       ) : null}
     </div>
   );
@@ -316,15 +309,17 @@ function ChatBubble({
   event,
   threadId,
   onOpenThread,
+  label,
 }: {
   event: ActivityItem;
   threadId: string | null;
   onOpenThread: (threadId: string) => void;
+  label: string;
 }) {
   const [open, setOpen] = useState(false);
   const meta = roleMeta(event.role);
   const mine = event.role === "operator";
-  const system = event.role === "system" || event.role === null;
+  const system = event.role === "system" || (event.role === null && event.actorId === null);
   const clickable = threadId !== null;
 
   if (system) {
@@ -356,7 +351,7 @@ function ChatBubble({
             className={cn("font-medium", clickable && "text-foreground hover:underline")}
             title={clickable ? "Open this agent's bb thread" : undefined}
           >
-            {meta.label}
+            {label}
           </button>
           <span>{shortTime(event.createdAt)}</span>
         </div>
@@ -370,9 +365,7 @@ function ChatBubble({
           )}
         >
           <span className="break-words">{event.summary}</span>
-          {event.detail ? (
-            <span className="ml-1 text-xs text-muted-foreground">{open ? "▲" : "▼"}</span>
-          ) : null}
+          {event.detail ? <span className="ml-1 text-xs text-muted-foreground">{open ? "▲" : "▼"}</span> : null}
           {open && event.detail ? (
             <pre className="mt-1.5 max-w-full overflow-x-auto whitespace-pre-wrap border-t border-border/50 pt-1.5 text-xs text-muted-foreground">
               {event.detail}
@@ -386,61 +379,79 @@ function ChatBubble({
 
 /** The conversation view — the run as a readable group chat. */
 function Conversation({
-  rpc,
-  runId,
-  active,
+  data,
+  hidden = false,
+  status,
+  identities,
   threadFor,
   onOpenThread,
 }: {
-  rpc: Rpc;
-  runId: string;
-  active: boolean;
+  data: ActivityItem[] | null;
+  hidden?: boolean;
+  status: PollStatus;
+  identities: ReturnType<typeof createIdentityRegistry>;
   threadFor: (actorId: string | null) => string | null;
   onOpenThread: (threadId: string) => void;
 }) {
-  const { data, status } = usePoll<ActivityItem[]>(
-    () => rpc.call("getActivity", { runId }),
-    [runId],
-    active,
-  );
-  const endRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    endRef.current?.scrollIntoView({ block: "nearest" });
-  }, [data?.length]);
+    const scroller = scrollRef.current;
+    if (scroller && !hidden) scroller.scrollTop = scroller.scrollHeight;
+  }, [data?.length, hidden]);
 
-  if (status !== "ok" && !data)
-    return status === "loading" ? (
-      <Empty>Loading conversation…</Empty>
-    ) : (
-      <StatusNote status={status} />
-    );
-  if (!data || data.length === 0)
-    return <Empty>No activity yet — the crew is getting started.</Empty>;
   return (
-    <div className="space-y-2.5 rounded-lg border border-border bg-muted/20 p-3">
+    <div ref={scrollRef} aria-label="Crew activity" hidden={hidden} className={hidden ? "hidden" : "min-h-0 flex-1 overflow-y-auto"}>
+    {status !== "ok" && !data ? (status === "loading" ? <Empty>Loading conversation…</Empty> : <StatusNote status={status} />) : !data || data.length === 0 ? (status === "ok" ? <Empty>No activity yet — the crew is getting started.</Empty> : <StatusNote status={status} />) : <div className="space-y-2.5 rounded-lg border border-border bg-muted/20 p-3">
+      {status !== "ok" && <p role="status" className="text-xs text-amber-600">Activity refresh failed; showing previous history.</p>}
       {data.map((e) => (
         <ChatBubble
           key={e.id}
           event={e}
+          label={e.role === "operator" ? "You" : identities.actorLabel(e.actorId, e.role)}
           threadId={threadFor(e.actorId)}
           onOpenThread={onOpenThread}
         />
       ))}
-      <div ref={endRef} />
+    </div>}
     </div>
   );
 }
 
-function RunDetailView({ rpc, runId, onBack }: { rpc: Rpc; runId: string; onBack: () => void }) {
+export function RunDetailView({ rpc, runId, onBack }: { rpc: Rpc; runId: string; onBack: () => void }) {
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [showDetails, setShowDetails] = useState(false);
-  const [revision, setRevision] = useState(0);
+  const [refreshKey, setRefreshKey] = useState(0);
   const nav = useBbNavigate();
-  const { data, status } = usePoll<RunDetail>(
-    () => rpc.call("getRun", { runId }),
-    [runId, revision],
+  const sdk = useSdk();
+  const identities = useRef(createIdentityRegistry()).current;
+  const [runtime, setRuntime] = useState<ReadonlyMap<string, RuntimeObservation>>(new Map());
+  const { data, status } = usePoll<RunDetail>(() => rpc.call("getRun", { runId }), [runId, refreshKey]);
+
+  const { data: events, status: activityStatus } = usePoll<ActivityItem[]>(
+    () => rpc.call("getActivity", { runId }),
+    [runId, refreshKey],
+    !!data,
   );
+  identities.update(data?.members ?? [], events ?? []);
+  const threadIdsKey = JSON.stringify(
+    [...new Set((data?.members ?? []).flatMap((m) => (m.bbThreadId ? [m.bbThreadId] : [])))].sort(),
+  );
+  useEffect(() => {
+    const ids = JSON.parse(threadIdsKey) as string[];
+    setRuntime(new Map());
+    const poll = createPollController(
+      () => readMemberRuntime(sdk.threads, ids),
+      setRuntime,
+      () => setRuntime(new Map()),
+    );
+    void poll.tick();
+    const timer = setInterval(() => void poll.tick(), POLL_MS);
+    return () => {
+      poll.stop();
+      clearInterval(timer);
+    };
+  }, [sdk.threads, threadIdsKey, runId]);
 
   // Resolve an activity author (actor id) to its bb thread, so chat entries and
   // member rows can open the agent's actual thread in bb.
@@ -449,10 +460,7 @@ function RunDetailView({ rpc, runId, onBack }: { rpc: Rpc; runId: string; onBack
       (actorId && data?.members.find((m) => m.id === actorId)?.bbThreadId) || null,
     [data],
   );
-  const openThread = useCallback(
-    (threadId: string) => nav.toThread(threadId, { split: true }),
-    [nav],
-  );
+  const openThread = useCallback((threadId: string) => openCrewMember(nav, threadId), [nav]);
 
   const act = useCallback(async (fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -524,8 +532,19 @@ function RunDetailView({ rpc, runId, onBack }: { rpc: Rpc; runId: string; onBack
         )
       ) : data ? (
         <>
-          <div className="min-h-0 flex-1 overflow-y-auto">
+          <MemberOverview
+            runStale={status !== "ok" && status !== "loading"}
+            members={data.members}
+            tasks={data.tasks}
+            events={events}
+            activityStatus={activityStatus === "ok" ? "ok" : activityStatus === "loading" ? "loading" : "error"}
+            identities={identities}
+            runtime={runtime}
+            nav={nav}
+          />
+          <div className="flex min-h-0 flex-1 flex-col gap-2">
             <CoordinationPanel
+              compact
               key={runId}
               detail={data}
               onRequest={(body) =>
@@ -534,71 +553,50 @@ function RunDetailView({ rpc, runId, onBack }: { rpc: Rpc; runId: string; onBack
               onDecision={(body) =>
                 rpc.call("decideChange", { runId, ...body }) as Promise<EngineResult<unknown>>
               }
-              onChanged={() => setRevision((value) => value + 1)}
+              onChanged={() => setRefreshKey((value) => value + 1)}
             />
             <Conversation
-              rpc={rpc}
-              runId={runId}
-              active={!!data}
+              hidden={showDetails}
+              data={events}
+              status={activityStatus}
+              identities={identities}
               threadFor={threadFor}
               onOpenThread={openThread}
             />
-          </div>
-
-          {showDetails ? (
-            <div className="max-h-64 shrink-0 space-y-3 overflow-y-auto rounded-lg border border-border bg-muted/20 p-3">
+            <div aria-label="Run details" hidden={!showDetails} className={showDetails ? "min-h-0 flex-1 space-y-3 overflow-y-auto rounded-lg border border-border bg-muted/20 p-3" : "hidden"}>
               <Section title="Tasks">
                 {data.tasks.length === 0 ? (
                   <Empty>No tasks yet (planner working).</Empty>
                 ) : (
                   <ul className="divide-y divide-border rounded-lg border border-border bg-card">
                     {data.tasks.map((t) => (
-                      <li key={t.id} className="flex items-center gap-3 px-3 py-2 text-sm">
-                        <TaskStateLabel task={t} detail={data} />
-                        <span className="min-w-0 flex-1 truncate">{t.description || t.id}</span>
-                        {t.attempt > 0 ? (
-                          <span className="text-xs text-muted-foreground">a{t.attempt}</span>
+                      <li key={t.id}>
+                        <div className="flex items-center gap-3 px-3 py-2 text-sm">
+                          <TaskStateLabel task={t} detail={data} />
+                          <span className="min-w-0 flex-1 truncate">{t.description || t.id}</span>
+                          {t.claimedBy ? (
+                            <span className="text-xs text-muted-foreground">
+                              {identities.actorLabel(t.claimedBy, null)}
+                            </span>
+                          ) : null}
+                          {t.state === "completed" && t.awaitingReview !== true && t.accepted === undefined && taskReviewLabel(t) ? (
+                            <span className="text-xs text-muted-foreground">{taskReviewLabel(t)}</span>
+                          ) : null}
+                          {t.attempt > 0 ? <span className="text-xs text-muted-foreground">a{t.attempt}</span> : null}
+                        </div>
+                        {t.state === "needs_human" && (data.state === "paused" || data.state === "executing") ? (
+                          <RecoveryForm
+                            runId={runId}
+                            taskId={t.id}
+                            revision={data.revision ?? 0}
+                            retry={(input) => rpc.call("retryTask", input)}
+                            refresh={() => setRefreshKey((value) => value + 1)}
+                          />
                         ) : null}
                       </li>
                     ))}
                   </ul>
                 )}
-              </Section>
-
-              <Section title="Members">
-                <ul className="divide-y divide-border rounded-lg border border-border bg-card">
-                  {data.members.map((m) => {
-                    const canOpen = !!m.bbThreadId;
-                    return (
-                      <li key={m.id}>
-                        <button
-                          type="button"
-                          disabled={!canOpen}
-                          onClick={() => m.bbThreadId && openThread(m.bbThreadId)}
-                          className={cn(
-                            "flex w-full items-center gap-3 px-3 py-2 text-left text-sm",
-                            canOpen && "hover:bg-muted/50",
-                          )}
-                          title={canOpen ? "Open this agent's bb thread" : undefined}
-                        >
-                          <span className="w-16 text-xs font-medium text-muted-foreground">
-                            {m.role}
-                          </span>
-                          <span className="min-w-0 flex-1 truncate">
-                            {m.currentActivity ?? m.state}
-                          </span>
-                          {canOpen ? (
-                            <span className="flex items-center gap-1 text-xs text-blue-600">
-                              Open <Icon name="ChevronRight" className="size-4" />
-                            </span>
-                          ) : (
-                            <span className="text-xs text-muted-foreground">—</span>
-                          )}
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
               </Section>
 
               {data.summary ? (
@@ -609,7 +607,7 @@ function RunDetailView({ rpc, runId, onBack }: { rpc: Rpc; runId: string; onBack
                 </Section>
               ) : null}
             </div>
-          ) : null}
+          </div>
 
           <Composer
             busy={busy}
@@ -744,10 +742,7 @@ function TagsField({ tags, onChange }: { tags: string[]; onChange: (next: string
         {tags.length > 0 ? (
           <div className="flex flex-wrap gap-1.5">
             {tags.map((t) => (
-              <span
-                key={t}
-                className="inline-flex items-center gap-1 rounded bg-muted px-2 py-0.5 font-mono text-xs"
-              >
+              <span key={t} className="inline-flex items-center gap-1 rounded bg-muted px-2 py-0.5 font-mono text-xs">
                 {t}
                 <button
                   type="button"
@@ -848,11 +843,7 @@ function RoleEditor({ rpc, role, onChanged }: { rpc: Rpc; role: RoleDef; onChang
         <Input value={label} onChange={(e) => setLabel(e.target.value)} className="h-9" />
       </Field>
       <Field label="Description">
-        <Input
-          value={description}
-          onChange={(e) => setDescription(e.target.value)}
-          className="h-9"
-        />
+        <Input value={description} onChange={(e) => setDescription(e.target.value)} className="h-9" />
       </Field>
       <Field label="Prompt">
         <TextArea value={prompt} onChange={setPrompt} rows={8} />
@@ -959,11 +950,7 @@ function AddRoleForm({ rpc, onAdded }: { rpc: Rpc; onAdded: () => void }) {
         </select>
       </Field>
       <Field label="Description">
-        <Input
-          value={description}
-          onChange={(e) => setDescription(e.target.value)}
-          className="h-9"
-        />
+        <Input value={description} onChange={(e) => setDescription(e.target.value)} className="h-9" />
       </Field>
       <Field label="Prompt">
         <TextArea value={prompt} onChange={setPrompt} rows={8} />
@@ -1009,15 +996,7 @@ function AddRoleForm({ rpc, onAdded }: { rpc: Rpc; onAdded: () => void }) {
  * client-side only (there is no DB project list anymore — the file is the source
  * of truth); the chosen scope drives which editor renders.
  */
-function ScopePicker({
-  scope,
-  paths,
-  onScope,
-}: {
-  scope: string;
-  paths: string[];
-  onScope: (scope: string) => void;
-}) {
+function ScopePicker({ scope, paths, onScope }: { scope: string; paths: string[]; onScope: (scope: string) => void }) {
   const [adding, setAdding] = useState(false);
   const [draft, setDraft] = useState("");
   const options = scope === "" || paths.includes(scope) ? paths : [...paths, scope];
@@ -1151,13 +1130,9 @@ function ProjectRoleFields({
       <div className="flex items-center gap-2">
         <span className="rounded bg-muted px-2 py-0.5 font-mono text-xs">{row.key}</span>
         <span className="text-xs text-muted-foreground">{row.kind}</span>
-        {row.global ? null : (
-          <span className="rounded bg-blue-500/15 px-2 py-0.5 text-xs text-blue-600">custom</span>
-        )}
+        {row.global ? null : <span className="rounded bg-blue-500/15 px-2 py-0.5 text-xs text-blue-600">custom</span>}
         {overridden ? (
-          <span className="rounded bg-amber-500/15 px-2 py-0.5 text-xs text-amber-600">
-            overridden
-          </span>
+          <span className="rounded bg-amber-500/15 px-2 py-0.5 text-xs text-amber-600">overridden</span>
         ) : null}
         {onRemove ? (
           <button
@@ -1171,11 +1146,7 @@ function ProjectRoleFields({
         ) : null}
       </div>
       <Field label="Label">
-        <Input
-          value={f.label}
-          onChange={(e) => onChange({ ...f, label: e.target.value })}
-          className="h-9"
-        />
+        <Input value={f.label} onChange={(e) => onChange({ ...f, label: e.target.value })} className="h-9" />
       </Field>
       <Field label="Description">
         <Input
@@ -1290,14 +1261,10 @@ function ProjectConfigEditor({ rpc, repoPath }: { rpc: Rpc; repoPath: string }) 
         setError(cfgRes.error.message);
         return;
       }
-      const globalByKey = new Map(
-        (globalRes.ok ? globalRes.data.roles : []).map((r) => [r.key, r]),
-      );
+      const globalByKey = new Map((globalRes.ok ? globalRes.data.roles : []).map((r) => [r.key, r]));
       setView(cfgRes.data);
       setMaxWorkers(
-        cfgRes.data.config.maxParallelWorkers === undefined
-          ? ""
-          : String(cfgRes.data.config.maxParallelWorkers),
+        cfgRes.data.config.maxParallelWorkers === undefined ? "" : String(cfgRes.data.config.maxParallelWorkers),
       );
       setRows(
         cfgRes.data.roles.map((role) => ({
@@ -1382,8 +1349,8 @@ function ProjectConfigEditor({ rpc, repoPath }: { rpc: Rpc; repoPath: string }) 
     <>
       <div className="space-y-1 rounded-lg border border-border bg-muted/40 p-3 text-xs text-muted-foreground">
         <p>
-          This project scope is <span className="font-medium text-foreground">file-backed</span>:
-          Save writes the repo&apos;s crew config file (an uncommitted change you commit).
+          This project scope is <span className="font-medium text-foreground">file-backed</span>: Save writes the
+          repo&apos;s crew config file (an uncommitted change you commit).
         </p>
         {view ? <p className="break-all font-mono">{view.configPath}</p> : null}
       </div>
@@ -1486,19 +1453,19 @@ function PostboxPage() {
         {showSettings ? (
           <SettingsView rpc={rpc} onBack={() => setShowSettings(false)} />
         ) : openRun ? (
-          <RunDetailView rpc={rpc} runId={openRun} onBack={() => setOpenRun(null)} />
+          <RunDetailView key={openRun} rpc={rpc} runId={openRun} onBack={() => setOpenRun(null)} />
         ) : (
           <>
             <div className="mb-3 flex items-center justify-between">
               <span className="text-sm font-semibold">Crew runs</span>
-              <IconControl
-                label="Settings"
-                icon="Settings"
-                variant="ghost"
-                onClick={() => setShowSettings(true)}
-              />
+              <IconControl label="Settings" icon="Settings" variant="ghost" onClick={() => setShowSettings(true)} />
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto">
+              <CleanupAction
+                cleanup={() => rpc.call("cleanupFinishedCrewThreads", null)}
+                preview={() => rpc.call("previewFinishedCrewThreads", null)}
+                audit={() => rpc.call("auditCrewThreadCoverage", null)}
+              />
               <RunList rpc={rpc} onOpen={setOpenRun} />
             </div>
           </>

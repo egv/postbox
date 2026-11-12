@@ -17,7 +17,12 @@ engine runs **embedded in the bb plugin process** — there is no daemon to star
    remote / multi-user opt-in).
    - `bb plugin config postbox` — show settings.
    - `bb plugin config postbox set engineBaseUrl <url>` / `... unset engineBaseUrl`.
-   - After changing settings, reload the plugin.
+   - Engine connection changes require a plugin reload.
+   - `hideCrewThreads` defaults to true. Set it false to reveal crew members;
+     changing it reconciles them automatically. Manual visibility changes are
+     overridden by this global preference, while manual titles and parents are
+     preserved. Open hidden members from the run’s Members list; their agents
+     and crew tools continue to work.
 
 2. **Per-project `.postbox/crew.yaml`** (committed, in the repo) — read when a
    crew starts (feature 010). **This is the main thing you configure per project.**
@@ -107,6 +112,33 @@ either way it is the single source of truth, applied the next time a crew starts
 Watch progress in the **Postbox** sidebar panel (task graph, members, review
 decisions; Pause / Resume / Cancel / Steer).
 
+## Recovering a parked task
+
+A `needs_human` task can be retried in the same paused or executing run. In the
+run details panel, enter nonempty guidance and optionally a nonempty replacement
+description for the parked task, then select **Retry task**. Guidance reaches
+the next worker and is recorded in activity; earlier attempts and reviews remain
+available. A paused run stays paused: use **Resume run** after the retry.
+Executing runs schedule the retry automatically when its dependencies permit.
+
+Non-interactively, call `postbox_crew_retry_task` with `crewRunId`, `taskId`,
+`guidance`, and optional `description`; the equivalent HTTP operation is
+`POST /v1/crew/runs/:id/tasks/:taskId/retry` with the latter two fields in the
+body. Reviewers should use each task's `awaitingReview` status to distinguish
+pending reviews from already shipped work.
+
+## Discovering overlapping crews
+
+An optional `territory` on crew start declares repository-relative path prefixes.
+The coordinator may set it once after planning using
+`postbox_crew_set_territory`; prefixes must not be absolute, escape with `..`,
+or contain globs. Call `postbox_crew_registry` with `repoPath` to list active
+crews for the same repository and tenant, or `postbox_crew_overlaps` with
+`crewRunId` to find peers with overlapping declared prefixes. HTTP equivalents
+are `GET /v1/crew/projects/registry?repoPath=...` and
+`GET /v1/crew/runs/:id/overlaps`. Overlap is informational and does not enforce
+reservations or negotiate work.
+
 ## Constraints to know
 
 - Crew work stays in the working checkout — agents do **not** auto-commit, branch,
@@ -121,6 +153,31 @@ decisions; Pause / Resume / Cancel / Steer).
 - If a member fails to spawn (e.g. a missing/invalid project), it is marked
   **dead** with the reason on the run timeline, and a run whose planner can't
   spawn goes to **failed** — it no longer sits silently in `planning`.
+
+## Finished crew threads
+
+Finished and stopped crews' settled, safe threads are archived automatically,
+while conversation history and crew records remain. In the Postbox crew list,
+select **Clean finished threads** to process the backlog and see archived,
+skipped and failed counts. Pinned, active, queued, interaction-blocked and
+unsafe or unknown worktree threads are retained. Retry after resolving a skip.
+
+For noninteractive use, invoke the Postbox plugin RPCs
+`previewFinishedCrewThreads` and `cleanupFinishedCrewThreads` with `null` input
+through the BB SDK. Preview is read-only; cleanup rechecks eligibility. The
+response includes counts, up to 100 per-thread outcomes and an omitted count.
+With an external engine, direct engine changes outside the brief creation retry
+window require a later native or Postbox event or plugin restart for title and
+grouping refresh; manual cleanup can still process finished threads.
+
+For a historical inventory, an operator may place a trusted version 1
+`crew-history.json` beside the plugin storage database. A missing file is normal;
+invalid or unreadable data is reported as an error. Choose **Preview finished
+threads** to see eligible members and a coverage count of visible unarchived
+Postbox-looking threads, including unmatched candidates. Unmatched titles never
+authorize cleanup. The `auditCrewThreadCoverage` plugin RPC takes `null` and
+returns bounded unmatched IDs and titles with full counts. The catalog is a
+read-only membership snapshot and does not import orchestration state.
 
 
 ## Missing prerequisites after plan submission
@@ -161,3 +218,16 @@ foreign run tasks. This flow adds no shared-user agent pool or new identity mode
 
 Build and test engine changes in isolation; deploy a shared embedded-engine
 update in a coordinated window, keeping active crews running until then.
+
+## Attempt identity and retries
+
+Send `expectedAttempt` from the task actually claimed or inspected when calling
+`crew_report_outcome` / `crew_submit_review` (and the matching MCP operations).
+A supplied stale attempt conflicts without applying its result to a new attempt.
+Older unversioned callers retain their legacy behavior and cannot establish
+provenance for a delayed message after a new claim/completion.
+
+Manual retry supports paired `key` / `expectedRevision` for an uncertain-response
+replay. Keep the same payload/key for an identical retry. A definite conflict
+requires a fresh status/action. An unresolved structured decision/planner request
+must be resolved through that flow before manual retry.

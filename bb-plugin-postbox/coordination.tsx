@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ChangeDecisionBody, ChangeRequestBody, EngineResult, RunDetail } from "./server";
 import {
   commandFor,
@@ -336,16 +336,23 @@ function DecisionForm({
 
 export function CoordinationPanel({
   detail,
+  compact = false,
   onRequest,
   onDecision,
   onChanged,
 }: {
   detail: RunDetail;
+  compact?: boolean;
   onRequest: RequestAction;
   onDecision: DecisionAction;
   onChanged: () => void;
 }) {
   const [showRequest, setShowRequest] = useState(false);
+  const [expanded, setExpanded] = useState(!compact);
+  const detailsRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (showRequest) detailsRef.current?.querySelector<HTMLInputElement | HTMLTextAreaElement>('input:not([type=checkbox]), textarea')?.focus();
+  }, [showRequest]);
   const items = coordinationItems(detail);
   const waitCounts = new Map<string, number>();
   for (const item of items) {
@@ -362,17 +369,21 @@ export function CoordinationPanel({
   return (
     <section
       aria-label="Dependencies and decisions"
-      className="mb-3 space-y-2 rounded-lg border border-border bg-muted/20 p-3"
+      className={compact ? "flex min-h-0 shrink-0 flex-col gap-2 rounded-lg border border-border bg-muted/20 p-3" : "mb-3 space-y-2 rounded-lg border border-border bg-muted/20 p-3"}
+      style={compact ? { maxHeight: "min(24rem, calc(100% - 5rem))" } : undefined}
     >
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
         <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
           Dependencies and decisions
         </h3>
+        {compact ? <button type="button" className={action} aria-expanded={expanded} aria-controls={`coordination-details-${detail.id}`} onClick={() => setExpanded((value) => !value)}>
+          {expanded ? "Hide coordination details" : "Show coordination details"}
+        </button> : null}
         <button
           type="button"
           className={action}
           disabled={terminal || detail.revision === undefined}
-          onClick={() => setShowRequest((value) => !value)}
+          onClick={() => { setExpanded(true); setShowRequest((value) => !value); }}
         >
           {showRequest ? "Close request" : "Request change"}
         </button>
@@ -395,13 +406,14 @@ export function CoordinationPanel({
           This engine does not provide dependency changes.
         </p>
       ) : null}
+      <div ref={detailsRef} id={`coordination-details-${detail.id}`} hidden={!expanded} className={!expanded ? "hidden" : compact ? "min-h-0 flex-1 space-y-2 overflow-y-auto" : "space-y-2"}>
       {showRequest && !terminal ? (
         <RequestForm key={detail.id} detail={detail} onRequest={onRequest} onChanged={onChanged} />
       ) : null}
       {items.length === 0 ? (
         <p className="text-xs text-muted-foreground">No dependency changes.</p>
       ) : (
-        <div className="max-h-80 space-y-2 overflow-y-auto">
+        <div className={compact ? "space-y-2" : "max-h-80 space-y-2 overflow-y-auto"}>
           {items.map((item) => (
             <article
               key={item.id}
@@ -476,6 +488,7 @@ export function CoordinationPanel({
           ))}
         </div>
       )}
+      </div>
     </section>
   );
 }

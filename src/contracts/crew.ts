@@ -3,6 +3,7 @@ import { Type, type Static } from '@sinclair/typebox';
 export const StartCrewRunSchema = Type.Object(
   {
     brief: Type.String({ minLength: 1 }),
+    territory: Type.Optional(Type.Array(Type.String())),
     workingContext: Type.Object({
       repoPath: Type.String({ minLength: 1 }),
       baseBranch: Type.Optional(Type.String()),
@@ -144,6 +145,7 @@ export const OutcomeSchema = Type.Object(
     outcome: Type.Union([Type.Literal('completed'), Type.Literal('failed')]),
     note: Type.Optional(Type.String()),
     blocker: Type.Optional(BlockerSchema),
+    expectedAttempt: Type.Optional(Type.Integer({ minimum: 0 })),
   },
   { $id: 'TaskOutcome', additionalProperties: false },
 );
@@ -157,10 +159,26 @@ export const ReviewSubmissionSchema = Type.Object(
       Type.Literal('MAJOR_RETHINK'),
     ]),
     feedback: Type.String(),
+    expectedAttempt: Type.Optional(Type.Integer({ minimum: 0 })),
   },
   { $id: 'ReviewSubmission', additionalProperties: false },
 );
 export type ReviewSubmissionInput = Static<typeof ReviewSubmissionSchema>;
+
+export const RetryTaskSchema = Type.Object(
+  {
+    guidance: Type.String({ minLength: 1 }),
+    description: Type.Optional(Type.String({ minLength: 1 })),
+    key: Type.Optional(NonEmpty),
+    expectedRevision: Type.Optional(Type.Integer({ minimum: 0 })),
+  },
+  {
+    $id: 'RetryTask',
+    additionalProperties: false,
+    dependencies: { key: ['expectedRevision'], expectedRevision: ['key'] },
+  },
+);
+export type RetryTaskInput = Static<typeof RetryTaskSchema>;
 
 export const GuidanceSchema = Type.Object(
   { guidance: Type.String({ minLength: 1 }) },
@@ -302,3 +320,31 @@ export const CrewRunSummarySchema = Type.Object(
   { $id: 'CrewRunSummary' },
 );
 export type CrewRunSummary = Static<typeof CrewRunSummarySchema>;
+
+export const TerritoryUpdateSchema = Type.Object(
+  { territory: Type.Array(Type.String()) },
+  { $id: 'TerritoryUpdate', additionalProperties: false },
+);
+export type TerritoryUpdateInput = Static<typeof TerritoryUpdateSchema>;
+
+export const RegistryEntrySchema = Type.Object(
+  {
+    id: Type.String(),
+    title: Type.String(),
+    state: Type.String(),
+    territory: Type.Array(Type.String()),
+    coordinatorMemberId: Type.Union([Type.String(), Type.Null()]),
+  },
+  { $id: 'RegistryEntry' },
+);
+export const RegistrySchema = Type.Array(RegistryEntrySchema, { $id: 'CrewRegistry' });
+export const OverlapEntrySchema = Type.Intersect(
+  [
+    RegistryEntrySchema,
+    Type.Object({
+      overlaps: Type.Array(Type.Object({ left: Type.String(), right: Type.String() })),
+    }),
+  ],
+  { $id: 'CrewOverlapEntry' },
+);
+export const OverlapListSchema = Type.Array(OverlapEntrySchema, { $id: 'CrewOverlapList' });

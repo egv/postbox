@@ -1,0 +1,7 @@
+# Visibility contract
+
+The exported shared organizer and SDK registration accept optional desired visibility `hidden | visible`; omission preserves existing callers. `hideCrewThreads` is a global boolean defaulting to true in both hosts. Settings changes propagate to the active policy, with old lifecycle resources disposed. The independent host can import the same policy and types.
+
+Reconciliation uses authoritative live/historical run membership, skips unavailable threads, and compares the native visibility before requesting a change. A change requires the existing fresh membership authorization, patches only `visibility`, and succeeds only if the returned SDK value equals the requested value. A mismatch or rejected update is observable as an error and can be retried; completed changes still count if another field fails. A matching value does not trigger per-member live inventory refresh. Visibility is not part of management/pending metadata; manual title/parent protection remains independent.
+
+`previewCleanup` has no mutation side effects, including visibility. Cleanup retains hidden-inclusive list and cascade safety, direct get, foreign-descendant and workspace checks. Native creation passes `--visibility hidden` for all role keys; false preference reveals only after linkage. Hidden direct reads, member navigation and crew tools/wakers continue to work. No new HTTP/MCP protocol or storage contract is introduced.

@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 export default defineConfig({
   resolve: { alias: { '@': fileURLToPath(new URL('./bb-plugin-postbox', import.meta.url)) } },
   test: {
-    include: ['tests/**/*.test.ts'],
+    include: ['tests/**/*.test.ts', 'bb-plugin-postbox/tests/**/*.test.ts'],
     environment: 'node',
     globals: false,
     env: { LOG_LEVEL: 'silent' },

@@ -34,8 +34,9 @@ bb plugin dev                              # rebuild + reload on save
 
 Open the **Postbox** entry in the bb sidebar. No engine process to start.
 
-## Settings (`bb plugin config postbox`, then reload)
+## Settings (`bb plugin config postbox`)
 
+- `hideCrewThreads` — **true by default**. Crew members are hidden from the ordinary sidebar; set to false to show them. Changes reconcile existing members automatically. Manual per-thread visibility changes are reset to this global preference on the next reconciliation.
 - `engineBaseUrl` — **blank by default = run the engine in-process.** Set it to an
   external engine's base URL to use that instead (remote / multi-user).
 - `engineToken` — **secret**, server-only; used only with an external multi-user
@@ -47,6 +48,54 @@ Open the **Postbox** entry in the bb sidebar. No engine process to start.
 npm --prefix .. run build:plugin-engine   # vendor/engine.mjs (run when src/ changes)
 bb plugin build                           # dist/server.js + dist/app.js + dist/app.css
 ```
+
+With the default embedded engine, crew activity triggers thread organization and
+cleanup automatically. For an optional external engine, startup, native thread
+events, and changes made through Postbox's panel or agent tools trigger refreshes.
+A new thread also gets bounded retries for up to ten seconds while its crew link
+is recorded. Direct external-engine changes after that window need a later native or Postbox
+event, or a plugin restart, to refresh titles and grouping. Manual cleanup can
+still preview or archive eligible finished threads.
+
+## Crew threads and cleanup
+
+Postbox groups each crew beneath its coordinator and gives managed threads short
+role and task titles. Later manual title or parent changes are preserved. The run view shows a compact member overview above the activity feed, even when details are closed. Names are shared with task assignees and activity; numbers remain stable while the run view is open. Runtime status comes from native threads, while terminal crew membership is shown separately. Missing or failed runtime reads appear as unknown. Task and activity text can be inspected via its tooltip. Open a
+hidden member from the overview; direct thread links and crew tools
+continue to work. Visibility is metadata only and does not interrupt agents. Once a
+run is done or stopped, eligible settled threads are archived automatically;
+conversations and crew records remain available.
+
+Select **Clean finished threads** in the crew list to clean the existing backlog.
+The result reports archived, skipped, and failed counts and reasons. Pinned,
+active, queued, interaction-blocked, unsafe worktree, and unknown-environment
+threads remain unarchived (their visibility still follows the global preference). A coordinator stays when archiving it could take unsafe
+work with it. Retry the action after resolving a reported condition.
+
+For noninteractive use, call the Postbox plugin RPCs
+`previewFinishedCrewThreads` or `cleanupFinishedCrewThreads` with `null` input
+using the BB SDK plugin RPC client. Preview is read-only. Results contain totals
+and up to 100 entries; cleanup rechecks eligibility before applying changes.
+
+### Historical crew inventory
+
+To include a trusted, explicitly extracted historical snapshot, install its
+version 1 catalog as `crew-history.json` beside the Postbox plugin storage
+`data.db`. The catalog records the source database path, SHA-256 and capture
+time, plus terminal run details. Postbox reads it on each organization pass; a
+missing file means no historical inventory, while an unreadable or invalid file
+produces an error. It does not import or reactivate orchestration records.
+
+Select **Preview finished threads** to see eligibility and coverage of visible,
+unarchived Postbox-looking threads. Unmatched candidates are reported with
+bounded IDs and titles and are never targeted solely because of their titles.
+For noninteractive use, call `auditCrewThreadCoverage` with `null` through the
+plugin RPC client. It returns full counts and up to 100 unmatched candidates;
+the existing preview and cleanup RPC result shapes are unchanged. The reusable
+bridge APIs are `parseHistoricalCatalog`, `loadHistoricalCatalog`,
+`createHistoricalRunSource`, and `auditCrewCoverage`.
+
+The reusable organizer accepts optional `desiredVisibility` (`hidden` or `visible`); omitting it leaves visibility unchanged. Independent hosts should default `hideCrewThreads` to `DEFAULT_HIDE_CREW_THREADS` (true), pass the mapped value to `registerCrewThreadOrganizer`, and call `setDesiredVisibility` on preference changes. Dispose the controller with the host. The older running engine can continue while this policy handles linkage and events.
 
 ## Dependencies and decisions
 
@@ -67,3 +116,29 @@ separate reviewer SHIP the handoff task, then make the dependent wait on that
 same-run task. A URL, an issue, or a worker's assertion alone does not satisfy
 the dependency. Postbox does not discover GitHub issues or import another run's
 tasks automatically. Completion awaiting review does not unblock dependents.
+
+## Integrated candidate lifecycle
+
+`organizeCrewThreads` controls automatic grouping/cleanup separately from
+`hideCrewThreads`. Manual preview/cleanup remain available with automation off.
+Enabling schedules a fresh reconciliation using the latest visibility choice.
+The integrated controller drains begun native work before its embedded engine
+closes; queued older automatic work is invalidated on preference changes.
+
+For a later coordinated transition from the temporary organizer host, carry its
+`enabled` choice to `organizeCrewThreads`, keep `hideCrewThreads`, the trusted
+history catalog and canonical `postbox.organization` metadata, and establish that
+its old native writes have settled before starting the main controller. Keep one
+writer and preserve manual ownership overrides. These are adoption requirements,
+not permission to reload an active shared engine.
+
+Recovery forms retain an idempotency key/revision for uncertain responses and
+refresh after definite conflicts. A task with an unresolved structured request
+uses the decision/planner flow before manual retry. Worker/reviewer tools accept
+`expectedAttempt`; pass the attempt actually claimed or inspected to reject late
+results belonging to an earlier attempt.
+
+The run view keeps wait counts visible and opens evidence/decision forms through
+**Show coordination details**. **Show run details** selects tasks/recovery in the
+space normally used by activity; closing it returns to the conversation. Each
+pane scrolls independently, with typed drafts retained while switching panes.

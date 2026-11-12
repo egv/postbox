@@ -7,6 +7,7 @@ const host = vi.hoisted(() => ({
   current: null as { slots: unknown[]; index: number } | null,
   effects: [] as Array<() => void>,
   rpc: { call: vi.fn() },
+  sdk: { threads: { list: vi.fn(async () => []) } },
 }));
 vi.mock('../../bb-plugin-postbox/node_modules/react/index.js', async (original) => {
   const real =
@@ -59,6 +60,7 @@ vi.mock('../../bb-plugin-postbox/node_modules/@get-bb/plugin-sdk/dist/app.js', (
   definePluginApp: (fn: unknown) => fn,
   useBbNavigate: () => ({ toThread: vi.fn() }),
   useRpc: () => host.rpc,
+  useSdk: () => host.sdk,
 }));
 vi.mock('../../bb-plugin-postbox/components/ui/button', () => ({
   Button: (props: object) => ({ type: 'button', props }),
@@ -194,12 +196,27 @@ it('renders decision evidence and awaiting-review status from the real engine pr
   expect(all(nodes).some((node) => node.text.includes('Needs decision'))).toBe(true);
   expect(all(nodes).some((node) => node.text.includes('Budget decision'))).toBe(true);
   expect(all(nodes).some((node) => node.text.includes('estimate evidence'))).toBe(true);
+  expect(all(nodes).some((node) => node.props['aria-label'] === 'Crew members')).toBe(true);
+  expect(all(nodes).some((node) => node.props['aria-label'] === 'Current coordination waits')).toBe(
+    true,
+  );
   (
     all(nodes).find((node) => node.props['aria-label'] === 'Show run details')!.props
       .onClick as () => void
   )();
   await settle();
   expect(all(nodes).some((node) => node.text.includes('Awaiting review'))).toBe(true);
+  expect(
+    all(nodes).find((node) => node.props['aria-label'] === 'Crew activity')!.props.hidden,
+  ).toBe(true);
+  (
+    all(nodes).find((node) => node.props['aria-label'] === 'Hide run details')!.props
+      .onClick as () => void
+  )();
+  await settle();
+  expect(
+    all(nodes).find((node) => node.props['aria-label'] === 'Crew activity')!.props.hidden,
+  ).toBe(false);
 });
 
 it('retains a failed request draft and reuses its key for an identical retry', async () => {
@@ -758,4 +775,115 @@ it('summarizes current waits above the scrollable details without counting shipp
   expect(summary()!.text).toContain('Waiting for planner · 2');
   expect(summary()!.text).not.toContain('Planner updating graph');
   expect(summary()!.text).not.toContain('Shipped');
+});
+
+it('retains the retry envelope after uncertainty and replaces it only after a definite conflict', async () => {
+  // @ts-expect-error The plugin is built with its own JSX config.
+  const { RecoveryForm } = await import('../../bb-plugin-postbox/recovery-form.tsx');
+  const retry = vi
+    .fn()
+    .mockResolvedValue({ ok: false, error: { code: 'unreachable', message: 'unknown response' } });
+  const props = {
+    runId: 'recovery-run',
+    taskId: 'recovery-run:a',
+    revision: 3,
+    retry,
+    refresh: vi.fn(),
+  };
+  const root = { type: RecoveryForm, props };
+  let nodes = render(root);
+  (
+    all(nodes).find((node) => node.props['aria-label'] === 'Recovery guidance')!.props.onChange as (
+      event: unknown,
+    ) => void
+  )({ target: { value: 'Retain this guidance' } });
+  async function submit() {
+    nodes = render(root);
+    await (
+      all(nodes).find((node) => node.type === 'form')!.props.onSubmit as (
+        event: unknown,
+      ) => Promise<void>
+    )({ preventDefault() {} });
+  }
+  await submit();
+  const first = retry.mock.calls[0]![0];
+  expect(first.key).toEqual(expect.any(String));
+  expect(first.expectedRevision).toBe(3);
+  props.revision = 4;
+  await submit();
+  expect(retry.mock.calls[1]![0]).toEqual(first);
+  retry.mockResolvedValue({
+    ok: false,
+    error: { code: 'engineError', status: 409, message: 'stale' },
+  });
+  await submit();
+  expect(props.refresh).toHaveBeenCalledTimes(1);
+  props.revision = 5;
+  await submit();
+  expect(retry.mock.calls[3]![0].key).not.toBe(first.key);
+  expect(retry.mock.calls[3]![0].expectedRevision).toBe(5);
+  expect(retry.mock.calls[3]![0].guidance).toBe('Retain this guidance');
+});
+
+it('keeps compact coordination accessible while retaining a decision draft across collapse', async () => {
+  // @ts-expect-error The plugin is built with its own JSX config.
+  const { CoordinationPanel } = await import('../../bb-plugin-postbox/coordination.tsx');
+  const detail = {
+    id: 'compact-run',
+    title: 'Compact',
+    state: 'executing',
+    revision: 1,
+    members: [],
+    tasks: [
+      {
+        id: 'compact-run:a',
+        description: 'A',
+        dependsOn: [],
+        state: 'needs_human',
+        claimedBy: null,
+        attempt: 0,
+      },
+    ],
+    requests: [
+      {
+        kind: 'request',
+        key: 'compact-request',
+        payload: { affectedTaskIds: ['compact-run:a'], reason: 'Retain evidence' },
+        result: { status: 'needs_decision' },
+      },
+    ],
+    changes: [],
+  };
+  const root = {
+    type: CoordinationPanel,
+    props: { compact: true, detail, onRequest: vi.fn(), onDecision: vi.fn(), onChanged: vi.fn() },
+  };
+  let nodes = render(root);
+  const toggle = () =>
+    all(nodes).find(
+      (node) => node.type === 'button' && node.text.includes('coordination details'),
+    )!;
+  expect(toggle().props['aria-expanded']).toBe(false);
+  (toggle().props.onClick as () => void)();
+  nodes = render(root);
+  expect(toggle().props['aria-expanded']).toBe(true);
+  (
+    all(nodes).find((node) => node.props['aria-label'] === 'Decision guidance for compact-request')!
+      .props.onChange as (event: unknown) => void
+  )({ target: { value: 'Keep this draft' } });
+  nodes = render(root);
+  (toggle().props.onClick as () => void)();
+  nodes = render(root);
+  (toggle().props.onClick as () => void)();
+  nodes = render(root);
+  expect(
+    all(nodes).find((node) => node.props['aria-label'] === 'Decision guidance for compact-request')!
+      .props.value,
+  ).toBe('Keep this draft');
+  (
+    all(nodes).find((node) => node.type === 'button' && node.text === 'Request change')!.props
+      .onClick as () => void
+  )();
+  nodes = render(root);
+  expect(toggle().props['aria-expanded']).toBe(true);
 });

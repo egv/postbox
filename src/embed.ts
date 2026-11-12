@@ -10,6 +10,7 @@ import { SqliteStore } from './store/sqlite/sqlite-store';
 export interface EmbeddedEngine {
   baseUrl: string;
   dispose: () => Promise<void>;
+  onActivity: (listener: () => void) => () => void;
 }
 
 /**
@@ -37,5 +38,9 @@ export async function startEmbeddedEngine(dbPath: string): Promise<EmbeddedEngin
     await app.close();
     store.close();
   };
-  return { baseUrl: addr.replace(/\/+$/, ''), dispose };
+  return {
+    baseUrl: addr.replace(/\/+$/, ''),
+    dispose,
+    onActivity: (listener) => services.crew.onActivity(listener),
+  };
 }
