@@ -12,6 +12,7 @@ import { homedir } from "node:os";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { registerCrewTools } from "./crew-tools";
+import { createCoordinationRpc, createEngineFetch } from "./lib/coordination-rpc";
 // Feature 013: run the engine embedded in this (bb-managed) plugin process by
 // default — no separate daemon to start or babysit. The engine is vendored into
 // the plugin as a self-contained bundle (`bb plugin install` forbids server
@@ -56,7 +57,7 @@ async function bootEmbeddedEngine(bb: BbPluginApi): Promise<string> {
 export type ConnectionErrorCode = "unreachable" | "unauthorized" | "engineError";
 export type EngineResult<T> =
   | { ok: true; data: T }
-  | { ok: false; error: { code: ConnectionErrorCode; message: string } };
+  | { ok: false; error: { code: ConnectionErrorCode; message: string; status?: number } };
 
 // Display types the frontend casts engine payloads to (the engine is the
 // source of truth and already validated these shapes).
@@ -67,12 +68,40 @@ export interface RunSummary {
   createdAt: string;
   counts: { tasks: number; shipped: number; needsHuman: number; failed: number; blocked: number };
 }
+export interface CrewChangeRecord {
+  tenantId: string;
+  crewRunId: string;
+  kind: "blocker" | "request" | "decision" | "amendment";
+  key: string;
+  payload: Record<string, unknown>;
+  result: Record<string, unknown>;
+}
+export interface ChangeRequestBody {
+  key: string;
+  affectedTaskIds: string[];
+  scopeRationale: string;
+  reason: string;
+  references: string[];
+  evidence: string[];
+  requiresDecision: boolean;
+}
+export interface ChangeDecisionBody {
+  key: string;
+  requestId: string;
+  expectedRevision: number;
+  decision: "authorize" | "decline";
+  guidance: string;
+  affectedTaskIds: string[];
+}
 export interface RunDetail {
   id: string;
   title: string;
   state: string;
   createdAt: string;
   summary: Record<string, unknown> | null;
+  revision?: number;
+  changes?: CrewChangeRecord[];
+  requests?: CrewChangeRecord[];
   members: Array<{
     id: string;
     role: string;
@@ -87,6 +116,8 @@ export interface RunDetail {
     state: string;
     claimedBy: string | null;
     attempt: number;
+    accepted?: boolean;
+    awaitingReview?: boolean;
   }>;
 }
 export interface ActivityItem {
@@ -194,6 +225,29 @@ export const rpcContract = defineRpcContract({
     input: runIdInput.extend({ guidance: z.string().trim().min(1).max(4000) }),
     output: z.unknown(),
   },
+  requestChange: {
+    input: runIdInput.extend({
+      key: z.string().min(1),
+      affectedTaskIds: z.array(z.string().min(1)).min(1),
+      scopeRationale: z.string().trim().min(1),
+      reason: z.string().trim().min(1),
+      references: z.array(z.string()),
+      evidence: z.array(z.string()),
+      requiresDecision: z.boolean(),
+    }),
+    output: z.unknown(),
+  },
+  decideChange: {
+    input: runIdInput.extend({
+      requestId: z.string().min(1),
+      key: z.string().min(1),
+      expectedRevision: z.number().int().min(0),
+      decision: z.enum(["authorize", "decline"]),
+      guidance: z.string().trim().min(1),
+      affectedTaskIds: z.array(z.string().min(1)).min(1),
+    }),
+    output: z.unknown(),
+  },
   // Feature 006 (FR-006): the GLOBAL role + model defaults (feature 010 FR-005:
   // no project scope — the project config is file-backed, see below).
   listRoles: { input: z.null(), output: z.unknown() },
@@ -258,45 +312,7 @@ export default async function plugin(bb: BbPluginApi) {
     bb.log.info(`postbox using external engine at ${base}`);
   }
 
-  /** Call the engine HTTP API with the credential injected server-side. */
-  async function engineFetch<T>(
-    path: string,
-    init?: { method?: string; body?: unknown },
-  ): Promise<EngineResult<T>> {
-    // Only send a JSON content-type with an actual body (bodyless POSTs like
-    // pause/resume/cancel would otherwise trip Fastify's empty-JSON-body guard).
-    const headers: Record<string, string> = {};
-    if (init?.body !== undefined) headers["content-type"] = "application/json";
-    if (engineToken) {
-      headers.authorization = `Bearer ${engineToken}`;
-    } else {
-      // Local (unauthenticated) engine: identify the panel as an operator actor.
-      headers["x-postbox-actor"] = "postbox-panel";
-    }
-    try {
-      const res = await fetch(`${base}/v1${path}`, {
-        method: init?.method ?? "GET",
-        headers,
-        ...(init?.body === undefined ? {} : { body: JSON.stringify(init.body) }),
-      });
-      if (res.status === 401) {
-        return {
-          ok: false,
-          error: { code: "unauthorized", message: "engine rejected credential" },
-        };
-      }
-      if (!res.ok && res.status !== 204) {
-        return {
-          ok: false,
-          error: { code: "engineError", message: `engine returned ${res.status}` },
-        };
-      }
-      const data = res.status === 204 ? (null as T) : ((await res.json()) as T);
-      return { ok: true, data };
-    } catch {
-      return { ok: false, error: { code: "unreachable", message: "cannot reach the engine" } };
-    }
-  }
+  const engineFetch = createEngineFetch(base, engineToken);
 
   bb.rpc.register(rpcContract, {
     listRuns: () => engineFetch<RunSummary[]>("/crew/runs"),
@@ -314,6 +330,7 @@ export default async function plugin(bb: BbPluginApi) {
         method: "POST",
         body: { guidance },
       }),
+    ...createCoordinationRpc(engineFetch),
     listRoles: () => engineFetch<{ roles: RoleDef[] }>("/crew/roles"),
     listModels: () => engineFetch<{ models: string[] }>("/models"),
     upsertRole: ({ key, ...body }) =>
@@ -362,7 +379,8 @@ export default async function plugin(bb: BbPluginApi) {
       {
         name: "crew",
         summary: "Start a self-driving crew from a brief + repo",
-        usage: 'bb postbox crew "<brief>" --repo <path> [--workers N] [--isolation shared|worktree]',
+        usage:
+          'bb postbox crew "<brief>" --repo <path> [--workers N] [--isolation shared|worktree]',
       },
     ],
     async run(argv) {
@@ -373,7 +391,9 @@ export default async function plugin(bb: BbPluginApi) {
         const i = rest.indexOf(name);
         return i >= 0 && i + 1 < rest.length ? rest[i + 1] : undefined;
       };
-      const positional = rest.filter((a, i) => !a.startsWith("--") && !rest[i - 1]?.startsWith("--"));
+      const positional = rest.filter(
+        (a, i) => !a.startsWith("--") && !rest[i - 1]?.startsWith("--"),
+      );
       const brief = positional.join(" ").trim();
       const repo = flag("--repo");
       if (brief === "" || repo === undefined || repo.trim() === "") {

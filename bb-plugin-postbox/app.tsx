@@ -23,6 +23,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
+import { CoordinationPanel, TaskStateLabel } from "./coordination";
 
 type Rpc = ReturnType<typeof useRpc<typeof rpcContract>>;
 type PollStatus = "loading" | "ok" | "unreachable" | "unauthorized" | "error";
@@ -180,7 +181,11 @@ function RunRow({ run, onOpen }: { run: RunSummary; onOpen: (id: string) => void
 function RunList({ rpc, onOpen }: { rpc: Rpc; onOpen: (id: string) => void }) {
   const { data, status } = usePoll<RunSummary[]>(() => rpc.call("listRuns", null), []);
   if (status !== "ok" && !data)
-    return status === "loading" ? <Empty>Loading crew runs…</Empty> : <StatusNote status={status} />;
+    return status === "loading" ? (
+      <Empty>Loading crew runs…</Empty>
+    ) : (
+      <StatusNote status={status} />
+    );
   if (!data || data.length === 0) return <Empty>No crew runs yet.</Empty>;
   return (
     <div className="space-y-4">
@@ -430,8 +435,12 @@ function RunDetailView({ rpc, runId, onBack }: { rpc: Rpc; runId: string; onBack
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [showDetails, setShowDetails] = useState(false);
+  const [revision, setRevision] = useState(0);
   const nav = useBbNavigate();
-  const { data, status } = usePoll<RunDetail>(() => rpc.call("getRun", { runId }), [runId]);
+  const { data, status } = usePoll<RunDetail>(
+    () => rpc.call("getRun", { runId }),
+    [runId, revision],
+  );
 
   // Resolve an activity author (actor id) to its bb thread, so chat entries and
   // member rows can open the agent's actual thread in bb.
@@ -464,10 +473,7 @@ function RunDetailView({ rpc, runId, onBack }: { rpc: Rpc; runId: string; onBack
       <div className="flex shrink-0 items-center gap-2">
         <IconControl label="Back to runs" icon="ChevronLeft" variant="ghost" onClick={onBack} />
         {data ? <StateChip state={data.state} /> : null}
-        <span
-          className="min-w-0 flex-1 truncate text-sm font-medium"
-          title={data?.title ?? runId}
-        >
+        <span className="min-w-0 flex-1 truncate text-sm font-medium" title={data?.title ?? runId}>
           {data?.title ?? "Loading…"}
         </span>
         {data ? (
@@ -519,6 +525,17 @@ function RunDetailView({ rpc, runId, onBack }: { rpc: Rpc; runId: string; onBack
       ) : data ? (
         <>
           <div className="min-h-0 flex-1 overflow-y-auto">
+            <CoordinationPanel
+              key={runId}
+              detail={data}
+              onRequest={(body) =>
+                rpc.call("requestChange", { runId, ...body }) as Promise<EngineResult<unknown>>
+              }
+              onDecision={(body) =>
+                rpc.call("decideChange", { runId, ...body }) as Promise<EngineResult<unknown>>
+              }
+              onChanged={() => setRevision((value) => value + 1)}
+            />
             <Conversation
               rpc={rpc}
               runId={runId}
@@ -537,7 +554,7 @@ function RunDetailView({ rpc, runId, onBack }: { rpc: Rpc; runId: string; onBack
                   <ul className="divide-y divide-border rounded-lg border border-border bg-card">
                     {data.tasks.map((t) => (
                       <li key={t.id} className="flex items-center gap-3 px-3 py-2 text-sm">
-                        <StateChip state={t.state} />
+                        <TaskStateLabel task={t} detail={data} />
                         <span className="min-w-0 flex-1 truncate">{t.description || t.id}</span>
                         {t.attempt > 0 ? (
                           <span className="text-xs text-muted-foreground">a{t.attempt}</span>
@@ -1111,7 +1128,8 @@ function rowToPatch(row: RoleRow): RolePatch | null {
   if (f.label.trim() !== g.label) patch.label = f.label.trim();
   if (f.description !== g.description) patch.description = f.description;
   if (f.prompt !== g.prompt) patch.prompt = f.prompt;
-  if (f.model.trim() !== (g.model ?? "")) patch.model = f.model.trim() === "" ? null : f.model.trim();
+  if (f.model.trim() !== (g.model ?? ""))
+    patch.model = f.model.trim() === "" ? null : f.model.trim();
   if (!sameTags(f.tags, g.tags)) patch.tags = f.tags;
   return Object.keys(patch).length > 0 ? patch : null;
 }
@@ -1336,7 +1354,10 @@ function ProjectConfigEditor({ rpc, repoPath }: { rpc: Rpc; repoPath: string }) 
     setError(null);
     setSaved(false);
     try {
-      const res = (await rpc.call("setProjectConfig", { repoPath, config })) as EngineResult<unknown>;
+      const res = (await rpc.call("setProjectConfig", {
+        repoPath,
+        config,
+      })) as EngineResult<unknown>;
       if (res.ok) {
         setSaved(true);
         setNonce((n) => n + 1);
@@ -1351,7 +1372,11 @@ function ProjectConfigEditor({ rpc, repoPath }: { rpc: Rpc; repoPath: string }) 
   };
 
   if (status !== "ok" && !view) {
-    return status === "loading" ? <Empty>Loading project config…</Empty> : <StatusNote status={status} />;
+    return status === "loading" ? (
+      <Empty>Loading project config…</Empty>
+    ) : (
+      <StatusNote status={status} />
+    );
   }
   return (
     <>

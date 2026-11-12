@@ -4,6 +4,7 @@ import type {
   Actor,
   Credential,
   CrewMember,
+  CrewChangeRecord,
   CrewRun,
   Delivery,
   DeliveryState,
@@ -20,7 +21,15 @@ import type {
   Topic,
 } from '../../domain/types';
 import { DEFAULT_TENANT } from '../../domain/types';
-import type { InboxEntry, Store } from '../store';
+import { PostboxError } from '../../domain/errors';
+import {
+  assertCrewMutationAllowed,
+  assertSynchronousCrewCallback,
+  runSynchronousCrewCallback,
+  canonicalCrewPayload,
+  type InboxEntry,
+  type Store,
+} from '../store';
 import { SCHEMA_SQL } from './schema';
 import { BUILTIN_ROLE_PRESETS } from '../../services/role-presets';
 
@@ -418,6 +427,7 @@ export class SqliteStore implements Store {
     return r ? { id: r.id, name: r.name, createdAt: r.created_at } : undefined;
   }
   insertTenant(t: Tenant): void {
+    assertCrewMutationAllowed();
     this.db
       .prepare('INSERT INTO tenant (id, name, created_at) VALUES (?, ?, ?)')
       .run(t.id, t.name, t.createdAt);
@@ -440,6 +450,7 @@ export class SqliteStore implements Store {
       : undefined;
   }
   insertActor(a: Actor): void {
+    assertCrewMutationAllowed();
     this.db
       .prepare(
         'INSERT INTO actor (id, tenant_id, display_name, kind, created_at) VALUES (?, ?, ?, ?, ?)',
@@ -479,6 +490,7 @@ export class SqliteStore implements Store {
   }
 
   insertCredential(c: Credential): void {
+    assertCrewMutationAllowed();
     this.db
       .prepare(
         'INSERT INTO credential (id, tenant_id, actor_id, token_hash, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?)',
@@ -509,6 +521,7 @@ export class SqliteStore implements Store {
   }
 
   insertMessage(m: Message): void {
+    assertCrewMutationAllowed();
     this.db
       .prepare(
         `INSERT INTO message (id, tenant_id, correlation_id, sender_actor_id, dest_kind, dest, type, body, headers, idempotency_key, reply_deadline, created_at)
@@ -543,6 +556,7 @@ export class SqliteStore implements Store {
   }
 
   insertDelivery(d: Delivery): void {
+    assertCrewMutationAllowed();
     this.db
       .prepare(
         `INSERT INTO delivery (id, tenant_id, message_id, recipient_actor_id, state, created_at, acked_at)
@@ -588,11 +602,13 @@ export class SqliteStore implements Store {
     return r.n;
   }
   setDeliveryState(id: string, state: DeliveryState, ackedAt: string | null): void {
+    assertCrewMutationAllowed();
     this.db
       .prepare('UPDATE delivery SET state = ?, acked_at = ? WHERE id = ?')
       .run(state, ackedAt, id);
   }
   ageOutDeliveriesBefore(cutoffIso: string): number {
+    assertCrewMutationAllowed();
     const info = this.db
       .prepare("UPDATE delivery SET state = 'aged_out' WHERE state = 'pending' AND created_at < ?")
       .run(cutoffIso);
@@ -600,6 +616,7 @@ export class SqliteStore implements Store {
   }
 
   upsertPresence(p: Presence): void {
+    assertCrewMutationAllowed();
     this.db
       .prepare(
         `INSERT INTO presence (actor_id, tenant_id, online, current_activity, last_heartbeat_at, updated_at)
@@ -634,12 +651,14 @@ export class SqliteStore implements Store {
     return rows.map(toPresence);
   }
   setPresenceOnline(actorId: string, online: boolean, updatedAt: string): void {
+    assertCrewMutationAllowed();
     this.db
       .prepare('UPDATE presence SET online = ?, updated_at = ? WHERE actor_id = ?')
       .run(online ? 1 : 0, updatedAt, actorId);
   }
 
   insertReservation(r: Reservation): void {
+    assertCrewMutationAllowed();
     this.db
       .prepare(
         `INSERT INTO reservation (id, tenant_id, path, holder_actor_id, crew_run_id, state, created_at, released_at)
@@ -675,11 +694,13 @@ export class SqliteStore implements Store {
     return rows.map(toReservation);
   }
   releaseReservation(id: string, releasedAt: string): void {
+    assertCrewMutationAllowed();
     this.db
       .prepare("UPDATE reservation SET state = 'released', released_at = ? WHERE id = ?")
       .run(releasedAt, id);
   }
   releaseHeldReservationsByHolder(holderActorId: string, releasedAt: string): string[] {
+    assertCrewMutationAllowed();
     const rows = this.db
       .prepare("SELECT path FROM reservation WHERE holder_actor_id = ? AND state = 'held'")
       .all(holderActorId) as Array<{ path: string }>;
@@ -692,6 +713,7 @@ export class SqliteStore implements Store {
   }
 
   insertCrewRun(run: CrewRun): void {
+    assertCrewMutationAllowed();
     this.db
       .prepare(
         `INSERT INTO crew_run (id, tenant_id, brief, working_context, config, state, summary, created_at, updated_at)
@@ -716,6 +738,7 @@ export class SqliteStore implements Store {
     return r ? toCrewRun(r) : undefined;
   }
   updateCrewRun(run: CrewRun): void {
+    assertCrewMutationAllowed();
     this.db
       .prepare(
         `UPDATE crew_run SET brief = ?, working_context = ?, config = ?, state = ?, summary = ?, updated_at = ? WHERE id = ?`,
@@ -738,6 +761,7 @@ export class SqliteStore implements Store {
   }
 
   insertCrewMember(m: CrewMember): void {
+    assertCrewMutationAllowed();
     this.db
       .prepare(
         `INSERT INTO crew_member (id, tenant_id, crew_run_id, role, bb_thread_id, state, last_heartbeat_at, current_activity, created_at)
@@ -774,6 +798,7 @@ export class SqliteStore implements Store {
     return r ? toCrewMember(r) : undefined;
   }
   updateCrewMember(m: CrewMember): void {
+    assertCrewMutationAllowed();
     this.db
       .prepare(
         `UPDATE crew_member SET role = ?, bb_thread_id = ?, state = ?, last_heartbeat_at = ?, current_activity = ? WHERE id = ?`,
@@ -781,7 +806,91 @@ export class SqliteStore implements Store {
       .run(m.role, m.bbThreadId, m.state, m.lastHeartbeatAt, m.currentActivity, m.id);
   }
 
+  getCrewRevision(tenantId: string, runId: string): number {
+    if (!this.getCrewRun(tenantId, runId)) throw new PostboxError('NOT_FOUND', 'unknown run');
+    const row = this.db
+      .prepare('SELECT revision FROM crew_revision WHERE tenant_id = ? AND run_id = ?')
+      .get(tenantId, runId) as { revision: number } | undefined;
+    return row?.revision ?? 0;
+  }
+  withCrewTransaction<T>(
+    tenantId: string,
+    runId: string,
+    expectedRevision: number | null,
+    operation: () => T & (T extends PromiseLike<unknown> ? never : unknown),
+  ): T {
+    assertSynchronousCrewCallback(operation);
+    const transaction = this.db.transaction(() => {
+      const revision = this.getCrewRevision(tenantId, runId);
+      if (expectedRevision !== null && expectedRevision !== revision)
+        throw new PostboxError('CONFLICT', 'stale crew revision');
+      return runSynchronousCrewCallback(operation);
+    });
+    return transaction.immediate();
+  }
+
+  getCrewRecord(
+    tenantId: string,
+    runId: string,
+    kind: CrewChangeRecord['kind'],
+    key: string,
+  ): CrewChangeRecord | undefined {
+    const row = this.db
+      .prepare(
+        'SELECT payload, result FROM crew_change_record WHERE tenant_id = ? AND run_id = ? AND kind = ? AND key = ?',
+      )
+      .get(tenantId, runId, kind, key) as { payload: string; result: string } | undefined;
+    return row
+      ? {
+          tenantId,
+          crewRunId: runId,
+          kind,
+          key,
+          payload: JSON.parse(row.payload) as Record<string, unknown>,
+          result: JSON.parse(row.result) as Record<string, unknown>,
+        }
+      : undefined;
+  }
+  listCrewRecords(tenantId: string, runId: string): CrewChangeRecord[] {
+    const rows = this.db
+      .prepare(
+        'SELECT kind, key FROM crew_change_record WHERE tenant_id = ? AND run_id = ? ORDER BY rowid',
+      )
+      .all(tenantId, runId) as Array<{ kind: CrewChangeRecord['kind']; key: string }>;
+    return rows.map((r) => this.getCrewRecord(tenantId, runId, r.kind, r.key)!);
+  }
+  putCrewRecord(record: CrewChangeRecord): CrewChangeRecord {
+    assertCrewMutationAllowed();
+    return this.withCrewTransaction(record.tenantId, record.crewRunId, null, () => {
+      const previous = this.getCrewRecord(
+        record.tenantId,
+        record.crewRunId,
+        record.kind,
+        record.key,
+      );
+      if (previous) {
+        if (canonicalCrewPayload(previous.payload) !== canonicalCrewPayload(record.payload))
+          throw new PostboxError('CONFLICT', 'idempotency conflict');
+        return previous;
+      }
+      this.db
+        .prepare(
+          'INSERT INTO crew_change_record (tenant_id, run_id, kind, key, payload, result) VALUES (?, ?, ?, ?, ?, ?)',
+        )
+        .run(
+          record.tenantId,
+          record.crewRunId,
+          record.kind,
+          record.key,
+          JSON.stringify(record.payload),
+          JSON.stringify(record.result),
+        );
+      return structuredClone(record);
+    });
+  }
+
   insertTask(t: Task): void {
+    assertCrewMutationAllowed();
     this.db
       .prepare(
         `INSERT INTO task (id, tenant_id, crew_run_id, description, depends_on, role, state, claimed_by, attempt, created_at, updated_at)
@@ -814,6 +923,7 @@ export class SqliteStore implements Store {
     return rows.map(toTask);
   }
   updateTask(t: Task): void {
+    assertCrewMutationAllowed();
     this.db
       .prepare(
         `UPDATE task SET description = ?, depends_on = ?, role = ?, state = ?, claimed_by = ?, attempt = ?, updated_at = ? WHERE id = ?`,
@@ -835,6 +945,7 @@ export class SqliteStore implements Store {
     roleKey: string,
     now: string,
   ): Task | undefined {
+    assertCrewMutationAllowed();
     const claim = this.db.transaction((): Task | undefined => {
       // A task with no role is a plain `worker` task; a tagged task is claimable
       // only by a member whose role key matches (feature 006 FR-005).
@@ -855,12 +966,27 @@ export class SqliteStore implements Store {
   }
 
   insertReview(r: Review): void {
-    this.db
-      .prepare(
-        `INSERT INTO review (id, tenant_id, crew_run_id, task_id, attempt, decision, feedback, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(r.id, r.tenantId, r.crewRunId, r.taskId, r.attempt, r.decision, r.feedback, r.createdAt);
+    assertCrewMutationAllowed();
+    const insert = this.db.transaction(() => {
+      if (this.listReviewsForTask(r.taskId).some((review) => review.attempt === r.attempt))
+        throw new PostboxError('CONFLICT', 'review already recorded for attempt');
+      this.db
+        .prepare(
+          `INSERT INTO review (id, tenant_id, crew_run_id, task_id, attempt, decision, feedback, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          r.id,
+          r.tenantId,
+          r.crewRunId,
+          r.taskId,
+          r.attempt,
+          r.decision,
+          r.feedback,
+          r.createdAt,
+        );
+    });
+    insert.immediate();
   }
   listReviewsForTask(taskId: string): Review[] {
     const rows = this.db
@@ -882,6 +1008,7 @@ export class SqliteStore implements Store {
     return r ? toRoleDefinition(r) : undefined;
   }
   upsertRoleDefinition(tenantId: string, def: RoleDefinition, projectPath = ''): void {
+    assertCrewMutationAllowed();
     this.db
       .prepare(
         `INSERT INTO crew_role (tenant_id, project_path, key, label, kind, description, prompt, model, tags)
@@ -904,6 +1031,7 @@ export class SqliteStore implements Store {
       );
   }
   deleteRoleDefinition(tenantId: string, key: string, projectPath = ''): void {
+    assertCrewMutationAllowed();
     this.db
       .prepare('DELETE FROM crew_role WHERE tenant_id = ? AND project_path = ? AND key = ?')
       .run(tenantId, projectPath, key);
@@ -916,6 +1044,7 @@ export class SqliteStore implements Store {
     return r ? toProjectSettings(r) : undefined;
   }
   upsertProject(project: ProjectSettings): void {
+    assertCrewMutationAllowed();
     this.db
       .prepare(
         `INSERT INTO crew_project (tenant_id, project_path, max_parallel_workers)
@@ -942,6 +1071,7 @@ export class SqliteStore implements Store {
   }
 
   insertCrewActivity(e: CrewActivityEvent): void {
+    assertCrewMutationAllowed();
     this.db
       .prepare(
         `INSERT INTO crew_activity (id, tenant_id, crew_run_id, kind, actor_id, role, task_id, summary, detail, created_at)
@@ -978,11 +1108,13 @@ export class SqliteStore implements Store {
       : undefined;
   }
   insertTopic(topic: Topic): void {
+    assertCrewMutationAllowed();
     this.db
       .prepare('INSERT INTO topic (id, tenant_id, name, created_at) VALUES (?, ?, ?, ?)')
       .run(topic.id, topic.tenantId, topic.name, topic.createdAt);
   }
   insertSubscription(s: Subscription): void {
+    assertCrewMutationAllowed();
     this.db
       .prepare(
         `INSERT INTO subscription (id, tenant_id, topic_id, actor_id, created_at)
@@ -991,6 +1123,7 @@ export class SqliteStore implements Store {
       .run(s.id, s.tenantId, s.topicId, s.actorId, s.createdAt);
   }
   deleteSubscription(topicId: string, actorId: string): void {
+    assertCrewMutationAllowed();
     this.db
       .prepare('DELETE FROM subscription WHERE topic_id = ? AND actor_id = ?')
       .run(topicId, actorId);
@@ -1015,6 +1148,7 @@ export class SqliteStore implements Store {
   }
 
   close(): void {
+    assertCrewMutationAllowed();
     this.db.close();
   }
 }

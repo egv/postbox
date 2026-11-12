@@ -2,6 +2,7 @@ import type {
   Actor,
   Credential,
   CrewMember,
+  CrewChangeRecord,
   CrewRun,
   Delivery,
   DeliveryState,
@@ -18,7 +19,15 @@ import type {
   Topic,
 } from '../domain/types';
 import { DEFAULT_TENANT } from '../domain/types';
-import type { InboxEntry, Store } from './store';
+import { PostboxError } from '../domain/errors';
+import {
+  assertCrewMutationAllowed,
+  assertSynchronousCrewCallback,
+  runSynchronousCrewCallback,
+  canonicalCrewPayload,
+  type InboxEntry,
+  type Store,
+} from './store';
 import { BUILTIN_ROLE_PRESETS } from '../services/role-presets';
 
 /** In-memory Store for fast tests. Not durable. */
@@ -33,6 +42,8 @@ export class MemoryStore implements Store {
   private crewRuns = new Map<string, CrewRun>();
   private crewMembers = new Map<string, CrewMember>();
   private tasks = new Map<string, Task>();
+  private crewRevisions = new Map<string, number>();
+  private crewRecords = new Map<string, CrewChangeRecord>();
   private reviews = new Map<string, Review>();
   private crewActivity: CrewActivityEvent[] = [];
   private topics = new Map<string, Topic>();
@@ -67,6 +78,7 @@ export class MemoryStore implements Store {
     return this.tenants.get(id);
   }
   insertTenant(tenant: Tenant): void {
+    assertCrewMutationAllowed();
     this.tenants.set(tenant.id, { ...tenant });
   }
 
@@ -74,6 +86,7 @@ export class MemoryStore implements Store {
     return this.actors.get(this.actorKey(tenantId, id));
   }
   insertActor(actor: Actor): void {
+    assertCrewMutationAllowed();
     this.actors.set(this.actorKey(actor.tenantId, actor.id), { ...actor });
   }
   listActors(tenantId: string): Actor[] {
@@ -93,6 +106,7 @@ export class MemoryStore implements Store {
   }
 
   insertCredential(credential: Credential): void {
+    assertCrewMutationAllowed();
     this.credentials.set(credential.tokenHash, { ...credential });
   }
   getCredentialByTokenHash(tokenHash: string): Credential | undefined {
@@ -100,6 +114,7 @@ export class MemoryStore implements Store {
   }
 
   insertMessage(message: Message): void {
+    assertCrewMutationAllowed();
     this.messages.set(message.id, { ...message });
   }
   getMessage(tenantId: string, id: string): Message | undefined {
@@ -114,6 +129,7 @@ export class MemoryStore implements Store {
   }
 
   insertDelivery(delivery: Delivery): void {
+    assertCrewMutationAllowed();
     this.deliveries.set(delivery.id, { ...delivery });
   }
   listPendingInbox(tenantId: string, recipientActorId: string, limit: number): InboxEntry[] {
@@ -163,10 +179,12 @@ export class MemoryStore implements Store {
     return n;
   }
   setDeliveryState(id: string, state: DeliveryState, ackedAt: string | null): void {
+    assertCrewMutationAllowed();
     const d = this.deliveries.get(id);
     if (d) this.deliveries.set(id, { ...d, state, ackedAt });
   }
   ageOutDeliveriesBefore(cutoffIso: string): number {
+    assertCrewMutationAllowed();
     let n = 0;
     for (const d of this.deliveries.values()) {
       if (d.state === 'pending' && d.createdAt < cutoffIso) {
@@ -178,6 +196,7 @@ export class MemoryStore implements Store {
   }
 
   upsertPresence(presence: Presence): void {
+    assertCrewMutationAllowed();
     this.presences.set(presence.actorId, { ...presence });
   }
   getPresence(tenantId: string, actorId: string): Presence | undefined {
@@ -191,11 +210,13 @@ export class MemoryStore implements Store {
     return [...this.presences.values()].filter((p) => p.online);
   }
   setPresenceOnline(actorId: string, online: boolean, updatedAt: string): void {
+    assertCrewMutationAllowed();
     const p = this.presences.get(actorId);
     if (p) this.presences.set(actorId, { ...p, online, updatedAt });
   }
 
   insertReservation(reservation: Reservation): void {
+    assertCrewMutationAllowed();
     this.reservations.set(reservation.id, { ...reservation });
   }
   getReservation(tenantId: string, id: string): Reservation | undefined {
@@ -214,10 +235,12 @@ export class MemoryStore implements Store {
     );
   }
   releaseReservation(id: string, releasedAt: string): void {
+    assertCrewMutationAllowed();
     const r = this.reservations.get(id);
     if (r) this.reservations.set(id, { ...r, state: 'released', releasedAt });
   }
   releaseHeldReservationsByHolder(holderActorId: string, releasedAt: string): string[] {
+    assertCrewMutationAllowed();
     const paths: string[] = [];
     for (const r of this.reservations.values()) {
       if (r.holderActorId === holderActorId && r.state === 'held') {
@@ -229,14 +252,18 @@ export class MemoryStore implements Store {
   }
 
   insertCrewRun(run: CrewRun): void {
+    assertCrewMutationAllowed();
     this.crewRuns.set(run.id, structuredClone(run));
+    this.crewRevisions.set(run.id, 0);
   }
   getCrewRun(tenantId: string, id: string): CrewRun | undefined {
     const r = this.crewRuns.get(id);
     return r && r.tenantId === tenantId ? structuredClone(r) : undefined;
   }
   updateCrewRun(run: CrewRun): void {
+    assertCrewMutationAllowed();
     this.crewRuns.set(run.id, structuredClone(run));
+    this.bumpCrewRevision(run.id);
   }
   listCrewRuns(tenantId: string): CrewRun[] {
     return [...this.crewRuns.values()]
@@ -246,6 +273,7 @@ export class MemoryStore implements Store {
   }
 
   insertCrewMember(member: CrewMember): void {
+    assertCrewMutationAllowed();
     this.crewMembers.set(member.id, { ...member });
   }
   getCrewMember(tenantId: string, id: string): CrewMember | undefined {
@@ -262,11 +290,90 @@ export class MemoryStore implements Store {
     return undefined;
   }
   updateCrewMember(member: CrewMember): void {
+    assertCrewMutationAllowed();
     this.crewMembers.set(member.id, { ...member });
   }
 
+  getCrewRevision(tenantId: string, runId: string): number {
+    if (!this.getCrewRun(tenantId, runId)) throw new PostboxError('NOT_FOUND', 'unknown run');
+    return this.crewRevisions.get(runId) ?? 0;
+  }
+  private bumpCrewRevision(runId: string): void {
+    if (this.crewRuns.has(runId))
+      this.crewRevisions.set(runId, (this.crewRevisions.get(runId) ?? 0) + 1);
+  }
+  withCrewTransaction<T>(
+    tenantId: string,
+    runId: string,
+    expectedRevision: number | null,
+    operation: () => T & (T extends PromiseLike<unknown> ? never : unknown),
+  ): T {
+    assertSynchronousCrewCallback(operation);
+    const revision = this.getCrewRevision(tenantId, runId);
+    if (expectedRevision !== null && expectedRevision !== revision)
+      throw new PostboxError('CONFLICT', 'stale crew revision');
+    const snapshot = structuredClone({
+      actors: this.actors,
+      crewRuns: this.crewRuns,
+      crewMembers: this.crewMembers,
+      tasks: this.tasks,
+      reviews: this.reviews,
+      crewActivity: this.crewActivity,
+      reservations: this.reservations,
+      crewRevisions: this.crewRevisions,
+      crewRecords: this.crewRecords,
+    });
+    try {
+      return runSynchronousCrewCallback(operation);
+    } catch (error) {
+      this.actors = snapshot.actors;
+      this.crewRuns = snapshot.crewRuns;
+      this.crewMembers = snapshot.crewMembers;
+      this.tasks = snapshot.tasks;
+      this.reviews = snapshot.reviews;
+      this.crewActivity = snapshot.crewActivity;
+      this.reservations = snapshot.reservations;
+      this.crewRevisions = snapshot.crewRevisions;
+      this.crewRecords = snapshot.crewRecords;
+      throw error;
+    }
+  }
+
+  getCrewRecord(
+    tenantId: string,
+    runId: string,
+    kind: CrewChangeRecord['kind'],
+    key: string,
+  ): CrewChangeRecord | undefined {
+    const record = this.crewRecords.get(JSON.stringify([tenantId, runId, kind, key]));
+    return record ? structuredClone(record) : undefined;
+  }
+  listCrewRecords(tenantId: string, runId: string): CrewChangeRecord[] {
+    return [...this.crewRecords.values()]
+      .filter((r) => r.tenantId === tenantId && r.crewRunId === runId)
+      .map((r) => structuredClone(r));
+  }
+  putCrewRecord(record: CrewChangeRecord): CrewChangeRecord {
+    assertCrewMutationAllowed();
+    this.getCrewRevision(record.tenantId, record.crewRunId);
+    const previous = this.getCrewRecord(record.tenantId, record.crewRunId, record.kind, record.key);
+    if (previous) {
+      if (canonicalCrewPayload(previous.payload) !== canonicalCrewPayload(record.payload))
+        throw new PostboxError('CONFLICT', 'idempotency conflict');
+      return previous;
+    }
+    this.crewRecords.set(
+      JSON.stringify([record.tenantId, record.crewRunId, record.kind, record.key]),
+      structuredClone(record),
+    );
+    this.bumpCrewRevision(record.crewRunId);
+    return structuredClone(record);
+  }
+
   insertTask(task: Task): void {
+    assertCrewMutationAllowed();
     this.tasks.set(task.id, structuredClone(task));
+    this.bumpCrewRevision(task.crewRunId);
   }
   getTask(tenantId: string, id: string): Task | undefined {
     const t = this.tasks.get(id);
@@ -279,7 +386,9 @@ export class MemoryStore implements Store {
       .map((t) => structuredClone(t));
   }
   updateTask(task: Task): void {
+    assertCrewMutationAllowed();
     this.tasks.set(task.id, structuredClone(task));
+    this.bumpCrewRevision(task.crewRunId);
   }
   claimOneReadyTask(
     crewRunId: string,
@@ -287,6 +396,7 @@ export class MemoryStore implements Store {
     roleKey: string,
     now: string,
   ): Task | undefined {
+    assertCrewMutationAllowed();
     // A task with no role is a plain `worker` task; a tagged task is claimable
     // only by a member whose role key matches (feature 006 FR-005).
     const ready = [...this.tasks.values()]
@@ -301,11 +411,16 @@ export class MemoryStore implements Store {
     if (!task) return undefined;
     const claimed: Task = { ...task, state: 'claimed', claimedBy: workerActorId, updatedAt: now };
     this.tasks.set(task.id, claimed);
+    this.bumpCrewRevision(crewRunId);
     return structuredClone(claimed);
   }
 
   insertReview(review: Review): void {
+    assertCrewMutationAllowed();
+    if (this.listReviewsForTask(review.taskId).some((r) => r.attempt === review.attempt))
+      throw new PostboxError('CONFLICT', 'review already recorded for attempt');
     this.reviews.set(review.id, { ...review });
+    this.bumpCrewRevision(review.crewRunId);
   }
   listReviewsForTask(taskId: string): Review[] {
     return [...this.reviews.values()].filter((r) => r.taskId === taskId);
@@ -323,9 +438,11 @@ export class MemoryStore implements Store {
     return def ? { ...def } : undefined;
   }
   upsertRoleDefinition(tenantId: string, def: RoleDefinition, projectPath = ''): void {
+    assertCrewMutationAllowed();
     this.roleDefinitions.set(this.roleKey(tenantId, projectPath, def.key), { ...def });
   }
   deleteRoleDefinition(tenantId: string, key: string, projectPath = ''): void {
+    assertCrewMutationAllowed();
     this.roleDefinitions.delete(this.roleKey(tenantId, projectPath, key));
   }
 
@@ -334,6 +451,7 @@ export class MemoryStore implements Store {
     return p ? { ...p } : undefined;
   }
   upsertProject(project: ProjectSettings): void {
+    assertCrewMutationAllowed();
     this.projects.set(this.projectKey(project.tenantId, project.projectPath), { ...project });
   }
   listProjects(tenantId: string): ProjectSettings[] {
@@ -349,6 +467,7 @@ export class MemoryStore implements Store {
   }
 
   insertCrewActivity(event: CrewActivityEvent): void {
+    assertCrewMutationAllowed();
     this.crewActivity.push({ ...event });
   }
   listCrewActivity(crewRunId: string): CrewActivityEvent[] {
@@ -365,15 +484,18 @@ export class MemoryStore implements Store {
     return undefined;
   }
   insertTopic(topic: Topic): void {
+    assertCrewMutationAllowed();
     this.topics.set(topic.id, { ...topic });
   }
   insertSubscription(subscription: Subscription): void {
+    assertCrewMutationAllowed();
     const existing = [...this.subscriptions.values()].find(
       (s) => s.topicId === subscription.topicId && s.actorId === subscription.actorId,
     );
     if (!existing) this.subscriptions.set(subscription.id, { ...subscription });
   }
   deleteSubscription(topicId: string, actorId: string): void {
+    assertCrewMutationAllowed();
     for (const [id, s] of this.subscriptions) {
       if (s.topicId === topicId && s.actorId === actorId) this.subscriptions.delete(id);
     }
@@ -397,6 +519,7 @@ export class MemoryStore implements Store {
   }
 
   close(): void {
+    assertCrewMutationAllowed();
     // no-op
   }
 }

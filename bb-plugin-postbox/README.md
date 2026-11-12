@@ -47,3 +47,23 @@ Open the **Postbox** entry in the bb sidebar. No engine process to start.
 npm --prefix .. run build:plugin-engine   # vendor/engine.mjs (run when src/ changes)
 bb plugin build                           # dist/server.js + dist/app.js + dist/app.css
 ```
+
+## Dependencies and decisions
+
+The run detail shows pending planner updates, decisions, dependency waits, and
+current-attempt review status alongside the recorded reason, references,
+evidence, affected tasks, dependencies, and requester/planner/applier identities.
+Use **Request change** to submit a bounded request for unclaimed, unfinished work.
+When a decision is needed, select the authorized affected tasks, enter guidance,
+and choose **Authorize** or **Decline**. If a response is uncertain, retry the
+unchanged form: the panel reuses its request key. A confirmed conflict refreshes
+the run so the next attempt uses its current revision. A paused run is resumed
+separately with **Resume**.
+
+To hand off already accepted upstream code, request a bounded task in this run
+that identifies the source artifact, the prior acceptance evidence, and the
+verification to perform against the current code. Have a worker verify it and a
+separate reviewer SHIP the handoff task, then make the dependent wait on that
+same-run task. A URL, an issue, or a worker's assertion alone does not satisfy
+the dependency. Postbox does not discover GitHub issues or import another run's
+tasks automatically. Completion awaiting review does not unblock dependents.

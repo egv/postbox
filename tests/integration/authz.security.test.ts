@@ -14,43 +14,44 @@ describe('security: reply spoofing is rejected (sender/correlation binding)', ()
     const b = await h.registerActor('B'); // intended responder
     const c = await h.registerActor('C'); // attacker
 
-    const pending = h.app.inject({
-      method: 'POST',
-      url: '/v1/requests',
-      headers: { 'x-postbox-actor': a },
-      payload: { dest: b, body: { q: 'ready?' }, deadlineSeconds: 10 },
+    // Start the lazy injection immediately, then wait for observable delivery.
+    // A fixed delay can expire before the request reaches B under suite load.
+    const pending = h.app
+      .inject({
+        method: 'POST',
+        url: '/v1/requests',
+        headers: { 'x-postbox-actor': a },
+        payload: { dest: b, body: { q: 'ready?' }, deadlineSeconds: 10 },
+      })
+      .then((response) => response);
+
+    // A's correlation id is observable to anyone who can read A's traffic;
+    // simulate a leak by reading B's inbox for it.
+    const got = await h.app.inject({
+      method: 'GET',
+      url: '/v1/inbox?wait=1',
+      headers: { 'x-postbox-actor': b },
     });
+    const deliveries = (got.json() as { deliveries: Array<{ message: { correlationId: string } }> })
+      .deliveries;
+    expect(deliveries).toHaveLength(1);
+    const correlationId = deliveries[0]!.message.correlationId;
 
-    setTimeout(() => {
-      void (async () => {
-        // A's correlation id is observable to anyone who can read A's traffic;
-        // simulate a leak by reading B's inbox for it.
-        const got = await h.app.inject({
-          method: 'GET',
-          url: '/v1/inbox',
-          headers: { 'x-postbox-actor': b },
-        });
-        const correlationId = (
-          got.json() as { deliveries: Array<{ message: { correlationId: string } }> }
-        ).deliveries[0]!.message.correlationId;
-
-        // Attacker C forges a reply with the leaked correlation id → must NOT be
-        // accepted as the answer (wrong sender).
-        await h.app.inject({
-          method: 'POST',
-          url: '/v1/replies',
-          headers: { 'x-postbox-actor': c },
-          payload: { correlationId, dest: a, body: { a: 'SPOOFED' } },
-        });
-        // The genuine responder B replies → this is the one A must accept.
-        await h.app.inject({
-          method: 'POST',
-          url: '/v1/replies',
-          headers: { 'x-postbox-actor': b },
-          payload: { correlationId, dest: a, body: { a: 'genuine' } },
-        });
-      })();
-    }, 20);
+    // Attacker C forges a reply with the leaked correlation id → must NOT be
+    // accepted as the answer (wrong sender).
+    await h.app.inject({
+      method: 'POST',
+      url: '/v1/replies',
+      headers: { 'x-postbox-actor': c },
+      payload: { correlationId, dest: a, body: { a: 'SPOOFED' } },
+    });
+    // The genuine responder B replies → this is the one A must accept.
+    await h.app.inject({
+      method: 'POST',
+      url: '/v1/replies',
+      headers: { 'x-postbox-actor': b },
+      payload: { correlationId, dest: a, body: { a: 'genuine' } },
+    });
 
     const res = await pending;
     expect(res.statusCode).toBe(200);

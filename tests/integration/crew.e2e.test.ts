@@ -51,6 +51,7 @@ describe('US1: crew run end-to-end (FakeSpawner)', () => {
     // Drive the crew: claim ready tasks, complete, review SHIP, until done.
     // Asserts the concurrency cap and dependency ordering as it goes.
     const seenOrder: string[] = [];
+    const reviewed = new Set<string>();
     for (let guard = 0; guard < 50; guard += 1) {
       const detail = h.services.crew.getRunDetail(op, run.id);
       if (detail.run.state === 'done') break;
@@ -70,8 +71,9 @@ describe('US1: crew run end-to-end (FakeSpawner)', () => {
       }
       // Reviewer ships everything awaiting review.
       for (const t of h.services.crew.getRunDetail(op, run.id).tasks) {
-        if (t.state === 'completed') {
+        if (t.state === 'completed' && !reviewed.has(t.id)) {
           await h.services.crew.submitReview(caller(reviewer), run.id, t.id, 'SHIP', 'lgtm');
+          reviewed.add(t.id);
         }
       }
     }
@@ -128,4 +130,34 @@ describe('US1: crew run end-to-end (FakeSpawner)', () => {
     ).rejects.toMatchObject({ code: 'INVALID_PLAN' });
     expect(h.services.crew.getRunDetail(op, run.id).run.state).toBe('failed');
   });
+});
+
+it('does not release a dependent when only one of two completed prerequisites ships', async () => {
+  h = await makeHarness();
+  const op = caller('operator');
+  const run = await h.services.crew.start(op, {
+    brief: 'two gates',
+    workingContext: { repoPath: '/tmp/test', isolation: 'shared' },
+    config: { mode: 'autonomous', workerConcurrency: 2, reviewIterationCap: 3 },
+  });
+  await h.services.crew.submitPlan(caller(membersByRole(run.id, 'planner')[0]!), run.id, [
+    { id: 'a', description: 'a' },
+    { id: 'b', description: 'b' },
+    { id: 'dependent', description: 'dependent', dependsOn: ['a', 'b'] },
+  ]);
+  const workers = membersByRole(run.id, 'worker');
+  const first = h.services.crew.claimTask(caller(workers[0]!), run.id)!;
+  const second = h.services.crew.claimTask(caller(workers[1]!), run.id)!;
+  await h.services.crew.reportOutcome(caller(workers[0]!), run.id, first.id, 'completed');
+  await h.services.crew.reportOutcome(caller(workers[1]!), run.id, second.id, 'completed');
+  await h.services.crew.submitReview(
+    caller(membersByRole(run.id, 'reviewer')[0]!),
+    run.id,
+    first.id,
+    'SHIP',
+    'accepted',
+  );
+  expect(
+    h.services.crew.getRunDetail(op, run.id).tasks.find((t) => t.id.endsWith(':dependent'))?.state,
+  ).toBe('blocked');
 });

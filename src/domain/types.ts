@@ -230,6 +230,16 @@ export interface CrewMember {
   createdAt: string;
 }
 
+/** Append-only request, blocker, decision or amendment and its durable idempotent result. */
+export interface CrewChangeRecord {
+  tenantId: string;
+  crewRunId: string;
+  kind: 'blocker' | 'request' | 'decision' | 'amendment';
+  key: string;
+  payload: Record<string, unknown>;
+  result: Record<string, unknown>;
+}
+
 export interface Task {
   id: string;
   tenantId: string;

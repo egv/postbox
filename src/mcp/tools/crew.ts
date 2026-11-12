@@ -1,6 +1,16 @@
-import { Type } from '@sinclair/typebox';
+import { Type, type TSchema } from '@sinclair/typebox';
+import { Value } from '@sinclair/typebox/value';
+import { PostboxError } from '../../domain/errors';
 import {
   PlanSubmissionSchema,
+  BlockerSchema,
+  ChangeRequestSchema,
+  AmendmentSchema,
+  DecisionSchema,
+  type BlockerInput,
+  type ChangeRequestInput,
+  type AmendmentInput,
+  type DecisionInput,
   ReviewSubmissionSchema,
   StartCrewRunSchema,
 } from '../../contracts/crew';
@@ -17,8 +27,9 @@ const OutcomeToolSchema = Type.Object(
     taskId: Type.String(),
     outcome: Type.Union([Type.Literal('completed'), Type.Literal('failed')]),
     note: Type.Optional(Type.String()),
+    blocker: Type.Optional(BlockerSchema),
   },
-  { $id: 'CrewOutcomeTool' },
+  { $id: 'CrewOutcomeTool', additionalProperties: false },
 );
 const SteerSchema = Type.Object(
   { crewRunId: Type.String(), guidance: Type.String() },
@@ -32,6 +43,22 @@ const ReviewToolSchema = Type.Intersect([
   Type.Object({ crewRunId: Type.String(), taskId: Type.String() }),
   ReviewSubmissionSchema,
 ]);
+
+const RequestToolSchema = Type.Object(
+  { crewRunId: Type.String(), ...ChangeRequestSchema.properties },
+  { additionalProperties: false },
+);
+const AmendmentToolSchema = Type.Object(
+  { crewRunId: Type.String(), ...AmendmentSchema.properties },
+  { additionalProperties: false },
+);
+const DecisionToolSchema = Type.Object(
+  { crewRunId: Type.String(), requestId: Type.String(), ...DecisionSchema.properties },
+  { additionalProperties: false },
+);
+function validateTool(schema: TSchema, args: unknown): void {
+  if (!Value.Check(schema, args)) throw new PostboxError('INVALID_BODY', 'invalid tool input');
+}
 
 interface PlanArgs {
   crewRunId: string;
@@ -120,13 +147,59 @@ export const crewTools: ToolDef[] = [
     description: 'Worker role: report a claimed task as completed or failed.',
     inputSchema: OutcomeToolSchema,
     handler: async (services, ctx, args) => {
+      validateTool(OutcomeToolSchema, args);
       await services.crew.reportOutcome(
         requireCaller(ctx),
         args.crewRunId as string,
         args.taskId as string,
         args.outcome as 'completed' | 'failed',
+        args.blocker as BlockerInput | undefined,
+        args.note as string | undefined,
       );
       return { ok: true };
+    },
+  },
+  {
+    name: 'postbox_crew_request_change',
+    description: 'Request a bounded change to this run.',
+    inputSchema: RequestToolSchema,
+    handler: (services, ctx, args) => {
+      validateTool(RequestToolSchema, args);
+      const { crewRunId, ...input } = args;
+      return services.crew.requestChange(
+        requireCaller(ctx),
+        crewRunId as string,
+        input as ChangeRequestInput,
+      );
+    },
+  },
+  {
+    name: 'postbox_crew_amend_graph',
+    description: 'Planner: apply a bounded additive graph amendment.',
+    inputSchema: AmendmentToolSchema,
+    handler: (services, ctx, args) => {
+      validateTool(AmendmentToolSchema, args);
+      const { crewRunId, ...input } = args;
+      return services.crew.amendGraph(
+        requireCaller(ctx),
+        crewRunId as string,
+        input as AmendmentInput,
+      );
+    },
+  },
+  {
+    name: 'postbox_crew_decide_change',
+    description: 'Operator: resolve a graph change decision.',
+    inputSchema: DecisionToolSchema,
+    handler: (services, ctx, args) => {
+      validateTool(DecisionToolSchema, args);
+      const { crewRunId, requestId, ...input } = args;
+      return services.crew.decideChange(
+        requireCaller(ctx),
+        crewRunId as string,
+        requestId as string,
+        input as DecisionInput,
+      );
     },
   },
   {

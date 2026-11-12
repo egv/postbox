@@ -1,7 +1,10 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { PostboxError } from '../domain/errors';
 import type {
   Actor,
   Credential,
   CrewMember,
+  CrewChangeRecord,
   CrewRun,
   Delivery,
   DeliveryState,
@@ -98,6 +101,25 @@ export interface Store {
   /** Resolve a crew member by its bb thread id (feature 003 identity). */
   getCrewMemberByThreadId(tenantId: string, bbThreadId: string): CrewMember | undefined;
 
+  /** Synchronous atomic run mutation; callbacks must not await. Revision and
+   * all reads/writes are protected by the same immediate transaction. */
+  withCrewTransaction<T>(
+    tenantId: string,
+    runId: string,
+    expectedRevision: number | null,
+    operation: () => T & (T extends PromiseLike<unknown> ? never : unknown),
+  ): T;
+  getCrewRevision(tenantId: string, runId: string): number;
+
+  putCrewRecord(record: CrewChangeRecord): CrewChangeRecord;
+  getCrewRecord(
+    tenantId: string,
+    runId: string,
+    kind: CrewChangeRecord['kind'],
+    key: string,
+  ): CrewChangeRecord | undefined;
+  listCrewRecords(tenantId: string, runId: string): CrewChangeRecord[];
+
   // Tasks
   insertTask(task: Task): void;
   getTask(tenantId: string, id: string): Task | undefined;
@@ -156,4 +178,55 @@ export interface Store {
 
   /** Release resources (e.g. close the DB handle). */
   close(): void;
+}
+
+/** Stable representation of a JSON payload for idempotency comparison. */
+export function canonicalCrewPayload(value: unknown): string {
+  const normalize = (item: unknown): unknown => {
+    if (Array.isArray(item)) return item.map(normalize);
+    if (item && typeof item === 'object')
+      return Object.fromEntries(
+        Object.entries(item)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([key, entry]) => [key, normalize(entry)]),
+      );
+    return item;
+  };
+  return JSON.stringify(normalize(value));
+}
+
+const crewTransactionContext = new AsyncLocalStorage<{ active: boolean }>();
+
+/** A continuation created by a transaction cannot mutate the store after it ends. */
+export function assertCrewMutationAllowed(): void {
+  const context = crewTransactionContext.getStore();
+  if (context && !context.active)
+    throw new PostboxError('CONFLICT', 'crew transaction callback has ended');
+}
+
+export function runSynchronousCrewCallback<T>(operation: () => T): T {
+  const context = { active: true };
+  return crewTransactionContext.run(context, () => {
+    try {
+      return assertSynchronousCrewResult(operation());
+    } finally {
+      context.active = false;
+    }
+  });
+}
+
+/** Reject declared async callbacks before invocation, and roll back returned thenables. */
+export function assertSynchronousCrewCallback(operation: () => unknown): void {
+  if (Object.prototype.toString.call(operation) === '[object AsyncFunction]') {
+    throw new PostboxError('INVALID_BODY', 'crew transaction callback must be synchronous');
+  }
+}
+export function assertSynchronousCrewResult<T>(result: T): T {
+  if ((typeof result === 'object' && result !== null) || typeof result === 'function') {
+    if (typeof (result as { then?: unknown }).then === 'function') {
+      if (result instanceof Promise) void result.catch(() => undefined);
+      throw new PostboxError('INVALID_BODY', 'crew transaction callback must be synchronous');
+    }
+  }
+  return result;
 }

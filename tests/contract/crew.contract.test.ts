@@ -41,6 +41,7 @@ describe('US1 contract parity: crew orchestration over MCP', () => {
     const workerMcp = await h.mcpFor(ctx(worker));
     const reviewerMcp = await h.mcpFor(ctx(reviewer));
 
+    const reviewed = new Set<string>();
     for (let guard = 0; guard < 20; guard += 1) {
       const status = await callTool<{ state: string; tasks: Array<{ id: string; state: string }> }>(
         opMcp,
@@ -59,13 +60,14 @@ describe('US1 contract parity: crew orchestration over MCP', () => {
         });
       }
       for (const t of status.tasks) {
-        if (t.state === 'completed') {
+        if (t.state === 'completed' && !reviewed.has(t.id)) {
           await callTool(reviewerMcp, 'postbox_crew_submit_review', {
             crewRunId: run.id,
             taskId: t.id,
             decision: 'SHIP',
             feedback: 'ok',
           });
+          reviewed.add(t.id);
         }
       }
     }

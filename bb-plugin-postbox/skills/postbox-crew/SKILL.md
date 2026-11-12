@@ -121,3 +121,43 @@ decisions; Pause / Resume / Cancel / Steer).
 - If a member fails to spawn (e.g. a missing/invalid project), it is marked
   **dead** with the reason on the run timeline, and a run whose planner can't
   spawn goes to **failed** — it no longer sits silently in `planning`.
+
+
+## Missing prerequisites after plan submission
+
+- A worker reports `outcome: "failed"` with a structured `blocker`: `kind` is
+  `technical_dependency`, `owner_decision`, or `execution_failure`; provide the
+  actual `reason`, source `references`, retained `evidence`, and optional
+  `suggestedPrerequisite`. A technical report releases the claim and asks the
+  planner to update this run. It does not approve new scope.
+- A supervisor/operator uses **Request change** in the panel, or the HTTP/MCP
+  request operation. A live planner can use `crew_request_change` with bounded
+  `affectedTaskIds`, scope rationale, evidence and an explicit in-scope
+  assessment. Currently claimed work must first be safely yielded by its worker;
+  completed work cannot be rewritten. Unknown scope needs an operator decision.
+- The planner reads `crew_status` for the request ID and current `revision`, then
+  calls `crew_amend_graph` with an idempotency `key`, `requestId`,
+  `expectedRevision`, in-scope assessment, new `tasks` and additive `edges`. Use
+  full task IDs (`runId:taskId`). Each added node must be a prerequisite of an
+  authorized affected task. Cycles, missing/foreign IDs and unsafe rewrites are
+  rejected atomically. Never resubmit a replacement whole plan.
+- Only independent SHIP for the current attempt satisfies a dependency. Put
+  implementation children after their design's accepted review; worker-completed
+  or documented work alone cannot unblock them. Prior SHIP work and histories
+  stay intact. A paused run still requires explicit **Resume**.
+- Retry an uncertain response with the exact same key and payload. After a
+  definite revision conflict, read fresh status, reassess and use a new envelope.
+  Reusing a key with changed content conflicts. The panel handles this distinction
+  while retaining form input.
+- Operator decisions use the panel, HTTP, or `postbox_crew_decide_change` over
+  MCP with the existing tenant/operator identity. A crew member cannot act as
+  the operator. `postbox_crew_request_change` and `postbox_crew_amend_graph` are
+  the corresponding MCP request and planner operations.
+
+A known accepted upstream artifact can be represented by a same-run verification
+task with source and acceptance evidence, independently reviewed before its
+dependent continues. Postbox does not discover arbitrary GitHub issues or import
+foreign run tasks. This flow adds no shared-user agent pool or new identity model.
+
+Build and test engine changes in isolation; deploy a shared embedded-engine
+update in a coordinated window, keeping active crews running until then.

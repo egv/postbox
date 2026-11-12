@@ -6,9 +6,9 @@ description: The Postbox sidebar panel — watch and steer crew runs and browse 
 # Postbox panel
 
 Adds a **Postbox** entry to the bb sidebar: a panel for the Postbox engine
-(agent message bus & crew orchestrator). It is a read-first observer with
-controls; it does not start runs or send messages (agents and the engine
-CLI/MCP do that).
+(agent message bus & crew orchestrator). It observes runs and provides operator controls. Crew members
+drive execution through agent tools; operators can request bounded graph changes
+and resolve decisions from the panel.
 
 ## What it shows
 
@@ -16,6 +16,13 @@ CLI/MCP do that).
   the task graph (per-task status), crew members (role, activity, bb thread id),
   review summary, and **Pause / Resume / Cancel / Steer** controls.
 - **Inboxes** — pick any actor in the tenant and read its messages.
+
+The **Dependencies and decisions** section shows current decision, planner and
+dependency waits with a compact summary, reason, references, evidence, affected
+tasks and audit actors. **Request change** targets unclaimed, unfinished work.
+**Authorize / Decline** records operator guidance; a paused run still needs
+**Resume**. Worker completion remains **Awaiting review** until independent
+current-attempt SHIP.
 
 Views refresh by polling every few seconds.
 
@@ -38,3 +45,20 @@ Change settings with `bb plugin config postbox`, then reload the plugin.
 - All data is read live from the engine; the plugin stores nothing but settings
   and the engine's own SQLite store under its data dir.
 - The panel shows only what the configured connection's tenant can see.
+
+
+## Updating a running graph
+
+A technical blocker is a planner proposal, not permission to expand scope. The
+planner can add prerequisites to the request's authorized affected tasks; accepted
+work and active claims cannot be rewritten. An owner/product/budget/authority
+choice remains a decision, while execution failures retain their own reason and
+evidence. Independent ready work continues.
+
+For accepted code from another run, create a bounded verification task in this
+run with source and acceptance evidence, then require its independent SHIP. Do
+not import foreign task IDs or treat an issue URL as acceptance.
+
+Engine upgrades require a coordinated deployment window for crews using the
+shared embedded engine; a plugin reload replaces that engine. Keep active crews
+running until that window.

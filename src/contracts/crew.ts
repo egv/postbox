@@ -65,10 +65,85 @@ export const PlanSubmissionSchema = Type.Object(
 );
 export type PlanSubmissionInput = Static<typeof PlanSubmissionSchema>;
 
+const NonEmpty = Type.String({ minLength: 1, pattern: '.*\\S.*' });
+export const BlockerSchema = Type.Object(
+  {
+    kind: Type.Union([
+      Type.Literal('technical_dependency'),
+      Type.Literal('owner_decision'),
+      Type.Literal('execution_failure'),
+    ]),
+    reason: NonEmpty,
+    references: Type.Array(NonEmpty),
+    evidence: Type.Array(NonEmpty),
+    suggestedPrerequisite: Type.Optional(NonEmpty),
+  },
+  { additionalProperties: false },
+);
+export type BlockerInput = Static<typeof BlockerSchema>;
+const AssessmentSchema = Type.Object(
+  { inScope: Type.Boolean(), rationale: NonEmpty },
+  { additionalProperties: false },
+);
+export const ChangeRequestSchema = Type.Object(
+  {
+    key: NonEmpty,
+    affectedTaskIds: Type.Array(NonEmpty, { minItems: 1, uniqueItems: true }),
+    scopeRationale: NonEmpty,
+    reason: NonEmpty,
+    references: Type.Array(NonEmpty),
+    evidence: Type.Array(NonEmpty),
+    blockerId: Type.Optional(NonEmpty),
+    requiresDecision: Type.Boolean(),
+    assessment: Type.Optional(AssessmentSchema),
+  },
+  { $id: 'CrewChangeRequest', additionalProperties: false },
+);
+export type ChangeRequestInput = Static<typeof ChangeRequestSchema>;
+export const AmendmentSchema = Type.Object(
+  {
+    key: NonEmpty,
+    requestId: NonEmpty,
+    expectedRevision: Type.Integer({ minimum: 0 }),
+    assessment: Type.Object(
+      { inScope: Type.Literal(true), rationale: NonEmpty },
+      { additionalProperties: false },
+    ),
+    tasks: Type.Array(
+      Type.Object(
+        {
+          id: NonEmpty,
+          description: NonEmpty,
+          dependsOn: Type.Optional(Type.Array(NonEmpty)),
+          role: Type.Optional(NonEmpty),
+        },
+        { additionalProperties: false },
+      ),
+    ),
+    edges: Type.Array(
+      Type.Object({ taskId: NonEmpty, dependsOn: NonEmpty }, { additionalProperties: false }),
+    ),
+  },
+  { $id: 'CrewAmendment', additionalProperties: false },
+);
+export type AmendmentInput = Static<typeof AmendmentSchema>;
+export const DecisionSchema = Type.Object(
+  {
+    key: NonEmpty,
+    expectedRevision: Type.Integer({ minimum: 0 }),
+    decision: Type.Union([Type.Literal('authorize'), Type.Literal('decline')]),
+    guidance: NonEmpty,
+    affectedTaskIds: Type.Array(NonEmpty, { minItems: 1, uniqueItems: true }),
+  },
+  { $id: 'CrewChangeDecision', additionalProperties: false },
+);
+export type DecisionInput = Static<typeof DecisionSchema>;
+
 export const OutcomeSchema = Type.Object(
   {
     outcome: Type.Union([Type.Literal('completed'), Type.Literal('failed')]),
     note: Type.Optional(Type.String()),
+    blocker: Type.Optional(BlockerSchema),
   },
   { $id: 'TaskOutcome', additionalProperties: false },
 );

@@ -137,31 +137,53 @@ export function registerCrewTools(
 
   bb.agents.registerTool({
     name: "crew_report_outcome",
-    description: "WORKER: report a claimed task as completed (change done + checks pass) or failed.",
+    description: "WORKER: report a claimed task as completed or failed; use a structured blocker for a dependency, decision, or execution failure.",
     parameters: {
       type: "object",
       properties: {
         taskId: { type: "string" },
         outcome: { type: "string", enum: ["completed", "failed"] },
         note: { type: "string" },
+        blocker: { type: "object", properties: { kind: { type: "string", enum: ["technical_dependency", "owner_decision", "execution_failure"] }, reason: { type: "string" }, references: { type: "array", items: { type: "string" } }, evidence: { type: "array", items: { type: "string" } }, suggestedPrerequisite: { type: "string" } }, required: ["kind", "reason", "references", "evidence"], additionalProperties: false },
       },
       required: ["taskId", "outcome"],
     },
     execute: (params: unknown, ctx: { threadId: string }) =>
       withMember(ctx.threadId, async (m) => {
-        const p = params as { taskId: string; outcome: string; note?: string };
-        if (!validId(p.taskId)) return err("invalid taskId");
+        const { taskId, ...body } = params as { taskId: string; outcome: string; note?: string; blocker?: unknown };
+        if (!validId(taskId)) return err("invalid taskId");
         const r = await call(
-          `/crew/runs/${encodeURIComponent(m.crewRunId)}/tasks/${encodeURIComponent(p.taskId)}/outcome`,
+          `/crew/runs/${encodeURIComponent(m.crewRunId)}/tasks/${encodeURIComponent(taskId)}/outcome`,
           {
             method: "POST",
-            body: { outcome: p.outcome, ...(p.note ? { note: p.note } : {}) },
+            body,
             actorId: m.id,
           },
         );
         if (r.status >= 400) return err(ok(r.data));
-        return `Task ${p.taskId} reported ${p.outcome}.`;
+        return `Task ${taskId} reported ${body.outcome}.`;
       }),
+  });
+
+  const stringArray = { type: "array", items: { type: "string" } };
+  const assessment = { type: "object", properties: { inScope: { type: "boolean" }, rationale: { type: "string" } }, required: ["inScope", "rationale"], additionalProperties: false };
+  bb.agents.registerTool({
+    name: "crew_request_change",
+    description: "PLANNER: request a bounded graph change in this run.",
+    parameters: { type: "object", properties: { key: { type: "string" }, affectedTaskIds: stringArray, scopeRationale: { type: "string" }, reason: { type: "string" }, references: stringArray, evidence: stringArray, blockerId: { type: "string" }, requiresDecision: { type: "boolean" }, assessment }, required: ["key", "affectedTaskIds", "scopeRationale", "reason", "references", "evidence", "requiresDecision"], additionalProperties: false },
+    execute: (params: unknown, ctx: { threadId: string }) => withMember(ctx.threadId, async (m) => {
+      const r = await call(`/crew/runs/${encodeURIComponent(m.crewRunId)}/change-requests`, { method: "POST", body: params, actorId: m.id });
+      return r.status >= 400 ? err(ok(r.data)) : ok(r.data);
+    }),
+  });
+  bb.agents.registerTool({
+    name: "crew_amend_graph",
+    description: "PLANNER: apply an additive, revision-checked graph amendment.",
+    parameters: { type: "object", properties: { key: { type: "string" }, requestId: { type: "string" }, expectedRevision: { type: "integer" }, assessment, tasks: { type: "array", items: { type: "object", properties: { id: { type: "string" }, description: { type: "string" }, dependsOn: stringArray, role: { type: "string" } }, required: ["id", "description"], additionalProperties: false } }, edges: { type: "array", items: { type: "object", properties: { taskId: { type: "string" }, dependsOn: { type: "string" } }, required: ["taskId", "dependsOn"], additionalProperties: false } } }, required: ["key", "requestId", "expectedRevision", "assessment", "tasks", "edges"], additionalProperties: false },
+    execute: (params: unknown, ctx: { threadId: string }) => withMember(ctx.threadId, async (m) => {
+      const r = await call(`/crew/runs/${encodeURIComponent(m.crewRunId)}/amendments`, { method: "POST", body: params, actorId: m.id });
+      return r.status >= 400 ? err(ok(r.data)) : ok(r.data);
+    }),
   });
 
   bb.agents.registerTool({

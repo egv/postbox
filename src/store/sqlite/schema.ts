@@ -52,6 +52,23 @@ CREATE TABLE IF NOT EXISTS crew_run (
   state TEXT NOT NULL CHECK (state IN ('planning','executing','reviewing','paused','done','stopped','failed')),
   summary TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS crew_revision (
+  tenant_id TEXT NOT NULL, run_id TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (tenant_id, run_id)
+);
+CREATE TRIGGER IF NOT EXISTS crew_run_revision_update AFTER UPDATE ON crew_run BEGIN
+  INSERT INTO crew_revision (tenant_id, run_id, revision) VALUES (NEW.tenant_id, NEW.id, 1)
+  ON CONFLICT(tenant_id, run_id) DO UPDATE SET revision = revision + 1;
+END;
+CREATE TABLE IF NOT EXISTS crew_change_record (
+  tenant_id TEXT NOT NULL, run_id TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL,
+  payload TEXT NOT NULL, result TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, run_id, kind, key)
+);
+CREATE TRIGGER IF NOT EXISTS crew_record_revision_insert AFTER INSERT ON crew_change_record BEGIN
+  INSERT INTO crew_revision (tenant_id, run_id, revision) VALUES (NEW.tenant_id, NEW.run_id, 1)
+  ON CONFLICT(tenant_id, run_id) DO UPDATE SET revision = revision + 1;
+END;
 CREATE TABLE IF NOT EXISTS crew_member (
   id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, crew_run_id TEXT NOT NULL,
   role TEXT NOT NULL, bb_thread_id TEXT,
@@ -98,6 +115,18 @@ CREATE TABLE IF NOT EXISTS review (
   decision TEXT NOT NULL CHECK (decision IN ('SHIP','NEEDS_WORK','MAJOR_RETHINK')),
   feedback TEXT NOT NULL, created_at TEXT NOT NULL
 );
+CREATE TRIGGER IF NOT EXISTS task_revision_insert AFTER INSERT ON task BEGIN
+  INSERT INTO crew_revision (tenant_id, run_id, revision) VALUES (NEW.tenant_id, NEW.crew_run_id, 1)
+  ON CONFLICT(tenant_id, run_id) DO UPDATE SET revision = revision + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS task_revision_update AFTER UPDATE ON task BEGIN
+  INSERT INTO crew_revision (tenant_id, run_id, revision) VALUES (NEW.tenant_id, NEW.crew_run_id, 1)
+  ON CONFLICT(tenant_id, run_id) DO UPDATE SET revision = revision + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS review_revision_insert AFTER INSERT ON review BEGIN
+  INSERT INTO crew_revision (tenant_id, run_id, revision) VALUES (NEW.tenant_id, NEW.crew_run_id, 1)
+  ON CONFLICT(tenant_id, run_id) DO UPDATE SET revision = revision + 1;
+END;
 CREATE TABLE IF NOT EXISTS crew_activity (
   id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, crew_run_id TEXT NOT NULL,
   kind TEXT NOT NULL, actor_id TEXT, role TEXT, task_id TEXT,

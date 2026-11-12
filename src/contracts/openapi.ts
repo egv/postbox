@@ -9,6 +9,10 @@ import {
 } from './messaging';
 import {
   CrewRunSummarySchema,
+  OutcomeSchema,
+  ChangeRequestSchema,
+  AmendmentSchema,
+  DecisionSchema,
   RoleDefinitionSchema,
   RoleListSchema,
   RoleUpsertSchema,
@@ -26,6 +30,12 @@ export function buildOpenApiDocument(): Record<string, unknown> {
     description: 'Structured error',
     content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } },
   };
+  const pathParam = (name: string) => ({
+    name,
+    in: 'path',
+    required: true,
+    schema: { type: 'string' },
+  });
   const json = (schema: { $id?: string }) => ({
     'application/json': { schema: { $ref: `#/components/schemas/${schema.$id}` } },
   });
@@ -84,6 +94,38 @@ export function buildOpenApiDocument(): Record<string, unknown> {
               },
             },
           },
+        },
+      },
+      '/crew/runs/{id}/tasks/{taskId}/outcome': {
+        post: {
+          operationId: 'reportCrewOutcome',
+          parameters: [pathParam('id'), pathParam('taskId')],
+          requestBody: { required: true, content: json(OutcomeSchema) },
+          responses: { '200': { description: 'Reported' }, '400': errorResponse },
+        },
+      },
+      '/crew/runs/{id}/change-requests': {
+        post: {
+          operationId: 'requestCrewChange',
+          parameters: [pathParam('id')],
+          requestBody: { required: true, content: json(ChangeRequestSchema) },
+          responses: { '200': { description: 'Requested' }, '400': errorResponse },
+        },
+      },
+      '/crew/runs/{id}/amendments': {
+        post: {
+          operationId: 'amendCrewGraph',
+          parameters: [pathParam('id')],
+          requestBody: { required: true, content: json(AmendmentSchema) },
+          responses: { '200': { description: 'Amended' }, '400': errorResponse },
+        },
+      },
+      '/crew/runs/{id}/change-requests/{requestId}/decision': {
+        post: {
+          operationId: 'decideCrewChange',
+          parameters: [pathParam('id'), pathParam('requestId')],
+          requestBody: { required: true, content: json(DecisionSchema) },
+          responses: { '200': { description: 'Decided' }, '400': errorResponse },
         },
       },
       '/models': {
@@ -150,6 +192,10 @@ export function buildOpenApiDocument(): Record<string, unknown> {
     },
     components: {
       schemas: {
+        TaskOutcome: OutcomeSchema,
+        CrewChangeRequest: ChangeRequestSchema,
+        CrewAmendment: AmendmentSchema,
+        CrewChangeDecision: DecisionSchema,
         Error: ErrorSchema,
         RegisterActor: RegisterActorSchema,
         Actor: ActorSchema,

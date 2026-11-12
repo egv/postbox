@@ -1,7 +1,16 @@
 import { dirname } from 'node:path';
+import { Value } from '@sinclair/typebox/value';
+import type { TSchema } from '@sinclair/typebox';
+import { PostboxError } from '../../domain/errors';
 import type { FastifyInstance } from 'fastify';
 import {
   GuidanceSchema,
+  ChangeRequestSchema,
+  AmendmentSchema,
+  DecisionSchema,
+  type ChangeRequestInput,
+  type AmendmentInput,
+  type DecisionInput,
   OutcomeSchema,
   PlanSubmissionSchema,
   ProjectConfigUpsertSchema,
@@ -34,6 +43,16 @@ function projectConfigView(services: Services, tenantId: string, repoPath: strin
     config: file,
     roles: merged.roles,
     maxParallelWorkers: merged.maxParallelWorkers,
+  };
+}
+
+function strictBody(schema: TSchema) {
+  return (request: { body: unknown }, _reply: unknown, done: (error?: Error) => void): void => {
+    done(
+      Value.Check(schema, request.body)
+        ? undefined
+        : new PostboxError('INVALID_BODY', 'invalid request body'),
+    );
   };
 }
 
@@ -226,7 +245,7 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
 
   app.post<{ Params: { id: string; taskId: string }; Body: OutcomeInput }>(
     '/crew/runs/:id/tasks/:taskId/outcome',
-    { schema: { body: OutcomeSchema } },
+    { schema: { body: OutcomeSchema }, preValidation: strictBody(OutcomeSchema) },
     async (request, reply) => {
       const caller = requireCaller(resolveAuth(services, request));
       await services.crew.reportOutcome(
@@ -234,8 +253,48 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
         request.params.id,
         request.params.taskId,
         request.body.outcome,
+        request.body.blocker,
+        request.body.note,
       );
       void reply.status(200).send({ ok: true });
+    },
+  );
+
+  app.post<{ Params: { id: string }; Body: ChangeRequestInput }>(
+    '/crew/runs/:id/change-requests',
+    { schema: { body: ChangeRequestSchema }, preValidation: strictBody(ChangeRequestSchema) },
+    async (request, reply) => {
+      const result = await services.crew.requestChange(
+        requireCaller(resolveAuth(services, request)),
+        request.params.id,
+        request.body,
+      );
+      void reply.status(200).send(result);
+    },
+  );
+  app.post<{ Params: { id: string }; Body: AmendmentInput }>(
+    '/crew/runs/:id/amendments',
+    { schema: { body: AmendmentSchema }, preValidation: strictBody(AmendmentSchema) },
+    async (request, reply) => {
+      const result = await services.crew.amendGraph(
+        requireCaller(resolveAuth(services, request)),
+        request.params.id,
+        request.body,
+      );
+      void reply.status(200).send(result);
+    },
+  );
+  app.post<{ Params: { id: string; requestId: string }; Body: DecisionInput }>(
+    '/crew/runs/:id/change-requests/:requestId/decision',
+    { schema: { body: DecisionSchema }, preValidation: strictBody(DecisionSchema) },
+    async (request, reply) => {
+      const result = await services.crew.decideChange(
+        requireCaller(resolveAuth(services, request)),
+        request.params.id,
+        request.params.requestId,
+        request.body,
+      );
+      void reply.status(200).send(result);
     },
   );
 
