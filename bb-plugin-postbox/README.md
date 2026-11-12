@@ -40,7 +40,10 @@ Open the **Postbox** entry in the bb sidebar. No engine process to start.
 - `engineBaseUrl` — **blank by default = run the engine in-process.** Set it to an
   external engine's base URL to use that instead (remote / multi-user).
 - `engineToken` — **secret**, server-only; used only with an external multi-user
-  engine (`AUTH_MODE=multi`).
+  engine (`AUTH_MODE=multi`). Panel/start requests act as this credential's actor
+  and remain subject to its permissions. Native crew member tools are disabled
+  with a configured bearer, because it cannot authenticate every member. Use
+  per-member authenticated HTTP/MCP credentials to drive external crews.
 
 ## Build
 

@@ -33,7 +33,9 @@ Views refresh by polling every few seconds.
   base URL to use that instead (the remote / multi-user opt-in).
 - `engineToken` — **secret**, server-only. Used only with an external multi-user
   engine (`AUTH_MODE=multi`). It is injected by the plugin server and is never sent
-  to the browser/mobile client.
+  to the browser/mobile client. Panel/start calls use the credential's actual
+  actor and permissions. Native member tools reject this shared-credential mode;
+  external members need their own authenticated HTTP/MCP credentials.
 
 Change settings with `bb plugin config postbox`, then reload the plugin.
 

@@ -18,6 +18,9 @@ engine runs **embedded in the bb plugin process** — there is no daemon to star
    - `bb plugin config postbox` — show settings.
    - `bb plugin config postbox set engineBaseUrl <url>` / `... unset engineBaseUrl`.
    - Engine connection changes require a plugin reload.
+   - With an external `engineToken`, panel/start calls use that credential's actor
+     and permissions. Native member tools are disabled; use per-member
+     authenticated HTTP/MCP credentials to drive external crews.
    - `hideCrewThreads` defaults to true. Set it false to reveal crew members;
      changing it reconciles them automatically. Manual visibility changes are
      overridden by this global preference, while manual titles and parents are

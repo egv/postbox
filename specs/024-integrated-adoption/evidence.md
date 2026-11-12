@@ -7,10 +7,11 @@ Historical 254/335 component counts are not added or transferred to this result.
 
 ## Combined sequential gates
 
-Node 24.1.0. Actual run: 430 tests in 67 files passed, full Vitest duration 8.02s.
-Engine build, full tests, lint/formatter, root TypeScript, plugin TypeScript,
-actual plugin build, packaged SDK host and diff check all passed sequentially.
-The runner verified that its complete source inventory digest was unchanged
+Node 24.1.0. Exact final counts, timings and exit codes are recorded with the
+frozen revision in sequential-gates.json and its final-full-tests.log. The
+required sequence is engine build, full tests, lint/formatter, root TypeScript,
+plugin TypeScript, actual plugin build, packaged SDK host and diff check.
+The runner verifies that its complete source inventory digest is unchanged
 across all gates. Later evidence/progress documentation edits change no tested
 code. Exact commands, exit codes, durations and source inventory are retained in
 thread storage integration-024-20261112/sequential-gates.json and
@@ -37,6 +38,15 @@ deferred-constraint commit failure. Retry replay, stale graph revision after
 retry/territory, explicit old-attempt outcome/review, no manual owner-decision
 bypass, paired envelope rejection and absolute reservation-key separation are
 exercised on both stores.
+
+Independent implementation review of the first frozen candidate 2fea697 found
+three blockers despite its 430 passing tests. The accepted security-corrections
+addendum closes them with operator authorization before retry replay, detached
+MemoryStore read/write snapshots, and fail-closed native member tools when a
+shared external bearer is configured. Credential-verified HTTP/MCP member calls
+retain their own actor and role; headers cannot replace that actor. The configured
+bearer on panel/start calls identifies its credential actor, not necessarily an
+operator. Unsupported delegation is not implemented.
 
 Organizer regressions cover awaited active work, queued rejection, failed tail,
 concurrent disposal, disabled startup, epoch invalidation and fresh enabling.
@@ -71,6 +81,14 @@ wrong SDK settings fixture API and a mistaken guidance success status were test
 setup corrections and are not represented as product RED evidence. The generic
 OpenAPI-reference check passed on first execution and is verification only.
 
+Final-review correction RED logs are retry-authority-red.log (six HTTP/MCP role
+cases across both stores), reference-red.log and reference-binary-red.log
+(Memory aliases, including shared buffers; corresponding SQLite cases pass), and
+member-auth-red.log (native tools use a shared bearer instead of member identity).
+The focused GREEN covers all three boundaries. The new reference tests exercise
+both successful and rolled-back continuations, nested input/output/inbox aliases,
+returned records and claimed tasks without additional revision changes.
+
 ## Visual boundary
 
 The actual RunDetailView React source and final built CSS run in a browser with
@@ -91,8 +109,9 @@ Relative-path reservation identity is not fixed; issue7 remains separate.
 PR8/prepared snapshots, original checkout, installed artifacts and history
 catalogs are checked against the pinned manifest without SQLite access. No
 install/reload/restart/pause, settings/sidebar mutation, admission gate, backup
-copy or real acceptance crew occurred. Existing OpenAI development threads were
-used only for requested independent reviews. Final independent review is recorded separately against the frozen candidate
+copy or real acceptance crew occurred. Existing OpenAI threads supplied the
+MemoryStore correction and independent design/implementation reviews. Final
+independent review is recorded separately against the frozen candidate
 commit in its adoption manifest; these checks alone do not establish that verdict. Actual old-helper settlement, all-run
 quiescence, owner/supervisor deployment window, production backup-based rehearsal,
 real-agent constitution gate and real Fleet OS acceptance remain separately

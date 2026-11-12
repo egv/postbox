@@ -1385,6 +1385,7 @@ export class CrewService {
     };
     const updated = this.store.withCrewTransaction(caller.tenantId, runId, null, () => {
       const run = this.requireRun(caller, runId);
+      this.requireOperator(caller);
       if (hasKey) {
         const previous = this.matchingRecord(run, 'retry', command!.key!, payload);
         if (previous) return previous.result.task as unknown as Task;

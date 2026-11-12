@@ -7,6 +7,7 @@
 - [x] C5 native RPC/idempotency and member/coordination composition GREEN.
 - [x] C6 concurrent disposal, queued-call rejection, failed-tail settlement, actual SDK hook ordering and preference/history/ownership handoff GREEN.
 - [x] Combined sequential gates, packaged harness and synthetic visual proof.
+- [x] First implementation review blockers reproduced and corrected under the accepted security addendum; new exact-revision review remains external.
 The final review/PR/pins are recorded externally against the immutable commit
 after source freeze, avoiding a self-referential commit hash in this checklist.
 - [ ] Later coordinated production backup rehearsal and actual adoption (NOT authorized here).

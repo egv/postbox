@@ -27,6 +27,12 @@ Additional accepted layout designs, before their implementations:
 
 - panel-layout.md: bd9821eb57234f8407a670936ed1b5edbf145466bb4804148920a687b8fa7f1f
 - detail-mode.md: 0f02843d4a48e74a919a31c2c810fe75e80e9846fcbd0286a32bcd223af48
+- security-corrections.md: 731574594aafc186ec6c975f000047a91ef3d35724a448da9c2bac4990179607
+
+The first implementation at 2fea697 received NEEDS_WORK for retry authority,
+MemoryStore alias escape and shared-bearer member identity. The corrections
+design was independently accepted before implementation; a new frozen revision
+requires a separate implementation verdict.
 
 The exact accepted bytes are retained under the private evidence directory's
 accepted-design/ folder. Later formatting/progress edits do not replace those

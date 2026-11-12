@@ -1,8 +1,13 @@
 # Integrated additive contracts
 
 The inherited 015/018/019/021/022/023 contracts continue to apply. HTTP operations
-remain authoritative; MCP and native tools forward the same attempt/envelope
-values and do not replace caller identity with operator identity.
+remain authoritative; MCP and supported native tools forward the same
+attempt/envelope values. Authenticated HTTP/MCP calls use their verified
+credential actor. Local native member tools resolve the calling thread's member;
+native member tools fail closed before any network access when an external
+bearer is configured, since one credential cannot represent every member.
+Configured-credential panel/start actions retain that credential's actor, which
+is not necessarily an operator; service-side role checks remain authoritative.
 
 - Outcome and review bodies accept optional `expectedAttempt` (nonnegative safe
   integer). Supplied mismatch returns structured CONFLICT/HTTP409 without writes.
@@ -12,7 +17,8 @@ values and do not replace caller identity with operator identity.
   tells workers/reviewers to send the attempt they actually inspected.
 - Retry accepts optional paired `key` and `expectedRevision`. Incomplete/invalid
   pairs return INVALID_BODY/400. A same-key identical committed payload replays
-  the saved task result before revision/state rejection; a changed payload or a
+  the saved task result after operator authorization and before revision/state
+  rejection; a changed payload or a
   fresh stale revision conflicts without writes. Legacy calls without the pair
   retain 018 eligibility. An unresolved structured coordination request on the
   task conflicts rather than bypassing its owner/planner decision path.

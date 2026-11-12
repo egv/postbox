@@ -66,6 +66,12 @@ export function registerCrewTools(
     threadId: string,
     fn: (m: Member) => Promise<ToolResult>,
   ): Promise<ToolResult> {
+    if (cfg.token) {
+      return err(
+        "Native crew member tools cannot use a shared external bearer credential. " +
+          "Use per-member authenticated HTTP/MCP credentials instead.",
+      );
+    }
     const m = await member(threadId);
     if (!m) return err("You are not a member of a Postbox crew run; there is nothing to drive.");
     try {

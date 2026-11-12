@@ -14,6 +14,10 @@ import { FakeSpawner } from '../../src/services/spawner';
 import { FakeProjectResolver } from '../../src/services/project-resolver';
 import { FakeThreadResolver } from '../../src/services/thread-resolver';
 import { FakeWaker } from '../helpers';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { createMcpServer } from '../../src/mcp/server';
+import { callToolExpectError } from '../contract/harness';
 
 const operator: Caller = { tenantId: 'default', actorId: 'operator' };
 const caller = (actorId: string): Caller => ({ tenantId: 'default', actorId });
@@ -26,12 +30,13 @@ afterEach(async () => {
 async function setup(backend: string, databasePath = ':memory:') {
   const store = backend === 'memory' ? new MemoryStore() : new SqliteStore(databasePath);
   const clock = new FakeClock();
+  const waker = new FakeWaker();
   const services = buildServices(
     loadConfig({ AUTH_MODE: 'local' }),
     store,
     clock,
     new FakeSpawner(),
-    new FakeWaker(),
+    waker,
     new FakeThreadResolver(),
     new FakeProjectResolver(),
   );
@@ -53,10 +58,75 @@ async function setup(backend: string, databasePath = ':memory:') {
     { id: 'b', description: 'Dependent', dependsOn: ['a'] },
     { id: 'c', description: 'Independent' },
   ]);
-  return { store, services, app, run, member, clock };
+  return { store, services, app, run, member, clock, waker };
 }
 
 describe.each(['memory', 'sqlite'])('combined atomic integration (%s)', (backend) => {
+  it.each(['planner', 'worker', 'reviewer'])(
+    'rejects %s retry writes and operator-envelope replay through HTTP and MCP',
+    async (role) => {
+      const { store, services, app, run, member, waker } = await setup(backend);
+      const worker = member('worker');
+      const task = services.crew.claimTask(caller(worker.id), run.id)!;
+      await services.crew.reportOutcome(caller(worker.id), run.id, task.id, 'failed');
+      const identity = caller(member(role).id);
+      const server = createMcpServer(services, identity);
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      await server.connect(serverTransport);
+      const client = new Client({ name: 'retry-authority', version: '0.0.0' });
+      await client.connect(clientTransport);
+      close.push(() => client.close());
+      const command = {
+        key: 'operator-retry',
+        expectedRevision: store.getCrewRevision('default', run.id),
+      };
+      const body = {
+        guidance: 'Operator guidance',
+        description: 'Operator description',
+        ...command,
+      };
+      const snapshot = () =>
+        structuredClone({
+          task: store.getTask('default', task.id),
+          revision: store.getCrewRevision('default', run.id),
+          activity: store.listCrewActivity(run.id),
+          records: store.listCrewRecords('default', run.id),
+          members: store.listCrewMembers(run.id),
+          reservations: store.listHeldReservations('default'),
+          wakes: waker.wakes,
+        });
+      async function denied() {
+        const before = snapshot();
+        const response = await app.inject({
+          method: 'POST',
+          url: `/v1/crew/runs/${run.id}/tasks/${encodeURIComponent(task.id)}/retry`,
+          headers: { 'x-postbox-actor': identity.actorId },
+          payload: body,
+        });
+        expect(response.statusCode).toBe(403);
+        expect(response.json()).toMatchObject({ code: 'FORBIDDEN' });
+        expect(snapshot()).toEqual(before);
+        expect(
+          await callToolExpectError(client, 'postbox_crew_retry_task', {
+            crewRunId: run.id,
+            taskId: task.id,
+            ...body,
+          }),
+        ).toMatchObject({ code: 'FORBIDDEN' });
+        expect(snapshot()).toEqual(before);
+      }
+      await denied();
+      await services.crew.retryTask(
+        operator,
+        run.id,
+        task.id,
+        body.guidance,
+        body.description,
+        command,
+      );
+      await denied();
+    },
+  );
   it('rolls back caught inner writes, revision, records and callbacks while committing outer work', async () => {
     const { store, run } = await setup(backend);
     const before = store.getCrewRevision('default', run.id);

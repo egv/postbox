@@ -31,6 +31,37 @@ import {
 import { TransactionEffects } from './transaction-effects';
 import { BUILTIN_ROLE_PRESETS } from '../services/role-presets';
 
+/** Match SQLite's JSON columns, including its handling of shared binary buffers. */
+function jsonSnapshot<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function snapshotMessage(message: Message): Message {
+  return {
+    ...structuredClone(message),
+    body: jsonSnapshot(message.body ?? null),
+    headers: message.headers === null ? null : jsonSnapshot(message.headers),
+  };
+}
+
+function snapshotRun(run: CrewRun): CrewRun {
+  return {
+    ...structuredClone(run),
+    workingContext: jsonSnapshot(run.workingContext),
+    config: jsonSnapshot(run.config),
+    summary: run.summary === null ? null : jsonSnapshot(run.summary),
+    ...(run.territory === undefined ? {} : { territory: jsonSnapshot(run.territory) }),
+  };
+}
+
+function snapshotRecord(record: CrewChangeRecord): CrewChangeRecord {
+  return {
+    ...structuredClone(record),
+    payload: jsonSnapshot(record.payload),
+    result: jsonSnapshot(record.result),
+  };
+}
+
 /** In-memory Store for fast tests. Not durable. */
 export class MemoryStore implements Store {
   private tenants = new Map<string, Tenant>();
@@ -56,7 +87,7 @@ export class MemoryStore implements Store {
     // Seed the built-in role presets for the default tenant at global scope
     // (feature 006; feature 009 global scope = '').
     for (const def of BUILTIN_ROLE_PRESETS) {
-      this.roleDefinitions.set(this.roleKey(DEFAULT_TENANT, '', def.key), { ...def });
+      this.roleDefinitions.set(this.roleKey(DEFAULT_TENANT, '', def.key), structuredClone(def));
     }
   }
 
@@ -136,22 +167,24 @@ export class MemoryStore implements Store {
   }
 
   getTenant(id: string): Tenant | undefined {
-    return this.tenants.get(id);
+    return structuredClone(this.tenants.get(id));
   }
   insertTenant(tenant: Tenant): void {
     assertCrewMutationAllowed();
-    this.tenants.set(tenant.id, { ...tenant });
+    this.tenants.set(tenant.id, structuredClone(tenant));
   }
 
   getActor(tenantId: string, id: string): Actor | undefined {
-    return this.actors.get(this.actorKey(tenantId, id));
+    return structuredClone(this.actors.get(this.actorKey(tenantId, id)));
   }
   insertActor(actor: Actor): void {
     assertCrewMutationAllowed();
-    this.actors.set(this.actorKey(actor.tenantId, actor.id), { ...actor });
+    this.actors.set(this.actorKey(actor.tenantId, actor.id), structuredClone(actor));
   }
   listActors(tenantId: string): Actor[] {
-    return [...this.actors.values()].filter((a) => a.tenantId === tenantId);
+    return [...this.actors.values()]
+      .filter((a) => a.tenantId === tenantId)
+      .map((a) => structuredClone(a));
   }
   listInboxForActor(tenantId: string, actorId: string, limit: number): InboxEntry[] {
     const rows = [...this.deliveries.values()]
@@ -160,7 +193,7 @@ export class MemoryStore implements Store {
     const out: InboxEntry[] = [];
     for (const d of rows) {
       const message = this.messages.get(d.messageId);
-      if (message) out.push({ delivery: d, message });
+      if (message) out.push(structuredClone({ delivery: d, message }));
       if (out.length >= limit) break;
     }
     return out;
@@ -168,30 +201,30 @@ export class MemoryStore implements Store {
 
   insertCredential(credential: Credential): void {
     assertCrewMutationAllowed();
-    this.credentials.set(credential.tokenHash, { ...credential });
+    this.credentials.set(credential.tokenHash, structuredClone(credential));
   }
   getCredentialByTokenHash(tokenHash: string): Credential | undefined {
-    return this.credentials.get(tokenHash);
+    return structuredClone(this.credentials.get(tokenHash));
   }
 
   insertMessage(message: Message): void {
     assertCrewMutationAllowed();
-    this.messages.set(message.id, { ...message });
+    this.messages.set(message.id, snapshotMessage(message));
   }
   getMessage(tenantId: string, id: string): Message | undefined {
     const m = this.messages.get(id);
-    return m && m.tenantId === tenantId ? m : undefined;
+    return m && m.tenantId === tenantId ? structuredClone(m) : undefined;
   }
   getMessageByIdempotencyKey(tenantId: string, idempotencyKey: string): Message | undefined {
     for (const m of this.messages.values()) {
-      if (m.tenantId === tenantId && m.idempotencyKey === idempotencyKey) return m;
+      if (m.tenantId === tenantId && m.idempotencyKey === idempotencyKey) return structuredClone(m);
     }
     return undefined;
   }
 
   insertDelivery(delivery: Delivery): void {
     assertCrewMutationAllowed();
-    this.deliveries.set(delivery.id, { ...delivery });
+    this.deliveries.set(delivery.id, structuredClone(delivery));
   }
   listPendingInbox(tenantId: string, recipientActorId: string, limit: number): InboxEntry[] {
     const out: InboxEntry[] = [];
@@ -205,7 +238,7 @@ export class MemoryStore implements Store {
       .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     for (const d of pending) {
       const message = this.messages.get(d.messageId);
-      if (message) out.push({ delivery: d, message });
+      if (message) out.push(structuredClone({ delivery: d, message }));
       if (out.length >= limit) break;
     }
     return out;
@@ -221,7 +254,7 @@ export class MemoryStore implements Store {
         d.messageId === messageId &&
         d.recipientActorId === recipientActorId
       ) {
-        return d;
+        return structuredClone(d);
       }
     }
     return undefined;
@@ -258,17 +291,19 @@ export class MemoryStore implements Store {
 
   upsertPresence(presence: Presence): void {
     assertCrewMutationAllowed();
-    this.presences.set(presence.actorId, { ...presence });
+    this.presences.set(presence.actorId, structuredClone(presence));
   }
   getPresence(tenantId: string, actorId: string): Presence | undefined {
     const p = this.presences.get(actorId);
-    return p && p.tenantId === tenantId ? p : undefined;
+    return p && p.tenantId === tenantId ? structuredClone(p) : undefined;
   }
   listPresence(tenantId: string): Presence[] {
-    return [...this.presences.values()].filter((p) => p.tenantId === tenantId);
+    return [...this.presences.values()]
+      .filter((p) => p.tenantId === tenantId)
+      .map((p) => structuredClone(p));
   }
   listOnlinePresenceAllTenants(): Presence[] {
-    return [...this.presences.values()].filter((p) => p.online);
+    return [...this.presences.values()].filter((p) => p.online).map((p) => structuredClone(p));
   }
   setPresenceOnline(actorId: string, online: boolean, updatedAt: string): void {
     assertCrewMutationAllowed();
@@ -278,22 +313,23 @@ export class MemoryStore implements Store {
 
   insertReservation(reservation: Reservation): void {
     assertCrewMutationAllowed();
-    this.reservations.set(reservation.id, { ...reservation });
+    this.reservations.set(reservation.id, structuredClone(reservation));
   }
   getReservation(tenantId: string, id: string): Reservation | undefined {
     const r = this.reservations.get(id);
-    return r && r.tenantId === tenantId ? r : undefined;
+    return r && r.tenantId === tenantId ? structuredClone(r) : undefined;
   }
   getHeldReservationByPath(tenantId: string, path: string): Reservation | undefined {
     for (const r of this.reservations.values()) {
-      if (r.tenantId === tenantId && r.path === path && r.state === 'held') return r;
+      if (r.tenantId === tenantId && r.path === path && r.state === 'held')
+        return structuredClone(r);
     }
     return undefined;
   }
   listHeldReservations(tenantId: string): Reservation[] {
-    return [...this.reservations.values()].filter(
-      (r) => r.tenantId === tenantId && r.state === 'held',
-    );
+    return [...this.reservations.values()]
+      .filter((r) => r.tenantId === tenantId && r.state === 'held')
+      .map((r) => structuredClone(r));
   }
   releaseReservation(id: string, releasedAt: string): void {
     assertCrewMutationAllowed();
@@ -314,7 +350,7 @@ export class MemoryStore implements Store {
 
   insertCrewRun(run: CrewRun): void {
     assertCrewMutationAllowed();
-    this.crewRuns.set(run.id, structuredClone(run));
+    this.crewRuns.set(run.id, snapshotRun(run));
     this.crewRevisions.set(run.id, 0);
   }
   getCrewRun(tenantId: string, id: string): CrewRun | undefined {
@@ -323,7 +359,7 @@ export class MemoryStore implements Store {
   }
   updateCrewRun(run: CrewRun): void {
     assertCrewMutationAllowed();
-    this.crewRuns.set(run.id, structuredClone(run));
+    this.crewRuns.set(run.id, snapshotRun(run));
     this.bumpCrewRevision(run.id);
   }
   listCrewRuns(tenantId: string): CrewRun[] {
@@ -335,24 +371,26 @@ export class MemoryStore implements Store {
 
   insertCrewMember(member: CrewMember): void {
     assertCrewMutationAllowed();
-    this.crewMembers.set(member.id, { ...member });
+    this.crewMembers.set(member.id, structuredClone(member));
   }
   getCrewMember(tenantId: string, id: string): CrewMember | undefined {
     const m = this.crewMembers.get(id);
-    return m && m.tenantId === tenantId ? { ...m } : undefined;
+    return m && m.tenantId === tenantId ? structuredClone(m) : undefined;
   }
   listCrewMembers(crewRunId: string): CrewMember[] {
-    return [...this.crewMembers.values()].filter((m) => m.crewRunId === crewRunId);
+    return [...this.crewMembers.values()]
+      .filter((m) => m.crewRunId === crewRunId)
+      .map((m) => structuredClone(m));
   }
   getCrewMemberByThreadId(tenantId: string, bbThreadId: string): CrewMember | undefined {
     for (const m of this.crewMembers.values()) {
-      if (m.tenantId === tenantId && m.bbThreadId === bbThreadId) return { ...m };
+      if (m.tenantId === tenantId && m.bbThreadId === bbThreadId) return structuredClone(m);
     }
     return undefined;
   }
   updateCrewMember(member: CrewMember): void {
     assertCrewMutationAllowed();
-    this.crewMembers.set(member.id, { ...member });
+    this.crewMembers.set(member.id, structuredClone(member));
   }
 
   getCrewRevision(tenantId: string, runId: string): number {
@@ -403,7 +441,7 @@ export class MemoryStore implements Store {
     }
     this.crewRecords.set(
       JSON.stringify([record.tenantId, record.crewRunId, record.kind, record.key]),
-      structuredClone(record),
+      snapshotRecord(record),
     );
     this.bumpCrewRevision(record.crewRunId);
     return structuredClone(record);
@@ -458,27 +496,29 @@ export class MemoryStore implements Store {
     assertCrewMutationAllowed();
     if (this.listReviewsForTask(review.taskId).some((r) => r.attempt === review.attempt))
       throw new PostboxError('CONFLICT', 'review already recorded for attempt');
-    this.reviews.set(review.id, { ...review });
+    this.reviews.set(review.id, structuredClone(review));
     this.bumpCrewRevision(review.crewRunId);
   }
   listReviewsForTask(taskId: string): Review[] {
-    return [...this.reviews.values()].filter((r) => r.taskId === taskId);
+    return [...this.reviews.values()]
+      .filter((r) => r.taskId === taskId)
+      .map((r) => structuredClone(r));
   }
 
   listRoleDefinitions(tenantId: string, projectPath = ''): RoleDefinition[] {
     const prefix = `${tenantId} ${projectPath} `;
     return [...this.roleDefinitions.entries()]
       .filter(([k]) => k.startsWith(prefix))
-      .map(([, def]) => ({ ...def }))
+      .map(([, def]) => structuredClone(def))
       .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   }
   getRoleDefinition(tenantId: string, key: string, projectPath = ''): RoleDefinition | undefined {
     const def = this.roleDefinitions.get(this.roleKey(tenantId, projectPath, key));
-    return def ? { ...def } : undefined;
+    return def ? structuredClone(def) : undefined;
   }
   upsertRoleDefinition(tenantId: string, def: RoleDefinition, projectPath = ''): void {
     assertCrewMutationAllowed();
-    this.roleDefinitions.set(this.roleKey(tenantId, projectPath, def.key), { ...def });
+    this.roleDefinitions.set(this.roleKey(tenantId, projectPath, def.key), structuredClone(def));
   }
   deleteRoleDefinition(tenantId: string, key: string, projectPath = ''): void {
     assertCrewMutationAllowed();
@@ -487,17 +527,20 @@ export class MemoryStore implements Store {
 
   getProject(tenantId: string, projectPath: string): ProjectSettings | undefined {
     const p = this.projects.get(this.projectKey(tenantId, projectPath));
-    return p ? { ...p } : undefined;
+    return p ? structuredClone(p) : undefined;
   }
   upsertProject(project: ProjectSettings): void {
     assertCrewMutationAllowed();
-    this.projects.set(this.projectKey(project.tenantId, project.projectPath), { ...project });
+    this.projects.set(
+      this.projectKey(project.tenantId, project.projectPath),
+      structuredClone(project),
+    );
   }
   listProjects(tenantId: string): ProjectSettings[] {
     return [...this.projects.values()]
       .filter((p) => p.tenantId === tenantId)
       .sort((a, b) => (a.projectPath < b.projectPath ? -1 : a.projectPath > b.projectPath ? 1 : 0))
-      .map((p) => ({ ...p }));
+      .map((p) => structuredClone(p));
   }
   countLiveCrewWorkers(tenantId: string): number {
     return [...this.crewMembers.values()].filter(
@@ -507,31 +550,31 @@ export class MemoryStore implements Store {
 
   insertCrewActivity(event: CrewActivityEvent): void {
     assertCrewMutationAllowed();
-    this.crewActivity.push({ ...event });
+    this.crewActivity.push(structuredClone(event));
   }
   listCrewActivity(crewRunId: string): CrewActivityEvent[] {
     return this.crewActivity
       .filter((e) => e.crewRunId === crewRunId)
       .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-      .map((e) => ({ ...e }));
+      .map((e) => structuredClone(e));
   }
 
   getTopicByName(tenantId: string, name: string): Topic | undefined {
     for (const t of this.topics.values()) {
-      if (t.tenantId === tenantId && t.name === name) return { ...t };
+      if (t.tenantId === tenantId && t.name === name) return structuredClone(t);
     }
     return undefined;
   }
   insertTopic(topic: Topic): void {
     assertCrewMutationAllowed();
-    this.topics.set(topic.id, { ...topic });
+    this.topics.set(topic.id, structuredClone(topic));
   }
   insertSubscription(subscription: Subscription): void {
     assertCrewMutationAllowed();
     const existing = [...this.subscriptions.values()].find(
       (s) => s.topicId === subscription.topicId && s.actorId === subscription.actorId,
     );
-    if (!existing) this.subscriptions.set(subscription.id, { ...subscription });
+    if (!existing) this.subscriptions.set(subscription.id, structuredClone(subscription));
   }
   deleteSubscription(topicId: string, actorId: string): void {
     assertCrewMutationAllowed();
