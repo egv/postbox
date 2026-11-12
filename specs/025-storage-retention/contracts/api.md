@@ -10,15 +10,22 @@ No caller supplies a filesystem path for registration or cleanup.
   Scratch/build-output are unsupported and reject. Same-run member (self only) or
   operator (explicit memberId); live nonterminal run, trusted actual member
   environment/host/workspace resolver,
-  configured host. Original run.repoPath is never a fallback. Returns {pool,lease,registryRevision,environment?}; Go environment
+  configured host plus trusted current protected-directory inventory. Original run.repoPath is never a fallback. Returns {pool,lease,registryRevision,environment?}; Go environment
   is {GOCACHE:path}. Does not claim enforced use or deletion safety.
 - POST `/release`: {leaseId,key,expectedRevision}; lease actor or operator;
   returns detached released lease/revision, repeated exact envelope replays.
 - POST `/pin`: {poolId,runId,reference,reason,key,expectedRevision}; run access,
   owner/operator; permanent retain pin. A pin is a veto, not arbitrary adoption.
+- POST `/reconcile`: {poolId,key,expectedRevision}; operator only. Resolves eligible
+  abandoned pending allocation provenance with existing owned content or anchored
+  proven absence; preserves a READY/ACCOUNTABLE reservation, marks old keys
+  ABANDONED and returns no path. Revalidates owner states/CAS at final commit;
+  no mkdir/delete/adoption/lease release/process-settlement claim. Exact replay
+  checks authority before returning the saved result. Unknown/partial/foreign
+  content and live/unknown owners refuse without writes. New use needs a new key.
 - GET `/inventory`: acting actor; tenant-scoped bounded registered pool accounting.
 - POST `/preview`: {} only; operator; read-only policy and accounting, no markers,
-  locks, write transactions, timestamps or tombstones. Always reports unsupported
+  locks, write transactions, explicit timestamp writes or tombstones. Always reports unsupported
   native/writer fence even if age/lease predicates otherwise look eligible.
 - POST `/cleanup`: {} only; operator; fresh same evaluation with deleted=0,
   reclaimedBytes=null, capability=unsupported_host_fence. No apply/force/unsafe flag.
@@ -49,3 +56,11 @@ writes. Ordinary kernel/filesystem access times may change due to reading owned
 registered directories/proofs; no universal no-atime guarantee is claimed. A
 single private Darwin observation does not establish behavior on every mount.
 Source/evidence roots are not scanned. This does not grant cleanup authority.
+
+Configured filesystem operations require resolveHost with actual local host ID and
+protected data directories. Native integration uses SDK system.config primaryHostId
+and dataDir, plus plugin storage. Home .bb, BB_DATA_DIR, declared and actual database
+parent directories are mandatory protections. Equal/ancestor/descendant overlaps,
+including canonical aliases and relative database paths, refuse before intent/FS
+writes; unknown inventory is unmeasured and cannot admit a new acquisition. Inventory
+and admission re-observe ACCOUNTABLE reservations, including late directory creation.

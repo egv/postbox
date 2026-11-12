@@ -14,4 +14,6 @@ export interface EmbeddedEngine {
  *  port, backed by the SQLite file at `dbPath`. See src/embed.ts. */
 export function startEmbeddedEngine(dbPath: string, options?: {
   resolveWorkspace?: (threadId: string) => Promise<{ hostId: string; environmentId: string; path: string }>;
+  resolveHost?: () => Promise<{ hostId: string; protectedRoots: readonly string[] }>;
+  protectedRoots?: readonly string[];
 }): Promise<EmbeddedEngine>;

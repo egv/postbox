@@ -13,9 +13,9 @@ import {
   statSync,
   renameSync,
 } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, resolve, relative } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { GeneratedStorageFilesystem } from '../../src/storage/filesystem';
@@ -499,4 +499,253 @@ describe('025 helper lifecycle', () => {
       }
     },
   );
+});
+
+describe('025 correction: observational inspect and protected roots', () => {
+  const asInspector = (fs: GeneratedStorageFilesystem) => fs;
+  it('observes an absent root without mkdir, markers, locks, or mtime changes, then sees late owned creation', async () => {
+    const parent = fixture();
+    const rootPath = join(parent, 'pending');
+    const fs = new GeneratedStorageFilesystem();
+    const nonce = owner();
+    const poolNonce = owner();
+    const request = { rootPath, ownerNonce: nonce, relativeName: poolName, poolNonce };
+    const before = readdirSync(parent);
+    const mtime = statSync(parent).mtimeMs;
+    const absent = await asInspector(fs).inspect(request);
+    expect(absent).toMatchObject({
+      state: 'absent',
+      missing: 'root',
+      parent: { path: parent },
+      path: join(rootPath, poolName),
+    });
+    expect(readdirSync(parent)).toEqual(before);
+    expect(statSync(parent).mtimeMs).toBe(mtime);
+    const created = await fs.ensure(request);
+    expect(await asInspector(fs).inspect(request)).toEqual({ state: 'present', ...created });
+  });
+  it('observes an absent pool without touching the existing root, then verifies late creation', async () => {
+    const { fs, rootPath, ownerNonce, made } = await prepared();
+    const poolNonce = owner();
+    const request = {
+      rootPath,
+      ownerNonce,
+      relativeName: anotherPoolName,
+      poolNonce,
+      expectedRoot: made.root,
+    };
+    const names = readdirSync(rootPath).sort();
+    const before = statSync(rootPath).mtimeMs;
+    const absent = await asInspector(fs).inspect(request);
+    expect(absent).toMatchObject({
+      state: 'absent',
+      missing: 'pool',
+      parent: made.root,
+      root: made.root,
+      path: join(rootPath, anotherPoolName),
+    });
+    expect(readdirSync(rootPath).sort()).toEqual(names);
+    expect(statSync(rootPath).mtimeMs).toBe(before);
+    const created = await fs.ensure(request);
+    expect(await asInspector(fs).inspect(request)).toEqual({ state: 'present', ...created });
+  });
+  it('does not acquire the creation lock while observing an owned pool', async () => {
+    const { fs, rootPath, ownerNonce, poolNonce, made } = await prepared();
+    const script =
+      "import fcntl,sys; f=open(sys.argv[1],'r+'); fcntl.flock(f,fcntl.LOCK_EX); print('held',flush=True); sys.stdin.read()";
+    const holder = spawn(
+      '/usr/bin/python3',
+      ['-I', '-S', '-c', script, join(rootPath, '.postbox-lock')],
+      { stdio: ['pipe', 'pipe', 'pipe'] },
+    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        holder.stdout.once('data', () => resolve());
+        holder.once('error', reject);
+        holder.once('close', (code) => reject(new Error(`lock fixture exited early: ${code}`)));
+      });
+      const operation = asInspector(fs).inspect({
+        rootPath,
+        ownerNonce,
+        relativeName: poolName,
+        poolNonce,
+        expectedRoot: made.root,
+        expectedPool: made.pool,
+      });
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('inspect blocked on creation lock')), 2000);
+      });
+      expect(await Promise.race([operation, deadline])).toEqual({ state: 'present', ...made });
+    } finally {
+      if (timer) clearTimeout(timer);
+      const done = new Promise<void>((resolve) => {
+        if (holder.exitCode !== null) resolve();
+        else holder.once('close', () => resolve());
+      });
+      holder.stdin.end();
+      await done;
+    }
+  });
+
+  it('rejects a missing ancestor, an incomplete marker and vanished committed root/pool as unknown', async () => {
+    const parent = fixture();
+    const fs = new GeneratedStorageFilesystem();
+    const request = {
+      rootPath: join(parent, 'missing-ancestor', 'root'),
+      ownerNonce: owner(),
+      relativeName: poolName,
+      poolNonce: owner(),
+    };
+    await expect(asInspector(fs).inspect(request)).rejects.toThrow();
+    expect(readdirSync(parent)).toEqual([]);
+    const partial = join(parent, 'partial');
+    mkdirSync(partial);
+    await expect(asInspector(fs).inspect({ ...request, rootPath: partial })).rejects.toThrow();
+    expect(readdirSync(partial)).toEqual([]);
+    const current = await prepared();
+    const newName = anotherPoolName;
+    mkdirSync(join(current.rootPath, newName));
+    await expect(
+      asInspector(current.fs).inspect({
+        rootPath: current.rootPath,
+        ownerNonce: current.ownerNonce,
+        relativeName: newName,
+        poolNonce: owner(),
+      }),
+    ).rejects.toThrow();
+    renameSync(current.made.path, join(current.rootPath, 'moved-pool'));
+    await expect(
+      asInspector(current.fs).inspect({
+        rootPath: current.rootPath,
+        ownerNonce: current.ownerNonce,
+        relativeName: poolName,
+        poolNonce: current.poolNonce,
+        expectedRoot: current.made.root,
+        expectedPool: current.made.pool,
+      }),
+    ).rejects.toThrow();
+    renameSync(current.rootPath, join(current.parent, 'moved-root'));
+    await expect(
+      asInspector(current.fs).inspect({
+        rootPath: current.rootPath,
+        ownerNonce: current.ownerNonce,
+        relativeName: poolName,
+        poolNonce: current.poolNonce,
+        expectedRoot: current.made.root,
+      }),
+    ).rejects.toThrow();
+  });
+  it.each([
+    'equal',
+    'root-under-protected',
+    'protected-under-root',
+    'symlink-alias',
+    'relative-alias',
+  ] as const)('rejects protected root overlap (%s) before mkdir or observation', async (mode) => {
+    const parent = fixture();
+    const fs = new GeneratedStorageFilesystem();
+    const data = join(parent, 'protected');
+    mkdirSync(data);
+    writeFileSync(join(data, 'sentinel'), 'keep');
+    let rootPath = join(data, 'new-root');
+    let protectedRoot = data;
+    if (mode === 'equal') rootPath = data;
+    if (mode === 'protected-under-root') {
+      rootPath = join(parent, 'new-root');
+      protectedRoot = join(rootPath, 'future-data');
+    }
+    if (mode === 'symlink-alias' || mode === 'relative-alias') {
+      const alias = join(parent, 'alias');
+      symlinkSync(data, alias);
+      protectedRoot = mode === 'relative-alias' ? relative(process.cwd(), alias) : alias;
+    }
+    const request = {
+      rootPath,
+      ownerNonce: owner(),
+      relativeName: poolName,
+      poolNonce: owner(),
+      protectedRoots: [protectedRoot],
+    };
+    await expect(fs.ensure(request)).rejects.toThrow();
+    await expect(asInspector(fs).inspect(request)).rejects.toThrow();
+    expect(readFileSync(join(data, 'sentinel'), 'utf8')).toBe('keep');
+    expect(readdirSync(data)).toEqual(['sentinel']);
+    if (mode === 'protected-under-root') expect(readdirSync(parent)).not.toContain('new-root');
+  });
+  it('recognizes a non-existent protected descendant reached through a symlink alias', async () => {
+    const parent = fixture();
+    const data = join(parent, 'data');
+    mkdirSync(data);
+    const alias = join(parent, 'alias');
+    symlinkSync(data, alias);
+    const fs = new GeneratedStorageFilesystem();
+    const request = {
+      rootPath: join(data, 'future', 'cache'),
+      ownerNonce: owner(),
+      relativeName: poolName,
+      poolNonce: owner(),
+      protectedRoots: [join(alias, 'future')],
+    };
+    await expect(fs.ensure(request)).rejects.toThrow(/PROTECTED_ROOT_OVERLAP/);
+    expect(readdirSync(data)).toEqual([]);
+  });
+
+  it.runIf(process.platform === 'darwin')(
+    'recognizes an actual macOS volume alias by ancestor identity when available',
+    async ({ skip }) => {
+      const parent = fixture();
+      const volumeAlias = `/System/Volumes/Data${parent}`;
+      let aliasIdentity: ReturnType<typeof statSync>;
+      try {
+        aliasIdentity = statSync(volumeAlias);
+      } catch {
+        skip();
+        return;
+      }
+      const realIdentity = statSync(parent);
+      if (aliasIdentity.dev !== realIdentity.dev || aliasIdentity.ino !== realIdentity.ino) {
+        skip();
+        return;
+      }
+      const fs = new GeneratedStorageFilesystem();
+      const request = {
+        rootPath: join(parent, 'new-root'),
+        ownerNonce: owner(),
+        relativeName: poolName,
+        poolNonce: owner(),
+        protectedRoots: [volumeAlias],
+      };
+      await expect(fs.ensure(request)).rejects.toThrow(/PROTECTED_ROOT_OVERLAP/);
+      expect(readdirSync(parent)).toEqual([]);
+    },
+  );
+
+  it('blocks existing-root inspect and accounting against an added protected alias without mutation', async () => {
+    const { fs, parent, rootPath, ownerNonce, poolNonce, made } = await prepared();
+    const alias = join(parent, 'alias');
+    symlinkSync(rootPath, alias);
+    const request = {
+      rootPath,
+      ownerNonce,
+      relativeName: poolName,
+      poolNonce,
+      expectedRoot: made.root,
+      expectedPool: made.pool,
+      protectedRoots: [alias],
+    };
+    const before = readdirSync(rootPath).sort();
+    await expect(asInspector(fs).inspect(request)).rejects.toThrow();
+    await expect(fs.ensure(request)).rejects.toThrow();
+    const scan = {
+      rootPath,
+      ownerNonce,
+      rootIdentity: made.root,
+      targets: [{ id: poolId, relativeName: poolName, ownerNonce: poolNonce, identity: made.pool }],
+      knownPoolNames: [poolName],
+      protectedRoots: [alias],
+    };
+    await expect(fs.scan(scan)).rejects.toThrow();
+    expect(readdirSync(rootPath).sort()).toEqual(before);
+  });
 });

@@ -29,6 +29,7 @@ import { ModelsResponseSchema } from './models';
 import {
   StorageAcquireSchema,
   StorageReleaseSchema,
+  StorageReconcileSchema,
   StoragePinSchema,
   StorageEmptySchema,
 } from './storage';
@@ -65,6 +66,7 @@ export function buildOpenApiDocument(): Record<string, unknown> {
           ['inventory', 'get', undefined],
           ['acquire', 'post', StorageAcquireSchema],
           ['release', 'post', StorageReleaseSchema],
+          ['reconcile', 'post', StorageReconcileSchema],
           ['pin', 'post', StoragePinSchema],
           ['preview', 'post', StorageEmptySchema],
           ['cleanup', 'post', StorageEmptySchema],
@@ -308,6 +310,7 @@ export function buildOpenApiDocument(): Record<string, unknown> {
       schemas: {
         StorageAcquire: StorageAcquireSchema,
         StorageRelease: StorageReleaseSchema,
+        StorageReconcile: StorageReconcileSchema,
         StoragePin: StoragePinSchema,
         StorageEmpty: StorageEmptySchema,
         TaskOutcome: OutcomeSchema,

@@ -5,8 +5,8 @@ pools[], leases[], pins[], replay records. Bounded JSON document in a new isolat
 Store table, detached in both directions; CAS is inside a synchronous transaction.
 
 Pool: id, tenantId, hostId, workspace (canonical path/dev/ino), kind,
-relativeName, ownerNonce, state ALLOCATING/READY/RETAINED, fs identity,
-createdAt/lastUsedAt, generation=1, diagnostic. No deleting/deleted state is
+relativeName, ownerNonce, state ALLOCATING/READY/ACCOUNTABLE, fs identity,
+createdAt/lastUsedAt, no destructive lifecycle state. No deleting/deleted state is
 implemented while the host fence is unsupported. Never reuse a foreign directory.
 
 Lease: id, poolId, tenantId, runId, actorId, threadId if known,
@@ -35,3 +35,13 @@ Only go-build-cache is supported; arbitrary scratch/build-output sharing is refu
 Workspace is actual environment ID/host/canonical path/dev/ino, not original run
 repoPath. Completeness is an interval observation; budgets are soft admission checks
 and concurrent unfenced filesystem writes can exceed them.
+
+Acquisition requests persist runId/memberId/threadId provenance. Reconciliation
+marks eligible pending requests ABANDONED with operator/time audit; complete and
+abandoned records remain durable. ACCOUNTABLE is a registered ownership reservation,
+not permanent absence or settled producers. Every budget/inventory re-inspects it;
+matching late content is measured, proven absence is zero for that observation
+only, and unknown/partial/foreign content blocks admission. Reconciliation preserves
+all pools, nonces, use leases, pins, files and source/history; new use requires a
+new key plus fresh authority, workspace, ownership and budget checks. See the
+independently accepted corrections-design.md for pre-mkdir and late-helper protocol.

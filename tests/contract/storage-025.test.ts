@@ -11,13 +11,18 @@ import { FakeSpawner } from '../../src/services/spawner';
 import { FakeProjectResolver } from '../../src/services/project-resolver';
 import { FakeThreadResolver } from '../../src/services/thread-resolver';
 import { FakeWaker } from '../helpers';
+import { GeneratedStorageFilesystem } from '../../src/storage/filesystem';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { createMcpServer } from '../../src/mcp/server';
+import { callTool, callToolExpectError } from './harness';
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();
 });
 
-async function fixture() {
+async function fixture(filesystem = new GeneratedStorageFilesystem()) {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'postbox-025-contract-')));
   cleanup.push(() => rmSync(directory, { recursive: true, force: true }));
   const workspace = join(directory, 'workspace');
@@ -35,6 +40,11 @@ async function fixture() {
     new FakeThreadResolver(),
     new FakeProjectResolver(),
     {
+      filesystem,
+      resolveHost: async () => ({
+        hostId: 'fixture-host',
+        protectedRoots: [join(directory, 'bb-data')],
+      }),
       resolveWorkspace: async () => ({
         hostId: 'fixture-host',
         environmentId: 'fixture-environment',
@@ -53,6 +63,77 @@ async function fixture() {
   const planner = store.listCrewMembers(run.id)[0]!;
   return { app, services, store, root, directory, workspace, run, planner };
 }
+
+it('reconciles an absent abandoned intent through HTTP and MCP with identical authority, replay and strict-envelope behavior', async () => {
+  const fs = new GeneratedStorageFilesystem();
+  fs.ensure = async () => {
+    throw new Error('owned synthetic helper stopped before mkdir');
+  };
+  const f = await fixture(fs),
+    op = { tenantId: 'default', actorId: 'operator' };
+  await expect(
+    f.services.generatedStorage.acquire(
+      { ...op, actorId: f.planner.id },
+      { runId: f.run.id, kind: 'go-build-cache', key: 'abandoned', expectedRevision: 0 },
+    ),
+  ).rejects.toBeDefined();
+  f.services.crew.cancel(op, f.run.id);
+  const registry = f.store.getGeneratedStorageRegistry()!;
+  const payload = {
+    poolId: registry.pools[0]!.id,
+    key: 'operator-reconcile',
+    expectedRevision: registry.revision,
+  };
+  const before = JSON.stringify(registry);
+  const denied = await f.app.inject({
+    method: 'POST',
+    url: '/v1/storage/reconcile',
+    headers: { 'x-postbox-actor': f.planner.id },
+    payload,
+  });
+  expect(denied.statusCode).toBe(403);
+  expect(JSON.stringify(f.store.getGeneratedStorageRegistry())).toBe(before);
+  const done = await f.app.inject({
+    method: 'POST',
+    url: '/v1/storage/reconcile',
+    headers: { 'x-postbox-actor': 'operator' },
+    payload,
+  });
+  expect(done.statusCode).toBe(200);
+  expect(done.json()).toMatchObject({
+    poolId: payload.poolId,
+    state: 'accountable',
+    abandonedKeys: ['abandoned'],
+    logicalBytes: 0,
+  });
+  expect(done.json()).not.toHaveProperty('path');
+  const server = createMcpServer(f.services, op),
+    [ct, st] = InMemoryTransport.createLinkedPair();
+  await server.connect(st);
+  const client = new Client({ name: 'storage-reconciliation-synthetic', version: '0' });
+  await client.connect(ct);
+  cleanup.push(() => client.close());
+  expect(await callTool(client, 'postbox_storage_reconcile', payload)).toEqual(done.json());
+  expect(
+    await callToolExpectError(client, 'postbox_storage_reconcile', { ...payload, force: true }),
+  ).toMatchObject({ code: 'INVALID_BODY' });
+  expect(
+    await callToolExpectError(client, 'postbox_storage_reconcile', {
+      ...payload,
+      poolId: 'changed-payload',
+    }),
+  ).toMatchObject({ code: 'CONFLICT' });
+  const after = JSON.stringify(f.store.getGeneratedStorageRegistry());
+  const replayDenied = await f.app.inject({
+    method: 'POST',
+    url: '/v1/storage/reconcile',
+    headers: { 'x-postbox-actor': f.planner.id },
+    payload,
+  });
+  expect(replayDenied.statusCode).toBe(403);
+  expect(JSON.stringify(f.store.getGeneratedStorageRegistry())).toBe(after);
+  expect(readdirSync(f.directory)).toEqual(['workspace']);
+});
 
 it('returns explicit disabled/fence status without creating a root', async () => {
   const f = await fixture();

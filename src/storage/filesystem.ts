@@ -10,6 +10,24 @@ export type PoolTarget = {
   ownerNonce: string;
   identity: FileIdentity;
 };
+export type StorageFilesystemRequest = {
+  rootPath: string;
+  ownerNonce: string;
+  relativeName: string;
+  poolNonce: string;
+  expectedRoot?: FileIdentity;
+  expectedPool?: FileIdentity;
+  protectedRoots?: readonly string[];
+};
+export type StorageInspection =
+  | { state: 'present'; root: WorkspaceIdentity; pool: FileIdentity; path: string }
+  | {
+      state: 'absent';
+      missing: 'root' | 'pool';
+      parent: WorkspaceIdentity;
+      root?: WorkspaceIdentity;
+      path: string;
+    };
 export type StorageScan = {
   startedAt: string;
   finishedAt: string;
@@ -42,15 +60,14 @@ export class GeneratedStorageFilesystem {
     return this.call<WorkspaceIdentity>({ action: 'workspace', path });
   }
 
-  ensure(input: {
-    rootPath: string;
-    ownerNonce: string;
-    relativeName: string;
-    poolNonce: string;
-    expectedRoot?: FileIdentity;
-    expectedPool?: FileIdentity;
-  }): Promise<{ root: WorkspaceIdentity; pool: FileIdentity; path: string }> {
-    return this.call({ ...input, action: 'ensure' });
+  ensure(
+    input: StorageFilesystemRequest,
+  ): Promise<{ root: WorkspaceIdentity; pool: FileIdentity; path: string }> {
+    return this.call({ ...input, action: 'ensure', baseCwd: process.cwd() });
+  }
+
+  inspect(input: StorageFilesystemRequest): Promise<StorageInspection> {
+    return this.call({ ...input, action: 'inspect', baseCwd: process.cwd() });
   }
 
   scan(input: {
@@ -59,10 +76,12 @@ export class GeneratedStorageFilesystem {
     rootIdentity: FileIdentity;
     targets: PoolTarget[];
     knownPoolNames: string[];
+    protectedRoots?: readonly string[];
   }): Promise<StorageScan> {
     return this.call({
       ...input,
       action: 'scan',
+      baseCwd: process.cwd(),
       limits: { maxEntries: this.maxEntries, maxDepth: this.maxDepth, timeoutMs: this.timeoutMs },
     });
   }

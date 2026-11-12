@@ -6,6 +6,11 @@ export interface StorageWorkspace {
   path: string;
 }
 export type StorageWorkspaceResolver = (threadId: string) => Promise<StorageWorkspace>;
+export interface StorageHostInventory {
+  hostId: string;
+  protectedRoots: readonly string[];
+}
+export type StorageHostResolver = () => Promise<StorageHostInventory>;
 
 export interface StoragePool {
   id: string;
@@ -15,7 +20,7 @@ export interface StoragePool {
   kind: 'go-build-cache';
   relativeName: string;
   ownerNonce: string;
-  state: 'allocating' | 'ready';
+  state: 'allocating' | 'ready' | 'accountable';
   identity?: FileIdentity;
   createdAt: string;
   lastUsedAt: string;
@@ -48,10 +53,15 @@ export interface StorageRequest {
   key: string;
   tenantId: string;
   actorId: string;
-  operation: 'acquire' | 'release' | 'pin';
+  operation: 'acquire' | 'release' | 'pin' | 'reconcile';
   payload: string;
   poolId?: string;
-  state: 'pending' | 'complete';
+  runId?: string;
+  memberId?: string;
+  threadId?: string;
+  state: 'pending' | 'complete' | 'abandoned';
+  abandonedAt?: string;
+  abandonedBy?: string;
   result?: unknown;
 }
 export interface GeneratedStorageRegistry {
@@ -84,6 +94,18 @@ export interface StoragePinInput {
   reason: string;
   key: string;
   expectedRevision: number;
+}
+export interface StorageReconcile {
+  poolId: string;
+  key: string;
+  expectedRevision: number;
+}
+export interface StorageReconcileResult {
+  poolId: string;
+  state: 'ready' | 'accountable';
+  abandonedKeys: string[];
+  logicalBytes: number;
+  registryRevision: number;
 }
 export interface StorageAcquisition {
   pool: StoragePool & { path: string };

@@ -9,9 +9,10 @@ import {
   renameSync,
   readdirSync,
   truncateSync,
+  symlinkSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { loadConfig } from '../../src/config/config';
 import { FakeClock } from '../../src/domain/clock';
 import { MemoryStore } from '../../src/store/memory';
@@ -39,13 +40,15 @@ async function setup(backend: string, filesystem = new GeneratedStorageFilesyste
     writeFileSync(join(path, 'source.go'), 'dirty source');
     writeFileSync(join(path, 'accepted-report.json'), '{"SHIP":"retained"}');
   }
+  const databaseDir = join(dir, 'database');
+  mkdirSync(databaseDir);
   const config = {
     ...loadConfig({}),
+    dbPath: backend === 'sqlite' ? join(databaseDir, 'synthetic.sqlite') : ':memory:',
     storageRoot: join(dir, 'pools'),
     storageHostId: 'host-fixture',
   };
-  const store =
-    backend === 'sqlite' ? new SqliteStore(join(dir, 'synthetic.sqlite')) : new MemoryStore();
+  const store = backend === 'sqlite' ? new SqliteStore(config.dbPath) : new MemoryStore();
   let closed = false;
   const closeStore = () => {
     if (!closed) {
@@ -61,6 +64,10 @@ async function setup(backend: string, filesystem = new GeneratedStorageFilesyste
     if (!env) throw new Error('unknown actual member environment');
     return { ...env };
   };
+  const resolveHost = async () => ({
+    hostId: 'host-fixture',
+    protectedRoots: [join(dir, 'bb-data')],
+  });
   const services = buildServices(
     config,
     store,
@@ -69,7 +76,7 @@ async function setup(backend: string, filesystem = new GeneratedStorageFilesyste
     new FakeWaker(),
     new FakeThreadResolver(),
     new FakeProjectResolver(),
-    { filesystem, resolveWorkspace },
+    { filesystem, resolveWorkspace, resolveHost },
   );
   const op = { tenantId: 'default', actorId: 'operator' };
   const run = await services.crew.start(op, {
@@ -132,6 +139,8 @@ async function setup(backend: string, filesystem = new GeneratedStorageFilesyste
     original,
     environments,
     resolveWorkspace,
+    resolveHost,
+    databaseDir,
     history,
     filesystem,
     closeStore,
@@ -144,10 +153,11 @@ it('reopens committed SQLite ownership/lease/replay state without changing prior
   const tasks = f.store.listTasks(f.run.id),
     reviews = f.store.listReviewsForTask(`${f.run.id}:accepted`);
   f.closeStore();
-  const reopened = new SqliteStore(join(f.dir, 'synthetic.sqlite'));
+  const reopened = new SqliteStore(f.config.dbPath);
   close.push(() => reopened.close());
   const service = new GeneratedStorageService(reopened, f.clock, f.config, {
     resolveWorkspace: f.resolveWorkspace,
+    resolveHost: f.resolveHost,
   });
   expect(
     await service.acquire(f.caller, {
@@ -163,6 +173,210 @@ it('reopens committed SQLite ownership/lease/replay state without changing prior
 });
 
 describe.each(['memory', 'sqlite'])('owned storage service (%s)', (backend) => {
+  it('rejects replay if the lease expires during an ownership-proof await', async () => {
+    const fs = new GeneratedStorageFilesystem(),
+      ensure = fs.ensure.bind(fs);
+    let advance = () => {};
+    fs.ensure = async (input) => {
+      const result = await ensure(input);
+      advance();
+      return result;
+    };
+    const f = await setup(backend, fs);
+    await f.acquire('expiry-race', 0);
+    const before = JSON.stringify(f.store.getGeneratedStorageRegistry());
+    advance = () => f.clock.advanceMs(STORAGE_DEFAULTS.leaseMs + 1);
+    await expect(f.acquire('expiry-race', 0)).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect(JSON.stringify(f.store.getGeneratedStorageRegistry())).toBe(before);
+  });
+
+  it.each(['over-budget', 'unsafe'])(
+    'measures recovering content before publishing a lease: %s',
+    async (kind) => {
+      const fs = new GeneratedStorageFilesystem(),
+        ensure = fs.ensure.bind(fs);
+      let race = () => {};
+      fs.ensure = async (input) => {
+        const proof = await ensure(input);
+        race();
+        return proof;
+      };
+      const f = await setup(backend, fs);
+      race = () => {
+        const r = f.store.getGeneratedStorageRegistry()!;
+        f.store.saveGeneratedStorageRegistry(r.revision, r);
+      };
+      await expect(f.acquire('recover-content', 0)).rejects.toMatchObject({ code: 'CONFLICT' });
+      race = () => {};
+      const pool = f.store.getGeneratedStorageRegistry()!.pools[0]!,
+        path = join(f.config.storageRoot, pool.relativeName, 'late-content');
+      if (kind === 'over-budget') {
+        writeFileSync(path, '');
+        truncateSync(path, STORAGE_DEFAULTS.poolBytes);
+      } else symlinkSync(join(f.workspace, 'source.go'), path);
+      const before = JSON.stringify(f.store.getGeneratedStorageRegistry());
+      await expect(f.acquire('recover-content', 0)).rejects.toMatchObject({ code: 'CONFLICT' });
+      expect(f.store.getGeneratedStorageRegistry()!.leases).toHaveLength(0);
+      expect(JSON.stringify(f.store.getGeneratedStorageRegistry())).toBe(before);
+      expect(readFileSync(join(f.workspace, 'source.go'), 'utf8')).toBe('dirty source');
+    },
+  );
+
+  it.each(['relative-db', 'nested-db', 'bb-data', 'bb-alias', 'parent'])(
+    'rejects protected data-root overlap before intent/FS writes: %s',
+    async (kind) => {
+      const f = await setup(backend),
+        bbData = join(f.dir, 'bb-data');
+      mkdirSync(bbData);
+      const alias = join(f.dir, 'bb-alias');
+      symlinkSync(bbData, alias);
+      const db = join(f.databaseDir, 'fixture.sqlite');
+      const root =
+        kind === 'parent'
+          ? f.dir
+          : kind.startsWith('bb')
+            ? join(bbData, 'pools')
+            : join(f.databaseDir, 'pools');
+      const config = {
+        ...f.config,
+        storageRoot: root,
+        dbPath: kind === 'relative-db' ? relative(process.cwd(), db) : db,
+      };
+      const service = new GeneratedStorageService(f.store, f.clock, config, {
+        resolveWorkspace: f.resolveWorkspace,
+        resolveHost: async () => ({
+          hostId: 'host-fixture',
+          protectedRoots: [kind === 'bb-alias' ? alias : bbData],
+        }),
+      });
+      await expect(
+        service.acquire(f.caller, {
+          runId: f.run.id,
+          kind: 'go-build-cache',
+          key: kind,
+          expectedRevision: 0,
+        }),
+      ).rejects.toMatchObject({ code: 'CONFLICT' });
+      expect(f.store.getGeneratedStorageRegistry()).toBeUndefined();
+      expect(readFileSync(join(f.workspace, 'accepted-report.json'), 'utf8')).toContain('SHIP');
+    },
+  );
+
+  it.each(['before-root', 'before-pool', 'present'])(
+    'reconciles abandoned %s intent for distinct later live work without resurrecting its owner',
+    async (boundary) => {
+      const fs = new GeneratedStorageFilesystem(),
+        ensure = fs.ensure.bind(fs);
+      let fail = true;
+      fs.ensure = async (input) => {
+        if (boundary === 'present' || boundary === 'before-pool') {
+          const proof = await ensure(input);
+          if (fail && boundary === 'before-pool')
+            rmSync(proof.path, { recursive: true, force: true }); // owned fixture simulates pre-pool boundary
+        }
+        if (fail) throw new Error('synthetic interrupted helper');
+        return ensure(input);
+      };
+      const f = await setup(backend, fs);
+      await expect(f.acquire('abandoned', 0)).rejects.toBeDefined();
+      fail = false;
+      f.services.crew.cancel(f.op, f.run.id);
+      const pool = f.store.getGeneratedStorageRegistry()!.pools[0]!;
+      const result = await f.services.generatedStorage.reconcile(f.op, {
+        poolId: pool.id,
+        key: 'reconcile',
+        expectedRevision: f.store.getGeneratedStorageRegistry()!.revision,
+      });
+      expect(result).toMatchObject({ poolId: pool.id });
+      expect(f.store.getCrewRun('default', f.run.id)!.state).toBe('stopped');
+      expect(f.store.getCrewMember('default', f.planner.id)!.state).toBe('finished');
+      const nextRun = await f.services.crew.start(f.op, {
+        brief: 'Distinct later live storage work',
+        workingContext: { repoPath: f.original },
+      });
+      const nextMember = f.store.listCrewMembers(nextRun.id)[0]!;
+      f.environments.set(nextMember.bbThreadId!, {
+        hostId: 'host-fixture',
+        environmentId: 'later-live-environment',
+        path: f.second,
+      });
+      const acquired = await f.services.generatedStorage.acquire(
+        { ...f.op, actorId: nextMember.id },
+        {
+          runId: nextRun.id,
+          kind: 'go-build-cache',
+          key: 'later-work',
+          expectedRevision: f.store.getGeneratedStorageRegistry()!.revision,
+        },
+      );
+      expect(acquired.pool.workspace.path).toBe(f.second);
+      expect(f.store.getCrewRun('default', f.run.id)!.state).toBe('stopped');
+      await expect(f.acquire('abandoned', 0)).rejects.toBeDefined();
+    },
+  );
+
+  it('protects both the declared database parent and its symlink target before any intent', async () => {
+    const f = await setup(backend),
+      target = join(f.dir, 'actual-database');
+    mkdirSync(target);
+    writeFileSync(join(target, 'target.sqlite'), 'protected synthetic database sentinel');
+    const alias = join(f.databaseDir, 'alias.sqlite');
+    symlinkSync(join(target, 'target.sqlite'), alias);
+    for (const parent of [target, f.databaseDir]) {
+      const service = new GeneratedStorageService(
+        f.store,
+        f.clock,
+        { ...f.config, dbPath: alias, storageRoot: join(parent, 'pools') },
+        { resolveHost: f.resolveHost, resolveWorkspace: f.resolveWorkspace },
+      );
+      await expect(
+        service.acquire(f.caller, {
+          runId: f.run.id,
+          kind: 'go-build-cache',
+          key: parent,
+          expectedRevision: 0,
+        }),
+      ).rejects.toMatchObject({ code: 'CONFLICT' });
+      expect(f.store.getGeneratedStorageRegistry()).toBeUndefined();
+    }
+    expect(readFileSync(join(target, 'target.sqlite'), 'utf8')).toBe(
+      'protected synthetic database sentinel',
+    );
+    expect(readdirSync(target)).toEqual(['target.sqlite']);
+  });
+
+  it('refuses filesystem admission and leaves inventory unmeasured when trusted host inventory is unavailable', async () => {
+    const f = await setup(backend);
+    await f.acquire();
+    const before = JSON.stringify(f.store.getGeneratedStorageRegistry());
+    const fs = new GeneratedStorageFilesystem();
+    let filesystemCalls = 0;
+    fs.ensure = async () => {
+      filesystemCalls++;
+      throw new Error('must not inspect protected data');
+    };
+    fs.scan = async () => {
+      filesystemCalls++;
+      throw new Error('must not scan protected data');
+    };
+    const service = new GeneratedStorageService(f.store, f.clock, f.config, {
+      filesystem: fs,
+      resolveWorkspace: f.resolveWorkspace,
+    });
+    await expect(
+      service.acquire(f.caller, {
+        runId: f.run.id,
+        kind: 'go-build-cache',
+        key: 'no-host-proof',
+        expectedRevision: f.store.getGeneratedStorageRegistry()!.revision,
+      }),
+    ).rejects.toMatchObject({ code: 'CONFLICT' });
+    const inventory = await service.inventory(f.op);
+    expect(inventory.pools[0]!.measurementComplete).toBe(false);
+    expect(inventory.pools[0]!.logicalBytes).toBeNull();
+    expect(filesystemCalls).toBe(0);
+    expect(JSON.stringify(f.store.getGeneratedStorageRegistry())).toBe(before);
+  });
   it('keys by actual host/workspace, reuses two environment records and separates actual worktrees within one run', async () => {
     const f = await setup(backend),
       before = f.history();
@@ -197,6 +411,219 @@ describe.each(['memory', 'sqlite'])('owned storage service (%s)', (backend) => {
     expect(separate.pool.workspace.path).toBe(f.second);
     expect(first.pool.workspace.path).not.toBe(f.original);
     expect(f.history()).toBe(before);
+  });
+
+  it.each(['matching', 'partial', 'foreign'])(
+    'tracks %s late creation after absent reconciliation and another run creates the root',
+    async (kind) => {
+      const fs = new GeneratedStorageFilesystem(),
+        ensure = fs.ensure.bind(fs);
+      let entered!: () => void, resume!: () => void;
+      const started = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const hold = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      let first = true;
+      fs.ensure = async (input) => {
+        if (!first) return ensure(input);
+        first = false;
+        entered();
+        await hold;
+        if (kind !== 'matching') {
+          const path = join(input.rootPath, input.relativeName);
+          mkdirSync(path, { mode: 0o700 });
+          if (kind === 'foreign')
+            writeFileSync(join(path, '.postbox-pool'), '{"ownerNonce":"foreign"}', { mode: 0o600 });
+          throw new Error('synthetic late helper interrupted before valid marker');
+        }
+        const proof = await ensure(input);
+        writeFileSync(join(proof.path, 'late-cache'), 'late-owned-content');
+        return proof;
+      };
+      const f = await setup(backend, fs);
+      const accepted = JSON.stringify(f.store.listReviewsForTask(`${f.run.id}:accepted`));
+      const pending = f.acquire('delayed', 0);
+      // Attach a rejection handler before allowing external authoritative changes.
+      const settled = pending.then(
+        (value) => ({ value }),
+        (error) => ({ error }),
+      );
+      await started;
+      const pool = f.store.getGeneratedStorageRegistry()!.pools[0]!;
+      f.services.crew.cancel(f.op, f.run.id);
+      const other = new GeneratedStorageService(f.store, f.clock, f.config, {
+        filesystem: fs,
+        resolveWorkspace: f.resolveWorkspace,
+        resolveHost: f.resolveHost,
+      });
+      const reconciled = await other.reconcile(f.op, {
+        poolId: pool.id,
+        key: 'abandon-delayed',
+        expectedRevision: f.store.getGeneratedStorageRegistry()!.revision,
+      });
+      expect(reconciled.state).toBe('accountable');
+      const run = await f.services.crew.start(f.op, {
+        brief: 'Distinct live owner while earlier helper is pending',
+        workingContext: { repoPath: f.original },
+      });
+      const member = f.store.listCrewMembers(run.id)[0]!;
+      f.environments.set(member.bbThreadId!, {
+        hostId: 'host-fixture',
+        environmentId: 'new-run-worktree',
+        path: f.second,
+      });
+      const fresh = await other.acquire(
+        { ...f.op, actorId: member.id },
+        {
+          runId: run.id,
+          kind: 'go-build-cache',
+          key: 'separate-work',
+          expectedRevision: reconciled.registryRevision,
+        },
+      );
+      resume();
+      expect(await settled).toHaveProperty('error');
+      const registry = f.store.getGeneratedStorageRegistry()!;
+      expect(registry.pools).toHaveLength(2);
+      expect(registry.requests.find((r) => r.key === 'delayed')!.state).toBe('abandoned');
+      expect(registry.leases.map((l) => l.runId)).toEqual([run.id]);
+      const inventory = await other.inventory(f.op),
+        late = inventory.pools.find((p) => p.id === pool.id)!;
+      expect(late.measurementComplete).toBe(kind === 'matching');
+      if (kind === 'matching') {
+        expect(late.logicalBytes).toBe(Buffer.byteLength('late-owned-content'));
+        expect(
+          readFileSync(join(f.config.storageRoot, pool.relativeName, 'late-cache'), 'utf8'),
+        ).toBe('late-owned-content');
+      } else {
+        const before = JSON.stringify(registry);
+        await expect(
+          other.acquire(
+            { ...f.op, actorId: member.id },
+            {
+              runId: run.id,
+              kind: 'go-build-cache',
+              key: 'blocked-unknown',
+              expectedRevision: fresh.registryRevision,
+            },
+          ),
+        ).rejects.toMatchObject({ code: 'CONFLICT' });
+        expect(JSON.stringify(f.store.getGeneratedStorageRegistry())).toBe(before);
+      }
+      expect(f.store.getCrewRun('default', f.run.id)!.state).toBe('stopped');
+      expect(f.store.getCrewMember('default', f.planner.id)!.state).toBe('finished');
+      expect(JSON.stringify(f.store.listReviewsForTask(`${f.run.id}:accepted`))).toBe(accepted);
+    },
+    15_000,
+  );
+
+  it('reuses an accountable same-workspace reservation with a new key and preserves release capacity', async () => {
+    const fs = new GeneratedStorageFilesystem(),
+      ensure = fs.ensure.bind(fs);
+    fs.ensure = async () => {
+      throw new Error('synthetic pre-mkdir failure');
+    };
+    const f = await setup(backend, fs);
+    await expect(f.acquire('old-intent', 0)).rejects.toBeDefined();
+    f.services.crew.cancel(f.op, f.run.id);
+    const old = f.store.getGeneratedStorageRegistry()!;
+    const reconciled = await f.services.generatedStorage.reconcile(f.op, {
+      poolId: old.pools[0]!.id,
+      key: 'reconcile-new-use',
+      expectedRevision: old.revision,
+    });
+    fs.ensure = ensure;
+    const run = await f.services.crew.start(f.op, {
+      brief: 'Later same workspace',
+      workingContext: { repoPath: f.original },
+    });
+    const member = f.store.listCrewMembers(run.id)[0]!;
+    f.environments.set(member.bbThreadId!, {
+      hostId: 'host-fixture',
+      environmentId: 'later-same-workspace',
+      path: f.workspace,
+    });
+    const bounded = new GeneratedStorageService(f.store, f.clock, f.config, {
+      filesystem: fs,
+      resolveWorkspace: f.resolveWorkspace,
+      resolveHost: f.resolveHost,
+      limits: { maxRecords: 5 },
+    });
+    const next = await bounded.acquire(
+      { ...f.op, actorId: member.id },
+      {
+        runId: run.id,
+        kind: 'go-build-cache',
+        key: 'new-intent',
+        expectedRevision: reconciled.registryRevision,
+      },
+    );
+    expect(next.pool.id).toBe(old.pools[0]!.id);
+    expect(next.pool.ownerNonce).toBe(old.pools[0]!.ownerNonce);
+    expect(f.store.getGeneratedStorageRegistry()!.pools).toHaveLength(1);
+    await bounded.release(f.op, {
+      leaseId: next.lease.id,
+      key: 'release-new-use',
+      expectedRevision: next.registryRevision,
+    });
+    expect(
+      f.store.getGeneratedStorageRegistry()!.requests.find((r) => r.key === 'old-intent')!.state,
+    ).toBe('abandoned');
+    expect(f.store.getGeneratedStorageRegistry()!.leases[0]!.releasedAt).not.toBeNull();
+  });
+
+  it('checks reconciliation role, provenance, current owner state, final authority and two-instance CAS before metadata writes', async () => {
+    const fs = new GeneratedStorageFilesystem(),
+      inspect = fs.inspect.bind(fs);
+    fs.ensure = async () => {
+      throw new Error('synthetic pre-mkdir failure');
+    };
+    const f = await setup(backend, fs);
+    await expect(f.acquire('owned-pending', 0)).rejects.toBeDefined();
+    const r = f.store.getGeneratedStorageRegistry()!;
+    const input = { poolId: r.pools[0]!.id, key: 'reconcile-race', expectedRevision: r.revision };
+    const before = JSON.stringify(r);
+    for (const member of f.members)
+      await expect(
+        f.services.generatedStorage.reconcile({ ...f.op, actorId: member.id }, input),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(f.services.generatedStorage.reconcile(f.op, input)).rejects.toMatchObject({
+      code: 'CONFLICT',
+    });
+    expect(JSON.stringify(f.store.getGeneratedStorageRegistry())).toBe(before);
+    // Deliberate authoritative race injection, not a supported run-resurrection procedure.
+    f.store.updateCrewMember({ ...f.planner, state: 'dead' });
+    let mutate = () => f.store.updateCrewMember({ ...f.planner, state: 'active' });
+    fs.inspect = async (value) => {
+      const proof = await inspect(value);
+      mutate();
+      return proof;
+    };
+    await expect(f.services.generatedStorage.reconcile(f.op, input)).rejects.toMatchObject({
+      code: 'CONFLICT',
+    });
+    expect(JSON.stringify(f.store.getGeneratedStorageRegistry())).toBe(before);
+    f.services.crew.cancel(f.op, f.run.id);
+    mutate = () => {};
+    const other = new GeneratedStorageService(f.store, f.clock, f.config, {
+      filesystem: fs,
+      resolveWorkspace: f.resolveWorkspace,
+      resolveHost: f.resolveHost,
+    });
+    const results = await Promise.allSettled([
+      f.services.generatedStorage.reconcile(f.op, input),
+      other.reconcile(f.op, input),
+    ]);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    expect(results.filter((r) => r.status === 'rejected')).toHaveLength(1);
+    const successful = results.find((r) => r.status === 'fulfilled')!;
+    expect(await other.reconcile(f.op, input)).toEqual(
+      successful.status === 'fulfilled' ? successful.value : undefined,
+    );
+    expect(f.store.getGeneratedStorageRegistry()!.requests).toHaveLength(2);
+    expect(f.store.getGeneratedStorageRegistry()!.leases).toHaveLength(0);
   });
 
   it('does not reactivate released or expired acquisition replays or leak another actor result', async () => {
@@ -243,7 +670,7 @@ describe.each(['memory', 'sqlite'])('owned storage service (%s)', (backend) => {
     expect(second.lease.environment.environmentId).not.toBe(first.lease.environment.environmentId);
   });
 
-  it('retains a durable owned intent without exposing a lease when the run stops during filesystem creation, then recovers exactly', async () => {
+  it('retains a durable intent when its run stops during creation, then reconciles without resurrecting the owner', async () => {
     const fs = new GeneratedStorageFilesystem();
     const ensure = fs.ensure.bind(fs);
     let stop = () => {};
@@ -260,16 +687,16 @@ describe.each(['memory', 'sqlite'])('owned storage service (%s)', (backend) => {
     expect(retained.leases).toHaveLength(0);
     expect(readdirSync(f.config.storageRoot)).toContain(retained.pools[0]!.relativeName);
     stop = () => {};
-    // Synthetic authoritative reactivation only; no real run is touched.
-    f.store.updateCrewRun({ ...f.store.getCrewRun('default', f.run.id)!, state: 'executing' });
-    f.store.updateCrewMember({
-      ...f.store.getCrewMember('default', f.planner.id)!,
-      state: 'active',
+    const recovered = await f.services.generatedStorage.reconcile(f.op, {
+      poolId: retained.pools[0]!.id,
+      key: 'reconcile-stopped',
+      expectedRevision: retained.revision,
     });
-    const recovered = await f.acquire('interrupted', 0);
-    expect(recovered.pool.id).toBe(retained.pools[0]!.id);
+    expect(recovered.poolId).toBe(retained.pools[0]!.id);
     expect(f.store.getGeneratedStorageRegistry()!.pools).toHaveLength(1);
-    expect(f.store.getGeneratedStorageRegistry()!.leases).toHaveLength(1);
+    expect(f.store.getGeneratedStorageRegistry()!.leases).toHaveLength(0);
+    expect(f.store.getCrewRun('default', f.run.id)!.state).toBe('stopped');
+    expect(f.store.getCrewMember('default', f.planner.id)!.state).toBe('finished');
   });
 
   it.each(['dead', 'changed-thread', 'changed-environment', 'replaced-workspace'])(
@@ -354,6 +781,7 @@ describe.each(['memory', 'sqlite'])('owned storage service (%s)', (backend) => {
     const second = new GeneratedStorageService(f.store, f.clock, f.config, {
       filesystem: f.filesystem,
       resolveWorkspace: f.resolveWorkspace,
+      resolveHost: f.resolveHost,
     });
     const results = await Promise.allSettled([
       f.acquire('one', 0),
@@ -386,6 +814,7 @@ describe.each(['memory', 'sqlite'])('owned storage service (%s)', (backend) => {
     truncateSync(sparse, 0);
     const limited = new GeneratedStorageService(f.store, f.clock, f.config, {
       resolveWorkspace: f.resolveWorkspace,
+      resolveHost: f.resolveHost,
       filesystem: new GeneratedStorageFilesystem({ maxEntries: 1 }),
     });
     writeFileSync(join(first.pool.path, 'second-generated-cache'), 'cache');
@@ -443,6 +872,7 @@ describe.each(['memory', 'sqlite'])('owned storage service (%s)', (backend) => {
     const bounded = new GeneratedStorageService(f.store, f.clock, f.config, {
       filesystem: f.filesystem,
       resolveWorkspace: f.resolveWorkspace,
+      resolveHost: f.resolveHost,
       limits: { maxRecords: 4 },
     });
     const acquire = (key: string) =>
@@ -497,7 +927,7 @@ describe.each(['memory', 'sqlite'])('owned storage service (%s)', (backend) => {
       f.store,
       f.clock,
       { ...f.config, storageRoot: f.dir },
-      { resolveWorkspace: f.resolveWorkspace },
+      { resolveWorkspace: f.resolveWorkspace, resolveHost: f.resolveHost },
     );
     await expect(
       overlapping.acquire(f.caller, {

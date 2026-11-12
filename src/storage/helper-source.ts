@@ -94,6 +94,51 @@ def open_ancestors(path, include_last=True, protect=False):
         os.close(fd)
         raise
 
+def path_anchors(path):
+    names = parts(path)
+    fd = os.open('/', os.O_RDONLY | DIRECTORY | NOFOLLOW | CLOEXEC)
+    result = []
+    try:
+        first = os.fstat(fd)
+        result.append(((first.st_dev, first.st_ino), tuple(names)))
+        for index, name in enumerate(names):
+            try:
+                child = open_dir_at(fd, name)
+            except FileNotFoundError:
+                break
+            os.close(fd)
+            fd = child
+            current = os.fstat(fd)
+            result.append(((current.st_dev, current.st_ino), tuple(names[index + 1:])))
+        return result
+    finally:
+        os.close(fd)
+
+def path_contains(a, b):
+    return len(a) <= len(b) and a == b[:len(a)]
+
+def require_protection(req):
+    root = req['rootPath']
+    parts(root)
+    roots = req.get('protectedRoots', [])
+    if not isinstance(roots, list) or len(roots) > 128: fail('INVALID_PROTECTED_ROOTS')
+    if not roots: return
+    cwd = req.get('baseCwd')
+    if not isinstance(cwd, str) or not cwd.startswith('/') or '\x00' in cwd: fail('INVALID_PROTECTED_ROOTS')
+    root_actual = os.path.realpath(root)
+    root_anchors = path_anchors(root_actual)
+    for path in roots:
+        if not isinstance(path, str) or not path or '\x00' in path or len(path) > 4096:
+            fail('INVALID_PROTECTED_ROOTS')
+        actual = os.path.realpath(path if path.startswith('/') else os.path.join(cwd, path))
+        # A protected root of '/' forbids every possible allocation.
+        if actual == '/': fail('PROTECTED_ROOT_OVERLAP')
+        protected_anchors = path_anchors(actual)
+        for root_id, root_tail in root_anchors:
+            for protected_id, protected_tail in protected_anchors:
+                if root_id == protected_id and (path_contains(root_tail, protected_tail) or path_contains(protected_tail, root_tail)):
+                    fail('PROTECTED_ROOT_OVERLAP')
+
 def recheck_parent(path, original):
     current, _ = open_ancestors(path, False, protect=True)
     try:
@@ -183,11 +228,13 @@ def rooted(path, nonce, expected=None, create=False):
 def ensure(req):
     path, nonce, name, pn = req['rootPath'], req['ownerNonce'], req['relativeName'], req['poolNonce']
     if not valid_pool(name) or not valid_uuid(pn): fail('INVALID_POOL')
+    require_protection(req)
     root, parent, names, _ = rooted(path, nonce, req.get('expectedRoot'), True)
     try:
         lock = lock_root(root)
         try:
             recheck_parent(path, parent)
+            require_protection(req)
             verify_unprotected(root)
             verify_proof(root, ROOT_MARK, nonce)
             if not same(os.fstat(root), os.stat(names[-1], dir_fd=parent, follow_symlinks=False)): fail('ROOT_CHANGED')
@@ -208,6 +255,9 @@ def ensure(req):
                     os.fsync(root)
                 verify_proof(pool, POOL_MARK, pn)
                 if not same(os.fstat(pool), os.stat(name, dir_fd=root, follow_symlinks=False)): fail('POOL_CHANGED')
+                recheck_parent(path, parent)
+                require_protection(req)
+                verify_unprotected(root)
                 base = '/' + '/'.join(names)
                 return {'root': dict(identity(os.fstat(root)), path=base), 'pool': identity(os.fstat(pool)), 'path': base + '/' + name}
             finally:
@@ -216,6 +266,75 @@ def ensure(req):
             os.close(lock)
     finally:
         os.close(root)
+        os.close(parent)
+
+def inspect(req):
+    path, nonce, name, pn = req['rootPath'], req['ownerNonce'], req['relativeName'], req['poolNonce']
+    if not valid_uuid(nonce) or not valid_pool(name) or not valid_uuid(pn): fail('INVALID_POOL')
+    require_protection(req)
+    mounts = mount_inventory()
+    parent, names = open_ancestors(path, False, protect=True)
+    base = '/' + '/'.join(names)
+    poolpath = base + '/' + name
+    parent_path = '/' + '/'.join(names[:-1])
+    try:
+        original_parent = os.fstat(parent)
+        parent_mount = fd_mount(parent)
+        def revalidate_parent():
+            recheck_parent(path, parent)
+            require_protection(req)
+            if changing(original_parent, os.fstat(parent)) or fd_mount(parent) != parent_mount or mount_inventory() != mounts:
+                fail('ANCESTOR_CHANGED')
+        def missing_at(fd, entry):
+            try:
+                os.stat(entry, dir_fd=fd, follow_symlinks=False)
+                return False
+            except FileNotFoundError:
+                return True
+        if missing_at(parent, names[-1]):
+            if req.get('expectedRoot') is not None or req.get('expectedPool') is not None: fail('EXPECTED_IDENTITY_MISSING')
+            if crossing(base, mounts): fail('MOUNT_CROSSING')
+            revalidate_parent()
+            if not missing_at(parent, names[-1]): fail('ENTRY_CHANGED')
+            return {'state':'absent', 'missing':'root', 'parent':dict(identity(original_parent), path=parent_path), 'path':poolpath}
+        root = open_dir_at(parent, names[-1], True, original_parent.st_dev)
+        try:
+            verify_unprotected(root)
+            if fd_mount(root) != parent_mount: fail('MOUNT_CROSSING')
+            original_root = os.fstat(root)
+            if req.get('expectedRoot') is not None: matches(original_root, req['expectedRoot'])
+            verify_proof(root, ROOT_MARK, nonce)
+            verify_proof(root, LOCK, 'postbox-lock-v1')
+            root_identity = dict(identity(original_root), path=base)
+            def revalidate_root():
+                revalidate_parent()
+                verify_unprotected(root)
+                verify_proof(root, ROOT_MARK, nonce)
+                verify_proof(root, LOCK, 'postbox-lock-v1')
+                if changing(original_root, os.fstat(root)) or not same(os.fstat(root), os.stat(names[-1], dir_fd=parent, follow_symlinks=False)) or fd_mount(root) != parent_mount:
+                    fail('ROOT_CHANGED')
+            if missing_at(root, name):
+                if req.get('expectedPool') is not None: fail('EXPECTED_IDENTITY_MISSING')
+                if crossing(poolpath, mounts): fail('MOUNT_CROSSING')
+                revalidate_root()
+                if not missing_at(root, name): fail('ENTRY_CHANGED')
+                return {'state':'absent', 'missing':'pool', 'parent':root_identity, 'root':root_identity, 'path':poolpath}
+            pool = open_dir_at(root, name, True, original_root.st_dev)
+            try:
+                if fd_mount(pool) != parent_mount: fail('MOUNT_CROSSING')
+                original_pool = os.fstat(pool)
+                if req.get('expectedPool') is not None: matches(original_pool, req['expectedPool'])
+                verify_proof(pool, POOL_MARK, pn)
+                revalidate_root()
+                verify_proof(pool, POOL_MARK, pn)
+                if changing(original_pool, os.fstat(pool)) or not same(os.fstat(pool), os.stat(name, dir_fd=root, follow_symlinks=False)) or fd_mount(pool) != parent_mount:
+                    fail('POOL_CHANGED')
+                return {'state':'present', 'root':root_identity, 'pool':identity(original_pool), 'path':poolpath}
+            finally:
+                os.close(pool)
+        finally:
+            os.close(root)
+    finally:
         os.close(parent)
 
 def workspace(req):
@@ -302,6 +421,7 @@ def scan(req):
     for target in targets:
         if not valid_id(target.get('id')) or target['id'] in ids or target.get('relativeName') not in known or target['id'] != target['relativeName'][5:] or not valid_uuid(target.get('ownerNonce')): fail('INVALID_TARGETS')
         ids.add(target['id'])
+    require_protection(req)
     root, parent, names, _ = rooted(req['rootPath'], req['ownerNonce'], req['rootIdentity'])
     try:
         verify_proof(root, LOCK, 'postbox-lock-v1')
@@ -379,12 +499,14 @@ def scan(req):
         if global_issue is None:
             try:
                 recheck_parent(req['rootPath'], parent)
+                require_protection(req)
                 verify_unprotected(root)
                 verify_proof(root, ROOT_MARK, req['ownerNonce'])
                 verify_proof(root, LOCK, 'postbox-lock-v1')
                 if changing(before_root, os.fstat(root)) or not same(os.fstat(root), os.stat(names[-1], dir_fd=parent, follow_symlinks=False)) or mount_inventory() != mounts:
                     fail('ROOT_CHANGED')
             except (OSError, Refused, ValueError, UnicodeError):
+                if not result: fail('ROOT_SCAN_INCOMPLETE')
                 for row in result:
                     row.update({'logicalBytes': None, 'complete': False, 'reason': 'ROOT_SCAN_INCOMPLETE'})
         try:
@@ -403,10 +525,11 @@ def scan(req):
 try:
     request = json.load(sys.stdin)
     action = request.get('action')
-    READ_SCAN = action == 'scan'
+    READ_SCAN = action in ('scan', 'inspect')
     if READ_SCAN and sys.platform.startswith('linux') and not NOATIME: fail('UNSUPPORTED_NOATIME')
     if action == 'workspace': output = workspace(request)
     elif action == 'ensure': output = ensure(request)
+    elif action == 'inspect': output = inspect(request)
     elif action == 'scan': output = scan(request)
     else: fail('INVALID_ACTION')
     print(json.dumps({'ok': True, 'value': output}, separators=(',', ':')))

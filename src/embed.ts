@@ -27,7 +27,10 @@ export interface EmbeddedEngine {
  */
 export async function startEmbeddedEngine(
   dbPath: string,
-  storageOptions: Pick<GeneratedStorageOptions, 'resolveWorkspace'> = {},
+  storageOptions: Pick<
+    GeneratedStorageOptions,
+    'resolveWorkspace' | 'resolveHost' | 'protectedRoots'
+  > = {},
 ): Promise<EmbeddedEngine> {
   const config = loadConfig({ ...process.env, AUTH_MODE: 'local', POSTBOX_DB: dbPath });
   const store = new SqliteStore(config.dbPath);

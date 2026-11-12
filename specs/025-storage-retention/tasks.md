@@ -35,3 +35,20 @@ handoff; real broker/native/runtime/constitutional real-agent gates remain defer
 T014/T015 completion (exact final revision verdict, draft PR and pins) is recorded
 externally after source freeze to avoid changing the reviewed commit. Runtime
 adoption and destructive cleanup remain unsupported/separately gated.
+
+## Corrections after first frozen implementation review
+
+7c518e5 remains NEEDS_WORK. The independent correction design acceptance and causal
+logs are pinned in the private candidate manifest; no prior verdict is overwritten.
+
+- [x] C01 Final-transaction replay expiry/ownership recheck, both-store causal regression.
+- [x] C02 Measure recovered allocated content, including unsafe/over-budget fixtures.
+- [x] C03 Mandatory host/protected-root inventory and both-direction declared/actual DB protection.
+- [x] C04 Non-destructive operator reconciliation, accountable absence, abandoned keys,
+  retained late helper output, distinct later live work, CAS/authority/replay/capacity tests.
+- [x] C05 Actual packaged helper HTTP/MCP/native contract coverage added.
+C06 Rerun combined sequential gates, protect input pins, freeze and exact-revision review.
+
+Completion of C05/C06 is established by the new candidate evidence, not by historical
+component tests or design SHIP. No owner production acceptance, cleanup or adoption
+is implied by these task statuses.

@@ -4,13 +4,34 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { makeHarness } from '../helpers';
 import { createMcpServer } from '../../src/mcp/server';
 import { callTool, callToolExpectError } from './harness';
-import { createStorageWorkspaceResolver } from '../../bb-plugin-postbox/storage-adapter';
+import {
+  createStorageWorkspaceResolver,
+  createStorageHostResolver,
+} from '../../bb-plugin-postbox/storage-adapter';
 import { registerCrewTools } from '../../bb-plugin-postbox/crew-tools';
 
 const close: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
   vi.unstubAllGlobals();
   for (const action of close.splice(0).reverse()) await action();
+});
+it('native host inventory uses actual SDK dataDir and fails closed without local host or storage identity', async () => {
+  let config: { primaryHostId?: string; dataDir?: string } = {
+    primaryHostId: 'owning-host',
+    dataDir: '/private/tmp/synthetic-bb-data',
+  };
+  const sdk = { system: { config: async () => config } } as unknown as Parameters<
+    typeof createStorageHostResolver
+  >[0];
+  const resolve = createStorageHostResolver(sdk);
+  expect(await resolve()).toEqual({
+    hostId: 'owning-host',
+    protectedRoots: ['/private/tmp/synthetic-bb-data'],
+  });
+  config = { primaryHostId: 'owning-host' };
+  await expect(resolve()).rejects.toThrow();
+  config = { dataDir: '/private/tmp/synthetic-bb-data' };
+  await expect(resolve()).rejects.toThrow();
 });
 
 it('HTTP and actual MCP agree on disabled status, unsupported deletion, strict inputs and authority', async () => {

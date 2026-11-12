@@ -1,4 +1,15 @@
 import type { PluginBbSdk } from '@get-bb/plugin-sdk';
+import { isAbsolute } from 'node:path';
+
+/** Trusted observed host data inventory. This cannot grant a producer fence. */
+export function createStorageHostResolver(sdk: PluginBbSdk) {
+  return async () => {
+    const config = await sdk.system.config();
+    if (!config.primaryHostId || !config.dataDir || !isAbsolute(config.dataDir))
+      throw new Error('Local host data-directory inventory unavailable');
+    return { hostId: config.primaryHostId, protectedRoots: [config.dataDir] };
+  };
+}
 
 /** Observed actual environment only; this is NOT a producer/cleanup fence. */
 export function createStorageWorkspaceResolver(sdk: PluginBbSdk) {

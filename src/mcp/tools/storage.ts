@@ -3,12 +3,18 @@ import type { TSchema } from '@sinclair/typebox';
 import {
   StorageAcquireSchema,
   StorageReleaseSchema,
+  StorageReconcileSchema,
   StoragePinSchema,
   StorageEmptySchema,
 } from '../../contracts/storage';
 import { PostboxError } from '../../domain/errors';
 import { requireCaller } from '../../http/auth';
-import type { StorageAcquire, StorageRelease, StoragePinInput } from '../../storage/types';
+import type {
+  StorageAcquire,
+  StorageRelease,
+  StoragePinInput,
+  StorageReconcile,
+} from '../../storage/types';
 import type { ToolDef } from './registry';
 
 const definitions: Array<[string, TSchema]> = [
@@ -16,6 +22,7 @@ const definitions: Array<[string, TSchema]> = [
   ['inventory', StorageEmptySchema],
   ['acquire', StorageAcquireSchema],
   ['release', StorageReleaseSchema],
+  ['reconcile', StorageReconcileSchema],
   ['pin', StoragePinSchema],
   ['preview', StorageEmptySchema],
   ['cleanup', StorageEmptySchema],
@@ -38,6 +45,8 @@ export const storageTools: ToolDef[] = definitions.map(([operation, inputSchema]
         return service.acquire(caller, args as unknown as StorageAcquire);
       case 'release':
         return service.release(caller, args as unknown as StorageRelease);
+      case 'reconcile':
+        return service.reconcile(caller, args as unknown as StorageReconcile);
       case 'pin':
         return service.pin(caller, args as unknown as StoragePinInput);
       case 'preview':

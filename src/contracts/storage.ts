@@ -13,6 +13,10 @@ export const StorageReleaseSchema = Type.Object(
   { leaseId: id, ...command },
   { $id: 'StorageRelease', additionalProperties: false },
 );
+export const StorageReconcileSchema = Type.Object(
+  { poolId: id, ...command },
+  { $id: 'StorageReconcile', additionalProperties: false },
+);
 export const StoragePinSchema = Type.Object(
   {
     poolId: id,
