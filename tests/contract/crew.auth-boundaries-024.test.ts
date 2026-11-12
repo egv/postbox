@@ -125,7 +125,7 @@ it('shared-bearer native member tools fail closed before networking for every to
       }
     }
   }
-  expect(tools.size).toBe(11);
+  expect(tools.size).toBe(14);
   expect(h.services.store.getCrewRevision('default', f.run.id)).toBe(before);
 });
 

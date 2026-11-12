@@ -20,9 +20,11 @@ import { BbCliProjectResolver, type ProjectResolver } from './project-resolver';
 import { BbCliThreadResolver, type ThreadResolver } from './thread-resolver';
 import { NoopWaker, type Waker } from './waker';
 import { WakeupRegistry } from './wakeup';
+import { GeneratedStorageService, type GeneratedStorageOptions } from './generated-storage';
 
 /** Wired application services shared by the HTTP and MCP transports. */
 export interface Services {
+  generatedStorage: GeneratedStorageService;
   config: Config;
   store: Store;
   clock: Clock;
@@ -51,6 +53,7 @@ export function buildServices(
   waker: Waker = new NoopWaker(),
   threadResolver: ThreadResolver = new BbCliThreadResolver(),
   projectResolver: ProjectResolver = new BbCliProjectResolver(),
+  storageOptions: GeneratedStorageOptions = {},
 ): Services {
   ensureDefaultTenant(store, clock);
   const wakeup = new WakeupRegistry();
@@ -84,6 +87,7 @@ export function buildServices(
   // A reaped actor's claimed crew task is re-queued so work is never stuck (FR-025).
   reaper.onActorDead((actorId, tenantId) => crew.handleActorDead(actorId, tenantId));
   return {
+    generatedStorage: new GeneratedStorageService(store, clock, config, storageOptions),
     config,
     store,
     clock,

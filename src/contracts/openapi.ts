@@ -26,6 +26,12 @@ import {
   RoleUpsertSchema,
 } from './crew';
 import { ModelsResponseSchema } from './models';
+import {
+  StorageAcquireSchema,
+  StorageReleaseSchema,
+  StoragePinSchema,
+  StorageEmptySchema,
+} from './storage';
 
 /**
  * Assemble the OpenAPI document from the single TypeBox schema source. The HTTP
@@ -53,6 +59,37 @@ export function buildOpenApiDocument(): Record<string, unknown> {
     info: { title: 'Postbox API', version: '0.1.0' },
     servers: [{ url: 'http://localhost:7000/v1' }],
     paths: {
+      ...Object.fromEntries(
+        [
+          ['status', 'get', undefined],
+          ['inventory', 'get', undefined],
+          ['acquire', 'post', StorageAcquireSchema],
+          ['release', 'post', StorageReleaseSchema],
+          ['pin', 'post', StoragePinSchema],
+          ['preview', 'post', StorageEmptySchema],
+          ['cleanup', 'post', StorageEmptySchema],
+        ].map(([operation, method, schema]) => [
+          `/storage/${operation}`,
+          {
+            [method as string]: {
+              operationId: `storage_${operation}`,
+              ...(schema
+                ? { requestBody: { required: true, content: json(schema as { $id: string }) } }
+                : {}),
+              responses: {
+                '200': {
+                  description: 'Owned storage result; deletion unsupported_host_fence',
+                  content: { 'application/json': { schema: { type: 'object' } } },
+                },
+                '400': errorResponse,
+                '401': errorResponse,
+                '403': errorResponse,
+                '409': errorResponse,
+              },
+            },
+          },
+        ]),
+      ),
       '/actors': {
         post: {
           operationId: 'registerActor',
@@ -269,6 +306,10 @@ export function buildOpenApiDocument(): Record<string, unknown> {
     },
     components: {
       schemas: {
+        StorageAcquire: StorageAcquireSchema,
+        StorageRelease: StorageReleaseSchema,
+        StoragePin: StoragePinSchema,
+        StorageEmpty: StorageEmptySchema,
         TaskOutcome: OutcomeSchema,
         CrewChangeRequest: ChangeRequestSchema,
         CrewAmendment: AmendmentSchema,

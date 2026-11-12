@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { PostboxError } from '../domain/errors';
+import type { GeneratedStorageRegistry } from '../storage/types';
 import type {
   Actor,
   Credential,
@@ -37,6 +38,11 @@ export interface Store {
   transaction<T>(operation: () => T & (T extends PromiseLike<unknown> ? never : unknown)): T;
   /** Run after outer commit; rollback discards queued callbacks. */
   afterCommit(callback: () => void): void;
+  getGeneratedStorageRegistry(): GeneratedStorageRegistry | undefined;
+  saveGeneratedStorageRegistry(
+    expectedRevision: number,
+    value: GeneratedStorageRegistry,
+  ): GeneratedStorageRegistry;
 
   // Tenants
   getTenant(id: string): Tenant | undefined;

@@ -30,6 +30,7 @@ import {
 } from './store';
 import { TransactionEffects } from './transaction-effects';
 import { BUILTIN_ROLE_PRESETS } from '../services/role-presets';
+import type { GeneratedStorageRegistry } from '../storage/types';
 
 /** Match SQLite's JSON columns, including its handling of shared binary buffers. */
 function jsonSnapshot<T>(value: T): T {
@@ -64,6 +65,7 @@ function snapshotRecord(record: CrewChangeRecord): CrewChangeRecord {
 
 /** In-memory Store for fast tests. Not durable. */
 export class MemoryStore implements Store {
+  private generatedStorageRegistry: GeneratedStorageRegistry | undefined;
   private tenants = new Map<string, Tenant>();
   private actors = new Map<string, Actor>();
   private credentials = new Map<string, Credential>();
@@ -97,6 +99,7 @@ export class MemoryStore implements Store {
     assertCrewMutationAllowed();
     assertSynchronousCrewCallback(operation);
     const snapshot = structuredClone({
+      generatedStorageRegistry: this.generatedStorageRegistry,
       tenants: this.tenants,
       actors: this.actors,
       credentials: this.credentials,
@@ -121,6 +124,7 @@ export class MemoryStore implements Store {
     try {
       result = runSynchronousCrewCallback(operation);
     } catch (error) {
+      this.generatedStorageRegistry = snapshot.generatedStorageRegistry;
       this.tenants = snapshot.tenants;
       this.actors = snapshot.actors;
       this.credentials = snapshot.credentials;
@@ -149,6 +153,20 @@ export class MemoryStore implements Store {
   afterCommit(callback: () => void): void {
     assertCrewMutationAllowed();
     this.effects.afterCommit(callback);
+  }
+
+  getGeneratedStorageRegistry(): GeneratedStorageRegistry | undefined {
+    return structuredClone(this.generatedStorageRegistry);
+  }
+  saveGeneratedStorageRegistry(
+    expectedRevision: number,
+    value: GeneratedStorageRegistry,
+  ): GeneratedStorageRegistry {
+    assertCrewMutationAllowed();
+    if ((this.generatedStorageRegistry?.revision ?? 0) !== expectedRevision)
+      throw new PostboxError('CONFLICT', 'stale storage revision');
+    this.generatedStorageRegistry = jsonSnapshot({ ...value, revision: expectedRevision + 1 });
+    return structuredClone(this.generatedStorageRegistry);
   }
 
   // Composite map key: tenant + project scope ('' = global) + role key. Tenant

@@ -5,6 +5,7 @@ import { BbCliWaker } from './services/waker';
 import { buildServices } from './services/container';
 import { buildApp } from './http/app';
 import { SqliteStore } from './store/sqlite/sqlite-store';
+import type { GeneratedStorageOptions } from './services/generated-storage';
 
 /** A running embedded engine: the loopback base URL to call, and teardown. */
 export interface EmbeddedEngine {
@@ -24,10 +25,22 @@ export interface EmbeddedEngine {
  * Always local (unauthenticated) and loopback-only: it is reachable solely from
  * the hosting process. An external/remote engine remains a separate opt-in.
  */
-export async function startEmbeddedEngine(dbPath: string): Promise<EmbeddedEngine> {
+export async function startEmbeddedEngine(
+  dbPath: string,
+  storageOptions: Pick<GeneratedStorageOptions, 'resolveWorkspace'> = {},
+): Promise<EmbeddedEngine> {
   const config = loadConfig({ ...process.env, AUTH_MODE: 'local', POSTBOX_DB: dbPath });
   const store = new SqliteStore(config.dbPath);
-  const services = buildServices(config, store, systemClock, new BbCliSpawner(), new BbCliWaker());
+  const services = buildServices(
+    config,
+    store,
+    systemClock,
+    new BbCliSpawner(),
+    new BbCliWaker(),
+    undefined,
+    undefined,
+    storageOptions,
+  );
   const app = buildApp(services);
   const addr = await app.listen({ port: 0, host: '127.0.0.1' });
   services.reaper.start(config.heartbeatIntervalMs);

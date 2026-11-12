@@ -13,6 +13,9 @@ export const DEFAULT_MODELS: string[] = [
 ];
 
 export interface Config {
+  /** Optional new owned-storage root/host; absent means allocation disabled. */
+  storageRoot?: string;
+  storageHostId?: string;
   dbPath: string;
   authMode: AuthMode;
   port: number;
@@ -90,6 +93,8 @@ function modelsFromEnv(value: string | undefined): string[] {
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const authMode: AuthMode = env.AUTH_MODE === 'multi' ? 'multi' : 'local';
   return {
+    storageRoot: env.POSTBOX_STORAGE_ROOT || undefined,
+    storageHostId: env.POSTBOX_STORAGE_HOST_ID || undefined,
     dbPath: env.POSTBOX_DB ?? ':memory:',
     authMode,
     port: intFromEnv(env.PORT, 7000),

@@ -64,3 +64,16 @@ not import foreign task IDs or treat an issue URL as acceptance.
 Engine upgrades require a coordinated deployment window for crews using the
 shared embedded engine; a plugin reload replaces that engine. Keep active crews
 running until that window.
+
+## Owned storage inventory
+
+The optional 025 storage API offers new reusable Go cache pools, advisory use
+leases, permanent retention pins, interval-based logical accounting and soft
+admission budgets. Operator RPCs `storageStatus`, `storageInventory`,
+`storagePreview` and `storageCleanup` take null. Preview/cleanup perform no
+explicit file/registry/lease/permission/timestamp writes; ordinary kernel access
+times can change. Cleanup reports `unsupported_host_fence`, deleted zero and
+unknown reclaimed bytes. No hard deletion or legacy directory adoption is
+supported. Native dispatch/idle/lsof/TTL observations do not provide the required
+host producer/descendant/descriptor exclusion. Do not present this as completed
+Go-cache autocleanup or confuse thread archival with storage reclamation.

@@ -1,4 +1,5 @@
 import { createOrganizerLifecycle } from "./organizer-lifecycle";
+import { createStorageWorkspaceResolver } from "./storage-adapter";
 // bb-plugin-postbox — backend entry.
 //
 // This is a thin, credential-holding proxy in front of the Postbox engine
@@ -59,7 +60,7 @@ async function bootEmbeddedEngine(bb: BbPluginApi): Promise<EmbeddedEngine> {
   const dbPath = resolveEmbeddedDbPath(bb);
   // Return the owned resource before any post-await SDK call: disposal may
   // already have started, and the lifecycle must still be able to close it.
-  return startEmbeddedEngine(dbPath);
+  return startEmbeddedEngine(dbPath, { resolveWorkspace: createStorageWorkspaceResolver(bb.sdk) });
 }
 
 /** Result envelope: the raw engine payload, or a typed connection error. */
@@ -300,6 +301,13 @@ export function createHostedHistorySource(live: RunSource, catalogPath: string):
 }
 
 export const rpcContract = defineRpcContract({
+  storageStatus: { input: z.null(), output: z.unknown() },
+  storageInventory: { input: z.null(), output: z.unknown() },
+  storagePreview: { input: z.null(), output: z.unknown() },
+  storageCleanup: { input: z.null(), output: z.unknown() },
+  storageAcquire: { input: z.object({ runId: z.string().min(1).max(200), memberId: z.string().min(1).max(200).optional(), kind: z.literal("go-build-cache"), key: z.string().min(1).max(200), expectedRevision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER) }).strict(), output: z.unknown() },
+  storageRelease: { input: z.object({ leaseId: z.string().min(1).max(200), key: z.string().min(1).max(200), expectedRevision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER) }).strict(), output: z.unknown() },
+  storagePin: { input: z.object({ poolId: z.string().min(1).max(200), runId: z.string().min(1).max(200), reference: z.string().min(1).max(2000), reason: z.string().min(1).max(2000), key: z.string().min(1).max(200), expectedRevision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER) }).strict(), output: z.unknown() },
   auditCrewThreadCoverage: { input: z.null(), output: coverageResponseSchema },
   previewFinishedCrewThreads: { input: z.null(), output: organizationResponseSchema },
   cleanupFinishedCrewThreads: { input: z.null(), output: organizationResponseSchema },
@@ -510,6 +518,13 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   bb.rpc.register(rpcContract, {
+    storageStatus: () => fetchEngine("/storage/status"),
+    storageInventory: () => fetchEngine("/storage/inventory"),
+    storagePreview: () => fetchEngine("/storage/preview", { method: "POST", body: {} }),
+    storageCleanup: () => fetchEngine("/storage/cleanup", { method: "POST", body: {} }),
+    storageAcquire: (input) => fetchEngine("/storage/acquire", { method: "POST", body: input }),
+    storageRelease: (input) => fetchEngine("/storage/release", { method: "POST", body: input }),
+    storagePin: (input) => fetchEngine("/storage/pin", { method: "POST", body: input }),
     auditCrewThreadCoverage: async (): Promise<EngineResult<CrewCoverage>> => {
       try {
         const rows = [];

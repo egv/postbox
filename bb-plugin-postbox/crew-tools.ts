@@ -34,7 +34,7 @@ export function registerCrewTools(
 
   async function call(
     path: string,
-    opts: { method?: string; body?: unknown; actorId: string },
+    opts: { method?: string; body?: unknown; actorId: string; notify?: boolean },
   ): Promise<{ status: number; data: unknown }> {
     // Only advertise a JSON body when we actually send one — Fastify rejects an
     // empty body under `content-type: application/json` (FST_ERR_CTP_EMPTY_JSON_BODY),
@@ -48,7 +48,7 @@ export function registerCrewTools(
       headers,
       ...(opts.body === undefined ? {} : { body: JSON.stringify(opts.body) }),
     });
-    if (res.ok && opts.method && opts.method !== "GET") { try { cfg.onMutation?.(); } catch { /* observer only */ } }
+    if (res.ok && opts.method && opts.method !== "GET" && opts.notify !== false) { try { cfg.onMutation?.(); } catch { /* observer only */ } }
     const data = res.status === 204 ? null : await res.json().catch(() => null);
     return { status: res.status, data };
   }
@@ -82,6 +82,24 @@ export function registerCrewTools(
   }
 
   const ok = (data: unknown): string => (typeof data === "string" ? data : JSON.stringify(data));
+
+  const storageCommand = { key: { type: "string", minLength: 1, maxLength: 200 }, expectedRevision: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER } };
+  for (const [name, properties] of [
+    ["acquire", storageCommand],
+    ["release", { leaseId: { type: "string", minLength: 1, maxLength: 200 }, ...storageCommand }],
+    ["pin", { poolId: { type: "string", minLength: 1, maxLength: 200 }, reference: { type: "string", minLength: 1, maxLength: 2000 }, reason: { type: "string", minLength: 1, maxLength: 2000 }, ...storageCommand }],
+  ] as const) {
+    bb.agents.registerTool({
+      name: `crew_storage_${name}`,
+      description: `Owned Go cache ${name}; advisory leases do not enable cleanup or fence producers.`,
+      parameters: { type: "object", properties, required: Object.keys(properties), additionalProperties: false },
+      execute: (params: unknown, ctx: { threadId: string }) => withMember(ctx.threadId, async (member) => {
+        const body = { ...(params as Record<string, unknown>), ...(name === "release" ? {} : { runId: member.crewRunId }), ...(name === "acquire" ? { kind: "go-build-cache" } : {}) };
+        const result = await call(`/storage/${name}`, { actorId: member.id, method: "POST", body, notify: false });
+        return result.status >= 400 ? err(ok(result.data)) : ok(result.data);
+      }),
+    });
+  }
 
   bb.agents.registerTool({
     name: "crew_status",

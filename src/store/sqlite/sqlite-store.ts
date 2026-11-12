@@ -33,6 +33,7 @@ import {
 } from '../store';
 import { SCHEMA_SQL } from './schema';
 import { BUILTIN_ROLE_PRESETS } from '../../services/role-presets';
+import type { GeneratedStorageRegistry } from '../../storage/types';
 
 interface MessageRow {
   id: string;
@@ -352,6 +353,30 @@ export class SqliteStore implements Store {
   afterCommit(callback: () => void): void {
     assertCrewMutationAllowed();
     this.effects.afterCommit(callback);
+  }
+
+  getGeneratedStorageRegistry(): GeneratedStorageRegistry | undefined {
+    const row = this.db
+      .prepare('SELECT document FROM generated_storage_registry WHERE id = 1')
+      .get() as { document: string } | undefined;
+    return row ? (JSON.parse(row.document) as GeneratedStorageRegistry) : undefined;
+  }
+  saveGeneratedStorageRegistry(
+    expectedRevision: number,
+    value: GeneratedStorageRegistry,
+  ): GeneratedStorageRegistry {
+    assertCrewMutationAllowed();
+    return this.transaction(() => {
+      if ((this.getGeneratedStorageRegistry()?.revision ?? 0) !== expectedRevision)
+        throw new PostboxError('CONFLICT', 'stale storage revision');
+      const next = { ...value, revision: expectedRevision + 1 };
+      this.db
+        .prepare(
+          'INSERT INTO generated_storage_registry(id, revision, document) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET revision = excluded.revision, document = excluded.document',
+        )
+        .run(next.revision, JSON.stringify(next));
+      return structuredClone(next);
+    });
   }
 
   private migrate(): void {

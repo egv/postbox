@@ -234,3 +234,16 @@ Manual retry supports paired `key` / `expectedRevision` for an uncertain-respons
 replay. Keep the same payload/key for an identical retry. A definite conflict
 requires a fresh status/action. An unresolved structured decision/planner request
 must be resolved through that flow before manual retry.
+
+## Reusing owned Go caches
+
+When the separately configured storage capability is available, call
+`crew_storage_acquire` with a stable request key and current storage registry
+revision. Use the returned `GOCACHE` explicitly for that command; do not create a
+new private cache for each task/review/attempt. Pool identity follows your actual
+member workspace. Release the use lease explicitly after use; expiry does not
+prove a producer has stopped. Keep accepted source/output/evidence outside the
+mutable cache and pin retention references when needed. Scratch/build-output
+sharing is not supported. The feature does not change existing commands or
+global Go settings and does not support automatic/manual deletion on this host.
+`unsupported_host_fence` cannot be bypassed by idle status, TTL or a setting.
