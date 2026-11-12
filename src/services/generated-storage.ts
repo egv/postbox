@@ -370,16 +370,29 @@ export class GeneratedStorageService {
       availableBytes: null,
       pools: [],
     };
-    if (targets.length) {
+    if (view.rootIdentity || targets.length) {
       if (!view.rootIdentity) conflict('unknown storage root identity');
-      result = await this.fs.scan({
-        rootPath: view.rootPath,
-        ownerNonce: view.ownerNonce,
-        rootIdentity: view.rootIdentity,
-        targets,
-        knownPoolNames: view.pools.map((p) => p.relativeName),
-        protectedRoots: host.protectedRoots,
-      });
+      try {
+        // Zero targets still require root-wide foreign/unsafe-entry validation.
+        // A genuinely absent root has no committed identity and is never invented.
+        result = await this.fs.scan({
+          rootPath: view.rootPath,
+          ownerNonce: view.ownerNonce,
+          rootIdentity: view.rootIdentity,
+          targets,
+          knownPoolNames: view.pools.map((p) => p.relativeName),
+          protectedRoots: host.protectedRoots,
+        });
+      } catch {
+        conflict('incomplete storage root accounting; ownership retained');
+      }
+      if (result.pools.some((p) => p.reason === 'ROOT_SCAN_INCOMPLETE')) {
+        for (const observation of observations) {
+          observation.complete = false;
+          observation.logicalBytes = null;
+          observation.reason = 'ROOT_SCAN_INCOMPLETE';
+        }
+      }
     }
     await this.host();
     return {

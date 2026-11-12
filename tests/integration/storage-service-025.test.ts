@@ -345,6 +345,72 @@ describe.each(['memory', 'sqlite'])('owned storage service (%s)', (backend) => {
     expect(readdirSync(target)).toEqual(['target.sqlite']);
   });
 
+  it.each(['all-absent', 'mixed-targets'])(
+    'rejects a foreign root sibling with %s accountable accounting before persisting another intent',
+    async (mode) => {
+      const fs = new GeneratedStorageFilesystem(),
+        ensure = fs.ensure.bind(fs);
+      fs.ensure = async (input) => {
+        const proof = await ensure(input);
+        // Owned private fixture models interruption after root initialization, before pool mkdir.
+        rmSync(proof.path, { recursive: true, force: true });
+        throw new Error('synthetic absent-pool interruption');
+      };
+      const f = await setup(backend, fs);
+      await expect(f.acquire('missing-pool', 0)).rejects.toBeDefined();
+      f.services.crew.cancel(f.op, f.run.id);
+      const registry = f.store.getGeneratedStorageRegistry()!;
+      await f.services.generatedStorage.reconcile(f.op, {
+        poolId: registry.pools[0]!.id,
+        key: 'absent-pool-reconcile',
+        expectedRevision: registry.revision,
+      });
+      const nextRun = await f.services.crew.start(f.op, {
+        brief: 'Later owner must not persist intent over foreign root data',
+        workingContext: { repoPath: f.original },
+      });
+      const nextMember = f.store.listCrewMembers(nextRun.id)[0]!;
+      f.environments.set(nextMember.bbThreadId!, {
+        hostId: 'host-fixture',
+        environmentId: 'later-root-check',
+        path: f.second,
+      });
+      fs.ensure = ensure;
+      if (mode === 'mixed-targets')
+        await f.services.generatedStorage.acquire(
+          { ...f.op, actorId: nextMember.id },
+          {
+            runId: nextRun.id,
+            kind: 'go-build-cache',
+            key: 'present-target',
+            expectedRevision: f.store.getGeneratedStorageRegistry()!.revision,
+          },
+        );
+      const foreign = join(f.config.storageRoot, 'unregistered-output');
+      mkdirSync(foreign, { mode: 0o700 });
+      writeFileSync(join(foreign, 'sentinel'), 'unknown data must remain');
+      const before = JSON.stringify(f.store.getGeneratedStorageRegistry());
+      const inventory = await f.services.generatedStorage.inventory(f.op);
+      expect(
+        inventory.pools.every((pool) => !pool.measurementComplete && pool.logicalBytes === null),
+      ).toBe(true);
+      await expect(
+        f.services.generatedStorage.acquire(
+          { ...f.op, actorId: nextMember.id },
+          {
+            runId: nextRun.id,
+            kind: 'go-build-cache',
+            key: 'refuse-before-intent',
+            expectedRevision: f.store.getGeneratedStorageRegistry()!.revision,
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'CONFLICT' });
+      expect(JSON.stringify(f.store.getGeneratedStorageRegistry())).toBe(before);
+      expect(readFileSync(join(foreign, 'sentinel'), 'utf8')).toBe('unknown data must remain');
+      expect(f.store.getCrewRun('default', f.run.id)!.state).toBe('stopped');
+    },
+  );
+
   it('refuses filesystem admission and leaves inventory unmeasured when trusted host inventory is unavailable', async () => {
     const f = await setup(backend);
     await f.acquire();
