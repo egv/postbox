@@ -543,42 +543,85 @@ export class CrewService {
   }
 
   /**
-   * Spawn workers to match the currently ready, claimable tasks per worker role
-   * (feature 009 FR-005/FR-006/FR-007). For each worker role with ready work,
-   * the target is `min(readyForRole, effectiveMax) − liveForRole`, floored at 0 —
-   * never more than there is ready work for, never past the per-run cap. Each
-   * spawn also checks the global `POSTBOX_MAX_WORKERS` headroom (live workers
-   * across ALL runs); when the global cap is hit, spawning stops and the idle
-   * work simply waits for a slot. Idle workers are never proactively killed — a
-   * worker stops on its own when `crew_claim_task` returns nothing.
-   *
-   * Called at plan time and on every unblock (a SHIP that frees dependents, a
-   * NEEDS_WORK requeue, or a resume), wherever `wakeRole('worker', …)` fires.
+   * Fill ready work with available role-matching workers. Busy members already
+   * occupy a task; active/spawning members without a current claim provide ready
+   * capacity. Each new slot is reserved atomically with fresh demand and cap
+   * checks before the external spawn, so concurrent heals observe it immediately.
+   * Failed spawns consume this pass's bounded attempt budget. Idle members are
+   * never proactively retired or killed to free a role-specific slot.
    */
   private async scaleWorkers(run: CrewRun): Promise<void> {
-    const effectiveMax = this.maxParallelWorkers(run);
-    const members = this.store.listCrewMembers(run.id);
-    // Ready, claimable tasks grouped by the worker role that may claim them: an
-    // untagged task is the built-in `worker`'s; a tagged task is its role's.
     const readyByRole = new Map<string, number>();
     for (const task of this.store.listTasks(run.id)) {
       if (task.state !== 'ready') continue;
       const roleKey = task.role ?? 'worker';
       readyByRole.set(roleKey, (readyByRole.get(roleKey) ?? 0) + 1);
     }
-    for (const [roleKey, readyCount] of readyByRole) {
-      const liveForRole = members.filter(
-        (m) => m.role === roleKey && (m.state === 'spawning' || m.state === 'active'),
-      ).length;
-      let target = Math.min(readyCount, effectiveMax) - liveForRole;
-      const model = roleKey === 'worker' ? run.config.models.worker : undefined;
-      while (target > 0) {
-        // Global hard cap across ALL runs (FR-007): only spawn within headroom.
-        if (this.store.countLiveCrewWorkers(run.tenantId) >= this.config.maxWorkers) return;
-        // A worker that fails to spawn is recorded by spawnMember; swallow so the
-        // fan-out loop continues (degraded, but visible on the timeline).
-        await this.spawnMember(run, roleKey, model).catch(() => undefined);
-        target -= 1;
+    for (const [roleKey, initialReady] of readyByRole) {
+      const attempts = Math.min(initialReady, this.maxParallelWorkers(run));
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        let admission: { run: CrewRun; member: CrewMember; definition: RoleDefinition } | undefined;
+        try {
+          admission = this.store.transaction(() => {
+            const current = this.store.getCrewRun(run.tenantId, run.id);
+            if (!current || current.state !== 'executing') return;
+            const tasks = this.store.listTasks(current.id);
+            const members = this.store.listCrewMembers(current.id);
+            const inFlight = tasks.filter(
+              (t) => t.state === 'claimed' || t.state === 'in_progress',
+            );
+            const busy = new Set(inFlight.map((t) => t.claimedBy));
+            const live = members.filter((m) => m.state === 'active' || m.state === 'spawning');
+            const ready = tasks.filter(
+              (t) => t.state === 'ready' && (t.role ?? 'worker') === roleKey,
+            ).length;
+            const available = live.filter((m) => m.role === roleKey && !busy.has(m.id)).length;
+            if (ready <= available) return;
+            const definitions = this.rolesForRun(current);
+            const workerCount = live.filter((m) => {
+              const kind =
+                definitions.find((r) => r.key === m.role)?.kind ?? BUILTIN_ROLE_KEYS[m.role];
+              return kind !== 'coordinator' && kind !== 'reviewer';
+            }).length;
+            const cap = this.maxParallelWorkers(current);
+            if (
+              workerCount >= cap ||
+              inFlight.length >= cap ||
+              this.store.countLiveCrewWorkers(current.tenantId) >= this.config.maxWorkers
+            )
+              return;
+            const definition =
+              definitions.find((r) => r.key === roleKey) ??
+              this.crewRoles.get(current.tenantId, roleKey);
+            if (
+              definition.key !== roleKey ||
+              definition.kind !== 'worker' ||
+              typeof definition.prompt !== 'string'
+            )
+              throw new PostboxError('INVALID_BODY', 'ready task has no usable worker role');
+            // Capture the definition BEFORE reserving; worker spawn never repeats
+            // a fallible role lookup after actor/member creation.
+            const captured = structuredClone(definition);
+            return {
+              run: current,
+              member: this.reserveMember(current, roleKey),
+              definition: captured,
+            };
+          });
+        } catch (err) {
+          withCrewRun(run.id).warn({ role: roleKey, err }, 'worker admission unavailable');
+          break;
+        }
+        if (!admission) break;
+        const model = roleKey === 'worker' ? admission.run.config.models.worker : undefined;
+        await this.spawnMember(
+          admission.run,
+          roleKey,
+          model,
+          undefined,
+          admission.member,
+          admission.definition,
+        ).catch(() => undefined);
       }
     }
   }
@@ -1842,9 +1885,12 @@ export class CrewService {
     model?: string,
     roleRoster?: string,
     reserved?: CrewMember,
+    definition?: RoleDefinition,
   ): Promise<CrewMember> {
     const roleDef =
-      this.rolesForRun(run).find((r) => r.key === role) ?? this.crewRoles.get(run.tenantId, role);
+      definition ??
+      this.rolesForRun(run).find((r) => r.key === role) ??
+      this.crewRoles.get(run.tenantId, role);
     const member = reserved ?? this.reserveMember(run, role);
     const memberActorId = member.id;
     let result: SpawnResult;
