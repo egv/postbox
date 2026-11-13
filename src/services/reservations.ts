@@ -1,3 +1,4 @@
+import { assertLegacyAccess } from './shared-access';
 import type { Clock } from '../domain/clock';
 import { PostboxError } from '../domain/errors';
 import { newId } from '../domain/ids';
@@ -11,6 +12,7 @@ export class ReservationService {
   ) {}
 
   reserve(caller: Caller, path: string, crewRunId?: string): Reservation {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId, crewRunId);
     if (this.store.getHeldReservationByPath(caller.tenantId, path)) {
       throw new PostboxError('RESERVATION_CONFLICT', `path already reserved: ${path}`);
     }
@@ -29,6 +31,7 @@ export class ReservationService {
   }
 
   release(caller: Caller, id: string): void {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId, id);
     const reservation = this.store.getReservation(caller.tenantId, id);
     if (!reservation) throw new PostboxError('NOT_FOUND', `unknown reservation: ${id}`);
     if (reservation.holderActorId !== caller.actorId) {

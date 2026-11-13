@@ -1,0 +1,3448 @@
+openapi: 3.1.0
+info:
+  title: Postbox GitHub shared-pool coordination
+  version: 1.0.0
+  description:
+    Additive shared protocol 1.0, revised design attempt 1 before first independent
+    acceptance. Remote shared-only listener exposes only /v1/shared. Reserved shared tenants and
+    service capability guards reject legacy HTTP/MCP access, including local no-token spoofing. P1
+    publishes 15 pairs including planning and explicit recovery; P2 adds 3 change pairs and webhook.
+    Existing legitimate PR9 local behavior remains.
+servers:
+  - url: http://127.0.0.1:0
+    description: Disposable test harness selects an ephemeral loopback port; deployed remote usage requires TLS.
+security:
+  - sharedBearer: []
+paths:
+  /v1/shared/scopes/put:
+    post:
+      operationId: shared_scope_put
+      summary: operator
+      description:
+        FR-001 FR-002 FR-003. Auth and current resource/fence checks precede idempotency
+        lookup. See data-model.md and security.md for transactional invariants. Available in P1; see
+        normative listener/planner/lease sections in security.md and data-model.md.
+      x-required-authority: operator
+      x-requirements:
+        - FR-001
+        - FR-002
+        - FR-003
+      x-read-only: false
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ScopePutInput"
+      responses:
+        "200":
+          description: Original or valid exact replay result; no lease renewal on replay.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScopeView"
+          headers:
+            X-Correlation-Id:
+              description: Same correlation identity used for service, bus and audit records.
+              schema:
+                type: string
+                minLength: 1
+                maxLength: 128
+        "400":
+          $ref: "#/components/responses/StructuredError"
+        "401":
+          $ref: "#/components/responses/StructuredError"
+        "403":
+          $ref: "#/components/responses/StructuredError"
+        "404":
+          $ref: "#/components/responses/StructuredError"
+        "409":
+          $ref: "#/components/responses/StructuredError"
+        "422":
+          $ref: "#/components/responses/StructuredError"
+        "429":
+          $ref: "#/components/responses/StructuredError"
+        "500":
+          $ref: "#/components/responses/StructuredError"
+        "503":
+          $ref: "#/components/responses/StructuredError"
+      x-delivery-phase: P1
+  /v1/shared/grants/put:
+    post:
+      operationId: shared_grant_put
+      summary: pool owner; allowed pool consent
+      description:
+        FR-002 FR-003 FR-014. Auth and current resource/fence checks precede idempotency
+        lookup. See data-model.md and security.md for transactional invariants. Available in P1; see
+        normative listener/planner/lease sections in security.md and data-model.md.
+      x-required-authority: pool owner; allowed pool consent
+      x-requirements:
+        - FR-002
+        - FR-003
+        - FR-014
+      x-read-only: false
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GrantPutInput"
+      responses:
+        "200":
+          description: Original or valid exact replay result; no lease renewal on replay.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GrantView"
+          headers:
+            X-Correlation-Id:
+              description: Same correlation identity used for service, bus and audit records.
+              schema:
+                type: string
+                minLength: 1
+                maxLength: 128
+        "400":
+          $ref: "#/components/responses/StructuredError"
+        "401":
+          $ref: "#/components/responses/StructuredError"
+        "403":
+          $ref: "#/components/responses/StructuredError"
+        "404":
+          $ref: "#/components/responses/StructuredError"
+        "409":
+          $ref: "#/components/responses/StructuredError"
+        "422":
+          $ref: "#/components/responses/StructuredError"
+        "429":
+          $ref: "#/components/responses/StructuredError"
+        "500":
+          $ref: "#/components/responses/StructuredError"
+        "503":
+          $ref: "#/components/responses/StructuredError"
+      x-delivery-phase: P1
+  /v1/shared/hosts/register:
+    post:
+      operationId: shared_host_register
+      summary: contributor
+      description:
+        FR-002 FR-003 FR-011 FR-014. Auth and current resource/fence checks precede idempotency
+        lookup. See data-model.md and security.md for transactional invariants. Available in P1; see
+        normative listener/planner/lease sections in security.md and data-model.md.
+      x-required-authority: contributor
+      x-requirements:
+        - FR-002
+        - FR-003
+        - FR-011
+        - FR-014
+      x-read-only: false
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HostRegisterInput"
+      responses:
+        "200":
+          description: Original or valid exact replay result; no lease renewal on replay.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionView"
+          headers:
+            X-Correlation-Id:
+              description: Same correlation identity used for service, bus and audit records.
+              schema:
+                type: string
+                minLength: 1
+                maxLength: 128
+        "400":
+          $ref: "#/components/responses/StructuredError"
+        "401":
+          $ref: "#/components/responses/StructuredError"
+        "403":
+          $ref: "#/components/responses/StructuredError"
+        "404":
+          $ref: "#/components/responses/StructuredError"
+        "409":
+          $ref: "#/components/responses/StructuredError"
+        "422":
+          $ref: "#/components/responses/StructuredError"
+        "429":
+          $ref: "#/components/responses/StructuredError"
+        "500":
+          $ref: "#/components/responses/StructuredError"
+        "503":
+          $ref: "#/components/responses/StructuredError"
+      x-delivery-phase: P1
+  /v1/shared/hosts/heartbeat:
+    post:
+      operationId: shared_heartbeat
+      summary: bound session
+      description:
+        FR-002 FR-011. Auth and current resource/fence checks precede idempotency lookup. See
+        data-model.md and security.md for transactional invariants. Available in P1; see normative
+        listener/planner/lease sections in security.md and data-model.md.
+      x-required-authority: bound session
+      x-requirements:
+        - FR-002
+        - FR-011
+      x-read-only: false
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HeartbeatInput"
+      responses:
+        "200":
+          description: Original or valid exact replay result; no lease renewal on replay.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionView"
+          headers:
+            X-Correlation-Id:
+              description: Same correlation identity used for service, bus and audit records.
+              schema:
+                type: string
+                minLength: 1
+                maxLength: 128
+        "400":
+          $ref: "#/components/responses/StructuredError"
+        "401":
+          $ref: "#/components/responses/StructuredError"
+        "403":
+          $ref: "#/components/responses/StructuredError"
+        "404":
+          $ref: "#/components/responses/StructuredError"
+        "409":
+          $ref: "#/components/responses/StructuredError"
+        "422":
+          $ref: "#/components/responses/StructuredError"
+        "429":
+          $ref: "#/components/responses/StructuredError"
+        "500":
+          $ref: "#/components/responses/StructuredError"
+        "503":
+          $ref: "#/components/responses/StructuredError"
+      x-delivery-phase: P1
+  /v1/shared/admissions:
+    post:
+      operationId: shared_admit
+      summary: watcher or operator
+      description:
+        FR-001 FR-004 FR-008. Auth and current resource/fence checks precede idempotency
+        lookup. See data-model.md and security.md for transactional invariants. Available in P1; see
+        normative listener/planner/lease sections in security.md and data-model.md.
+      x-required-authority: watcher or operator
+      x-requirements:
+        - FR-001
+        - FR-004
+        - FR-008
+      x-read-only: false
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdmitInput"
+      responses:
+        "200":
+          description: Original or valid exact replay result; no lease renewal on replay.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunView"
+          headers:
+            X-Correlation-Id:
+              description: Same correlation identity used for service, bus and audit records.
+              schema:
+                type: string
+                minLength: 1
+                maxLength: 128
+        "400":
+          $ref: "#/components/responses/StructuredError"
+        "401":
+          $ref: "#/components/responses/StructuredError"
+        "403":
+          $ref: "#/components/responses/StructuredError"
+        "404":
+          $ref: "#/components/responses/StructuredError"
+        "409":
+          $ref: "#/components/responses/StructuredError"
+        "422":
+          $ref: "#/components/responses/StructuredError"
+        "429":
+          $ref: "#/components/responses/StructuredError"
+        "500":
+          $ref: "#/components/responses/StructuredError"
+        "503":
+          $ref: "#/components/responses/StructuredError"
+      x-delivery-phase: P1
+  /v1/shared/plans:
+    post:
+      operationId: shared_plan
+      summary: planner
+      description:
+        FR-004 FR-005 FR-007 FR-017. Auth and current resource/fence checks precede idempotency
+        lookup. See data-model.md and security.md for transactional invariants. Available in P1; see
+        normative listener/planner/lease sections in security.md and data-model.md. Every required
+        plan value is obtained from config/constants, actual bus invitation, authoritative planning
+        claim response, current status, or validated provider tasks. Atomically revalidate returned
+        registry revision/scope/current design attempt/digest even on replay.
+      x-required-authority: planner
+      x-requirements:
+        - FR-004
+        - FR-005
+        - FR-007
+        - FR-017
+      x-read-only: false
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PlanInput"
+      responses:
+        "200":
+          description: Original or valid exact replay result; no lease renewal on replay.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunView"
+          headers:
+            X-Correlation-Id:
+              description: Same correlation identity used for service, bus and audit records.
+              schema:
+                type: string
+                minLength: 1
+                maxLength: 128
+        "400":
+          $ref: "#/components/responses/StructuredError"
+        "401":
+          $ref: "#/components/responses/StructuredError"
+        "403":
+          $ref: "#/components/responses/StructuredError"
+        "404":
+          $ref: "#/components/responses/StructuredError"
+        "409":
+          $ref: "#/components/responses/StructuredError"
+        "422":
+          $ref: "#/components/responses/StructuredError"
+        "429":
+          $ref: "#/components/responses/StructuredError"
+        "500":
+          $ref: "#/components/responses/StructuredError"
+        "503":
+          $ref: "#/components/responses/StructuredError"
+      x-delivery-phase: P1
+  /v1/shared/claims:
+    post:
+      operationId: shared_claim
+      summary: bound worker/reviewer
+      description:
+        FR-003 FR-004 FR-006 FR-007. Auth and current resource/fence checks precede idempotency
+        lookup. See data-model.md and security.md for transactional invariants. Available in P1; see
+        normative listener/planner/lease sections in security.md and data-model.md. Requires actual
+        retained invitationMessageId and expected execution/planning attempt (and review source);
+        invitation conveys no authority. Planning claim resolves configured registry selector and
+        returns DesignAuthorization; no digest from provider/issue/harness.
+      x-required-authority: bound worker/reviewer
+      x-requirements:
+        - FR-003
+        - FR-004
+        - FR-006
+        - FR-007
+      x-read-only: false
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ClaimInput"
+      responses:
+        "200":
+          description: Original or valid exact replay result; no lease renewal on replay.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClaimResult"
+          headers:
+            X-Correlation-Id:
+              description: Same correlation identity used for service, bus and audit records.
+              schema:
+                type: string
+                minLength: 1
+                maxLength: 128
+        "400":
+          $ref: "#/components/responses/StructuredError"
+        "401":
+          $ref: "#/components/responses/StructuredError"
+        "403":
+          $ref: "#/components/responses/StructuredError"
+        "404":
+          $ref: "#/components/responses/StructuredError"
+        "409":
+          $ref: "#/components/responses/StructuredError"
+        "422":
+          $ref: "#/components/responses/StructuredError"
+        "429":
+          $ref: "#/components/responses/StructuredError"
+        "500":
+          $ref: "#/components/responses/StructuredError"
+        "503":
+          $ref: "#/components/responses/StructuredError"
+      x-delivery-phase: P1
+  /v1/shared/outcomes:
+    post:
+      operationId: shared_outcome
+      summary: current work assignment owner
+      description:
+        FR-006 FR-007 FR-008 FR-012. Auth and current resource/fence checks precede idempotency
+        lookup. See data-model.md and security.md for transactional invariants. Available in P1; see
+        normative listener/planner/lease sections in security.md and data-model.md.
+      x-required-authority: current work assignment owner
+      x-requirements:
+        - FR-006
+        - FR-007
+        - FR-008
+        - FR-012
+      x-read-only: false
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OutcomeInput"
+      responses:
+        "200":
+          description: Original or valid exact replay result; no lease renewal on replay.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TaskView"
+          headers:
+            X-Correlation-Id:
+              description: Same correlation identity used for service, bus and audit records.
+              schema:
+                type: string
+                minLength: 1
+                maxLength: 128
+        "400":
+          $ref: "#/components/responses/StructuredError"
+        "401":
+          $ref: "#/components/responses/StructuredError"
+        "403":
+          $ref: "#/components/responses/StructuredError"
+        "404":
+          $ref: "#/components/responses/StructuredError"
+        "409":
+          $ref: "#/components/responses/StructuredError"
+        "422":
+          $ref: "#/components/responses/StructuredError"
+        "429":
+          $ref: "#/components/responses/StructuredError"
+        "500":
+          $ref: "#/components/responses/StructuredError"
+        "503":
+          $ref: "#/components/responses/StructuredError"
+      x-delivery-phase: P1
+  /v1/shared/reviews:
+    post:
+      operationId: shared_review
+      summary: independent current review assignment owner
+      description:
+        FR-006 FR-007 FR-008. Auth and current resource/fence checks precede idempotency
+        lookup. See data-model.md and security.md for transactional invariants. Available in P1; see
+        normative listener/planner/lease sections in security.md and data-model.md.
+      x-required-authority: independent current review assignment owner
+      x-requirements:
+        - FR-006
+        - FR-007
+        - FR-008
+      x-read-only: false
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReviewInput"
+      responses:
+        "200":
+          description: Original or valid exact replay result; no lease renewal on replay.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TaskView"
+          headers:
+            X-Correlation-Id:
+              description: Same correlation identity used for service, bus and audit records.
+              schema:
+                type: string
+                minLength: 1
+                maxLength: 128
+        "400":
+          $ref: "#/components/responses/StructuredError"
+        "401":
+          $ref: "#/components/responses/StructuredError"
+        "403":
+          $ref: "#/components/responses/StructuredError"
+        "404":
+          $ref: "#/components/responses/StructuredError"
+        "409":
+          $ref: "#/components/responses/StructuredError"
+        "422":
+          $ref: "#/components/responses/StructuredError"
+        "429":
+          $ref: "#/components/responses/StructuredError"
+        "500":
+          $ref: "#/components/responses/StructuredError"
+        "503":
+          $ref: "#/components/responses/StructuredError"
+      x-delivery-phase: P1
+  /v1/shared/recoveries:
+    post:
+      operationId: shared_recover
+      summary: operator
+      description:
+        FR-008 FR-011. Auth and current resource/fence checks precede idempotency lookup. See
+        data-model.md and security.md for transactional invariants. Available in P1; see normative
+        listener/planner/lease sections in security.md and data-model.md.
+      x-required-authority: operator
+      x-requirements:
+        - FR-008
+        - FR-011
+      x-read-only: false
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RecoverInput"
+      responses:
+        "200":
+          description: Original or valid exact replay result; no lease renewal on replay.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunView"
+          headers:
+            X-Correlation-Id:
+              description: Same correlation identity used for service, bus and audit records.
+              schema:
+                type: string
+                minLength: 1
+                maxLength: 128
+        "400":
+          $ref: "#/components/responses/StructuredError"
+        "401":
+          $ref: "#/components/responses/StructuredError"
+        "403":
+          $ref: "#/components/responses/StructuredError"
+        "404":
+          $ref: "#/components/responses/StructuredError"
+        "409":
+          $ref: "#/components/responses/StructuredError"
+        "422":
+          $ref: "#/components/responses/StructuredError"
+        "429":
+          $ref: "#/components/responses/StructuredError"
+        "500":
+          $ref: "#/components/responses/StructuredError"
+        "503":
+          $ref: "#/components/responses/StructuredError"
+      x-delivery-phase: P1
+  /v1/shared/changes/request:
+    post:
+      operationId: shared_change_request
+      summary: affected worker/planner/operator
+      description:
+        FR-012 FR-013. Auth and current resource/fence checks precede idempotency lookup. See
+        data-model.md and security.md for transactional invariants. Available in P2; see normative
+        listener/planner/lease sections in security.md and data-model.md.
+      x-required-authority: affected worker/planner/operator
+      x-requirements:
+        - FR-012
+        - FR-013
+      x-read-only: false
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangeRequestInput"
+      responses:
+        "200":
+          description: Original or valid exact replay result; no lease renewal on replay.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeView"
+          headers:
+            X-Correlation-Id:
+              description: Same correlation identity used for service, bus and audit records.
+              schema:
+                type: string
+                minLength: 1
+                maxLength: 128
+        "400":
+          $ref: "#/components/responses/StructuredError"
+        "401":
+          $ref: "#/components/responses/StructuredError"
+        "403":
+          $ref: "#/components/responses/StructuredError"
+        "404":
+          $ref: "#/components/responses/StructuredError"
+        "409":
+          $ref: "#/components/responses/StructuredError"
+        "422":
+          $ref: "#/components/responses/StructuredError"
+        "429":
+          $ref: "#/components/responses/StructuredError"
+        "500":
+          $ref: "#/components/responses/StructuredError"
+        "503":
+          $ref: "#/components/responses/StructuredError"
+      x-delivery-phase: P2
+  /v1/shared/changes/decide:
+    post:
+      operationId: shared_change_decide
+      summary: operator
+      description:
+        FR-012 FR-013. Auth and current resource/fence checks precede idempotency lookup. See
+        data-model.md and security.md for transactional invariants. Available in P2; see normative
+        listener/planner/lease sections in security.md and data-model.md.
+      x-required-authority: operator
+      x-requirements:
+        - FR-012
+        - FR-013
+      x-read-only: false
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangeDecideInput"
+      responses:
+        "200":
+          description: Original or valid exact replay result; no lease renewal on replay.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeView"
+          headers:
+            X-Correlation-Id:
+              description: Same correlation identity used for service, bus and audit records.
+              schema:
+                type: string
+                minLength: 1
+                maxLength: 128
+        "400":
+          $ref: "#/components/responses/StructuredError"
+        "401":
+          $ref: "#/components/responses/StructuredError"
+        "403":
+          $ref: "#/components/responses/StructuredError"
+        "404":
+          $ref: "#/components/responses/StructuredError"
+        "409":
+          $ref: "#/components/responses/StructuredError"
+        "422":
+          $ref: "#/components/responses/StructuredError"
+        "429":
+          $ref: "#/components/responses/StructuredError"
+        "500":
+          $ref: "#/components/responses/StructuredError"
+        "503":
+          $ref: "#/components/responses/StructuredError"
+      x-delivery-phase: P2
+  /v1/shared/changes/amend:
+    post:
+      operationId: shared_change_amend
+      summary: planner, approved bounded scope
+      description:
+        FR-012 FR-017. Auth and current resource/fence checks precede idempotency lookup. See
+        data-model.md and security.md for transactional invariants. Available in P2; see normative
+        listener/planner/lease sections in security.md and data-model.md.
+      x-required-authority: planner, approved bounded scope
+      x-requirements:
+        - FR-012
+        - FR-017
+      x-read-only: false
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangeAmendInput"
+      responses:
+        "200":
+          description: Original or valid exact replay result; no lease renewal on replay.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunView"
+          headers:
+            X-Correlation-Id:
+              description: Same correlation identity used for service, bus and audit records.
+              schema:
+                type: string
+                minLength: 1
+                maxLength: 128
+        "400":
+          $ref: "#/components/responses/StructuredError"
+        "401":
+          $ref: "#/components/responses/StructuredError"
+        "403":
+          $ref: "#/components/responses/StructuredError"
+        "404":
+          $ref: "#/components/responses/StructuredError"
+        "409":
+          $ref: "#/components/responses/StructuredError"
+        "422":
+          $ref: "#/components/responses/StructuredError"
+        "429":
+          $ref: "#/components/responses/StructuredError"
+        "500":
+          $ref: "#/components/responses/StructuredError"
+        "503":
+          $ref: "#/components/responses/StructuredError"
+      x-delivery-phase: P2
+  /v1/shared/reconcile:
+    post:
+      operationId: shared_reconcile
+      summary: operator or reconciler
+      description:
+        FR-005 FR-008 FR-009 FR-010 FR-013. Auth and current resource/fence checks precede
+        idempotency lookup. See data-model.md and security.md for transactional invariants.
+        Available in P1; see normative listener/planner/lease sections in security.md and
+        data-model.md.
+      x-required-authority: operator or reconciler
+      x-requirements:
+        - FR-005
+        - FR-008
+        - FR-009
+        - FR-010
+        - FR-013
+      x-read-only: false
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReconcileInput"
+      responses:
+        "200":
+          description: Original or valid exact replay result; no lease renewal on replay.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReconcileView"
+          headers:
+            X-Correlation-Id:
+              description: Same correlation identity used for service, bus and audit records.
+              schema:
+                type: string
+                minLength: 1
+                maxLength: 128
+        "400":
+          $ref: "#/components/responses/StructuredError"
+        "401":
+          $ref: "#/components/responses/StructuredError"
+        "403":
+          $ref: "#/components/responses/StructuredError"
+        "404":
+          $ref: "#/components/responses/StructuredError"
+        "409":
+          $ref: "#/components/responses/StructuredError"
+        "422":
+          $ref: "#/components/responses/StructuredError"
+        "429":
+          $ref: "#/components/responses/StructuredError"
+        "500":
+          $ref: "#/components/responses/StructuredError"
+        "503":
+          $ref: "#/components/responses/StructuredError"
+      x-delivery-phase: P1
+  /v1/shared/status:
+    post:
+      operationId: shared_status
+      summary: scoped observer or participant
+      description:
+        FR-002 FR-009 FR-015. Auth and current resource/fence checks precede idempotency
+        lookup. See data-model.md and security.md for transactional invariants. Available in P1; see
+        normative listener/planner/lease sections in security.md and data-model.md.
+      x-required-authority: scoped observer or participant
+      x-requirements:
+        - FR-002
+        - FR-009
+        - FR-015
+      x-read-only: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StatusInput"
+      responses:
+        "200":
+          description: Original or valid exact replay result; no lease renewal on replay.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunView"
+          headers:
+            X-Correlation-Id:
+              description: Same correlation identity used for service, bus and audit records.
+              schema:
+                type: string
+                minLength: 1
+                maxLength: 128
+        "400":
+          $ref: "#/components/responses/StructuredError"
+        "401":
+          $ref: "#/components/responses/StructuredError"
+        "403":
+          $ref: "#/components/responses/StructuredError"
+        "404":
+          $ref: "#/components/responses/StructuredError"
+        "409":
+          $ref: "#/components/responses/StructuredError"
+        "422":
+          $ref: "#/components/responses/StructuredError"
+        "429":
+          $ref: "#/components/responses/StructuredError"
+        "500":
+          $ref: "#/components/responses/StructuredError"
+        "503":
+          $ref: "#/components/responses/StructuredError"
+      x-delivery-phase: P1
+  /v1/shared/inbox:
+    post:
+      operationId: shared_inbox
+      summary: bound session
+      description:
+        FR-002 FR-004 FR-015. Auth and current resource/fence checks precede idempotency
+        lookup. See data-model.md and security.md for transactional invariants. Available in P1; see
+        normative listener/planner/lease sections in security.md and data-model.md.
+      x-required-authority: bound session
+      x-requirements:
+        - FR-002
+        - FR-004
+        - FR-015
+      x-read-only: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InboxInput"
+      responses:
+        "200":
+          description: Original or valid exact replay result; no lease renewal on replay.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InboxView"
+          headers:
+            X-Correlation-Id:
+              description: Same correlation identity used for service, bus and audit records.
+              schema:
+                type: string
+                minLength: 1
+                maxLength: 128
+        "400":
+          $ref: "#/components/responses/StructuredError"
+        "401":
+          $ref: "#/components/responses/StructuredError"
+        "403":
+          $ref: "#/components/responses/StructuredError"
+        "404":
+          $ref: "#/components/responses/StructuredError"
+        "409":
+          $ref: "#/components/responses/StructuredError"
+        "422":
+          $ref: "#/components/responses/StructuredError"
+        "429":
+          $ref: "#/components/responses/StructuredError"
+        "500":
+          $ref: "#/components/responses/StructuredError"
+        "503":
+          $ref: "#/components/responses/StructuredError"
+      x-delivery-phase: P1
+  /v1/shared/inbox/ack:
+    post:
+      operationId: shared_inbox_ack
+      summary: bound current recipient
+      description:
+        FR-002 FR-004 FR-006. Auth and current resource/fence checks precede idempotency
+        lookup. See data-model.md and security.md for transactional invariants. Available in P1; see
+        normative listener/planner/lease sections in security.md and data-model.md.
+      x-required-authority: bound current recipient
+      x-requirements:
+        - FR-002
+        - FR-004
+        - FR-006
+      x-read-only: false
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InboxAckInput"
+      responses:
+        "200":
+          description: Original or valid exact replay result; no lease renewal on replay.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AckView"
+          headers:
+            X-Correlation-Id:
+              description: Same correlation identity used for service, bus and audit records.
+              schema:
+                type: string
+                minLength: 1
+                maxLength: 128
+        "400":
+          $ref: "#/components/responses/StructuredError"
+        "401":
+          $ref: "#/components/responses/StructuredError"
+        "403":
+          $ref: "#/components/responses/StructuredError"
+        "404":
+          $ref: "#/components/responses/StructuredError"
+        "409":
+          $ref: "#/components/responses/StructuredError"
+        "422":
+          $ref: "#/components/responses/StructuredError"
+        "429":
+          $ref: "#/components/responses/StructuredError"
+        "500":
+          $ref: "#/components/responses/StructuredError"
+        "503":
+          $ref: "#/components/responses/StructuredError"
+      x-delivery-phase: P1
+  /v1/shared/webhooks/github/{integrationId}:
+    post:
+      operationId: shared_github_webhook
+      summary: P2 signed GitHub event ingestion; no MCP equivalent
+      description:
+        FR-010. Raw body <=1MiB. Validate SHA-256 HMAC, configured integration and
+        installation/repository before durable inbox insertion; dedupe then current-state
+        reconciliation. Never accept actor authority from event.
+      security:
+        - webhookSignature: []
+      parameters:
+        - in: path
+          name: integrationId
+          required: true
+          schema:
+            $ref: "#/components/schemas/Id"
+        - in: header
+          name: X-GitHub-Delivery
+          required: true
+          schema:
+            $ref: "#/components/schemas/Id"
+        - in: header
+          name: X-GitHub-Event
+          required: true
+          schema:
+            type: string
+            enum:
+              - issues
+              - issue_comment
+              - installation
+              - installation_repositories
+              - sub_issues
+              - issue_dependencies
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description:
+                Official GitHub webhook payload; retain exact raw bytes for signature. Fields are
+                untrusted and validated against configured event type before use.
+      responses:
+        "202":
+          description: Verified delivery durably retained (or exact duplicate).
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                properties:
+                  deliveryId:
+                    $ref: "#/components/schemas/Id"
+                  state:
+                    type: string
+                    enum:
+                      - queued
+                      - duplicate
+                      - ignored
+                required:
+                  - deliveryId
+                  - state
+          headers:
+            X-Correlation-Id:
+              description: Same correlation identity used for service, bus and audit records.
+              schema:
+                type: string
+                minLength: 1
+                maxLength: 128
+        "400":
+          $ref: "#/components/responses/StructuredError"
+        "401":
+          $ref: "#/components/responses/StructuredError"
+        "403":
+          $ref: "#/components/responses/StructuredError"
+        "409":
+          $ref: "#/components/responses/StructuredError"
+        "422":
+          $ref: "#/components/responses/StructuredError"
+        "500":
+          $ref: "#/components/responses/StructuredError"
+        "503":
+          $ref: "#/components/responses/StructuredError"
+      x-delivery-phase: P2
+  /v1/shared/leases/renew:
+    post:
+      operationId: shared_lease_renew
+      summary:
+        Bound active planning/work/review process supervisor; FR-006 FR-008 FR-011. Fresh per-job
+        renewal only; host heartbeat alone never renews assignments.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LeaseRenewInput"
+      responses:
+        "200":
+          description: Original or valid exact replay result; no lease renewal on replay.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LeaseView"
+          headers:
+            X-Correlation-Id:
+              description: Same correlation identity used for service, bus and audit records.
+              schema:
+                type: string
+                minLength: 1
+                maxLength: 128
+        "400":
+          $ref: "#/components/responses/StructuredError"
+        "401":
+          $ref: "#/components/responses/StructuredError"
+        "403":
+          $ref: "#/components/responses/StructuredError"
+        "404":
+          $ref: "#/components/responses/StructuredError"
+        "409":
+          $ref: "#/components/responses/StructuredError"
+        "422":
+          $ref: "#/components/responses/StructuredError"
+        "429":
+          $ref: "#/components/responses/StructuredError"
+        "500":
+          $ref: "#/components/responses/StructuredError"
+        "503":
+          $ref: "#/components/responses/StructuredError"
+      x-delivery-phase: P1
+      description:
+        Bound active planning/work/review process supervisor; FR-006 FR-008 FR-011. Fresh
+        per-job renewal only; host heartbeat alone never renews assignments. Available in P1; see
+        normative listener/planner/lease sections in security.md and data-model.md.
+components:
+  securitySchemes:
+    sharedBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque shared-v1 credential; immutable server-side subject/grants
+    webhookSignature:
+      type: apiKey
+      in: header
+      name: X-Hub-Signature-256
+      description: sha256= HMAC of raw request bytes with configured integration secret; constant-time compare.
+  schemas:
+    Id:
+      type: string
+      minLength: 1
+      maxLength: 128
+    RemoteId:
+      type: string
+      pattern: ^[1-9][0-9]{0,29}$
+    Digest:
+      type: string
+      pattern: ^[a-f0-9]{64}$
+    Time:
+      type: string
+      format: date-time
+    Role:
+      type: string
+      enum:
+        - planner
+        - worker
+        - reviewer
+    Artifact:
+      type: object
+      additionalProperties: false
+      properties:
+        uri:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          format: uri
+        digest:
+          $ref: "#/components/schemas/Digest"
+        shareWithTaskIds:
+          type: array
+          items:
+            $ref: "#/components/schemas/Id"
+          maxItems: 100
+          uniqueItems: true
+        kind:
+          type: string
+          enum:
+            - source
+            - evidence
+            - pr
+      required:
+        - uri
+        - digest
+        - shareWithTaskIds
+        - kind
+    Check:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        status:
+          type: string
+          enum:
+            - pass
+            - fail
+            - pending
+        evidenceDigest:
+          $ref: "#/components/schemas/Digest"
+      required:
+        - name
+        - status
+        - evidenceDigest
+    Workspace:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        repositoryId:
+          $ref: "#/components/schemas/RemoteId"
+        isolation:
+          type: string
+          enum:
+            - exclusive
+            - isolated
+      required:
+        - id
+        - repositoryId
+        - isolation
+    TaskInput:
+      type: object
+      additionalProperties: false
+      properties:
+        key:
+          $ref: "#/components/schemas/Id"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        description:
+          type: string
+          minLength: 1
+          maxLength: 8192
+        dependsOn:
+          type: array
+          items:
+            $ref: "#/components/schemas/Id"
+          maxItems: 100
+          uniqueItems: true
+        substantial:
+          type: boolean
+        integration:
+          type: boolean
+        role:
+          type: string
+          const: worker
+        capabilities:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+          maxItems: 32
+          uniqueItems: true
+        existingIssueId:
+          $ref: "#/components/schemas/RemoteId"
+        selectedMemberId:
+          $ref: "#/components/schemas/Id"
+        reviewCapabilities:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+          maxItems: 32
+          uniqueItems: true
+      required:
+        - key
+        - title
+        - description
+        - dependsOn
+        - substantial
+        - integration
+        - role
+        - capabilities
+        - reviewCapabilities
+    Blocker:
+      type: object
+      additionalProperties: false
+      properties:
+        classification:
+          type: string
+          enum:
+            - in_scope_prerequisite
+            - owner_decision
+            - authority_decision
+            - execution_failure
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 2048
+        affectedTaskIds:
+          type: array
+          items:
+            $ref: "#/components/schemas/Id"
+          maxItems: 100
+          uniqueItems: true
+        evidenceDigest:
+          $ref: "#/components/schemas/Digest"
+      required:
+        - classification
+        - reason
+        - affectedTaskIds
+        - evidenceDigest
+    MemberView:
+      type: object
+      additionalProperties: false
+      properties:
+        memberId:
+          $ref: "#/components/schemas/Id"
+        userId:
+          $ref: "#/components/schemas/Id"
+        poolId:
+          $ref: "#/components/schemas/Id"
+        hostId:
+          $ref: "#/components/schemas/Id"
+        agentId:
+          $ref: "#/components/schemas/Id"
+        role:
+          $ref: "#/components/schemas/Role"
+        number:
+          type: integer
+          minimum: 1
+        activity:
+          type: string
+          minLength: 1
+          maxLength: 2048
+        updatedAt:
+          $ref: "#/components/schemas/Time"
+        status:
+          type: string
+          enum:
+            - available
+            - active
+            - suspect
+            - offline
+            - fenced
+      required:
+        - memberId
+        - userId
+        - poolId
+        - hostId
+        - agentId
+        - role
+        - number
+        - activity
+        - updatedAt
+        - status
+    TaskView:
+      type: object
+      additionalProperties: false
+      properties:
+        taskId:
+          $ref: "#/components/schemas/Id"
+        key:
+          $ref: "#/components/schemas/Id"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        state:
+          type: string
+          enum:
+            - blocked
+            - ready
+            - claimed
+            - awaiting_review
+            - accepted
+            - failed
+            - needs_decision
+        attempt:
+          type: integer
+          minimum: 0
+        dependsOn:
+          type: array
+          items:
+            $ref: "#/components/schemas/Id"
+          maxItems: 100
+          uniqueItems: true
+        assignmentId:
+          $ref: "#/components/schemas/Id"
+        sourceDigest:
+          $ref: "#/components/schemas/Digest"
+        evidenceDigest:
+          $ref: "#/components/schemas/Digest"
+        issueId:
+          $ref: "#/components/schemas/RemoteId"
+        issueNumber:
+          type: integer
+          minimum: 1
+        blocker:
+          $ref: "#/components/schemas/Blocker"
+        checks:
+          type: array
+          items:
+            $ref: "#/components/schemas/Check"
+          maxItems: 32
+          uniqueItems: true
+        artifacts:
+          type: array
+          items:
+            $ref: "#/components/schemas/Artifact"
+          maxItems: 32
+          uniqueItems: true
+      required:
+        - taskId
+        - key
+        - title
+        - state
+        - attempt
+        - dependsOn
+    RunView:
+      type: object
+      additionalProperties: false
+      properties:
+        runId:
+          $ref: "#/components/schemas/Id"
+        scopeId:
+          $ref: "#/components/schemas/Id"
+        revision:
+          type: integer
+          minimum: 0
+        state:
+          type: string
+          enum:
+            - planning
+            - executing
+            - reviewing
+            - paused
+            - done
+            - stopped
+            - failed
+        parentIssueId:
+          $ref: "#/components/schemas/RemoteId"
+        tasks:
+          type: array
+          items:
+            $ref: "#/components/schemas/TaskView"
+          maxItems: 100
+          uniqueItems: true
+        members:
+          type: array
+          items:
+            $ref: "#/components/schemas/MemberView"
+          maxItems: 100
+          uniqueItems: true
+        dashboardCommentId:
+          $ref: "#/components/schemas/RemoteId"
+        projectionState:
+          type: string
+          enum:
+            - pending
+            - confirmed
+            - uncertain
+            - blocked
+        updatedAt:
+          $ref: "#/components/schemas/Time"
+        planningAttempt:
+          type: integer
+          minimum: 0
+        planningState:
+          type: string
+          enum:
+            - queued
+            - claimed
+            - planned
+            - suspect
+            - complete
+        leases:
+          type: array
+          items:
+            $ref: "#/components/schemas/LeaseSummary"
+          maxItems: 100
+          uniqueItems: true
+      required:
+        - runId
+        - scopeId
+        - revision
+        - state
+        - parentIssueId
+        - tasks
+        - members
+        - projectionState
+        - updatedAt
+        - planningAttempt
+        - planningState
+        - leases
+    AssignmentView:
+      oneOf:
+        - $ref: "#/components/schemas/ExecutionAssignment"
+        - $ref: "#/components/schemas/PlanningAssignment"
+    ScopeView:
+      type: object
+      additionalProperties: false
+      properties:
+        scopeId:
+          $ref: "#/components/schemas/Id"
+        revision:
+          type: integer
+          minimum: 0
+        enabled:
+          type: boolean
+        installationId:
+          $ref: "#/components/schemas/RemoteId"
+        repositoryId:
+          $ref: "#/components/schemas/RemoteId"
+        allowedPoolIds:
+          type: array
+          items:
+            $ref: "#/components/schemas/Id"
+          maxItems: 32
+          uniqueItems: true
+        requiredChecks:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+          maxItems: 32
+          uniqueItems: true
+        plannerPoolIds:
+          type: array
+          items:
+            $ref: "#/components/schemas/Id"
+          maxItems: 32
+          uniqueItems: true
+        maxConcurrent:
+          type: integer
+          minimum: 1
+          maximum: 32
+        acceptedDesignReceiptId:
+          $ref: "#/components/schemas/Id"
+      required:
+        - scopeId
+        - revision
+        - enabled
+        - installationId
+        - repositoryId
+        - allowedPoolIds
+        - requiredChecks
+        - plannerPoolIds
+        - maxConcurrent
+        - acceptedDesignReceiptId
+    GrantView:
+      type: object
+      additionalProperties: false
+      properties:
+        scopeId:
+          $ref: "#/components/schemas/Id"
+        poolId:
+          $ref: "#/components/schemas/Id"
+        ownerUserId:
+          $ref: "#/components/schemas/Id"
+        revision:
+          type: integer
+          minimum: 0
+        enabled:
+          type: boolean
+        roles:
+          type: array
+          items:
+            $ref: "#/components/schemas/Role"
+          maxItems: 3
+          uniqueItems: true
+        capabilities:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+          maxItems: 32
+          uniqueItems: true
+        workspaceIds:
+          type: array
+          items:
+            $ref: "#/components/schemas/Id"
+          maxItems: 32
+          uniqueItems: true
+        maxConcurrent:
+          type: integer
+          minimum: 1
+          maximum: 32
+      required:
+        - scopeId
+        - poolId
+        - ownerUserId
+        - revision
+        - enabled
+        - roles
+        - capabilities
+        - workspaceIds
+        - maxConcurrent
+    SessionView:
+      type: object
+      additionalProperties: false
+      properties:
+        sessionId:
+          $ref: "#/components/schemas/Id"
+        scopeId:
+          $ref: "#/components/schemas/Id"
+        userId:
+          $ref: "#/components/schemas/Id"
+        poolId:
+          $ref: "#/components/schemas/Id"
+        hostId:
+          $ref: "#/components/schemas/Id"
+        agentId:
+          $ref: "#/components/schemas/Id"
+        generation:
+          type: integer
+          minimum: 0
+        expiresAt:
+          $ref: "#/components/schemas/Time"
+        status:
+          type: string
+          enum:
+            - active
+            - suspect
+            - fenced
+        roles:
+          type: array
+          items:
+            $ref: "#/components/schemas/Role"
+          maxItems: 3
+          uniqueItems: true
+      required:
+        - sessionId
+        - scopeId
+        - userId
+        - poolId
+        - hostId
+        - agentId
+        - generation
+        - expiresAt
+        - status
+        - roles
+    ChangeView:
+      type: object
+      additionalProperties: false
+      properties:
+        requestId:
+          $ref: "#/components/schemas/Id"
+        state:
+          type: string
+          enum:
+            - pending
+            - approved
+            - declined
+            - applied
+        revision:
+          type: integer
+          minimum: 0
+        affectedTaskIds:
+          type: array
+          items:
+            $ref: "#/components/schemas/Id"
+          maxItems: 100
+          uniqueItems: true
+      required:
+        - requestId
+        - state
+        - revision
+        - affectedTaskIds
+    ReconcileView:
+      type: object
+      additionalProperties: false
+      properties:
+        runId:
+          $ref: "#/components/schemas/Id"
+        revision:
+          type: integer
+          minimum: 0
+        confirmed:
+          type: integer
+          minimum: 0
+        pending:
+          type: integer
+          minimum: 0
+        uncertain:
+          type: integer
+          minimum: 0
+        blocked:
+          type: integer
+          minimum: 0
+      required:
+        - runId
+        - revision
+        - confirmed
+        - pending
+        - uncertain
+        - blocked
+    BusEnvelope:
+      oneOf:
+        - $ref: "#/components/schemas/ControlBusEnvelope"
+        - $ref: "#/components/schemas/DiscoveryBusEnvelope"
+        - $ref: "#/components/schemas/ExecutionBusEnvelope"
+    InboxView:
+      type: object
+      additionalProperties: false
+      properties:
+        deliveries:
+          type: array
+          items:
+            $ref: "#/components/schemas/BusEnvelope"
+          maxItems: 100
+          uniqueItems: true
+      required:
+        - deliveries
+    AckView:
+      type: object
+      additionalProperties: false
+      properties:
+        acknowledged:
+          type: array
+          items:
+            $ref: "#/components/schemas/Id"
+          maxItems: 100
+          uniqueItems: true
+      required:
+        - acknowledged
+    Error:
+      type: object
+      additionalProperties: false
+      properties:
+        code:
+          type: string
+          enum:
+            - BAD_REQUEST
+            - UNAUTHENTICATED
+            - FORBIDDEN
+            - NOT_FOUND
+            - CONFLICT
+            - STALE_REVISION
+            - STALE_ASSIGNMENT
+            - CAPACITY_EXCEEDED
+            - DEPENDENCY_BLOCKED
+            - DESIGN_NOT_ACCEPTED
+            - UNCERTAIN
+            - EXTERNAL_UNAVAILABLE
+            - UNSUPPORTED_CAPABILITY
+            - RATE_LIMITED
+            - INTERNAL
+        message:
+          type: string
+          minLength: 1
+          maxLength: 2048
+        correlationId:
+          $ref: "#/components/schemas/Id"
+        retryAfterMs:
+          type: integer
+          minimum: 0
+          maximum: 3600000
+      required:
+        - code
+        - message
+        - correlationId
+    ScopePutInput:
+      type: object
+      additionalProperties: false
+      properties:
+        contractVersion:
+          const: "1.0"
+          type: string
+        correlationId:
+          $ref: "#/components/schemas/Id"
+        requestId:
+          $ref: "#/components/schemas/Id"
+        scopeId:
+          $ref: "#/components/schemas/Id"
+        expectedRevision:
+          type: integer
+          minimum: 0
+        integrationId:
+          $ref: "#/components/schemas/Id"
+        installationId:
+          $ref: "#/components/schemas/RemoteId"
+        repositoryId:
+          $ref: "#/components/schemas/RemoteId"
+        owner:
+          type: string
+          minLength: 1
+          maxLength: 128
+        repository:
+          type: string
+          minLength: 1
+          maxLength: 128
+        eligibleLabel:
+          type: string
+          minLength: 1
+          maxLength: 128
+        allowedPoolIds:
+          type: array
+          items:
+            $ref: "#/components/schemas/Id"
+          maxItems: 32
+          uniqueItems: true
+        requiredChecks:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+          maxItems: 32
+          uniqueItems: true
+          minItems: 1
+        maxConcurrent:
+          type: integer
+          minimum: 1
+          maximum: 32
+        enabled:
+          type: boolean
+        plannerPoolIds:
+          type: array
+          items:
+            $ref: "#/components/schemas/Id"
+          maxItems: 32
+          uniqueItems: true
+        acceptedDesignReceiptId:
+          $ref: "#/components/schemas/Id"
+      required:
+        - contractVersion
+        - correlationId
+        - requestId
+        - scopeId
+        - expectedRevision
+        - integrationId
+        - installationId
+        - repositoryId
+        - owner
+        - repository
+        - eligibleLabel
+        - allowedPoolIds
+        - requiredChecks
+        - maxConcurrent
+        - enabled
+        - plannerPoolIds
+        - acceptedDesignReceiptId
+    GrantPutInput:
+      type: object
+      additionalProperties: false
+      properties:
+        contractVersion:
+          const: "1.0"
+          type: string
+        correlationId:
+          $ref: "#/components/schemas/Id"
+        requestId:
+          $ref: "#/components/schemas/Id"
+        scopeId:
+          $ref: "#/components/schemas/Id"
+        poolId:
+          $ref: "#/components/schemas/Id"
+        expectedRevision:
+          type: integer
+          minimum: 0
+        roles:
+          type: array
+          items:
+            $ref: "#/components/schemas/Role"
+          maxItems: 3
+          uniqueItems: true
+          minItems: 1
+        capabilities:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+          maxItems: 32
+          uniqueItems: true
+        workspaces:
+          type: array
+          items:
+            $ref: "#/components/schemas/Workspace"
+          maxItems: 32
+          uniqueItems: true
+          minItems: 1
+        maxConcurrent:
+          type: integer
+          minimum: 1
+          maximum: 32
+        enabled:
+          type: boolean
+      required:
+        - contractVersion
+        - correlationId
+        - requestId
+        - scopeId
+        - poolId
+        - expectedRevision
+        - roles
+        - capabilities
+        - workspaces
+        - maxConcurrent
+        - enabled
+    HostRegisterInput:
+      type: object
+      additionalProperties: false
+      properties:
+        contractVersion:
+          const: "1.0"
+          type: string
+        correlationId:
+          $ref: "#/components/schemas/Id"
+        requestId:
+          $ref: "#/components/schemas/Id"
+        scopeId:
+          $ref: "#/components/schemas/Id"
+        hostId:
+          $ref: "#/components/schemas/Id"
+        agentId:
+          $ref: "#/components/schemas/Id"
+        bootId:
+          $ref: "#/components/schemas/Id"
+        roles:
+          type: array
+          items:
+            $ref: "#/components/schemas/Role"
+          maxItems: 3
+          uniqueItems: true
+          minItems: 1
+        capabilities:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+          maxItems: 32
+          uniqueItems: true
+        workspaceIds:
+          type: array
+          items:
+            $ref: "#/components/schemas/Id"
+          maxItems: 32
+          uniqueItems: true
+          minItems: 1
+        maxConcurrent:
+          type: integer
+          minimum: 1
+          maximum: 32
+        runnerType:
+          type: string
+          enum:
+            - cli
+            - mcp
+            - bb
+        provider:
+          type: string
+          minLength: 1
+          maxLength: 128
+      required:
+        - contractVersion
+        - correlationId
+        - requestId
+        - scopeId
+        - hostId
+        - agentId
+        - bootId
+        - roles
+        - capabilities
+        - workspaceIds
+        - maxConcurrent
+        - runnerType
+        - provider
+    HeartbeatInput:
+      type: object
+      additionalProperties: false
+      properties:
+        contractVersion:
+          const: "1.0"
+          type: string
+        correlationId:
+          $ref: "#/components/schemas/Id"
+        requestId:
+          $ref: "#/components/schemas/Id"
+        scopeId:
+          $ref: "#/components/schemas/Id"
+        sessionId:
+          $ref: "#/components/schemas/Id"
+        generation:
+          type: integer
+          minimum: 0
+        activity:
+          type: string
+          minLength: 1
+          maxLength: 2048
+      required:
+        - contractVersion
+        - correlationId
+        - requestId
+        - scopeId
+        - sessionId
+        - generation
+        - activity
+    AdmitInput:
+      type: object
+      additionalProperties: false
+      properties:
+        contractVersion:
+          const: "1.0"
+          type: string
+        correlationId:
+          $ref: "#/components/schemas/Id"
+        requestId:
+          $ref: "#/components/schemas/Id"
+        scopeId:
+          $ref: "#/components/schemas/Id"
+        parentIssueId:
+          $ref: "#/components/schemas/RemoteId"
+        parentIssueNumber:
+          type: integer
+          minimum: 1
+      required:
+        - contractVersion
+        - correlationId
+        - requestId
+        - scopeId
+        - parentIssueId
+        - parentIssueNumber
+    PlanInput:
+      type: object
+      additionalProperties: false
+      properties:
+        contractVersion:
+          const: "1.0"
+          type: string
+        correlationId:
+          $ref: "#/components/schemas/Id"
+        requestId:
+          $ref: "#/components/schemas/Id"
+        runId:
+          $ref: "#/components/schemas/Id"
+        expectedRevision:
+          type: integer
+          minimum: 0
+        designManifestDigest:
+          $ref: "#/components/schemas/Digest"
+        designReviewReceiptId:
+          $ref: "#/components/schemas/Id"
+        tasks:
+          type: array
+          items:
+            $ref: "#/components/schemas/TaskInput"
+          maxItems: 100
+          uniqueItems: true
+          minItems: 1
+        sessionId:
+          $ref: "#/components/schemas/Id"
+        generation:
+          type: integer
+          minimum: 0
+        assignmentId:
+          $ref: "#/components/schemas/Id"
+        token:
+          type: string
+          minLength: 43
+          maxLength: 128
+        planningAttempt:
+          type: integer
+          minimum: 0
+        processInstanceId:
+          $ref: "#/components/schemas/Id"
+        expectedDesignRegistryRevision:
+          type: integer
+          minimum: 0
+      required:
+        - contractVersion
+        - correlationId
+        - requestId
+        - runId
+        - expectedRevision
+        - designManifestDigest
+        - designReviewReceiptId
+        - tasks
+        - sessionId
+        - generation
+        - assignmentId
+        - token
+        - planningAttempt
+        - processInstanceId
+        - expectedDesignRegistryRevision
+    ClaimInput:
+      type: object
+      additionalProperties: false
+      properties:
+        contractVersion:
+          const: "1.0"
+          type: string
+        correlationId:
+          $ref: "#/components/schemas/Id"
+        requestId:
+          $ref: "#/components/schemas/Id"
+        runId:
+          $ref: "#/components/schemas/Id"
+        sessionId:
+          $ref: "#/components/schemas/Id"
+        generation:
+          type: integer
+          minimum: 0
+        kind:
+          type: string
+          enum:
+            - planning
+            - work
+            - review
+        taskId:
+          $ref: "#/components/schemas/Id"
+        processInstanceId:
+          $ref: "#/components/schemas/Id"
+        invitationMessageId:
+          $ref: "#/components/schemas/Id"
+        expectedAttempt:
+          type: integer
+          minimum: 0
+        expectedPlanningAttempt:
+          type: integer
+          minimum: 0
+        expectedSourceDigest:
+          $ref: "#/components/schemas/Digest"
+        designReviewReceiptId:
+          $ref: "#/components/schemas/Id"
+      required:
+        - contractVersion
+        - correlationId
+        - requestId
+        - runId
+        - sessionId
+        - generation
+        - kind
+        - processInstanceId
+        - invitationMessageId
+      allOf:
+        - if:
+            properties:
+              kind:
+                const: planning
+          then:
+            required:
+              - expectedPlanningAttempt
+              - designReviewReceiptId
+            not:
+              anyOf:
+                - required:
+                    - taskId
+                - required:
+                    - expectedAttempt
+                - required:
+                    - expectedSourceDigest
+          else:
+            required:
+              - taskId
+              - expectedAttempt
+            not:
+              anyOf:
+                - required:
+                    - expectedPlanningAttempt
+                - required:
+                    - designReviewReceiptId
+        - if:
+            properties:
+              kind:
+                const: review
+          then:
+            required:
+              - expectedSourceDigest
+          else:
+            not:
+              required:
+                - expectedSourceDigest
+    ClaimResult:
+      anyOf:
+        - $ref: "#/components/schemas/AssignmentView"
+        - type: "null"
+    OutcomeInput:
+      type: object
+      additionalProperties: false
+      properties:
+        contractVersion:
+          const: "1.0"
+          type: string
+        correlationId:
+          $ref: "#/components/schemas/Id"
+        requestId:
+          $ref: "#/components/schemas/Id"
+        runId:
+          $ref: "#/components/schemas/Id"
+        sessionId:
+          $ref: "#/components/schemas/Id"
+        generation:
+          type: integer
+          minimum: 0
+        taskId:
+          $ref: "#/components/schemas/Id"
+        assignmentId:
+          $ref: "#/components/schemas/Id"
+        attempt:
+          type: integer
+          minimum: 0
+        token:
+          type: string
+          minLength: 43
+          maxLength: 128
+        outcome:
+          type: string
+          enum:
+            - completed
+            - failed
+        sourceDigest:
+          $ref: "#/components/schemas/Digest"
+        evidenceDigest:
+          $ref: "#/components/schemas/Digest"
+        checks:
+          type: array
+          items:
+            $ref: "#/components/schemas/Check"
+          maxItems: 32
+          uniqueItems: true
+          minItems: 1
+        artifacts:
+          type: array
+          items:
+            $ref: "#/components/schemas/Artifact"
+          maxItems: 32
+          uniqueItems: true
+          minItems: 1
+        note:
+          type: string
+          minLength: 1
+          maxLength: 2048
+        blocker:
+          $ref: "#/components/schemas/Blocker"
+        processInstanceId:
+          $ref: "#/components/schemas/Id"
+      required:
+        - contractVersion
+        - correlationId
+        - requestId
+        - runId
+        - sessionId
+        - generation
+        - taskId
+        - assignmentId
+        - attempt
+        - token
+        - outcome
+        - evidenceDigest
+        - processInstanceId
+      allOf:
+        - if:
+            properties:
+              outcome:
+                const: completed
+          then:
+            required:
+              - sourceDigest
+              - checks
+              - artifacts
+        - if:
+            properties:
+              outcome:
+                const: failed
+          then:
+            required:
+              - note
+    ReviewInput:
+      type: object
+      additionalProperties: false
+      properties:
+        contractVersion:
+          const: "1.0"
+          type: string
+        correlationId:
+          $ref: "#/components/schemas/Id"
+        requestId:
+          $ref: "#/components/schemas/Id"
+        runId:
+          $ref: "#/components/schemas/Id"
+        sessionId:
+          $ref: "#/components/schemas/Id"
+        generation:
+          type: integer
+          minimum: 0
+        taskId:
+          $ref: "#/components/schemas/Id"
+        assignmentId:
+          $ref: "#/components/schemas/Id"
+        attempt:
+          type: integer
+          minimum: 0
+        token:
+          type: string
+          minLength: 43
+          maxLength: 128
+        sourceDigest:
+          $ref: "#/components/schemas/Digest"
+        evidenceDigest:
+          $ref: "#/components/schemas/Digest"
+        decision:
+          type: string
+          enum:
+            - SHIP
+            - NEEDS_WORK
+            - MAJOR_RETHINK
+        feedback:
+          type: string
+          minLength: 1
+          maxLength: 2048
+        processInstanceId:
+          $ref: "#/components/schemas/Id"
+      required:
+        - contractVersion
+        - correlationId
+        - requestId
+        - runId
+        - sessionId
+        - generation
+        - taskId
+        - assignmentId
+        - attempt
+        - token
+        - sourceDigest
+        - evidenceDigest
+        - decision
+        - feedback
+        - processInstanceId
+    RecoverInput:
+      type: object
+      additionalProperties: false
+      properties:
+        contractVersion:
+          const: "1.0"
+          type: string
+        correlationId:
+          $ref: "#/components/schemas/Id"
+        requestId:
+          $ref: "#/components/schemas/Id"
+        runId:
+          $ref: "#/components/schemas/Id"
+        expectedRevision:
+          type: integer
+          minimum: 0
+        assignmentId:
+          $ref: "#/components/schemas/Id"
+        proofKind:
+          type: string
+          enum:
+            - verified_stop
+            - isolated_workspace
+        proofEvidenceDigest:
+          $ref: "#/components/schemas/Digest"
+        replacementWorkspaceId:
+          $ref: "#/components/schemas/Id"
+        note:
+          type: string
+          minLength: 1
+          maxLength: 2048
+        expectedLeaseRevision:
+          type: integer
+          minimum: 0
+      required:
+        - contractVersion
+        - correlationId
+        - requestId
+        - runId
+        - expectedRevision
+        - assignmentId
+        - proofKind
+        - proofEvidenceDigest
+        - note
+        - expectedLeaseRevision
+      allOf:
+        - if:
+            properties:
+              proofKind:
+                const: isolated_workspace
+          then:
+            required:
+              - replacementWorkspaceId
+    ChangeRequestInput:
+      type: object
+      additionalProperties: false
+      properties:
+        contractVersion:
+          const: "1.0"
+          type: string
+        correlationId:
+          $ref: "#/components/schemas/Id"
+        requestId:
+          $ref: "#/components/schemas/Id"
+        runId:
+          $ref: "#/components/schemas/Id"
+        blocker:
+          $ref: "#/components/schemas/Blocker"
+      required:
+        - contractVersion
+        - correlationId
+        - requestId
+        - runId
+        - blocker
+    ChangeDecideInput:
+      type: object
+      additionalProperties: false
+      properties:
+        contractVersion:
+          const: "1.0"
+          type: string
+        correlationId:
+          $ref: "#/components/schemas/Id"
+        requestId:
+          $ref: "#/components/schemas/Id"
+        runId:
+          $ref: "#/components/schemas/Id"
+        changeRequestId:
+          $ref: "#/components/schemas/Id"
+        expectedRevision:
+          type: integer
+          minimum: 0
+        decision:
+          type: string
+          enum:
+            - approved
+            - declined
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 2048
+      required:
+        - contractVersion
+        - correlationId
+        - requestId
+        - runId
+        - changeRequestId
+        - expectedRevision
+        - decision
+        - reason
+    ChangeAmendInput:
+      type: object
+      additionalProperties: false
+      properties:
+        contractVersion:
+          const: "1.0"
+          type: string
+        correlationId:
+          $ref: "#/components/schemas/Id"
+        requestId:
+          $ref: "#/components/schemas/Id"
+        runId:
+          $ref: "#/components/schemas/Id"
+        changeRequestId:
+          $ref: "#/components/schemas/Id"
+        expectedRevision:
+          type: integer
+          minimum: 0
+        designManifestDigest:
+          $ref: "#/components/schemas/Digest"
+        designReviewReceiptId:
+          $ref: "#/components/schemas/Id"
+        newTasks:
+          type: array
+          items:
+            $ref: "#/components/schemas/TaskInput"
+          maxItems: 100
+          uniqueItems: true
+        addDependencies:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              taskId:
+                $ref: "#/components/schemas/Id"
+              dependsOn:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Id"
+                maxItems: 100
+                uniqueItems: true
+            required:
+              - taskId
+              - dependsOn
+          maxItems: 100
+          uniqueItems: true
+        sessionId:
+          $ref: "#/components/schemas/Id"
+        generation:
+          type: integer
+          minimum: 0
+        assignmentId:
+          $ref: "#/components/schemas/Id"
+        token:
+          type: string
+          minLength: 43
+          maxLength: 128
+        planningAttempt:
+          type: integer
+          minimum: 0
+        processInstanceId:
+          $ref: "#/components/schemas/Id"
+        expectedDesignRegistryRevision:
+          type: integer
+          minimum: 0
+      required:
+        - contractVersion
+        - correlationId
+        - requestId
+        - runId
+        - changeRequestId
+        - expectedRevision
+        - designManifestDigest
+        - designReviewReceiptId
+        - newTasks
+        - addDependencies
+        - sessionId
+        - generation
+        - assignmentId
+        - token
+        - planningAttempt
+        - processInstanceId
+        - expectedDesignRegistryRevision
+    ReconcileInput:
+      type: object
+      additionalProperties: false
+      properties:
+        contractVersion:
+          const: "1.0"
+          type: string
+        correlationId:
+          $ref: "#/components/schemas/Id"
+        requestId:
+          $ref: "#/components/schemas/Id"
+        runId:
+          $ref: "#/components/schemas/Id"
+      required:
+        - contractVersion
+        - correlationId
+        - requestId
+        - runId
+    StatusInput:
+      type: object
+      additionalProperties: false
+      properties:
+        contractVersion:
+          const: "1.0"
+          type: string
+        correlationId:
+          $ref: "#/components/schemas/Id"
+        runId:
+          $ref: "#/components/schemas/Id"
+        sessionId:
+          $ref: "#/components/schemas/Id"
+        generation:
+          type: integer
+          minimum: 0
+      required:
+        - contractVersion
+        - correlationId
+        - runId
+    InboxInput:
+      type: object
+      additionalProperties: false
+      properties:
+        contractVersion:
+          const: "1.0"
+          type: string
+        correlationId:
+          $ref: "#/components/schemas/Id"
+        scopeId:
+          $ref: "#/components/schemas/Id"
+        sessionId:
+          $ref: "#/components/schemas/Id"
+        generation:
+          type: integer
+          minimum: 0
+        waitMs:
+          type: integer
+          minimum: 0
+          maximum: 25000
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+        role:
+          $ref: "#/components/schemas/Role"
+      required:
+        - contractVersion
+        - correlationId
+        - scopeId
+        - sessionId
+        - generation
+        - waitMs
+        - limit
+        - role
+    InboxAckInput:
+      type: object
+      additionalProperties: false
+      properties:
+        contractVersion:
+          const: "1.0"
+          type: string
+        correlationId:
+          $ref: "#/components/schemas/Id"
+        requestId:
+          $ref: "#/components/schemas/Id"
+        scopeId:
+          $ref: "#/components/schemas/Id"
+        sessionId:
+          $ref: "#/components/schemas/Id"
+        generation:
+          type: integer
+          minimum: 0
+        messageIds:
+          type: array
+          items:
+            $ref: "#/components/schemas/Id"
+          maxItems: 100
+          uniqueItems: true
+        role:
+          $ref: "#/components/schemas/Role"
+      required:
+        - contractVersion
+        - correlationId
+        - requestId
+        - scopeId
+        - sessionId
+        - generation
+        - messageIds
+        - role
+    DesignReceipt:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+        runId:
+          $ref: "#/components/schemas/Id"
+        taskId:
+          $ref: "#/components/schemas/Id"
+        attempt:
+          type: integer
+          minimum: 0
+        authorMemberId:
+          $ref: "#/components/schemas/Id"
+        reviewerMemberId:
+          $ref: "#/components/schemas/Id"
+        reviewerUserId:
+          $ref: "#/components/schemas/Id"
+        manifestDigest:
+          $ref: "#/components/schemas/Digest"
+        decision:
+          const: SHIP
+          type: string
+        proofEvidenceDigest:
+          $ref: "#/components/schemas/Digest"
+        validatedByOperatorId:
+          $ref: "#/components/schemas/Id"
+      required:
+        - id
+        - runId
+        - taskId
+        - attempt
+        - authorMemberId
+        - reviewerMemberId
+        - reviewerUserId
+        - manifestDigest
+        - decision
+        - proofEvidenceDigest
+        - validatedByOperatorId
+    SourceManifest:
+      type: object
+      additionalProperties: false
+      properties:
+        repositoryId:
+          $ref: "#/components/schemas/RemoteId"
+        baseRevision:
+          type: string
+          pattern: ^[a-f0-9]{40,64}$
+        files:
+          type: array
+          minItems: 1
+          maxItems: 10000
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              path:
+                type: string
+                minLength: 1
+                maxLength: 1024
+              digest:
+                $ref: "#/components/schemas/Digest"
+              mode:
+                type: string
+                enum:
+                  - file
+                  - executable
+                  - deleted
+            required:
+              - path
+              - digest
+              - mode
+      required:
+        - repositoryId
+        - baseRevision
+        - files
+    ExecutionAssignment:
+      type: object
+      additionalProperties: false
+      properties:
+        assignmentId:
+          $ref: "#/components/schemas/Id"
+        kind:
+          type: string
+          enum:
+            - work
+            - review
+        runId:
+          $ref: "#/components/schemas/Id"
+        taskId:
+          $ref: "#/components/schemas/Id"
+        attempt:
+          type: integer
+          minimum: 0
+        memberId:
+          $ref: "#/components/schemas/Id"
+        sessionId:
+          $ref: "#/components/schemas/Id"
+        generation:
+          type: integer
+          minimum: 0
+        workspaceId:
+          $ref: "#/components/schemas/Id"
+        leaseExpiresAt:
+          $ref: "#/components/schemas/Time"
+        token:
+          type: string
+          minLength: 43
+          maxLength: 128
+        sourceDigest:
+          $ref: "#/components/schemas/Digest"
+        requiredChecks:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+          maxItems: 32
+          uniqueItems: true
+        context:
+          type: string
+          minLength: 1
+          maxLength: 8192
+        artifacts:
+          type: array
+          items:
+            $ref: "#/components/schemas/Artifact"
+          maxItems: 32
+          uniqueItems: true
+        leaseRevision:
+          type: integer
+          minimum: 0
+        processInstanceId:
+          $ref: "#/components/schemas/Id"
+        progressSequence:
+          type: integer
+          minimum: 0
+        noProgressDeadlineAt:
+          $ref: "#/components/schemas/Time"
+        continuousDeadlineAt:
+          $ref: "#/components/schemas/Time"
+        renewBy:
+          $ref: "#/components/schemas/Time"
+      required:
+        - assignmentId
+        - kind
+        - runId
+        - taskId
+        - attempt
+        - memberId
+        - sessionId
+        - generation
+        - workspaceId
+        - leaseExpiresAt
+        - token
+        - requiredChecks
+        - context
+        - artifacts
+        - leaseRevision
+        - processInstanceId
+        - progressSequence
+        - noProgressDeadlineAt
+        - continuousDeadlineAt
+        - renewBy
+      allOf:
+        - if:
+            properties:
+              kind:
+                const: review
+          then:
+            required:
+              - sourceDigest
+    PlanningAssignment:
+      type: object
+      additionalProperties: false
+      properties:
+        assignmentId:
+          $ref: "#/components/schemas/Id"
+        kind:
+          type: string
+          const: planning
+        runId:
+          $ref: "#/components/schemas/Id"
+        scopeId:
+          $ref: "#/components/schemas/Id"
+        planningAttempt:
+          type: integer
+          minimum: 0
+        memberId:
+          $ref: "#/components/schemas/Id"
+        sessionId:
+          $ref: "#/components/schemas/Id"
+        generation:
+          type: integer
+          minimum: 0
+        workspaceId:
+          $ref: "#/components/schemas/Id"
+        leaseExpiresAt:
+          $ref: "#/components/schemas/Time"
+        token:
+          type: string
+          minLength: 43
+          maxLength: 128
+        context:
+          type: string
+          minLength: 1
+          maxLength: 8192
+        artifacts:
+          type: array
+          items:
+            $ref: "#/components/schemas/Artifact"
+          maxItems: 32
+          uniqueItems: true
+        leaseRevision:
+          type: integer
+          minimum: 0
+        processInstanceId:
+          $ref: "#/components/schemas/Id"
+        progressSequence:
+          type: integer
+          minimum: 0
+        noProgressDeadlineAt:
+          $ref: "#/components/schemas/Time"
+        continuousDeadlineAt:
+          $ref: "#/components/schemas/Time"
+        renewBy:
+          $ref: "#/components/schemas/Time"
+        designAuthorization:
+          $ref: "#/components/schemas/DesignAuthorization"
+      required:
+        - assignmentId
+        - kind
+        - runId
+        - scopeId
+        - planningAttempt
+        - memberId
+        - sessionId
+        - generation
+        - workspaceId
+        - leaseExpiresAt
+        - token
+        - context
+        - artifacts
+        - leaseRevision
+        - processInstanceId
+        - progressSequence
+        - noProgressDeadlineAt
+        - continuousDeadlineAt
+        - renewBy
+        - designAuthorization
+    LeaseRenewInput:
+      type: object
+      additionalProperties: false
+      properties:
+        contractVersion:
+          type: string
+          const: "1.0"
+        requestId:
+          $ref: "#/components/schemas/Id"
+        correlationId:
+          $ref: "#/components/schemas/Id"
+        runId:
+          $ref: "#/components/schemas/Id"
+        sessionId:
+          $ref: "#/components/schemas/Id"
+        generation:
+          type: integer
+          minimum: 0
+        assignmentId:
+          $ref: "#/components/schemas/Id"
+        kind:
+          type: string
+          enum:
+            - planning
+            - work
+            - review
+        token:
+          type: string
+          minLength: 43
+          maxLength: 128
+        processInstanceId:
+          $ref: "#/components/schemas/Id"
+        expectedLeaseRevision:
+          type: integer
+          minimum: 0
+        renewSequence:
+          type: integer
+          minimum: 1
+        progressSequence:
+          type: integer
+          minimum: 0
+        processState:
+          type: string
+          enum:
+            - running
+            - waiting
+        progressDigest:
+          $ref: "#/components/schemas/Digest"
+        taskId:
+          $ref: "#/components/schemas/Id"
+        attempt:
+          type: integer
+          minimum: 0
+        planningAttempt:
+          type: integer
+          minimum: 0
+      required:
+        - contractVersion
+        - requestId
+        - correlationId
+        - runId
+        - sessionId
+        - generation
+        - assignmentId
+        - kind
+        - token
+        - processInstanceId
+        - expectedLeaseRevision
+        - renewSequence
+        - progressSequence
+        - processState
+      allOf:
+        - if:
+            properties:
+              kind:
+                const: planning
+          then:
+            required:
+              - planningAttempt
+            not:
+              anyOf:
+                - required:
+                    - taskId
+                - required:
+                    - attempt
+          else:
+            required:
+              - taskId
+              - attempt
+            properties:
+              processState:
+                const: running
+            not:
+              required:
+                - planningAttempt
+        - if:
+            properties:
+              progressSequence:
+                minimum: 1
+          then:
+            required:
+              - progressDigest
+    LeaseView:
+      type: object
+      additionalProperties: false
+      properties:
+        assignmentId:
+          $ref: "#/components/schemas/Id"
+        kind:
+          type: string
+          enum:
+            - planning
+            - work
+            - review
+        leaseRevision:
+          type: integer
+          minimum: 0
+        leaseExpiresAt:
+          $ref: "#/components/schemas/Time"
+        sessionExpiresAt:
+          $ref: "#/components/schemas/Time"
+        processInstanceId:
+          $ref: "#/components/schemas/Id"
+        renewSequence:
+          type: integer
+          minimum: 0
+        progressSequence:
+          type: integer
+          minimum: 0
+        state:
+          type: string
+          const: active
+        noProgressDeadlineAt:
+          $ref: "#/components/schemas/Time"
+        continuousDeadlineAt:
+          $ref: "#/components/schemas/Time"
+        renewBy:
+          $ref: "#/components/schemas/Time"
+      required:
+        - assignmentId
+        - kind
+        - leaseRevision
+        - leaseExpiresAt
+        - sessionExpiresAt
+        - processInstanceId
+        - renewSequence
+        - progressSequence
+        - state
+        - noProgressDeadlineAt
+        - continuousDeadlineAt
+        - renewBy
+    ControlBusEnvelope:
+      type: object
+      additionalProperties: false
+      properties:
+        messageId:
+          $ref: "#/components/schemas/Id"
+        correlationId:
+          $ref: "#/components/schemas/Id"
+        scopeId:
+          $ref: "#/components/schemas/Id"
+        runId:
+          $ref: "#/components/schemas/Id"
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 2048
+        createdAt:
+          $ref: "#/components/schemas/Time"
+        kind:
+          type: string
+          enum:
+            - planning_request
+            - change_request
+            - coordinator_fenced
+        planningAttempt:
+          type: integer
+          minimum: 0
+        changeRequestId:
+          $ref: "#/components/schemas/Id"
+        blocker:
+          $ref: "#/components/schemas/Blocker"
+      required:
+        - messageId
+        - correlationId
+        - scopeId
+        - runId
+        - summary
+        - createdAt
+        - kind
+        - planningAttempt
+      allOf:
+        - if:
+            properties:
+              kind:
+                const: change_request
+          then:
+            required:
+              - changeRequestId
+              - blocker
+          else:
+            not:
+              required:
+                - blocker
+    ExecutionBusEnvelope:
+      type: object
+      additionalProperties: false
+      properties:
+        messageId:
+          $ref: "#/components/schemas/Id"
+        correlationId:
+          $ref: "#/components/schemas/Id"
+        scopeId:
+          $ref: "#/components/schemas/Id"
+        runId:
+          $ref: "#/components/schemas/Id"
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 2048
+        createdAt:
+          $ref: "#/components/schemas/Time"
+        kind:
+          type: string
+          enum:
+            - assignment
+            - review_assigned
+            - assignment_fenced
+        taskId:
+          $ref: "#/components/schemas/Id"
+        attempt:
+          type: integer
+          minimum: 0
+        assignmentId:
+          $ref: "#/components/schemas/Id"
+        generation:
+          type: integer
+          minimum: 0
+        assignmentKind:
+          type: string
+          enum:
+            - work
+            - review
+      required:
+        - messageId
+        - correlationId
+        - scopeId
+        - runId
+        - summary
+        - createdAt
+        - kind
+        - taskId
+        - attempt
+        - assignmentId
+        - generation
+        - assignmentKind
+    PlannerProposal:
+      type: object
+      additionalProperties: false
+      properties:
+        tasks:
+          type: array
+          items:
+            $ref: "#/components/schemas/TaskInput"
+          maxItems: 100
+          uniqueItems: true
+          minItems: 1
+      required:
+        - tasks
+    RunnerConfiguration:
+      type: object
+      additionalProperties: false
+      properties:
+        coordinatorUrl:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          format: uri
+        credentialFile:
+          type: string
+          minLength: 1
+          maxLength: 2048
+        scopeId:
+          $ref: "#/components/schemas/Id"
+        hostId:
+          $ref: "#/components/schemas/Id"
+        agentId:
+          $ref: "#/components/schemas/Id"
+        capabilities:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+          maxItems: 32
+          uniqueItems: true
+          default: []
+          description: Explicit local capability advertisement for this logical supervisor identity across its configured roles; omitted means an empty set. Registration still requires current server grant and credential authority.
+        maxConcurrent:
+          type: integer
+          minimum: 1
+          maximum: 32
+        workspaces:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              id:
+                $ref: "#/components/schemas/Id"
+              root:
+                type: string
+                minLength: 1
+                maxLength: 2048
+              repositoryId:
+                $ref: "#/components/schemas/RemoteId"
+              isolation:
+                type: string
+                enum:
+                  - exclusive
+                  - isolated
+            required:
+              - id
+              - root
+              - repositoryId
+              - isolation
+          maxItems: 32
+          uniqueItems: true
+          minItems: 1
+        profiles:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              role:
+                $ref: "#/components/schemas/Role"
+              provider:
+                type: string
+                minLength: 1
+                maxLength: 128
+              transport:
+                type: string
+                enum:
+                  - cli
+                  - mcp
+              executable:
+                type: string
+                minLength: 1
+                maxLength: 2048
+              args:
+                type: array
+                items:
+                  type: string
+                  minLength: 1
+                  maxLength: 8192
+                maxItems: 64
+                uniqueItems: true
+              allowedEnvKeys:
+                type: array
+                items:
+                  type: string
+                  minLength: 1
+                  maxLength: 128
+                maxItems: 64
+                uniqueItems: true
+              toolName:
+                type: string
+                minLength: 1
+                maxLength: 128
+            required:
+              - role
+              - provider
+              - transport
+              - executable
+              - args
+              - allowedEnvKeys
+            allOf:
+              - if:
+                  properties:
+                    transport:
+                      const: mcp
+                then:
+                  required:
+                    - toolName
+          maxItems: 3
+          uniqueItems: true
+          minItems: 1
+        acceptedDesignReceiptId:
+          $ref: "#/components/schemas/Id"
+        artifactOrigins:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 2048
+            format: uri
+          maxItems: 32
+          uniqueItems: true
+      required:
+        - coordinatorUrl
+        - credentialFile
+        - scopeId
+        - hostId
+        - agentId
+        - maxConcurrent
+        - workspaces
+        - profiles
+        - artifactOrigins
+      description:
+        Private local configuration; never sent to shared API or GitHub. See data-model.md for
+        strict executable/credential/workspace validation and planner receipt requirement.
+      allOf:
+        - if:
+            properties:
+              profiles:
+                contains:
+                  properties:
+                    role:
+                      const: planner
+                  required:
+                    - role
+          then:
+            required:
+              - acceptedDesignReceiptId
+    DiscoveryBusEnvelope:
+      type: object
+      additionalProperties: false
+      properties:
+        messageId:
+          $ref: "#/components/schemas/Id"
+        correlationId:
+          $ref: "#/components/schemas/Id"
+        scopeId:
+          $ref: "#/components/schemas/Id"
+        runId:
+          $ref: "#/components/schemas/Id"
+        taskId:
+          $ref: "#/components/schemas/Id"
+        attempt:
+          type: integer
+          minimum: 0
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 2048
+        createdAt:
+          $ref: "#/components/schemas/Time"
+        kind:
+          type: string
+          enum:
+            - work_available
+            - review_available
+        capabilities:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+          maxItems: 32
+          uniqueItems: true
+        sourceDigest:
+          $ref: "#/components/schemas/Digest"
+        checksDigest:
+          $ref: "#/components/schemas/Digest"
+      required:
+        - messageId
+        - correlationId
+        - scopeId
+        - runId
+        - taskId
+        - attempt
+        - summary
+        - createdAt
+        - kind
+        - capabilities
+      allOf:
+        - if:
+            properties:
+              kind:
+                const: review_available
+          then:
+            required:
+              - sourceDigest
+              - checksDigest
+          else:
+            not:
+              anyOf:
+                - required:
+                    - sourceDigest
+                - required:
+                    - checksDigest
+    AcceptedDesignEntry:
+      type: object
+      additionalProperties: false
+      properties:
+        receiptId:
+          $ref: "#/components/schemas/Id"
+        receipt:
+          $ref: "#/components/schemas/DesignReceipt"
+        authorizedScopeIds:
+          type: array
+          items:
+            $ref: "#/components/schemas/Id"
+          maxItems: 100
+          uniqueItems: true
+          minItems: 1
+        registryRevision:
+          type: integer
+          minimum: 0
+        enabled:
+          type: boolean
+      required:
+        - receiptId
+        - receipt
+        - authorizedScopeIds
+        - registryRevision
+        - enabled
+    DesignAuthorization:
+      type: object
+      additionalProperties: false
+      properties:
+        receiptId:
+          $ref: "#/components/schemas/Id"
+        manifestDigest:
+          $ref: "#/components/schemas/Digest"
+        registryRevision:
+          type: integer
+          minimum: 0
+        scopeId:
+          $ref: "#/components/schemas/Id"
+        runId:
+          $ref: "#/components/schemas/Id"
+        designRunId:
+          $ref: "#/components/schemas/Id"
+        designTaskId:
+          $ref: "#/components/schemas/Id"
+        designTaskAttempt:
+          type: integer
+          minimum: 0
+        reviewerMemberId:
+          $ref: "#/components/schemas/Id"
+        decision:
+          type: string
+          const: SHIP
+      required:
+        - receiptId
+        - manifestDigest
+        - registryRevision
+        - scopeId
+        - runId
+        - designRunId
+        - designTaskId
+        - designTaskAttempt
+        - reviewerMemberId
+        - decision
+    LeaseSummary:
+      type: object
+      additionalProperties: false
+      properties:
+        assignmentId:
+          $ref: "#/components/schemas/Id"
+        kind:
+          type: string
+          enum:
+            - planning
+            - work
+            - review
+        runId:
+          $ref: "#/components/schemas/Id"
+        taskId:
+          $ref: "#/components/schemas/Id"
+        attempt:
+          type: integer
+          minimum: 0
+        planningAttempt:
+          type: integer
+          minimum: 0
+        leaseRevision:
+          type: integer
+          minimum: 0
+        sessionId:
+          $ref: "#/components/schemas/Id"
+        generation:
+          type: integer
+          minimum: 0
+        memberId:
+          $ref: "#/components/schemas/Id"
+        processInstanceId:
+          $ref: "#/components/schemas/Id"
+        workspaceId:
+          $ref: "#/components/schemas/Id"
+        leaseExpiresAt:
+          $ref: "#/components/schemas/Time"
+        state:
+          type: string
+          enum:
+            - active
+            - suspect
+            - completed
+            - reviewed
+            - fenced
+      required:
+        - assignmentId
+        - kind
+        - runId
+        - leaseRevision
+        - sessionId
+        - generation
+        - memberId
+        - processInstanceId
+        - workspaceId
+        - leaseExpiresAt
+        - state
+      allOf:
+        - if:
+            properties:
+              kind:
+                const: planning
+          then:
+            required:
+              - planningAttempt
+          else:
+            required:
+              - taskId
+              - attempt
+  responses:
+    StructuredError:
+      description:
+        Structured failure; no unauthorized coordination side effect. See security.md for
+        replay rules.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"

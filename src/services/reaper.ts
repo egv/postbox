@@ -1,3 +1,4 @@
+import { isSharedTenant } from './shared-access';
 import type { Clock } from '../domain/clock';
 import { logger } from '../obs/logger';
 import type { Store } from '../store/store';
@@ -31,6 +32,7 @@ export class LivenessReaper {
     const now = this.clock.now().toISOString();
     const deadActors: string[] = [];
     for (const p of this.store.listOnlinePresenceAllTenants()) {
+      if (isSharedTenant(p.tenantId)) continue;
       const stale = nowMs - new Date(p.lastHeartbeatAt).getTime() > this.livenessWindowMs;
       if (!stale) continue;
       this.store.setPresenceOnline(p.actorId, false, now);

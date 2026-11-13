@@ -1,3 +1,5 @@
+import { validateSharedConfiguration } from '../contracts/shared';
+import { SharedService } from './shared';
 import type { Clock } from '../domain/clock';
 import { systemClock } from '../domain/clock';
 import type { Config } from '../config/config';
@@ -24,6 +26,7 @@ import { WakeupRegistry } from './wakeup';
 /** Wired application services shared by the HTTP and MCP transports. */
 export interface Services {
   config: Config;
+  shared?: SharedService;
   store: Store;
   clock: Clock;
   wakeup: WakeupRegistry;
@@ -52,6 +55,11 @@ export function buildServices(
   threadResolver: ThreadResolver = new BbCliThreadResolver(),
   projectResolver: ProjectResolver = new BbCliProjectResolver(),
 ): Services {
+  if (!['legacy', 'shared'].includes(config.listenerProfile))
+    throw new Error('invalid listener profile');
+  if (config.shared) validateSharedConfiguration(config.shared);
+  if (config.listenerProfile === 'shared' && !config.shared)
+    throw new Error('shared registry configuration is required');
   ensureDefaultTenant(store, clock);
   const wakeup = new WakeupRegistry();
   const actors = new ActorService(store, clock);
@@ -85,6 +93,9 @@ export function buildServices(
   reaper.onActorDead((actorId, tenantId) => crew.handleActorDead(actorId, tenantId));
   return {
     config,
+    ...(config.shared
+      ? { shared: new SharedService(store, clock, config.shared, actors, presence, bus, wakeup) }
+      : {}),
     store,
     clock,
     wakeup,

@@ -1,6 +1,17 @@
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { makeHarness, type TestHarness } from '../helpers';
 import { DEFAULT_TENANT } from '../../src/domain/types';
+
+// These organizer cases use a fake external engine; embedded startup is forbidden.
+vi.mock('../../bb-plugin-postbox/vendor/engine.mjs', async (importOriginal) => {
+  const engine = await importOriginal<typeof import('../../bb-plugin-postbox/vendor/engine.mjs')>();
+  return {
+    ...engine,
+    startEmbeddedEngine: () => {
+      throw new Error('Organizer fixture must not start an embedded engine');
+    },
+  };
+});
 
 let h: TestHarness;
 afterEach(async () => {
@@ -40,7 +51,6 @@ it('recovers early linkage and archives only after native idle', async () => {
     testingPath
   )) as typeof import('../../bb-plugin-postbox/node_modules/@get-bb/plugin-sdk/bundled-types/bb-plugin-sdk-testing');
   const { default: plugin } = await import('../../bb-plugin-postbox/server');
-  const { vi } = await import('vitest');
   const thread = makeThreadResponse({
     id: 'member',
     title: 'postbox worker run',
@@ -190,116 +200,124 @@ it('recovers early linkage and archives only after native idle', async () => {
 });
 
 it('includes an explicitly imported historical member in the existing preview RPC', async () => {
-  const { writeFile, rm } = await import('node:fs/promises');
-  const { resolve } = await import('node:path');
-  const { vi } = await import('vitest');
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
+  const { realpathSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
   const testingPath =
     '../../bb-plugin-postbox/node_modules/@get-bb/plugin-sdk/dist/testing/index.js';
   const { createFakePluginHost, makeThreadResponse } = (await import(
     testingPath
   )) as typeof import('../../bb-plugin-postbox/node_modules/@get-bb/plugin-sdk/bundled-types/bb-plugin-sdk-testing');
   const { default: plugin } = await import('../../bb-plugin-postbox/server');
-  const path = resolve('tests/integration/crew-history.json');
-  const thread = makeThreadResponse({
-    id: 'legacy',
-    title: 'postbox worker old',
-    pinnedAt: 1,
-    environmentId: 'env',
-    status: 'idle',
-    runtime: { displayStatus: 'idle' } as never,
-  });
-  const fake = createFakePluginHost({
-    settings: { engineBaseUrl: 'http://engine' },
-    sdk: {
-      threads: {
-        get: async () => thread,
-        getPluginMetadata: async () => ({}),
-        updatePluginMetadata: async () => ({}),
-        list: async () => [
-          {
-            ...thread,
-            activity: {
-              activeBackgroundAgentCount: 0,
-              activeBackgroundCommandCount: 0,
-              activePlanModeCount: 0,
-              activeWorkflowCount: 0,
-            },
-            hasPendingInteraction: false,
-            queuedWork: 'none',
-          },
-          { ...thread, id: 'unknown', title: 'postbox worker mystery' },
-        ],
-        experimental_listDescendants: async () => ({
-          threads: [{ threadId: 'legacy', descendantIds: [] }],
-        }),
-        experimental_listCascade: async () => ({
-          threads: [{ threadId: 'legacy', cascadeThreadIds: [] }],
-        }),
-      },
-    },
-  });
-  vi.spyOn(fake.bb.storage, 'database').mockReturnValue({
-    name: resolve('tests/integration/data.db'),
-  } as never);
-  vi.stubGlobal(
-    'fetch',
-    async () =>
-      new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } }),
-  );
-  await writeFile(
-    path,
-    JSON.stringify({
-      version: 1,
-      source: {
-        databasePath: '/old/postbox.db',
-        sha256: 'a'.repeat(64),
-        capturedAt: '2026-01-01T00:00:00Z',
-      },
-      runs: [
-        {
-          id: 'old',
-          title: 'Old crew',
-          state: 'done',
-          createdAt: '2026-01-01T00:00:00Z',
-          summary: null,
-          members: [
+  const root = await mkdtemp(join(realpathSync(tmpdir()), 'crew-organizer-history-'));
+  const path = join(root, 'crew-history.json');
+  try {
+    const thread = makeThreadResponse({
+      id: 'legacy',
+      title: 'postbox worker old',
+      pinnedAt: 1,
+      environmentId: 'env',
+      status: 'idle',
+      runtime: { displayStatus: 'idle' } as never,
+    });
+    const fake = createFakePluginHost({
+      settings: { engineBaseUrl: 'http://engine' },
+      sdk: {
+        threads: {
+          get: async () => thread,
+          getPluginMetadata: async () => ({}),
+          updatePluginMetadata: async () => ({}),
+          list: async () => [
             {
-              id: 'm',
-              role: 'worker',
-              state: 'finished',
-              bbThreadId: 'legacy',
-              currentActivity: null,
+              ...thread,
+              activity: {
+                activeBackgroundAgentCount: 0,
+                activeBackgroundCommandCount: 0,
+                activePlanModeCount: 0,
+                activeWorkflowCount: 0,
+              },
+              hasPendingInteraction: false,
+              queuedWork: 'none',
+            },
+            { ...thread, id: 'unknown', title: 'postbox worker mystery' },
+          ],
+          experimental_listDescendants: async () => ({
+            threads: [{ threadId: 'legacy', descendantIds: [] }],
+          }),
+          experimental_listCascade: async () => ({
+            threads: [{ threadId: 'legacy', cascadeThreadIds: [] }],
+          }),
+        },
+      },
+    });
+    try {
+      vi.spyOn(fake.bb.storage, 'database').mockReturnValue({
+        name: join(root, 'data.db'),
+      } as never);
+      vi.stubGlobal(
+        'fetch',
+        async () =>
+          new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } }),
+      );
+      await writeFile(
+        path,
+        JSON.stringify({
+          version: 1,
+          source: {
+            databasePath: '/old/postbox.db',
+            sha256: 'a'.repeat(64),
+            capturedAt: '2026-01-01T00:00:00Z',
+          },
+          runs: [
+            {
+              id: 'old',
+              title: 'Old crew',
+              state: 'done',
+              createdAt: '2026-01-01T00:00:00Z',
+              summary: null,
+              members: [
+                {
+                  id: 'm',
+                  role: 'worker',
+                  state: 'finished',
+                  bbThreadId: 'legacy',
+                  currentActivity: null,
+                },
+              ],
+              tasks: [],
             },
           ],
-          tasks: [],
-        },
-      ],
-    }),
-  );
-  try {
-    await plugin(fake.bb);
-    const response = await fake.harness.callRpc('previewFinishedCrewThreads', null);
-    expect(response).toMatchObject({
-      ok: true,
-      data: { examined: 1, skipped: 1, entries: [{ threadId: 'legacy', reason: 'Pinned' }] },
-    });
-    expect(await fake.harness.callRpc('auditCrewThreadCoverage', null)).toMatchObject({
-      ok: true,
-      data: { candidates: 2, matched: 1, unmatched: 1, entries: [{ id: 'unknown' }] },
-    });
-    await writeFile(path, 'invalid');
-    expect(await fake.harness.callRpc('previewFinishedCrewThreads', null)).toMatchObject({
-      ok: false,
-      error: { code: 'engineError' },
-    });
-    await rm(path);
-    expect(await fake.harness.callRpc('previewFinishedCrewThreads', null)).toMatchObject({
-      ok: true,
-      data: { examined: 0 },
-    });
+        }),
+      );
+      await plugin(fake.bb);
+      const response = await fake.harness.callRpc('previewFinishedCrewThreads', null);
+      expect(response).toMatchObject({
+        ok: true,
+        data: { examined: 1, skipped: 1, entries: [{ threadId: 'legacy', reason: 'Pinned' }] },
+      });
+      expect(await fake.harness.callRpc('auditCrewThreadCoverage', null)).toMatchObject({
+        ok: true,
+        data: { candidates: 2, matched: 1, unmatched: 1, entries: [{ id: 'unknown' }] },
+      });
+      await writeFile(path, 'invalid');
+      expect(await fake.harness.callRpc('previewFinishedCrewThreads', null)).toMatchObject({
+        ok: false,
+        error: { code: 'engineError' },
+      });
+      await rm(path);
+      expect(await fake.harness.callRpc('previewFinishedCrewThreads', null)).toMatchObject({
+        ok: true,
+        data: { examined: 0 },
+      });
+    } finally {
+      try {
+        await fake.harness.dispose();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    }
   } finally {
-    await fake.harness.dispose();
-    vi.unstubAllGlobals();
-    await rm(path, { force: true });
+    await rm(root, { recursive: true, force: true });
   }
 });

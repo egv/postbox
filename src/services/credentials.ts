@@ -1,3 +1,4 @@
+import { assertLegacyAccess } from './shared-access';
 import { randomBytes } from 'node:crypto';
 import type { Clock } from '../domain/clock';
 import { newId } from '../domain/ids';
@@ -24,6 +25,7 @@ export class CredentialService {
     displayName: string,
     kind: 'agent' | 'human' = 'agent',
   ): ProvisionResult {
+    assertLegacyAccess(this.store, tenantId);
     const now = this.clock.now().toISOString();
     this.ensureTenant(tenantId, now);
     const actor: Actor = { id: newId(), tenantId, displayName, kind, createdAt: now };

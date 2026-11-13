@@ -1,3 +1,4 @@
+import { assertLegacyAccess } from './shared-access';
 import type { Clock } from '../domain/clock';
 import { PostboxError } from '../domain/errors';
 import { newCorrelationId, newId } from '../domain/ids';
@@ -65,6 +66,12 @@ export class BusService {
   ) {}
 
   send(caller: Caller, input: SendInput): SendResult {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId);
+    assertLegacyAccess(
+      this.store,
+      caller.tenantId,
+      input.destKind === 'actor' ? input.dest : undefined,
+    );
     const bodyBytes = Buffer.byteLength(JSON.stringify(input.body ?? null), 'utf8');
     if (bodyBytes > this.maxBodyBytes) {
       throw new PostboxError('INVALID_BODY', `body exceeds ${this.maxBodyBytes} bytes`);
@@ -101,9 +108,11 @@ export class BusService {
     this.store.insertMessage(message);
 
     const log = withCorrelation(correlationId);
-    log.info(
-      { messageId: message.id, dest: input.dest, destKind: input.destKind },
-      'message accepted',
+    this.store.afterCommit(() =>
+      log.info(
+        { messageId: message.id, dest: input.dest, destKind: input.destKind },
+        'message accepted',
+      ),
     );
 
     for (const recipientActorId of recipients) {
@@ -117,8 +126,10 @@ export class BusService {
         ackedAt: null,
       };
       this.store.insertDelivery(delivery);
-      log.info({ messageId: message.id, recipientActorId }, 'message delivered to inbox');
-      this.wakeup.signal(recipientActorId);
+      this.store.afterCommit(() => {
+        log.info({ messageId: message.id, recipientActorId }, 'message delivered to inbox');
+        this.wakeup.signal(recipientActorId);
+      });
     }
 
     return { messageId: message.id, correlationId, deliveredTo: recipients.length };
@@ -135,6 +146,7 @@ export class BusService {
   }
 
   async fetch(caller: Caller, waitSeconds: number, limit: number): Promise<InboxItem[]> {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId);
     const first = this.store.listPendingInbox(caller.tenantId, caller.actorId, limit);
     if (first.length > 0 || waitSeconds <= 0) {
       return first.map((e) => this.toItem(e.delivery.id, e.message));
@@ -144,7 +156,23 @@ export class BusService {
     return second.map((e) => this.toItem(e.delivery.id, e.message));
   }
 
+  /** Select retained bus deliveries after private coordination eligibility filtering. */
+  fetchSelected(caller: Caller, messageIds: string[]): InboxItem[] {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId);
+    return messageIds.flatMap((messageId) => {
+      const delivery = this.store.getDeliveryForMessageAndRecipient(
+        caller.tenantId,
+        messageId,
+        caller.actorId,
+      );
+      if (delivery?.state !== 'pending') return [];
+      const message = this.store.getMessage(caller.tenantId, messageId);
+      return message ? [this.toItem(delivery.id, message)] : [];
+    });
+  }
+
   ack(caller: Caller, messageIds: string[]): string[] {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId);
     const toAck: Array<{ deliveryId: string; messageId: string; alreadyAcked: boolean }> = [];
     for (const messageId of messageIds) {
       const delivery = this.store.getDeliveryForMessageAndRecipient(
@@ -169,9 +197,11 @@ export class BusService {
     for (const item of toAck) {
       if (!item.alreadyAcked) {
         this.store.setDeliveryState(item.deliveryId, 'acknowledged', now);
-        withCorrelation(item.messageId).info(
-          { messageId: item.messageId, actorId: caller.actorId },
-          'message acknowledged',
+        this.store.afterCommit(() =>
+          withCorrelation(item.messageId).info(
+            { messageId: item.messageId, actorId: caller.actorId },
+            'message acknowledged',
+          ),
         );
       }
       acknowledged.push(item.messageId);
@@ -195,6 +225,7 @@ export class BusService {
     state: 'pending' | 'acknowledged' | 'aged_out';
     createdAt: string;
   }> {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId, actorId);
     // Authorization: when actor identity is authenticated (multi mode), a caller
     // may read only its own inbox. Browsing another actor's inbox is an operator
     // capability (not yet modelled), so it is denied rather than left open (IDOR).

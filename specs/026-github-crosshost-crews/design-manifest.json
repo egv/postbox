@@ -1,0 +1,88 @@
+{
+  "schemaVersion": "1.0",
+  "feature": "026-github-crosshost-crews",
+  "status": "PROPOSED_AWAITING_INDEPENDENT_CURRENT_ATTEMPT_REVIEW",
+  "runId": "01M7A0GFFPQ7ABJR9D6HZ8VS5E",
+  "taskId": "01M7A0GFFPQ7ABJR9D6HZ8VS5E:design-026",
+  "attempt": 1,
+  "authorMemberId": "01M7A0JQHHEHRK8BFP8Y4W3AR4",
+  "authorThreadId": "thr_myi99wa7ri",
+  "baseCommit": "f084bf35898d7277f239eb4676549a15e85c2a01",
+  "previousReviewedManifest": {
+    "attempt": 0,
+    "sha256": "1d8e1ed75a8cc1102c19ac124974b71a165a96ab897f230b6e41c69ba7dacac7",
+    "decision": "NEEDS_WORK",
+    "retainedInOrigin": "design-author-handoff-attempt-0; reviewer-design-026-attempt-0 source/receipt/log"
+  },
+  "hashAlgorithm": "sha256",
+  "manifestSelfHash": "Excluded to avoid circularity; exact manifest SHA-256 in separate author/reviewer receipts.",
+  "artifacts": [
+    {
+      "path": "specs/026-github-crosshost-crews/acceptance-matrix.md",
+      "bytes": 21353,
+      "sha256": "cfb4bf86e3c798d65ff70c82241fb664887f4e9282b05d3526ad75ef5a7e0a55"
+    },
+    {
+      "path": "specs/026-github-crosshost-crews/checklists/requirements.md",
+      "bytes": 2538,
+      "sha256": "7ed95a644f8116054e19be8247dbf383f4a30dc4b847ca454904872bd57bbaab"
+    },
+    {
+      "path": "specs/026-github-crosshost-crews/contracts/mcp.schema.json",
+      "bytes": 76070,
+      "sha256": "aa502cb3870e521d4d2538fba650eb44a8ba5258926143ea94059de9e201629c"
+    },
+    {
+      "path": "specs/026-github-crosshost-crews/contracts/openapi.yaml",
+      "bytes": 96899,
+      "sha256": "dce48ed0f2fdc578619c009845b8f5811070508ea34664b978cd29108b9a464b"
+    },
+    {
+      "path": "specs/026-github-crosshost-crews/data-model.md",
+      "bytes": 41516,
+      "sha256": "f9cd728789f35df964937b1b5619dc2de5e179681533eb2a77ef2acf96f56c1f"
+    },
+    {
+      "path": "specs/026-github-crosshost-crews/plan.md",
+      "bytes": 19854,
+      "sha256": "b7f7135a69f25ed3d9be2a07812488e2064f477957087e7efced41017bdc0246"
+    },
+    {
+      "path": "specs/026-github-crosshost-crews/quickstart.md",
+      "bytes": 12229,
+      "sha256": "42e02ba5631a587a18d13a7d74d6741de0df42b077a285b555db5fb82d4383ea"
+    },
+    {
+      "path": "specs/026-github-crosshost-crews/research.md",
+      "bytes": 11480,
+      "sha256": "143d781b86fec0ad83a9758600292352ab24034f1fe9d1cc4c718242603696ce"
+    },
+    {
+      "path": "specs/026-github-crosshost-crews/security.md",
+      "bytes": 17891,
+      "sha256": "df031e974197f7e3e1d8c864ca3a0b200f43f91edbb9c985b1d75224b29486f4"
+    },
+    {
+      "path": "specs/026-github-crosshost-crews/spec.md",
+      "bytes": 13706,
+      "sha256": "3a9ca9101a6d00927474108bf926ca02c2d16bfb9dbb203bf89dc1a662a107c7"
+    },
+    {
+      "path": "specs/026-github-crosshost-crews/tasks.md",
+      "bytes": 15850,
+      "sha256": "c95c292f9c6ade5a5426d9a9f969e657c54fabca638c2fbb865f9e0284967ba9"
+    }
+  ],
+  "gate": "Independent SHIP of exact artifacts and same CURRENT task attempt required; author completion is not acceptance. D0 SHIP then independently accepted H0 precedes implementation/full affected tests.",
+  "contractPhases": {
+    "P1Pairs": 15,
+    "P2AdditionalPairs": 3,
+    "finalPairs": 18,
+    "HTTPOnlyWebhook": "P2"
+  },
+  "openReleaseGates": [
+    "Real accounts/two real hosts/target providers/scoped real GitHub acceptance",
+    "Constitution IV real-agent MCP send/receive/ack",
+    "Separately authorized production provisioning/deployment"
+  ]
+}

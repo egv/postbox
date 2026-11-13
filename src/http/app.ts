@@ -1,3 +1,5 @@
+import { sharedCorrelationId } from '../contracts/shared';
+import { registerSharedRoutes } from './routes/shared';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { newCorrelationId } from '../domain/ids';
 import { PostboxError, httpStatusForCode } from '../domain/errors';
@@ -26,7 +28,12 @@ export function buildApp(services: Services): FastifyInstance {
   app.decorateRequest('correlationId', '');
   app.addHook('onRequest', (request, _reply, done) => {
     const header = request.headers['x-correlation-id'];
-    request.correlationId = typeof header === 'string' && header ? header : newCorrelationId();
+    request.correlationId =
+      services.config.listenerProfile === 'shared'
+        ? (sharedCorrelationId(header) ?? newCorrelationId())
+        : typeof header === 'string' && header
+          ? header
+          : newCorrelationId();
     done();
   });
 
@@ -43,8 +50,8 @@ export function buildApp(services: Services): FastifyInstance {
       // Fastify schema validation failure → structured INVALID_BODY (never bare 400).
       if (error.validation) {
         void reply.status(400).send({
-          code: 'INVALID_BODY',
-          message: error.message,
+          code: services.config.listenerProfile === 'shared' ? 'BAD_REQUEST' : 'INVALID_BODY',
+          message: services.config.listenerProfile === 'shared' ? 'invalid request' : error.message,
           correlationId: request.correlationId,
         });
         return;
@@ -58,8 +65,8 @@ export function buildApp(services: Services): FastifyInstance {
         error.statusCode < 500
       ) {
         void reply.status(error.statusCode).send({
-          code: 'INVALID_BODY',
-          message: error.message,
+          code: services.config.listenerProfile === 'shared' ? 'BAD_REQUEST' : 'INVALID_BODY',
+          message: services.config.listenerProfile === 'shared' ? 'invalid request' : error.message,
           correlationId: request.correlationId,
         });
         return;
@@ -72,6 +79,24 @@ export function buildApp(services: Services): FastifyInstance {
       });
     },
   );
+
+  if (services.config.listenerProfile === 'shared') {
+    app.addHook('onReady', async () => {
+      services.shared?.webhooks.start();
+    });
+    app.addHook('onClose', async () => {
+      await services.shared?.webhooks.stop();
+    });
+    registerSharedRoutes(app, services);
+    app.setNotFoundHandler((request, reply) =>
+      reply.status(404).send({
+        code: 'NOT_FOUND',
+        message: 'route not found',
+        correlationId: request.correlationId,
+      }),
+    );
+    return app;
+  }
 
   app.register(
     async (v1) => {

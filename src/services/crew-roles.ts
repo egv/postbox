@@ -1,3 +1,4 @@
+import { assertLegacyAccess } from './shared-access';
 import { PostboxError } from '../domain/errors';
 import { BUILTIN_ROLE_KEYS, type RoleDefinition, type RoleKind } from '../domain/types';
 import type { Store } from '../store/store';
@@ -39,6 +40,7 @@ export class CrewRolesService {
    * rows (the merged/effective view is {@link resolveForProject}).
    */
   list(tenantId: string, projectPath = ''): RoleDefinition[] {
+    assertLegacyAccess(this.store, tenantId);
     this.ensureSeeded(tenantId);
     return this.store.listRoleDefinitions(tenantId, projectPath);
   }
@@ -50,6 +52,7 @@ export class CrewRolesService {
    * repo with no overrides behaves exactly as today.
    */
   resolveForProject(tenantId: string, projectPath = ''): RoleDefinition[] {
+    assertLegacyAccess(this.store, tenantId);
     this.ensureSeeded(tenantId);
     const global = this.store.listRoleDefinitions(tenantId);
     if (!projectPath) return global;
@@ -63,6 +66,7 @@ export class CrewRolesService {
 
   /** A single role definition at a scope; throws NOT_FOUND if the key is unknown. */
   get(tenantId: string, key: string, projectPath = ''): RoleDefinition {
+    assertLegacyAccess(this.store, tenantId);
     this.ensureSeeded(tenantId);
     const def = this.store.getRoleDefinition(tenantId, key, projectPath);
     if (!def) throw new PostboxError('NOT_FOUND', `unknown role: ${key}`);
@@ -75,6 +79,7 @@ export class CrewRolesService {
    * a built-in's kind, and requires custom roles to be worker- or reviewer-kind.
    */
   upsert(tenantId: string, def: RoleDefinition, projectPath = ''): RoleDefinition {
+    assertLegacyAccess(this.store, tenantId);
     this.ensureSeeded(tenantId);
     safeToken(def.key, 'key');
     // An empty model means "use the run/default model" — normalize to null.
@@ -110,6 +115,7 @@ export class CrewRolesService {
    * override must exist.
    */
   delete(tenantId: string, key: string, projectPath = ''): void {
+    assertLegacyAccess(this.store, tenantId);
     if (!projectPath) {
       if (BUILTIN_ROLE_KEYS[key] !== undefined) {
         throw new PostboxError('FORBIDDEN', `built-in role cannot be deleted: ${key}`);

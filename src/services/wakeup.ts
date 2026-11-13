@@ -13,7 +13,8 @@ export class WakeupRegistry {
   }
 
   /** Resolve when the actor is signalled or after timeoutMs, whichever first. */
-  wait(actorId: string, timeoutMs: number): Promise<void> {
+  wait(actorId: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.resolve();
     return new Promise((resolve) => {
       let settled = false;
       const done = (): void => {
@@ -21,6 +22,8 @@ export class WakeupRegistry {
         settled = true;
         clearTimeout(timer);
         this.waiters.get(actorId)?.delete(done);
+        if (this.waiters.get(actorId)?.size === 0) this.waiters.delete(actorId);
+        signal?.removeEventListener('abort', done);
         resolve();
       };
       const timer = setTimeout(done, timeoutMs);
@@ -31,6 +34,7 @@ export class WakeupRegistry {
         this.waiters.set(actorId, set);
       }
       set.add(done);
+      signal?.addEventListener('abort', done, { once: true });
     });
   }
 }

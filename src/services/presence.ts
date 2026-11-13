@@ -1,3 +1,4 @@
+import { assertLegacyAccess } from './shared-access';
 import type { Clock } from '../domain/clock';
 import type { Caller, Presence } from '../domain/types';
 import type { Store } from '../store/store';
@@ -18,6 +19,7 @@ export class PresenceService {
   ) {}
 
   heartbeat(caller: Caller, currentActivity?: string): void {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId);
     const now = this.clock.now().toISOString();
     const presence: Presence = {
       actorId: caller.actorId,
@@ -32,6 +34,7 @@ export class PresenceService {
 
   /** List peers currently online (liveness computed against the clock). */
   list(tenantId: string): PresenceView[] {
+    assertLegacyAccess(this.store, tenantId);
     const nowMs = this.clock.now().getTime();
     return this.store
       .listPresence(tenantId)

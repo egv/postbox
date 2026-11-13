@@ -1,3 +1,12 @@
+import type {
+  SharedWebhookRecord,
+  SharedReconcileLease,
+  SharedScopeRecord,
+  SharedGrantRecord,
+  SharedSessionRecord,
+  SharedRequestRecord,
+  SharedRunRecord,
+} from '../../domain/shared';
 import { TransactionEffects } from '../transaction-effects';
 import Database from 'better-sqlite3';
 import type { Database as DB } from 'better-sqlite3';
@@ -455,6 +464,178 @@ export class SqliteStore implements Store {
     }
   }
 
+  isSharedResourceId(id: string): boolean {
+    if (id.startsWith('shared:')) return true;
+    const tables = ['actor', 'crew_run', 'crew_member', 'task', 'message', 'reservation'];
+    const sql =
+      tables
+        .map(
+          (table) => `SELECT 1 FROM ${table} WHERE id = ? AND substr(tenant_id, 1, 7) = 'shared:'`,
+        )
+        .join(' UNION ALL ') + ' LIMIT 1';
+    return this.db.prepare(sql).get(...tables.map(() => id)) !== undefined;
+  }
+  getSharedScope(tenantId: string, scopeId: string): SharedScopeRecord | undefined {
+    const row = this.db
+      .prepare('SELECT payload FROM shared_scope WHERE tenant_id = ? AND scope_id = ?')
+      .get(tenantId, scopeId) as { payload: string } | undefined;
+    return row ? (JSON.parse(row.payload) as SharedScopeRecord) : undefined;
+  }
+  listSharedScopes(tenantId: string): SharedScopeRecord[] {
+    const rows = this.db
+      .prepare('SELECT payload FROM shared_scope WHERE tenant_id = ?')
+      .all(tenantId) as Array<{ payload: string }>;
+    return rows.map((r) => JSON.parse(r.payload) as SharedScopeRecord);
+  }
+  getSharedReconcileLease(
+    tenantId: string,
+    integrationId: string,
+  ): SharedReconcileLease | undefined {
+    const row = this.db
+      .prepare(
+        'SELECT payload FROM shared_reconcile_lease WHERE tenant_id = ? AND integration_id = ?',
+      )
+      .get(tenantId, integrationId) as { payload: string } | undefined;
+    return row ? (JSON.parse(row.payload) as SharedReconcileLease) : undefined;
+  }
+  putSharedReconcileLease(record: SharedReconcileLease): void {
+    assertCrewMutationAllowed();
+    this.db
+      .prepare(
+        'INSERT INTO shared_reconcile_lease (tenant_id, integration_id, payload) VALUES (?, ?, ?) ON CONFLICT (tenant_id, integration_id) DO UPDATE SET payload = excluded.payload',
+      )
+      .run(record.tenantId, record.integrationId, JSON.stringify(record));
+  }
+  getSharedWebhook(
+    tenantId: string,
+    integrationId: string,
+    deliveryId: string,
+  ): SharedWebhookRecord | undefined {
+    const row = this.db
+      .prepare(
+        'SELECT payload FROM shared_webhook WHERE tenant_id = ? AND integration_id = ? AND delivery_id = ?',
+      )
+      .get(tenantId, integrationId, deliveryId) as { payload: string } | undefined;
+    return row ? (JSON.parse(row.payload) as SharedWebhookRecord) : undefined;
+  }
+  putSharedWebhook(record: SharedWebhookRecord): void {
+    assertCrewMutationAllowed();
+    this.db
+      .prepare(
+        'INSERT INTO shared_webhook (tenant_id, integration_id, delivery_id, payload) VALUES (?, ?, ?, ?) ON CONFLICT (tenant_id, integration_id, delivery_id) DO UPDATE SET payload = excluded.payload',
+      )
+      .run(record.tenantId, record.integrationId, record.deliveryId, JSON.stringify(record));
+  }
+  listSharedWebhooks(tenantId: string, integrationId: string): SharedWebhookRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT payload FROM shared_webhook WHERE tenant_id = ? AND integration_id = ? AND json_extract(payload, '$.state') = 'queued' ORDER BY rowid LIMIT 100",
+      )
+      .all(tenantId, integrationId) as Array<{ payload: string }>;
+    return rows.map((r) => JSON.parse(r.payload) as SharedWebhookRecord);
+  }
+  putSharedScope(record: SharedScopeRecord): void {
+    assertCrewMutationAllowed();
+    this.db
+      .prepare(
+        'INSERT INTO shared_scope (tenant_id, scope_id, payload) VALUES (?, ?, ?) ON CONFLICT (tenant_id, scope_id) DO UPDATE SET payload = excluded.payload',
+      )
+      .run(record.tenantId, record.scopeId, JSON.stringify(record));
+  }
+  getSharedGrant(tenantId: string, scopeId: string, poolId: string): SharedGrantRecord | undefined {
+    const row = this.db
+      .prepare(
+        'SELECT payload FROM shared_grant WHERE tenant_id = ? AND scope_id = ? AND pool_id = ?',
+      )
+      .get(tenantId, scopeId, poolId) as { payload: string } | undefined;
+    return row ? (JSON.parse(row.payload) as SharedGrantRecord) : undefined;
+  }
+  putSharedGrant(record: SharedGrantRecord): void {
+    assertCrewMutationAllowed();
+    this.db
+      .prepare(
+        'INSERT INTO shared_grant (tenant_id, scope_id, pool_id, payload) VALUES (?, ?, ?, ?) ON CONFLICT (tenant_id, scope_id, pool_id) DO UPDATE SET payload = excluded.payload',
+      )
+      .run(record.tenantId, record.scopeId, record.poolId, JSON.stringify(record));
+  }
+  getSharedSession(tenantId: string, sessionId: string): SharedSessionRecord | undefined {
+    const row = this.db
+      .prepare('SELECT payload FROM shared_session WHERE tenant_id = ? AND session_id = ?')
+      .get(tenantId, sessionId) as { payload: string } | undefined;
+    return row ? (JSON.parse(row.payload) as SharedSessionRecord) : undefined;
+  }
+  putSharedSession(record: SharedSessionRecord): void {
+    assertCrewMutationAllowed();
+    this.db
+      .prepare(
+        'INSERT INTO shared_session (tenant_id, session_id, payload) VALUES (?, ?, ?) ON CONFLICT (tenant_id, session_id) DO UPDATE SET payload = excluded.payload',
+      )
+      .run(record.tenantId, record.sessionId, JSON.stringify(record));
+  }
+  getSharedRequest(
+    tenantId: string,
+    credentialId: string,
+    operation: string,
+    requestId: string,
+  ): SharedRequestRecord | undefined {
+    const row = this.db
+      .prepare(
+        'SELECT payload FROM shared_request WHERE tenant_id = ? AND credential_id = ? AND operation = ? AND request_id = ?',
+      )
+      .get(tenantId, credentialId, operation, requestId) as { payload: string } | undefined;
+    return row ? (JSON.parse(row.payload) as SharedRequestRecord) : undefined;
+  }
+  putSharedRequest(record: SharedRequestRecord): void {
+    assertCrewMutationAllowed();
+    this.db
+      .prepare(
+        'INSERT INTO shared_request (tenant_id, credential_id, operation, request_id, payload) VALUES (?, ?, ?, ?, ?) ON CONFLICT (tenant_id, credential_id, operation, request_id) DO UPDATE SET payload = excluded.payload',
+      )
+      .run(
+        record.tenantId,
+        record.credentialId,
+        record.operation,
+        record.requestId,
+        JSON.stringify(record),
+      );
+  }
+  listSharedRuns(tenantId: string): SharedRunRecord[] {
+    const rows = this.db
+      .prepare('SELECT payload FROM shared_run WHERE tenant_id = ?')
+      .all(tenantId) as Array<{ payload: string }>;
+    return rows.map((row) => JSON.parse(row.payload) as SharedRunRecord);
+  }
+  getSharedRun(tenantId: string, runId: string): SharedRunRecord | undefined {
+    const row = this.db
+      .prepare('SELECT payload FROM shared_run WHERE tenant_id = ? AND run_id = ?')
+      .get(tenantId, runId) as { payload: string } | undefined;
+    return row ? (JSON.parse(row.payload) as SharedRunRecord) : undefined;
+  }
+  putSharedRun(record: SharedRunRecord): void {
+    assertCrewMutationAllowed();
+    this.db
+      .prepare(
+        'INSERT INTO shared_run (tenant_id, run_id, payload) VALUES (?, ?, ?) ON CONFLICT (tenant_id, run_id) DO UPDATE SET payload = excluded.payload',
+      )
+      .run(record.tenantId, record.runId, JSON.stringify(record));
+  }
+  listSharedGrants(tenantId: string, scopeId: string): SharedGrantRecord[] {
+    const rows = this.db
+      .prepare('SELECT payload FROM shared_grant WHERE tenant_id = ?')
+      .all(tenantId) as Array<{ payload: string }>;
+    return rows
+      .map((row) => JSON.parse(row.payload) as SharedGrantRecord)
+      .filter((row) => row.scopeId === scopeId);
+  }
+  listSharedSessions(tenantId: string, scopeId?: string): SharedSessionRecord[] {
+    const rows = this.db
+      .prepare('SELECT payload FROM shared_session WHERE tenant_id = ?')
+      .all(tenantId) as Array<{ payload: string }>;
+    return rows
+      .map((row) => JSON.parse(row.payload) as SharedSessionRecord)
+      .filter((row) => scopeId === undefined || row.scopeId === scopeId);
+  }
+
   getTenant(id: string): Tenant | undefined {
     const r = this.db.prepare('SELECT * FROM tenant WHERE id = ?').get(id) as
       { id: string; name: string; created_at: string } | undefined;
@@ -644,7 +825,9 @@ export class SqliteStore implements Store {
   ageOutDeliveriesBefore(cutoffIso: string): number {
     assertCrewMutationAllowed();
     const info = this.db
-      .prepare("UPDATE delivery SET state = 'aged_out' WHERE state = 'pending' AND created_at < ?")
+      .prepare(
+        "UPDATE delivery SET state = 'aged_out' WHERE state = 'pending' AND created_at < ? AND substr(tenant_id, 1, 7) <> 'shared:'",
+      )
       .run(cutoffIso);
     return info.changes;
   }

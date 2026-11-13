@@ -1,0 +1,616 @@
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { Value } from '@sinclair/typebox/value';
+import { sharedDefinition } from '../contracts/shared';
+import type { Clock } from '../domain/clock';
+import { PostboxError } from '../domain/errors';
+import type {
+  SharedConfiguration,
+  SharedScopeRecord,
+  SharedCredential,
+  SharedAdmitInput,
+  SharedReconcileLease,
+} from '../domain/shared';
+import type { Store } from '../store/store';
+import { newId } from '../domain/ids';
+import { GitHubFailure, GitHubIssueUnavailable } from '../adapters/github';
+import { readAutomationCredential } from '../config/shared-file';
+import { canonicalCrewPayload } from '../store/store';
+import { logger } from '../obs/logger';
+
+/** Private automatic admission outcomes; ordinary manual admission keeps its public errors. */
+export class AutomaticAdmissionConflict extends PostboxError {
+  constructor() {
+    super('CONFLICT', 'automatic parent matches multiple enabled scopes');
+  }
+}
+export class AutomaticParentIneligible extends PostboxError {
+  constructor() {
+    super('FORBIDDEN', 'eligible parent issue required');
+  }
+}
+interface DelegatedOperations {
+  observe(): void;
+  authorize(
+    bearer: string,
+    scopeId: string,
+    permission: 'watch' | 'reconcile',
+  ): { credential: SharedCredential; scope: SharedScopeRecord };
+  admit(
+    bearer: string,
+    input: SharedAdmitInput,
+    scopeRevision: number,
+    fence: () => void,
+  ): Promise<unknown>;
+  project(bearer: string, runId: string, fence: () => void): Promise<void>;
+}
+
+const idSchema = sharedDefinition('Id');
+const object = (v: unknown): Record<string, unknown> | undefined =>
+  v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
+const remoteId = (v: unknown): string | undefined => {
+  if (typeof v === 'number' && Number.isSafeInteger(v) && v > 0) return String(v);
+  if (typeof v === 'string' && /^[1-9][0-9]*$/.test(v)) return v;
+  return undefined;
+};
+/** Raw ingress only records verified hints. It never grants actor or graph authority. */
+export class SharedReconciler {
+  readonly tenantId: string;
+  private timer?: ReturnType<typeof setTimeout>;
+  private active = false;
+  private pending?: Promise<void>;
+  private readonly initialScans = new Set<string>();
+  constructor(
+    private readonly store: Store,
+    private readonly clock: Clock,
+    private readonly config: SharedConfiguration,
+    private readonly delegated: DelegatedOperations,
+  ) {
+    this.tenantId = `shared:${config.collaborationId}`;
+  }
+  async withLease<T>(integrationId: string, action: (fence: () => void) => Promise<T>): Promise<T> {
+    const holder = newId();
+    const generation = this.store.transaction(() => {
+      const old = this.store.getSharedReconcileLease(this.tenantId, integrationId);
+      const now = this.clock.now().getTime();
+      if (old && Date.parse(old.expiresAt) > now)
+        throw new PostboxError('CONFLICT', 'integration reconciliation is leased');
+      const generation = (old?.generation ?? 0) + 1;
+      this.store.putSharedReconcileLease({
+        ...old,
+        tenantId: this.tenantId,
+        integrationId,
+        holder,
+        generation,
+        expiresAt: new Date(now + 30000).toISOString(),
+        retries: old?.retries ?? 0,
+      });
+      return generation;
+    });
+    const fence = () =>
+      this.store.transaction(() => {
+        const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId);
+        const now = this.clock.now().getTime();
+        if (
+          !lease ||
+          lease.holder !== holder ||
+          lease.generation !== generation ||
+          Date.parse(lease.expiresAt) <= now
+        )
+          throw new PostboxError('STALE_REVISION', 'reconciliation leader changed');
+        lease.expiresAt = new Date(now + 30000).toISOString();
+        this.store.putSharedReconcileLease(lease);
+      });
+    try {
+      return await action(fence);
+    } finally {
+      this.store.transaction(() => {
+        const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId);
+        if (lease?.holder === holder && lease.generation === generation) {
+          lease.expiresAt = this.clock.now().toISOString();
+          this.store.putSharedReconcileLease(lease);
+        }
+      });
+    }
+  }
+  start() {
+    if (this.active) return;
+    this.initialScans.clear();
+    this.active = true;
+    const tick = () => {
+      this.pending = this.runOnce().finally(() => {
+        this.pending = undefined;
+        if (this.active) {
+          this.timer = setTimeout(tick, 1000);
+          this.timer.unref();
+        }
+      });
+    };
+    this.timer = setTimeout(tick, 0);
+    this.timer.unref();
+  }
+  async stop() {
+    this.active = false;
+    clearTimeout(this.timer);
+    await this.pending;
+  }
+  async runOnce() {
+    this.delegated.observe();
+    const credentialFile = this.config.automationCredentialFile;
+    if (!credentialFile) return;
+    const scopes = this.store.listSharedScopes(this.tenantId).filter((s) => s.enabled);
+    let budget = 16;
+    for (const integrationId of new Set(scopes.map((s) => s.integrationId))) {
+      let acquired: { holder: string; generation: number } | undefined;
+      const previous = this.store.getSharedReconcileLease(this.tenantId, integrationId);
+      if (
+        previous?.nextAttemptAt &&
+        Date.parse(previous.nextAttemptAt) > this.clock.now().getTime()
+      )
+        continue;
+      try {
+        await this.withLease(integrationId, async (leader) => {
+          const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId)!;
+          acquired = { holder: lease.holder, generation: lease.generation };
+          let bearer: string;
+          try {
+            bearer = readAutomationCredential(credentialFile);
+          } catch {
+            throw new PostboxError('UNAUTHENTICATED', 'automation credential unavailable');
+          }
+          const fence = () => {
+            if (!this.active) throw new PostboxError('STALE_REVISION', 'reconciler stopped');
+            try {
+              if (readAutomationCredential(credentialFile) !== bearer) throw new Error();
+            } catch {
+              throw new PostboxError('UNAUTHENTICATED', 'automation credential changed');
+            }
+            leader();
+          };
+          const allowed = scopes.filter((s) => s.integrationId === integrationId);
+          let complete = true;
+          let authorized = false;
+          for (const scope of allowed) {
+            let watch: ReturnType<DelegatedOperations['authorize']> | undefined;
+            let project: ReturnType<DelegatedOperations['authorize']> | undefined;
+            for (const permission of ['watch', 'reconcile'] as const) {
+              try {
+                const access = this.delegated.authorize(bearer, scope.scopeId, permission);
+                if (permission === 'watch') watch = access;
+                else project = access;
+              } catch (error) {
+                if (!(error instanceof PostboxError) || error.code !== 'FORBIDDEN') throw error;
+              }
+            }
+            if (!watch && !project) {
+              complete = false;
+              continue;
+            }
+            authorized = true;
+            const guard = (permission: 'watch' | 'reconcile', identity: SharedCredential) => () => {
+              fence();
+              const current = this.delegated.authorize(bearer, scope.scopeId, permission);
+              if (
+                current.credential.id !== identity.id ||
+                current.scope.revision !== scope.revision
+              )
+                throw new PostboxError('FORBIDDEN', 'delegated authority changed');
+            };
+            if (watch) {
+              const authorize = guard('watch', watch.credential);
+              const result = await this.discover(
+                bearer,
+                scope,
+                watch.credential,
+                authorize,
+                budget,
+              );
+              budget -= result.attempted;
+              complete = complete && result.complete;
+            } else complete = false;
+            if (project) {
+              const authorize = guard('reconcile', project.credential);
+              for (const run of this.store
+                .listSharedRuns(this.tenantId)
+                .filter((r) => r.scopeId === scope.scopeId)) {
+                authorize();
+                await this.delegated.project(bearer, run.runId, authorize);
+              }
+            }
+          }
+          if (!authorized)
+            throw new PostboxError('FORBIDDEN', 'delegated scope permissions required');
+          this.store.transaction(() => {
+            fence();
+            if (complete)
+              for (const delivery of this.store.listSharedWebhooks(this.tenantId, integrationId)) {
+                delivery.state = 'processed';
+                this.store.putSharedWebhook(delivery);
+              }
+            const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId)!;
+            const rateLimited =
+              lease.lastError === 'RATE_LIMITED' &&
+              lease.nextAttemptAt &&
+              Date.parse(lease.nextAttemptAt) > this.clock.now().getTime();
+            if (!rateLimited) {
+              const changed = !complete && lease.lastError !== 'CONFLICT';
+              lease.retries = 0;
+              lease.lastError = complete ? undefined : 'CONFLICT';
+              lease.nextAttemptAt = new Date(this.clock.now().getTime() + 1000).toISOString();
+              if (changed)
+                logger.warn(
+                  {
+                    correlationId: 'reconcile-' + integrationId,
+                    integrationId,
+                    code: lease.lastError,
+                    retryAt: lease.nextAttemptAt,
+                  },
+                  'shared automation pending configuration or incomplete discovery',
+                );
+            }
+            this.store.putSharedReconcileLease(lease);
+          });
+        });
+      } catch (error) {
+        if (error instanceof PostboxError && ['CONFLICT', 'STALE_REVISION'].includes(error.code))
+          continue;
+        this.store.transaction(() => {
+          const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId);
+          if (
+            !lease ||
+            !acquired ||
+            lease.holder !== acquired.holder ||
+            lease.generation !== acquired.generation ||
+            Date.parse(lease.expiresAt) > this.clock.now().getTime()
+          )
+            return;
+          lease.retries = Math.min(16, lease.retries + 1);
+          lease.lastError = error instanceof PostboxError ? error.code : 'EXTERNAL_UNAVAILABLE';
+          lease.nextAttemptAt =
+            error instanceof GitHubFailure && error.retryAt
+              ? error.retryAt
+              : new Date(
+                  this.clock.now().getTime() +
+                    Math.min(60000, 1000 * 2 ** Math.min(lease.retries, 6)),
+                ).toISOString();
+          this.store.putSharedReconcileLease(lease);
+          logger.warn(
+            {
+              correlationId: 'reconcile-' + integrationId,
+              integrationId,
+              code: lease.lastError,
+              retryAt: lease.nextAttemptAt,
+              generation: lease.generation,
+            },
+            'shared automation deferred',
+          );
+        });
+      }
+    }
+  }
+  private async discover(
+    bearer: string,
+    scope: SharedScopeRecord,
+    credential: SharedCredential,
+    fence: () => void,
+    budget: number,
+  ) {
+    const github = this.config.github;
+    if (!github) throw new PostboxError('UNSUPPORTED_CAPABILITY', 'GitHub integration unavailable');
+    type Progress = NonNullable<SharedReconcileLease['watch']>[string];
+    const lease = this.store.getSharedReconcileLease(this.tenantId, scope.integrationId)!;
+    const old = lease.watch?.[scope.scopeId];
+    const progress: Progress =
+      old?.scopeRevision === scope.revision &&
+      old.credentialId === credential.id &&
+      old.installationId === scope.installationId &&
+      old.repositoryId === scope.repositoryId
+        ? old
+        : {
+            scopeRevision: scope.revision,
+            credentialId: credential.id,
+            installationId: scope.installationId,
+            repositoryId: scope.repositoryId,
+            scanComplete: false,
+            pending: [],
+          };
+    const save = () =>
+      this.store.transaction(() => {
+        fence();
+        const current = this.store.getSharedReconcileLease(this.tenantId, scope.integrationId)!;
+        (current.watch ??= {})[scope.scopeId] = progress;
+        this.store.putSharedReconcileLease(current);
+      });
+    const hints = this.store
+      .listSharedWebhooks(this.tenantId, scope.integrationId)
+      .filter((d) => d.repositoryIds.includes(scope.repositoryId));
+    const mapped = (id: string) =>
+      this.store.listSharedRuns(this.tenantId).find((r) => {
+        const policy = this.store.getSharedScope(this.tenantId, r.scopeId);
+        return (
+          r.parentIssueId === id &&
+          policy?.installationId === scope.installationId &&
+          policy.repositoryId === scope.repositoryId
+        );
+      });
+    const add = (id: string, number: number) => {
+      if (mapped(id) || progress.pending.some((p) => p.input.parentIssueId === id)) return;
+      const key =
+        'watch-' +
+        createHash('sha256')
+          .update(
+            canonicalCrewPayload({
+              collaborationId: this.config.collaborationId,
+              scopeId: scope.scopeId,
+              scopeRevision: scope.revision,
+              installationId: scope.installationId,
+              repositoryId: scope.repositoryId,
+              parentIssueId: id,
+              parentIssueNumber: number,
+            }),
+          )
+          .digest('hex');
+      progress.pending.push({
+        input: {
+          contractVersion: '1.0',
+          scopeId: scope.scopeId,
+          parentIssueId: id,
+          parentIssueNumber: number,
+          requestId: key,
+          correlationId: key,
+        },
+      });
+    };
+    const scanIdentity = scope.scopeId + ':' + scope.revision + ':' + credential.id;
+    const due =
+      !progress.pending.some((candidate) => !candidate.retryAt) &&
+      (!this.initialScans.has(scanIdentity) ||
+        !progress.scanComplete ||
+        hints.length > 0 ||
+        !progress.nextScanAt ||
+        Date.parse(progress.nextScanAt) <= this.clock.now().getTime());
+    let scanError: unknown;
+    if (due) {
+      fence();
+      try {
+        await github.verifyRepository(scope);
+        fence();
+        const firstPage = progress.nextPage ?? 1;
+        const chunk = await github.scanIssues(scope, firstPage, fence);
+        fence();
+        this.initialScans.add(scanIdentity);
+        if (firstPage === 1) delete progress.configurationConflict;
+        for (const issue of chunk.issues)
+          if (
+            !issue.pullRequest &&
+            issue.state === 'open' &&
+            issue.labels.includes(scope.eligibleLabel)
+          )
+            add(issue.id, issue.number);
+        progress.scanComplete = chunk.nextPage === undefined;
+        if (chunk.nextPage === undefined) delete progress.nextPage;
+        else progress.nextPage = chunk.nextPage;
+        delete progress.lastError;
+        delete progress.nextScanAt;
+      } catch (error) {
+        progress.scanComplete = false;
+        progress.lastError = error instanceof PostboxError ? error.code : 'EXTERNAL_UNAVAILABLE';
+        scanError = error;
+      }
+      save();
+    }
+    // A signed positive hint can be independently revalidated even when a full scan is partial.
+    for (const hint of hints) if (hint.issue) add(hint.issue.id, hint.issue.number);
+    save();
+    let attempted = 0;
+    for (const candidate of [...progress.pending]) {
+      if (attempted >= budget) break;
+      fence();
+      if (candidate.retryAt && Date.parse(candidate.retryAt) > this.clock.now().getTime()) continue;
+      const uncertain = Boolean(candidate.admissionStarted || candidate.lastError);
+      if (mapped(candidate.input.parentIssueId) && !uncertain) {
+        progress.pending = progress.pending.filter((p) => p !== candidate);
+        save();
+        continue;
+      }
+      try {
+        // An unavailable listed parent is scoped separately from global App/auth failures.
+        await github.getIssue(scope, candidate.input.parentIssueNumber);
+        fence();
+        attempted++;
+        candidate.admissionStarted = true;
+        delete candidate.retryAt;
+        save();
+        await this.delegated.admit(bearer, candidate.input, scope.revision, fence);
+        fence();
+        progress.pending = progress.pending.filter((p) => p !== candidate);
+        save();
+      } catch (error) {
+        // Current authority and the leader fence still govern every diagnostic write.
+        fence();
+        candidate.lastError = error instanceof PostboxError ? error.code : 'EXTERNAL_UNAVAILABLE';
+        progress.lastError = candidate.lastError;
+        if (
+          error instanceof GitHubIssueUnavailable ||
+          error instanceof AutomaticParentIneligible ||
+          error instanceof AutomaticAdmissionConflict
+        ) {
+          // A previous unknown call can have committed. Keep its exact envelope even if the
+          // parent is now unavailable; isolate it so unrelated candidates can still progress.
+          const retained =
+            uncertain ||
+            Boolean(mapped(candidate.input.parentIssueId)) ||
+            Boolean(
+              this.store.getSharedRequest(
+                this.tenantId,
+                credential.id,
+                'admit',
+                candidate.input.requestId,
+              ),
+            );
+          if (error instanceof AutomaticAdmissionConflict)
+            progress.configurationConflict = { input: candidate.input, lastError: 'CONFLICT' };
+          else
+            progress.unavailable = {
+              input: candidate.input,
+              observedAt: this.clock.now().toISOString(),
+              lastError: error.code === 'NOT_FOUND' ? 'NOT_FOUND' : 'FORBIDDEN',
+              retained,
+            };
+          if (retained)
+            candidate.retryAt = new Date(this.clock.now().getTime() + 60000).toISOString();
+          else progress.pending = progress.pending.filter((p) => p !== candidate);
+          save();
+          continue;
+        }
+        // Unknown results, global authentication failures, rate limits and fencing errors
+        // preserve the complete envelope and retain the integration's existing backoff.
+        save();
+        throw error;
+      }
+    }
+    if (
+      progress.scanComplete &&
+      !progress.pending.some((candidate) => !candidate.retryAt) &&
+      !progress.nextScanAt
+    ) {
+      progress.nextScanAt = new Date(this.clock.now().getTime() + 60000).toISOString();
+      if (!progress.configurationConflict && !progress.unavailable) delete progress.lastError;
+      save();
+    }
+    if (
+      scanError &&
+      (!hints.some((h) => h.issue) ||
+        (scanError instanceof GitHubFailure && scanError.code === 'RATE_LIMITED'))
+    )
+      throw scanError;
+    return {
+      attempted,
+      complete:
+        progress.scanComplete && !progress.pending.length && !progress.configurationConflict,
+    };
+  }
+  ingest(
+    integrationId: string,
+    deliveryId: unknown,
+    event: unknown,
+    signature: unknown,
+    raw: Buffer,
+    correlationId?: string,
+  ) {
+    if (raw.length > 1024 * 1024) throw new PostboxError('BAD_REQUEST', 'webhook body too large');
+    const secret = this.config.webhookSecret;
+    if (!secret || secret.length === 0 || secret.length > 8192)
+      throw new PostboxError('EXTERNAL_UNAVAILABLE', 'webhook integration unavailable');
+    if (
+      typeof signature !== 'string' ||
+      !/^sha256=[a-f0-9]{64}$/.test(signature) ||
+      !timingSafeEqual(
+        Buffer.from(signature.slice(7), 'hex'),
+        createHmac('sha256', secret).update(raw).digest(),
+      )
+    )
+      throw new PostboxError('UNAUTHENTICATED', 'invalid webhook signature');
+    if (
+      !Value.Check(idSchema, integrationId) ||
+      !Value.Check(idSchema, deliveryId) ||
+      typeof event !== 'string' ||
+      ![
+        'issues',
+        'issue_comment',
+        'installation',
+        'installation_repositories',
+        'sub_issues',
+        'issue_dependencies',
+      ].includes(event)
+    )
+      throw new PostboxError('BAD_REQUEST', 'invalid webhook envelope');
+    let body: Record<string, unknown> | undefined;
+    try {
+      body = object(JSON.parse(raw.toString('utf8')));
+    } catch {
+      /* sanitized below */
+    }
+    const installationId = remoteId(object(body?.installation)?.id);
+    if (
+      !body ||
+      !installationId ||
+      typeof body.action !== 'string' ||
+      !/^[a-z_]{1,128}$/.test(body.action)
+    )
+      throw new PostboxError('BAD_REQUEST', 'invalid webhook event');
+    const scopes = this.store
+      .listSharedScopes(this.tenantId)
+      .filter((s) => s.integrationId === integrationId && s.enabled);
+    const repository = object(body.repository);
+    const repositoryId = remoteId(repository?.id);
+    if ((!event.startsWith('installation') && !repositoryId) || (repository && !repositoryId))
+      throw new PostboxError('BAD_REQUEST', 'invalid webhook repository');
+    const bound = scopes.filter(
+      (s) =>
+        s.installationId === installationId && (!repositoryId || s.repositoryId === repositoryId),
+    );
+    if (
+      !bound.length ||
+      (repository?.full_name !== undefined &&
+        !bound.some((s) => repository.full_name === `${s.owner}/${s.repository}`))
+    )
+      throw new PostboxError('FORBIDDEN', 'webhook outside configured scope');
+    const digest = createHash('sha256').update(raw).digest('hex');
+    const result = this.store.transaction<{
+      deliveryId: string;
+      state: 'queued' | 'duplicate' | 'conflict';
+    }>(() => {
+      const current = this.store
+        .listSharedScopes(this.tenantId)
+        .filter((s) => bound.some((b) => b.scopeId === s.scopeId) && s.enabled);
+      if (!current.length) throw new PostboxError('FORBIDDEN', 'webhook authority changed');
+      const previous = this.store.getSharedWebhook(
+        this.tenantId,
+        integrationId,
+        deliveryId as string,
+      );
+      if (previous) {
+        if (previous.digest !== digest || previous.event !== event) {
+          previous.conflicts = [
+            ...(previous.conflicts ?? []).slice(-31),
+            {
+              digest,
+              event,
+              receivedAt: this.clock.now().toISOString(),
+              ...(correlationId ? { correlationId } : {}),
+            },
+          ];
+          this.store.putSharedWebhook(previous);
+          return { deliveryId: deliveryId as string, state: 'conflict' };
+        }
+        return { deliveryId: deliveryId as string, state: 'duplicate' };
+      }
+      const issue = object(body.issue),
+        issueId = remoteId(issue?.id),
+        issueNumber = issue?.number;
+      this.store.putSharedWebhook({
+        tenantId: this.tenantId,
+        integrationId,
+        deliveryId: deliveryId as string,
+        digest,
+        event,
+        action: body.action as string,
+        installationId,
+        repositoryIds: [...new Set(current.map((s) => s.repositoryId))],
+        receivedAt: this.clock.now().toISOString(),
+        state: 'queued',
+        ...(issueId &&
+        typeof issueNumber === 'number' &&
+        Number.isSafeInteger(issueNumber) &&
+        issueNumber > 0
+          ? { issue: { id: issueId, number: issueNumber } }
+          : {}),
+        ...(correlationId ? { correlationId } : {}),
+      });
+      return { deliveryId: deliveryId as string, state: 'queued' };
+    });
+    if (result.state === 'conflict') throw new PostboxError('CONFLICT', 'webhook delivery changed');
+    this.start();
+    return result;
+  }
+}

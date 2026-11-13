@@ -1,4 +1,13 @@
 import type {
+  SharedWebhookRecord,
+  SharedReconcileLease,
+  SharedScopeRecord,
+  SharedGrantRecord,
+  SharedSessionRecord,
+  SharedRequestRecord,
+  SharedRunRecord,
+} from '../domain/shared';
+import type {
   Actor,
   Credential,
   CrewMember,
@@ -64,6 +73,13 @@ function snapshotRecord(record: CrewChangeRecord): CrewChangeRecord {
 
 /** In-memory Store for fast tests. Not durable. */
 export class MemoryStore implements Store {
+  private sharedReconcileLeases = new Map<string, SharedReconcileLease>();
+  private sharedWebhooks = new Map<string, SharedWebhookRecord>();
+  private sharedScopes = new Map<string, SharedScopeRecord>();
+  private sharedGrants = new Map<string, SharedGrantRecord>();
+  private sharedSessions = new Map<string, SharedSessionRecord>();
+  private sharedRequests = new Map<string, SharedRequestRecord>();
+  private sharedRuns = new Map<string, SharedRunRecord>();
   private tenants = new Map<string, Tenant>();
   private actors = new Map<string, Actor>();
   private credentials = new Map<string, Credential>();
@@ -97,6 +113,13 @@ export class MemoryStore implements Store {
     assertCrewMutationAllowed();
     assertSynchronousCrewCallback(operation);
     const snapshot = structuredClone({
+      sharedReconcileLeases: this.sharedReconcileLeases,
+      sharedWebhooks: this.sharedWebhooks,
+      sharedScopes: this.sharedScopes,
+      sharedGrants: this.sharedGrants,
+      sharedSessions: this.sharedSessions,
+      sharedRequests: this.sharedRequests,
+      sharedRuns: this.sharedRuns,
       tenants: this.tenants,
       actors: this.actors,
       credentials: this.credentials,
@@ -121,6 +144,13 @@ export class MemoryStore implements Store {
     try {
       result = runSynchronousCrewCallback(operation);
     } catch (error) {
+      this.sharedReconcileLeases = snapshot.sharedReconcileLeases;
+      this.sharedWebhooks = snapshot.sharedWebhooks;
+      this.sharedScopes = snapshot.sharedScopes;
+      this.sharedGrants = snapshot.sharedGrants;
+      this.sharedSessions = snapshot.sharedSessions;
+      this.sharedRequests = snapshot.sharedRequests;
+      this.sharedRuns = snapshot.sharedRuns;
       this.tenants = snapshot.tenants;
       this.actors = snapshot.actors;
       this.credentials = snapshot.credentials;
@@ -164,6 +194,135 @@ export class MemoryStore implements Store {
 
   private actorKey(tenantId: string, id: string): string {
     return `${tenantId} ${id}`;
+  }
+
+  isSharedResourceId(id: string): boolean {
+    if (id.startsWith('shared:')) return true;
+    return [
+      this.actors,
+      this.crewRuns,
+      this.crewMembers,
+      this.tasks,
+      this.messages,
+      this.reservations,
+    ].some((rows) =>
+      [...rows.values()].some((row) => row.id === id && row.tenantId.startsWith('shared:')),
+    );
+  }
+  getSharedScope(tenantId: string, scopeId: string): SharedScopeRecord | undefined {
+    return structuredClone(this.sharedScopes.get(JSON.stringify([tenantId, scopeId])));
+  }
+  listSharedScopes(tenantId: string): SharedScopeRecord[] {
+    return [...this.sharedScopes.values()]
+      .filter((r) => r.tenantId === tenantId)
+      .map((r) => structuredClone(r));
+  }
+  getSharedReconcileLease(
+    tenantId: string,
+    integrationId: string,
+  ): SharedReconcileLease | undefined {
+    return structuredClone(
+      this.sharedReconcileLeases.get(JSON.stringify([tenantId, integrationId])),
+    );
+  }
+  putSharedReconcileLease(record: SharedReconcileLease): void {
+    assertCrewMutationAllowed();
+    this.sharedReconcileLeases.set(
+      JSON.stringify([record.tenantId, record.integrationId]),
+      structuredClone(record),
+    );
+  }
+  getSharedWebhook(
+    tenantId: string,
+    integrationId: string,
+    deliveryId: string,
+  ): SharedWebhookRecord | undefined {
+    return structuredClone(
+      this.sharedWebhooks.get(JSON.stringify([tenantId, integrationId, deliveryId])),
+    );
+  }
+  putSharedWebhook(record: SharedWebhookRecord): void {
+    assertCrewMutationAllowed();
+    this.sharedWebhooks.set(
+      JSON.stringify([record.tenantId, record.integrationId, record.deliveryId]),
+      structuredClone(record),
+    );
+  }
+  listSharedWebhooks(tenantId: string, integrationId: string): SharedWebhookRecord[] {
+    return [...this.sharedWebhooks.values()]
+      .filter(
+        (r) => r.tenantId === tenantId && r.integrationId === integrationId && r.state === 'queued',
+      )
+      .slice(0, 100)
+      .map((r) => structuredClone(r));
+  }
+  putSharedScope(record: SharedScopeRecord): void {
+    assertCrewMutationAllowed();
+    this.sharedScopes.set(
+      JSON.stringify([record.tenantId, record.scopeId]),
+      structuredClone(record),
+    );
+  }
+  getSharedGrant(tenantId: string, scopeId: string, poolId: string): SharedGrantRecord | undefined {
+    return structuredClone(this.sharedGrants.get(JSON.stringify([tenantId, scopeId, poolId])));
+  }
+  putSharedGrant(record: SharedGrantRecord): void {
+    assertCrewMutationAllowed();
+    this.sharedGrants.set(
+      JSON.stringify([record.tenantId, record.scopeId, record.poolId]),
+      structuredClone(record),
+    );
+  }
+  getSharedSession(tenantId: string, sessionId: string): SharedSessionRecord | undefined {
+    return structuredClone(this.sharedSessions.get(JSON.stringify([tenantId, sessionId])));
+  }
+  putSharedSession(record: SharedSessionRecord): void {
+    assertCrewMutationAllowed();
+    this.sharedSessions.set(
+      JSON.stringify([record.tenantId, record.sessionId]),
+      structuredClone(record),
+    );
+  }
+  getSharedRequest(
+    tenantId: string,
+    credentialId: string,
+    operation: string,
+    requestId: string,
+  ): SharedRequestRecord | undefined {
+    return structuredClone(
+      this.sharedRequests.get(JSON.stringify([tenantId, credentialId, operation, requestId])),
+    );
+  }
+  putSharedRequest(record: SharedRequestRecord): void {
+    assertCrewMutationAllowed();
+    this.sharedRequests.set(
+      JSON.stringify([record.tenantId, record.credentialId, record.operation, record.requestId]),
+      structuredClone(record),
+    );
+  }
+  listSharedRuns(tenantId: string): SharedRunRecord[] {
+    return [...this.sharedRuns.values()]
+      .filter((record) => record.tenantId === tenantId)
+      .map((record) => structuredClone(record));
+  }
+  getSharedRun(tenantId: string, runId: string): SharedRunRecord | undefined {
+    return structuredClone(this.sharedRuns.get(JSON.stringify([tenantId, runId])));
+  }
+  putSharedRun(record: SharedRunRecord): void {
+    assertCrewMutationAllowed();
+    this.sharedRuns.set(JSON.stringify([record.tenantId, record.runId]), structuredClone(record));
+  }
+  listSharedGrants(tenantId: string, scopeId: string): SharedGrantRecord[] {
+    return [...this.sharedGrants.values()]
+      .filter((row) => row.tenantId === tenantId && row.scopeId === scopeId)
+      .map((row) => structuredClone(row));
+  }
+  listSharedSessions(tenantId: string, scopeId?: string): SharedSessionRecord[] {
+    return [...this.sharedSessions.values()]
+      .filter(
+        (row) => row.tenantId === tenantId && (scopeId === undefined || row.scopeId === scopeId),
+      )
+      .map((row) => structuredClone(row));
   }
 
   getTenant(id: string): Tenant | undefined {
@@ -281,7 +440,7 @@ export class MemoryStore implements Store {
     assertCrewMutationAllowed();
     let n = 0;
     for (const d of this.deliveries.values()) {
-      if (d.state === 'pending' && d.createdAt < cutoffIso) {
+      if (!d.tenantId.startsWith('shared:') && d.state === 'pending' && d.createdAt < cutoffIso) {
         this.deliveries.set(d.id, { ...d, state: 'aged_out' });
         n += 1;
       }

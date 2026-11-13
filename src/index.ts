@@ -17,6 +17,8 @@ import { logger } from './obs/logger';
  */
 async function main(): Promise<void> {
   const config = loadConfig();
+  if (config.listenerProfile === 'shared' && process.argv[2] === 'provision')
+    throw new Error('legacy provisioning unavailable on shared profile');
   const store = new SqliteStore(config.dbPath);
   // POSTBOX_SPAWNER=none uses a fake spawner that records crew members without
   // launching real bb agents — for demos/dev where you drive the run via the API.
@@ -39,23 +41,37 @@ async function main(): Promise<void> {
   }
 
   // Background sweepers (unref'd; do not keep the process alive on their own).
-  services.reaper.start(config.heartbeatIntervalMs);
-  services.retention.start(Math.max(config.retentionMs, 60_000));
+  if (config.listenerProfile === 'legacy') {
+    services.reaper.start(config.heartbeatIntervalMs);
+    services.retention.start(Math.max(config.retentionMs, 60_000));
+  }
 
   // Guard: unauthenticated (local) mode may only be exposed on loopback.
   if (config.authMode === 'local' && config.host !== '127.0.0.1' && config.host !== '::1') {
     throw new Error('local auth mode may only listen on loopback; set AUTH_MODE=multi to expose');
   }
   const app = buildApp(services);
-  await app.listen({ port: config.port, host: config.host });
+  const address = await app.listen({ port: config.port, host: config.host });
+  const stop = async () => {
+    services.reaper.stop();
+    services.retention.stop();
+    await app.close();
+    store.close();
+  };
+  process.once('SIGTERM', () => {
+    void stop();
+  });
+  process.once('SIGINT', () => {
+    void stop();
+  });
   logger.info(
-    { port: config.port, host: config.host, authMode: config.authMode },
+    { address, port: config.port, host: config.host, authMode: config.authMode },
     'postbox HTTP listening',
   );
 
   // Serve MCP over stdio when attached to a pipe (e.g. launched by bb/Claude),
   // bound to the actor named in POSTBOX_ACTOR (default tenant in local mode).
-  if (!process.stdin.isTTY) {
+  if (config.listenerProfile === 'legacy' && !process.stdin.isTTY) {
     const ctx = {
       tenantId: process.env.POSTBOX_TENANT ?? DEFAULT_TENANT,
       actorId: process.env.POSTBOX_ACTOR ?? null,
