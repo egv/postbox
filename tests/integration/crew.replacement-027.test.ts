@@ -12,6 +12,7 @@ import { FakeThreadResolver } from '../../src/services/thread-resolver';
 import { FakeProjectResolver } from '../../src/services/project-resolver';
 import type { PlanTaskInput } from '../../src/services/crew';
 import { FakeWaker } from '../helpers';
+import { buildRoleBrief } from '../../src/services/role-briefs';
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -100,6 +101,88 @@ function addMember(f: Awaited<ReturnType<typeof setup>>, id: string, key: string
 }
 
 describe.each(['memory', 'sqlite'])('027 worker replacement (%s)', (backend) => {
+  it('does not reserve a frozen custom worker after the global role loses claim authority', async () => {
+    const f = await setup(backend, {
+      roles: [role('docs')],
+      tasks: [
+        { id: 'a-docs', description: 'docs', role: 'docs' },
+        { id: 'z-valid', description: 'valid' },
+      ],
+    });
+    for (const m of f.workers()) f.store.updateCrewMember({ ...m, state: 'finished' });
+    const frozen = f.store.getCrewRun('default', f.run.id)!.config.roles;
+    f.services.crewRoles.upsert('default', role('docs', 'reviewer'));
+    const operatorRole = f.store.getRoleDefinition('default', 'docs');
+    const actors = f.store.listActors('default').length;
+    f.services.crew.handleActorDead(f.member('reviewer').id, 'default');
+    await flush();
+    expect(f.members('docs').filter(live)).toHaveLength(0);
+    expect(f.members('worker').filter(live)).toHaveLength(1);
+    expect(f.store.listActors('default')).toHaveLength(actors + 1);
+    expect(f.services.crew.claimTask(caller(f.member('worker').id), f.run.id)!.id).toBe(
+      `${f.run.id}:z-valid`,
+    );
+    expect(f.store.getCrewRun('default', f.run.id)!.config.roles).toEqual(frozen);
+    expect(f.store.getRoleDefinition('default', 'docs')).toEqual(operatorRole);
+  });
+
+  it.each([
+    { key: 'docs', prompt: '' },
+    { key: 'docs', prompt: ' \n\t' },
+    { key: 'worker', prompt: '' },
+    { key: 'worker', prompt: '  \n' },
+  ])(
+    'gives blank $key prompt a meaningful rendered worker brief without changing config',
+    async ({ key, prompt }) => {
+      const f = await setup(backend, {
+        roles: [{ ...role(key), prompt }],
+        tasks: [{ id: 'work', description: 'work', ...(key === 'worker' ? {} : { role: key }) }],
+      });
+      const request = f.spawner.requests.find((r) => r.role === key)!;
+      const rendered = buildRoleBrief({
+        prompt: request.promptTemplate,
+        crewRunId: request.crewRunId,
+        workingContextPath: request.workingContext.repoPath,
+        brief: request.brief,
+      });
+      for (const required of [
+        f.run.id,
+        f.dir,
+        f.run.brief,
+        'crew_claim_task',
+        'crew_report_outcome',
+        'crew_reserve',
+        'crew_heartbeat',
+      ])
+        expect(rendered).toContain(required);
+      expect(f.store.getRoleDefinition('default', key)!.prompt).toBe(prompt);
+      expect(
+        f.store.getCrewRun('default', f.run.id)!.config.roles!.find((r) => r.key === key)!.prompt,
+      ).toBe(prompt);
+      expect(f.services.crew.claimTask(caller(f.member(key).id), f.run.id)!.id).toBe(
+        `${f.run.id}:work`,
+      );
+    },
+  );
+
+  it('preserves an explicit nonblank template byte for byte', async () => {
+    const prompt = 'Specific work in {crewRunId}: {brief}';
+    const f = await setup(backend, {
+      roles: [{ ...role('docs'), prompt }],
+      tasks: [{ id: 'work', description: 'work', role: 'docs' }],
+    });
+    const request = f.spawner.requests.find((r) => r.role === 'docs')!;
+    expect(request.promptTemplate).toBe(prompt);
+    expect(
+      buildRoleBrief({
+        prompt: request.promptTemplate,
+        crewRunId: request.crewRunId,
+        workingContextPath: request.workingContext.repoPath,
+        brief: request.brief,
+      }),
+    ).toBe(`Specific work in ${f.run.id}: ${f.run.brief}`);
+  });
+
   it('replaces a reaped worker while another worker stays claimed, preserving attempts, accepted work and source', async () => {
     const f = await setup(backend),
       [busy, dying] = f.workers();
@@ -267,7 +350,7 @@ describe.each(['memory', 'sqlite'])('027 worker replacement (%s)', (backend) => 
     expect(f.services.crew.claimTask(caller(f.member('worker').id), f.run.id)).not.toBeNull();
   });
 
-  it.each(['unknown', 'reviewer', 'malformed', 'lookup-failure'])(
+  it.each(['unknown', 'reviewer', 'malformed', 'numeric-prompt', 'null-prompt', 'lookup-failure'])(
     'skips %s legacy demand without orphaning an actor or blocking valid work',
     async (mode) => {
       const f = await setup(backend, {
@@ -283,7 +366,15 @@ describe.each(['memory', 'sqlite'])('027 worker replacement (%s)', (backend) => 
       const get = f.services.crewRoles.get.bind(f.services.crewRoles);
       vi.spyOn(f.services.crewRoles, 'get').mockImplementation((tenant, key) => {
         if (key !== 'legacy-role') return get(tenant, key);
-        if (mode === 'malformed') return { ...role(key), prompt: undefined as unknown as string };
+        if (['malformed', 'numeric-prompt', 'null-prompt'].includes(mode))
+          return {
+            ...role(key),
+            prompt: (mode === 'numeric-prompt'
+              ? 5
+              : mode === 'null-prompt'
+                ? null
+                : undefined) as unknown as string,
+          };
         throw new Error(
           mode === 'lookup-failure' ? 'synthetic role lookup failure' : 'unknown role',
         );

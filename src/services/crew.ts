@@ -49,6 +49,7 @@ import type { RoleDefinition } from '../domain/types';
 import type { Spawner, SpawnResult } from './spawner';
 import { type ProjectResolver, BbCliProjectResolver } from './project-resolver';
 import type { Waker } from './waker';
+import { BUILTIN_ROLE_PRESETS } from './role-presets';
 
 export interface StartCrewInput {
   brief: string;
@@ -596,12 +597,18 @@ export class CrewService {
             if (
               definition.key !== roleKey ||
               definition.kind !== 'worker' ||
-              typeof definition.prompt !== 'string'
+              typeof definition.prompt !== 'string' ||
+              this.slotForRoleKey(current.tenantId, roleKey) !== 'worker'
             )
               throw new PostboxError('INVALID_BODY', 'ready task has no usable worker role');
+            const prompt = definition.prompt.trim()
+              ? definition.prompt
+              : BUILTIN_ROLE_PRESETS.find((r) => r.key === 'worker')?.prompt;
+            if (!prompt?.trim())
+              throw new PostboxError('INVALID_BODY', 'worker fallback prompt is unavailable');
             // Capture the definition BEFORE reserving; worker spawn never repeats
             // a fallible role lookup after actor/member creation.
-            const captured = structuredClone(definition);
+            const captured = structuredClone({ ...definition, prompt });
             return {
               run: current,
               member: this.reserveMember(current, roleKey),
