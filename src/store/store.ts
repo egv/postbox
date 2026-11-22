@@ -97,6 +97,8 @@ export interface Store {
   updateCrewRun(run: CrewRun): void;
   /** List a tenant's crew runs, newest-first (feature 002 read). */
   listCrewRuns(tenantId: string): CrewRun[];
+  /** Internal maintenance only; never expose cross-tenant results to a caller. */
+  listExecutingCrewRuns(): CrewRun[];
 
   // Crew members (member id === its actor id)
   insertCrewMember(member: CrewMember): void;

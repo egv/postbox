@@ -51,6 +51,30 @@ try {
   const task = fake.services.crew.claimTask({ ...op, actorId: worker.id }, run.id)!;
   await fake.services.crew.reportOutcome({ ...op, actorId: worker.id }, run.id, task.id, 'failed');
   await plugin(external.bb);
+  // 028: the actual packaged native tool carries a cap finding through correction.
+  const recoveryRun = await fake.services.crew.start(op, {
+    brief: 'Synthetic bounded review recovery', workingContext: { repoPath: directory },
+    config: { workerConcurrency: 1, reviewIterationCap: 1 },
+  });
+  const recoveryMember = (role: string) => fake.services.store.listCrewMembers(recoveryRun.id)
+    .find(value => value.role === role && ['active', 'spawning'].includes(value.state))!;
+  const recoveryCaller = (role: string) => ({ ...op, actorId: recoveryMember(role).id });
+  await fake.services.crew.submitPlan(recoveryCaller('planner'), recoveryRun.id, [{ id: 'fix', description: 'Correct reviewed defect' }]);
+  const rejectedTask = fake.services.crew.claimTask(recoveryCaller('worker'), recoveryRun.id)!;
+  await fake.services.crew.reportOutcome(recoveryCaller('worker'), recoveryRun.id, rejectedTask.id, 'completed', undefined, undefined, 0);
+  await fake.services.crew.submitReview(recoveryCaller('reviewer'), recoveryRun.id, rejectedTask.id, 'NEEDS_WORK', 'Preserve existing registration before timezone lookup', 0);
+  const pendingReview = fake.services.crew.getRunDetail(op, recoveryRun.id).reviewRecoveries[0]!;
+  const recovered = await external.harness.behavior.callAgentTool('crew_recover_review', {
+    taskId: rejectedTask.id, reviewId: pendingReview.reviewId, key: 'packaged-review-recovery', action: 'retry',
+    expectedRevision: fake.services.store.getCrewRevision('default', recoveryRun.id), guidance: 'Correct ordering and prove exact registration replay',
+  }, { threadId: recoveryMember('planner').bbThreadId! });
+  assert.equal(typeof recovered, 'string');
+  const corrected = fake.services.crew.claimTask(recoveryCaller('worker'), recoveryRun.id)!;
+  assert.equal(corrected.reviewFeedback?.id, pendingReview.reviewId);
+  assert.equal(corrected.attempt, 2);
+  await fake.services.crew.reportOutcome(recoveryCaller('worker'), recoveryRun.id, corrected.id, 'completed', undefined, undefined, corrected.attempt);
+  await fake.services.crew.submitReview(recoveryCaller('reviewer'), recoveryRun.id, corrected.id, 'SHIP', 'Regression passed', corrected.attempt);
+  assert.equal(fake.services.store.getCrewRun('default', recoveryRun.id)!.state, 'done');
   const retry = { runId: run.id, taskId: task.id, guidance: ' Preserve accepted scope ', key: 'packaged-retry', expectedRevision: fake.services.store.getCrewRevision('default', run.id) };
   const first = await external.harness.behavior.callRpc('retryTask', retry);
   assert.ok(first && typeof first === 'object' && 'ok' in first && 'data' in first);

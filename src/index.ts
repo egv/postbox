@@ -47,7 +47,28 @@ async function main(): Promise<void> {
     throw new Error('local auth mode may only listen on loopback; set AUTH_MODE=multi to expose');
   }
   const app = buildApp(services);
+  app.addHook('onClose', async () => {
+    services.reaper.stop();
+    services.retention.stop();
+    await services.crew.stopReviewRecoveryLoop();
+  });
   await app.listen({ port: config.port, host: config.host });
+  services.crew.startReviewRecoveryLoop(config.heartbeatIntervalMs);
+  let closeMcp: (() => Promise<void>) | undefined;
+  let closing: Promise<void> | undefined;
+  const shutdown = () => {
+    closing ??= (async () => {
+      await closeMcp?.();
+      await app.close();
+      store.close();
+    })();
+    void closing.catch((err) => {
+      logger.error({ err }, 'postbox shutdown failed');
+      process.exitCode = 1;
+    });
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
   logger.info(
     { port: config.port, host: config.host, authMode: config.authMode },
     'postbox HTTP listening',
@@ -61,6 +82,7 @@ async function main(): Promise<void> {
       actorId: process.env.POSTBOX_ACTOR ?? null,
     };
     const mcp = createMcpServer(services, ctx);
+    closeMcp = () => mcp.close();
     await mcp.connect(new StdioServerTransport());
     logger.info('postbox MCP (stdio) connected');
   }

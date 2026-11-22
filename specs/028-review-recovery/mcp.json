@@ -1,0 +1,57 @@
+{
+  "name": "postbox_crew_recover_review",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "crewRunId": {
+        "type": "string",
+        "minLength": 1
+      },
+      "taskId": {
+        "type": "string",
+        "minLength": 1
+      },
+      "key": {
+        "minLength": 1,
+        "pattern": ".*\\S.*",
+        "type": "string"
+      },
+      "expectedRevision": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "reviewId": {
+        "minLength": 1,
+        "pattern": ".*\\S.*",
+        "type": "string"
+      },
+      "action": {
+        "anyOf": [
+          {
+            "const": "retry",
+            "type": "string"
+          },
+          {
+            "const": "escalate",
+            "type": "string"
+          }
+        ]
+      },
+      "guidance": {
+        "minLength": 1,
+        "pattern": ".*\\S.*",
+        "type": "string"
+      }
+    },
+    "required": [
+      "crewRunId",
+      "taskId",
+      "key",
+      "expectedRevision",
+      "reviewId",
+      "action",
+      "guidance"
+    ],
+    "additionalProperties": false
+  }
+}

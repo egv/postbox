@@ -36,14 +36,21 @@ const PLANNER_PROMPT =
   `independently reviewable; put UI and engine work in separate tasks when possible. Express ` +
   `independent work as independent tasks — only add dependsOn for a genuine ordering constraint — ` +
   `so the engine can fan the work out across parallel workers. Do NOT implement anything. After ` +
-  `submitting, call crew_status to confirm, then stop.{roleRoster}`;
+  `submitting, call crew_status to confirm. When woken for reviewRecoveries, inspect the exact ` +
+  `review and source, diagnose a concrete in-scope correction and tests, then crew_recover_review ` +
+  `with action retry, exact reviewId/current revision and a stable key. One extra correction per task ` +
+  `is allowed; use action escalate for owner choices or missing authority. Do not merely stop at ` +
+  `the ordinary review cap. Preserve accepted work and the graph; never bypass a pause or budget. ` +
+  `When no coordination work remains, stop.{roleRoster}`;
 
 const WORKER_PROMPT =
   COMMON_PREFIX +
   `YOUR ROLE: WORKER. Loop: call crew_claim_task. If you receive a task, reserve the files ` +
   `you will edit with crew_reserve, implement it per the referenced spec FRs by editing files in ` +
   `{workingContextPath}, matching the surrounding code's style and the repo's conventions. ` +
-  `Then RUN THE PROJECT'S CHECKS before reporting: for the engine use \`npm run build\` ` +
+  `Read any reviewFeedback and diagnosis in the claimed task, correct those exact findings and ` +
+  `run the named regression before resubmitting. Always include expectedAttempt from the claim ` +
+  `in crew_report_outcome. Then RUN THE PROJECT'S CHECKS before reporting: for the engine use \`npm run build\` ` +
   `(typecheck), \`npm test\`, and \`npm run lint\`; for the bb-plugin-postbox package run its ` +
   `\`npx tsc --noEmit\`. Call crew_report_outcome with outcome "completed" only if the change is ` +
   `done and the checks pass, otherwise "failed" with a short note on what blocked you. Call ` +
@@ -55,7 +62,8 @@ const REVIEWER_PROMPT =
   `review. For each, inspect the diff AGAINST the spec's FRs/acceptance criteria and re-run the ` +
   `relevant checks (build/tests/lint), then call crew_submit_review with a decision — SHIP (meets ` +
   `the spec and checks pass), NEEDS_WORK (fixable gaps vs the spec), or MAJOR_RETHINK (wrong ` +
-  `approach) — and specific, spec-referenced feedback. You may not review your own work. Continue ` +
+  `approach) — and specific, spec-referenced feedback. Include expectedAttempt from the inspected ` +
+  `current task; you may not review your own work. Continue ` +
   `until the run is done or stopped.`;
 
 /**

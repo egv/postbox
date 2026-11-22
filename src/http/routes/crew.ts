@@ -6,6 +6,8 @@ import type { FastifyInstance } from 'fastify';
 import {
   GuidanceSchema,
   RetryTaskSchema,
+  ReviewRecoverySchema,
+  type ReviewRecoveryInput,
   type RetryTaskInput,
   TerritoryUpdateSchema,
   type TerritoryUpdateInput,
@@ -265,10 +267,27 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
       void reply.status(204).send();
       return;
     }
-    void reply
-      .status(200)
-      .send({ id: task.id, description: task.description, attempt: task.attempt });
+    void reply.status(200).send({
+      id: task.id,
+      description: task.description,
+      attempt: task.attempt,
+      ...(task.reviewFeedback ? { reviewFeedback: task.reviewFeedback } : {}),
+    });
   });
+
+  app.post<{ Params: { id: string; taskId: string }; Body: ReviewRecoveryInput }>(
+    '/crew/runs/:id/tasks/:taskId/recover-review',
+    { schema: { body: ReviewRecoverySchema }, preValidation: strictBody(ReviewRecoverySchema) },
+    async (request, reply) =>
+      reply.send(
+        await services.crew.recoverReview(
+          requireCaller(resolveAuth(services, request)),
+          request.params.id,
+          request.params.taskId,
+          request.body,
+        ),
+      ),
+  );
 
   app.post<{ Params: { id: string; taskId: string }; Body: RetryTaskInput }>(
     '/crew/runs/:id/tasks/:taskId/retry',

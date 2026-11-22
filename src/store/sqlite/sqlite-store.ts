@@ -798,6 +798,12 @@ export class SqliteStore implements Store {
     return rows.map(toCrewRun);
   }
 
+  listExecutingCrewRuns(): CrewRun[] {
+    return (
+      this.db.prepare("SELECT * FROM crew_run WHERE state = 'executing'").all() as CrewRunRow[]
+    ).map(toCrewRun);
+  }
+
   insertCrewMember(m: CrewMember): void {
     assertCrewMutationAllowed();
     this.db

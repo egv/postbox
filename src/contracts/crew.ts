@@ -165,6 +165,18 @@ export const ReviewSubmissionSchema = Type.Object(
 );
 export type ReviewSubmissionInput = Static<typeof ReviewSubmissionSchema>;
 
+export const ReviewRecoverySchema = Type.Object(
+  {
+    key: NonEmpty,
+    expectedRevision: Type.Integer({ minimum: 0 }),
+    reviewId: NonEmpty,
+    action: Type.Union([Type.Literal('retry'), Type.Literal('escalate')]),
+    guidance: NonEmpty,
+  },
+  { $id: 'CrewReviewRecovery', additionalProperties: false },
+);
+export type ReviewRecoveryInput = Static<typeof ReviewRecoverySchema>;
+
 export const RetryTaskSchema = Type.Object(
   {
     guidance: Type.String({ minLength: 1 }),

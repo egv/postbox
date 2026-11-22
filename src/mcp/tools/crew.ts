@@ -5,6 +5,8 @@ import {
   PlanSubmissionSchema,
   OutcomeSchema,
   RetryTaskSchema,
+  ReviewRecoverySchema,
+  type ReviewRecoveryInput,
   ChangeRequestSchema,
   AmendmentSchema,
   DecisionSchema,
@@ -31,6 +33,14 @@ const RetryToolSchema = Type.Object(
     crewRunId: Type.String({ minLength: 1 }),
     taskId: Type.String({ minLength: 1 }),
     ...RetryTaskSchema.properties,
+  },
+  { additionalProperties: false },
+);
+const ReviewRecoveryToolSchema = Type.Object(
+  {
+    crewRunId: Type.String({ minLength: 1 }),
+    taskId: Type.String({ minLength: 1 }),
+    ...ReviewRecoverySchema.properties,
   },
   { additionalProperties: false },
 );
@@ -211,6 +221,21 @@ export const crewTools: ToolDef[] = [
           key: args.key as string | undefined,
           expectedRevision: args.expectedRevision as number | undefined,
         },
+      );
+    },
+  },
+  {
+    name: 'postbox_crew_recover_review',
+    description: 'Live planner: diagnose a capped NEEDS_WORK review; retry once or escalate.',
+    inputSchema: ReviewRecoveryToolSchema,
+    handler: (services, ctx, args) => {
+      validateTool(ReviewRecoveryToolSchema, args);
+      const { crewRunId, taskId, ...input } = args;
+      return services.crew.recoverReview(
+        requireCaller(ctx),
+        crewRunId as string,
+        taskId as string,
+        input as ReviewRecoveryInput,
       );
     },
   },

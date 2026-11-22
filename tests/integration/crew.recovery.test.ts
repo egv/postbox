@@ -395,6 +395,9 @@ it('delivers final review feedback and guidance after recovery crosses the revie
       `correction ${attempt}`,
     );
   }
+  // 028 now offers bounded coordinator recovery. An operator can still pause
+  // and explicitly use the original recovery operation instead.
+  h.services.crew.pause(op, run.id);
   expect(h.services.crew.getRunDetail(op, run.id).run.state).toBe('paused');
   await h.services.crew.retryTask(op, run.id, taskId, 'operator guidance');
   await h.services.crew.resume(op, run.id);

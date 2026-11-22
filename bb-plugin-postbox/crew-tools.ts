@@ -143,6 +143,31 @@ export function registerCrewTools(
   });
 
   bb.agents.registerTool({
+    name: "crew_recover_review",
+    description: "PLANNER: diagnose a capped NEEDS_WORK review; grant one correction or escalate. Use reviewRecoveries and current revision from crew_status.",
+    parameters: {
+      type: "object",
+      properties: {
+        taskId: { type: "string" },
+        key: { type: "string", minLength: 1 },
+        expectedRevision: { type: "integer", minimum: 0 },
+        reviewId: { type: "string", minLength: 1 },
+        action: { type: "string", enum: ["retry", "escalate"] },
+        guidance: { type: "string", minLength: 1 },
+      },
+      required: ["taskId", "key", "expectedRevision", "reviewId", "action", "guidance"],
+      additionalProperties: false,
+    },
+    execute: (params: unknown, ctx: { threadId: string }) =>
+      withMember(ctx.threadId, async (m) => {
+        const { taskId, ...body } = params as { taskId: string; key: string; expectedRevision: number; reviewId: string; action: string; guidance: string };
+        if (!validId(taskId)) return err("invalid taskId");
+        const r = await call(`/crew/runs/${encodeURIComponent(m.crewRunId)}/tasks/${encodeURIComponent(taskId)}/recover-review`, { method: "POST", actorId: m.id, body });
+        return r.status >= 400 ? err(ok(r.data)) : ok(r.data);
+      }),
+  });
+
+  bb.agents.registerTool({
     name: "crew_report_outcome",
     description: "WORKER: report a claimed task as completed or failed; include expectedAttempt from the claim and a structured blocker for a dependency, decision, or execution failure.",
     parameters: {

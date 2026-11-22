@@ -236,7 +236,15 @@ export interface CrewMember {
 export interface CrewChangeRecord {
   tenantId: string;
   crewRunId: string;
-  kind: 'blocker' | 'request' | 'decision' | 'amendment' | 'retry';
+  kind:
+    | 'blocker'
+    | 'request'
+    | 'decision'
+    | 'amendment'
+    | 'retry'
+    | 'review_recovery'
+    | 'review_recovery_resolution'
+    | 'review_recovery_dispatch';
   key: string;
   payload: Record<string, unknown>;
   result: Record<string, unknown>;

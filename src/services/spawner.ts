@@ -31,6 +31,16 @@ export interface SpawnResult {
   bbThreadId: string | null;
 }
 
+/** A rejected launch is ambiguous unless the adapter proves no child was started. */
+export class SpawnFailure extends PostboxError {
+  constructor(
+    readonly dispatch: 'not_started' | 'unknown',
+    message: string,
+  ) {
+    super('INTERNAL', message);
+  }
+}
+
 /** Launches a crew member as a real bb agent. The interface isolates the launch
  *  mechanism so it can evolve without touching orchestration logic (research D8). */
 export interface Spawner {
@@ -62,6 +72,16 @@ export class BbCliSpawner implements Spawner {
   }
 
   spawn(request: SpawnRequest): Promise<SpawnResult> {
+    try {
+      return this.launch(request);
+    } catch (err) {
+      return Promise.reject(
+        new SpawnFailure('not_started', err instanceof Error ? err.message : String(err)),
+      );
+    }
+  }
+
+  private launch(request: SpawnRequest): Promise<SpawnResult> {
     const goal = buildRolePrompt(request);
     const repoPath = canonicalizeRepoPath(
       request.workingContext.repoPath,
@@ -133,23 +153,28 @@ export class BbCliSpawner implements Spawner {
       // Pass the role goal as the thread's initial prompt via stdin (avoids
       // shell interpolation of the prompt text). Handle EPIPE so a child that
       // exits early rejects the promise instead of crashing the process.
-      child.stdin.on('error', (err) => reject(err));
+      let inputError: Error | undefined;
+      child.stdin.on('error', (err: Error) => {
+        inputError = err;
+      });
       child.stdin.end(goal);
       let out = '';
       let errOut = '';
       child.stdout.on('data', (d: Buffer) => (out += d.toString()));
       child.stderr.on('data', (d: Buffer) => (errOut += d.toString()));
-      child.on('error', (err) => reject(err));
+      child.on('error', (err) =>
+        reject(new SpawnFailure(child.pid === undefined ? 'not_started' : 'unknown', err.message)),
+      );
       child.on('close', (code) => {
         const bbThreadId = parseThreadId(out);
-        if (code !== 0 || bbThreadId === null) {
+        if (code !== 0 || bbThreadId === null || inputError) {
           // Reject (do not resolve with a null id): the caller marks the member
           // failed and records the reason on the run, so a failed spawn is never
           // an invisible "spawning forever" (e.g. a missing/invalid --project).
           const detail = errOut.trim() || out.trim();
           reject(
-            new PostboxError(
-              'INTERNAL',
+            new SpawnFailure(
+              'unknown',
               `bb thread spawn (${request.role}) exited ${code ?? 'null'}${
                 bbThreadId === null && code === 0 ? ' with no thread id in output' : ''
               }${detail ? `: ${detail}` : ''}`,
@@ -176,7 +201,8 @@ function parseThreadId(out: string): string | null {
       threadId?: string;
       thread?: { id?: string };
     };
-    return parsed.id ?? parsed.threadId ?? parsed.thread?.id ?? null;
+    const id = parsed.id ?? parsed.threadId ?? parsed.thread?.id;
+    return typeof id === 'string' && /^[A-Za-z0-9_:]{1,100}$/.test(id) ? id : null;
   } catch {
     return null;
   }

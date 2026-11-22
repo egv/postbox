@@ -118,7 +118,7 @@ export class BusService {
       };
       this.store.insertDelivery(delivery);
       log.info({ messageId: message.id, recipientActorId }, 'message delivered to inbox');
-      this.wakeup.signal(recipientActorId);
+      this.store.afterCommit(() => this.wakeup.signal(recipientActorId));
     }
 
     return { messageId: message.id, correlationId, deliveredTo: recipients.length };

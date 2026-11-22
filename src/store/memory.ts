@@ -369,6 +369,12 @@ export class MemoryStore implements Store {
       .map((r) => structuredClone(r));
   }
 
+  listExecutingCrewRuns(): CrewRun[] {
+    return [...this.crewRuns.values()]
+      .filter((r) => r.state === 'executing')
+      .map((r) => structuredClone(r));
+  }
+
   insertCrewMember(member: CrewMember): void {
     assertCrewMutationAllowed();
     this.crewMembers.set(member.id, structuredClone(member));

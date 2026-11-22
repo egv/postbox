@@ -80,6 +80,7 @@ export function buildServices(
     projectConfig,
     presence,
     projectResolver,
+    bus,
   );
   // A reaped actor's claimed crew task is re-queued so work is never stuck (FR-025).
   reaper.onActorDead((actorId, tenantId) => crew.handleActorDead(actorId, tenantId));

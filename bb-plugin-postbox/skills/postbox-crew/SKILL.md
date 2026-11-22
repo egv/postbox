@@ -1,9 +1,22 @@
 ---
+
 name: postbox-crew
 description: Configure Postbox for a project and start/drive crews — the in-repo `.postbox/crew.yaml` (worker cap + per-role overrides), the plugin's engine setting, and how to launch a self-driving planner/worker/reviewer crew. Use when asked to "configure Postbox", "set up a crew", "change crew workers/roles/model", edit `.postbox/crew.yaml`, or "start a crew" for this repo.
 ---
 
 # Configuring Postbox & running crews
+
+When a task reaches the ordinary review cap, inspect `crew_status.reviewRecoveries`.
+A pending recovery is coordinator work: diagnose the exact failed review and
+source, then use `crew_recover_review` with that review ID, current revision, a
+stable key, action `retry`, and concrete guidance/tests. This grants one extra
+correction per task, preserves history and dependencies, and still requires an
+independent current-attempt SHIP. Use `escalate` for owner choices or missing
+authority. Never reopen cap-parked work through a new planner graph request or
+resume a manual pause. Only the operator can do that explicitly. Rework claims
+include `reviewFeedback`; workers and reviewers must include `expectedAttempt`
+from the current task, especially after coordinator recovery. Unknown planner
+dispatch requires inspection; it does not authorize duplicate launches.
 
 Postbox marshals bb agents into **crews** (planner → workers → reviewer) that
 turn a brief into a task graph, run it in parallel, and review it to done. The

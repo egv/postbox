@@ -32,9 +32,11 @@ export async function startEmbeddedEngine(dbPath: string): Promise<EmbeddedEngin
   const addr = await app.listen({ port: 0, host: '127.0.0.1' });
   services.reaper.start(config.heartbeatIntervalMs);
   services.retention.start(Math.max(config.retentionMs, 60_000));
+  services.crew.startReviewRecoveryLoop(config.heartbeatIntervalMs);
   const dispose = async (): Promise<void> => {
     services.reaper.stop();
     services.retention.stop();
+    await services.crew.stopReviewRecoveryLoop();
     await app.close();
     store.close();
   };

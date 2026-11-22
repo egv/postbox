@@ -6,7 +6,8 @@ import { FakeProjectResolver } from '../../src/services/project-resolver';
 import { FakeThreadResolver } from '../../src/services/thread-resolver';
 import { FakeWaker } from '../helpers';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { SqliteStore } from '../../src/store/sqlite/sqlite-store';
@@ -121,7 +122,7 @@ it('scopes registry to tenant and active runs', async () => {
 
 it('discovers linked worktrees regardless of bbProject and excludes other repositories', async () => {
   h = await makeHarness();
-  const root = mkdtempSync(join(process.cwd(), 'awareness-fixture-'));
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'awareness-fixture-'));
   try {
     const repo = join(root, 'repo');
     const linked = join(root, 'linked');
@@ -174,27 +175,36 @@ it('discovers linked worktrees regardless of bbProject and excludes other reposi
 });
 
 it('upgrades old SQLite runs idempotently and persists territory', () => {
-  const root = mkdtempSync(join(process.cwd(), 'awareness-db-'));
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'awareness-db-'));
   const path = join(root, 'old.sqlite');
   try {
     const raw = new Database(path);
-    raw.exec(`CREATE TABLE crew_run (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, brief TEXT NOT NULL, working_context TEXT NOT NULL, config TEXT NOT NULL, state TEXT NOT NULL, summary TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    try {
+      raw.exec(`CREATE TABLE crew_run (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, brief TEXT NOT NULL, working_context TEXT NOT NULL, config TEXT NOT NULL, state TEXT NOT NULL, summary TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
       INSERT INTO crew_run VALUES ('old', 'default', 'old', '{"repoPath":"/tmp/old","isolation":"shared"}', '{}', 'planning', NULL, 'a', 'a');`);
-    raw.close();
-    let store = new SqliteStore(path);
-    const old = store.getCrewRun(DEFAULT_TENANT, 'old')!;
-    expect(old.territory).toEqual([]);
-    expect(old.territoryUpdated).toBe(false);
-    old.territory = ['src'];
-    old.territoryUpdated = true;
-    store.updateCrewRun(old);
-    store.close();
-    store = new SqliteStore(path);
-    expect(store.getCrewRun(DEFAULT_TENANT, 'old')).toMatchObject({
-      territory: ['src'],
-      territoryUpdated: true,
-    });
-    store.close();
+    } finally {
+      raw.close();
+    }
+    const store = new SqliteStore(path);
+    try {
+      const old = store.getCrewRun(DEFAULT_TENANT, 'old')!;
+      expect(old.territory).toEqual([]);
+      expect(old.territoryUpdated).toBe(false);
+      old.territory = ['src'];
+      old.territoryUpdated = true;
+      store.updateCrewRun(old);
+    } finally {
+      store.close();
+    }
+    const reopened = new SqliteStore(path);
+    try {
+      expect(reopened.getCrewRun(DEFAULT_TENANT, 'old')).toMatchObject({
+        territory: ['src'],
+        territoryUpdated: true,
+      });
+    } finally {
+      reopened.close();
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
