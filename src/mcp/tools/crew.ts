@@ -1,3 +1,4 @@
+import { supervisionOperations } from '../../../specs/029-owned-followthrough/schemas';
 import { Type, type TSchema } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
 import { PostboxError } from '../../domain/errors';
@@ -19,7 +20,8 @@ import {
 } from '../../contracts/crew';
 import { requireCaller } from '../../http/auth';
 import type { ReviewDecision } from '../../domain/review';
-import { crewRunView, type StartCrewInput } from '../../services/crew';
+import { crewRunView } from '../../services/crew';
+import type { StartCrewRunInput } from '../../contracts/crew';
 import type { ToolDef } from './registry';
 
 const RunIdSchema = Type.Object({ crewRunId: Type.String() }, { $id: 'CrewRunId' });
@@ -80,13 +82,25 @@ interface PlanArgs {
 
 /** Crew orchestration tools (US1), mirroring the HTTP operations. */
 export const crewTools: ToolDef[] = [
+  ...Object.entries(supervisionOperations).map(([operation, contract]): ToolDef => {
+    const name = operation as keyof typeof supervisionOperations;
+    return {
+      name: contract.mcp,
+      description: contract.description,
+      inputSchema: contract.schema,
+      handler: (services, ctx, args) =>
+        services.crew.supervision[name](requireCaller(ctx), ctx.supervisorProof, args),
+    };
+  }),
   {
     name: 'postbox_crew_start',
     description: 'Start a crew run from a brief; spawns planner/worker/reviewer bb agents.',
     inputSchema: StartCrewRunSchema,
     handler: async (services, ctx, args) => {
-      const run = await services.crew.start(requireCaller(ctx), args as unknown as StartCrewInput);
-      return { id: run.id, state: run.state, createdAt: run.createdAt };
+      validateTool(StartCrewRunSchema, args);
+      const input = args as StartCrewRunInput;
+      const run = await services.crew.start(requireCaller(ctx), input, ctx.supervisorProof);
+      return services.crew.supervision.startView(run, input.supervision);
     },
   },
   {

@@ -1,3 +1,9 @@
+import type {
+  SupervisorOrigin,
+  SupervisionCursor,
+  SupervisionOriginPageEntry,
+  SupervisionRecord,
+} from '../domain/supervision';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { PostboxError } from '../domain/errors';
 import type {
@@ -126,6 +132,20 @@ export interface Store {
     key: string,
   ): CrewChangeRecord | undefined;
   listCrewRecords(tenantId: string, runId: string): CrewChangeRecord[];
+
+  appendSupervisionRecord(record: SupervisionRecord): void;
+  listSupervisionRecords(
+    tenantId: string,
+    filter: { runId: string } | { origin: SupervisorOrigin },
+  ): SupervisionRecord[];
+  getSupervisionCommand(
+    origin: SupervisorOrigin,
+    key: string,
+  ): Extract<SupervisionRecord, { kind: 'command' }> | undefined;
+  supervisionOriginUpperBound(): number;
+  listSupervisionOrigins(cursor: SupervisionCursor, limit: number): SupervisionOriginPageEntry[];
+  getSupervisionCursor(): SupervisionCursor | undefined;
+  setSupervisionCursor(cursor: SupervisionCursor): void;
 
   // Tasks
   insertTask(task: Task): void;

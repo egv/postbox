@@ -1,7 +1,9 @@
 import { Type, type Static } from '@sinclair/typebox';
+import { SupervisionModeSchema } from '../../specs/029-owned-followthrough/schemas';
 
 export const StartCrewRunSchema = Type.Object(
   {
+    supervision: Type.Optional(SupervisionModeSchema),
     brief: Type.String({ minLength: 1 }),
     territory: Type.Optional(Type.Array(Type.String())),
     workingContext: Type.Object({
@@ -39,6 +41,7 @@ export type StartCrewRunInput = Static<typeof StartCrewRunSchema>;
  */
 export const StartCrewFromThreadSchema = Type.Object(
   {
+    supervision: Type.Optional(SupervisionModeSchema),
     threadId: Type.String({ minLength: 1 }),
     brief: Type.String({ minLength: 1 }),
     workers: Type.Optional(Type.Integer({ minimum: 1, maximum: 10 })),

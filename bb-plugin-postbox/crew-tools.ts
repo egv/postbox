@@ -5,7 +5,10 @@
 // (engine GET /crew/members/by-thread/:threadId), then calls the 001 engine op
 // AS that member. The agent never passes its own id or the run id — identity
 // comes from the thread (research D1/D2).
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { BbPluginApi, PluginAgentToolContext } from "@get-bb/plugin-sdk";
+import type { EmbeddedEngine } from "./vendor/engine.mjs";
+import { supervisionOperations } from "../specs/029-owned-followthrough/schemas";
+import { isCrewStartReceipt, START_RESPONSE_UNCERTAIN } from "./lib/crew-start-receipt";
 
 interface Member {
   id: string;
@@ -28,13 +31,16 @@ function validId(v: unknown): v is string {
 
 export function registerCrewTools(
   bb: BbPluginApi,
-  cfg: { baseUrl: string; token: string; onMutation?: () => void },
+  cfg: {
+    baseUrl: string; token: string; onMutation?: () => void;
+    issueSupervisorProof?: EmbeddedEngine["issueSupervisorProof"];
+  },
 ): void {
   const base = cfg.baseUrl.replace(/\/+$/, "");
 
   async function call(
     path: string,
-    opts: { method?: string; body?: unknown; actorId: string },
+    opts: { method?: string; body?: unknown; actorId: string; proof?: string },
   ): Promise<{ status: number; data: unknown }> {
     // Only advertise a JSON body when we actually send one — Fastify rejects an
     // empty body under `content-type: application/json` (FST_ERR_CTP_EMPTY_JSON_BODY),
@@ -43,6 +49,7 @@ export function registerCrewTools(
     if (opts.body !== undefined) headers["content-type"] = "application/json";
     if (cfg.token) headers.authorization = `Bearer ${cfg.token}`;
     else headers["x-postbox-actor"] = opts.actorId;
+    if (opts.proof !== undefined) headers["x-postbox-supervisor-proof"] = opts.proof;
     const res = await fetch(`${base}/v1${path}`, {
       method: opts.method ?? "GET",
       headers,
@@ -307,6 +314,36 @@ export function registerCrewTools(
       }),
   });
 
+  const issuer = cfg.token ? undefined : cfg.issueSupervisorProof;
+  const supervisorActor = (context: PluginAgentToolContext) => `postbox-supervisor:${context.threadId}`;
+  const forbidden = () =>
+    err(JSON.stringify({
+      code: "FORBIDDEN",
+      message: cfg.token
+        ? "A shared bearer credential cannot attest an embedded native supervisor origin."
+        : "A current embedded native supervisor origin is required.",
+    }));
+  for (const contract of Object.values(supervisionOperations)) {
+    bb.agents.registerTool({
+      name: contract.native,
+      description: `OPERATOR: ${contract.description}`,
+      parameters: contract.schema,
+      execute: async (params: unknown, ctx: PluginAgentToolContext) => {
+        if (!issuer || !ctx.threadId || !ctx.projectId) return forbidden();
+        let proof: string;
+        try { proof = issuer(ctx); } catch { return forbidden(); }
+        try {
+          const result = await call(`/crew/supervision/${contract.path}`, {
+            method: "POST", body: params, actorId: supervisorActor(ctx), proof,
+          });
+          return result.status >= 400 ? err(ok(result.data)) : ok(result.data);
+        } catch {
+          return err(JSON.stringify({ code: "INTERNAL", message: "Supervision request did not return. Query the original run and reuse the exact command key for any receipt replay." }));
+        }
+      },
+    });
+  }
+
   // Feature 012 (FR-003): start a crew for THIS thread's repo in plain language.
   // Unlike the tools above, the caller need not be a crew member — any chatting
   // agent can run it. The engine resolves the repo from the calling thread id
@@ -319,6 +356,7 @@ export function registerCrewTools(
       type: "object",
       properties: {
         brief: { type: "string", description: "What the crew should accomplish." },
+        supervision: { type: "string", enum: ["auto", "required", "off"], description: "auto supervises on the embedded native host. required refuses if unavailable. off starts an ordinary crew." },
         workers: { type: "number", description: "Max parallel workers (1-10)." },
         isolation: {
           type: "string",
@@ -328,32 +366,48 @@ export function registerCrewTools(
       },
       required: ["brief"],
     },
-    execute: async (params: unknown, ctx: { threadId: string }) => {
+    execute: async (params: unknown, ctx: PluginAgentToolContext) => {
+      const p = params as { brief?: unknown; workers?: unknown; isolation?: unknown; supervision?: unknown };
+      const mode = p.supervision ?? "auto";
+      if (mode !== "auto" && mode !== "required" && mode !== "off")
+        return err(JSON.stringify({ code: "INVALID_BODY", message: "Invalid supervision mode." }));
+      const canIssue = issuer && ctx.threadId && ctx.projectId;
+      if (mode === "required" && !canIssue) return forbidden();
       if (!ctx.threadId)
         return err("No calling thread id is available, so the repo cannot be resolved.");
-      const p = params as { brief?: unknown; workers?: unknown; isolation?: unknown };
       const brief = typeof p.brief === "string" ? p.brief.trim() : "";
       if (brief === "") return err("A non-empty brief is required to start a crew.");
       const body: {
         threadId: string;
         brief: string;
+        supervision: "auto" | "required" | "off";
         workers?: number;
         isolation?: "shared" | "worktree";
-      } = { threadId: ctx.threadId, brief };
+      } = { threadId: ctx.threadId, brief, supervision: mode };
       if (typeof p.workers === "number" && Number.isFinite(p.workers))
         body.workers = Math.trunc(p.workers);
       if (p.isolation === "shared" || p.isolation === "worktree") body.isolation = p.isolation;
+      let proof: string | undefined;
+      if (mode !== "off" && canIssue) {
+        try { proof = issuer(ctx); } catch { return forbidden(); }
+      }
       try {
         const r = await call("/crew/runs/from-thread", {
           method: "POST",
           body,
-          actorId: "postbox-crew",
+          actorId: proof === undefined ? "postbox-crew" : supervisorActor(ctx),
+          proof,
         });
         if (r.status >= 400) return err(`Could not start the crew: ${ok(r.data)}`);
-        const runId = (r.data as { id?: string } | null)?.id ?? "(unknown)";
-        return `Started crew run ${runId} for this thread's repo. Watch it in the Postbox panel → Crew runs → ${runId}.`;
-      } catch (e) {
-        return err(`Could not start the crew: ${e instanceof Error ? e.message : String(e)}`);
+        if (!isCrewStartReceipt(r.data, proof !== undefined)) return err(START_RESPONSE_UNCERTAIN);
+        const result = r.data;
+        const runId = result.id;
+        const supervision = result?.supervision === "supervised"
+          ? "supervision=supervised. Inspect owned follow-ups with postbox_supervision."
+          : `supervision=unbound (${result?.supervisionReason ?? "trusted_native_origin_unavailable"}).`;
+        return `Started crew run ${runId} for this thread's repo. ${supervision} Watch it in the Postbox panel → Crew runs → ${runId}.`;
+      } catch {
+        return err(START_RESPONSE_UNCERTAIN);
       }
     },
   });

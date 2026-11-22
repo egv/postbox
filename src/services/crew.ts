@@ -52,6 +52,10 @@ import { SpawnFailure, type Spawner, type SpawnResult, type SpawnRequest } from 
 import { type ProjectResolver, BbCliProjectResolver } from './project-resolver';
 import type { Waker } from './waker';
 import type { BusService } from './bus';
+import type { SupervisionMode } from '../../specs/029-owned-followthrough/schemas';
+import type { HandoffView } from '../domain/supervision';
+import { SupervisionService } from './supervision';
+import { supervisorForbidden, type SupervisorBridge } from './supervisor-proof';
 
 export type TaskClaim = Task & {
   reviewFeedback?: Pick<Review, 'id' | 'attempt' | 'decision' | 'feedback'>;
@@ -65,6 +69,7 @@ export interface ReviewRecoveryView {
 }
 
 export interface StartCrewInput {
+  supervision?: SupervisionMode;
   brief: string;
   territory?: string[];
   workingContext: {
@@ -175,6 +180,8 @@ export function crewRunView(detail: {
 }
 
 export class CrewService {
+  readonly supervision: SupervisionService;
+
   constructor(
     private readonly store: Store,
     private readonly clock: Clock,
@@ -187,7 +194,21 @@ export class CrewService {
     private readonly presence: PresenceService,
     private readonly projectResolver: ProjectResolver = new BbCliProjectResolver(),
     private readonly bus: BusService,
-  ) {}
+    supervisorBridge?: SupervisorBridge,
+  ) {
+    this.supervision = new SupervisionService(
+      store,
+      clock,
+      bus,
+      {
+        hasUnknownDispatch: (run) => this.unknownRecoveryDispatch(run),
+        validateParked: (run, task) => this.validateHandoffConsumer(run, task),
+        continueTask: (caller, run, task, handoff) =>
+          this.continueHandoff(caller, run, task, handoff),
+      },
+      config.authMode === 'local' ? supervisorBridge : undefined,
+    );
+  }
 
   /**
    * Refresh a crew member's presence on any tool call (claim/report/review/…), so
@@ -222,9 +243,10 @@ export class CrewService {
       taskId?: string | null;
       detail?: string | null;
     },
-  ): void {
+  ): string {
+    const id = this.nextActivityId();
     this.store.insertCrewActivity({
-      id: this.nextActivityId(),
+      id,
       tenantId: run.tenantId,
       crewRunId: run.id,
       kind: e.kind,
@@ -244,6 +266,7 @@ export class CrewService {
         }
       }
     });
+    return id;
   }
 
   /** Short task label for timeline text: the plan-local suffix after `runId:`. */
@@ -272,7 +295,8 @@ export class CrewService {
     }
   }
 
-  async start(caller: Caller, input: StartCrewInput): Promise<CrewRun> {
+  async start(caller: Caller, input: StartCrewInput, proof?: string): Promise<CrewRun> {
+    const startingOrigin = this.supervision.startOrigin(caller, input.supervision, proof);
     const territory = this.validateTerritory(input.territory);
     const now = this.clock.now().toISOString();
     // A run's project is its canonical repo path (feature 009 FR-003). Canonicalize
@@ -282,8 +306,16 @@ export class CrewService {
     // `bb thread spawn` requires a --project. Prefer an explicit project passed in
     // (from the calling thread for a chat start, or the CLI --project flag); else
     // resolve it from the repo path (handles a git worktree of a project's repo).
+    if (
+      startingOrigin &&
+      input.workingContext.bbProject &&
+      startingOrigin.projectId !== input.workingContext.bbProject
+    )
+      throw supervisorForbidden();
     const bbProject =
-      input.workingContext.bbProject ?? (await this.projectResolver.resolve(repoPath));
+      startingOrigin?.projectId ??
+      input.workingContext.bbProject ??
+      (await this.projectResolver.resolve(repoPath));
     // Feature 010 FR-001/FR-005: the per-project config lives in the repo, at
     // `<repo>/.postbox/crew.yaml`. Resolve the run's roles (global ← file, merged
     // by key, patch semantics) and worker cap from that file — the DB per-project
@@ -333,6 +365,8 @@ export class CrewService {
       updatedAt: now,
     };
     this.store.transaction(() => {
+      const origin = this.supervision.startOrigin(caller, input.supervision, proof);
+      if (origin) this.supervision.bind(run, origin);
       this.store.insertCrewRun(run);
       this.recordNewOverlaps(run, []);
     });
@@ -365,7 +399,20 @@ export class CrewService {
       // No planner means no run: fail it visibly (the member is already marked
       // dead with the reason on the timeline) instead of sitting in "planning".
       const reason = err instanceof Error ? err.message : String(err);
-      this.transitionRun(run, 'failed', { reason: `planner spawn failed: ${reason}` });
+      if (this.recoveryClosed) throw err;
+      const current = this.store.getCrewRun(run.tenantId, run.id);
+      const unknown = current && startingOrigin && this.unknownRecoveryDispatch(current);
+      if (current?.state === 'planning') {
+        this.transitionRun(current, 'failed', {
+          reason: unknown ? 'unknown_initial_dispatch' : `planner spawn failed: ${reason}`,
+        });
+      }
+      if (unknown) {
+        throw new PostboxError(
+          'CONFLICT',
+          'crew dispatch is unknown; use supervision query to inspect the original run before retrying',
+        );
+      }
       throw err;
     }
     return run;
@@ -966,6 +1013,7 @@ export class CrewService {
       const decision = request.result.decision as { affectedTaskIds?: string[] } | undefined;
       const affected = decision?.affectedTaskIds ?? (request.payload.affectedTaskIds as string[]);
       this.validateAffected(run, affected);
+      for (const id of affected) this.requireNoHandoff(run, id);
       if (
         affected.some((id) => this.capParked(this.store.getTask(run.tenantId, id)!)) &&
         (request.result.decision as { decision?: string } | undefined)?.decision !== 'authorize'
@@ -1102,11 +1150,14 @@ export class CrewService {
     );
   }
 
-  private capParked(task: Task): boolean {
+  private capParked(task: Task, currentAttemptOnly = false): boolean {
     if (task.state !== 'needs_human') return false;
     if (
       this.changeRecords(task.crewRunId).some(
-        (r) => r.kind === 'review_recovery' && r.payload.taskId === task.id,
+        (r) =>
+          r.kind === 'review_recovery' &&
+          r.payload.taskId === task.id &&
+          (!currentAttemptOnly || r.payload.attempt === task.attempt),
       )
     )
       return true;
@@ -1122,7 +1173,7 @@ export class CrewService {
   }
 
   private unknownRecoveryDispatch(run: CrewRun): boolean {
-    const records = this.changeRecords(run.id);
+    const records = this.store.listCrewRecords(run.tenantId, run.id);
     return records.some((record) => {
       if (record.kind !== 'review_recovery_dispatch' || record.payload.type !== 'intent')
         return false;
@@ -1484,6 +1535,12 @@ export class CrewService {
       const payload = { ...input, taskId, planner: caller.actorId };
       const previous = this.matchingRecord(run, 'review_recovery_resolution', input.key, payload);
       if (previous) return { task: previous.result.task as unknown as Task, replay: true };
+      this.requireNoHandoff(run, taskId);
+      if (this.unknownRecoveryDispatch(run))
+        throw new PostboxError(
+          'CONFLICT',
+          'inspect unknown recovery dispatch before recovering a review',
+        );
       if (run.state !== 'executing' || run.config.mode !== 'autonomous')
         throw new PostboxError('CONFLICT', 'run is not executing autonomously');
       if (this.store.getCrewRevision(run.tenantId, run.id) !== input.expectedRevision)
@@ -1600,7 +1657,11 @@ export class CrewService {
         .filter((event) => event.kind === 'guidance' && event.taskId === task.id)
         .map((event) => event.detail)
         .filter(Boolean);
+      const handoff = this.supervision.continuedTask(task);
       const suffix = [
+        handoff?.continuation?.attempt === task.attempt
+          ? `Handoff guidance: ${handoff.verification!.guidance.trim()}`
+          : '',
         feedback ? `Review feedback: ${feedback.feedback}` : '',
         ...guidance,
         context.length ? `Dependency context: ${JSON.stringify(context)}` : '',
@@ -1657,8 +1718,9 @@ export class CrewService {
         updatedAt: now,
       });
       this.store.releaseHeldReservationsByHolder(caller.actorId, now);
-      if (blocker) {
-        const key = newId();
+      const blockerId = blocker ? newId() : undefined;
+      if (blocker && blockerId) {
+        const key = blockerId;
         const payload = { taskId, attempt: task.attempt, reporter: caller.actorId, ...blocker };
         this.store.putCrewRecord({
           tenantId: current.tenantId,
@@ -1690,7 +1752,7 @@ export class CrewService {
           result: { id: key, status },
         });
       }
-      this.recordActivity(current, {
+      const activityId = this.recordActivity(current, {
         kind: outcome === 'completed' ? 'task_completed' : 'task_failed',
         role: 'worker',
         actorId: caller.actorId,
@@ -1703,6 +1765,16 @@ export class CrewService {
               : `task ${this.shortTask(taskId)} needs attention`,
         detail: blocker ? JSON.stringify(blocker) : (note ?? null),
       });
+      if (outcome === 'failed')
+        this.supervision.recordFollowup(current, task, {
+          kind: 'failed',
+          triggerId: blockerId ?? activityId,
+          evidence: blocker
+            ? [activityId, ...blocker.references, ...blocker.evidence]
+            : [activityId],
+          nextDuty:
+            'Inspect the exact blocked attempt. Resolve any pending coordination and explicitly link a reviewed producer artifact when one is required.',
+        });
       this.maybeCompleteRun(current);
       return current;
     });
@@ -1798,6 +1870,16 @@ export class CrewService {
         summary: `reviewed ${this.shortTask(taskId)}: ${decision} — ${verdict}`,
         detail: feedback,
       });
+      if (decision === 'SHIP' || result.state === 'blocked' || result.state === 'needs_human')
+        this.supervision.recordFollowup(run, task, {
+          kind: decision === 'SHIP' ? 'ship' : 'failed',
+          triggerId: reviewId,
+          evidence: [reviewId],
+          nextDuty:
+            decision === 'SHIP'
+              ? 'Assess publication and consumer availability. Perform already authorized technical Git steps and verify the consumer before continuing it.'
+              : 'Inspect the review and its coordination state. Escalate genuine owner decisions and record an explicit disposition.',
+        });
       if (decision === 'SHIP' && run.config.mode === 'autonomous') this.recomputeReady(run.id, now);
       this.maybeCompleteRun(run);
       return result;
@@ -1854,16 +1936,23 @@ export class CrewService {
   }
 
   pause(caller: Caller, runId: string): void {
-    const run = this.requireRun(caller, runId);
-    if (run.state === 'executing' || run.state === 'reviewing') {
-      this.transitionRun(run, 'paused');
-      this.recordActivity(run, {
-        kind: 'run_paused',
-        role: 'operator',
-        actorId: caller.actorId,
-        summary: 'paused the run',
-      });
-    }
+    this.store.withCrewTransaction(caller.tenantId, runId, null, () => {
+      const run = this.requireRun(caller, runId);
+      this.requireOperator(caller);
+      if (
+        run.state === 'executing' ||
+        run.state === 'reviewing' ||
+        (run.state === 'paused' && run.summary?.manualPause !== true)
+      ) {
+        this.transitionRun(run, 'paused', { ...run.summary, manualPause: true });
+        this.recordActivity(run, {
+          kind: 'run_paused',
+          role: 'operator',
+          actorId: caller.actorId,
+          summary: 'paused the run',
+        });
+      }
+    });
   }
 
   async resume(caller: Caller, runId: string): Promise<void> {
@@ -1872,7 +1961,9 @@ export class CrewService {
     if (this.unknownRecoveryDispatch(run))
       throw new PostboxError('CONFLICT', 'inspect unknown recovery dispatch before resuming');
     if (run.state === 'paused') {
-      this.transitionRun(run, 'executing');
+      const summary = { ...run.summary };
+      delete summary.manualPause;
+      this.transitionRun(run, 'executing', summary);
       await this.reconcileReviewRecoveries();
       this.recordActivity(run, {
         kind: 'run_resumed',
@@ -1934,6 +2025,9 @@ export class CrewService {
         if (this.store.getCrewRevision(run.tenantId, run.id) !== command!.expectedRevision)
           throw new PostboxError('CONFLICT', 'stale crew revision');
       }
+      this.requireNoHandoff(run, taskId);
+      if (this.unknownRecoveryDispatch(run))
+        throw new PostboxError('CONFLICT', 'inspect unknown recovery dispatch before retrying');
       if (this.pendingAffected(run.id).has(taskId))
         throw new PostboxError(
           'CONFLICT',
@@ -1945,43 +2039,7 @@ export class CrewService {
       if ((run.state !== 'paused' && run.state !== 'executing') || task.state !== 'needs_human') {
         throw new PostboxError('CONFLICT', 'task cannot be retried in its current state');
       }
-      const tasks = this.store.listTasks(run.id);
-      const ready = task.dependsOn.every((id) => {
-        const dependency = tasks.find((item) => item.id === id);
-        return dependency?.state === 'completed' && this.isShipped(dependency);
-      });
-      const result: Task = {
-        ...task,
-        description: description?.trim() ?? task.description,
-        state: ready ? 'ready' : 'blocked',
-        claimedBy: null,
-        attempt: task.attempt + 1,
-        updatedAt: this.clock.now().toISOString(),
-      };
-      this.store.updateTask(result);
-      this.recordActivity(run, {
-        kind: 'guidance',
-        role: 'operator',
-        actorId: caller.actorId,
-        taskId,
-        summary: `retried task ${this.shortTask(taskId)}`,
-        detail: `Guidance: ${guidance.trim()}${description === undefined ? '' : `\nRevised description: ${description.trim()}`}`,
-      });
-      if (run.summary) {
-        const current = this.store.listTasks(run.id);
-        const needsHuman = current.filter((t) => t.state === 'needs_human').length;
-        const summary = { ...run.summary };
-        if (needsHuman === 0 && summary.reason === 'needs_human') delete summary.reason;
-        this.store.updateCrewRun({
-          ...run,
-          summary: {
-            ...summary,
-            needsHuman,
-            blocked: current.filter((t) => t.state === 'blocked').length,
-          },
-          updatedAt: result.updatedAt,
-        });
-      }
+      const result = this.writeTaskRetry(caller, run, task, guidance, description);
       if (hasKey)
         this.store.putCrewRecord({
           tenantId: run.tenantId,
@@ -1999,6 +2057,150 @@ export class CrewService {
       this.wakeRole(run, 'worker', 'A task is ready to claim. Call crew_claim_task.');
     }
     return updated;
+  }
+
+  private requireNoHandoff(run: CrewRun, taskId: string): void {
+    if (this.supervision.hasActiveHandoff(run, taskId))
+      throw new PostboxError('CONFLICT', 'task has an active owned handoff');
+  }
+
+  private validateHandoffConsumer(run: CrewRun, task: Task): void {
+    if (
+      (run.state !== 'paused' && run.state !== 'executing') ||
+      task.state !== 'needs_human' ||
+      task.claimedBy !== null
+    )
+      throw new PostboxError('CONFLICT', 'consumer must be parked and unclaimed');
+    if (
+      this.pendingAffected(run.id).has(task.id) ||
+      this.capParked(task, true) ||
+      this.unknownRecoveryDispatch(run)
+    )
+      throw new PostboxError('CONFLICT', 'consumer has unresolved coordination or dispatch');
+  }
+
+  /** Only the proof-gated advance transaction has this callback. */
+  private continueHandoff(
+    caller: Caller,
+    run: CrewRun,
+    task: Task,
+    handoff: HandoffView,
+  ): NonNullable<HandoffView['continuation']> {
+    this.requireOperator(caller);
+    const resumed = run.state === 'paused';
+    if (run.summary?.manualPause === true)
+      throw new PostboxError('CONFLICT', 'explicit manual pause prevents continuation');
+    if (
+      resumed &&
+      (run.summary?.reason !== 'needs_human' ||
+        this.store
+          .listTasks(run.id)
+          .some((sibling) => sibling.id !== task.id && sibling.state === 'needs_human') ||
+        this.pendingRequests(run.id).some(
+          (request) => request.result.status === 'needs_decision',
+        ) ||
+        this.supervision.hasActiveHandoff(run, undefined, handoff.id))
+    )
+      throw new PostboxError('CONFLICT', 'consumer does not qualify for automatic resume');
+    const updated = this.writeTaskRetry(
+      caller,
+      run,
+      task,
+      handoff.verification!.guidance,
+      undefined,
+      true,
+    );
+    if (resumed) {
+      const current = this.requireRun(caller, run.id);
+      this.transitionRun(current, 'executing');
+      this.recordActivity(current, {
+        kind: 'run_resumed',
+        role: 'operator',
+        actorId: caller.actorId,
+        summary: 'resumed the verified handoff consumer',
+      });
+    }
+    this.store.afterCommit(() => {
+      void this.healAfterHandoff(run).catch(() => {
+        if (!this.recoveryClosed)
+          withCrewRun(run.id).warn('crew continuation committed; roster wake failed');
+      });
+    });
+    return {
+      attempt: updated.attempt,
+      resumed,
+      revision: this.store.getCrewRevision(run.tenantId, run.id),
+    };
+  }
+
+  private async healAfterHandoff(run: CrewRun): Promise<void> {
+    if (this.recoveryClosed) return;
+    const current = this.store.getCrewRun(run.tenantId, run.id);
+    if (current?.state !== 'executing') return;
+    await this.healRoster(current);
+    if (this.recoveryClosed) return;
+    const latest = this.store.getCrewRun(run.tenantId, run.id);
+    if (latest?.state === 'executing')
+      this.wakeRole(
+        latest,
+        'worker',
+        'A verified handoff task is ready. Call crew_claim_task for guidance.',
+      );
+  }
+
+  private writeTaskRetry(
+    caller: Caller,
+    run: CrewRun,
+    task: Task,
+    guidance: string,
+    description?: string,
+    privateGuidance = false,
+  ): Task {
+    const tasks = this.store.listTasks(run.id);
+    const ready = task.dependsOn.every((id) => {
+      const dependency = tasks.find((item) => item.id === id);
+      return dependency?.state === 'completed' && this.isShipped(dependency);
+    });
+    if (privateGuidance && !ready)
+      throw new PostboxError(
+        'CONFLICT',
+        'all consumer prerequisites must have current-attempt SHIP',
+      );
+    const result: Task = {
+      ...task,
+      description: description?.trim() ?? task.description,
+      state: ready ? 'ready' : 'blocked',
+      claimedBy: null,
+      attempt: task.attempt + 1,
+      updatedAt: this.clock.now().toISOString(),
+    };
+    this.store.updateTask(result);
+    this.recordActivity(run, {
+      kind: 'guidance',
+      role: 'operator',
+      actorId: caller.actorId,
+      taskId: task.id,
+      summary: `retried task ${this.shortTask(task.id)}`,
+      detail: privateGuidance
+        ? null
+        : `Guidance: ${guidance.trim()}${description === undefined ? '' : `\nRevised description: ${description.trim()}`}`,
+    });
+    if (run.summary) {
+      const current = this.store.listTasks(run.id);
+      const needsHuman = current.filter((t) => t.state === 'needs_human').length;
+      const summary = { ...run.summary };
+      if (needsHuman === 0 && summary.reason === 'needs_human') delete summary.reason;
+      this.store.updateCrewRun({
+        ...run,
+        summary: {
+          ...summary,
+          needsHuman,
+          blocked: current.filter((t) => t.state === 'blocked').length,
+        },
+        updatedAt: result.updatedAt,
+      });
+    }
+    return result;
   }
 
   steer(caller: Caller, runId: string, guidance: string): void {
@@ -2334,6 +2536,11 @@ export class CrewService {
 
   private checkAttempt(task: Task, expectedAttempt?: number): void {
     if (expectedAttempt === undefined) {
+      if (this.supervision.continuedTask(task))
+        throw new PostboxError(
+          'CONFLICT',
+          'expectedAttempt is required after handoff continuation',
+        );
       if (this.coordinatorRetried(task))
         throw new PostboxError(
           'CONFLICT',
@@ -2478,7 +2685,7 @@ export class CrewService {
     });
   }
 
-  /** Only recovery-bearing runs get the additional durable, bounded dispatch fence. */
+  /** Recovery-bearing and supervised runs use a durable, bounded dispatch fence. */
   private async spawnRecoveryMember(
     run: CrewRun,
     member: CrewMember,
@@ -2487,7 +2694,7 @@ export class CrewService {
     const recovery = this.changeRecords(run.id)
       .filter((r) => r.kind === 'review_recovery')
       .at(-1);
-    if (!recovery) return this.spawner.spawn(request);
+    if (!recovery && !this.supervision.originFor(run)) return this.spawner.spawn(request);
     const key = newId();
     this.store.withCrewTransaction(run.tenantId, run.id, null, () => {
       const current = this.store.getCrewRun(run.tenantId, run.id);
@@ -2505,7 +2712,7 @@ export class CrewService {
         key,
         payload: {
           type: 'intent',
-          reviewId: recovery.key,
+          reviewId: recovery?.key ?? null,
           role: member.role,
           memberId: member.id,
           deadline: new Date(this.clock.now().getTime() + 30_000).toISOString(),
@@ -2526,7 +2733,7 @@ export class CrewService {
           crewRunId: run.id,
           kind: 'review_recovery_dispatch',
           key: `${key}:settled`,
-          payload: { type: 'settlement', reviewId: recovery.key, memberId: member.id },
+          payload: { type: 'settlement', reviewId: recovery?.key ?? null, memberId: member.id },
           result: { status, ...(result?.bbThreadId ? { bbThreadId: result.bbThreadId } : {}) },
         });
       });
@@ -2549,7 +2756,7 @@ export class CrewService {
             crewRunId: run.id,
             kind: 'review_recovery_dispatch',
             key: `${key}:late`,
-            payload: { type: 'late', reviewId: recovery.key, memberId: member.id },
+            payload: { type: 'late', reviewId: recovery?.key ?? null, memberId: member.id },
             result: { bbThreadId: result.bbThreadId },
           });
       },

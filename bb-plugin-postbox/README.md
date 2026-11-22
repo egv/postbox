@@ -45,6 +45,26 @@ Open the **Postbox** entry in the bb sidebar. No engine process to start.
   with a configured bearer, because it cannot authenticate every member. Use
   per-member authenticated HTTP/MCP credentials to drive external crews.
 
+## Supervised follow-through
+
+The embedded `postbox_start_crew` native agent tool binds the calling thread
+by default. Use `supervision: required` to require this binding or
+`supervision: off` for an ordinary run. CLI, UI and external starts are
+unbound. The pinned CLI cannot attest its forwarded context, so required
+supervision there fails before launch.
+
+When the supervisor thread gets a wake, use `postbox_supervision` to inspect
+its durable SHIP and blocker duties. The authorized Git owner can link a
+reviewed producer artifact to an exact parked consumer, publish it, transfer
+it to that workspace, run checks, and record the results with
+`postbox_link_handoff` and `postbox_advance_handoff`. Complete the already
+authorized technical steps under existing Git authority. Continuation
+retries the same consumer task after verification and respects manual pauses
+and pending decisions. Publication and check receipts are operator
+attestations. Use `postbox_resolve_followup` for explicit duty disposition.
+Wakes may repeat, and inbox acknowledgment leaves the underlying duty open.
+Crew writers and reviewers retain their existing publication restrictions.
+
 ## Build
 
 ```bash
@@ -145,3 +165,13 @@ The run view keeps wait counts visible and opens evidence/decision forms through
 **Show coordination details**. **Show run details** selects tasks/recovery in the
 space normally used by activity; closing it returns to the conversation. Each
 pane scrolls independently, with typed drafts retained while switching panes.
+
+### Missing crew-start response
+
+Start is non-idempotent. If its response is missing, query `postbox_supervision`
+in the originating thread, paginate all results, and inspect the original run
+and native dispatch. Continue the original when identified; do not automatically
+resend Start or launch a replacement while unresolved. An empty page, planning
+state or `unknownDispatch=false` is not proof that no planner started. A new
+Start call requests a new launch, even with identical arguments. UNKNOWN native
+dispatch remains a separate admission fence.

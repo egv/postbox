@@ -12,6 +12,8 @@ export function hashToken(token: string): string {
 export interface AuthContext {
   tenantId: string;
   actorId: string | null;
+  /** Trusted transport context only. Tool inputs cannot populate this field. */
+  supervisorProof?: string;
 }
 
 /**
@@ -45,4 +47,13 @@ export function requireCaller(ctx: AuthContext): Caller {
     throw new PostboxError('UNAUTHENTICATED', 'an acting actor is required');
   }
   return { tenantId: ctx.tenantId, actorId: ctx.actorId };
+}
+
+/** Read the private header only at supervision entrypoints. Never log the header. */
+export function resolveSupervisorAuth(services: Services, request: FastifyRequest): AuthContext {
+  const context = resolveAuth(services, request);
+  const proof = request.headers['x-postbox-supervisor-proof'];
+  if (Array.isArray(proof))
+    throw new PostboxError('FORBIDDEN', 'invalid embedded supervisor origin');
+  return { ...context, supervisorProof: proof };
 }

@@ -1,3 +1,10 @@
+import {
+  supervisorOriginKey,
+  type SupervisorOrigin,
+  type SupervisionCursor,
+  type SupervisionOriginPageEntry,
+  type SupervisionRecord,
+} from '../domain/supervision';
 import type {
   Actor,
   Credential,
@@ -75,6 +82,8 @@ export class MemoryStore implements Store {
   private crewMembers = new Map<string, CrewMember>();
   private tasks = new Map<string, Task>();
   private crewRevisions = new Map<string, number>();
+  private supervisionRecords: SupervisionRecord[] = [];
+  private supervisionCursor: SupervisionCursor | undefined;
   private crewRecords = new Map<string, CrewChangeRecord>();
   private reviews = new Map<string, Review>();
   private crewActivity: CrewActivityEvent[] = [];
@@ -109,6 +118,8 @@ export class MemoryStore implements Store {
       tasks: this.tasks,
       crewRevisions: this.crewRevisions,
       crewRecords: this.crewRecords,
+      supervisionRecords: this.supervisionRecords,
+      supervisionCursor: this.supervisionCursor,
       reviews: this.reviews,
       crewActivity: this.crewActivity,
       topics: this.topics,
@@ -133,6 +144,8 @@ export class MemoryStore implements Store {
       this.tasks = snapshot.tasks;
       this.crewRevisions = snapshot.crewRevisions;
       this.crewRecords = snapshot.crewRecords;
+      this.supervisionRecords = snapshot.supervisionRecords;
+      this.supervisionCursor = snapshot.supervisionCursor;
       this.reviews = snapshot.reviews;
       this.crewActivity = snapshot.crewActivity;
       this.topics = snapshot.topics;
@@ -451,6 +464,81 @@ export class MemoryStore implements Store {
     );
     this.bumpCrewRevision(record.crewRunId);
     return structuredClone(record);
+  }
+
+  appendSupervisionRecord(record: SupervisionRecord): void {
+    assertCrewMutationAllowed();
+    const originKey = supervisorOriginKey(record.origin);
+    if (
+      this.supervisionRecords.some(
+        (previous) =>
+          previous.origin.tenantId === record.origin.tenantId &&
+          previous.kind === record.kind &&
+          previous.key === record.key &&
+          (record.kind === 'command'
+            ? supervisorOriginKey(previous.origin) === originKey
+            : previous.runId === record.runId),
+      )
+    )
+      throw new PostboxError('CONFLICT', 'duplicate supervision record');
+    this.supervisionRecords.push(structuredClone(record));
+  }
+
+  listSupervisionRecords(
+    tenantId: string,
+    filter: { runId: string } | { origin: SupervisorOrigin },
+  ): SupervisionRecord[] {
+    return this.supervisionRecords
+      .filter(
+        (record) =>
+          record.origin.tenantId === tenantId &&
+          ('runId' in filter
+            ? record.runId === filter.runId
+            : supervisorOriginKey(record.origin) === supervisorOriginKey(filter.origin)),
+      )
+      .map((record) => structuredClone(record));
+  }
+
+  getSupervisionCommand(
+    origin: SupervisorOrigin,
+    key: string,
+  ): Extract<SupervisionRecord, { kind: 'command' }> | undefined {
+    const originKey = supervisorOriginKey(origin);
+    const record = this.supervisionRecords.find(
+      (item) =>
+        item.kind === 'command' &&
+        item.key === key &&
+        supervisorOriginKey(item.origin) === originKey,
+    );
+    return record?.kind === 'command' ? structuredClone(record) : undefined;
+  }
+
+  supervisionOriginUpperBound(): number {
+    return this.supervisionRecords.findLastIndex((record) => record.kind === 'origin') + 1;
+  }
+
+  listSupervisionOrigins(cursor: SupervisionCursor, limit: number): SupervisionOriginPageEntry[] {
+    const seen = new Set<string>();
+    const page: SupervisionOriginPageEntry[] = [];
+    for (const [index, record] of this.supervisionRecords.entries()) {
+      const sequence = index + 1;
+      if (sequence > cursor.through || page.length === limit) break;
+      if (record.kind !== 'origin') continue;
+      const key = supervisorOriginKey(record.origin);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (sequence > cursor.after) page.push({ sequence, origin: structuredClone(record.origin) });
+    }
+    return page;
+  }
+
+  getSupervisionCursor(): SupervisionCursor | undefined {
+    return structuredClone(this.supervisionCursor);
+  }
+
+  setSupervisionCursor(cursor: SupervisionCursor): void {
+    assertCrewMutationAllowed();
+    this.supervisionCursor = structuredClone(cursor);
   }
 
   insertTask(task: Task): void {

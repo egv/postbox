@@ -23,6 +23,7 @@ import {
 } from "./crew-organizer-history";
 import type { EmbeddedEngine } from "./vendor/engine.mjs";
 import { createCoordinationRpc, createEngineFetch } from "./lib/coordination-rpc";
+import { isCrewStartReceipt, START_RESPONSE_UNCERTAIN } from "./lib/crew-start-receipt";
 // Feature 013: run the engine embedded in this (bb-managed) plugin process by
 // default — no separate daemon to start or babysit. The engine is vendored into
 // the plugin as a self-contained bundle (`bb plugin install` forbids server
@@ -59,7 +60,9 @@ async function bootEmbeddedEngine(bb: BbPluginApi): Promise<EmbeddedEngine> {
   const dbPath = resolveEmbeddedDbPath(bb);
   // Return the owned resource before any post-await SDK call: disposal may
   // already have started, and the lifecycle must still be able to close it.
-  return startEmbeddedEngine(dbPath);
+  return startEmbeddedEngine(dbPath, async (threadId, text) => {
+    await bb.sdk.threads.send({ threadId, mode: "auto", input: [{ type: "text", text, mentions: [] }] });
+  });
 }
 
 /** Result envelope: the raw engine payload, or a typed connection error. */
@@ -583,12 +586,16 @@ export default async function plugin(bb: BbPluginApi) {
 
   // Feature 003: contribute the crew agent tools so spawned crew agents can
   // drive their run, and a one-liner starter.
-  registerCrewTools(bb, { baseUrl: base, token: engineToken, onMutation: wakeEngine });
+  registerCrewTools(bb, {
+    baseUrl: base, token: engineToken, onMutation: wakeEngine,
+    issueSupervisorProof: embedded?.issueSupervisorProof,
+  });
 
   const crewUsage = [
     "Usage:",
     '  bb postbox crew "<brief>" --repo <path> [--project <id>] [--workers N] [--isolation shared|worktree]',
     "              [--model-planner X --model-worker Y --model-reviewer Z]",
+    "              [--supervision auto|off] (CLI cannot provide required supervision)",
     "--project is usually auto-resolved from --repo; pass it for a worktree whose",
     "path is not a registered project source (see `bb project list`).",
     "Starts a self-driving crew: spawns planner/worker/reviewer agents that plan,",
@@ -622,6 +629,13 @@ export default async function plugin(bb: BbPluginApi) {
       if (brief === "" || repo === undefined || repo.trim() === "") {
         return { exitCode: 1, stderr: `A brief and --repo are required.\n\n${crewUsage}` };
       }
+      const supervision = rest.includes("--supervision") ? flag("--supervision") : "auto";
+      if (supervision === "required") {
+        return { exitCode: 1, stderr: "FORBIDDEN: required supervision needs the embedded native agent tool." };
+      }
+      if (supervision !== "auto" && supervision !== "off") {
+        return { exitCode: 1, stderr: "INVALID_BODY: --supervision must be auto, required, or off." };
+      }
       const workers = Number.parseInt(flag("--workers") ?? "2", 10);
       const isolation = flag("--isolation") === "worktree" ? "worktree" : "shared";
       // `bb thread spawn` requires a project; the engine resolves it from --repo
@@ -639,6 +653,7 @@ export default async function plugin(bb: BbPluginApi) {
 
       const body = {
         brief,
+        supervision,
         workingContext: { repoPath: repo, isolation, ...(bbProject ? { bbProject } : {}) },
         config: {
           mode: "autonomous",
@@ -646,15 +661,17 @@ export default async function plugin(bb: BbPluginApi) {
           ...(Object.keys(models).length ? { models } : {}),
         },
       };
-      const res = await engineFetch<{ id: string }>("/crew/runs", { method: "POST", body });
+      const res = await engineFetch<unknown>("/crew/runs", { method: "POST", body });
       if (!res.ok) {
-        return { exitCode: 1, stderr: `Could not start the crew: ${res.error.message}` };
+        return { exitCode: 1, stderr: res.error.code === "unreachable"
+          ? START_RESPONSE_UNCERTAIN : `Could not start the crew: ${res.error.message}` };
       }
+      if (!isCrewStartReceipt(res.data, false)) return { exitCode: 1, stderr: START_RESPONSE_UNCERTAIN };
       const runId = res.data.id;
       const link = `the Postbox panel → Crew runs → ${runId}`;
       return {
         exitCode: 0,
-        stdout: `Started crew run ${runId}. Watch it in ${link}.`,
+        stdout: `Started crew run ${runId}. supervision=unbound (${supervision === "off" ? "supervision_off" : "CLI context is unattested"}). Watch it in ${link}.`,
       };
     },
   });

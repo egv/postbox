@@ -86,7 +86,7 @@ async function fixture() {
   };
 }
 
-it('shared-bearer native member tools fail closed before networking for every tool, credential and member role', async () => {
+it('shared-bearer native member and supervisor tools fail closed before networking', async () => {
   const f = await fixture();
   type Tool = { execute(params: unknown, ctx: { threadId: string }): Promise<unknown> };
   const tools = new Map<string, Tool>();
@@ -125,7 +125,24 @@ it('shared-bearer native member tools fail closed before networking for every to
       }
     }
   }
-  expect(tools.size).toBe(12);
+  expect([...tools.keys()].sort()).toEqual([
+    'crew_amend_graph',
+    'crew_claim_task',
+    'crew_heartbeat',
+    'crew_recover_review',
+    'crew_release',
+    'crew_report_outcome',
+    'crew_request_change',
+    'crew_reserve',
+    'crew_status',
+    'crew_submit_plan',
+    'crew_submit_review',
+    'postbox_advance_handoff',
+    'postbox_link_handoff',
+    'postbox_resolve_followup',
+    'postbox_start_crew',
+    'postbox_supervision',
+  ]);
   expect(h.services.store.getCrewRevision('default', f.run.id)).toBe(before);
 });
 

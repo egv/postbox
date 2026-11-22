@@ -19,7 +19,16 @@ const captureStream = {
 };
 
 /** Root structured logger. Writes to a stream that can be captured for tests. */
-export const logger: Logger = pino({ level: process.env.LOG_LEVEL ?? 'info' }, captureStream);
+export const logger: Logger = pino(
+  {
+    level: process.env.LOG_LEVEL ?? 'info',
+    redact: {
+      paths: ['req.headers["x-postbox-supervisor-proof"]', 'headers["x-postbox-supervisor-proof"]'],
+      remove: true,
+    },
+  },
+  captureStream,
+);
 
 /** Begin capturing structured log records; returns the (cleared) buffer. */
 export function startLogCapture(): Array<Record<string, unknown>> {

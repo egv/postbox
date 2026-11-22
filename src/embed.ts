@@ -1,16 +1,22 @@
 import { loadConfig } from './config/config';
 import { systemClock } from './domain/clock';
-import { BbCliSpawner } from './services/spawner';
-import { BbCliWaker } from './services/waker';
+import { BbCliSpawner, FakeSpawner } from './services/spawner';
+import { BbCliWaker, NoopWaker } from './services/waker';
 import { buildServices } from './services/container';
 import { buildApp } from './http/app';
 import { SqliteStore } from './store/sqlite/sqlite-store';
+import {
+  createSupervisorProofAuthority,
+  type IssueSupervisorProof,
+  type SupervisorBridge,
+} from './services/supervisor-proof';
 
 /** A running embedded engine: the loopback base URL to call, and teardown. */
 export interface EmbeddedEngine {
   baseUrl: string;
   dispose: () => Promise<void>;
   onActivity: (listener: () => void) => () => void;
+  issueSupervisorProof?: IssueSupervisorProof;
 }
 
 /**
@@ -24,16 +30,40 @@ export interface EmbeddedEngine {
  * Always local (unauthenticated) and loopback-only: it is reachable solely from
  * the hosting process. An external/remote engine remains a separate opt-in.
  */
-export async function startEmbeddedEngine(dbPath: string): Promise<EmbeddedEngine> {
+export async function startEmbeddedEngine(
+  dbPath: string,
+  wakeSupervisor?: SupervisorBridge['wake'],
+): Promise<EmbeddedEngine> {
   const config = loadConfig({ ...process.env, AUTH_MODE: 'local', POSTBOX_DB: dbPath });
   const store = new SqliteStore(config.dbPath);
-  const services = buildServices(config, store, systemClock, new BbCliSpawner(), new BbCliWaker());
+  const authority = wakeSupervisor ? createSupervisorProofAuthority(store, systemClock) : undefined;
+  const fake = process.env.POSTBOX_SPAWNER === 'none';
+  const services = buildServices(
+    config,
+    store,
+    systemClock,
+    fake ? new FakeSpawner() : new BbCliSpawner(),
+    fake ? new NoopWaker() : new BbCliWaker(),
+    undefined,
+    undefined,
+    authority && wakeSupervisor ? { verify: authority.verify, wake: wakeSupervisor } : undefined,
+  );
   const app = buildApp(services);
-  const addr = await app.listen({ port: 0, host: '127.0.0.1' });
+  let addr: string;
+  try {
+    addr = await app.listen({ port: 0, host: '127.0.0.1' });
+  } catch (error) {
+    authority?.close();
+    store.close();
+    throw error;
+  }
   services.reaper.start(config.heartbeatIntervalMs);
   services.retention.start(Math.max(config.retentionMs, 60_000));
   services.crew.startReviewRecoveryLoop(config.heartbeatIntervalMs);
+  services.crew.supervision.startMaintenance();
   const dispose = async (): Promise<void> => {
+    authority?.close();
+    services.crew.supervision.stopMaintenance();
     services.reaper.stop();
     services.retention.stop();
     await services.crew.stopReviewRecoveryLoop();
@@ -44,5 +74,6 @@ export async function startEmbeddedEngine(dbPath: string): Promise<EmbeddedEngin
     baseUrl: addr.replace(/\/+$/, ''),
     dispose,
     onActivity: (listener) => services.crew.onActivity(listener),
+    issueSupervisorProof: authority?.issue,
   };
 }

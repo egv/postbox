@@ -1,18 +1,20 @@
 /** Offline acceptance of actual dist/server.js. No live agents or shared data. */
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import type { BbPluginApi, JsonValue } from '@get-bb/plugin-sdk';
 import { makeHarness } from '../../tests/helpers';
 import { SqliteStore } from '../../src/store/sqlite/sqlite-store';
+import type { FollowupView, HandoffView } from '../../src/domain/supervision';
 
 const { default: plugin } = (await import(new URL('../dist/server.js', import.meta.url).href)) as {
   default(bb: BbPluginApi): Promise<void>;
 };
 const directory = mkdtempSync(join(tmpdir(), 'postbox-024-packaged-'));
-const priorDb = process.env.POSTBOX_DB;
+const environmentKeys = ['POSTBOX_DB', 'POSTBOX_SPAWNER', 'BB_CLI'] as const;
+const priorEnvironment = environmentKeys.map((key) => [key, process.env[key]] as const);
 const op = { tenantId: 'default', actorId: 'operator' };
 const fake = await makeHarness();
 const address = await fake.app.listen({ host: '127.0.0.1', port: 0 });
@@ -118,7 +120,7 @@ try {
   assert.equal(fake.services.store.listReviewsForTask(task.id).length, 0);
 
   // A second host boots the actual bundled engine on disposable synthetic rows.
-  // The only stored run is terminal, so it cannot dispatch a real member.
+  // All dispatches use FakeSpawner and repo resolution uses a private fixture.
   const databasePath = join(directory, 'embedded.sqlite');
   const seed = new SqliteStore(databasePath);
   seed.insertCrewRun({ ...run, id: 'synthetic-terminal', state: 'done' });
@@ -136,12 +138,25 @@ try {
   const started = deferred();
   const barrier = deferred();
   releaseWrite = barrier.resolve;
+  const supervisor = { threadId: 'thr_packaged_owner', projectId: 'prj_packaged' };
+  const resolver = join(directory, 'synthetic-thread-resolver');
+  writeFileSync(resolver, `#!${process.execPath}\n` + [
+    'const [, , scope, verb, thread, format] = process.argv;',
+    `if (scope !== 'thread' || verb !== 'show' || thread !== ${JSON.stringify(supervisor.threadId)} || format !== '--json') process.exit(37);`,
+    `console.log(${JSON.stringify(JSON.stringify({ environment: { path: directory }, thread: { projectId: supervisor.projectId } }))});`,
+  ].join('\n'), { mode: 0o700 });
   process.env.POSTBOX_DB = databasePath;
+  process.env.POSTBOX_SPAWNER = 'none';
+  process.env.BB_CLI = resolver;
   embedded = createFakePluginHost({
     pluginId: 'postbox', dataDir: join(directory, 'embedded-host'),
     settings: { organizeCrewThreads: false, hideCrewThreads: true },
     sdk: { threads: {
-      get: async () => thread,
+      send: async () => { throw new Error('Synthetic lost SDK send response'); },
+      get: async ({ threadId }) => {
+        if (threadId !== thread.id) throw new Error('Synthetic roster has no organizer metadata');
+        return thread;
+      },
       getPluginMetadata: async () => metadata,
       updatePluginMetadata: async (input: { set?: Record<string, JsonValue> }) => { metadata = { ...metadata, ...input.set }; return metadata; },
       update: async (input: { title?: string | null; parentThreadId?: string | null; visibility?: 'hidden' | 'visible' }) => {
@@ -156,6 +171,116 @@ try {
   const entry = embedded.harness.logEntries.find((item) => item.message.includes('postbox embedded engine listening at'))!;
   const engineAddress = entry.message.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
   assert.ok(engineAddress);
+
+  const native = embedded.harness.behavior.callAgentTool;
+  const cli = embedded.harness.behavior.runCli;
+  const readEngine = async <T,>(path: string): Promise<T> => {
+    const response = await fetch(`${engineAddress}/v1${path}`, { headers: { 'x-postbox-actor': 'synthetic-observer' } });
+    assert.equal(response.status, 200);
+    return await response.json() as T;
+  };
+  const asJson = <T,>(result: unknown): T => {
+    assert.equal(typeof result, 'string', JSON.stringify(result));
+    return JSON.parse(result as string) as T;
+  };
+  const baseline = (await readEngine<unknown[]>('/crew/runs')).length;
+  const argv = ['crew', 'synthetic CLI', '--repo', directory, '--project', supervisor.projectId];
+  const refused = await cli([...argv, '--supervision', 'required'], supervisor);
+  assert.equal(refused.exitCode, 1);
+  assert.match(refused.stderr ?? '', /FORBIDDEN/);
+  assert.equal((await readEngine<unknown[]>('/crew/runs')).length, baseline);
+  assert.ok(!(await readEngine<Array<{ id: string }>>('/actors')).some(({ id }) => id === 'postbox-supervisor:thr_packaged_owner'));
+  for (const extra of [[], ['--supervision', 'off']]) {
+    const launched = await cli([...argv, ...extra], supervisor);
+    assert.equal(launched.exitCode, 0);
+    assert.match(launched.stdout ?? '', /supervision=unbound/);
+  }
+
+  let privateProof: string | null = null;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    if (String(input) === `${engineAddress}/v1/crew/runs/from-thread`) {
+      const headers = new Headers(init?.headers);
+      privateProof = headers.get('x-postbox-supervisor-proof');
+      assert.equal(headers.get('x-postbox-actor'), 'postbox-supervisor:thr_packaged_owner');
+      assert.equal(String(init?.body).includes(privateProof ?? 'no-private-proof'), false);
+    }
+    return originalFetch(input, init);
+  };
+  let producer: unknown;
+  let consumer: unknown;
+  try {
+    producer = await native('postbox_start_crew', { brief: 'synthetic native producer', workers: 1 }, supervisor);
+    consumer = await native('postbox_start_crew', { brief: 'synthetic native consumer', workers: 1, supervision: 'required' }, supervisor);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.equal(typeof privateProof, 'string');
+  const runId = (result: unknown) => {
+    assert.equal(typeof result, 'string', JSON.stringify(result));
+    assert.match(result as string, /supervision=supervised/);
+    const id = (result as string).match(/Started crew run ([A-Z0-9]+)/)?.[1];
+    assert.ok(id);
+    return id;
+  };
+  const sourceRun = runId(producer);
+  const consumerRun = runId(consumer);
+  const memberCtx = async (id: string, role: string) => {
+    const { members } = await readEngine<{ members: { role: string; bbThreadId: string | null }[] }>(`/crew/runs/${id}`);
+    const threadId = members.findLast((item) => item.role === role)?.bbThreadId;
+    assert.ok(threadId, `missing synthetic ${role} in ${id}: ${JSON.stringify(members)}`);
+    return { ...supervisor, threadId };
+  };
+  const nativeQuery = async () => asJson<{
+    followups: FollowupView[]; handoffs: HandoffView[]; runs: { id: string; revision: number }[];
+  }>(await native('postbox_supervision', {}, supervisor));
+  for (const id of [sourceRun, consumerRun]) {
+    assert.match(String(await native('crew_submit_plan', { tasks: [{ id: 'work', description: 'synthetic' }] }, await memberCtx(id, 'planner'))), /Plan submitted/);
+  }
+  const memberQuery = await native('postbox_supervision', {}, await memberCtx(sourceRun, 'planner'));
+  assert.equal(typeof memberQuery === 'object' && memberQuery !== null && 'isError' in memberQuery && memberQuery.isError, true);
+  const claim = async (id: string) => asJson<{ id: string; attempt: number }>(await native('crew_claim_task', {}, await memberCtx(id, 'worker')));
+  const sourceTask = await claim(sourceRun);
+  const consumerTask = await claim(consumerRun);
+  assert.match(String(await native('crew_report_outcome', { taskId: sourceTask.id, expectedAttempt: sourceTask.attempt, outcome: 'completed' }, await memberCtx(sourceRun, 'worker'))), /reported completed/);
+  const reviewed = asJson<{ state: string }>(await native('crew_submit_review', {
+    taskId: sourceTask.id, expectedAttempt: sourceTask.attempt, decision: 'SHIP', feedback: 'exact synthetic artifact',
+  }, await memberCtx(sourceRun, 'reviewer')));
+  assert.equal(reviewed.state, 'completed');
+  assert.match(String(await native('crew_report_outcome', { taskId: consumerTask.id, expectedAttempt: consumerTask.attempt, outcome: 'failed' }, await memberCtx(consumerRun, 'worker'))), /reported failed/);
+  const owned = await nativeQuery();
+  assert.equal(owned.runs.length, 2);
+  const sourceDuty = owned.followups.find(({ kind }) => kind === 'ship')!;
+  assert.equal(sourceDuty.runId, sourceRun);
+  const revision = (id: string) => owned.runs.find(({ id: value }) => value === id)!.revision;
+  const linked = asJson<HandoffView>(await native('postbox_link_handoff', {
+    key: 'packaged-link', expectedProducerRevision: revision(sourceRun), expectedConsumerRevision: revision(consumerRun),
+    sourceEventId: sourceDuty.id, expectedSourceEventVersion: sourceDuty.version,
+    producer: { runId: sourceRun, taskId: sourceTask.id, attempt: sourceTask.attempt, reviewId: sourceDuty.triggerId },
+    consumer: { runId: consumerRun, taskId: consumerTask.id, attempt: consumerTask.attempt },
+    artifact: { repository: 'synthetic', producerWorkspace: 'source', consumerWorkspace: 'target',
+      baseCommit: 'a'.repeat(40), patchDigest: 'b'.repeat(64), reviewEvidence: ['synthetic review'] },
+  }, supervisor));
+  assert.equal(linked.stage, 'open');
+  const cancelled = asJson<HandoffView>(await native('postbox_advance_handoff', {
+    key: 'packaged-cancel', consumerRunId: consumerRun, handoffId: linked.id, expectedVersion: linked.version,
+    action: 'cancelled', reason: 'cancel synthetic link', evidence: ['fixture'],
+  }, supervisor));
+  assert.equal(cancelled.stage, 'cancelled');
+  const disposedDuty = asJson<FollowupView>(await native('postbox_resolve_followup', {
+    key: 'packaged-resolve', runId: sourceRun, eventId: sourceDuty.id, expectedVersion: sourceDuty.version,
+    disposition: 'handled', reason: 'fixture assessed', evidence: ['fixture'],
+  }, supervisor));
+  assert.equal(disposedDuty.status, 'handled');
+  const sends = embedded.harness.inspection.sdk.callsTo('threads.send');
+  assert.ok(sends.length > 0);
+  for (const [input] of sends) {
+    assert.deepEqual(input, { threadId: supervisor.threadId, mode: 'auto', input: [{
+      type: 'text', text: 'Postbox has unresolved follow-up for your crew. Use postbox_supervision to inspect and act on your owned duties. Inspect any unknown launch before retrying or starting a replacement.', mentions: [],
+    }] });
+  }
+  assert.equal(JSON.stringify({ producer, consumer, owned, linked, disposedDuty, sends, logs: embedded.harness.logEntries })
+    .includes(privateProof!), false);
   await embedded.harness.behavior.setSettings({ organizeCrewThreads: true, hideCrewThreads: true });
   await embedded.harness.behavior.callRpc('previewFinishedCrewThreads', null);
   assert.equal(thread.visibility, 'hidden');
@@ -184,15 +309,24 @@ try {
   releaseWrite();
   await deadline(shutdown);
   await assert.rejects(fetch(`${engineAddress}/v1/crew/runs`));
+  const reopened = new SqliteStore(databasePath);
+  try {
+    const persisted = [sourceRun, consumerRun].flatMap((id) => reopened.listSupervisionRecords('default', { runId: id }));
+    assert.ok(persisted.some((record) => record.kind === 'command' && record.operation === 'resolve'));
+    assert.equal(JSON.stringify(persisted).includes(privateProof!), false);
+  } finally { reopened.close(); }
   assert.equal(embedded.harness.inspection.sdk.callsTo('threads.spawn').length, 0);
   assert.equal(external.harness.inspection.sdk.callsTo('threads.spawn').length, 0);
   console.log(JSON.stringify({
     packagedServer: 'passed', externalEngine: 'synthetic FakeSpawner/FakeWaker only',
-    embeddedEngine: 'actual bundled engine; disposable terminal-only SQLite',
+    embeddedEngine: 'actual bundled engine; disposable SQLite, FakeSpawner, NoopWaker and synthetic resolver executable',
     retryReplay: 'same durable result; one attempt', nativeConflictStatus: 409,
     staleNativeReview: 'rejected; zero reviews inserted', directActivityBridge: 'observed native reconciliation',
     preferenceAndOwnership: 'disabled startup, hidden before first write, manual title preserved, canonical postbox metadata',
     sdkLifecycle: 'actual SDK hook awaited begun native write before embedded HTTP closure',
+    nativeSupervision: 'private SDK origin bound; member refused; all four native operator tools exercised; actor-only receipts; no proof leakage',
+    cliSupervision: 'forwarded context refuses required without writes; auto and off are unbound',
+    supervisorWake: 'actual SDK send seam in auto mode, synthetic lost response',
     sdkAgentsSpawned: 0, liveEngineUsed: false, productionAdoption: false,
   }));
 } finally {
@@ -200,6 +334,8 @@ try {
   await embedded?.harness.lifecycle.dispose();
   await external.harness.lifecycle.dispose();
   await fake.app.close();
-  if (priorDb === undefined) delete process.env.POSTBOX_DB; else process.env.POSTBOX_DB = priorDb;
+  for (const [key, value] of priorEnvironment) {
+    if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  }
   rmSync(directory, { recursive: true, force: true });
 }

@@ -1,3 +1,4 @@
+import { supervisionOperations } from '../../specs/029-owned-followthrough/schemas';
 import { ActorSchema, ErrorSchema, RegisterActorSchema } from './common';
 import {
   AckRequestSchema,
@@ -10,6 +11,7 @@ import {
 import {
   CrewRunSummarySchema,
   StartCrewRunSchema,
+  StartCrewFromThreadSchema,
   RetryTaskSchema,
   TerritoryUpdateSchema,
   RegistryEntrySchema,
@@ -48,11 +50,46 @@ export function buildOpenApiDocument(): Record<string, unknown> {
     'application/json': { schema: { $ref: `#/components/schemas/${schema.$id}` } },
   });
 
+  const supervisionPaths = Object.fromEntries(
+    Object.values(supervisionOperations).map((op) => [
+      `/crew/supervision/${op.path}`,
+      {
+        post: {
+          operationId: op.mcp,
+          description: op.description,
+          security: [{ supervisorProof: [] }],
+          requestBody: { required: true, content: json(op.schema) },
+          responses: {
+            '200': { description: 'Origin-owned result' },
+            '400': errorResponse,
+            '403': errorResponse,
+            '404': errorResponse,
+            '409': errorResponse,
+          },
+        },
+      },
+    ]),
+  );
+
   return {
     openapi: '3.1.0',
     info: { title: 'Postbox API', version: '0.1.0' },
     servers: [{ url: 'http://localhost:7000/v1' }],
     paths: {
+      ...supervisionPaths,
+      '/crew/runs/from-thread': {
+        post: {
+          operationId: 'startCrewFromThread',
+          requestBody: { required: true, content: json(StartCrewFromThreadSchema) },
+          responses: {
+            '201': { description: 'Started with supervision binding status' },
+            '400': errorResponse,
+            '403': errorResponse,
+            '404': errorResponse,
+            '409': errorResponse,
+          },
+        },
+      },
       '/actors': {
         post: {
           operationId: 'registerActor',
@@ -93,7 +130,12 @@ export function buildOpenApiDocument(): Record<string, unknown> {
         post: {
           operationId: 'startCrewRun',
           requestBody: { required: true, content: json(StartCrewRunSchema) },
-          responses: { '201': { description: 'Started' }, '400': errorResponse },
+          responses: {
+            '201': { description: 'Started with supervision binding status' },
+            '400': errorResponse,
+            '403': errorResponse,
+            '409': errorResponse,
+          },
         },
         get: {
           operationId: 'listCrewRuns',
@@ -268,6 +310,9 @@ export function buildOpenApiDocument(): Record<string, unknown> {
       },
     },
     components: {
+      securitySchemes: {
+        supervisorProof: { type: 'apiKey', in: 'header', name: 'x-postbox-supervisor-proof' },
+      },
       schemas: {
         TaskOutcome: OutcomeSchema,
         CrewChangeRequest: ChangeRequestSchema,
@@ -282,6 +327,10 @@ export function buildOpenApiDocument(): Record<string, unknown> {
         AckResult: AckResultSchema,
         CrewRunSummary: CrewRunSummarySchema,
         StartCrewRun: StartCrewRunSchema,
+        StartCrewFromThread: StartCrewFromThreadSchema,
+        ...Object.fromEntries(
+          Object.values(supervisionOperations).map(({ schema }) => [schema.$id, schema]),
+        ),
         ReviewSubmission: ReviewSubmissionSchema,
         RetryTask: RetryTaskSchema,
         TerritoryUpdate: TerritoryUpdateSchema,

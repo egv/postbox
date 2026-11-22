@@ -1,3 +1,10 @@
+import {
+  supervisorOriginKey,
+  type SupervisorOrigin,
+  type SupervisionCursor,
+  type SupervisionOriginPageEntry,
+  type SupervisionRecord,
+} from '../../domain/supervision';
 import { TransactionEffects } from '../transaction-effects';
 import Database from 'better-sqlite3';
 import type { Database as DB } from 'better-sqlite3';
@@ -930,6 +937,108 @@ export class SqliteStore implements Store {
         );
       return structuredClone(record);
     });
+  }
+
+  appendSupervisionRecord(record: SupervisionRecord): void {
+    assertCrewMutationAllowed();
+    const result = this.db
+      .prepare(
+        `INSERT INTO crew_supervision_record(tenant_id, run_id, origin_key, kind, record_key, record_json)
+      VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+      )
+      .run(
+        record.origin.tenantId,
+        record.runId,
+        supervisorOriginKey(record.origin),
+        record.kind,
+        record.key,
+        JSON.stringify(record),
+      );
+    if (!result.changes) throw new PostboxError('CONFLICT', 'duplicate supervision record');
+  }
+
+  listSupervisionRecords(
+    tenantId: string,
+    filter: { runId: string } | { origin: SupervisorOrigin },
+  ): SupervisionRecord[] {
+    const rows = (
+      'runId' in filter
+        ? this.db
+            .prepare(
+              'SELECT record_json FROM crew_supervision_record WHERE tenant_id = ? AND run_id = ? ORDER BY sequence',
+            )
+            .all(tenantId, filter.runId)
+        : this.db
+            .prepare(
+              'SELECT record_json FROM crew_supervision_record WHERE tenant_id = ? AND origin_key = ? ORDER BY sequence',
+            )
+            .all(tenantId, supervisorOriginKey(filter.origin))
+    ) as Array<{ record_json: string }>;
+    return rows.map(({ record_json }) => JSON.parse(record_json) as SupervisionRecord);
+  }
+
+  getSupervisionCommand(
+    origin: SupervisorOrigin,
+    key: string,
+  ): Extract<SupervisionRecord, { kind: 'command' }> | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT record_json FROM crew_supervision_record
+      WHERE tenant_id = ? AND origin_key = ? AND record_key = ? AND kind = 'command'`,
+      )
+      .get(origin.tenantId, supervisorOriginKey(origin), key) as
+      { record_json: string } | undefined;
+    return row
+      ? (JSON.parse(row.record_json) as Extract<SupervisionRecord, { kind: 'command' }>)
+      : undefined;
+  }
+
+  supervisionOriginUpperBound(): number {
+    const row = this.db
+      .prepare(
+        `SELECT coalesce(max(sequence), 0) AS bound
+      FROM crew_supervision_record WHERE kind = 'origin'`,
+      )
+      .get() as { bound: number };
+    return row.bound;
+  }
+
+  listSupervisionOrigins(cursor: SupervisionCursor, limit: number): SupervisionOriginPageEntry[] {
+    const rows = this.db
+      .prepare(
+        `
+      SELECT record.sequence, record.record_json FROM crew_supervision_record AS record
+      JOIN (
+        SELECT min(sequence) AS first_sequence FROM crew_supervision_record
+        WHERE kind = 'origin' AND sequence <= ? GROUP BY origin_key
+        HAVING min(sequence) > ? ORDER BY first_sequence LIMIT ?
+      ) AS page ON page.first_sequence = record.sequence
+      ORDER BY record.sequence
+    `,
+      )
+      .all(cursor.through, cursor.after, limit) as Array<{ sequence: number; record_json: string }>;
+    return rows.map(({ sequence, record_json }) => ({
+      sequence,
+      origin: (JSON.parse(record_json) as SupervisionRecord).origin,
+    }));
+  }
+
+  getSupervisionCursor(): SupervisionCursor | undefined {
+    return this.db
+      .prepare(
+        'SELECT after_sequence AS after, through_sequence AS through FROM crew_supervision_cursor WHERE id = 1',
+      )
+      .get() as SupervisionCursor | undefined;
+  }
+
+  setSupervisionCursor(cursor: SupervisionCursor): void {
+    assertCrewMutationAllowed();
+    this.db
+      .prepare(
+        `INSERT INTO crew_supervision_cursor(id, after_sequence, through_sequence) VALUES (1, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET after_sequence = excluded.after_sequence, through_sequence = excluded.through_sequence`,
+      )
+      .run(cursor.after, cursor.through);
   }
 
   insertTask(t: Task): void {

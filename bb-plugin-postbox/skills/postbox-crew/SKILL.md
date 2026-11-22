@@ -112,21 +112,50 @@ either way it is the single source of truth, applied the next time a crew starts
 
 - **From chat (this thread's repo):** ask the agent to "start a Postbox crew to
   do X" (it calls the `postbox_start_crew` tool), or type `/crew <brief>` in the
-  composer. No repo path needed — it resolves this thread's repo.
+  composer. No repo path is needed. The embedded native agent tool resolves
+  this thread's repo and supervises by default. Set `supervision: required` to
+  refuse an unbound launch or `supervision: off` for an ordinary run.
 - **From the CLI (any repo):**
   ```bash
   bb postbox crew "<brief>" --repo <path> [--project <id>] [--workers N] \
     [--isolation shared|worktree] \
-    [--model-planner X --model-worker Y --model-reviewer Z]
+    [--model-planner X --model-worker Y --model-reviewer Z] [--supervision auto|off]
   ```
   The engine spawns members with `bb thread spawn`, which **requires a bb
   project**. It auto-resolves the project from `--repo` (and from the calling
   thread for a chat start). Pass `--project <id>` only when the repo is a git
   worktree whose path is not a registered project source — `bb project list`
   shows the ids.
+  CLI launches are unbound. The forwarded CLI thread and project IDs do not
+  authorize ownership, so `--supervision required` fails before creating a run.
 
 Watch progress in the **Postbox** sidebar panel (task graph, members, review
 decisions; Pause / Resume / Cancel / Steer).
+
+## Acting on owned follow-ups
+
+When Postbox wakes your originating supervisor thread, call `postbox_supervision`
+and act on its unresolved duties. Review the exact SHIP or blocker and inspect
+the consumer's current task, attempt and workspace. A wake or inbox
+acknowledgment leaves the duty open. If dispatch is UNKNOWN, inspect the
+original launch before trying a replacement.
+
+If you already have Git authority as the originating owner, perform the
+technical follow-through under that authority. Use `postbox_link_handoff` to
+pin the source SHIP duty, parked consumer, reviewed patch digest and base, and
+both workspaces. Publish the reviewed artifact and use
+`postbox_advance_handoff` to record its commit. Transfer that exact artifact
+into the consumer workspace, run the relevant checks there, and record the
+publication receipt, checked commit, passing evidence and guidance before
+requesting continuation. These are your attestations of what you checked.
+Continue the same run through the handoff when its guards permit.
+
+Escalate a genuine permission or behavior decision with reason and evidence.
+An escalated handoff keeps its gate until you explicitly cancel it. Cancellation
+leaves the consumer parked. Use `postbox_resolve_followup` for the remaining
+duties when their disposition is known. Git permissions stay with the existing
+owner, and crew writers and reviewers must follow their existing publication
+restrictions.
 
 ## Recovering a parked task
 
@@ -247,3 +276,13 @@ Manual retry supports paired `key` / `expectedRevision` for an uncertain-respons
 replay. Keep the same payload/key for an identical retry. A definite conflict
 requires a fresh status/action. An unresolved structured decision/planner request
 must be resolved through that flow before manual retry.
+
+### Missing crew-start response
+
+Start is non-idempotent. If its response is missing, query `postbox_supervision`
+in the originating thread, paginate all results, and inspect the original run
+and native dispatch. Continue the original when identified; do not automatically
+resend Start or launch a replacement while unresolved. An empty page, planning
+state or `unknownDispatch=false` is not proof that no planner started. A new
+Start call requests a new launch, even with identical arguments. UNKNOWN native
+dispatch remains a separate admission fence.

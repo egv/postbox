@@ -52,6 +52,8 @@ it('documents and serves the awareness HTTP contract', async () => {
     id: expect.any(String),
     state: 'planning',
     createdAt: expect.any(String),
+    supervision: 'unbound',
+    supervisionReason: 'trusted_native_origin_unavailable',
   });
   const a = start.json().id as string;
   const next = await h.app.inject({

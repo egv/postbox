@@ -35,7 +35,9 @@ import {
 import type { Services } from '../../services/container';
 import { crewRunView } from '../../services/crew';
 import { mergeCrewConfig } from '../../services/project-config';
-import { requireCaller, resolveAuth } from '../auth';
+import { requireCaller, resolveAuth, resolveSupervisorAuth } from '../auth';
+import { supervisionOperations } from '../../../specs/029-owned-followthrough/schemas';
+import { supervisorForbidden } from '../../services/supervisor-proof';
 
 /** The GET/PUT config response: the parsed file + the merged effective roles. */
 function projectConfigView(services: Services, tenantId: string, repoPath: string) {
@@ -63,13 +65,40 @@ function strictBody(schema: TSchema) {
 }
 
 export function registerCrewRoutes(app: FastifyInstance, services: Services): void {
+  for (const [operation, contract] of Object.entries(supervisionOperations)) {
+    const name = operation as keyof typeof supervisionOperations;
+    app.post(
+      `/crew/supervision/${contract.path}`,
+      {
+        schema: { body: contract.schema },
+        // Fastify's default removeAdditional can strip a valid field while
+        // visiting a different branch of the advance action union.
+        validatorCompiler: () => (body) => Value.Check(contract.schema, body),
+      },
+      (request) => {
+        const auth = resolveSupervisorAuth(services, request);
+        return services.crew.supervision[name](
+          requireCaller(auth),
+          auth.supervisorProof,
+          request.body,
+        );
+      },
+    );
+  }
+
   app.post<{ Body: StartCrewRunInput }>(
     '/crew/runs',
     { schema: { body: StartCrewRunSchema } },
     async (request, reply) => {
-      const caller = requireCaller(resolveAuth(services, request));
-      const run = await services.crew.start(caller, request.body);
-      void reply.status(201).send({ id: run.id, state: run.state, createdAt: run.createdAt });
+      const auth = resolveSupervisorAuth(services, request);
+      const run = await services.crew.start(
+        requireCaller(auth),
+        request.body,
+        auth.supervisorProof,
+      );
+      void reply
+        .status(201)
+        .send(services.crew.supervision.startView(run, request.body.supervision));
     },
   );
 
@@ -85,22 +114,41 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
     '/crew/runs/from-thread',
     { schema: { body: StartCrewFromThreadSchema } },
     async (request, reply) => {
-      const caller = requireCaller(resolveAuth(services, request));
-      const { threadId, brief, workers, isolation } = request.body;
+      const auth = resolveSupervisorAuth(services, request);
+      const caller = requireCaller(auth);
+      const { threadId, brief, workers, isolation, supervision } = request.body;
+      const startingOrigin = services.crew.supervision.startOrigin(
+        caller,
+        supervision,
+        auth.supervisorProof,
+      );
+      if (startingOrigin && startingOrigin.threadId !== threadId) throw supervisorForbidden();
       // The thread resolves both its repo AND its bb project id — the latter is
       // what `bb thread spawn --project` needs, so a chat-started crew needs no
       // flag (the project is authoritative from the calling thread).
       const { repoPath, projectId } = await services.threadResolver.resolve(threadId);
-      const run = await services.crew.start(caller, {
-        brief,
-        workingContext: {
-          repoPath,
-          ...(isolation ? { isolation } : {}),
-          ...(projectId ? { bbProject: projectId } : {}),
+      const currentOrigin = services.crew.supervision.startOrigin(
+        caller,
+        supervision,
+        auth.supervisorProof,
+      );
+      if (currentOrigin && projectId && currentOrigin.projectId !== projectId)
+        throw supervisorForbidden();
+      const run = await services.crew.start(
+        caller,
+        {
+          brief,
+          supervision,
+          workingContext: {
+            repoPath,
+            ...(isolation ? { isolation } : {}),
+            ...(projectId ? { bbProject: projectId } : {}),
+          },
+          ...(workers ? { config: { workerConcurrency: workers } } : {}),
         },
-        ...(workers ? { config: { workerConcurrency: workers } } : {}),
-      });
-      void reply.status(201).send({ id: run.id, state: run.state, createdAt: run.createdAt });
+        auth.supervisorProof,
+      );
+      void reply.status(201).send(services.crew.supervision.startView(run, supervision));
     },
   );
 
