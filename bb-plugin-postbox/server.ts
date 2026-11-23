@@ -430,7 +430,7 @@ export default async function plugin(bb: BbPluginApi) {
   const engineListeners = new Set<() => void>();
   const wakeEngine = () => { for (const listener of engineListeners) listener(); };
   const fetchEngine = createEngineFetch(base, engineToken);
-  async function engineFetch<T>(path: string, init?: { method?: string; body?: unknown }): Promise<EngineResult<T>> {
+  async function engineFetch<T>(path: string, init?: { method?: string; body?: unknown; expectedStatus?: number }): Promise<EngineResult<T>> {
     const result = await fetchEngine<T>(path, init);
     if (result.ok && init?.method && init.method !== "GET") wakeEngine();
     return result;
@@ -661,9 +661,9 @@ export default async function plugin(bb: BbPluginApi) {
           ...(Object.keys(models).length ? { models } : {}),
         },
       };
-      const res = await engineFetch<unknown>("/crew/runs", { method: "POST", body });
+      const res = await engineFetch<unknown>("/crew/runs", { method: "POST", body, expectedStatus: 201 });
       if (!res.ok) {
-        return { exitCode: 1, stderr: res.error.code === "unreachable"
+        return { exitCode: 1, stderr: (res.error.code === "unreachable" || (res.error.status !== undefined && res.error.status >= 200 && res.error.status < 300))
           ? START_RESPONSE_UNCERTAIN : `Could not start the crew: ${res.error.message}` };
       }
       if (!isCrewStartReceipt(res.data, false)) return { exitCode: 1, stderr: START_RESPONSE_UNCERTAIN };

@@ -21,7 +21,8 @@ export function isCrewStartReceipt(value: unknown, supervised: boolean): value i
     typeof receipt.state !== 'string' ||
     !['planning', 'executing', 'reviewing', 'paused', 'done', 'stopped', 'failed'].includes(receipt.state) ||
     typeof receipt.createdAt !== 'string' || receipt.createdAt.length > 100 ||
-    !Number.isFinite(Date.parse(receipt.createdAt))
+    !Number.isFinite(Date.parse(receipt.createdAt)) ||
+    new Date(receipt.createdAt).toISOString() !== receipt.createdAt
   ) return false;
   if (supervised ? receipt.supervision !== 'supervised' :
       receipt.supervision !== undefined && receipt.supervision !== 'unbound') return false;

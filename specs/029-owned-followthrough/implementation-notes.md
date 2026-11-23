@@ -57,3 +57,8 @@ supervised start requires a supervised receipt; it cannot silently downgrade to
 unbound. Ordinary external starts can still accept a complete legacy creation
 receipt and explicitly report unbound. The server may already have committed
 the run when a reply is lost; the caller must inspect the original as above.
+
+Creation receipts also require `201 Created` and the canonical UTC ISO timestamp
+emitted by the engine. JavaScript date normalization is insufficient: numeric
+strings and impossible calendar dates must not become successful launches. An
+unexpected success status follows the same inspection path, without resending.

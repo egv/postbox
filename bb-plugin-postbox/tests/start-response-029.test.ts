@@ -20,7 +20,7 @@ import { FakeWaker } from '../../tests/helpers';
 
 const context = { threadId: 'thr_response_owner', projectId: 'prj_response_owner', signal: new AbortController().signal };
 const owner = { tenantId: 'default', actorId: `postbox-supervisor:${context.threadId}` };
-type Damage = 'read_failure' | 'null' | 'missing_id' | 'wrong_supervision' | 'legacy';
+type Damage = 'read_failure' | 'null' | 'missing_id' | 'wrong_supervision' | 'legacy' | 'non_timestamp' | 'impossible_day' | 'accepted';
 
 describe.each(['memory', 'sqlite'] as const)('029 committed start response %s', (backend) => {
   let directory: string;
@@ -73,17 +73,20 @@ describe.each(['memory', 'sqlite'] as const)('029 committed start response %s', 
         controller.error(new TypeError('synthetic response body interrupted after committed headers'));
       } }), { status: 201 });
       let body: unknown = null;
+      if (damage === 'non_timestamp') body = { ...correct, createdAt: '0' };
+      if (damage === 'impossible_day') body = { ...correct, createdAt: '2026-02-30T12:00:00.000Z' };
+      if (damage === 'accepted') body = correct;
       if (damage === 'missing_id') body = { ...correct, id: undefined };
       if (damage === 'wrong_supervision') body = { ...correct, supervision: correct.supervision === 'supervised' ? 'unbound' : 'supervised' };
       if (damage === 'legacy') {
         const { id, state, createdAt } = correct;
         body = { id, state, createdAt };
       }
-      return new Response(JSON.stringify(body), { status: 201, headers: { 'content-type': 'application/json' } });
+      return new Response(JSON.stringify(body), { status: damage === 'accepted' ? 202 : 201, headers: { 'content-type': 'application/json' } });
     });
   }
 
-  it.each(['read_failure', 'null', 'missing_id', 'wrong_supervision'] as const)('native refuses incomplete committed receipt: %s', async (damage) => {
+  it.each(['read_failure', 'null', 'missing_id', 'wrong_supervision', 'non_timestamp', 'impossible_day', 'accepted'] as const)('native refuses incomplete committed receipt: %s', async (damage) => {
     registerCrewTools(host.bb, { baseUrl, token: '', issueSupervisorProof: authority.issue });
     damageResponse(damage, '/v1/crew/runs/from-thread');
     const result = await host.harness.behavior.callAgentTool('postbox_start_crew',
@@ -101,7 +104,7 @@ describe.each(['memory', 'sqlite'] as const)('029 committed start response %s', 
     expect(query.runs).toEqual([expect.objectContaining({ id: run.id, state: 'planning' })]);
   });
 
-  it.each(['read_failure', 'null', 'missing_id', 'wrong_supervision'] as const)('CLI refuses incomplete committed receipt: %s', async (damage) => {
+  it.each(['read_failure', 'null', 'missing_id', 'wrong_supervision', 'non_timestamp', 'impossible_day', 'accepted'] as const)('CLI refuses incomplete committed receipt: %s', async (damage) => {
     await plugin(host.bb);
     damageResponse(damage, '/v1/crew/runs');
     const result = await host.harness.behavior.runCli(['crew', 'committed CLI response fixture',

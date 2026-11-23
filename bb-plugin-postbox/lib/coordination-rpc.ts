@@ -26,7 +26,7 @@ export function createEngineFetch(baseUrl: string, token: string) {
   const base = baseUrl.replace(/\/+$/, "");
   return async function engineFetch<T>(
     path: string,
-    init?: { method?: string; body?: unknown },
+    init?: { method?: string; body?: unknown; expectedStatus?: number },
   ): Promise<EngineResult<T>> {
     const headers: Record<string, string> = {};
     if (init?.body !== undefined) headers["content-type"] = "application/json";
@@ -43,6 +43,10 @@ export function createEngineFetch(baseUrl: string, token: string) {
           ok: false,
           error: { code: "unauthorized", message: "engine rejected credential", status: 401 },
         };
+      if (res.ok && init?.expectedStatus !== undefined && res.status !== init.expectedStatus) {
+        await res.body?.cancel().catch(() => {});
+        return { ok: false, error: { code: "engineError", message: "unexpected success status for creation", status: res.status } };
+      }
       if (!res.ok && res.status !== 204) {
         const body: unknown = await res.json().catch(() => null);
         const message =

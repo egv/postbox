@@ -399,7 +399,7 @@ export function registerCrewTools(
           proof,
         });
         if (r.status >= 400) return err(`Could not start the crew: ${ok(r.data)}`);
-        if (!isCrewStartReceipt(r.data, proof !== undefined)) return err(START_RESPONSE_UNCERTAIN);
+        if (r.status !== 201 || !isCrewStartReceipt(r.data, proof !== undefined)) return err(START_RESPONSE_UNCERTAIN);
         const result = r.data;
         const runId = result.id;
         const supervision = result?.supervision === "supervised"
