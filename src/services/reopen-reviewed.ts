@@ -13,6 +13,25 @@ export interface ReviewReopen {
 
 /** Private embedded operator path, not a crew tool or a local-header HTTP route. */
 export function reopenReviewed(store: SqliteStore, request: ReviewReopen): void {
+  reopenParkedTask(store, request, null);
+}
+
+export interface WorkerDecision extends ReviewReopen {
+  failureId: string;
+}
+
+/** Separate operator action for a first, unreviewed worker refusal after a human decision. */
+export function resolveWorkerDecision(store: SqliteStore, request: WorkerDecision): void {
+  if (request.attempt !== 0 || !/^[A-Z0-9]{26}$/.test(request.failureId))
+    throw new Error('Requires a first-attempt worker failure event');
+  reopenParkedTask(store, request, request.failureId);
+}
+
+function reopenParkedTask(
+  store: SqliteStore,
+  request: ReviewReopen,
+  failureId: string | null,
+): void {
   const { projectId, threadId, runId, taskKey, attempt } = request;
   const reason = request.reason.trim();
   if (
@@ -21,7 +40,7 @@ export function reopenReviewed(store: SqliteStore, request: ReviewReopen): void 
     !reason ||
     reason.length > 2000 ||
     !Number.isSafeInteger(attempt) ||
-    attempt < 1
+    attempt < (failureId === null ? 1 : 0)
   )
     throw new Error('Invalid operator context, attempt or reason');
   store.withImmediateTransaction(() => {
@@ -44,11 +63,24 @@ export function reopenReviewed(store: SqliteStore, request: ReviewReopen): void 
       !task ||
       task.state !== 'needs_human' ||
       task.attempt !== attempt ||
-      attempt < run.config.reviewIterationCap
+      (failureId === null && attempt < run.config.reviewIterationCap)
     )
-      throw new Error('Task is not parked at the expected review cap attempt');
+      throw new Error('Task is not parked at the expected attempt');
     const reviews = store.listReviewsForTask(task.id);
-    if (
+    const history = store.listCrewActivity(runId);
+    if (failureId !== null) {
+      const last = history.filter((e) => e.taskId === task.id).at(-1);
+      if (
+        reviews.length ||
+        !last ||
+        last.kind !== 'task_failed' ||
+        last.id !== failureId ||
+        last.role !== 'worker' ||
+        !last.actorId ||
+        last.actorId !== task.claimedBy
+      )
+        throw new Error('No matching unreviewed worker refusal');
+    } else if (
       !reviews.some((r) => r.attempt === attempt - 1 && r.decision === 'NEEDS_WORK') ||
       reviews.some((r) => r.attempt >= attempt || r.decision === 'SHIP')
     )
@@ -73,13 +105,16 @@ export function reopenReviewed(store: SqliteStore, request: ReviewReopen): void 
       task.dependsOn.some((id) => !shipped.has(id))
     )
       throw new Error('Other work is runnable or a prerequisite is unshipped');
-    const summary = `reopened ${taskKey} for attempt ${attempt}`;
+    const summary =
+      failureId === null
+        ? `reopened ${taskKey} for attempt ${attempt}`
+        : `resolved worker refusal ${failureId} for ${taskKey}`;
     if (
-      store
-        .listCrewActivity(runId)
-        .some((e) => e.kind === 'task_reopened' && e.taskId === task.id && e.summary === summary)
+      history.some(
+        (e) => e.kind === 'task_reopened' && e.taskId === task.id && e.summary === summary,
+      )
     )
-      throw new Error('This review attempt was already reopened');
+      throw new Error('This authorization was already consumed');
     const now = new Date().toISOString();
     store.updateTask({
       ...task,

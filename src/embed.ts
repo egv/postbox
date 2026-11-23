@@ -1,6 +1,11 @@
 import { loadConfig } from './config/config';
 import { systemClock } from './domain/clock';
-import { reopenReviewed, type ReviewReopen } from './services/reopen-reviewed';
+import {
+  reopenReviewed,
+  resolveWorkerDecision,
+  type WorkerDecision,
+  type ReviewReopen,
+} from './services/reopen-reviewed';
 import { DEFAULT_TENANT } from './domain/types';
 import { BbCliSpawner } from './services/spawner';
 import { BbCliWaker } from './services/waker';
@@ -12,6 +17,7 @@ import { SqliteStore } from './store/sqlite/sqlite-store';
 export interface EmbeddedEngine {
   baseUrl: string;
   reopenReview(request: ReviewReopen): Promise<void>;
+  resolveDecision(request: WorkerDecision): Promise<void>;
   dispose: () => Promise<void>;
 }
 
@@ -43,6 +49,13 @@ export async function startEmbeddedEngine(dbPath: string): Promise<EmbeddedEngin
   return {
     baseUrl: addr.replace(/\/+$/, ''),
     dispose,
+    async resolveDecision(request) {
+      resolveWorkerDecision(store, request);
+      await services.crew.resume(
+        { tenantId: DEFAULT_TENANT, actorId: request.threadId },
+        request.runId,
+      );
+    },
     async reopenReview(request) {
       reopenReviewed(store, request);
       // An interruption here leaves a durable ready task; normal Resume can finish the handoff.

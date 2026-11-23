@@ -14,6 +14,10 @@ export interface EmbeddedEngine {
     attempt: number;
     reason: string;
   }): Promise<void>;
+  resolveDecision(request: {
+    projectId: string; threadId: string; runId: string; taskKey: string;
+    attempt: number; failureId: string; reason: string;
+  }): Promise<void>;
   dispose: () => Promise<void>;
 }
 

@@ -12,6 +12,7 @@ import { homedir } from "node:os";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { registerCrewTools } from "./crew-tools";
+import { decisionUsage, workerDecisionRequest } from "./lib/worker-decision";
 import { reopenUsage, reviewReopenRequest } from "./lib/review-reopen";
 // Feature 013: run the engine embedded in this (bb-managed) plugin process by
 // default — no separate daemon to start or babysit. The engine is vendored into
@@ -233,6 +234,11 @@ export default async function plugin(bb: BbPluginApi) {
   bb.log.info("postbox panel loaded");
 
   const settings = bb.settings.define({
+    workerDecisionApproval: {
+      type: "string",
+      label: "Resolved worker decision (thread/run/task/failure event; blank disables)",
+      default: "",
+    },
     reviewReopenApproval: {
       type: "string",
       label: "Single review retry authorization (thread/run/task/attempt; blank disables)",
@@ -356,6 +362,7 @@ export default async function plugin(bb: BbPluginApi) {
   const crewUsage = [
     "Usage:",
     `  ${reopenUsage}`,
+    `  ${decisionUsage}`,
     '  bb postbox crew "<brief>" --repo <path> [--project <id>] [--workers N] [--isolation shared|worktree]',
     "              [--model-planner X --model-worker Y --model-reviewer Z]",
     "--project is usually auto-resolved from --repo; pass it for a worktree whose",
@@ -368,6 +375,7 @@ export default async function plugin(bb: BbPluginApi) {
     name: "postbox",
     summary: "Postbox crew control",
     commands: [
+      { name: "resolve-decision", summary: "Resume one worker task after its owner decision", usage: decisionUsage },
       { name: "reopen-review", summary: "Reopen one authorized task after an exhausted review", usage: reopenUsage },
       {
         name: "crew",
@@ -377,6 +385,16 @@ export default async function plugin(bb: BbPluginApi) {
     ],
     async run(argv, ctx) {
       const [command, ...rest] = argv;
+      if (command === "resolve-decision") {
+        try {
+          if (!embeddedEngine) throw new Error("Worker decision resolution requires the embedded engine");
+          const request = workerDecisionRequest(rest, ctx, (await settings.get()).workerDecisionApproval);
+          await embeddedEngine.resolveDecision(request);
+          return {exitCode: 0, stdout: `Decision recorded for ${request.taskKey}; verify the worker claim.`};
+        } catch (error) {
+          return {exitCode: 1, stderr: error instanceof Error ? error.message : "Decision resolution failed"};
+        }
+      }
       if (command === "reopen-review") {
         try {
           if (!embeddedEngine) throw new Error("Review reopening requires the embedded engine");

@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { SqliteStore } from '../../src/store/sqlite/sqlite-store';
 import { DEFAULT_TENANT, type CrewRun, type Task } from '../../src/domain/types';
-import { reopenReviewed } from '../../src/services/reopen-reviewed';
+import { reopenReviewed, resolveWorkerDecision } from '../../src/services/reopen-reviewed';
+import { workerDecisionRequest } from '../../bb-plugin-postbox/lib/worker-decision';
 import { buildServices } from '../../src/services/container';
 import { loadConfig } from '../../src/config/config';
 import { systemClock } from '../../src/domain/clock';
@@ -73,6 +74,107 @@ beforeEach(() => {
     });
 });
 afterEach(() => store.close());
+
+const failureId = '01M833AP4V1XF0WWJ9X10A3GJY';
+const resolve = {
+  ...input,
+  taskKey: 'policy',
+  attempt: 0,
+  failureId,
+  reason: 'Use the first vehicle list.',
+};
+function failure(id = failureId, actorId = 'old-worker') {
+  store.insertCrewActivity({
+    id,
+    tenantId,
+    crewRunId: runId,
+    kind: 'task_failed',
+    taskId: 'run:policy',
+    actorId,
+    role: 'worker',
+    summary: 'needs a human',
+    detail: null,
+    createdAt: now,
+  });
+}
+
+it('hands a resolved worker refusal back through an ordinary claim without granting review or changing any sibling', async () => {
+  failure();
+  const siblings = tasks().filter((t) => t.id !== 'run:policy');
+  resolveWorkerDecision(store, resolve);
+  expect(task('policy')).toMatchObject({ state: 'ready', attempt: 0, claimedBy: null });
+  expect(task('policy').description).toContain(resolve.reason);
+  expect(tasks().filter((t) => t.id !== 'run:policy')).toEqual(siblings);
+  expect(store.listReviewsForTask('run:policy')).toEqual([]);
+  expect(store.listCrewActivity(runId)).toContainEqual(
+    expect.objectContaining({
+      kind: 'task_reopened',
+      actorId: 'operator-thread',
+      detail: resolve.reason,
+      summary: expect.stringContaining(failureId),
+    }),
+  );
+  const { crew } = buildServices(
+    loadConfig({ AUTH_MODE: 'local' }),
+    store,
+    systemClock,
+    new FakeSpawner(),
+    new FakeWaker(),
+  );
+  await crew.resume({ tenantId, actorId: resolve.threadId }, runId);
+  const worker = store.listCrewMembers(runId).find((m) => m.role === 'worker')!;
+  expect(crew.claimTask({ tenantId, actorId: worker.id }, runId)).toMatchObject({
+    id: 'run:policy',
+    claimedBy: worker.id,
+    attempt: 0,
+  });
+  await crew.reportOutcome({ tenantId, actorId: worker.id }, runId, 'run:policy', 'failed');
+  expect(task('policy').state).toBe('needs_human');
+  expect(() => resolveWorkerDecision(store, resolve)).toThrow();
+});
+
+it('requires the latest matching worker refusal, a first unreviewed attempt, shipped dependencies and a complete atomic audit', () => {
+  const before = tasks();
+  expect(() => resolveWorkerDecision(store, resolve)).toThrow();
+  failure();
+  for (const changes of [
+    { taskKey: 'design' },
+    { attempt: 1 },
+    { projectId: 'other' },
+    { taskKey: 'dep' },
+    { reason: ' ' },
+    { failureId: 'old' },
+  ])
+    expect(() => resolveWorkerDecision(store, { ...resolve, ...changes })).toThrow();
+  store.updateTask({ ...task('policy'), dependsOn: ['run:design'] });
+  expect(() => resolveWorkerDecision(store, resolve)).toThrow();
+  store.updateTask(before.find((t) => t.id === 'run:policy')!);
+  vi.spyOn(store, 'insertCrewActivity').mockImplementationOnce(() => {
+    throw Error('audit failed');
+  });
+  expect(() => resolveWorkerDecision(store, resolve)).toThrow('audit failed');
+  expect(tasks()).toEqual(before);
+  const newer = '01M833AP4V1XF0WWJ9X10A3GJZ';
+  failure(newer, 'other-worker');
+  expect(() => resolveWorkerDecision(store, resolve)).toThrow();
+  expect(() => resolveWorkerDecision(store, { ...resolve, failureId: newer })).toThrow();
+});
+
+it('binds the separate decision grant to invoking thread/run/task and exact failure event', () => {
+  const r = '01M81BSYJS7046MERVTV12TJJX',
+    args = [r, 'policy', failureId, 'owner scope'];
+  const ctx = { projectId: 'proj', threadId: 'operator' };
+  const grant = `operator/${r}/policy/${failureId}`;
+  expect(workerDecisionRequest(args, ctx, grant)).toMatchObject({
+    attempt: 0,
+    runId: r,
+    failureId,
+    reason: 'owner scope',
+  });
+  for (const bad of ['', grant + '/extra', `operator/${r}/policy/0`])
+    expect(() => workerDecisionRequest(args, ctx, bad)).toThrow();
+  expect(() => workerDecisionRequest(args, { ...ctx, threadId: 'other' }, grant)).toThrow();
+});
 
 it('resumes through a real worker claim and another independent decision without resetting the review cap', async () => {
   const { crew } = buildServices(

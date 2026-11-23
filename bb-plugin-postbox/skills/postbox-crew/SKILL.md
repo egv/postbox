@@ -114,6 +114,10 @@ decisions; Pause / Resume / Cancel / Steer).
 - File reservations are advisory coordination between crew members.
 - `--isolation worktree` runs the crew in a fresh git worktree instead of the repo.
 
+## Resume one worker refusal after a human decision (embedded engine only)
+
+For an unreviewed first attempt parked by its worker, obtain the owner decision. Set `workerDecisionApproval` to the exact `OPERATOR_THREAD/RUN_ID/TASK_KEY/WORKER_FAILURE_EVENT_ID`, then run `bb postbox resolve-decision RUN_ID TASK_KEY WORKER_FAILURE_EVENT_ID 'owner decision, acceptance and limits'` in that non-member operator thread. Clear the setting immediately. Verify the original run has an actual worker claim. This action consumes only that refusal, requires a human-paused run with shipped dependencies and no runnable work, and leaves sibling tasks, reviews, and limits alone. It is not a review retry. An interruption after the audited transition leaves a ready task for ordinary Resume.
+
 ## Reopen one exhausted review (embedded engine only)
 
 For a human-authorized repair, the operator can reopen **one** task parked by `NEEDS_WORK` at the run's review limit. This does not reset the attempt or cap, approve the candidate, or reopen a worker refusal. The run must be paused for human decisions with no other runnable work. All prerequisites must have shipped.
