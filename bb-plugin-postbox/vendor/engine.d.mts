@@ -6,6 +6,14 @@
 /** A running embedded engine: the loopback base URL to call, and teardown. */
 export interface EmbeddedEngine {
   baseUrl: string;
+  reopenReview(request: {
+    projectId: string;
+    threadId: string;
+    runId: string;
+    taskKey: string;
+    attempt: number;
+    reason: string;
+  }): Promise<void>;
   dispose: () => Promise<void>;
 }
 

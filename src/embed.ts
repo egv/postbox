@@ -1,5 +1,7 @@
 import { loadConfig } from './config/config';
 import { systemClock } from './domain/clock';
+import { reopenReviewed, type ReviewReopen } from './services/reopen-reviewed';
+import { DEFAULT_TENANT } from './domain/types';
 import { BbCliSpawner } from './services/spawner';
 import { BbCliWaker } from './services/waker';
 import { buildServices } from './services/container';
@@ -9,6 +11,7 @@ import { SqliteStore } from './store/sqlite/sqlite-store';
 /** A running embedded engine: the loopback base URL to call, and teardown. */
 export interface EmbeddedEngine {
   baseUrl: string;
+  reopenReview(request: ReviewReopen): Promise<void>;
   dispose: () => Promise<void>;
 }
 
@@ -37,5 +40,16 @@ export async function startEmbeddedEngine(dbPath: string): Promise<EmbeddedEngin
     await app.close();
     store.close();
   };
-  return { baseUrl: addr.replace(/\/+$/, ''), dispose };
+  return {
+    baseUrl: addr.replace(/\/+$/, ''),
+    dispose,
+    async reopenReview(request) {
+      reopenReviewed(store, request);
+      // An interruption here leaves a durable ready task; normal Resume can finish the handoff.
+      await services.crew.resume(
+        { tenantId: DEFAULT_TENANT, actorId: request.threadId },
+        request.runId,
+      );
+    },
+  };
 }

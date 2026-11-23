@@ -12,13 +12,14 @@ import { homedir } from "node:os";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { registerCrewTools } from "./crew-tools";
+import { reopenUsage, reviewReopenRequest } from "./lib/review-reopen";
 // Feature 013: run the engine embedded in this (bb-managed) plugin process by
 // default — no separate daemon to start or babysit. The engine is vendored into
 // the plugin as a self-contained bundle (`bb plugin install` forbids server
 // imports that escape the plugin dir), with `better-sqlite3` kept external and
 // resolved from the plugin's own node_modules. Regenerate with
 // `npm run build:plugin-engine` (see root package.json) whenever src/ changes.
-import { startEmbeddedEngine } from "./vendor/engine.mjs";
+import { startEmbeddedEngine, type EmbeddedEngine } from "./vendor/engine.mjs";
 
 /**
  * Resolve the embedded engine's SQLite path. Prefer an explicit `POSTBOX_DB`,
@@ -44,12 +45,12 @@ function resolveEmbeddedDbPath(bb: BbPluginApi): string {
  * lifecycle. Returns the in-process base URL the panel RPCs and crew tools talk
  * to — so there is no external daemon in the normal path.
  */
-async function bootEmbeddedEngine(bb: BbPluginApi): Promise<string> {
+async function bootEmbeddedEngine(bb: BbPluginApi): Promise<EmbeddedEngine> {
   const dbPath = resolveEmbeddedDbPath(bb);
   const engine = await startEmbeddedEngine(dbPath);
   bb.onDispose(engine.dispose);
   bb.log.info(`postbox engine embedded (db ${dbPath}) listening at ${engine.baseUrl}`);
-  return engine.baseUrl;
+  return engine;
 }
 
 /** Result envelope: the raw engine payload, or a typed connection error. */
@@ -232,6 +233,11 @@ export default async function plugin(bb: BbPluginApi) {
   bb.log.info("postbox panel loaded");
 
   const settings = bb.settings.define({
+    reviewReopenApproval: {
+      type: "string",
+      label: "Single review retry authorization (thread/run/task/attempt; blank disables)",
+      default: "",
+    },
     engineBaseUrl: {
       type: "string",
       label: "External engine base URL (blank = run the engine in-process)",
@@ -251,8 +257,10 @@ export default async function plugin(bb: BbPluginApi) {
   // (the remote / multi-user path), which can be re-introduced deliberately.
   const override = engineBaseUrl.trim();
   let base: string;
+  let embeddedEngine: EmbeddedEngine | undefined;
   if (override === "") {
-    base = await bootEmbeddedEngine(bb);
+    embeddedEngine = await bootEmbeddedEngine(bb);
+    base = embeddedEngine.baseUrl;
   } else {
     base = override.replace(/\/+$/, "");
     bb.log.info(`postbox using external engine at ${base}`);
@@ -347,6 +355,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   const crewUsage = [
     "Usage:",
+    `  ${reopenUsage}`,
     '  bb postbox crew "<brief>" --repo <path> [--project <id>] [--workers N] [--isolation shared|worktree]',
     "              [--model-planner X --model-worker Y --model-reviewer Z]",
     "--project is usually auto-resolved from --repo; pass it for a worktree whose",
@@ -359,14 +368,25 @@ export default async function plugin(bb: BbPluginApi) {
     name: "postbox",
     summary: "Postbox crew control",
     commands: [
+      { name: "reopen-review", summary: "Reopen one authorized task after an exhausted review", usage: reopenUsage },
       {
         name: "crew",
         summary: "Start a self-driving crew from a brief + repo",
         usage: 'bb postbox crew "<brief>" --repo <path> [--workers N] [--isolation shared|worktree]',
       },
     ],
-    async run(argv) {
+    async run(argv, ctx) {
       const [command, ...rest] = argv;
+      if (command === "reopen-review") {
+        try {
+          if (!embeddedEngine) throw new Error("Review reopening requires the embedded engine");
+          const request = reviewReopenRequest(rest, ctx, (await settings.get()).reviewReopenApproval);
+          await embeddedEngine.reopenReview(request);
+          return {exitCode: 0, stdout: `Reopened ${request.taskKey} attempt ${request.attempt}. Check the crew for an actual claim.`};
+        } catch (error) {
+          return {exitCode: 1, stderr: error instanceof Error ? error.message : "Review reopen failed"};
+        }
+      }
       if (command !== "crew") return { exitCode: 0, stdout: crewUsage };
 
       const flag = (name: string): string | undefined => {

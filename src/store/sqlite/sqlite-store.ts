@@ -300,6 +300,11 @@ function toCrewActivity(r: CrewActivityRow): CrewActivityEvent {
 export class SqliteStore implements Store {
   private db: DB;
 
+  /** Take the write lock before checking state, so eligibility, audit and update agree. */
+  withImmediateTransaction(fn: () => void): void {
+    this.db.transaction(fn).immediate();
+  }
+
   constructor(dbPath: string) {
     this.db = new Database(dbPath);
     // WAL + a busy timeout so a file-backed DB tolerates concurrent access

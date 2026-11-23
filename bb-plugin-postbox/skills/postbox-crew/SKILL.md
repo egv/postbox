@@ -114,6 +114,14 @@ decisions; Pause / Resume / Cancel / Steer).
 - File reservations are advisory coordination between crew members.
 - `--isolation worktree` runs the crew in a fresh git worktree instead of the repo.
 
+## Reopen one exhausted review (embedded engine only)
+
+For a human-authorized repair, the operator can reopen **one** task parked by `NEEDS_WORK` at the run's review limit. This does not reset the attempt or cap, approve the candidate, or reopen a worker refusal. The run must be paused for human decisions with no other runnable work. All prerequisites must have shipped.
+
+1. Read the independent finding and obtain approval for the specific repair scope. In plugin settings, set `reviewReopenApproval` to the exact `OPERATOR_THREAD/RUN_ID/TASK_KEY/PARKED_ATTEMPT` (the task key is plan-local). Blank disables the action.
+2. In that non-crew BB thread in the run's project, use `bb postbox reopen-review RUN_ID TASK_KEY PARKED_ATTEMPT 'approved scope and acceptance'`. The scope is appended to the selected task for its next claimant. There is no crew tool or engine HTTP endpoint for this operation.
+3. Clear `reviewReopenApproval`. Inspect the run for the new claim. A successful command is not a claim or review. If the process stops after the durable reopen but before scheduling, the run will be paused with the selected task ready: use ordinary Resume, not a second approval.
+
 ## Notes / troubleshooting
 
 - Engine HTTP routes are under the **`/v1`** prefix (e.g. `…/v1/crew/runs`); an

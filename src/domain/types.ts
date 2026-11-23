@@ -261,6 +261,7 @@ export type CrewActivityKind =
   | 'member_joined'
   | 'plan_submitted'
   | 'task_claimed'
+  | 'task_reopened'
   | 'task_completed'
   | 'task_failed'
   | 'review'
