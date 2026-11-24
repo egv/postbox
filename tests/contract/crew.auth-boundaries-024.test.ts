@@ -125,24 +125,36 @@ it('shared-bearer native member and supervisor tools fail closed before networki
       }
     }
   }
-  expect([...tools.keys()].sort()).toEqual([
-    'crew_amend_graph',
-    'crew_claim_task',
-    'crew_heartbeat',
-    'crew_recover_review',
-    'crew_release',
-    'crew_report_outcome',
-    'crew_request_change',
-    'crew_reserve',
-    'crew_status',
-    'crew_submit_plan',
-    'crew_submit_review',
-    'postbox_advance_handoff',
-    'postbox_link_handoff',
-    'postbox_resolve_followup',
-    'postbox_start_crew',
-    'postbox_supervision',
-  ]);
+  expect([...tools.keys()].sort()).toEqual(
+    [
+      'crew_amend_graph',
+      'crew_claim_task',
+      'crew_heartbeat',
+      'crew_recover_review',
+      'crew_release',
+      'crew_report_outcome',
+      'crew_request_change',
+      'crew_reserve',
+      'crew_status',
+      'crew_submit_plan',
+      'crew_submit_review',
+      'postbox_advance_handoff',
+      'postbox_link_handoff',
+      'postbox_resolve_followup',
+      'postbox_start_crew',
+      'postbox_supervision',
+      'crew_input_ack_reply',
+      'crew_input_ask',
+      'crew_input_continue',
+      'crew_input_query',
+      'postbox_input_adopt',
+      'postbox_input_defer',
+      'postbox_input_query',
+      'postbox_input_reply',
+      'postbox_pause_crew',
+      'postbox_resume_crew',
+    ].sort(),
+  );
   expect(h.services.store.getCrewRevision('default', f.run.id)).toBe(before);
 });
 

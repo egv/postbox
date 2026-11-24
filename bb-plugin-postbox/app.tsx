@@ -167,6 +167,9 @@ function RunRow({ run, onOpen }: { run: RunSummary; onOpen: (id: string) => void
       >
         <StatusDot state={run.state} />
         <span className="min-w-0 flex-1 truncate">{run.title}</span>
+        {run.inputSupervision?.phase === "planning_blocked" && (
+          <span className="shrink-0 text-xs text-muted-foreground">Waiting for input</span>
+        )}
         <span className="shrink-0 text-xs text-muted-foreground">
           {run.counts.shipped}/{run.counts.tasks}
         </span>

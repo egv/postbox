@@ -23,7 +23,12 @@ export const logger: Logger = pino(
   {
     level: process.env.LOG_LEVEL ?? 'info',
     redact: {
-      paths: ['req.headers["x-postbox-supervisor-proof"]', 'headers["x-postbox-supervisor-proof"]'],
+      paths: [
+        'req.headers["x-postbox-supervisor-proof"]',
+        'headers["x-postbox-supervisor-proof"]',
+        'req.headers["x-postbox-member-proof"]',
+        'headers["x-postbox-member-proof"]',
+      ],
       remove: true,
     },
   },

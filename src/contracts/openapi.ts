@@ -1,3 +1,4 @@
+import inputCatalog from '../../specs/030-crew-input-supervision/openapi.json';
 import { supervisionOperations } from '../../specs/029-owned-followthrough/schemas';
 import { ActorSchema, ErrorSchema, RegisterActorSchema } from './common';
 import {
@@ -9,17 +10,12 @@ import {
   SendResultSchema,
 } from './messaging';
 import {
-  CrewRunSummarySchema,
-  StartCrewRunSchema,
-  StartCrewFromThreadSchema,
   RetryTaskSchema,
   TerritoryUpdateSchema,
   RegistryEntrySchema,
   RegistrySchema,
   OverlapEntrySchema,
   OverlapListSchema,
-  OutcomeSchema,
-  ReviewSubmissionSchema,
   ChangeRequestSchema,
   AmendmentSchema,
   DecisionSchema,
@@ -30,10 +26,7 @@ import {
 import { ModelsResponseSchema } from './models';
 
 /**
- * Assemble the OpenAPI document from the single TypeBox schema source. The HTTP
- * routes and the MCP tools both derive from these same schemas, so this document
- * is a faithful description of both transports (Principle I). It grows as routes
- * are added per user story.
+ * Assemble inherited HTTP schemas and the accepted 030 operations into one OpenAPI document.
  */
 export function buildOpenApiDocument(): Record<string, unknown> {
   const errorResponse = {
@@ -71,25 +64,55 @@ export function buildOpenApiDocument(): Record<string, unknown> {
     ]),
   );
 
+  // Keep published operation IDs and request component names for existing clients.
+  const operationIds: Record<string, string> = {
+    postbox_crew_start: 'startCrewRun',
+    postbox_start_from_thread: 'startCrewFromThread',
+    postbox_crew_list: 'listCrewRuns',
+    postbox_crew_report_outcome: 'reportCrewOutcome',
+    postbox_crew_submit_review: 'submitCrewReview',
+  };
+  const requestNames: Record<string, string> = {
+    StartRequest: 'StartCrewRun',
+    StartFromThreadRequest: 'StartCrewFromThread',
+    ReviewRequest: 'ReviewSubmission',
+    OutcomeRequest: 'TaskOutcome',
+  };
+  const prefix = '#/components/schemas/';
+  const schemaName = (name: string) => requestNames[name] ?? `CrewInput030${name}`;
+  const mapCatalog = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(mapCatalog);
+    if (!value || typeof value !== 'object') return value;
+    return Object.fromEntries(
+      Object.entries(value).map(([key, entry]) => [
+        key,
+        key === '$ref' && typeof entry === 'string' && entry.startsWith(prefix)
+          ? `${prefix}${schemaName(entry.slice(prefix.length))}`
+          : key === 'operationId' && typeof entry === 'string'
+            ? (operationIds[entry] ?? entry)
+            : mapCatalog(entry),
+      ]),
+    );
+  };
+  const inputPaths = Object.fromEntries(
+    Object.entries(inputCatalog.paths).map(([path, operation]) => [
+      path.slice(3),
+      mapCatalog(operation),
+    ]),
+  );
   return {
+    'x-private-error-policy': mapCatalog(inputCatalog['x-private-error-policy']),
+    'x-input-routing-policy': mapCatalog(inputCatalog['x-input-routing-policy']),
+    'x-diagnosis-policy': mapCatalog(inputCatalog['x-diagnosis-policy']),
+    'x-protected-task-amendment-boundary': mapCatalog(
+      inputCatalog['x-protected-task-amendment-boundary'],
+    ),
     openapi: '3.1.0',
     info: { title: 'Postbox API', version: '0.1.0' },
     servers: [{ url: 'http://localhost:7000/v1' }],
     paths: {
       ...supervisionPaths,
-      '/crew/runs/from-thread': {
-        post: {
-          operationId: 'startCrewFromThread',
-          requestBody: { required: true, content: json(StartCrewFromThreadSchema) },
-          responses: {
-            '201': { description: 'Started with supervision binding status' },
-            '400': errorResponse,
-            '403': errorResponse,
-            '404': errorResponse,
-            '409': errorResponse,
-          },
-        },
-      },
+      ...inputPaths,
       '/actors': {
         post: {
           operationId: 'registerActor',
@@ -124,31 +147,6 @@ export function buildOpenApiDocument(): Record<string, unknown> {
         get: {
           operationId: 'fetchInbox',
           responses: { '200': { description: 'Pending deliveries' } },
-        },
-      },
-      '/crew/runs': {
-        post: {
-          operationId: 'startCrewRun',
-          requestBody: { required: true, content: json(StartCrewRunSchema) },
-          responses: {
-            '201': { description: 'Started with supervision binding status' },
-            '400': errorResponse,
-            '403': errorResponse,
-            '409': errorResponse,
-          },
-        },
-        get: {
-          operationId: 'listCrewRuns',
-          responses: {
-            '200': {
-              description: 'Crew run summaries (tenant)',
-              content: {
-                'application/json': {
-                  schema: { type: 'array', items: { $ref: '#/components/schemas/CrewRunSummary' } },
-                },
-              },
-            },
-          },
         },
       },
       '/crew/projects/registry': {
@@ -196,27 +194,6 @@ export function buildOpenApiDocument(): Record<string, unknown> {
           requestBody: { required: true, content: json(TerritoryUpdateSchema) },
           responses: {
             '200': { description: 'Updated territory' },
-            '400': errorResponse,
-            '403': errorResponse,
-            '409': errorResponse,
-          },
-        },
-      },
-      '/crew/runs/{id}/tasks/{taskId}/outcome': {
-        post: {
-          operationId: 'reportCrewOutcome',
-          parameters: [pathParam('id'), pathParam('taskId')],
-          requestBody: { required: true, content: json(OutcomeSchema) },
-          responses: { '200': { description: 'Reported' }, '400': errorResponse },
-        },
-      },
-      '/crew/runs/{id}/tasks/{taskId}/reviews': {
-        post: {
-          operationId: 'submitCrewReview',
-          parameters: [pathParam('id'), pathParam('taskId')],
-          requestBody: { required: true, content: json(ReviewSubmissionSchema) },
-          responses: {
-            '200': { description: 'Reviewed' },
             '400': errorResponse,
             '403': errorResponse,
             '409': errorResponse,
@@ -311,10 +288,15 @@ export function buildOpenApiDocument(): Record<string, unknown> {
     },
     components: {
       securitySchemes: {
-        supervisorProof: { type: 'apiKey', in: 'header', name: 'x-postbox-supervisor-proof' },
+        ...inputCatalog.components.securitySchemes,
       },
       schemas: {
-        TaskOutcome: OutcomeSchema,
+        ...Object.fromEntries(
+          Object.entries(inputCatalog.components.schemas).map(([name, schema]) => [
+            schemaName(name),
+            mapCatalog(schema),
+          ]),
+        ),
         CrewChangeRequest: ChangeRequestSchema,
         CrewAmendment: AmendmentSchema,
         CrewChangeDecision: DecisionSchema,
@@ -325,13 +307,10 @@ export function buildOpenApiDocument(): Record<string, unknown> {
         SendResult: SendResultSchema,
         AckRequest: AckRequestSchema,
         AckResult: AckResultSchema,
-        CrewRunSummary: CrewRunSummarySchema,
-        StartCrewRun: StartCrewRunSchema,
-        StartCrewFromThread: StartCrewFromThreadSchema,
+        CrewRunSummary: { $ref: '#/components/schemas/CrewInput030RunSummary' },
         ...Object.fromEntries(
           Object.values(supervisionOperations).map(({ schema }) => [schema.$id, schema]),
         ),
-        ReviewSubmission: ReviewSubmissionSchema,
         RetryTask: RetryTaskSchema,
         TerritoryUpdate: TerritoryUpdateSchema,
         RegistryEntry: RegistryEntrySchema,

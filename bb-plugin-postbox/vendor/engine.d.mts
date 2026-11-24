@@ -8,9 +8,10 @@ export interface EmbeddedEngine {
   baseUrl: string;
   dispose: () => Promise<void>;
   onActivity: (listener: () => void) => () => void;
-  issueSupervisorProof?: (context: { threadId: string; projectId: string; signal: AbortSignal }) => string;
+  resolveConventionalOutput?: import('../../src/services/input-authority').ResolveConventionalOutput;
+  registerNativeInput?: import('../../src/services/input-authority').RegisterNativeInput;
 }
 
 /** Boot the engine embedded in the current process on an ephemeral loopback
  *  port, backed by the SQLite file at `dbPath`. See src/embed.ts. */
-export function startEmbeddedEngine(dbPath: string, wakeSupervisor?: (threadId: string, text: string) => Promise<void>): Promise<EmbeddedEngine>;
+export function startEmbeddedEngine(dbPath: string, wakeSupervisor?: (threadId: string, text: string, signal?: AbortSignal) => Promise<void>): Promise<EmbeddedEngine>;

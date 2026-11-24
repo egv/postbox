@@ -6,17 +6,19 @@ import { buildServices } from './services/container';
 import { buildApp } from './http/app';
 import { SqliteStore } from './store/sqlite/sqlite-store';
 import {
-  createSupervisorProofAuthority,
-  type IssueSupervisorProof,
-  type SupervisorBridge,
-} from './services/supervisor-proof';
+  createInputAuthority,
+  type RegisterNativeInput,
+  type ResolveConventionalOutput,
+} from './services/input-authority';
+import type { SupervisorBridge } from './services/supervisor-proof';
 
 /** A running embedded engine: the loopback base URL to call, and teardown. */
 export interface EmbeddedEngine {
   baseUrl: string;
   dispose: () => Promise<void>;
   onActivity: (listener: () => void) => () => void;
-  issueSupervisorProof?: IssueSupervisorProof;
+  registerNativeInput?: RegisterNativeInput;
+  resolveConventionalOutput?: ResolveConventionalOutput;
 }
 
 /**
@@ -36,7 +38,9 @@ export async function startEmbeddedEngine(
 ): Promise<EmbeddedEngine> {
   const config = loadConfig({ ...process.env, AUTH_MODE: 'local', POSTBOX_DB: dbPath });
   const store = new SqliteStore(config.dbPath);
-  const authority = wakeSupervisor ? createSupervisorProofAuthority(store, systemClock) : undefined;
+  const authority = wakeSupervisor
+    ? createInputAuthority(store, systemClock, wakeSupervisor)
+    : undefined;
   const fake = process.env.POSTBOX_SPAWNER === 'none';
   const services = buildServices(
     config,
@@ -46,7 +50,7 @@ export async function startEmbeddedEngine(
     fake ? new NoopWaker() : new BbCliWaker(),
     undefined,
     undefined,
-    authority && wakeSupervisor ? { verify: authority.verify, wake: wakeSupervisor } : undefined,
+    authority?.bridge,
   );
   const app = buildApp(services);
   let addr: string;
@@ -74,6 +78,7 @@ export async function startEmbeddedEngine(
     baseUrl: addr.replace(/\/+$/, ''),
     dispose,
     onActivity: (listener) => services.crew.onActivity(listener),
-    issueSupervisorProof: authority?.issue,
+    registerNativeInput: authority?.register,
+    resolveConventionalOutput: authority ? services.crew.conventionalNativeOutput : undefined,
   };
 }

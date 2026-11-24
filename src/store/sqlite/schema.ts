@@ -128,6 +128,26 @@ CREATE TRIGGER IF NOT EXISTS review_revision_insert AFTER INSERT ON review BEGIN
   INSERT INTO crew_revision (tenant_id, run_id, revision) VALUES (NEW.tenant_id, NEW.crew_run_id, 1)
   ON CONFLICT(tenant_id, run_id) DO UPDATE SET revision = revision + 1;
 END;
+CREATE INDEX IF NOT EXISTS ix_crew_input_run_page ON crew_run(tenant_id, id);
+CREATE INDEX IF NOT EXISTS ix_crew_input_member_thread ON crew_member(tenant_id, bb_thread_id);
+CREATE TABLE IF NOT EXISTS crew_input_lineage (id INTEGER PRIMARY KEY CHECK (id = 1));
+CREATE TABLE IF NOT EXISTS crew_input_record (
+  sequence INTEGER PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  record_key TEXT NOT NULL,
+  index_key TEXT,
+  member_index TEXT,
+  record_json TEXT NOT NULL,
+  UNIQUE (kind, tenant_id, run_id, record_key)
+);
+CREATE INDEX IF NOT EXISTS ix_input_kind_page ON crew_input_record(kind, tenant_id, sequence);
+CREATE INDEX IF NOT EXISTS ix_input_run_page ON crew_input_record(kind, tenant_id, run_id, sequence);
+CREATE INDEX IF NOT EXISTS ix_input_thread_due ON crew_input_record(kind, tenant_id, index_key, member_index, sequence);
+CREATE INDEX IF NOT EXISTS ix_input_member_page ON crew_input_record(kind, tenant_id, run_id, member_index, sequence);
+CREATE INDEX IF NOT EXISTS ix_input_private_page ON crew_input_record(kind, tenant_id, index_key, sequence);
+
 CREATE TABLE IF NOT EXISTS crew_supervision_record (
   sequence INTEGER PRIMARY KEY,
   tenant_id TEXT NOT NULL, run_id TEXT NOT NULL, origin_key TEXT NOT NULL,
@@ -140,6 +160,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_supervision_command
   ON crew_supervision_record(tenant_id, origin_key, record_key) WHERE kind = 'command';
 CREATE INDEX IF NOT EXISTS ix_supervision_run ON crew_supervision_record(tenant_id, run_id, sequence);
 CREATE INDEX IF NOT EXISTS ix_supervision_origin ON crew_supervision_record(tenant_id, origin_key, sequence);
+CREATE INDEX IF NOT EXISTS ix_input_legacy_origin_thread
+  ON crew_supervision_record(tenant_id, json_extract(record_json, '$.origin.threadId')) WHERE kind = 'origin';
 CREATE INDEX IF NOT EXISTS ix_supervision_origin_page ON crew_supervision_record(origin_key, sequence) WHERE kind = 'origin';
 CREATE TABLE IF NOT EXISTS crew_supervision_cursor (
   id INTEGER PRIMARY KEY CHECK(id = 1), after_sequence INTEGER NOT NULL, through_sequence INTEGER NOT NULL

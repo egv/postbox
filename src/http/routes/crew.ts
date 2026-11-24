@@ -1,3 +1,6 @@
+import { inputOperations } from '../../contracts/crew-input-schemas';
+import { InputError } from '../../contracts/crew-input';
+import { inputAuth, protectedHttp } from '../input-auth';
 import { dirname } from 'node:path';
 import { Value } from '@sinclair/typebox/value';
 import type { TSchema } from '@sinclair/typebox';
@@ -65,6 +68,11 @@ function strictBody(schema: TSchema) {
 }
 
 export function registerCrewRoutes(app: FastifyInstance, services: Services): void {
+  for (const operation of inputOperations)
+    app.post(`/crew/input/${operation}`, { bodyLimit: 32_768 }, (request) => {
+      const auth = inputAuth(services, request);
+      return services.crew.input.call(operation, requireCaller(auth), auth, request.body);
+    });
   for (const [operation, contract] of Object.entries(supervisionOperations)) {
     const name = operation as keyof typeof supervisionOperations;
     app.post(
@@ -91,6 +99,8 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
     { schema: { body: StartCrewRunSchema } },
     async (request, reply) => {
       const auth = resolveSupervisorAuth(services, request);
+      if (request.headers['x-postbox-member-proof'] !== undefined)
+        throw new InputError('FORBIDDEN');
       const run = await services.crew.start(
         requireCaller(auth),
         request.body,
@@ -117,6 +127,18 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
       const auth = resolveSupervisorAuth(services, request);
       const caller = requireCaller(auth);
       const { threadId, brief, workers, isolation, supervision } = request.body;
+      if (request.headers['x-postbox-member-proof'] !== undefined)
+        throw new InputError('FORBIDDEN');
+      if (services.crew.input.native && auth.supervisorProof !== undefined) {
+        const run = await services.crew.startFromNativeThread(
+          caller,
+          threadId,
+          request.body,
+          auth.supervisorProof,
+          services.threadResolver,
+        );
+        return reply.status(201).send(services.crew.supervision.startView(run, supervision));
+      }
       const startingOrigin = services.crew.supervision.startOrigin(
         caller,
         supervision,
@@ -277,14 +299,18 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
   });
 
   app.post<{ Params: { id: string } }>('/crew/runs/:id/pause', (request, reply) => {
-    const caller = requireCaller(resolveAuth(services, request));
-    services.crew.pause(caller, request.params.id);
+    const auth = inputAuth(services, request);
+    if (auth.member !== undefined) throw new InputError('FORBIDDEN');
+    const caller = requireCaller(auth);
+    services.crew.pause(caller, request.params.id, auth.owner);
     void reply.status(202).send({ ok: true });
   });
 
   app.post<{ Params: { id: string } }>('/crew/runs/:id/resume', async (request, reply) => {
-    const caller = requireCaller(resolveAuth(services, request));
-    await services.crew.resume(caller, request.params.id);
+    const auth = inputAuth(services, request);
+    if (auth.member !== undefined) throw new InputError('FORBIDDEN');
+    const caller = requireCaller(auth);
+    await services.crew.resume(caller, request.params.id, auth.owner);
     void reply.status(202).send({ ok: true });
   });
 
@@ -300,10 +326,25 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
 
   app.put<{ Params: { id: string }; Body: PlanSubmissionInput }>(
     '/crew/runs/:id/plan',
-    { schema: { body: PlanSubmissionSchema } },
+    {
+      schema: { body: PlanSubmissionSchema },
+      preValidation: (request, reply, done) => {
+        if (protectedHttp(services, request))
+          return strictBody(PlanSubmissionSchema)(request, reply, done);
+        done();
+      },
+    },
     async (request, reply) => {
-      const caller = requireCaller(resolveAuth(services, request));
-      await services.crew.submitPlan(caller, request.params.id, request.body.tasks);
+      const auth = inputAuth(services, request);
+      if (auth.owner !== undefined) throw new InputError('FORBIDDEN');
+      const caller = requireCaller(auth);
+      await services.crew.submitPlan(
+        caller,
+        request.params.id,
+        request.body.tasks,
+        auth.member,
+        request.body.inputContinuationId,
+      );
       void reply.status(200).send({ ok: true });
     },
   );
@@ -359,7 +400,9 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
     '/crew/runs/:id/tasks/:taskId/outcome',
     { schema: { body: OutcomeSchema }, preValidation: strictBody(OutcomeSchema) },
     async (request, reply) => {
-      const caller = requireCaller(resolveAuth(services, request));
+      const auth = inputAuth(services, request);
+      if (auth.owner !== undefined) throw new InputError('FORBIDDEN');
+      const caller = requireCaller(auth);
       await services.crew.reportOutcome(
         caller,
         request.params.id,
@@ -368,6 +411,8 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
         request.body.blocker,
         request.body.note,
         request.body.expectedAttempt,
+        auth.member,
+        request.body.inputContinuationId,
       );
       void reply.status(200).send({ ok: true });
     },
@@ -415,7 +460,9 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
     '/crew/runs/:id/tasks/:taskId/reviews',
     { schema: { body: ReviewSubmissionSchema }, preValidation: strictBody(ReviewSubmissionSchema) },
     async (request, reply) => {
-      const caller = requireCaller(resolveAuth(services, request));
+      const auth = inputAuth(services, request);
+      if (auth.owner !== undefined) throw new InputError('FORBIDDEN');
+      const caller = requireCaller(auth);
       const task = await services.crew.submitReview(
         caller,
         request.params.id,
@@ -423,6 +470,8 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
         request.body.decision,
         request.body.feedback,
         request.body.expectedAttempt,
+        auth.member,
+        request.body.inputContinuationId,
       );
       void reply.status(200).send({ id: task.id, state: task.state, attempt: task.attempt });
     },

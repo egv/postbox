@@ -1,14 +1,20 @@
 // Feature 003 — the crew agent tools.
 //
 // Registered via bb.agents.registerTool so any spawned crew agent can drive its
-// run. Each tool resolves the CALLING THREAD (ctx.threadId) → its crew member
-// (engine GET /crew/members/by-thread/:threadId), then calls the 001 engine op
-// AS that member. The agent never passes its own id or the run id — identity
-// comes from the thread (research D1/D2).
+// run. The registered host verifies the SDK thread and resolves output
+// authority through the embedded engine. Other inherited tools continue to
+// look up the member by thread. Callers supply neither actor nor run identity
+// for phase output.
 import type { BbPluginApi, PluginAgentToolContext } from "@get-bb/plugin-sdk";
 import type { EmbeddedEngine } from "./vendor/engine.mjs";
 import { supervisionOperations } from "../specs/029-owned-followthrough/schemas";
 import { isCrewStartReceipt, START_RESPONSE_UNCERTAIN } from "./lib/crew-start-receipt";
+
+import { validInputHttp, validInputReceipt } from "../src/contracts/crew-input";
+import { inputContract, inputOperations } from "../src/contracts/crew-input-schemas";
+import { httpStatusForCode } from "../src/domain/errors";
+import type { InputAudience, NativeOperation } from "../src/domain/crew-input";
+import type { NativeRegistration, RegisterNativeInput } from "../src/services/input-authority";
 
 interface Member {
   id: string;
@@ -33,14 +39,17 @@ export function registerCrewTools(
   bb: BbPluginApi,
   cfg: {
     baseUrl: string; token: string; onMutation?: () => void;
-    issueSupervisorProof?: EmbeddedEngine["issueSupervisorProof"];
+    registerNativeInput?: EmbeddedEngine["registerNativeInput"];
+    resolveConventionalOutput?: EmbeddedEngine["resolveConventionalOutput"];
+    /** Old registration seam for v1 fixture and standalone capability only. */
+    issueSupervisorProof?: (context: PluginAgentToolContext) => string;
   },
 ): void {
   const base = cfg.baseUrl.replace(/\/+$/, "");
 
   async function call(
     path: string,
-    opts: { method?: string; body?: unknown; actorId: string; proof?: string },
+    opts: { method?: string; body?: unknown; actorId: string; proof?: string; memberProof?: string; signal?: AbortSignal },
   ): Promise<{ status: number; data: unknown }> {
     // Only advertise a JSON body when we actually send one — Fastify rejects an
     // empty body under `content-type: application/json` (FST_ERR_CTP_EMPTY_JSON_BODY),
@@ -50,9 +59,11 @@ export function registerCrewTools(
     if (cfg.token) headers.authorization = `Bearer ${cfg.token}`;
     else headers["x-postbox-actor"] = opts.actorId;
     if (opts.proof !== undefined) headers["x-postbox-supervisor-proof"] = opts.proof;
+    if (opts.memberProof !== undefined) headers["x-postbox-member-proof"] = opts.memberProof;
     const res = await fetch(`${base}/v1${path}`, {
       method: opts.method ?? "GET",
       headers,
+      signal: opts.signal,
       ...(opts.body === undefined ? {} : { body: JSON.stringify(opts.body) }),
     });
     if (res.ok && opts.method && opts.method !== "GET") { try { cfg.onMutation?.(); } catch { /* observer only */ } }
@@ -88,6 +99,70 @@ export function registerCrewTools(
     }
   }
 
+  const native = cfg.token ? undefined : cfg.registerNativeInput;
+  const privateDenied = () => err(JSON.stringify({
+    code: "FORBIDDEN", message: cfg.token ? "A shared bearer credential cannot authorize native input." : "Current native authority is required",
+  }));
+  async function attestContext(ctx: PluginAgentToolContext) {
+    ctx.signal.throwIfAborted();
+    const thread = await bb.sdk.threads.get({ threadId: ctx.threadId, signal: ctx.signal });
+    ctx.signal.throwIfAborted();
+    if (!ctx.projectId || thread.id !== ctx.threadId || thread.projectId !== ctx.projectId ||
+      thread.archivedAt !== null || thread.deletedAt !== null) throw new Error("Native thread is unavailable");
+  }
+  async function attest(register: RegisterNativeInput, ctx: PluginAgentToolContext, audience: InputAudience, operation: NativeOperation) {
+    await attestContext(ctx);
+    return register(ctx, audience, operation);
+  }
+
+  async function withNative(
+    ctx: PluginAgentToolContext, audience: InputAudience, operation: NativeOperation,
+    fn: (registered: NativeRegistration) => Promise<ToolResult>,
+  ): Promise<ToolResult> {
+    if (!native) return privateDenied();
+    let registered: NativeRegistration;
+    try { registered = await attest(native, ctx, audience, operation); } catch { return privateDenied(); }
+    try { return await fn(registered); }
+    catch { return err(JSON.stringify({ code: "INTERNAL", message: "Response unavailable. Inspect committed state before retrying." })); }
+    finally { registered.close(); }
+  }
+
+  async function withOutputMember(
+    ctx: PluginAgentToolContext, operation: "plan" | "outcome" | "review", params: unknown,
+    fn: (runId: string, actorId: string, memberProof?: string) => Promise<ToolResult>,
+  ) {
+    const body = params && typeof params === "object" ? params : {};
+    const hasContinuation = "inputContinuationId" in body;
+    if (!native) {
+      if (hasContinuation) return privateDenied();
+      return withMember(ctx.threadId, (m) => fn(m.crewRunId, m.id));
+    }
+    let registered: NativeRegistration | undefined;
+    let conventional: { actorId: string; runId: string } | undefined;
+    try {
+      await attestContext(ctx);
+      conventional = cfg.resolveConventionalOutput?.(ctx, {
+        operation,
+        taskId: "taskId" in body && typeof body.taskId === "string" ? body.taskId : undefined,
+        hasContinuation,
+      });
+      if (!conventional) registered = native(ctx, "member", operation);
+    } catch { return privateDenied(); }
+    try {
+      if (conventional) return await fn(conventional.runId, conventional.actorId);
+      if (registered?.runId) return await fn(registered.runId, registered.actorId, registered.proof);
+      return privateDenied();
+    } catch { return uncertainOutput(); }
+    finally { registered?.close(); }
+  }
+
+  const uncertainOutput = () => err("Output response is missing or invalid. Inspect the committed run and task before resending.");
+  function protectedError(status: number, value: unknown, schema: "StartError" | "OutputError" | "Error") {
+    if (!validInputHttp(schema, value)) return false;
+    return httpStatusForCode[(value as { code: keyof typeof httpStatusForCode }).code] === status;
+  }
+  const isOk = (value: unknown) => validInputHttp("Ok", value);
+
   const ok = (data: unknown): string => (typeof data === "string" ? data : JSON.stringify(data));
 
   bb.agents.registerTool({
@@ -107,6 +182,7 @@ export function registerCrewTools(
     parameters: {
       type: "object",
       properties: {
+        inputContinuationId: { type: "string", pattern: "^[A-Za-z0-9_.:-]{1,200}$" },
         tasks: {
           type: "array",
           items: {
@@ -122,14 +198,18 @@ export function registerCrewTools(
       },
       required: ["tasks"],
     },
-    execute: (params: unknown, ctx: { threadId: string }) =>
-      withMember(ctx.threadId, async (m) => {
-        const r = await call(`/crew/runs/${m.crewRunId}/plan`, {
+    execute: (params: unknown, ctx: PluginAgentToolContext) =>
+      withOutputMember(ctx, "plan", params, async (runId, actorId, memberProof) => {
+        const r = await call(`/crew/runs/${runId}/plan`, {
           method: "PUT",
-          body: { tasks: (params as { tasks: unknown[] }).tasks },
-          actorId: m.id,
+          body: params,
+          actorId, memberProof, signal: ctx.signal,
         });
-        if (r.status >= 400) return err(ok(r.data));
+        if (r.status >= 400) {
+          if (memberProof && !protectedError(r.status, r.data, "OutputError")) return uncertainOutput();
+          return err(ok(r.data));
+        }
+        if (r.status !== 200 || !isOk(r.data)) return uncertainOutput();
         return "Plan submitted; the run is now executing.";
       }),
   });
@@ -180,6 +260,7 @@ export function registerCrewTools(
     parameters: {
       type: "object",
       properties: {
+        inputContinuationId: { type: "string", pattern: "^[A-Za-z0-9_.:-]{1,200}$" },
         taskId: { type: "string" },
         outcome: { type: "string", enum: ["completed", "failed"] },
         note: { type: "string" },
@@ -188,19 +269,23 @@ export function registerCrewTools(
       },
       required: ["taskId", "outcome"],
     },
-    execute: (params: unknown, ctx: { threadId: string }) =>
-      withMember(ctx.threadId, async (m) => {
+    execute: (params: unknown, ctx: PluginAgentToolContext) =>
+      withOutputMember(ctx, "outcome", params, async (runId, actorId, memberProof) => {
         const { taskId, ...body } = params as { taskId: string; outcome: string; note?: string; blocker?: unknown; expectedAttempt?: number };
         if (!validId(taskId)) return err("invalid taskId");
         const r = await call(
-          `/crew/runs/${encodeURIComponent(m.crewRunId)}/tasks/${encodeURIComponent(taskId)}/outcome`,
+          `/crew/runs/${encodeURIComponent(runId)}/tasks/${encodeURIComponent(taskId)}/outcome`,
           {
             method: "POST",
             body,
-            actorId: m.id,
+            actorId, memberProof, signal: ctx.signal,
           },
         );
-        if (r.status >= 400) return err(ok(r.data));
+        if (r.status >= 400) {
+          if (memberProof && !protectedError(r.status, r.data, "Error")) return uncertainOutput();
+          return err(ok(r.data));
+        }
+        if (r.status !== 200 || !isOk(r.data)) return uncertainOutput();
         return `Task ${taskId} reported ${body.outcome}.`;
       }),
   });
@@ -232,6 +317,7 @@ export function registerCrewTools(
     parameters: {
       type: "object",
       properties: {
+        inputContinuationId: { type: "string", pattern: "^[A-Za-z0-9_.:-]{1,200}$" },
         taskId: { type: "string" },
         decision: { type: "string", enum: ["SHIP", "NEEDS_WORK", "MAJOR_RETHINK"] },
         feedback: { type: "string" },
@@ -239,19 +325,26 @@ export function registerCrewTools(
       },
       required: ["taskId", "decision", "feedback"],
     },
-    execute: (params: unknown, ctx: { threadId: string }) =>
-      withMember(ctx.threadId, async (m) => {
+    execute: (params: unknown, ctx: PluginAgentToolContext) =>
+      withOutputMember(ctx, "review", params, async (runId, actorId, memberProof) => {
         const { taskId, ...body } = params as { taskId: string; decision: string; feedback: string; expectedAttempt?: number };
         if (!validId(taskId)) return err("invalid taskId");
         const r = await call(
-          `/crew/runs/${encodeURIComponent(m.crewRunId)}/tasks/${encodeURIComponent(taskId)}/reviews`,
+          `/crew/runs/${encodeURIComponent(runId)}/tasks/${encodeURIComponent(taskId)}/reviews`,
           {
             method: "POST",
             body,
-            actorId: m.id,
+            actorId, memberProof, signal: ctx.signal,
           },
         );
-        if (r.status >= 400) return err(ok(r.data));
+        if (r.status >= 400) {
+          if (memberProof && !protectedError(r.status, r.data, "Error")) return uncertainOutput();
+          return err(ok(r.data));
+        }
+        if (r.status !== 200 || !validInputHttp("ReviewResult", r.data)) return uncertainOutput();
+        const task = r.data as { id: string; state: string };
+        if (task.id !== taskId || !["blocked", "ready", "completed", "needs_human"].includes(task.state))
+          return uncertainOutput();
         return ok(r.data);
       }),
   });
@@ -314,7 +407,7 @@ export function registerCrewTools(
       }),
   });
 
-  const issuer = cfg.token ? undefined : cfg.issueSupervisorProof;
+  const issuer = cfg.token || native ? undefined : cfg.issueSupervisorProof;
   const supervisorActor = (context: PluginAgentToolContext) => `postbox-supervisor:${context.threadId}`;
   const forbidden = () =>
     err(JSON.stringify({
@@ -323,12 +416,18 @@ export function registerCrewTools(
         ? "A shared bearer credential cannot attest an embedded native supervisor origin."
         : "A current embedded native supervisor origin is required.",
     }));
-  for (const contract of Object.values(supervisionOperations)) {
+  for (const [operation, contract] of Object.entries(supervisionOperations)) {
     bb.agents.registerTool({
       name: contract.native,
       description: `OPERATOR: ${contract.description}`,
       parameters: contract.schema,
       execute: async (params: unknown, ctx: PluginAgentToolContext) => {
+        if (native) return withNative(ctx, "owner", `supervision-${operation}` as NativeOperation, async (registered) => {
+          const status = await call(`/crew/supervision/${contract.path}`, {
+            method: "POST", body: params, actorId: registered.actorId, proof: registered.proof, signal: ctx.signal,
+          });
+          return status.status >= 400 ? err(ok(status.data)) : ok(status.data);
+        });
         if (!issuer || !ctx.threadId || !ctx.projectId) return forbidden();
         let proof: string;
         try { proof = issuer(ctx); } catch { return forbidden(); }
@@ -343,6 +442,47 @@ export function registerCrewTools(
       },
     });
   }
+
+  for (const operation of inputOperations) {
+    const contract = inputContract(operation);
+    const audiences: InputAudience[] = operation === "query" ? ["owner", "member"] :
+      ["ask", "ack-reply", "continue"].includes(operation) ? ["member"] : ["owner"];
+    for (const audience of audiences) bb.agents.registerTool({
+      name: `${audience === "owner" ? "postbox" : "crew"}_input_${operation.replaceAll("-", "_")}`,
+      description: contract.description,
+      parameters: contract.schema,
+      execute: (params: unknown, ctx: PluginAgentToolContext) => withNative(ctx, audience, operation, async (registered) => {
+        const result = await call(`/crew/input/${operation}`, {
+          method: "POST", body: params, actorId: registered.actorId, signal: ctx.signal,
+          ...(audience === "owner" ? { proof: registered.proof } : { memberProof: registered.proof }),
+        });
+        if (result.status >= 400) return err(ok(result.data));
+        if (result.status !== 200 || !validInputReceipt(operation, result.data))
+          return err("Private receipt is missing or invalid. Query committed state and use the same command key for exact replay.");
+        const receipt = result.data as { runId?: string; item?: { runId: string; itemId: string } };
+        const request = params as { runId?: string; itemId?: string };
+        if ((receipt.runId ?? receipt.item?.runId) !== undefined &&
+          (receipt.runId ?? receipt.item?.runId) !== request.runId ||
+          (request.itemId && receipt.item && request.itemId !== receipt.item.itemId))
+          return err("Private receipt does not match the requested scope. Inspect committed state.");
+        return ok(result.data);
+      }),
+    });
+  }
+
+  for (const operation of ["pause", "resume"] as const) bb.agents.registerTool({
+    name: `postbox_${operation}_crew`,
+    description: `${operation === "pause" ? "Pause" : "Release a manual pause on"} the owned crew through current native authority.`,
+    parameters: { type: "object", properties: { crewRunId: { type: "string" } }, required: ["crewRunId"], additionalProperties: false },
+    execute: (params: unknown, ctx: PluginAgentToolContext) => withNative(ctx, "owner", operation, async (registered) => {
+      const { crewRunId } = params as { crewRunId: string };
+      if (!validId(crewRunId)) return err(JSON.stringify({ code: "INVALID_BODY", message: "Invalid request body" }));
+      const result = await call(`/crew/runs/${encodeURIComponent(crewRunId)}/${operation}`, {
+        method: "POST", actorId: registered.actorId, proof: registered.proof, signal: ctx.signal,
+      });
+      return result.status === 202 && isOk(result.data) ? ok(result.data) : err(ok(result.data));
+    }),
+  });
 
   // Feature 012 (FR-003): start a crew for THIS thread's repo in plain language.
   // Unlike the tools above, the caller need not be a crew member — any chatting
@@ -371,7 +511,7 @@ export function registerCrewTools(
       const mode = p.supervision ?? "auto";
       if (mode !== "auto" && mode !== "required" && mode !== "off")
         return err(JSON.stringify({ code: "INVALID_BODY", message: "Invalid supervision mode." }));
-      const canIssue = issuer && ctx.threadId && ctx.projectId;
+      const canIssue = (native || issuer) && ctx.threadId && ctx.projectId;
       if (mode === "required" && !canIssue) return forbidden();
       if (!ctx.threadId)
         return err("No calling thread id is available, so the repo cannot be resolved.");
@@ -388,27 +528,42 @@ export function registerCrewTools(
         body.workers = Math.trunc(p.workers);
       if (p.isolation === "shared" || p.isolation === "worktree") body.isolation = p.isolation;
       let proof: string | undefined;
-      if (mode !== "off" && canIssue) {
-        try { proof = issuer(ctx); } catch { return forbidden(); }
+      let actorId = "postbox-crew";
+      let registered: NativeRegistration | undefined;
+      if (native) {
+        try {
+          registered = await attest(native, ctx, "owner", "start");
+          actorId = registered.actorId;
+          proof = registered.proof;
+        } catch { return privateDenied(); }
+      } else if (mode !== "off" && issuer && canIssue) {
+        try { proof = issuer(ctx); actorId = supervisorActor(ctx); } catch { return forbidden(); }
       }
       try {
         const r = await call("/crew/runs/from-thread", {
           method: "POST",
           body,
-          actorId: proof === undefined ? "postbox-crew" : supervisorActor(ctx),
-          proof,
+          actorId, proof, signal: ctx.signal,
         });
-        if (r.status >= 400) return err(`Could not start the crew: ${ok(r.data)}`);
-        if (r.status !== 201 || !isCrewStartReceipt(r.data, proof !== undefined)) return err(START_RESPONSE_UNCERTAIN);
+        if (r.status >= 400) {
+          if (native && !protectedError(r.status, r.data, "StartError"))
+            return err(START_RESPONSE_UNCERTAIN);
+          if (native && r.status === 409 && validInputHttp("StartDispatchUnknownError", r.data))
+            return err(`${ok(r.data)} ${START_RESPONSE_UNCERTAIN}`);
+          return err(`Could not start the crew: ${ok(r.data)}`);
+        }
+        if (r.status !== 201 || !isCrewStartReceipt(r.data, proof !== undefined && mode !== "off", !!native)) return err(START_RESPONSE_UNCERTAIN);
         const result = r.data;
         const runId = result.id;
         const supervision = result?.supervision === "supervised"
           ? "supervision=supervised. Inspect owned follow-ups with postbox_supervision."
           : `supervision=unbound (${result?.supervisionReason ?? "trusted_native_origin_unavailable"}).`;
+        if (result.initialDispatch) return `Created supervised crew run ${runId}. Initial placement ${result.initialDispatch === "deferred" ? "deferred" : "retry scheduled"}. Inspect postbox_supervision and the existing run before any new launch.`;
+        if (result.state === "stopped") return `Created crew run ${runId}. It is now stopped. Inspect the existing run before any new launch.`;
         return `Started crew run ${runId} for this thread's repo. ${supervision} Watch it in the Postbox panel → Crew runs → ${runId}.`;
       } catch {
         return err(START_RESPONSE_UNCERTAIN);
-      }
+      } finally { registered?.close(); }
     },
   });
 

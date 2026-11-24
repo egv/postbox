@@ -1,0 +1,3401 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "contractVersion": "1.1.0",
+  "tools": [
+    {
+      "name": "postbox_crew_input_ask",
+      "nativeTools": ["crew_input_ask"],
+      "http": {
+        "method": "POST",
+        "path": "/v1/crew/input/ask"
+      },
+      "authority": "member",
+      "maxRequestBytes": 32768,
+      "inputSchema": {
+        "$ref": "#/$defs/InputAskInputSchema"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/InputAskOutputSchema"
+      },
+      "errorSchema": {
+        "$ref": "#/$defs/InputAskErrorSchema"
+      },
+      "x-transition-policy": {
+        "expectedWait": "commit exact settled phase admission and retain occupancy, claim and reservations through reaper/timeout until output or explicit invalidation"
+      }
+    },
+    {
+      "name": "postbox_crew_input_query",
+      "nativeTools": ["postbox_input_query", "crew_input_query"],
+      "http": {
+        "method": "POST",
+        "path": "/v1/crew/input/query"
+      },
+      "authority": "either",
+      "maxRequestBytes": 32768,
+      "inputSchema": {
+        "$ref": "#/$defs/InputQueryInputSchema"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/InputQueryOutputSchema"
+      },
+      "errorSchema": {
+        "$ref": "#/$defs/InputAskErrorSchema"
+      },
+      "memberRequiresRunId": true
+    },
+    {
+      "name": "postbox_crew_input_reply",
+      "nativeTools": ["postbox_input_reply"],
+      "http": {
+        "method": "POST",
+        "path": "/v1/crew/input/reply"
+      },
+      "authority": "owner",
+      "maxRequestBytes": 32768,
+      "inputSchema": {
+        "$ref": "#/$defs/InputReplyInputSchema"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/InputAskOutputSchema"
+      },
+      "errorSchema": {
+        "$ref": "#/$defs/InputAskErrorSchema"
+      }
+    },
+    {
+      "name": "postbox_crew_input_ack_reply",
+      "nativeTools": ["crew_input_ack_reply"],
+      "http": {
+        "method": "POST",
+        "path": "/v1/crew/input/ack-reply"
+      },
+      "authority": "member",
+      "maxRequestBytes": 32768,
+      "inputSchema": {
+        "$ref": "#/$defs/InputAckReplyInputSchema"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/InputAskOutputSchema"
+      },
+      "errorSchema": {
+        "$ref": "#/$defs/InputAskErrorSchema"
+      },
+      "x-transition-policy": {
+        "guidanceDelivery": "close answer and persist independent continuation duty even when vetoed"
+      }
+    },
+    {
+      "name": "postbox_crew_input_continue",
+      "nativeTools": ["crew_input_continue"],
+      "http": {
+        "method": "POST",
+        "path": "/v1/crew/input/continue"
+      },
+      "authority": "member",
+      "maxRequestBytes": 32768,
+      "inputSchema": {
+        "$ref": "#/$defs/InputContinueInputSchema"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/InputAskOutputSchema"
+      },
+      "errorSchema": {
+        "$ref": "#/$defs/InputAskErrorSchema"
+      },
+      "x-transition-policy": {
+        "requires": "current guidance, matching ack and current phase guards",
+        "doesNotGrant": "output or resume authority"
+      }
+    },
+    {
+      "name": "postbox_crew_input_defer",
+      "nativeTools": ["postbox_input_defer"],
+      "http": {
+        "method": "POST",
+        "path": "/v1/crew/input/defer"
+      },
+      "authority": "owner",
+      "maxRequestBytes": 32768,
+      "inputSchema": {
+        "$ref": "#/$defs/InputDeferInputSchema"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/ItemReceipt"
+      },
+      "errorSchema": {
+        "$ref": "#/$defs/InputAskErrorSchema"
+      },
+      "x-transition-policy": {
+        "defaultDeferHours": 24,
+        "maximumRearmsPerDuty": 1,
+        "rearmRequires": "current eligible exhausted duty, fresh key, revision and version"
+      }
+    },
+    {
+      "name": "postbox_crew_input_adopt",
+      "nativeTools": ["postbox_input_adopt"],
+      "http": {
+        "method": "POST",
+        "path": "/v1/crew/input/adopt"
+      },
+      "authority": "owner",
+      "maxRequestBytes": 32768,
+      "inputSchema": {
+        "$ref": "#/$defs/InputAdoptInputSchema"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/InputAdoptOutputSchema"
+      },
+      "errorSchema": {
+        "$ref": "#/$defs/InputAskErrorSchema"
+      },
+      "story": "P3",
+      "x-transition-policy": {
+        "privateGrantScope": ["tenant", "run", "thread", "project"],
+        "requiresActiveNativeSignal": true,
+        "suppliedAttestationGrantsAuthority": false,
+        "schedulingEffect": false,
+        "currentSynchronousGrantCheck": ["final transaction after SDK readback", "replay"],
+        "offlineGrantSource": "fixture only",
+        "production": "default deny; no grant provisioning in pinned SDK; separate reviewed G8 host integration required"
+      }
+    },
+    {
+      "name": "postbox_crew_list",
+      "http": {
+        "method": "GET",
+        "path": "/v1/crew/runs"
+      },
+      "x-existing-response-addition": true,
+      "inputSchema": {
+        "$ref": "#/$defs/ListInputSchema"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/ListOutputSchema"
+      },
+      "errorSchema": {
+        "$ref": "#/$defs/ConventionalMcpError"
+      }
+    },
+    {
+      "name": "postbox_crew_status",
+      "http": {
+        "method": "GET",
+        "path": "/v1/crew/runs/{id}"
+      },
+      "x-existing-response-addition": true,
+      "inputSchema": {
+        "$ref": "#/$defs/StatusInputSchema"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/RunDetail"
+      },
+      "errorSchema": {
+        "$ref": "#/$defs/ConventionalMcpError"
+      }
+    },
+    {
+      "name": "postbox_crew_submit_plan",
+      "nativeTools": ["crew_submit_plan"],
+      "http": {
+        "method": "PUT",
+        "path": "/v1/crew/runs/{id}/plan"
+      },
+      "x-existing-operation": true,
+      "inputSchema": {
+        "$ref": "#/$defs/SubmitPlanInputSchema"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/SubmitPlanOutputSchema"
+      },
+      "errorSchema": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ConventionalMcpError"
+          },
+          {
+            "$ref": "#/$defs/OutputError"
+          }
+        ]
+      },
+      "x-input-fence": {
+        "phase": "planning",
+        "protectedAuthority": "active private member proof with current unique settled admission",
+        "requiresProofBeforeAnyQuestion": true,
+        "proofBeforeAnyQuestionScope": "native-origin 030 first plan",
+        "heldOrUnresolvedSuperseded": "409 before mutation",
+        "continued": {
+          "requiredBodyFields": ["inputContinuationId"],
+          "requiredScope": "latest receipt and exact phase/member/task/attempt where applicable"
+        },
+        "settledOrSupersededReceipt": "409 on stale or spent receipt",
+        "requiresAttemptAfterAnyTaskQuestionHistory": false,
+        "protectedVetoes": [
+          "manual_pause",
+          "dispatch_unknown",
+          "coordination_hold",
+          "run_terminal"
+        ],
+        "eligibleRunStates": ["planning"],
+        "taskEligibility": "no tasks and current first-plan admission",
+        "ordinary": "inherited authority, state and payload semantics without receipt",
+        "writeFence": "final service transaction before graph/task/review write or scheduling",
+        "successInspectionOnLostResponse": true,
+        "nativeSuccessRequiresValidatedHttpReceipt": true
+      },
+      "nativeInputSchema": {
+        "$ref": "#/$defs/NativeSubmitPlanInputSchema"
+      },
+      "x-error-branches": {
+        "conventional": {
+          "when": "inherited unmarked request outside protected scope",
+          "schema": {
+            "$ref": "#/$defs/ConventionalMcpError"
+          }
+        },
+        "protected": {
+          "when": "private proof carrier present, even if invalid, or protected continuation request/resolved scope under contracts.md",
+          "schema": {
+            "$ref": "#/$defs/OutputError"
+          }
+        }
+      },
+      "x-protected-task-identity": {
+        "appliesWhen": "030 native-origin first plan, or an initial planning phase that has participated in 030 input; conventional admissions remain inherited",
+        "localTaskKeySchema": {
+          "$ref": "#/$defs/ProtectedPlanTaskKey"
+        },
+        "qualifiedTaskIdSchema": {
+          "$ref": "#/$defs/Id"
+        },
+        "qualification": "run.id + \":\" + task.id",
+        "finalCheck": "Every actual qualified task ID and dependency must be ASCII safe and <=200 characters, in the current run. Check under the same transaction before any graph, run state, activity, scheduling or receipt change.",
+        "failure": {
+          "code": "INVALID_BODY",
+          "detail": "task_identity_unsupported"
+        },
+        "legacyStoredIds": "Preserve exactly in public status; incompatible existing task scopes fail private ask before a hold or other writes. Do not rename or silently truncate.",
+        "httpRouter": "Set decoded path parameter limit to 200 (base pinned router default is 100), and retain native URI encoding and validId<=200 output guards. Test the real route at the 200-character boundary."
+      },
+      "x-protected-input-schema": {
+        "$ref": "#/$defs/ProtectedSubmitPlanInputSchema"
+      },
+      "x-protected-native-input-schema": {
+        "$ref": "#/$defs/ProtectedNativeSubmitPlanInputSchema"
+      }
+    },
+    {
+      "name": "postbox_crew_report_outcome",
+      "nativeTools": ["crew_report_outcome"],
+      "http": {
+        "method": "POST",
+        "path": "/v1/crew/runs/{id}/tasks/{taskId}/outcome"
+      },
+      "x-existing-operation": true,
+      "inputSchema": {
+        "$ref": "#/$defs/ReportOutcomeInputSchema"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/SubmitPlanOutputSchema"
+      },
+      "errorSchema": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ConventionalMcpError"
+          },
+          {
+            "$ref": "#/$defs/InputAskErrorSchema"
+          }
+        ]
+      },
+      "x-input-fence": {
+        "phase": "worker",
+        "protectedAuthority": "active private member proof with current unique settled admission",
+        "requiresProofBeforeAnyQuestion": false,
+        "proofBeforeAnyQuestionScope": null,
+        "heldOrUnresolvedSuperseded": "409 before mutation",
+        "continued": {
+          "requiredBodyFields": ["inputContinuationId", "expectedAttempt"],
+          "requiredScope": "latest receipt and exact phase/member/task/attempt where applicable"
+        },
+        "settledOrSupersededReceipt": "409 on stale or spent receipt",
+        "requiresAttemptAfterAnyTaskQuestionHistory": true,
+        "protectedVetoes": [
+          "manual_pause",
+          "dispatch_unknown",
+          "coordination_hold",
+          "run_terminal"
+        ],
+        "eligibleRunStates": ["executing"],
+        "taskEligibility": "own current claim",
+        "ordinary": "inherited authority, state and payload semantics without receipt",
+        "writeFence": "final service transaction before graph/task/review write or scheduling",
+        "successInspectionOnLostResponse": true,
+        "nativeSuccessRequiresValidatedHttpReceipt": true
+      },
+      "nativeInputSchema": {
+        "$ref": "#/$defs/NativeReportOutcomeInputSchema"
+      },
+      "x-error-branches": {
+        "conventional": {
+          "when": "inherited unmarked request outside protected scope",
+          "schema": {
+            "$ref": "#/$defs/ConventionalMcpError"
+          }
+        },
+        "protected": {
+          "when": "private proof carrier present, even if invalid, or protected continuation request/resolved scope under contracts.md",
+          "schema": {
+            "$ref": "#/$defs/InputAskErrorSchema"
+          }
+        }
+      }
+    },
+    {
+      "name": "postbox_crew_submit_review",
+      "nativeTools": ["crew_submit_review"],
+      "http": {
+        "method": "POST",
+        "path": "/v1/crew/runs/{id}/tasks/{taskId}/reviews"
+      },
+      "x-existing-operation": true,
+      "inputSchema": {
+        "$ref": "#/$defs/SubmitReviewInputSchema"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/SubmitReviewOutputSchema"
+      },
+      "errorSchema": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ConventionalMcpError"
+          },
+          {
+            "$ref": "#/$defs/InputAskErrorSchema"
+          }
+        ]
+      },
+      "x-input-fence": {
+        "phase": "reviewer",
+        "protectedAuthority": "active private member proof with current unique settled admission",
+        "requiresProofBeforeAnyQuestion": false,
+        "proofBeforeAnyQuestionScope": null,
+        "heldOrUnresolvedSuperseded": "409 before mutation",
+        "continued": {
+          "requiredBodyFields": ["inputContinuationId", "expectedAttempt"],
+          "requiredScope": "latest receipt and exact phase/member/task/attempt where applicable"
+        },
+        "settledOrSupersededReceipt": "409 on stale or spent receipt",
+        "requiresAttemptAfterAnyTaskQuestionHistory": true,
+        "protectedVetoes": [
+          "manual_pause",
+          "dispatch_unknown",
+          "coordination_hold",
+          "run_terminal"
+        ],
+        "eligibleRunStates": ["executing", "reviewing"],
+        "taskEligibility": "completed unaccepted attempt awaiting independent review",
+        "ordinary": "inherited authority, state and payload semantics without receipt",
+        "writeFence": "final service transaction before graph/task/review write or scheduling",
+        "successInspectionOnLostResponse": true,
+        "nativeSuccessRequiresValidatedHttpReceipt": true
+      },
+      "x-http-output-projection": ["id", "state", "attempt"],
+      "nativeInputSchema": {
+        "$ref": "#/$defs/NativeSubmitReviewInputSchema"
+      },
+      "x-error-branches": {
+        "conventional": {
+          "when": "inherited unmarked request outside protected scope",
+          "schema": {
+            "$ref": "#/$defs/ConventionalMcpError"
+          }
+        },
+        "protected": {
+          "when": "private proof carrier present, even if invalid, or protected continuation request/resolved scope under contracts.md",
+          "schema": {
+            "$ref": "#/$defs/InputAskErrorSchema"
+          }
+        }
+      }
+    },
+    {
+      "name": "postbox_crew_start",
+      "http": {
+        "method": "POST",
+        "path": "/v1/crew/runs"
+      },
+      "x-start-policy": {
+        "supervisedEntry": "native postbox_start_crew via from-thread with host-injected proof",
+        "unsupportedProofEntries": [
+          "direct core without verified resolver provenance",
+          "ordinary HTTP Start",
+          "service MCP Start",
+          "forwarded CLI",
+          "public/UI/RPC",
+          "external/multi/standalone"
+        ],
+        "unsupportedRequiredStatus": 403,
+        "lostReceipt": {
+          "inspection": "postbox_supervision or known public run status",
+          "automaticResend": false
+        },
+        "idempotent": false,
+        "entrySupportsPrivateProof": false
+      },
+      "inputSchema": {
+        "$ref": "#/$defs/StartRequest"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/UnboundStartReceipt"
+      },
+      "errorSchema": {
+        "$ref": "#/$defs/ConventionalMcpError"
+      }
+    },
+    {
+      "name": "postbox_start_crew",
+      "transport": "native_only",
+      "registerAsServiceMcp": false,
+      "http": {
+        "method": "POST",
+        "path": "/v1/crew/runs/from-thread"
+      },
+      "x-start-policy": {
+        "supervisedEntry": "native postbox_start_crew via from-thread with host-injected proof",
+        "privateNativeChecks": [
+          "unique nonmember identity",
+          "identity barrier clear",
+          "active signal registration",
+          "fresh SDK thread and project",
+          "exact present resolver project at insertion",
+          "verified existing-DB cutover or pristine attributable history"
+        ],
+        "unsupportedProofEntries": [
+          "direct core without verified resolver provenance",
+          "ordinary HTTP Start",
+          "service MCP Start",
+          "forwarded CLI",
+          "public/UI/RPC",
+          "external/multi/standalone"
+        ],
+        "unsupportedRequiredStatus": 403,
+        "initialNoStart201": {
+          "state": "planning",
+          "supervision": "supervised",
+          "initialDispatch": "retry_scheduled"
+        },
+        "unknown409": {
+          "code": "CONFLICT",
+          "detail": "dispatch_unknown",
+          "inspection": "postbox_supervision",
+          "automaticResend": false,
+          "schema": {
+            "$ref": "#/$defs/StartDispatchUnknownError"
+          }
+        },
+        "lostReceipt": {
+          "inspection": "postbox_supervision or known public run status",
+          "automaticResend": false
+        },
+        "idempotent": false,
+        "entrySupportsPrivateProof": true,
+        "initialDeferred201": {
+          "state": "planning",
+          "supervision": "supervised",
+          "initialDispatch": "deferred"
+        },
+        "pendingPlacementInspection": {
+          "use": ["postbox_supervision", "known public run status"],
+          "agentStarted": false,
+          "joinDuty": false
+        },
+        "publicActivityActor": "postbox-input-hint",
+        "cancelBeforeInvokeAfterInsertion201": {
+          "state": "stopped",
+          "supervision": "supervised",
+          "agentStarted": false
+        }
+      },
+      "inputSchema": {
+        "$ref": "#/$defs/NativeStartRequest"
+      },
+      "httpInputSchema": {
+        "$ref": "#/$defs/StartFromThreadRequest"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/StartReceipt"
+      },
+      "errorSchema": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ConventionalHttpError"
+          },
+          {
+            "$ref": "#/$defs/StartError"
+          }
+        ]
+      },
+      "x-error-branches": {
+        "conventional": {
+          "when": "inherited unmarked request outside protected scope",
+          "schema": {
+            "$ref": "#/$defs/ConventionalHttpError"
+          }
+        },
+        "protected": {
+          "when": "private proof carrier present, even if invalid",
+          "schema": {
+            "$ref": "#/$defs/StartError"
+          }
+        }
+      }
+    },
+    {
+      "name": "postbox_crew_pause",
+      "nativeTools": ["postbox_pause_crew"],
+      "http": {
+        "method": "POST",
+        "path": "/v1/crew/runs/{id}/pause"
+      },
+      "x-planning-control": {
+        "protectedScope": ["native-origin 030 planning", "030 planning input overlay"],
+        "protectedAuthority": "current bound owner proof plus active native signal",
+        "legacyPanelProtectedStatus": 403,
+        "planningEffect": "set manual intent only",
+        "preservesPlanning": true,
+        "schedulingAuthority": false,
+        "conventionalMode": "inherited authority and behavior with 030 guards",
+        "terminalAndUncertaintyGuards": true,
+        "publicActivityActor": "postbox-input-hint",
+        "deferredReconciliationOnRelease": true
+      },
+      "inputSchema": {
+        "$ref": "#/$defs/RunIdToolInput"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/SubmitPlanOutputSchema"
+      },
+      "errorSchema": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ConventionalMcpError"
+          },
+          {
+            "$ref": "#/$defs/InputAskErrorSchema"
+          }
+        ]
+      },
+      "x-error-branches": {
+        "conventional": {
+          "when": "inherited unmarked request outside protected scope",
+          "schema": {
+            "$ref": "#/$defs/ConventionalMcpError"
+          }
+        },
+        "protected": {
+          "when": "private proof carrier present, even if invalid, or protected continuation request/resolved scope under contracts.md",
+          "schema": {
+            "$ref": "#/$defs/InputAskErrorSchema"
+          }
+        }
+      }
+    },
+    {
+      "name": "postbox_crew_resume",
+      "nativeTools": ["postbox_resume_crew"],
+      "http": {
+        "method": "POST",
+        "path": "/v1/crew/runs/{id}/resume"
+      },
+      "x-planning-control": {
+        "protectedScope": ["native-origin 030 planning", "030 planning input overlay"],
+        "protectedAuthority": "current bound owner proof plus active native signal",
+        "legacyPanelProtectedStatus": 403,
+        "planningEffect": "clear eligible manual intent only and reconcile continuation duties",
+        "preservesPlanning": true,
+        "schedulingAuthority": false,
+        "conventionalMode": "inherited authority and behavior with 030 guards",
+        "terminalAndUncertaintyGuards": true,
+        "publicActivityActor": "postbox-input-hint",
+        "deferredReconciliationOnRelease": true
+      },
+      "inputSchema": {
+        "$ref": "#/$defs/RunIdToolInput"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/SubmitPlanOutputSchema"
+      },
+      "errorSchema": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ConventionalMcpError"
+          },
+          {
+            "$ref": "#/$defs/InputAskErrorSchema"
+          }
+        ]
+      },
+      "x-error-branches": {
+        "conventional": {
+          "when": "inherited unmarked request outside protected scope",
+          "schema": {
+            "$ref": "#/$defs/ConventionalMcpError"
+          }
+        },
+        "protected": {
+          "when": "private proof carrier present, even if invalid, or protected continuation request/resolved scope under contracts.md",
+          "schema": {
+            "$ref": "#/$defs/InputAskErrorSchema"
+          }
+        }
+      }
+    }
+  ],
+  "busEventSchema": {
+    "$ref": "#/$defs/InputBusEvent"
+  },
+  "$defs": {
+    "Id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "pattern": "^[A-Za-z0-9_.:-]+$"
+    },
+    "Key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+$"
+    },
+    "Revision": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "Scope": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "phase": {
+              "type": "string",
+              "const": "planning"
+            }
+          },
+          "required": ["phase"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "phase": {
+              "type": "string",
+              "enum": ["worker", "reviewer"]
+            },
+            "taskId": {
+              "$ref": "#/$defs/Id"
+            },
+            "attempt": {
+              "$ref": "#/$defs/Attempt"
+            }
+          },
+          "required": ["phase", "taskId", "attempt"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Attempt": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "Category": {
+      "type": "string",
+      "enum": ["technical", "owner_decision"]
+    },
+    "Text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "\\S"
+    },
+    "References": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512,
+        "pattern": "\\S"
+      },
+      "maxItems": 8
+    },
+    "InputAskInputSchema": {
+      "type": "object",
+      "properties": {
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "key": {
+          "$ref": "#/$defs/Key"
+        },
+        "expectedRevision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "category": {
+          "$ref": "#/$defs/Category"
+        },
+        "question": {
+          "$ref": "#/$defs/Text"
+        },
+        "references": {
+          "$ref": "#/$defs/References"
+        }
+      },
+      "required": [
+        "runId",
+        "key",
+        "expectedRevision",
+        "scope",
+        "category",
+        "question",
+        "references"
+      ],
+      "additionalProperties": false
+    },
+    "Question": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "question"
+        },
+        "itemId": {
+          "$ref": "#/$defs/Id"
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "version": {
+          "$ref": "#/$defs/Version"
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "askerActorId": {
+          "$ref": "#/$defs/Id"
+        },
+        "roleKey": {
+          "$ref": "#/$defs/Id"
+        },
+        "category": {
+          "$ref": "#/$defs/Category"
+        },
+        "question": {
+          "$ref": "#/$defs/Text"
+        },
+        "references": {
+          "$ref": "#/$defs/References"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "waiting_owner",
+            "reply_pending_ack",
+            "reply_acknowledged",
+            "continued",
+            "settled",
+            "superseded",
+            "terminated"
+          ]
+        },
+        "recipient": {
+          "type": "string",
+          "enum": ["current", "unavailable"]
+        },
+        "holdActive": {
+          "type": "boolean"
+        },
+        "reply": {
+          "$ref": "#/$defs/Reply"
+        },
+        "ackId": {
+          "$ref": "#/$defs/Id"
+        },
+        "continuationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "nextAction": {
+          "type": "string",
+          "enum": ["submit_plan", "report_outcome", "submit_review"]
+        },
+        "deferredUntil": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "createdAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "delivery": {
+          "type": "object",
+          "properties": {
+            "question": {
+              "$ref": "#/$defs/DeliveryStatus"
+            },
+            "answer": {
+              "$ref": "#/$defs/DeliveryStatus"
+            },
+            "continuation": {
+              "$ref": "#/$defs/DeliveryStatus"
+            }
+          },
+          "required": ["question"],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "kind",
+        "itemId",
+        "runId",
+        "version",
+        "scope",
+        "askerActorId",
+        "roleKey",
+        "category",
+        "question",
+        "references",
+        "state",
+        "recipient",
+        "holdActive",
+        "createdAt",
+        "updatedAt",
+        "delivery"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "type": "string",
+                "const": "waiting_owner"
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": ["reply"]
+                },
+                {
+                  "required": ["ackId"]
+                },
+                {
+                  "required": ["continuationId"]
+                },
+                {
+                  "required": ["nextAction"]
+                }
+              ]
+            },
+            "properties": {
+              "holdActive": {
+                "const": true
+              },
+              "recipient": {
+                "type": "string",
+                "const": "current"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "type": "string",
+                "const": "reply_pending_ack"
+              }
+            }
+          },
+          "then": {
+            "required": ["reply"],
+            "not": {
+              "anyOf": [
+                {
+                  "required": ["ackId"]
+                },
+                {
+                  "required": ["continuationId"]
+                },
+                {
+                  "required": ["nextAction"]
+                },
+                {
+                  "required": ["deferredUntil"]
+                }
+              ]
+            },
+            "properties": {
+              "holdActive": {
+                "const": true
+              },
+              "recipient": {
+                "type": "string",
+                "const": "current"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "type": "string",
+                "const": "reply_acknowledged"
+              }
+            }
+          },
+          "then": {
+            "required": ["reply", "ackId"],
+            "not": {
+              "anyOf": [
+                {
+                  "required": ["continuationId"]
+                },
+                {
+                  "required": ["nextAction"]
+                },
+                {
+                  "required": ["deferredUntil"]
+                }
+              ]
+            },
+            "properties": {
+              "holdActive": {
+                "const": true
+              },
+              "recipient": {
+                "type": "string",
+                "const": "current"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "type": "string",
+                "const": "continued"
+              }
+            }
+          },
+          "then": {
+            "required": ["reply", "ackId", "continuationId", "nextAction"],
+            "not": {
+              "anyOf": [
+                {
+                  "required": ["deferredUntil"]
+                }
+              ]
+            },
+            "properties": {
+              "holdActive": {
+                "const": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "type": "string",
+                "const": "superseded"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "recipient": {
+                "type": "string",
+                "const": "unavailable"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "type": "string",
+                "const": "terminated"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "holdActive": {
+                "const": false
+              },
+              "recipient": {
+                "type": "string",
+                "const": "unavailable"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "settled"
+              }
+            }
+          },
+          "then": {
+            "required": ["reply", "ackId", "continuationId", "nextAction"],
+            "properties": {
+              "holdActive": {
+                "const": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["ackId", "reply"],
+            "properties": {
+              "reply": {
+                "properties": {
+                  "disposition": {
+                    "const": "guidance"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "delivery": {
+                "required": ["continuation"]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["reply"]
+          },
+          "then": {
+            "properties": {
+              "delivery": {
+                "required": ["answer"]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Version": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "Reply": {
+      "type": "object",
+      "properties": {
+        "replyId": {
+          "$ref": "#/$defs/Id"
+        },
+        "disposition": {
+          "$ref": "#/$defs/Disposition"
+        },
+        "text": {
+          "$ref": "#/$defs/Text"
+        },
+        "evidence": {
+          "$ref": "#/$defs/References"
+        },
+        "createdAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": ["replyId", "disposition", "text", "evidence", "createdAt"],
+      "additionalProperties": false
+    },
+    "Disposition": {
+      "type": "string",
+      "enum": ["guidance", "declined"]
+    },
+    "Timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$",
+      "minLength": 20,
+      "maxLength": 32
+    },
+    "InputAskOutputSchema": {
+      "type": "object",
+      "properties": {
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "item": {
+          "$ref": "#/$defs/Question"
+        }
+      },
+      "required": ["revision", "item"],
+      "additionalProperties": false
+    },
+    "ErrorINVALID_BODY": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "const": "INVALID_BODY"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "\\S"
+        },
+        "detail": {
+          "type": "string",
+          "enum": ["invalid_body", "invalid_cursor", "body_too_large", "task_identity_unsupported"]
+        }
+      },
+      "required": ["code", "message"],
+      "additionalProperties": false
+    },
+    "ErrorUNAUTHENTICATED": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "const": "UNAUTHENTICATED"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "\\S"
+        },
+        "detail": {
+          "type": "string",
+          "enum": ["no_caller"]
+        }
+      },
+      "required": ["code", "message"],
+      "additionalProperties": false
+    },
+    "ErrorFORBIDDEN": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "const": "FORBIDDEN"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "\\S"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "proof_required",
+            "unsupported_mode",
+            "project_unverified",
+            "scope_denied",
+            "identity_unresolved",
+            "adoption_grant_required"
+          ]
+        }
+      },
+      "required": ["code", "message"],
+      "additionalProperties": false
+    },
+    "ErrorNOT_FOUND": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "const": "NOT_FOUND"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "\\S"
+        },
+        "detail": {
+          "type": "string",
+          "enum": ["resource_unavailable"]
+        }
+      },
+      "required": ["code", "message"],
+      "additionalProperties": false
+    },
+    "ErrorCONFLICT": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "const": "CONFLICT"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "\\S"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "key_reuse",
+            "revision_changed",
+            "version_changed",
+            "reply_changed",
+            "scope_changed",
+            "existing_hold",
+            "manual_pause",
+            "dispatch_unknown",
+            "writer_uncertain",
+            "run_terminal",
+            "already_bound",
+            "unbound_run",
+            "coordination_hold",
+            "declined",
+            "duplicate_ack",
+            "continuation_required",
+            "attempt_required",
+            "attempt_changed",
+            "continuation_invalid",
+            "admission_unsettled",
+            "delivery_not_rearmable",
+            "no_manual_pause"
+          ]
+        }
+      },
+      "required": ["code", "message"],
+      "additionalProperties": false
+    },
+    "ErrorINTERNAL": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "const": "INTERNAL"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "\\S"
+        },
+        "detail": {
+          "type": "string",
+          "enum": ["service_failure"]
+        }
+      },
+      "required": ["code", "message"],
+      "additionalProperties": false
+    },
+    "InputAskErrorSchema": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ErrorINVALID_BODY"
+        },
+        {
+          "$ref": "#/$defs/ErrorUNAUTHENTICATED"
+        },
+        {
+          "$ref": "#/$defs/ErrorFORBIDDEN"
+        },
+        {
+          "$ref": "#/$defs/ErrorNOT_FOUND"
+        },
+        {
+          "$ref": "#/$defs/ErrorCONFLICT"
+        },
+        {
+          "$ref": "#/$defs/ErrorINTERNAL"
+        }
+      ]
+    },
+    "Cursor": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^[A-Za-z0-9_.-]+$"
+    },
+    "InputQueryInputSchema": {
+      "type": "object",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "runId": {
+              "$ref": "#/$defs/Id"
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "default": 20
+            },
+            "cursor": {
+              "$ref": "#/$defs/Cursor"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "runId": {
+              "$ref": "#/$defs/Id"
+            },
+            "itemId": {
+              "$ref": "#/$defs/Id"
+            }
+          },
+          "required": ["runId", "itemId"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ItemReceipt": {
+      "type": "object",
+      "properties": {
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "item": {
+          "$ref": "#/$defs/Item"
+        }
+      },
+      "required": ["revision", "item"],
+      "additionalProperties": false
+    },
+    "Item": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Question"
+        },
+        {
+          "$ref": "#/$defs/Notice"
+        }
+      ]
+    },
+    "Notice": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "notice"
+        },
+        "itemId": {
+          "$ref": "#/$defs/Id"
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "version": {
+          "$ref": "#/$defs/Version"
+        },
+        "diagnosis": {
+          "$ref": "#/$defs/Diagnosis"
+        },
+        "roleKey": {
+          "$ref": "#/$defs/Id"
+        },
+        "state": {
+          "type": "string",
+          "enum": ["open", "closed"]
+        },
+        "deferredUntil": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "createdAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "delivery": {
+          "$ref": "#/$defs/DeliveryStatus"
+        }
+      },
+      "required": [
+        "kind",
+        "itemId",
+        "runId",
+        "version",
+        "diagnosis",
+        "state",
+        "createdAt",
+        "updatedAt",
+        "delivery"
+      ],
+      "additionalProperties": false
+    },
+    "Diagnosis": {
+      "type": "object",
+      "properties": {
+        "cause": {
+          "$ref": "#/$defs/Cause"
+        },
+        "nextAction": {
+          "$ref": "#/$defs/Action"
+        }
+      },
+      "required": ["cause", "nextAction"],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "cause": {
+                "type": "string",
+                "const": "planning_orphan"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "nextAction": {
+                "type": "string",
+                "const": "inspect_planner"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cause": {
+                "type": "string",
+                "const": "waiting_input"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "nextAction": {
+                "type": "string",
+                "const": "inspect_input"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cause": {
+                "type": "string",
+                "const": "input_receiver_unavailable"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "nextAction": {
+                "type": "string",
+                "const": "inspect_input"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cause": {
+                "type": "string",
+                "const": "worker_demand"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "nextAction": {
+                "type": "string",
+                "const": "inspect_worker_capacity"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cause": {
+                "type": "string",
+                "const": "reviewer_demand"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "nextAction": {
+                "type": "string",
+                "const": "inspect_reviewer_capacity"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cause": {
+                "type": "string",
+                "const": "worker_capacity_limit"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "nextAction": {
+                "type": "string",
+                "const": "inspect_worker_capacity"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cause": {
+                "type": "string",
+                "const": "reviewer_capacity_limit"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "nextAction": {
+                "type": "string",
+                "const": "inspect_reviewer_capacity"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cause": {
+                "type": "string",
+                "const": "review_needs_operator"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "nextAction": {
+                "type": "string",
+                "const": "inspect_review"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cause": {
+                "type": "string",
+                "const": "dispatch_not_started"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "nextAction": {
+                "type": "string",
+                "const": "inspect_launch"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cause": {
+                "type": "string",
+                "const": "retry_scheduled"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "nextAction": {
+                "type": "string",
+                "const": "observe_retry"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cause": {
+                "type": "string",
+                "const": "retry_exhausted"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "nextAction": {
+                "type": "string",
+                "const": "inspect_launch"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cause": {
+                "type": "string",
+                "const": "dispatch_unknown"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "nextAction": {
+                "type": "string",
+                "const": "inspect_original_dispatch"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cause": {
+                "type": "string",
+                "const": "writer_uncertain"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "nextAction": {
+                "type": "string",
+                "const": "inspect_original_writer"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cause": {
+                "type": "string",
+                "const": "manual_pause"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "nextAction": {
+                "type": "string",
+                "const": "inspect_pause"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cause": {
+                "type": "string",
+                "const": "pause_unknown_provenance"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "nextAction": {
+                "type": "string",
+                "const": "inspect_pause"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cause": {
+                "type": "string",
+                "const": "terminal_stopped"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "nextAction": {
+                "type": "string",
+                "const": "inspect_stop"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cause": {
+                "type": "string",
+                "const": "terminal_failed"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "nextAction": {
+                "type": "string",
+                "const": "inspect_stop"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["cause"],
+            "properties": {
+              "cause": {
+                "const": "worker_failed"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "nextAction": {
+                "const": "inspect_worker_failure"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["cause"],
+            "properties": {
+              "cause": {
+                "const": "worker_decision_required"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "nextAction": {
+                "const": "inspect_worker_decision"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["cause"],
+            "properties": {
+              "cause": {
+                "const": "coordination_pending"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "nextAction": {
+                "const": "inspect_coordination"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Cause": {
+      "type": "string",
+      "enum": [
+        "planning_orphan",
+        "waiting_input",
+        "input_receiver_unavailable",
+        "worker_demand",
+        "reviewer_demand",
+        "worker_capacity_limit",
+        "reviewer_capacity_limit",
+        "review_needs_operator",
+        "dispatch_not_started",
+        "retry_scheduled",
+        "retry_exhausted",
+        "dispatch_unknown",
+        "writer_uncertain",
+        "manual_pause",
+        "pause_unknown_provenance",
+        "terminal_stopped",
+        "terminal_failed",
+        "worker_failed",
+        "worker_decision_required",
+        "coordination_pending",
+        "dispatch_deferred",
+        "task_needs_human_unknown_provenance"
+      ]
+    },
+    "Action": {
+      "type": "string",
+      "enum": [
+        "inspect_planner",
+        "inspect_input",
+        "inspect_worker_capacity",
+        "inspect_reviewer_capacity",
+        "inspect_review",
+        "inspect_launch",
+        "observe_retry",
+        "inspect_original_dispatch",
+        "inspect_original_writer",
+        "inspect_pause",
+        "inspect_stop",
+        "inspect_worker_failure",
+        "inspect_worker_decision",
+        "inspect_coordination",
+        "inspect_task_state"
+      ]
+    },
+    "InputQueryOutputSchema": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ItemReceipt"
+          },
+          "maxItems": 50
+        },
+        "nextCursor": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Cursor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": ["items", "nextCursor"],
+      "additionalProperties": false
+    },
+    "InputReplyInputSchema": {
+      "type": "object",
+      "properties": {
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "key": {
+          "$ref": "#/$defs/Key"
+        },
+        "expectedRevision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "itemId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "disposition": {
+          "$ref": "#/$defs/Disposition"
+        },
+        "text": {
+          "$ref": "#/$defs/Text"
+        },
+        "evidence": {
+          "$ref": "#/$defs/References"
+        }
+      },
+      "required": [
+        "runId",
+        "key",
+        "expectedRevision",
+        "itemId",
+        "expectedVersion",
+        "disposition",
+        "text",
+        "evidence"
+      ],
+      "additionalProperties": false
+    },
+    "InputAckReplyInputSchema": {
+      "type": "object",
+      "properties": {
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "key": {
+          "$ref": "#/$defs/Key"
+        },
+        "expectedRevision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "itemId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "replyId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": ["runId", "key", "expectedRevision", "itemId", "expectedVersion", "replyId"],
+      "additionalProperties": false
+    },
+    "InputContinueInputSchema": {
+      "type": "object",
+      "properties": {
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "key": {
+          "$ref": "#/$defs/Key"
+        },
+        "expectedRevision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "itemId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "replyId": {
+          "$ref": "#/$defs/Id"
+        },
+        "ackId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "runId",
+        "key",
+        "expectedRevision",
+        "itemId",
+        "expectedVersion",
+        "replyId",
+        "ackId"
+      ],
+      "additionalProperties": false
+    },
+    "InputDeferInputSchema": {
+      "type": "object",
+      "properties": {
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "key": {
+          "$ref": "#/$defs/Key"
+        },
+        "expectedRevision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "itemId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "reason": {
+          "$ref": "#/$defs/Text"
+        },
+        "action": {
+          "type": "string",
+          "enum": ["defer", "rearm"],
+          "default": "defer"
+        }
+      },
+      "required": ["runId", "key", "expectedRevision", "itemId", "expectedVersion", "reason"],
+      "additionalProperties": false
+    },
+    "InputAdoptInputSchema": {
+      "type": "object",
+      "properties": {
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "key": {
+          "$ref": "#/$defs/Key"
+        },
+        "expectedRevision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "reason": {
+          "$ref": "#/$defs/Text"
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "pattern": "\\S"
+          },
+          "minItems": 1,
+          "maxItems": 8
+        },
+        "attestation": {
+          "type": "string",
+          "const": "authorized_supervisor"
+        }
+      },
+      "required": ["runId", "key", "expectedRevision", "reason", "evidence", "attestation"],
+      "additionalProperties": false
+    },
+    "InputAdoptOutputSchema": {
+      "type": "object",
+      "properties": {
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "binding": {
+          "type": "string",
+          "const": "adopted"
+        }
+      },
+      "required": ["runId", "revision", "binding"],
+      "additionalProperties": false
+    },
+    "ListInputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "RunInputProjection": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/RunSummary"
+        },
+        {
+          "$ref": "#/$defs/RunDetail"
+        }
+      ]
+    },
+    "InputSupervision": {
+      "type": "object",
+      "properties": {
+        "binding": {
+          "type": "string",
+          "enum": ["unbound", "original", "adopted"]
+        },
+        "phase": {
+          "type": "string",
+          "enum": [
+            "planning",
+            "planning_blocked",
+            "executing",
+            "reviewing",
+            "paused",
+            "done",
+            "stopped",
+            "failed"
+          ]
+        },
+        "inputCounts": {
+          "type": "object",
+          "properties": {
+            "waitingOwner": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "waitingMemberAck": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "acknowledgedHeld": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "needsOperator": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000
+            }
+          },
+          "required": ["waitingOwner", "waitingMemberAck", "acknowledgedHeld", "needsOperator"],
+          "additionalProperties": false
+        },
+        "diagnoses": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Diagnosis"
+          },
+          "maxItems": 17
+        },
+        "demand": {
+          "type": "object",
+          "properties": {
+            "readyWorkers": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "claimedWorkers": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "workerRoster": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "awaitingReview": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "reviewerRoster": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000
+            }
+          },
+          "required": [
+            "readyWorkers",
+            "claimedWorkers",
+            "workerRoster",
+            "awaitingReview",
+            "reviewerRoster"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": ["binding", "phase", "inputCounts", "diagnoses"],
+      "additionalProperties": false
+    },
+    "ListOutputSchema": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/RunSummary"
+      }
+    },
+    "StatusInputSchema": {
+      "type": "object",
+      "properties": {
+        "crewRunId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": ["crewRunId"],
+      "additionalProperties": false
+    },
+    "SubmitPlanInputSchema": {
+      "type": "object",
+      "properties": {
+        "crewRunId": {
+          "type": "string"
+        },
+        "tasks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "description": {
+                "type": "string"
+              },
+              "dependsOn": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "role": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "description"],
+            "additionalProperties": true
+          },
+          "minItems": 1
+        },
+        "inputContinuationId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": ["crewRunId", "tasks"],
+      "additionalProperties": false
+    },
+    "SubmitPlanOutputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "const": true
+        }
+      },
+      "required": ["ok"],
+      "additionalProperties": false
+    },
+    "ReportOutcomeInputSchema": {
+      "type": "object",
+      "properties": {
+        "crewRunId": {
+          "type": "string"
+        },
+        "taskId": {
+          "type": "string"
+        },
+        "outcome": {
+          "type": "string",
+          "enum": ["completed", "failed"]
+        },
+        "note": {
+          "type": "string"
+        },
+        "blocker": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": ["technical_dependency", "owner_decision", "execution_failure"]
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": ".*\\S.*"
+            },
+            "references": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": ".*\\S.*"
+              }
+            },
+            "evidence": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": ".*\\S.*"
+              }
+            },
+            "suggestedPrerequisite": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": ".*\\S.*"
+            }
+          },
+          "required": ["kind", "reason", "references", "evidence"],
+          "additionalProperties": false
+        },
+        "expectedAttempt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "inputContinuationId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": ["crewRunId", "taskId", "outcome"],
+      "additionalProperties": false
+    },
+    "SubmitReviewInputSchema": {
+      "type": "object",
+      "properties": {
+        "crewRunId": {
+          "type": "string"
+        },
+        "taskId": {
+          "type": "string"
+        },
+        "decision": {
+          "type": "string",
+          "enum": ["SHIP", "NEEDS_WORK", "MAJOR_RETHINK"]
+        },
+        "feedback": {
+          "type": "string"
+        },
+        "expectedAttempt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "inputContinuationId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": ["crewRunId", "taskId", "decision", "feedback"],
+      "additionalProperties": false
+    },
+    "SubmitReviewOutputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "tenantId": {
+          "type": "string"
+        },
+        "crewRunId": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "dependsOn": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "role": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "blocked",
+            "ready",
+            "claimed",
+            "in_progress",
+            "completed",
+            "failed",
+            "needs_human"
+          ]
+        },
+        "claimedBy": {
+          "type": ["string", "null"]
+        },
+        "attempt": {
+          "$ref": "#/$defs/Attempt"
+        },
+        "createdAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "id",
+        "tenantId",
+        "crewRunId",
+        "description",
+        "dependsOn",
+        "state",
+        "claimedBy",
+        "attempt",
+        "createdAt",
+        "updatedAt"
+      ],
+      "additionalProperties": false
+    },
+    "InputBusEvent": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "crew_input_question",
+            "crew_input_answer",
+            "crew_input_continue",
+            "crew_input_stall"
+          ]
+        },
+        "eventId": {
+          "$ref": "#/$defs/Id"
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "itemId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": ["type", "eventId", "runId", "itemId"],
+      "additionalProperties": false
+    },
+    "DeliveryStatus": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "type": "string",
+          "enum": ["pending", "blocked", "deferred", "exhausted", "closed"]
+        },
+        "attempts": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10
+        },
+        "rearmed": {
+          "type": "boolean"
+        },
+        "nextDue": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": ["state", "attempts", "rearmed", "nextDue"],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": ["pending", "deferred"]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "nextDue": {
+                "$ref": "#/$defs/Timestamp"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "nextDue": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "rearmed": {
+                "const": false
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "attempts": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 5
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "exhausted"
+              }
+            }
+          },
+          "then": {
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "rearmed": {
+                      "const": false
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "attempts": {
+                      "const": 5
+                    }
+                  }
+                },
+                "else": {
+                  "properties": {
+                    "attempts": {
+                      "const": 10
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "InputBusInboxItem": {
+      "type": "object",
+      "properties": {
+        "deliveryId": {
+          "$ref": "#/$defs/Id"
+        },
+        "message": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/Id"
+            },
+            "correlationId": {
+              "$ref": "#/$defs/Id"
+            },
+            "senderActorId": {
+              "const": "postbox-input-hint"
+            },
+            "type": {
+              "const": "event"
+            },
+            "body": {
+              "$ref": "#/$defs/InputBusEvent"
+            },
+            "createdAt": {
+              "$ref": "#/$defs/Timestamp"
+            }
+          },
+          "required": ["id", "correlationId", "senderActorId", "type", "body", "createdAt"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["deliveryId", "message"],
+      "additionalProperties": false
+    },
+    "InputBusBrowseItem": {
+      "type": "object",
+      "properties": {
+        "deliveryId": {
+          "$ref": "#/$defs/Id"
+        },
+        "messageId": {
+          "$ref": "#/$defs/Id"
+        },
+        "senderActorId": {
+          "const": "postbox-input-hint"
+        },
+        "type": {
+          "const": "event"
+        },
+        "body": {
+          "$ref": "#/$defs/InputBusEvent"
+        },
+        "bodyPreview": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string",
+          "enum": ["pending", "acknowledged", "aged_out"]
+        },
+        "createdAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "deliveryId",
+        "messageId",
+        "senderActorId",
+        "type",
+        "body",
+        "bodyPreview",
+        "state",
+        "createdAt"
+      ],
+      "additionalProperties": false
+    },
+    "RunSummary": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "title": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string",
+          "enum": ["planning", "executing", "reviewing", "paused", "done", "stopped", "failed"]
+        },
+        "createdAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "counts": {
+          "type": "object",
+          "properties": {
+            "tasks": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "shipped": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "needsHuman": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "failed": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "blocked": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": ["tasks", "shipped", "needsHuman", "failed", "blocked"],
+          "additionalProperties": false
+        },
+        "inputSupervision": {
+          "$ref": "#/$defs/InputSupervision"
+        }
+      },
+      "required": ["id", "title", "state", "createdAt", "counts", "inputSupervision"],
+      "additionalProperties": false
+    },
+    "RunDetail": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "title": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string",
+          "enum": ["planning", "executing", "reviewing", "paused", "done", "stopped", "failed"]
+        },
+        "createdAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "summary": {
+          "type": ["object", "null"],
+          "description": "Inherited summary only. Private 030 records never populate it."
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "changes": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "requests": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "reviewRecoveries": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/Id"
+              },
+              "role": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string",
+                "enum": ["spawning", "active", "dead", "finished"]
+              },
+              "bbThreadId": {
+                "type": ["string", "null"]
+              },
+              "currentActivity": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["id", "role", "state", "bbThreadId", "currentActivity"],
+            "additionalProperties": false
+          }
+        },
+        "tasks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/StoredTaskId"
+              },
+              "description": {
+                "type": "string"
+              },
+              "dependsOn": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "blocked",
+                  "ready",
+                  "claimed",
+                  "in_progress",
+                  "completed",
+                  "failed",
+                  "needs_human"
+                ]
+              },
+              "claimedBy": {
+                "type": ["string", "null"]
+              },
+              "attempt": {
+                "$ref": "#/$defs/Attempt"
+              },
+              "accepted": {
+                "type": "boolean"
+              },
+              "awaitingReview": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "description",
+              "dependsOn",
+              "state",
+              "claimedBy",
+              "attempt",
+              "accepted",
+              "awaitingReview"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "inputSupervision": {
+          "$ref": "#/$defs/InputSupervision"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "state",
+        "createdAt",
+        "summary",
+        "revision",
+        "changes",
+        "requests",
+        "reviewRecoveries",
+        "members",
+        "tasks",
+        "inputSupervision"
+      ],
+      "additionalProperties": false
+    },
+    "StartRequest": {
+      "type": "object",
+      "properties": {
+        "brief": {
+          "type": "string",
+          "minLength": 1
+        },
+        "supervision": {
+          "type": "string",
+          "enum": ["auto", "required", "off"],
+          "default": "auto"
+        },
+        "territory": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "workingContext": {
+          "type": "object",
+          "properties": {
+            "repoPath": {
+              "type": "string",
+              "minLength": 1
+            },
+            "baseBranch": {
+              "type": "string"
+            },
+            "bbProject": {
+              "type": "string"
+            },
+            "isolation": {
+              "type": "string",
+              "enum": ["shared", "worktree"]
+            }
+          },
+          "required": ["repoPath"],
+          "additionalProperties": true
+        },
+        "config": {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": ["autonomous", "single_wave"]
+            },
+            "workerConcurrency": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10
+            },
+            "reviewIterationCap": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10
+            },
+            "models": {
+              "type": "object",
+              "properties": {
+                "planner": {
+                  "type": "string"
+                },
+                "worker": {
+                  "type": "string"
+                },
+                "reviewer": {
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "additionalProperties": true
+            }
+          },
+          "required": [],
+          "additionalProperties": true
+        }
+      },
+      "required": ["brief", "workingContext"],
+      "additionalProperties": false
+    },
+    "StartFromThreadRequest": {
+      "type": "object",
+      "properties": {
+        "brief": {
+          "type": "string",
+          "minLength": 1
+        },
+        "supervision": {
+          "type": "string",
+          "enum": ["auto", "required", "off"],
+          "default": "auto"
+        },
+        "workers": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        },
+        "isolation": {
+          "type": "string",
+          "enum": ["shared", "worktree"]
+        },
+        "threadId": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": ["brief", "threadId"],
+      "additionalProperties": false
+    },
+    "NativeStartRequest": {
+      "type": "object",
+      "properties": {
+        "brief": {
+          "type": "string",
+          "minLength": 1
+        },
+        "supervision": {
+          "type": "string",
+          "enum": ["auto", "required", "off"],
+          "default": "auto"
+        },
+        "workers": {
+          "type": "number",
+          "description": "Truncate before inherited from-thread integer and range validation."
+        },
+        "isolation": {
+          "type": "string",
+          "enum": ["shared", "worktree"]
+        }
+      },
+      "required": ["brief"],
+      "additionalProperties": false
+    },
+    "UnboundStartReceipt": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "state": {
+          "type": "string",
+          "enum": ["planning", "executing", "reviewing", "paused", "done", "stopped", "failed"]
+        },
+        "createdAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "supervision": {
+          "const": "unbound"
+        },
+        "supervisionReason": {
+          "type": "string",
+          "enum": ["supervision_off", "trusted_native_origin_unavailable"]
+        }
+      },
+      "required": ["id", "state", "createdAt", "supervision", "supervisionReason"],
+      "additionalProperties": false
+    },
+    "SupervisedStartReceipt": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "state": {
+          "type": "string",
+          "enum": ["planning", "executing", "reviewing", "paused", "done", "stopped", "failed"]
+        },
+        "createdAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "supervision": {
+          "const": "supervised"
+        },
+        "initialDispatch": {
+          "type": "string",
+          "enum": ["retry_scheduled", "deferred"],
+          "description": "Committed planning run with pending qualified no-start recovery or a first authorization durably vetoed before invocation. Neither implies a child started."
+        }
+      },
+      "required": ["id", "state", "createdAt", "supervision"],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "required": ["initialDispatch"]
+          },
+          "then": {
+            "properties": {
+              "state": {
+                "const": "planning"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "StartReceipt": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/UnboundStartReceipt"
+        },
+        {
+          "$ref": "#/$defs/SupervisedStartReceipt"
+        }
+      ]
+    },
+    "StartError": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ErrorINVALID_BODY"
+        },
+        {
+          "$ref": "#/$defs/ErrorUNAUTHENTICATED"
+        },
+        {
+          "$ref": "#/$defs/ErrorFORBIDDEN"
+        },
+        {
+          "$ref": "#/$defs/ErrorNOT_FOUND"
+        },
+        {
+          "$ref": "#/$defs/ProtectedStartConflict"
+        },
+        {
+          "$ref": "#/$defs/ErrorINTERNAL"
+        }
+      ]
+    },
+    "OutputError": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/InputAskErrorSchema"
+        },
+        {
+          "$ref": "#/$defs/ErrorINVALID_PLAN"
+        }
+      ]
+    },
+    "ErrorINVALID_PLAN": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "const": "INVALID_PLAN"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "\\S"
+        }
+      },
+      "required": ["code", "message"],
+      "additionalProperties": false
+    },
+    "RunIdToolInput": {
+      "type": "object",
+      "properties": {
+        "crewRunId": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": ["crewRunId"],
+      "additionalProperties": false
+    },
+    "NativeSubmitPlanInputSchema": {
+      "type": "object",
+      "properties": {
+        "tasks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "description": {
+                "type": "string"
+              },
+              "dependsOn": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "role": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "description"],
+            "additionalProperties": true
+          },
+          "minItems": 1
+        },
+        "inputContinuationId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": ["tasks"],
+      "additionalProperties": false
+    },
+    "NativeReportOutcomeInputSchema": {
+      "type": "object",
+      "properties": {
+        "taskId": {
+          "type": "string"
+        },
+        "outcome": {
+          "type": "string",
+          "enum": ["completed", "failed"]
+        },
+        "note": {
+          "type": "string"
+        },
+        "blocker": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": ["technical_dependency", "owner_decision", "execution_failure"]
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": ".*\\S.*"
+            },
+            "references": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": ".*\\S.*"
+              }
+            },
+            "evidence": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": ".*\\S.*"
+              }
+            },
+            "suggestedPrerequisite": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": ".*\\S.*"
+            }
+          },
+          "required": ["kind", "reason", "references", "evidence"],
+          "additionalProperties": false
+        },
+        "expectedAttempt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "inputContinuationId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": ["taskId", "outcome"],
+      "additionalProperties": false
+    },
+    "NativeSubmitReviewInputSchema": {
+      "type": "object",
+      "properties": {
+        "taskId": {
+          "type": "string"
+        },
+        "decision": {
+          "type": "string",
+          "enum": ["SHIP", "NEEDS_WORK", "MAJOR_RETHINK"]
+        },
+        "feedback": {
+          "type": "string"
+        },
+        "expectedAttempt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "inputContinuationId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": ["taskId", "decision", "feedback"],
+      "additionalProperties": false
+    },
+    "ConventionalMcpError": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": ["code", "message"]
+    },
+    "StartDispatchUnknownError": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/ErrorCONFLICT"
+        },
+        {
+          "type": "object",
+          "required": ["detail"],
+          "properties": {
+            "detail": {
+              "const": "dispatch_unknown"
+            }
+          }
+        }
+      ]
+    },
+    "ProtectedStartConflict": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StartDispatchUnknownError"
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/ErrorCONFLICT"
+            },
+            {
+              "type": "object",
+              "required": ["detail"],
+              "properties": {
+                "detail": {
+                  "not": {
+                    "const": "dispatch_unknown"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "ConventionalHttpError": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "correlationId": {
+          "type": "string"
+        }
+      },
+      "required": ["code", "message", "correlationId"]
+    },
+    "StoredTaskId": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Exact inherited stored task ID, without renaming, ASCII restriction or new length bound. It can be outside the 030 protected/native domain."
+    },
+    "ProtectedPlanTaskKey": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 173,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "description": "Protected local plan ID. Final actual runId + colon + local ID must separately satisfy Id at the service transaction before graph insertion."
+    },
+    "ProtectedSubmitPlanInputSchema": {
+      "type": "object",
+      "properties": {
+        "crewRunId": {
+          "type": "string"
+        },
+        "tasks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/ProtectedPlanTaskKey"
+              },
+              "description": {
+                "type": "string"
+              },
+              "dependsOn": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "role": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "description"],
+            "additionalProperties": true
+          },
+          "minItems": 1
+        },
+        "inputContinuationId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": ["crewRunId", "tasks"],
+      "additionalProperties": false
+    },
+    "ProtectedNativeSubmitPlanInputSchema": {
+      "type": "object",
+      "properties": {
+        "tasks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/ProtectedPlanTaskKey"
+              },
+              "description": {
+                "type": "string"
+              },
+              "dependsOn": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "role": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "description"],
+            "additionalProperties": true
+          },
+          "minItems": 1
+        },
+        "inputContinuationId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": ["tasks"],
+      "additionalProperties": false
+    }
+  },
+  "busInboxItemSchema": {
+    "$ref": "#/$defs/InputBusInboxItem"
+  },
+  "busBrowseItemSchema": {
+    "$ref": "#/$defs/InputBusBrowseItem"
+  },
+  "x-private-error-policy": {
+    "normalizedOperations": "new private and protected inherited branches",
+    "unknownException": "sanitized INTERNAL",
+    "detail": "schema enum only, after authorization",
+    "conventional": "raw inherited fields, status and limits; see x-error-branches",
+    "encoding": "JSON text content with isError true",
+    "earlyFailures": "normalize parser, oversize and early auth on private routes and proof-carrier branches before parsing; omit unauthorized detail",
+    "transportUncertainty": "inspect authoritative state or replay the exact authorized keyed operation; an error does not establish rollback"
+  },
+  "x-input-routing-policy": {
+    "recipientSelector": "random opaque alias privately associated to binding and recipient; no public actor catalog or reverse mapping",
+    "sender": "postbox-input-hint",
+    "historical029": "preserve historical records, relationships and routing",
+    "followup029On030Originals": "use alias and neutral envelope with inherited ID-only duty body and eligible original-only 029 authority",
+    "copiedHintAuthority": false
+  },
+  "x-diagnosis-policy": {
+    "dispatch_deferred": "committed pre-call veto for the same uninvoked authorization; inspect_launch",
+    "worker_failed": "exact current worker failure evidence; exclude review-derived parking and matching pending worker decision/coordination",
+    "worker_decision_required": "pending worker-linked decision whose blocker proves current task, attempt and reporter",
+    "task_needs_human_unknown_provenance": "legacy task without attributable cause; inspect_task_state, no worker episode"
+  },
+  "x-protected-task-amendment-boundary": {
+    "http": {
+      "method": "POST",
+      "path": "/v1/crew/runs/{id}/amendments"
+    },
+    "mcp": "postbox_crew_amend_graph",
+    "native": "crew_amend_graph",
+    "appliesWhen": "030-native-origin run, or an amendment affecting a phase with 030 input history; adoption alone changes no admission policy",
+    "storedNewTaskIdAndEdgeTargetSchema": {
+      "$ref": "#/$defs/Id"
+    },
+    "fullIdsAlreadyQualified": true,
+    "guard": "Validate every new task ID, its dependency ID, and each touched existing edge endpoint in the current run-qualified domain before any graph write, attempt/revision/activity/receipt change or dispatch. Preserve unrelated existing tasks and ordinary inherited DAG/authorization rules. Incompatible targeted legacy identities reject INVALID_BODY/task_identity_unsupported; no renaming or truncation.",
+    "nativeRouting": "Existing outcome/review/helper validId bound200 and encodeURIComponent are retained. The HTTP decoded parameter limit is made200 so accepted protected IDs actually round-trip."
+  }
+}

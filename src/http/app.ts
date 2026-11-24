@@ -1,4 +1,6 @@
 import Fastify, { type FastifyInstance } from 'fastify';
+import { inputError } from '../contracts/crew-input';
+import { protectedHttp } from './input-auth';
 import { newCorrelationId } from '../domain/ids';
 import { PostboxError, httpStatusForCode } from '../domain/errors';
 import { logger } from '../obs/logger';
@@ -21,7 +23,7 @@ export function buildApp(services: Services): FastifyInstance {
   // Fastify's own request logging is disabled; lifecycle logging is done
   // explicitly via the structured `logger` (Principle V), keeping the instance
   // type free of a specialized logger provider.
-  const app = Fastify({ logger: false });
+  const app = Fastify({ logger: false, routerOptions: { maxParamLength: 200 } });
 
   app.decorateRequest('correlationId', '');
   app.addHook('onRequest', (request, _reply, done) => {
@@ -32,6 +34,11 @@ export function buildApp(services: Services): FastifyInstance {
 
   app.setErrorHandler(
     (error: Error & { validation?: unknown; statusCode?: number }, request, reply) => {
+      if (protectedHttp(services, request)) {
+        const body = inputError(error, request.routeOptions.url?.endsWith('/:id/plan'));
+        void reply.status(httpStatusForCode[body.code]).send(body);
+        return;
+      }
       if (error instanceof PostboxError) {
         void reply.status(httpStatusForCode[error.code]).send({
           code: error.code,

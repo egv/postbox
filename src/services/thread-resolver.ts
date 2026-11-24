@@ -13,7 +13,7 @@ export interface ThreadResolveResult {
  *  the resolution mechanism is isolated behind an interface so it can evolve (and
  *  be faked in tests) without touching the route or orchestration logic. */
 export interface ThreadResolver {
-  resolve(threadId: string): Promise<ThreadResolveResult>;
+  resolve(threadId: string, signal?: AbortSignal): Promise<ThreadResolveResult>;
 }
 
 /**
@@ -40,11 +40,11 @@ export class BbCliThreadResolver implements ThreadResolver {
     this.requireAllowlist = requireAllowlist;
   }
 
-  async resolve(threadId: string): Promise<ThreadResolveResult> {
+  async resolve(threadId: string, signal?: AbortSignal): Promise<ThreadResolveResult> {
     // Validate before the token reaches argv so a value like `--foo` can neither
     // be read as a flag nor inject an argument.
     const safeThreadId = safeToken(threadId, 'threadId');
-    const out = await this.runThreadShow(safeThreadId);
+    const out = await this.runThreadShow(safeThreadId, signal);
     const path = parseEnvironmentPath(out);
     if (path === null) {
       throw new PostboxError('NOT_FOUND', `could not resolve the repo for thread ${safeThreadId}`);
@@ -61,10 +61,10 @@ export class BbCliThreadResolver implements ThreadResolver {
 
   /** Runs `bb thread show <threadId> --json` and returns stdout. Rejects with a
    *  typed error when bb exits non-zero (unknown/unresolvable thread). */
-  private runThreadShow(safeThreadId: string): Promise<string> {
+  private runThreadShow(safeThreadId: string, signal?: AbortSignal): Promise<string> {
     const args = ['thread', 'show', safeThreadId, '--json'];
     return new Promise<string>((resolvePromise, reject) => {
-      const child = spawn(this.bbBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = spawn(this.bbBin, args, { signal, stdio: ['ignore', 'pipe', 'pipe'] });
       let out = '';
       let errOut = '';
       child.stdout.on('data', (d: Buffer) => (out += d.toString()));

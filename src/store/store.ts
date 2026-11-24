@@ -1,3 +1,4 @@
+import type { InputFilter, InputKind, InputRecord, InputWrite } from '../domain/crew-input';
 import type {
   SupervisorOrigin,
   SupervisionCursor,
@@ -43,6 +44,18 @@ export interface Store {
   transaction<T>(operation: () => T & (T extends PromiseLike<unknown> ? never : unknown)): T;
   /** Run after outer commit; rollback discards queued callbacks. */
   afterCommit(callback: () => void): void;
+
+  /** True only for a database created under the native identity-marker protocol. */
+  readonly attributableCrewIdentity: boolean;
+  saveInput<K extends InputKind>(record: InputWrite<K>): void;
+  input<K extends InputKind>(
+    kind: K,
+    tenantId: string,
+    runId: string,
+    key: string,
+  ): InputRecord<K> | undefined;
+  listInput<K extends InputKind>(kind: K, filter: InputFilter): InputRecord<K>[];
+  inputHighWater(): number;
 
   // Tenants
   getTenant(id: string): Tenant | undefined;
@@ -103,6 +116,8 @@ export interface Store {
   updateCrewRun(run: CrewRun): void;
   /** List a tenant's crew runs, newest-first (feature 002 read). */
   listCrewRuns(tenantId: string): CrewRun[];
+  newestCrewRunId(tenantId: string): string | undefined;
+  listCrewRunsAfter(tenantId: string, after: string, through: string, limit: number): CrewRun[];
   /** Internal maintenance only; never expose cross-tenant results to a caller. */
   listExecutingCrewRuns(): CrewRun[];
 
@@ -113,6 +128,7 @@ export interface Store {
   updateCrewMember(member: CrewMember): void;
   /** Resolve a crew member by its bb thread id (feature 003 identity). */
   getCrewMemberByThreadId(tenantId: string, bbThreadId: string): CrewMember | undefined;
+  getUniqueCrewMemberByThreadId(tenantId: string, threadId: string): CrewMember | undefined;
 
   /** Synchronous atomic run mutation; callbacks must not await. Revision and
    * all reads/writes are protected by the same immediate transaction. */
@@ -133,6 +149,7 @@ export interface Store {
   ): CrewChangeRecord | undefined;
   listCrewRecords(tenantId: string, runId: string): CrewChangeRecord[];
 
+  hasSupervisionThread(tenantId: string, threadId: string): boolean;
   appendSupervisionRecord(record: SupervisionRecord): void;
   listSupervisionRecords(
     tenantId: string,
@@ -162,6 +179,7 @@ export interface Store {
     workerActorId: string,
     roleKey: string,
     now: string,
+    excluded?: string[],
   ): Task | undefined;
 
   // Crew role definitions (feature 006; editable per-tenant role config).

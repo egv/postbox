@@ -1,3 +1,4 @@
+import type { InputFilter, InputKind, InputRecord, InputWrite } from '../../domain/crew-input';
 import {
   supervisorOriginKey,
   type SupervisorOrigin,
@@ -320,6 +321,87 @@ function toCrewActivity(r: CrewActivityRow): CrewActivityEvent {
 /** Durable SQLite-backed Store (better-sqlite3, synchronous). */
 export class SqliteStore implements Store {
   private db: DB;
+  readonly attributableCrewIdentity: boolean;
+
+  saveInput<K extends InputKind>(record: InputWrite<K>): void {
+    assertCrewMutationAllowed();
+    this.db
+      .prepare(
+        `INSERT INTO crew_input_record(tenant_id, run_id, kind, record_key, index_key, member_index, record_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(kind, tenant_id, run_id, record_key)
+       DO UPDATE SET index_key = excluded.index_key, member_index = excluded.member_index, record_json = excluded.record_json`,
+      )
+      .run(
+        record.tenantId,
+        record.runId,
+        record.kind,
+        record.key,
+        record.index ?? null,
+        record.memberIndex ?? null,
+        JSON.stringify(record),
+      );
+  }
+
+  input<K extends InputKind>(
+    kind: K,
+    tenantId: string,
+    runId: string,
+    key: string,
+  ): InputRecord<K> | undefined {
+    const row = this.db
+      .prepare(
+        'SELECT sequence, record_json FROM crew_input_record WHERE kind = ? AND tenant_id = ? AND run_id = ? AND record_key = ?',
+      )
+      .get(kind, tenantId, runId, key) as { sequence: number; record_json: string } | undefined;
+    return row && { ...JSON.parse(row.record_json), sequence: row.sequence };
+  }
+
+  listInput<K extends InputKind>(kind: K, filter: InputFilter): InputRecord<K>[] {
+    const terms = ['kind = ?', 'tenant_id = ?', 'sequence > ?', 'sequence <= ?'];
+    const values: Array<string | number> = [
+      kind,
+      filter.tenantId,
+      filter.after ?? 0,
+      filter.through ?? Number.MAX_SAFE_INTEGER,
+    ];
+    if (filter.runId !== undefined) {
+      terms.push('run_id = ?');
+      values.push(filter.runId);
+    }
+    if (filter.index !== undefined) {
+      terms.push('index_key = ?');
+      values.push(filter.index);
+    }
+    if (filter.memberIndex !== undefined) {
+      terms.push('member_index = ?');
+      values.push(filter.memberIndex);
+    }
+    if (filter.dueBy !== undefined) {
+      terms.push(
+        "kind = 'duty'",
+        "coalesce(json_extract(record_json, '$.value.closed'), 0) = 0",
+        "coalesce(json_extract(record_json, '$.value.blocked'), 0) = 0",
+        "json_extract(record_json, '$.value.attempts') < CASE WHEN json_extract(record_json, '$.value.rearmed') THEN 10 ELSE 5 END",
+        "json_extract(record_json, '$.value.nextDue') <= ?",
+        "coalesce(json_extract(record_json, '$.value.deferredUntil'), 0) <= ?",
+      );
+      values.push(filter.dueBy, filter.dueBy);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT sequence, record_json FROM crew_input_record WHERE ${terms.join(' AND ')} ORDER BY sequence LIMIT ?`,
+      )
+      .all(...values, filter.limit ?? -1) as Array<{ sequence: number; record_json: string }>;
+    return rows.map((row) => ({ ...JSON.parse(row.record_json), sequence: row.sequence }));
+  }
+
+  inputHighWater(): number {
+    return (
+      this.db.prepare('SELECT coalesce(max(sequence), 0) AS n FROM crew_input_record').get() as {
+        n: number;
+      }
+    ).n;
+  }
 
   constructor(dbPath: string) {
     this.db = new Database(dbPath);
@@ -328,7 +410,16 @@ export class SqliteStore implements Store {
     // no-ops for the in-memory DB used in tests.
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('busy_timeout = 5000');
-    this.db.exec(SCHEMA_SQL);
+    this.attributableCrewIdentity = this.db
+      .transaction(() => {
+        const inherited = this.db
+          .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'crew_run'")
+          .get();
+        this.db.exec(SCHEMA_SQL);
+        if (!inherited) this.db.exec('INSERT OR IGNORE INTO crew_input_lineage VALUES (1)');
+        return !!this.db.prepare('SELECT id FROM crew_input_lineage WHERE id = 1').get();
+      })
+      .immediate();
     this.migrate();
     this.seedBuiltinRoles(DEFAULT_TENANT);
   }
@@ -805,6 +896,24 @@ export class SqliteStore implements Store {
     return rows.map(toCrewRun);
   }
 
+  newestCrewRunId(tenantId: string): string | undefined {
+    return (
+      this.db
+        .prepare('SELECT id FROM crew_run WHERE tenant_id = ? ORDER BY id DESC LIMIT 1')
+        .get(tenantId) as { id: string } | undefined
+    )?.id;
+  }
+
+  listCrewRunsAfter(tenantId: string, after: string, through: string, limit: number): CrewRun[] {
+    return (
+      this.db
+        .prepare(
+          'SELECT * FROM crew_run WHERE tenant_id = ? AND id > ? AND id <= ? ORDER BY id LIMIT ?',
+        )
+        .all(tenantId, after, through, limit) as CrewRunRow[]
+    ).map(toCrewRun);
+  }
+
   listExecutingCrewRuns(): CrewRun[] {
     return (
       this.db.prepare("SELECT * FROM crew_run WHERE state = 'executing'").all() as CrewRunRow[]
@@ -848,6 +957,13 @@ export class SqliteStore implements Store {
       .get(tenantId, bbThreadId) as CrewMemberRow | undefined;
     return r ? toCrewMember(r) : undefined;
   }
+  getUniqueCrewMemberByThreadId(tenantId: string, threadId: string): CrewMember | undefined {
+    const rows = this.db
+      .prepare('SELECT * FROM crew_member WHERE tenant_id = ? AND bb_thread_id = ? LIMIT 2')
+      .all(tenantId, threadId) as CrewMemberRow[];
+    return rows.length === 1 ? toCrewMember(rows[0]!) : undefined;
+  }
+
   updateCrewMember(m: CrewMember): void {
     assertCrewMutationAllowed();
     this.db
@@ -937,6 +1053,15 @@ export class SqliteStore implements Store {
         );
       return structuredClone(record);
     });
+  }
+
+  hasSupervisionThread(tenantId: string, threadId: string): boolean {
+    return !!this.db
+      .prepare(
+        `SELECT 1 FROM crew_supervision_record
+      WHERE tenant_id = ? AND kind = 'origin' AND json_extract(record_json, '$.origin.threadId') = ? LIMIT 1`,
+      )
+      .get(tenantId, threadId);
   }
 
   appendSupervisionRecord(record: SupervisionRecord): void {
@@ -1096,6 +1221,7 @@ export class SqliteStore implements Store {
     workerActorId: string,
     roleKey: string,
     now: string,
+    excluded: string[] = [],
   ): Task | undefined {
     assertCrewMutationAllowed();
     const claim = this.db.transaction((): Task | undefined => {
@@ -1105,9 +1231,10 @@ export class SqliteStore implements Store {
         .prepare(
           `SELECT * FROM task WHERE crew_run_id = ? AND state = 'ready'
              AND ((role IS NULL AND ? = 'worker') OR role = ?)
+             AND id NOT IN (SELECT value FROM json_each(?))
            ORDER BY id ASC LIMIT 1`,
         )
-        .get(crewRunId, roleKey, roleKey) as TaskRow | undefined;
+        .get(crewRunId, roleKey, roleKey, JSON.stringify(excluded)) as TaskRow | undefined;
       if (!row) return undefined;
       this.db
         .prepare("UPDATE task SET state = 'claimed', claimed_by = ?, updated_at = ? WHERE id = ?")
