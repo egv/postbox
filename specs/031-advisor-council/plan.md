@@ -1,3 +1,5 @@
+Current user-directed extension over commit314a1bd: ordinary agents with unenforced isolation. [Ordinary execution amendment](ordinary-agents.md) and [exact schemas](ordinary-schemas.ts) supersede the earlier blanket start refusal and enforced-isolation admission requirement. Prior P1 receipts stay valid for their committed scope. Existing release/no-live-mutation boundaries remain.
+
 # Plan and gates
 
 Use only this private031 checkout over PR14. Root030 is independent and unstable. Only OpenAI development/review. Independent SDK investigation receipt: `/Users/egv/.bb/thread-storage/thr_kyhs2tgabn/feature031-openai-design-review.md`.

@@ -1,3 +1,4 @@
+import { createOrdinaryConsultationRuntime } from './ordinary-consultation-runtime';
 import { validateConsultationConfig } from '../src/domain/consultation';
 import { preservingConfigOperation, type ConsultationConfig } from '../specs/031-advisor-council/schemas';
 import { registerConsultationTools, runConsultationCli } from './consultation-tools';
@@ -59,13 +60,13 @@ function resolveEmbeddedDbPath(bb: BbPluginApi): string {
  * lifecycle. Returns the in-process base URL the panel RPCs and crew tools talk
  * to — so there is no external daemon in the normal path.
  */
-async function bootEmbeddedEngine(bb: BbPluginApi): Promise<EmbeddedEngine> {
+async function bootEmbeddedEngine(bb: BbPluginApi, consultationHostId: string): Promise<EmbeddedEngine> {
   const dbPath = resolveEmbeddedDbPath(bb);
   // Return the owned resource before any post-await SDK call: disposal may
   // already have started, and the lifecycle must still be able to close it.
   return startEmbeddedEngine(dbPath, async (threadId, text) => {
     await bb.sdk.threads.send({ threadId, mode: "auto", input: [{ type: "text", text, mentions: [] }] });
-  });
+  }, consultationHostId.trim() && process.env.POSTBOX_SPAWNER !== "none" ? createOrdinaryConsultationRuntime(bb, consultationHostId.trim()) : undefined);
 }
 
 /** Result envelope: the raw engine payload, or a typed connection error. */
@@ -408,6 +409,11 @@ export default async function plugin(bb: BbPluginApi) {
       label: "Hide crew threads from the sidebar",
       default: DEFAULT_HIDE_CREW_THREADS,
     },
+    consultationHostId: {
+      type: "string",
+      label: "Engine host ID for ordinary consultations (blank disables dispatch)",
+      default: "",
+    },
     engineBaseUrl: {
       type: "string",
       label: "External engine base URL (blank = run the engine in-process)",
@@ -421,7 +427,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
   const lifecycle = createOrganizerLifecycle(settings, (hook) => bb.onDispose(hook));
-  const { engineBaseUrl, engineToken } = await lifecycle.read();
+  const { engineBaseUrl, engineToken, consultationHostId } = await lifecycle.read();
 
   // Feature 013: by default run the engine embedded in this process (no daemon).
   // A non-blank engineBaseUrl overrides that and points at an external engine
@@ -430,7 +436,7 @@ export default async function plugin(bb: BbPluginApi) {
   let base: string;
   let embedded: EmbeddedEngine | undefined;
   if (override === "") {
-    embedded = await lifecycle.startEngine(() => bootEmbeddedEngine(bb));
+    embedded = await lifecycle.startEngine(() => bootEmbeddedEngine(bb, consultationHostId));
     base = embedded.baseUrl;
     bb.log.info(`postbox embedded engine listening at ${base}`);
   } else {
@@ -602,7 +608,7 @@ export default async function plugin(bb: BbPluginApi) {
     issueSupervisorProof: embedded?.issueSupervisorProof,
   });
 
-  registerConsultationTools(bb, { baseUrl: base, token: engineToken });
+  registerConsultationTools(bb, { baseUrl: base, token: engineToken, ordinaryAvailable: Boolean(embedded && consultationHostId.trim() && process.env.POSTBOX_SPAWNER !== "none") });
 
   const crewUsage = [
     "Usage:",
@@ -619,7 +625,7 @@ export default async function plugin(bb: BbPluginApi) {
     name: "postbox",
     summary: "Postbox crew control",
     commands: [
-      { name: "consultation", summary: "Prepare/read/cancel advisory packets; execution unsupported", usage: "bb postbox consultation <prepare|get|cancel|start> <JSON object> --actor <local-actor>" },
+      { name: "consultation", summary: "Prepare and run ordinary Advisor/Council consultations", usage: "bb postbox consultation <prepare|get|cancel|start|progress|challenge|finish|stop|reconcile> <JSON object> --actor <local-actor>" },
       {
         name: "crew",
         summary: "Start a self-driving crew from a brief + repo",

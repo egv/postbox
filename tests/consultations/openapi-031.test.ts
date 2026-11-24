@@ -22,3 +22,24 @@ it('OpenAPI publishes the distinct preserving config POST with the exact reused 
   expect(JSON.stringify(op)).toContain('ProjectConfigUpsert');
   expect(JSON.stringify(op)).toContain('CrewProjectConfig');
 });
+
+it('publishes all ordinary operations with resolvable execution response references', async () => {
+  const { ordinaryOperations } = await import('../../specs/031-advisor-council/ordinary-schemas');
+  const document = buildOpenApiDocument() as {
+    paths: Record<
+      string,
+      {
+        post: {
+          responses: Record<string, { content?: Record<string, { schema: { $ref: string } }> }>;
+        };
+      }
+    >;
+    components: { schemas: Record<string, unknown> };
+  };
+  for (const name of Object.keys(ordinaryOperations)) {
+    const ref =
+      document.paths[`/consultations/${name}`]!.post.responses['200']!.content!['application/json']!
+        .schema.$ref;
+    expect(document.components.schemas[ref.split('/').at(-1)!], ref).toBeDefined();
+  }
+});

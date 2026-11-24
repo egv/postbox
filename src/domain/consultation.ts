@@ -179,7 +179,7 @@ export function makePacket(value: PrepareConsultation): string {
   const request = checked(PrepareConsultationSchema, value);
   const packet = [
     ANALYSIS_GUARDRAIL,
-    'Do NOT contact peers, delegate work, or invoke mutation tools. This prompt is behavioral guidance, NOT an enforced read-only capability. Execution is unsupported on this host.',
+    'Do NOT contact peers, delegate work, or invoke mutation tools. This prompt is behavioral guidance, NOT an enforced read-only capability. Consult the preparation capability before dispatch.',
     'Fresh problem brief only. Source identities are caller attestations; paths and skill references have not been read or verified by Postbox.',
     JSON.stringify({
       question: request.question,
@@ -264,6 +264,8 @@ export function validateSynthesis(value: unknown): Static<typeof SynthesisResult
 }
 
 export interface ConsultationRecord {
+  canonicalRepoPath?: string;
+  engineHostId?: string;
   tenantId: string;
   actorId: string;
   key: string;

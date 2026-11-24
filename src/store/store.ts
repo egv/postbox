@@ -1,4 +1,5 @@
 import type { ConsultationRecord } from '../domain/consultation';
+import type { OrdinaryRecord } from '../domain/ordinary-consultation';
 import type {
   SupervisorOrigin,
   SupervisionCursor,
@@ -41,6 +42,10 @@ export interface InboxEntry {
  */
 export interface Store {
   getConsultation(tenantId: string, actorId: string, id: string): ConsultationRecord | undefined;
+  getOrdinary(id: string): OrdinaryRecord | undefined;
+  activeOrdinary(): OrdinaryRecord[];
+  saveOrdinary(record: OrdinaryRecord): void;
+  bindOrdinaryThread(threadId: string, intentId: string): boolean;
   findConsultationByKey(
     tenantId: string,
     actorId: string,

@@ -1,3 +1,5 @@
+Current user-directed extension over commit314a1bd: ordinary agents with unenforced isolation. [Ordinary execution amendment](ordinary-agents.md) and [exact schemas](ordinary-schemas.ts) supersede the earlier blanket start refusal and enforced-isolation admission requirement. Prior P1 receipts stay valid for their committed scope. Existing release/no-live-mutation boundaries remain.
+
 # Contracts
 
 All operations are POST under `/v1/consultations/`, with corresponding MCP `postbox_consultation_{prepare,get,cancel,start}`. Native tool names match MCP. Successful operations200; auth401/403, absent or other-owner404, invalid400, conflict409, execution unsupported501. Errors follow existing `{code,message,correlationId}` HTTP / `{code,message}` MCP conventions. `CONSULTATION_UNSUPPORTED` is a new typed501 code. Bodies reject unknown fields and receive the same service-level TypeBox validation in every adapter. Max request32KiB UTF8; IDs1–200 nonblank safe URL-independent strings. Caller is existing authenticated tenant+actor. Local actor headers retain existing local-mode trust assumptions; this is not a same-UID security boundary. No raw proofs or tokens persisted.

@@ -1,3 +1,7 @@
+# Current policy: ordinary agents (user-directed amendment)
+
+The direct user instruction "let's use ordinary agents here and think about isolation later" supersedes the enforced-read-only blocking requirement below. The exact ordinary execution contract is [ordinary-agents.md](ordinary-agents.md) with [ordinary-schemas.ts](ordinary-schemas.ts). Analysis-only remains an instruction; normal agent capabilities remain available. Enforced isolation is deferred and must not gate ordinary execution. The text below records the already-committed P1/historical enforcement design; current start behavior follows the amendment.
+
 # 031 — Advisor and Council consultations
 
 Base: reviewed PR14 `d0f5fa92125de24e4822f053d8bee830f716df07`.

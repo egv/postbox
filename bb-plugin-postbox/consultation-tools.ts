@@ -1,9 +1,16 @@
+import { consultationSdkReads } from './consultation-sdk-reads';
 import type { BbPluginApi, PluginAgentToolContext } from '@get-bb/plugin-sdk';
 import { checked } from '../src/domain/consultation';
-import { PreparationSchema, consultationOperations } from '../specs/031-advisor-council/schemas';
+import { PreparationSchema } from '../specs/031-advisor-council/schemas';
+import {
+  allConsultationOperations as consultationOperations,
+  isExecutionOperation,
+  OrdinaryExecutionSchema,
+} from '../specs/031-advisor-council/ordinary-schemas';
 interface Connection {
   baseUrl: string;
   token: string;
+  ordinaryAvailable?: boolean;
 }
 type Operation = keyof typeof consultationOperations;
 const error = (code: string, message: string) => ({
@@ -35,7 +42,7 @@ async function forward(
         const chunk = await reader.read();
         if (chunk.done) break;
         size += chunk.value.byteLength;
-        if (size > 256 * 1024) {
+        if (size > 512 * 1024) {
           await reader.cancel();
           throw new Error('oversized engine response');
         }
@@ -47,12 +54,16 @@ async function forward(
   const text = new TextDecoder().decode(Buffer.concat(chunks));
   const data: unknown = JSON.parse(text);
   if (response.ok) {
-    if (operation === 'start') throw new Error('unexpected start success on unsupported host');
-    checked(PreparationSchema, data, 256 * 1024);
+    checked(
+      isExecutionOperation(operation) ? OrdinaryExecutionSchema : PreparationSchema,
+      data,
+      512 * 1024,
+    );
   }
   return { ok: response.ok, data };
 }
 export function registerConsultationTools(bb: BbPluginApi, cfg: Connection): void {
+  const reads = consultationSdkReads(bb);
   for (const [name, operation] of Object.entries(consultationOperations)) {
     const key = name as Operation;
     bb.agents.registerTool({
@@ -64,8 +75,12 @@ export function registerConsultationTools(bb: BbPluginApi, cfg: Connection): voi
           pending:
             key === 'prepare'
               ? 'Preparing consultation packet'
-              : 'Checking consultation preparation',
-          completed: 'Checked consultation preparation',
+              : isExecutionOperation(key)
+                ? 'Updating ordinary consultation'
+                : 'Checking consultation preparation',
+          completed: isExecutionOperation(key)
+            ? 'Updated ordinary consultation'
+            : 'Checked consultation preparation',
         },
       },
       async execute(input: unknown, ctx: PluginAgentToolContext) {
@@ -75,10 +90,34 @@ export function registerConsultationTools(bb: BbPluginApi, cfg: Connection): voi
             'Native consultation tools cannot use a shared external bearer identity; use authenticated HTTP.',
           );
         try {
+          let body = checked(operation.schema, input);
+          if (key === 'start') {
+            const start = body as { id: string; projectId?: string; environmentId?: string };
+            if (start.projectId && start.projectId !== ctx.projectId)
+              return error('FORBIDDEN', 'Start project must match the calling thread.');
+            if (!cfg.ordinaryAvailable)
+              return error(
+                'CONSULTATION_UNSUPPORTED',
+                'Native consultation execution requires the configured embedded adapter; use authenticated HTTP with explicit destination for external engines.',
+              );
+            {
+              const thread = await reads.bounded(ctx.signal, (signal) =>
+                bb.sdk.threads.get({ threadId: ctx.threadId, signal }),
+              );
+              if (
+                thread.id !== ctx.threadId ||
+                thread.projectId !== ctx.projectId ||
+                !thread.environmentId ||
+                (start.environmentId && start.environmentId !== thread.environmentId)
+              )
+                return error('FORBIDDEN', 'Start environment must match the calling thread.');
+              body = { ...start, projectId: thread.projectId, environmentId: thread.environmentId };
+            }
+          }
           const result = await forward(
             cfg,
             key,
-            input,
+            body,
             `postbox-consultation:${ctx.threadId}`,
             ctx.signal,
           );
@@ -91,7 +130,7 @@ export function registerConsultationTools(bb: BbPluginApi, cfg: Connection): voi
         } catch {
           return error(
             'INTERNAL',
-            'Consultation response unavailable; retry the same preparation key to recover its current record. Execution remains unsupported.',
+            'Consultation response unavailable; recover by replaying the same operation key or checking progress. Do not resend with a new key.',
           );
         }
       },
@@ -118,7 +157,7 @@ export async function runConsultationCli(
       stderr: JSON.stringify({
         code: 'INVALID_BODY',
         message:
-          'Usage: bb postbox consultation <prepare|get|cancel|start> <JSON object> --actor <local-actor>. Forwarded thread context cannot replace --actor. repoPath names the engine host.',
+          'Usage: bb postbox consultation <prepare|get|cancel|start|progress|challenge|finish|stop|reconcile> <JSON object> --actor <local-actor>. Forwarded thread context cannot replace --actor. repoPath names the engine host.',
       }),
     };
   let body: unknown;
@@ -145,7 +184,7 @@ export async function runConsultationCli(
       stderr: JSON.stringify({
         code: 'INTERNAL',
         message:
-          'Consultation response unavailable; recover with the same preparation key. Execution remains unsupported.',
+          'Consultation response unavailable; recover with the same operation key or progress. Do not resend with a new key.',
       }),
     };
   }

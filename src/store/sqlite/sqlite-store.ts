@@ -1,4 +1,5 @@
 import type { ConsultationRecord } from '../../domain/consultation';
+import { terminal, type OrdinaryRecord } from '../../domain/ordinary-consultation';
 import {
   supervisorOriginKey,
   type SupervisorOrigin,
@@ -405,6 +406,36 @@ export class SqliteStore implements Store {
   }
 
   private readonly effects = new TransactionEffects();
+
+  getOrdinary(id: string): OrdinaryRecord | undefined {
+    const row = this.db.prepare('SELECT record_json FROM ordinary_execution WHERE id=?').get(id) as
+      { record_json: string } | undefined;
+    return row && JSON.parse(row.record_json);
+  }
+  activeOrdinary(): OrdinaryRecord[] {
+    const rows = this.db
+      .prepare('SELECT record_json FROM ordinary_execution WHERE active=1')
+      .all() as Array<{ record_json: string }>;
+    return rows.map((row) => JSON.parse(row.record_json));
+  }
+  saveOrdinary(record: OrdinaryRecord) {
+    assertCrewMutationAllowed();
+    this.db
+      .prepare(
+        'INSERT INTO ordinary_execution(id,active,record_json) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET active=excluded.active,record_json=excluded.record_json',
+      )
+      .run(record.view.id, Number(!terminal(record.view)), JSON.stringify(record));
+  }
+  bindOrdinaryThread(threadId: string, intentId: string) {
+    assertCrewMutationAllowed();
+    return (
+      this.db
+        .prepare(
+          'INSERT INTO ordinary_thread(thread_id,intent_id) VALUES(?,?) ON CONFLICT DO NOTHING',
+        )
+        .run(threadId, intentId).changes === 1
+    );
+  }
 
   transaction<T>(operation: () => T & (T extends PromiseLike<unknown> ? never : unknown)): T {
     assertCrewMutationAllowed();

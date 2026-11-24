@@ -94,6 +94,11 @@ it('HTTP multi checks live credentials on every owned read/replay and ignores co
 it('actual stdio entrypoint refuses multi-mode consultation ownership for env labels, missing and revoked credentials', async () => {
   const f = fixture();
   const existing = f.services.consultations.prepare(f.caller, f.body);
+  const retainedRecord = f.services.store.getConsultation(
+    f.caller.tenantId,
+    f.caller.actorId,
+    existing.id,
+  );
   const db = new Database(f.dbPath);
   db.prepare('UPDATE credential SET revoked_at=? WHERE actor_id=?').run(
     'revoked',
@@ -158,9 +163,9 @@ it('actual stdio entrypoint refuses multi-mode consultation ownership for env la
   }
   const reopened = new SqliteStore(f.dbPath);
   try {
-    expect(
-      reopened.getConsultation(f.caller.tenantId, f.caller.actorId, existing.id)?.view,
-    ).toEqual(existing);
+    expect(reopened.getConsultation(f.caller.tenantId, f.caller.actorId, existing.id)).toEqual(
+      retainedRecord,
+    );
   } finally {
     reopened.close();
   }

@@ -65,7 +65,7 @@ Engine upgrades require a coordinated deployment window for crews using the
 shared embedded engine; a plugin reload replaces that engine. Keep active crews
 running until that window.
 
-## Advisor and Council preparation
+## Advisor and Council consultations
 
 Operators and planners can use `postbox_consultation_prepare` before a crew or
 during root-cause/review work. Supply `key`, engine-host `repoPath`, mode
@@ -76,15 +76,38 @@ Use `postbox_consultation_get` with `{id}` or cancel with
 `{id,key,expectedVersion,reason}`. Replaying prepare returns its CURRENT state,
 including cancellation. These calls grant no task/review/retry/publication rights.
 
-**Do not launch an unrestricted advisor as a fallback.** SDK0.6.132 cannot enforce
-analysis-only tools/filesystem/peer isolation. `postbox_consultation_start` with
-`{id}` always returns `CONSULTATION_UNSUPPORTED` without launch. The exact
-read-only prompt is guidance only. No advisor threads are grouped or cleaned by
-the organizer. Pure protocol outputs are caller-supplied analysis, not accepted
-provider execution or SHIP. Remaining ownerDecisions go to the caller, with no
-030 question integration. Native tools reject shared external bearer identity;
-HTTP supports per-actor credentials, while consultation MCP in multi mode refuses
-unverified stdio identity.
+Ordinary execution uses fresh normal BB agents. Analysis-only prompts are instructions;
+filesystem/tools/peer isolation is **not enforced**. Configure the plugin's
+`consultationHostId` with the SDK host ID whose filesystem hosts the embedded
+engine. Native start binds the calling thread's project/environment; HTTP/MCP/CLI
+start requires `{id,projectId,environmentId}`. The target must match the configured
+engine host and preparation's canonical repo. External engines without an adapter,
+blank host binding, and no-spawn mode return501 before dispatch. Native external start refuses locally;
+use authenticated HTTP with explicit destination for an external executor. Same path strings
+on another host do not match. A central server cannot prepare a remote caller's
+filesystem through this same-host adapter.
+
+Use `postbox_consultation_start` with `{id,key?,maxPasses?}` (native context is
+injected), then `progress` with `{id}` for one finite observation. Named profiles
+win; otherwise actual BB project defaults are used. Unknown upstream vendor/model
+identity stays explicit. Known unavailable named seats are reported, with no silent
+default substitution. Pass1 is blind; `challenge` sends only <=5 curated disputed
+claims to the same advisors, default2/hard3 passes. `finish` records coordinator
+synthesis, never SHIP/acceptance/task/retry authority. Keyed commands also require
+`key,expectedRevision`; challenge adds `claims,reason,sources`, finish adds
+`synthesis`, stop adds `reason`. See specs/031-advisor-council/ordinary-agents.md
+for exact contracts. Use stop before cancelling a running preparation.
+
+Timeout does not prove that a dispatch failed. Unknown delivery retains its
+reservation across restart and is never automatically resent. Replaying the same
+key retrieves current state. `reconcile` records a proposed thread ID for audit;
+it grants no read/control. Only an authentic spawn result grants controller
+ownership. Threads remain visible, outside crew member/organizer cleanup. Disposal
+detaches them; it does not mean stopped. Settlement is SDK-observed, not OS process
+exclusion. Owner decisions remain with the coordinator/human; no030 integration.
+Native tools reject shared external bearer identity; consultation MCP is local-mode
+only, with authenticated HTTP available in multi mode. No live-provider acceptance
+is claimed by fakeSDK tests.
 
 
 Panel cap/role saves use POST /v1/crew/projects/config/preserve to retain the

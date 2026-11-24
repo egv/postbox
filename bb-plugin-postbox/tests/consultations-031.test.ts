@@ -177,7 +177,7 @@ it('native shared bearer is refused before HTTP forwarding', async () => {
   expect(fetchSpy.mock.calls.length).toBe(before);
 });
 
-it('incompatible external success replies are errors for CLI/native and start can never succeed', async () => {
+it('incompatible external successes are errors and native external start refuses locally', async () => {
   const prepared = result(
     await host.harness.behavior.callAgentTool('postbox_consultation_prepare', body(), {
       threadId: 'thr_operator',
@@ -212,7 +212,7 @@ it('incompatible external success replies are errors for CLI/native and start ca
       ),
     ).toMatchObject({
       isError: true,
-      content: [{ text: expect.stringContaining('"code":"INTERNAL"') }],
+      content: [{ text: expect.stringContaining(operation === 'start' ? '"code":"CONSULTATION_UNSUPPORTED"' : '"code":"INTERNAL"') }],
     });
   }
 });

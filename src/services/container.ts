@@ -1,4 +1,5 @@
 import { ConsultationsService } from './consultations';
+import type { OrdinaryConsultationRuntime } from '../domain/ordinary-consultation';
 import type { Clock } from '../domain/clock';
 import { systemClock } from '../domain/clock';
 import type { Config } from '../config/config';
@@ -55,6 +56,7 @@ export function buildServices(
   threadResolver: ThreadResolver = new BbCliThreadResolver(),
   projectResolver: ProjectResolver = new BbCliProjectResolver(),
   supervisorBridge?: SupervisorBridge,
+  ordinaryRuntime?: OrdinaryConsultationRuntime,
 ): Services {
   ensureDefaultTenant(store, clock);
   const wakeup = new WakeupRegistry();
@@ -90,7 +92,7 @@ export function buildServices(
   // A reaped actor's claimed crew task is re-queued so work is never stuck (FR-025).
   reaper.onActorDead((actorId, tenantId) => crew.handleActorDead(actorId, tenantId));
   return {
-    consultations: new ConsultationsService(store, clock, projectConfig),
+    consultations: new ConsultationsService(store, clock, projectConfig, ordinaryRuntime),
     config,
     store,
     clock,

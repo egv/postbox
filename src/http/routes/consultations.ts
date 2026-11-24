@@ -1,8 +1,11 @@
+import { ErrorSchema } from '../../contracts/common';
 import type { FastifyInstance } from 'fastify';
+import { PreparationSchema } from '../../../specs/031-advisor-council/schemas';
 import {
-  consultationOperations,
-  PreparationSchema,
-} from '../../../specs/031-advisor-council/schemas';
+  allConsultationOperations as consultationOperations,
+  isExecutionOperation,
+  OrdinaryExecutionSchema,
+} from '../../../specs/031-advisor-council/ordinary-schemas';
 import type { Services } from '../../services/container';
 import { resolveAuth, requireCaller } from '../auth';
 
@@ -27,7 +30,10 @@ export function registerConsultationRoutes(app: FastifyInstance, services: Servi
         // Validate in the shared service: Ajv must not strip/coerce any input.
         schema: {
           body: operation.schema,
-          ...(key === 'start' ? {} : { response: { 200: PreparationSchema } }),
+          response: {
+            200: isExecutionOperation(key) ? OrdinaryExecutionSchema : PreparationSchema,
+            400: ErrorSchema,
+          },
         },
         validatorCompiler: () => () => true,
       },

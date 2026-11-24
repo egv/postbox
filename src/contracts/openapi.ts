@@ -1,5 +1,10 @@
 import { preservingConfigOperation } from '../../specs/031-advisor-council/schemas';
-import { consultationOperations, PreparationSchema } from '../../specs/031-advisor-council/schemas';
+import { PreparationSchema } from '../../specs/031-advisor-council/schemas';
+import {
+  allConsultationOperations as consultationOperations,
+  isExecutionOperation,
+  OrdinaryExecutionSchema,
+} from '../../specs/031-advisor-council/ordinary-schemas';
 import { supervisionOperations } from '../../specs/029-owned-followthrough/schemas';
 import { ActorSchema, ErrorSchema, RegisterActorSchema } from './common';
 import {
@@ -108,14 +113,14 @@ export function buildOpenApiDocument(): Record<string, unknown> {
               description: op.description,
               requestBody: { required: true, content: json(op.schema) },
               responses: {
-                ...(name === 'start'
-                  ? {}
-                  : {
-                      '200': {
-                        description: 'Current owned preparation',
-                        content: json(PreparationSchema),
-                      },
-                    }),
+                '200': {
+                  description: isExecutionOperation(name)
+                    ? 'Current owned ordinary execution'
+                    : 'Current owned preparation',
+                  content: json(
+                    isExecutionOperation(name) ? OrdinaryExecutionSchema : PreparationSchema,
+                  ),
+                },
                 '400': errorResponse,
                 '401': errorResponse,
                 '403': errorResponse,
@@ -365,6 +370,7 @@ export function buildOpenApiDocument(): Record<string, unknown> {
       },
       schemas: {
         ConsultationPreparation: PreparationSchema,
+        OrdinaryConsultationExecution: OrdinaryExecutionSchema,
         ProjectConfigUpsert: ProjectConfigUpsertSchema,
         CrewProjectConfig: CrewProjectConfigSchema,
         ...Object.fromEntries(

@@ -1,7 +1,7 @@
 import { preservingConfigOperation } from '../../../specs/031-advisor-council/schemas';
 import { ProjectConfigUpsertSchema } from '../../contracts/crew';
 import { updateProjectConfig } from '../../services/project-settings';
-import { consultationOperations } from '../../../specs/031-advisor-council/schemas';
+import { allConsultationOperations as consultationOperations } from '../../../specs/031-advisor-council/ordinary-schemas';
 import { PostboxError } from '../../domain/errors';
 import { requireCaller } from '../../http/auth';
 import type { ToolDef } from './registry';

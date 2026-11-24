@@ -72,7 +72,16 @@ export const CancelConsultationSchema = Type.Object(
   { ...strict, $id: 'CancelConsultation' },
 );
 // Cancellation has its own operation-local key, not the preparation key.
-export const StartConsultationSchema = Type.Object({ id }, { ...strict, $id: 'StartConsultation' });
+export const StartConsultationSchema = Type.Object(
+  {
+    id,
+    projectId: Type.Optional(id),
+    environmentId: Type.Optional(id),
+    key: Type.Optional(id),
+    maxPasses: Type.Optional(Type.Integer({ minimum: 1, maximum: 3 })),
+  },
+  { ...strict, $id: 'StartConsultation' },
+);
 const ProfileSnapshotSchema = Type.Object(
   {
     key: token,
@@ -119,7 +128,18 @@ const preparationFields = {
   request: Type.Object(PrepareConsultationSchema.properties, strict),
   packet: Type.String({ maxLength: 65536 }),
   selection: SelectionSchema,
-  execution: ExecutionUnsupportedSchema,
+  execution: Type.Union([
+    ExecutionUnsupportedSchema,
+    Type.Object(
+      {
+        supported: Type.Literal(true),
+        mode: Type.Literal('ordinary'),
+        isolation: Type.Literal('not-enforced'),
+        reason: text,
+      },
+      strict,
+    ),
+  ]),
 };
 export const PreparationSchema = Type.Union(
   [
@@ -285,7 +305,7 @@ export const SynthesisResultSchema = Type.Object(
 export const consultationOperations = {
   prepare: {
     schema: PrepareConsultationSchema,
-    description: 'Prepare an analysis packet; execution is unsupported.',
+    description: 'Prepare an advisory packet and report ordinary-adapter availability.',
   },
   get: {
     schema: GetConsultationSchema,
@@ -297,7 +317,8 @@ export const consultationOperations = {
   },
   start: {
     schema: StartConsultationSchema,
-    description: 'Refuse execution: SDK0.6.132 cannot enforce analysis-only advisors.',
+    description:
+      'Start ordinary fresh advisor threads; normal capabilities remain and isolation is not enforced.',
   },
 } as const;
 

@@ -176,24 +176,34 @@ state or `unknownDispatch=false` is not proof that no planner started. A new
 Start call requests a new launch, even with identical arguments. UNKNOWN native
 dispatch remains a separate admission fence.
 
-## Consultation preparation (031)
+## Advisor/Council consultations (031)
 
-`postbox_consultation_prepare/get/cancel/start` are native tools for operators
-and coordinators. They share the engine HTTP/MCP preparation service. Native
-owner identity comes from the calling thread; shared external bearer mode is
-refused. Preparations appear in the ordinary tool timeline and never become
-crew members, organizer groups or cleanup candidates.
+Operators and coordinators share native tools and HTTP/MCP operations: prepare,
+get, cancel, start, progress, challenge, finish, stop, reconcile. Native ownership
+comes from the calling thread; shared external bearer mode is refused. CLI:
+`bb postbox consultation <operation> '<JSON object>' --actor <local-actor>`.
+Forwarded CLI thread context does not replace the actor. With an engine token,
+credential identity determines the owner. Errors are structured JSON/nonzero.
 
-CLI: `bb postbox consultation <prepare|get|cancel|start> '<JSON object>' --actor <local-actor>`.
-An explicit local actor is required even with forwarded CLI thread context.
-With an engine token, the credential determines the actual owner. `repoPath`
-names the engine host's checkout. Success returns JSON containing the preparation
-ID; errors return nonzero and structured JSON. Cancel preserves the packet.
+Configure `consultationHostId` to the SDK machine ID hosting the embedded engine's
+filesystem. Start reuses the exact calling environment after checking configured
+host, project and canonical prepared repo. HTTP/MCP/CLI supply projectId and
+environmentId explicitly. Missing binding/adapter and no-spawn mode return501.
+Native external start refuses locally before forwarding; use authenticated HTTP
+with explicit destination for an external executor. Remote caller files need a future host-local preparation adapter; identical paths
+on different hosts are rejected. Settings changes take effect with the next normal
+plugin lifecycle; this feature does not reload itself.
 
-Execution at SDK0.6.132 is unsupported and start fails501 before launch. This is
-preparation/protocol support, not running Advisor/Council sessions. A future
-executor needs an independently reviewed enforced read-only/peer-isolation
-contract and trusted actual model lineage. See [spec031](../specs/031-advisor-council/spec.md).
+Advisors are ordinary BB threads with normal capabilities. Analysis-only and no
+peer contact are instructions, **not enforced isolation**. Blind Pass1, bounded
+same-thread curated challenges and coordinator synthesis provide advice without
+crew member/review/SHIP/task/retry/publication authority. Unknown model/vendor
+identity stays explicit. Default2/max3 passes, max4 seats, max5 claims. Replay the
+same key after a lost response; never create a replacement dispatch automatically.
+Unknown delivery keeps its reservation across restart. Reconcile is audit-only and
+grants no read/control. Disposal detaches threads and does not prove stop. No
+organizer cleanup or030 integration. See [ordinary contracts](../specs/031-advisor-council/ordinary-agents.md).
+
 
 
 Panel cap/role saves use POST /v1/crew/projects/config/preserve to retain the

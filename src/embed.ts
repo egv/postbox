@@ -1,3 +1,4 @@
+import type { OrdinaryConsultationRuntime } from './domain/ordinary-consultation';
 import { loadConfig } from './config/config';
 import { systemClock } from './domain/clock';
 import { BbCliSpawner, FakeSpawner } from './services/spawner';
@@ -33,6 +34,7 @@ export interface EmbeddedEngine {
 export async function startEmbeddedEngine(
   dbPath: string,
   wakeSupervisor?: SupervisorBridge['wake'],
+  ordinaryRuntime?: OrdinaryConsultationRuntime,
 ): Promise<EmbeddedEngine> {
   const config = loadConfig({ ...process.env, AUTH_MODE: 'local', POSTBOX_DB: dbPath });
   const store = new SqliteStore(config.dbPath);
@@ -47,12 +49,14 @@ export async function startEmbeddedEngine(
     undefined,
     undefined,
     authority && wakeSupervisor ? { verify: authority.verify, wake: wakeSupervisor } : undefined,
+    fake ? undefined : ordinaryRuntime,
   );
   const app = buildApp(services);
   let addr: string;
   try {
     addr = await app.listen({ port: 0, host: '127.0.0.1' });
   } catch (error) {
+    services.consultations.dispose();
     authority?.close();
     store.close();
     throw error;
@@ -62,6 +66,7 @@ export async function startEmbeddedEngine(
   services.crew.startReviewRecoveryLoop(config.heartbeatIntervalMs);
   services.crew.supervision.startMaintenance();
   const dispose = async (): Promise<void> => {
+    services.consultations.dispose();
     authority?.close();
     services.crew.supervision.stopMaintenance();
     services.reaper.stop();

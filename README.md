@@ -68,23 +68,29 @@ Architecture: `src/contracts` (TypeBox — single schema source) · `src/domain`
 (the operations) · `src/http` + `src/mcp` (thin transport bindings) ·
 `src/embed` (boots the engine in-process for the bb plugin — feature 013).
 
-### Advisor/Council preparation (031)
+### Advisor/Council consultations (031)
 
-Consultation preparation is available to operators and planners before or during
-crew work. `POST /v1/consultations/prepare` and
-`postbox_consultation_prepare` retain an owner-scoped blind problem packet,
-source attestations and requested roster. The separate optional
-`consultations` block in `.postbox/crew.yaml` configures advisor profiles and
-presets without adding execution roles. See
-[the 031 quickstart](specs/031-advisor-council/quickstart.md).
+Operators and planners can prepare a durable, owner-scoped blind question before
+or during crew work, then launch fresh ordinary BB advisors. Configure desired
+profiles in `.postbox/crew.yaml` under `consultations`, separately from execution
+roles. See [the quickstart](specs/031-advisor-council/quickstart.md).
 
-At SDK0.6.132, **actual advisor execution is unsupported**: `start` returns501
-`CONSULTATION_UNSUPPORTED` before any thread, actor or crew is created. Prompt
-text and selection of Postbox tools cannot enforce a session-wide read-only
-boundary. Provider grouping also cannot prove model-family/vendor independence.
-The production catalog therefore reports unknown metadata. Pure bounded Council
-helpers accept supplied analysis, with `actualRoster:[]` and
-`executionVerified:false`; their tests do not establish real provider execution.
-HTTP supports existing per-actor bearer authentication. Consultation MCP refuses
-multi mode because shipped stdio context labels do not authenticate an owner.
-No030 launcher-question or installed-control integration is claimed.
+The embedded adapter requires an operator-configured `consultationHostId`, matching
+the engine filesystem and SDK environment. It verifies host/project/canonical repo
+and reuses that exact environment. Ordinary agents retain normal permissions;
+analysis-only and no-peer-contact instructions are **not enforced isolation**.
+Unknown upstream identity remains explicit. Missing adapter/host binding or
+no-spawn mode returns501; isolation/vendor attestation does not block ordinary
+execution. Native start through an external URL refuses locally; use authenticated
+HTTP with explicit destination for an external executor. A central engine cannot prepare a remote caller's files through this
+same-host adapter.
+
+`start`, finite `progress`, curated `challenge`, coordinator `finish`, and `stop`
+share durable command replay. Council defaults to2 passes, maximum3, with<=5 disputed
+claims and<=4 seats. Unknown dispatch retains capacity across restart and is never
+automatically resent; audit-only `reconcile` grants no thread control. No crew
+member, review/SHIP, task retry or publication authority is granted. Results remain
+advice, with per-pass thread/settings provenance. No automatic thread cleanup or030
+launcher-question integration is claimed. HTTP retains per-actor authentication;
+MCP refuses multi mode because stdio context labels do not authenticate an owner.
+Tests use fakeSDK/providers; they do not establish live-provider acceptance.

@@ -1,4 +1,5 @@
 import type { ConsultationRecord } from '../domain/consultation';
+import { terminal, type OrdinaryRecord } from '../domain/ordinary-consultation';
 import {
   supervisorOriginKey,
   type SupervisorOrigin,
@@ -102,6 +103,26 @@ export class MemoryStore implements Store {
   }
 
   private consultationPreparations = new Map<string, ConsultationRecord>();
+  private ordinary = new Map<string, OrdinaryRecord>();
+  private ordinaryThreads = new Map<string, string>();
+  getOrdinary(id: string) {
+    return structuredClone(this.ordinary.get(id));
+  }
+  activeOrdinary() {
+    return [...this.ordinary.values()]
+      .filter((record) => !terminal(record.view))
+      .map((record) => structuredClone(record));
+  }
+  saveOrdinary(record: OrdinaryRecord) {
+    assertCrewMutationAllowed();
+    this.ordinary.set(record.view.id, structuredClone(record));
+  }
+  bindOrdinaryThread(threadId: string, intentId: string) {
+    assertCrewMutationAllowed();
+    if (this.ordinaryThreads.has(threadId)) return false;
+    this.ordinaryThreads.set(threadId, intentId);
+    return true;
+  }
   getConsultation(tenantId: string, actorId: string, id: string): ConsultationRecord | undefined {
     const record = this.consultationPreparations.get(id);
     return record?.tenantId === tenantId && record.actorId === actorId
@@ -147,6 +168,8 @@ export class MemoryStore implements Store {
     assertSynchronousCrewCallback(operation);
     const snapshot = structuredClone({
       consultationPreparations: this.consultationPreparations,
+      ordinary: this.ordinary,
+      ordinaryThreads: this.ordinaryThreads,
       tenants: this.tenants,
       actors: this.actors,
       credentials: this.credentials,
@@ -174,6 +197,8 @@ export class MemoryStore implements Store {
       result = runSynchronousCrewCallback(operation);
     } catch (error) {
       this.consultationPreparations = snapshot.consultationPreparations;
+      this.ordinary = snapshot.ordinary;
+      this.ordinaryThreads = snapshot.ordinaryThreads;
       this.tenants = snapshot.tenants;
       this.actors = snapshot.actors;
       this.credentials = snapshot.credentials;

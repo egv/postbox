@@ -287,7 +287,7 @@ state or `unknownDispatch=false` is not proof that no planner started. A new
 Start call requests a new launch, even with identical arguments. UNKNOWN native
 dispatch remains a separate admission fence.
 
-## Configure Advisor/Council preparation
+## Configure Advisor/Council consultations
 
 Optional `.postbox/crew.yaml` block (separate from executable `roles`):
 
@@ -316,19 +316,44 @@ missing/unknown seat is reported; no silent substitution occurs.
 Use `postbox_consultation_prepare` with a self-contained question and exact source
 refs. Native tools are available to the operator and coordinator with thread-scoped
 ownership. CLI grammar:
-`bb postbox consultation <prepare|get|cancel|start> '<JSON object>' --actor <local-actor>`.
+`bb postbox consultation <prepare|get|cancel|start|progress|challenge|finish|stop|reconcile> '<JSON object>' --actor <local-actor>`.
 Forwarded CLI context does not replace --actor. Paths name the engine host. With
 an external bearer, credential identity wins. At most16 prepared packets per owner;
 cancel preserves evidence and frees a prepared slot. The same prepare key returns
 current lifecycle state before config/cap checks, even after cancellation/reopen.
 
-At SDK0.6.132, actual read-only execution is unsupported. Start returns501 before
-thread/actor/crew mutation; do not replace this with a normal prompted thread.
-Council protocol helpers validate supplied Pass1/follow-up/synthesis data with
-2 default/3 maximum passes, at most5 curated disputed claims per follow-up and
-exact claim coverage. They keep actualRoster empty and never grant acceptance
-or retry authority. No runtime acceptance or030 launcher-question integration is
-claimed. Consultation MCP is local-mode only; use authenticated HTTP in multi mode.
+Ordinary execution uses fresh normal BB agents. Analysis-only prompts are instructions;
+filesystem/tools/peer isolation is **not enforced**. Configure the plugin's
+`consultationHostId` with the SDK host ID whose filesystem hosts the embedded
+engine. Native start binds the calling thread's project/environment; HTTP/MCP/CLI
+start requires `{id,projectId,environmentId}`. The target must match the configured
+engine host and preparation's canonical repo. External engines without an adapter,
+blank host binding, and no-spawn mode return501 before dispatch. Native external start refuses locally;
+use authenticated HTTP with explicit destination for an external executor. Same path strings
+on another host do not match. A central server cannot prepare a remote caller's
+filesystem through this same-host adapter.
+
+Use `postbox_consultation_start` with `{id,key?,maxPasses?}` (native context is
+injected), then `progress` with `{id}` for one finite observation. Named profiles
+win; otherwise actual BB project defaults are used. Unknown upstream vendor/model
+identity stays explicit. Known unavailable named seats are reported, with no silent
+default substitution. Pass1 is blind; `challenge` sends only <=5 curated disputed
+claims to the same advisors, default2/hard3 passes. `finish` records coordinator
+synthesis, never SHIP/acceptance/task/retry authority. Keyed commands also require
+`key,expectedRevision`; challenge adds `claims,reason,sources`, finish adds
+`synthesis`, stop adds `reason`. See specs/031-advisor-council/ordinary-agents.md
+for exact contracts. Use stop before cancelling a running preparation.
+
+Timeout does not prove that a dispatch failed. Unknown delivery retains its
+reservation across restart and is never automatically resent. Replaying the same
+key retrieves current state. `reconcile` records a proposed thread ID for audit;
+it grants no read/control. Only an authentic spawn result grants controller
+ownership. Threads remain visible, outside crew member/organizer cleanup. Disposal
+detaches them; it does not mean stopped. Settlement is SDK-observed, not OS process
+exclusion. Owner decisions remain with the coordinator/human; no030 integration.
+Native tools reject shared external bearer identity; consultation MCP is local-mode
+only, with authenticated HTTP available in multi mode. No live-provider acceptance
+is claimed by fakeSDK tests.
 
 
 Panel cap/role saves use POST /v1/crew/projects/config/preserve to retain the
