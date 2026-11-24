@@ -454,6 +454,22 @@ export class CrewService {
     await this.scaleWorkers(run);
   }
 
+  /** Change the shared live-member cap and wake eligible runs when it grows. */
+  async setGlobalMemberLimit(tenantId: string, limit: number): Promise<void> {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 256) {
+      throw new PostboxError(
+        'INVALID_BODY',
+        'global member limit must be an integer from 1 to 256',
+      );
+    }
+    const previous = this.config.maxWorkers;
+    this.config.maxWorkers = limit;
+    if (limit <= previous) return;
+    for (const run of this.store.listCrewRuns(tenantId)) {
+      if (run.state === 'executing') await this.healRoster(run);
+    }
+  }
+
   claimTask(caller: Caller, runId: string): Task | null {
     const run = this.requireRun(caller, runId);
     this.touch(caller);

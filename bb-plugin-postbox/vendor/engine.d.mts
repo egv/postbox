@@ -7,8 +7,10 @@
 export interface EmbeddedEngine {
   baseUrl: string;
   dispose: () => Promise<void>;
+  setGlobalMemberLimit: (value: number) => Promise<void>;
+  getGlobalMemberLimit: () => number;
 }
 
 /** Boot the engine embedded in the current process on an ephemeral loopback
  *  port, backed by the SQLite file at `dbPath`. See src/embed.ts. */
-export function startEmbeddedEngine(dbPath: string): Promise<EmbeddedEngine>;
+export function startEmbeddedEngine(dbPath: string, memberLimit?: number): Promise<EmbeddedEngine>;

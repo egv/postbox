@@ -5,11 +5,22 @@ import { BbCliWaker } from './services/waker';
 import { buildServices } from './services/container';
 import { buildApp } from './http/app';
 import { SqliteStore } from './store/sqlite/sqlite-store';
+import { DEFAULT_TENANT } from './domain/types';
 
 /** A running embedded engine: the loopback base URL to call, and teardown. */
 export interface EmbeddedEngine {
   baseUrl: string;
   dispose: () => Promise<void>;
+  setGlobalMemberLimit: (value: number) => Promise<void>;
+  getGlobalMemberLimit: () => number;
+}
+
+/** Zero means inherit the existing environment-based default. */
+export function resolveEmbeddedMemberLimit(value: number, inherited: number): number {
+  if (!Number.isInteger(value) || value < 0 || value > 256) {
+    throw new RangeError('global member limit must be an integer from 0 to 256');
+  }
+  return value === 0 ? inherited : value;
 }
 
 /**
@@ -23,8 +34,13 @@ export interface EmbeddedEngine {
  * Always local (unauthenticated) and loopback-only: it is reachable solely from
  * the hosting process. An external/remote engine remains a separate opt-in.
  */
-export async function startEmbeddedEngine(dbPath: string): Promise<EmbeddedEngine> {
+export async function startEmbeddedEngine(
+  dbPath: string,
+  memberLimit = 0,
+): Promise<EmbeddedEngine> {
   const config = loadConfig({ ...process.env, AUTH_MODE: 'local', POSTBOX_DB: dbPath });
+  const inheritedLimit = config.maxWorkers;
+  config.maxWorkers = resolveEmbeddedMemberLimit(memberLimit, inheritedLimit);
   const store = new SqliteStore(config.dbPath);
   const services = buildServices(config, store, systemClock, new BbCliSpawner(), new BbCliWaker());
   const app = buildApp(services);
@@ -37,5 +53,16 @@ export async function startEmbeddedEngine(dbPath: string): Promise<EmbeddedEngin
     await app.close();
     store.close();
   };
-  return { baseUrl: addr.replace(/\/+$/, ''), dispose };
+  const setGlobalMemberLimit = async (value: number): Promise<void> => {
+    await services.crew.setGlobalMemberLimit(
+      DEFAULT_TENANT,
+      resolveEmbeddedMemberLimit(value, inheritedLimit),
+    );
+  };
+  return {
+    baseUrl: addr.replace(/\/+$/, ''),
+    dispose,
+    setGlobalMemberLimit,
+    getGlobalMemberLimit: () => config.maxWorkers,
+  };
 }

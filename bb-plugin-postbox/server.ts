@@ -18,7 +18,7 @@ import { registerCrewTools } from "./crew-tools";
 // imports that escape the plugin dir), with `better-sqlite3` kept external and
 // resolved from the plugin's own node_modules. Regenerate with
 // `npm run build:plugin-engine` (see root package.json) whenever src/ changes.
-import { startEmbeddedEngine } from "./vendor/engine.mjs";
+import { startEmbeddedEngine, type EmbeddedEngine } from "./vendor/engine.mjs";
 
 /**
  * Resolve the embedded engine's SQLite path. Prefer an explicit `POSTBOX_DB`,
@@ -44,12 +44,12 @@ function resolveEmbeddedDbPath(bb: BbPluginApi): string {
  * lifecycle. Returns the in-process base URL the panel RPCs and crew tools talk
  * to — so there is no external daemon in the normal path.
  */
-async function bootEmbeddedEngine(bb: BbPluginApi): Promise<string> {
+async function bootEmbeddedEngine(bb: BbPluginApi, memberLimit: number): Promise<EmbeddedEngine> {
   const dbPath = resolveEmbeddedDbPath(bb);
-  const engine = await startEmbeddedEngine(dbPath);
+  const engine = await startEmbeddedEngine(dbPath, memberLimit);
   bb.onDispose(engine.dispose);
   bb.log.info(`postbox engine embedded (db ${dbPath}) listening at ${engine.baseUrl}`);
-  return engine.baseUrl;
+  return engine;
 }
 
 /** Result envelope: the raw engine payload, or a typed connection error. */
@@ -184,6 +184,7 @@ const crewFileConfigInput = z.object({
 });
 
 export const rpcContract = defineRpcContract({
+  getGlobalMemberLimit: { input: z.null(), output: z.unknown() },
   listRuns: { input: z.null(), output: z.unknown() },
   getRun: { input: runIdInput, output: z.unknown() },
   getActivity: { input: runIdInput, output: z.unknown() },
@@ -243,20 +244,35 @@ export default async function plugin(bb: BbPluginApi) {
       secret: true,
       default: "",
     },
+    globalMemberLimit: {
+      type: "number",
+      label: "Embedded engine global crew member limit (0 = environment default)",
+      experimental_schema: z.number().int().min(0).max(256),
+      default: 0,
+    },
   });
-  const { engineBaseUrl, engineToken } = await settings.get();
+  const { engineBaseUrl, engineToken, globalMemberLimit } = await settings.get();
 
   // Feature 013: by default run the engine embedded in this process (no daemon).
   // A non-blank engineBaseUrl overrides that and points at an external engine
   // (the remote / multi-user path), which can be re-introduced deliberately.
   const override = engineBaseUrl.trim();
   let base: string;
+  let embeddedEngine: EmbeddedEngine | undefined;
   if (override === "") {
-    base = await bootEmbeddedEngine(bb);
+    embeddedEngine = await bootEmbeddedEngine(bb, globalMemberLimit);
+    base = embeddedEngine.baseUrl;
   } else {
     base = override.replace(/\/+$/, "");
     bb.log.info(`postbox using external engine at ${base}`);
   }
+  settings.onChange((next, previous) => {
+    if (embeddedEngine && next.globalMemberLimit !== previous.globalMemberLimit) {
+      void embeddedEngine.setGlobalMemberLimit(next.globalMemberLimit).catch((error: unknown) => {
+        bb.log.error(`could not apply global crew member limit: ${String(error)}`);
+      });
+    }
+  });
 
   /** Call the engine HTTP API with the credential injected server-side. */
   async function engineFetch<T>(
@@ -299,6 +315,10 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   bb.rpc.register(rpcContract, {
+    getGlobalMemberLimit: () =>
+      embeddedEngine
+        ? { ok: true, data: { limit: embeddedEngine.getGlobalMemberLimit() } }
+        : { ok: false, error: { code: "unreachable", message: "external engine owns its limit" } },
     listRuns: () => engineFetch<RunSummary[]>("/crew/runs"),
     getRun: ({ runId }) => engineFetch<RunDetail>(`/crew/runs/${encodeURIComponent(runId)}`),
     getActivity: ({ runId }) =>

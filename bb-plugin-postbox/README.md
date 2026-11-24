@@ -34,12 +34,17 @@ bb plugin dev                              # rebuild + reload on save
 
 Open the **Postbox** entry in the bb sidebar. No engine process to start.
 
-## Settings (`bb plugin config postbox`, then reload)
+## Settings (`bb plugin config postbox`)
 
 - `engineBaseUrl` — **blank by default = run the engine in-process.** Set it to an
   external engine's base URL to use that instead (remote / multi-user).
 - `engineToken` — **secret**, server-only; used only with an external multi-user
   engine (`AUTH_MODE=multi`).
+- `globalMemberLimit` — global cap for live crew members in the embedded engine.
+  `0` inherits `POSTBOX_MAX_WORKERS` (default 16); a positive value up to 256
+  takes effect without reload and wakes eligible runs. Reducing it does not stop
+  existing members. The external engine manages its own limit. Changing the
+  engine URL or token still requires a plugin reload.
 
 ## Build
 

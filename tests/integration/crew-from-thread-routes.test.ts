@@ -51,6 +51,38 @@ describe('012 POST /crew/runs/from-thread (FR-002)', () => {
     expect(run?.brief).toBe('Add a /health endpoint with a test');
   });
 
+  it('preserves a remote environment and its role config without reading server-local paths', async () => {
+    h = await makeHarness();
+    h.services.threadResolver = {
+      resolve: async () => ({
+        repoPath: '/remote-mac-only/fleetos',
+        projectId: 'proj_remote',
+        environmentId: 'env_remote',
+        fileConfig: {
+          maxParallelWorkers: 3,
+          roles: {
+            planner: { provider: 'codex', model: 'gpt-6.2-astra', reasoningLevel: 'xhigh' },
+            worker: { provider: 'codex', model: 'gpt-6.2-sol', reasoningLevel: 'high' },
+          },
+        },
+      }),
+    };
+
+    const res = await post({ threadId: 'thr_remote', brief: 'Integrate the remote checkout' });
+    expect(res.statusCode).toBe(201);
+    const run = h.services.store.getCrewRun('default', (res.json() as { id: string }).id);
+    expect(run?.workingContext).toMatchObject({
+      repoPath: '/remote-mac-only/fleetos',
+      bbEnvironment: 'env_remote',
+      parentThreadId: 'thr_remote',
+    });
+    expect(run?.config.workerConcurrency).toBe(3);
+    expect(h.spawner.requests[0]).toMatchObject({
+      provider: 'codex', model: 'gpt-6.2-astra', reasoningLevel: 'xhigh',
+      workingContext: { bbEnvironment: 'env_remote' },
+    });
+  });
+
   it('defaults isolation to shared when unset (no mapping forced)', async () => {
     h = await makeHarness();
     const repo = tmpRepo();

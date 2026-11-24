@@ -18,6 +18,11 @@ engine runs **embedded in the bb plugin process** — there is no daemon to star
    - `bb plugin config postbox` — show settings.
    - `bb plugin config postbox set engineBaseUrl <url>` / `... unset engineBaseUrl`.
    - After changing settings, reload the plugin.
+   - `bb plugin config postbox set globalMemberLimit 32` changes the embedded
+     engine's live global member cap without a reload. `0` inherits
+     `POSTBOX_MAX_WORKERS`, defaulting to 16. Lowering it leaves current members
+     running; the cap applies to planners and reviewers as well as workers.
+     The external engine manages its own cap.
 
 2. **Per-project `.postbox/crew.yaml`** (committed, in the repo) — read when a
    crew starts (feature 010). **This is the main thing you configure per project.**
@@ -29,8 +34,7 @@ engine runs **embedded in the bb plugin process** — there is no daemon to star
 A mapping with two optional top-level keys:
 
 - `maxParallelWorkers: <positive int>` — this project's worker cap. Omitted →
-  default **4**. A global hard cap (**16**) always applies, so a run can never
-  spawn hundreds of agents.
+  default **4**. The configurable global member cap also applies across runs.
 - `roles:` — a mapping of **role key → overrides**. Each entry is a *patch* over
   the matching global role; set only the fields you want to change. Built-in keys
   are `planner` (coordinator), `worker`, and `reviewer`; you may also add custom

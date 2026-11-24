@@ -162,3 +162,22 @@ describe('elastic worker spawn (009 FR-005/FR-006/FR-007)', () => {
     expect(liveWorkers(run.id)).toBe(2);
   });
 });
+
+describe('live global member limit', () => {
+  it('starts waiting workers after raising the cap and rejects an invalid limit', async () => {
+    h = await makeHarness({ maxWorkers: 2 });
+    const run = await h.services.crew.start(op, {
+      brief: 'live-cap',
+      workingContext: { repoPath: '/tmp/live-cap', isolation: 'shared' },
+      config: { mode: 'autonomous', workerConcurrency: 3, reviewIterationCap: 3 },
+    });
+    const planner = h.services.store.listCrewMembers(run.id).find((m) => m.role === 'planner')!.id;
+    await h.services.crew.submitPlan(caller(planner), run.id, independentTasks(3));
+    expect(liveWorkers(run.id)).toBe(0);
+    await expect(h.services.crew.setGlobalMemberLimit(DEFAULT_TENANT, 0)).rejects.toThrow();
+    expect(liveWorkers(run.id)).toBe(0);
+    await h.services.crew.setGlobalMemberLimit(DEFAULT_TENANT, 4);
+    expect(liveWorkers(run.id)).toBe(2);
+    expect(h.services.store.countLiveCrewWorkers(DEFAULT_TENANT)).toBe(4);
+  });
+});

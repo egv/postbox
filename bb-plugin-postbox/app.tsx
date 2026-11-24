@@ -23,6 +23,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
+import { groupRuns } from "@/lib/crew-list";
 
 type Rpc = ReturnType<typeof useRpc<typeof rpcContract>>;
 type PollStatus = "loading" | "ok" | "unreachable" | "unauthorized" | "error";
@@ -146,19 +147,6 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
-const WORKING_STATES = new Set(["planning", "executing", "reviewing", "paused"]);
-
-/** Split runs into Working / Finished groups, newest-first within each (FR-003). */
-function groupRuns(runs: RunSummary[]): Array<{ title: string; runs: RunSummary[] }> {
-  const byNewest = (a: RunSummary, b: RunSummary) => b.createdAt.localeCompare(a.createdAt);
-  const working = runs.filter((r) => WORKING_STATES.has(r.state)).sort(byNewest);
-  const finished = runs.filter((r) => !WORKING_STATES.has(r.state)).sort(byNewest);
-  return [
-    { title: "Working", runs: working },
-    { title: "Finished", runs: finished },
-  ].filter((group) => group.runs.length > 0);
-}
-
 function RunRow({ run, onOpen }: { run: RunSummary; onOpen: (id: string) => void }) {
   return (
     <li>
@@ -179,12 +167,30 @@ function RunRow({ run, onOpen }: { run: RunSummary; onOpen: (id: string) => void
 
 function RunList({ rpc, onOpen }: { rpc: Rpc; onOpen: (id: string) => void }) {
   const { data, status } = usePoll<RunSummary[]>(() => rpc.call("listRuns", null), []);
+  const [showHistory, setShowHistory] = useState(false);
   if (status !== "ok" && !data)
     return status === "loading" ? <Empty>Loading crew runs…</Empty> : <StatusNote status={status} />;
   if (!data || data.length === 0) return <Empty>No crew runs yet.</Empty>;
+  const groups = groupRuns(data, showHistory);
+  const pausedCount = data.filter((run) => run.state === "paused").length;
+  const finishedCount = data.filter((run) => TERMINAL.has(run.state)).length;
+  const historyCount = pausedCount + finishedCount;
   return (
     <div className="space-y-4">
-      {groupRuns(data).map((group) => (
+      {historyCount > 0 && (
+        <Button
+          variant="outline"
+          size="sm"
+          aria-pressed={showHistory}
+          onClick={() => setShowHistory((visible) => !visible)}
+        >
+          {showHistory ? "Hide paused and finished" : `Show paused (${pausedCount}) and finished (${finishedCount})`}
+        </Button>
+      )}
+      {groups.length === 0 && (
+        <Empty>No active crews.{pausedCount > 0 ? ` ${pausedCount} paused crews may need attention.` : ""}</Empty>
+      )}
+      {groups.map((group) => (
         <Section key={group.title} title={group.title}>
           <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
             {group.runs.map((run) => (
