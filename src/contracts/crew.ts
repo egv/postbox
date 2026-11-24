@@ -1,3 +1,4 @@
+import { ConsultationConfigSchema } from '../../specs/031-advisor-council/schemas';
 import { Type, type Static } from '@sinclair/typebox';
 import { SupervisionModeSchema } from '../../specs/029-owned-followthrough/schemas';
 
@@ -275,6 +276,7 @@ export const RolePatchSchema = Type.Object(
  */
 export const CrewFileConfigSchema = Type.Object(
   {
+    consultations: Type.Optional(ConsultationConfigSchema),
     maxParallelWorkers: Type.Optional(Type.Integer({ minimum: 1 })),
     roles: Type.Optional(Type.Record(Type.String(), RolePatchSchema)),
   },

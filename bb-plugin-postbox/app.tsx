@@ -1,3 +1,5 @@
+import { fieldsOf, rowToPatch, type RoleFields, type RoleRow } from './lib/project-role-patch';
+import { buildProjectFileConfig } from './lib/project-file-config';
 import { openCrewMember } from "./member-navigation";
 import { createIdentityRegistry } from "./member-model";
 import { readMemberRuntime, type RuntimeObservation } from "./member-runtime";
@@ -14,7 +16,6 @@ import type { ReactNode, TextareaHTMLAttributes } from "react";
 import { definePluginApp, useRpc, useBbNavigate, useSdk } from "@get-bb/plugin-sdk/app";
 import type {
   ActivityItem,
-  CrewFileConfig,
   EngineResult,
   ProjectConfigView,
   RolePatch,
@@ -1052,67 +1053,6 @@ function ScopePicker({ scope, paths, onScope }: { scope: string; paths: string[]
   );
 }
 
-/** The editable fields of one role row in the project (file) editor. */
-interface RoleFields {
-  label: string;
-  description: string;
-  prompt: string;
-  model: string;
-  tags: string[];
-}
-
-/** One role in the project editor: its effective values, the global baseline (if
- *  any), and the current edits. A row with no `global` is a file-only custom role. */
-interface RoleRow {
-  key: string;
-  kind: RoleKind;
-  global: RoleDef | undefined;
-  fields: RoleFields;
-}
-
-function fieldsOf(role: RoleDef): RoleFields {
-  return {
-    label: role.label,
-    description: role.description,
-    prompt: role.prompt,
-    model: role.model ?? "",
-    tags: role.tags,
-  };
-}
-
-function sameTags(a: string[], b: string[]): boolean {
-  return a.length === b.length && a.every((t, i) => t === b[i]);
-}
-
-/**
- * The minimal `.postbox/crew.yaml` patch for a row: only the fields that differ
- * from the global baseline. A file-only custom role (no global) keeps all its set
- * fields plus its `kind`; a built-in/global role never carries `kind` (the engine
- * forbids changing it). Returns null when a built-in/global role has no edits.
- */
-function rowToPatch(row: RoleRow): RolePatch | null {
-  const f = row.fields;
-  const g = row.global;
-  if (!g) {
-    // File-only custom role: persist kind + every non-empty field.
-    const patch: RolePatch = { kind: row.kind };
-    if (f.label.trim() !== "" && f.label.trim() !== row.key) patch.label = f.label.trim();
-    if (f.description !== "") patch.description = f.description;
-    if (f.prompt !== "") patch.prompt = f.prompt;
-    if (f.model.trim() !== "") patch.model = f.model.trim();
-    if (f.tags.length > 0) patch.tags = f.tags;
-    return patch;
-  }
-  const patch: RolePatch = {};
-  if (f.label.trim() !== g.label) patch.label = f.label.trim();
-  if (f.description !== g.description) patch.description = f.description;
-  if (f.prompt !== g.prompt) patch.prompt = f.prompt;
-  if (f.model.trim() !== (g.model ?? ""))
-    patch.model = f.model.trim() === "" ? null : f.model.trim();
-  if (!sameTags(f.tags, g.tags)) patch.tags = f.tags;
-  return Object.keys(patch).length > 0 ? patch : null;
-}
-
 /** One role's fields in the project (file) editor. */
 function ProjectRoleFields({
   row,
@@ -1295,7 +1235,7 @@ function ProjectConfigEditor({ rpc, repoPath }: { rpc: Rpc; repoPath: string }) 
         key,
         kind,
         global: undefined,
-        fields: { label: key, description: "", prompt: "", model: "", tags: [] },
+        fields: { label: key, description: "", prompt: "", model: "", tags: [], provider: "", reasoningLevel: "" },
       },
     ]);
     return null;
@@ -1310,13 +1250,10 @@ function ProjectConfigEditor({ rpc, repoPath }: { rpc: Rpc; repoPath: string }) 
     }
     const roles: Record<string, RolePatch> = {};
     for (const row of rows) {
-      const patch = rowToPatch(row);
+      const patch = rowToPatch(row, view?.config.roles?.[row.key]);
       if (patch) roles[row.key] = patch;
     }
-    const config: CrewFileConfig = {
-      ...(max !== undefined ? { maxParallelWorkers: max } : {}),
-      ...(Object.keys(roles).length > 0 ? { roles } : {}),
-    };
+    const config = buildProjectFileConfig(view?.config ?? {}, max, roles);
     setBusy(true);
     setError(null);
     setSaved(false);

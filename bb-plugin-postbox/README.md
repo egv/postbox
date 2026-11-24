@@ -175,3 +175,34 @@ resend Start or launch a replacement while unresolved. An empty page, planning
 state or `unknownDispatch=false` is not proof that no planner started. A new
 Start call requests a new launch, even with identical arguments. UNKNOWN native
 dispatch remains a separate admission fence.
+
+## Consultation preparation (031)
+
+`postbox_consultation_prepare/get/cancel/start` are native tools for operators
+and coordinators. They share the engine HTTP/MCP preparation service. Native
+owner identity comes from the calling thread; shared external bearer mode is
+refused. Preparations appear in the ordinary tool timeline and never become
+crew members, organizer groups or cleanup candidates.
+
+CLI: `bb postbox consultation <prepare|get|cancel|start> '<JSON object>' --actor <local-actor>`.
+An explicit local actor is required even with forwarded CLI thread context.
+With an engine token, the credential determines the actual owner. `repoPath`
+names the engine host's checkout. Success returns JSON containing the preparation
+ID; errors return nonzero and structured JSON. Cancel preserves the packet.
+
+Execution at SDK0.6.132 is unsupported and start fails501 before launch. This is
+preparation/protocol support, not running Advisor/Council sessions. A future
+executor needs an independently reviewed enforced read-only/peer-isolation
+contract and trusted actual model lineage. See [spec031](../specs/031-advisor-council/spec.md).
+
+
+Panel cap/role saves use POST /v1/crew/projects/config/preserve to retain the
+latest consultation subtree, including edits made after the panel opened.
+An older external engine must refuse that route; there is no replacement-PUT
+fallback. The matching local MCP operation is postbox_config_preserve; multi-mode
+stdio refuses unverified ownership. Explicit full config replacement remains
+available through the existing HTTP PUT. Invalid raw fields and oversized final
+YAML fail before truncation. String limits follow JSON Schema Unicode code points,
+with separate UTF8 request/file limits.
+
+Cap-only settings saves retain loaded executable provider/reasoning pins, including explicit inherited-pin clears. Candidate roles are resolved against the tenant roster before any file replacement; missing custom kinds fail while the prior config remains readable.

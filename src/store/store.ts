@@ -1,3 +1,4 @@
+import type { ConsultationRecord } from '../domain/consultation';
 import type {
   SupervisorOrigin,
   SupervisionCursor,
@@ -39,6 +40,15 @@ export interface InboxEntry {
  * interface grows per user story; this slice covers Foundational + messaging.
  */
 export interface Store {
+  getConsultation(tenantId: string, actorId: string, id: string): ConsultationRecord | undefined;
+  findConsultationByKey(
+    tenantId: string,
+    actorId: string,
+    key: string,
+  ): ConsultationRecord | undefined;
+  countPreparedConsultations(tenantId: string, actorId: string): number;
+  insertConsultation(record: ConsultationRecord): void;
+  replaceConsultation(record: ConsultationRecord, expectedVersion: number): void;
   /** Complete synchronous transaction, with nested savepoint semantics. */
   transaction<T>(operation: () => T & (T extends PromiseLike<unknown> ? never : unknown)): T;
   /** Run after outer commit; rollback discards queued callbacks. */

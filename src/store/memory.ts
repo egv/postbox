@@ -1,3 +1,4 @@
+import type { ConsultationRecord } from '../domain/consultation';
 import {
   supervisorOriginKey,
   type SupervisorOrigin,
@@ -100,12 +101,52 @@ export class MemoryStore implements Store {
     }
   }
 
+  private consultationPreparations = new Map<string, ConsultationRecord>();
+  getConsultation(tenantId: string, actorId: string, id: string): ConsultationRecord | undefined {
+    const record = this.consultationPreparations.get(id);
+    return record?.tenantId === tenantId && record.actorId === actorId
+      ? structuredClone(record)
+      : undefined;
+  }
+  findConsultationByKey(
+    tenantId: string,
+    actorId: string,
+    key: string,
+  ): ConsultationRecord | undefined {
+    const record = [...this.consultationPreparations.values()].find(
+      (r) => r.tenantId === tenantId && r.actorId === actorId && r.key === key,
+    );
+    return record ? structuredClone(record) : undefined;
+  }
+  countPreparedConsultations(tenantId: string, actorId: string): number {
+    return [...this.consultationPreparations.values()].filter(
+      (r) => r.tenantId === tenantId && r.actorId === actorId && r.view.state === 'prepared',
+    ).length;
+  }
+  insertConsultation(record: ConsultationRecord): void {
+    assertCrewMutationAllowed();
+    if (
+      this.consultationPreparations.has(record.view.id) ||
+      this.findConsultationByKey(record.tenantId, record.actorId, record.key)
+    )
+      throw new PostboxError('CONFLICT', 'consultation preparation already exists');
+    this.consultationPreparations.set(record.view.id, structuredClone(record));
+  }
+  replaceConsultation(record: ConsultationRecord, expectedVersion: number): void {
+    assertCrewMutationAllowed();
+    const current = this.getConsultation(record.tenantId, record.actorId, record.view.id);
+    if (!current || current.view.version !== expectedVersion)
+      throw new PostboxError('CONFLICT', 'consultation version changed');
+    this.consultationPreparations.set(record.view.id, structuredClone(record));
+  }
+
   private readonly effects = new TransactionEffects();
 
   transaction<T>(operation: () => T & (T extends PromiseLike<unknown> ? never : unknown)): T {
     assertCrewMutationAllowed();
     assertSynchronousCrewCallback(operation);
     const snapshot = structuredClone({
+      consultationPreparations: this.consultationPreparations,
       tenants: this.tenants,
       actors: this.actors,
       credentials: this.credentials,
@@ -132,6 +173,7 @@ export class MemoryStore implements Store {
     try {
       result = runSynchronousCrewCallback(operation);
     } catch (error) {
+      this.consultationPreparations = snapshot.consultationPreparations;
       this.tenants = snapshot.tenants;
       this.actors = snapshot.actors;
       this.credentials = snapshot.credentials;

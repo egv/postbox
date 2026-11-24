@@ -1,3 +1,4 @@
+import { validateConsultationConfig } from '../domain/consultation';
 import {
   closeSync,
   constants as fsConstants,
@@ -163,6 +164,8 @@ export function validateCrewFileConfig(parsed: unknown): CrewFileConfig {
     }
     config.maxParallelWorkers = max;
   }
+  if (Object.hasOwn(obj, 'consultations'))
+    config.consultations = validateConsultationConfig(obj.consultations);
   const roles = obj.roles;
   if (roles !== undefined && roles !== null) {
     if (typeof roles !== 'object' || Array.isArray(roles)) {
@@ -173,6 +176,19 @@ export function validateCrewFileConfig(parsed: unknown): CrewFileConfig {
       out[key] = validatePatch(key, value);
     }
     config.roles = out;
+  }
+  return config;
+}
+
+/** Preserve explicit pin-clearing intent in YAML and JSON. Internal read/merge
+ * uses own undefined fields; serialization must represent those as empty scalars
+ * even when the current global pin is also unset. */
+export function configForSerialization(input: CrewFileConfig): CrewFileConfig {
+  const config = structuredClone(input);
+  for (const patch of Object.values(config.roles ?? {})) {
+    for (const field of ['provider', 'reasoningLevel'] as const) {
+      if (Object.hasOwn(patch, field) && patch[field] === undefined) patch[field] = '';
+    }
   }
   return config;
 }
@@ -308,8 +324,16 @@ export class ProjectConfigService {
    * `.postbox` is rejected) and the file is opened with `O_NOFOLLOW` (a symlinked
    * `crew.yaml` is rejected), so a write can only ever touch that one real file.
    */
-  write(repoPath: string, config: CrewFileConfig): void {
+  write(repoPath: string, config: CrewFileConfig, preserveConsultations = false): void {
     const validated = validateCrewFileConfig(config);
+    if (preserveConsultations) {
+      const current = this.read(repoPath);
+      delete validated.consultations;
+      if (current.consultations) validated.consultations = current.consultations;
+    }
+    const serialized = stringifyYaml(configForSerialization(validated));
+    if (Buffer.byteLength(serialized, 'utf8') > this.config.crewFileMaxBytes)
+      throw new PostboxError('INVALID_BODY', 'serialized crew config exceeds the file byte limit');
     const path = this.configPath(repoPath);
     this.ensureRealDir(dirname(path));
     let fd: number;
@@ -326,7 +350,7 @@ export class ProjectConfigService {
       throw new PostboxError('INVALID_BODY', 'cannot write .postbox/crew.yaml');
     }
     try {
-      writeFileSync(fd, stringifyYaml(validated), 'utf8');
+      writeFileSync(fd, serialized, 'utf8');
     } finally {
       closeSync(fd);
     }

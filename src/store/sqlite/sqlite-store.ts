@@ -1,3 +1,4 @@
+import type { ConsultationRecord } from '../../domain/consultation';
 import {
   supervisorOriginKey,
   type SupervisorOrigin,
@@ -339,6 +340,70 @@ export class SqliteStore implements Store {
    * added to an existing table (e.g. task.role in feature 006) must be applied
    * here or pre-existing databases error with "no such column".
    */
+  getConsultation(tenantId: string, actorId: string, id: string): ConsultationRecord | undefined {
+    const row = this.db
+      .prepare(
+        'SELECT record_json FROM consultation_preparation WHERE tenant_id=? AND actor_id=? AND id=?',
+      )
+      .get(tenantId, actorId, id) as { record_json: string } | undefined;
+    return row ? (JSON.parse(row.record_json) as ConsultationRecord) : undefined;
+  }
+  findConsultationByKey(
+    tenantId: string,
+    actorId: string,
+    key: string,
+  ): ConsultationRecord | undefined {
+    const row = this.db
+      .prepare(
+        'SELECT record_json FROM consultation_preparation WHERE tenant_id=? AND actor_id=? AND preparation_key=?',
+      )
+      .get(tenantId, actorId, key) as { record_json: string } | undefined;
+    return row ? (JSON.parse(row.record_json) as ConsultationRecord) : undefined;
+  }
+  countPreparedConsultations(tenantId: string, actorId: string): number {
+    const row = this.db
+      .prepare(
+        "SELECT count(*) AS count FROM consultation_preparation WHERE tenant_id=? AND actor_id=? AND state='prepared'",
+      )
+      .get(tenantId, actorId) as { count: number };
+    return row.count;
+  }
+  insertConsultation(record: ConsultationRecord): void {
+    assertCrewMutationAllowed();
+    const result = this.db
+      .prepare(
+        'INSERT INTO consultation_preparation(id,tenant_id,actor_id,preparation_key,state,version,record_json) VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING',
+      )
+      .run(
+        record.view.id,
+        record.tenantId,
+        record.actorId,
+        record.key,
+        record.view.state,
+        record.view.version,
+        JSON.stringify(record),
+      );
+    if (!result.changes)
+      throw new PostboxError('CONFLICT', 'consultation preparation already exists');
+  }
+  replaceConsultation(record: ConsultationRecord, expectedVersion: number): void {
+    assertCrewMutationAllowed();
+    const result = this.db
+      .prepare(
+        'UPDATE consultation_preparation SET state=?,version=?,record_json=? WHERE id=? AND tenant_id=? AND actor_id=? AND version=?',
+      )
+      .run(
+        record.view.state,
+        record.view.version,
+        JSON.stringify(record),
+        record.view.id,
+        record.tenantId,
+        record.actorId,
+        expectedVersion,
+      );
+    if (!result.changes) throw new PostboxError('CONFLICT', 'consultation version changed');
+  }
+
   private readonly effects = new TransactionEffects();
 
   transaction<T>(operation: () => T & (T extends PromiseLike<unknown> ? never : unknown)): T {

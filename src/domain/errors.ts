@@ -1,5 +1,6 @@
 /** Machine-readable error codes returned by every operation (Principle V). */
 export type ErrorCode =
+  | 'CONSULTATION_UNSUPPORTED'
   | 'UNKNOWN_RECIPIENT'
   | 'INVALID_BODY'
   | 'FORBIDDEN'
@@ -23,6 +24,7 @@ export class PostboxError extends Error {
 
 /** HTTP status mapping for each error code. */
 export const httpStatusForCode: Record<ErrorCode, number> = {
+  CONSULTATION_UNSUPPORTED: 501,
   UNKNOWN_RECIPIENT: 400,
   INVALID_BODY: 400,
   FORBIDDEN: 403,

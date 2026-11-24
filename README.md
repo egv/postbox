@@ -67,3 +67,24 @@ Architecture: `src/contracts` (TypeBox — single schema source) · `src/domain`
 (pure logic) · `src/store` (interface + SQLite + in-memory) · `src/services`
 (the operations) · `src/http` + `src/mcp` (thin transport bindings) ·
 `src/embed` (boots the engine in-process for the bb plugin — feature 013).
+
+### Advisor/Council preparation (031)
+
+Consultation preparation is available to operators and planners before or during
+crew work. `POST /v1/consultations/prepare` and
+`postbox_consultation_prepare` retain an owner-scoped blind problem packet,
+source attestations and requested roster. The separate optional
+`consultations` block in `.postbox/crew.yaml` configures advisor profiles and
+presets without adding execution roles. See
+[the 031 quickstart](specs/031-advisor-council/quickstart.md).
+
+At SDK0.6.132, **actual advisor execution is unsupported**: `start` returns501
+`CONSULTATION_UNSUPPORTED` before any thread, actor or crew is created. Prompt
+text and selection of Postbox tools cannot enforce a session-wide read-only
+boundary. Provider grouping also cannot prove model-family/vendor independence.
+The production catalog therefore reports unknown metadata. Pure bounded Council
+helpers accept supplied analysis, with `actualRoster:[]` and
+`executionVerified:false`; their tests do not establish real provider execution.
+HTTP supports existing per-actor bearer authentication. Consultation MCP refuses
+multi mode because shipped stdio context labels do not authenticate an owner.
+No030 launcher-question or installed-control integration is claimed.

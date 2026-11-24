@@ -1,3 +1,4 @@
+import type { ConsultationConfig } from '../../specs/031-advisor-council/schemas';
 /**
  * Entity types (the persisted domain model from data-model.md). Fields use
  * camelCase in code; the SQLite store maps them to snake_case columns.
@@ -167,6 +168,7 @@ export interface RolePatch {
  * override. An empty object means "no project config" — identical to today.
  */
 export interface CrewFileConfig {
+  consultations?: ConsultationConfig;
   maxParallelWorkers?: number;
   roles?: Record<string, RolePatch>;
 }

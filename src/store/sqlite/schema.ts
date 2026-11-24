@@ -3,6 +3,14 @@ export const SCHEMA_SQL = `
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
+CREATE TABLE IF NOT EXISTS consultation_preparation (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, actor_id TEXT NOT NULL,
+  preparation_key TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('prepared','cancelled')),
+  version INTEGER NOT NULL, record_json TEXT NOT NULL,
+  UNIQUE(tenant_id,actor_id,preparation_key)
+);
+CREATE INDEX IF NOT EXISTS ix_consultation_prepared ON consultation_preparation(tenant_id,actor_id,state);
+
 CREATE TABLE IF NOT EXISTS tenant (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL
 );

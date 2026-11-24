@@ -61,3 +61,11 @@ The goal crew that is blocked today: coordinator + reviewer on `claude-code`
   spawns that member on the codex provider and it reaches a running state.
 - Roles with no `provider` behave exactly as before (remembered provider).
 - Engine suite green; `provider` round-trips through the config endpoint.
+
+## Consultation lineage boundary (031)
+
+Distinct BB provider registrations do not establish model-family or serving-vendor
+independence. SDK `family` is grouping metadata. Feature031 keeps advisor profiles
+separate from executable crew roles and reports unknown lineage honestly. Its
+current SDK pin supports preparation only; execution fails closed until an
+independently reviewed read-only adapter and actual route provenance exist.

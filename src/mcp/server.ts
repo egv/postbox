@@ -1,3 +1,4 @@
+import { consultationTools } from './tools/consultations';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import {
   CallToolRequestSchema,
@@ -16,6 +17,7 @@ import type { ToolDef } from './tools/registry';
 
 /** The full MCP tool set. Grows per user story. */
 export const allTools: ToolDef[] = [
+  ...consultationTools,
   ...messagingTools,
   ...coordinationTools,
   ...crewTools,

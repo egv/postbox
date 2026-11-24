@@ -1,4 +1,5 @@
-import { dirname } from 'node:path';
+import { projectConfigView, updateProjectConfig } from '../../services/project-settings';
+import { preservingConfigOperation } from '../../../specs/031-advisor-council/schemas';
 import { Value } from '@sinclair/typebox/value';
 import type { TSchema } from '@sinclair/typebox';
 import { PostboxError } from '../../domain/errors';
@@ -34,25 +35,9 @@ import {
 } from '../../contracts/crew';
 import type { Services } from '../../services/container';
 import { crewRunView } from '../../services/crew';
-import { mergeCrewConfig } from '../../services/project-config';
 import { requireCaller, resolveAuth, resolveSupervisorAuth } from '../auth';
 import { supervisionOperations } from '../../../specs/029-owned-followthrough/schemas';
 import { supervisorForbidden } from '../../services/supervisor-proof';
-
-/** The GET/PUT config response: the parsed file + the merged effective roles. */
-function projectConfigView(services: Services, tenantId: string, repoPath: string) {
-  const configPath = services.projectConfig.configPath(repoPath);
-  const file = services.projectConfig.read(repoPath);
-  const merged = mergeCrewConfig(services.crewRoles.list(tenantId), file);
-  return {
-    // The config file is <repo>/.postbox/crew.yaml, so the repo is its grandparent.
-    repoPath: dirname(dirname(configPath)),
-    configPath,
-    config: file,
-    roles: merged.roles,
-    maxParallelWorkers: merged.maxParallelWorkers,
-  };
-}
 
 function strictBody(schema: TSchema) {
   return (request: { body: unknown }, _reply: unknown, done: (error?: Error) => void): void => {
@@ -230,13 +215,18 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
 
   app.put<{ Body: ProjectConfigUpsertInput }>(
     '/crew/projects/config',
-    { schema: { body: ProjectConfigUpsertSchema } },
+    { schema: { body: ProjectConfigUpsertSchema }, validatorCompiler: () => () => true },
     (request, reply) => {
       const caller = requireCaller(resolveAuth(services, request));
-      services.projectConfig.write(request.body.repoPath, request.body.config);
-      void reply
-        .status(200)
-        .send(projectConfigView(services, caller.tenantId, request.body.repoPath));
+      void reply.status(200).send(updateProjectConfig(services, caller, request.body));
+    },
+  );
+  app.post<{ Body: ProjectConfigUpsertInput }>(
+    preservingConfigOperation.path,
+    { schema: { body: ProjectConfigUpsertSchema }, validatorCompiler: () => () => true },
+    (request, reply) => {
+      const caller = requireCaller(resolveAuth(services, request));
+      void reply.status(200).send(updateProjectConfig(services, caller, request.body, true));
     },
   );
 

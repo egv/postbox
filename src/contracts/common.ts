@@ -4,6 +4,7 @@ import { Type, type Static } from '@sinclair/typebox';
 export const ErrorSchema = Type.Object(
   {
     code: Type.Union([
+      Type.Literal('CONSULTATION_UNSUPPORTED'),
       Type.Literal('UNKNOWN_RECIPIENT'),
       Type.Literal('INVALID_BODY'),
       Type.Literal('FORBIDDEN'),

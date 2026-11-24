@@ -1,3 +1,5 @@
+import { preservingConfigOperation } from '../../specs/031-advisor-council/schemas';
+import { consultationOperations, PreparationSchema } from '../../specs/031-advisor-council/schemas';
 import { supervisionOperations } from '../../specs/029-owned-followthrough/schemas';
 import { ActorSchema, ErrorSchema, RegisterActorSchema } from './common';
 import {
@@ -10,6 +12,8 @@ import {
 } from './messaging';
 import {
   CrewRunSummarySchema,
+  ProjectConfigUpsertSchema,
+  CrewProjectConfigSchema,
   StartCrewRunSchema,
   StartCrewFromThreadSchema,
   RetryTaskSchema,
@@ -77,6 +81,52 @@ export function buildOpenApiDocument(): Record<string, unknown> {
     servers: [{ url: 'http://localhost:7000/v1' }],
     paths: {
       ...supervisionPaths,
+      [preservingConfigOperation.path]: {
+        post: {
+          operationId: preservingConfigOperation.mcp,
+          description:
+            'Save cap/roles and retain the current consultation subtree; no replacement PUT fallback.',
+          requestBody: { required: true, content: json(ProjectConfigUpsertSchema) },
+          responses: {
+            '200': {
+              description: 'Current project config',
+              content: json(CrewProjectConfigSchema),
+            },
+            '400': errorResponse,
+            '401': errorResponse,
+            '403': errorResponse,
+            '404': errorResponse,
+          },
+        },
+      },
+      ...Object.fromEntries(
+        Object.entries(consultationOperations).map(([name, op]) => [
+          `/consultations/${name}`,
+          {
+            post: {
+              operationId: `postbox_consultation_${name}`,
+              description: op.description,
+              requestBody: { required: true, content: json(op.schema) },
+              responses: {
+                ...(name === 'start'
+                  ? {}
+                  : {
+                      '200': {
+                        description: 'Current owned preparation',
+                        content: json(PreparationSchema),
+                      },
+                    }),
+                '400': errorResponse,
+                '401': errorResponse,
+                '403': errorResponse,
+                '404': errorResponse,
+                '409': errorResponse,
+                '501': errorResponse,
+              },
+            },
+          },
+        ]),
+      ),
       '/crew/runs/from-thread': {
         post: {
           operationId: 'startCrewFromThread',
@@ -314,6 +364,12 @@ export function buildOpenApiDocument(): Record<string, unknown> {
         supervisorProof: { type: 'apiKey', in: 'header', name: 'x-postbox-supervisor-proof' },
       },
       schemas: {
+        ConsultationPreparation: PreparationSchema,
+        ProjectConfigUpsert: ProjectConfigUpsertSchema,
+        CrewProjectConfig: CrewProjectConfigSchema,
+        ...Object.fromEntries(
+          Object.values(consultationOperations).map((op) => [op.schema.$id, op.schema]),
+        ),
         TaskOutcome: OutcomeSchema,
         CrewChangeRequest: ChangeRequestSchema,
         CrewAmendment: AmendmentSchema,

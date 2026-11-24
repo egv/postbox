@@ -1,3 +1,4 @@
+import { ConsultationsService } from './consultations';
 import type { Clock } from '../domain/clock';
 import { systemClock } from '../domain/clock';
 import type { Config } from '../config/config';
@@ -24,6 +25,7 @@ import type { SupervisorBridge } from './supervisor-proof';
 
 /** Wired application services shared by the HTTP and MCP transports. */
 export interface Services {
+  consultations: ConsultationsService;
   config: Config;
   store: Store;
   clock: Clock;
@@ -88,6 +90,7 @@ export function buildServices(
   // A reaped actor's claimed crew task is re-queued so work is never stuck (FR-025).
   reaper.onActorDead((actorId, tenantId) => crew.handleActorDead(actorId, tenantId));
   return {
+    consultations: new ConsultationsService(store, clock, projectConfig),
     config,
     store,
     clock,

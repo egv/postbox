@@ -87,3 +87,7 @@ manage this.
 - **Custom-role depth.** v1 treats custom roles as worker-/reviewer-kind variants
   with their own prompt+model (no new orchestration primitives). Richer role
   types (e.g. a planner-advisor) are out of scope for v1.
+
+## Feature031 settings preservation
+
+The project panel carries loaded provider and reasoningLevel pins through its row projection and SDK parser on cap-only saves. Explicit pins matching global values and explicit clears remain represented in the file. The config service resolves kind-less overlays against current tenant roles before writing; an invalid new custom role cannot replace a readable config. This changes no execution/review authority.

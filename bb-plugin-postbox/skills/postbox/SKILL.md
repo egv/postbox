@@ -64,3 +64,34 @@ not import foreign task IDs or treat an issue URL as acceptance.
 Engine upgrades require a coordinated deployment window for crews using the
 shared embedded engine; a plugin reload replaces that engine. Keep active crews
 running until that window.
+
+## Advisor and Council preparation
+
+Operators and planners can use `postbox_consultation_prepare` before a crew or
+during root-cause/review work. Supply `key`, engine-host `repoPath`, mode
+`advisor|council`, exact question/scope, options/ruleOuts arrays, and source refs
+`[{path,identity,line?}]`; optional skills are explicit reference paths. The
+engine does not read those files or attest their contents. Save the returned ID.
+Use `postbox_consultation_get` with `{id}` or cancel with
+`{id,key,expectedVersion,reason}`. Replaying prepare returns its CURRENT state,
+including cancellation. These calls grant no task/review/retry/publication rights.
+
+**Do not launch an unrestricted advisor as a fallback.** SDK0.6.132 cannot enforce
+analysis-only tools/filesystem/peer isolation. `postbox_consultation_start` with
+`{id}` always returns `CONSULTATION_UNSUPPORTED` without launch. The exact
+read-only prompt is guidance only. No advisor threads are grouped or cleaned by
+the organizer. Pure protocol outputs are caller-supplied analysis, not accepted
+provider execution or SHIP. Remaining ownerDecisions go to the caller, with no
+030 question integration. Native tools reject shared external bearer identity;
+HTTP supports per-actor credentials, while consultation MCP in multi mode refuses
+unverified stdio identity.
+
+
+Panel cap/role saves use POST /v1/crew/projects/config/preserve to retain the
+latest consultation subtree, including edits made after the panel opened.
+An older external engine must refuse that route; there is no replacement-PUT
+fallback. The matching local MCP operation is postbox_config_preserve; multi-mode
+stdio refuses unverified ownership. Explicit full config replacement remains
+available through the existing HTTP PUT. Invalid raw fields and oversized final
+YAML fail before truncation. String limits follow JSON Schema Unicode code points,
+with separate UTF8 request/file limits.

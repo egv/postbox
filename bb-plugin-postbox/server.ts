@@ -1,3 +1,6 @@
+import { validateConsultationConfig } from '../src/domain/consultation';
+import { preservingConfigOperation, type ConsultationConfig } from '../specs/031-advisor-council/schemas';
+import { registerConsultationTools, runConsultationCli } from './consultation-tools';
 import { createOrganizerLifecycle } from "./organizer-lifecycle";
 // bb-plugin-postbox — backend entry.
 //
@@ -148,6 +151,8 @@ export type RoleKind = "coordinator" | "worker" | "reviewer";
 
 /** An editable role definition mirrored from the engine (feature 006). */
 export interface RoleDef {
+  provider?: string;
+  reasoningLevel?: string;
   key: string;
   label: string;
   kind: RoleKind;
@@ -162,6 +167,8 @@ export interface RoleDef {
  * field is optional — a patch over the matching global role, not a replace.
  */
 export interface RolePatch {
+  provider?: string;
+  reasoningLevel?: string;
   label?: string;
   kind?: RoleKind;
   description?: string;
@@ -172,6 +179,7 @@ export interface RolePatch {
 
 /** The parsed shape of a repo's `.postbox/crew.yaml` (feature 010 FR-002). */
 export interface CrewFileConfig {
+  consultations?: ConsultationConfig;
   maxParallelWorkers?: number;
   roles?: Record<string, RolePatch>;
 }
@@ -213,7 +221,9 @@ const roleUpsertInput = z.object({
 // `.postbox/crew.yaml`. Every role field is an optional patch over the matching
 // global role; the engine re-validates tokens/kinds, so the schema stays
 // permissive. `maxParallelWorkers` omitted = use the global default.
-const rolePatchInput = z.object({
+const rolePatchInput = z.strictObject({
+  provider: z.string().optional(),
+  reasoningLevel: z.string().optional(),
   label: z.string().optional(),
   kind: z.enum(["coordinator", "worker", "reviewer"]).optional(),
   description: z.string().optional(),
@@ -221,7 +231,8 @@ const rolePatchInput = z.object({
   model: z.union([z.string(), z.null()]).optional(),
   tags: z.array(z.string()).optional(),
 });
-const crewFileConfigInput = z.object({
+const crewFileConfigInput = z.strictObject({
+  consultations: z.custom<ConsultationConfig>(value => { try { validateConsultationConfig(value); return true; } catch { return false; } }, "Invalid consultation config").optional(),
   maxParallelWorkers: z.number().int().min(1).optional(),
   roles: z.record(z.string(), rolePatchInput).optional(),
 });
@@ -568,8 +579,8 @@ export default async function plugin(bb: BbPluginApi) {
     getProjectConfig: ({ repoPath }) =>
       engineFetch<ProjectConfigView>(`/crew/projects/config?repoPath=${encodeURIComponent(repoPath)}`),
     setProjectConfig: ({ repoPath, config }) =>
-      engineFetch<ProjectConfigView>("/crew/projects/config", {
-        method: "PUT",
+      engineFetch<ProjectConfigView>(preservingConfigOperation.path, {
+        method: "POST",
         body: { repoPath, config },
       }),
     startCrewFromThread: ({ threadId, brief, workers, isolation }) =>
@@ -591,6 +602,8 @@ export default async function plugin(bb: BbPluginApi) {
     issueSupervisorProof: embedded?.issueSupervisorProof,
   });
 
+  registerConsultationTools(bb, { baseUrl: base, token: engineToken });
+
   const crewUsage = [
     "Usage:",
     '  bb postbox crew "<brief>" --repo <path> [--project <id>] [--workers N] [--isolation shared|worktree]',
@@ -606,6 +619,7 @@ export default async function plugin(bb: BbPluginApi) {
     name: "postbox",
     summary: "Postbox crew control",
     commands: [
+      { name: "consultation", summary: "Prepare/read/cancel advisory packets; execution unsupported", usage: "bb postbox consultation <prepare|get|cancel|start> <JSON object> --actor <local-actor>" },
       {
         name: "crew",
         summary: "Start a self-driving crew from a brief + repo",
@@ -613,8 +627,9 @@ export default async function plugin(bb: BbPluginApi) {
           'bb postbox crew "<brief>" --repo <path> [--workers N] [--isolation shared|worktree]',
       },
     ],
-    async run(argv) {
+    async run(argv, ctx) {
       const [command, ...rest] = argv;
+      if (command === "consultation") return runConsultationCli(rest, { baseUrl: base, token: engineToken }, ctx.signal);
       if (command !== "crew") return { exitCode: 0, stdout: crewUsage };
 
       const flag = (name: string): string | undefined => {

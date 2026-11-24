@@ -286,3 +286,58 @@ resend Start or launch a replacement while unresolved. An empty page, planning
 state or `unknownDispatch=false` is not proof that no planner started. A new
 Start call requests a new launch, even with identical arguments. UNKNOWN native
 dispatch remains a separate admission fence.
+
+## Configure Advisor/Council preparation
+
+Optional `.postbox/crew.yaml` block (separate from executable `roles`):
+
+```yaml
+consultations:
+  advisors:
+    architecture:
+      provider: configured-provider
+      model: exact-configured-model
+      reasoningLevel: high
+      prompt: Inspect the causal and authority boundaries.
+      tags: [architecture]
+  advisor: architecture
+  council: [architecture] # Explicitly degraded one-seat preset; normal is 2–3.
+```
+
+Pins above illustrate the schema, not provider availability. Maximum16 profiles,
+Council hard cap4; provider/model/reasoningLevel are required. Explicit requested
+profiles win, then the mode's preset, then deterministic contrast/rank selection.
+An explicit count must equal a named roster's length. Unknown explicit keys or
+invalid config fail. Profiles are never workers/reviewers. Settings cap/role saves
+preserve this block. Provider IDs and SDK `family` grouping do not establish model
+lineage or vendor independence. Current production metadata is unknown, and every
+missing/unknown seat is reported; no silent substitution occurs.
+
+Use `postbox_consultation_prepare` with a self-contained question and exact source
+refs. Native tools are available to the operator and coordinator with thread-scoped
+ownership. CLI grammar:
+`bb postbox consultation <prepare|get|cancel|start> '<JSON object>' --actor <local-actor>`.
+Forwarded CLI context does not replace --actor. Paths name the engine host. With
+an external bearer, credential identity wins. At most16 prepared packets per owner;
+cancel preserves evidence and frees a prepared slot. The same prepare key returns
+current lifecycle state before config/cap checks, even after cancellation/reopen.
+
+At SDK0.6.132, actual read-only execution is unsupported. Start returns501 before
+thread/actor/crew mutation; do not replace this with a normal prompted thread.
+Council protocol helpers validate supplied Pass1/follow-up/synthesis data with
+2 default/3 maximum passes, at most5 curated disputed claims per follow-up and
+exact claim coverage. They keep actualRoster empty and never grant acceptance
+or retry authority. No runtime acceptance or030 launcher-question integration is
+claimed. Consultation MCP is local-mode only; use authenticated HTTP in multi mode.
+
+
+Panel cap/role saves use POST /v1/crew/projects/config/preserve to retain the
+latest consultation subtree, including edits made after the panel opened.
+An older external engine must refuse that route; there is no replacement-PUT
+fallback. The matching local MCP operation is postbox_config_preserve; multi-mode
+stdio refuses unverified ownership. Explicit full config replacement remains
+available through the existing HTTP PUT. Invalid raw fields and oversized final
+YAML fail before truncation. String limits follow JSON Schema Unicode code points,
+with separate UTF8 request/file limits.
+
+Cap-only settings saves retain loaded executable provider/reasoning pins, including explicit inherited-pin clears. Candidate roles are resolved against the tenant roster before any file replacement; missing custom kinds fail while the prior config remains readable.

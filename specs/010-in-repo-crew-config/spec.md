@@ -106,3 +106,11 @@ defaults. `roles` keys map to role definitions; top-level knobs (starting with
   same values — one source of truth, no DB copy.
 - Malformed YAML falls back to global with a warning, never breaking the run.
   Engine suite green (001–009 unaffected).
+
+## Additive extension: feature031
+
+Feature031 adds an optional `consultations` block with separate advisor profiles
+and Advisor/Council presets. It does not change executable role kinds, worker
+caps or crew start defaults. Read/write, SDK RPC and panel cap/role saves must
+preserve the block. The exact additive contract, bounds and unsupported native
+execution boundary are in [031](../031-advisor-council/contracts.md).
