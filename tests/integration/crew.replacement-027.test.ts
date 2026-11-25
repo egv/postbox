@@ -246,8 +246,10 @@ describe.each(['memory', 'sqlite'])('027 worker replacement (%s)', (backend) => 
     });
     expect(f.store.getTask('default', accepted.id)).toEqual(accepted);
     expect(f.store.listReviewsForTask(accepted.id)).toEqual(reviews);
-    expect(f.store.getHeldReservationByPath('default', busyPath)?.holderActorId).toBe(busy!.id);
-    expect(f.store.getHeldReservationByPath('default', deadPath)).toBeUndefined();
+    expect(f.store.getHeldReservationByPath('default', busyPath, f.run.id)?.holderActorId).toBe(
+      busy!.id,
+    );
+    expect(f.store.getHeldReservationByPath('default', deadPath, f.run.id)).toBeUndefined();
     expect(readFileSync(f.source, 'utf8')).toBe('accepted uncommitted source');
     expect(f.store.getCrewRun('default', f.run.id)!.state).toBe('executing');
     await expect(async () =>

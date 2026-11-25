@@ -68,9 +68,13 @@ describe('crew run robustness (016)', () => {
     const worker = member(run.id, 'worker');
     const t = h.services.crew.claimTask(caller(worker.id), run.id)!;
     h.services.reservations.reserve(caller(worker.id), 'src/x.ts', run.id);
-    expect(h.services.store.getHeldReservationByPath(DEFAULT_TENANT, 'src/x.ts')).toBeDefined();
+    expect(
+      h.services.store.getHeldReservationByPath(DEFAULT_TENANT, 'src/x.ts', run.id),
+    ).toBeDefined();
 
     await h.services.crew.reportOutcome(caller(worker.id), run.id, t.id, 'completed');
-    expect(h.services.store.getHeldReservationByPath(DEFAULT_TENANT, 'src/x.ts')).toBeUndefined();
+    expect(
+      h.services.store.getHeldReservationByPath(DEFAULT_TENANT, 'src/x.ts', run.id),
+    ).toBeUndefined();
   });
 });
