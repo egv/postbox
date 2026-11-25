@@ -27,11 +27,13 @@ export class RequestReplyService {
     body: unknown,
     deadlineSeconds: number,
   ): Promise<ReplyResult> {
+    this.wakeup.assertOpen();
     const correlationId = newCorrelationId();
     this.bus.send(caller, { destKind: 'actor', dest, body, type: 'request', correlationId });
 
     const deadline = Date.now() + deadlineSeconds * 1000;
     for (;;) {
+      this.wakeup.assertOpen();
       // Only accept a reply that genuinely came from the actor we addressed
       // (`dest`): senderActorId is stamped by the bus from the authenticated
       // caller, so a third party cannot spoof the correlated reply even if the

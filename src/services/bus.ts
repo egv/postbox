@@ -135,11 +135,13 @@ export class BusService {
   }
 
   async fetch(caller: Caller, waitSeconds: number, limit: number): Promise<InboxItem[]> {
+    this.wakeup.assertOpen();
     const first = this.store.listPendingInbox(caller.tenantId, caller.actorId, limit);
     if (first.length > 0 || waitSeconds <= 0) {
       return first.map((e) => this.toItem(e.delivery.id, e.message));
     }
     await this.wakeup.wait(caller.actorId, waitSeconds * 1000);
+    this.wakeup.assertOpen();
     const second = this.store.listPendingInbox(caller.tenantId, caller.actorId, limit);
     return second.map((e) => this.toItem(e.delivery.id, e.message));
   }

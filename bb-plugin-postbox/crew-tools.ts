@@ -7,7 +7,8 @@
 // comes from the thread (research D1/D2).
 import type { BbPluginApi, PluginAgentToolContext } from "@get-bb/plugin-sdk";
 import type { EmbeddedEngine } from "./vendor/engine.mjs";
-import { supervisionOperations } from "../specs/029-owned-followthrough/schemas";
+import { engineIsCurrent, ENGINE_NOT_READY, ENGINE_RESPONSE_UNCERTAIN, type GetConnection, type EngineConnection } from './lib/engine-service';
+import { supervisionOperations } from './vendor/plugin-contracts.mjs';
 import { isCrewStartReceipt, START_RESPONSE_UNCERTAIN } from "./lib/crew-start-receipt";
 
 interface Member {
@@ -31,16 +32,24 @@ function validId(v: unknown): v is string {
 
 export function registerCrewTools(
   bb: BbPluginApi,
-  cfg: {
+  source: GetConnection | {
     baseUrl: string; token: string; onMutation?: () => void;
     issueSupervisorProof?: EmbeddedEngine["issueSupervisorProof"];
   },
 ): void {
-  const base = cfg.baseUrl.replace(/\/+$/, "");
+  type Connection = { baseUrl: string; token: string; onMutation?: () => void;
+    issueSupervisorProof?: EmbeddedEngine['issueSupervisorProof']; guard?: EngineConnection };
+  function connection(signal?: AbortSignal): Connection | undefined {
+    if (typeof source !== 'function') return source;
+    const guard = source(signal);
+    return guard && { baseUrl: guard.baseUrl, token: guard.token, guard, issueSupervisorProof: guard.embedded?.issueSupervisorProof };
+  }
+  const missing = () => err(JSON.stringify({ code: 'ENGINE_NOT_READY', message: ENGINE_NOT_READY }));
 
   async function call(
-    path: string,
+    cfg: Connection, path: string,
     opts: { method?: string; body?: unknown; actorId: string; proof?: string },
+    onAdmission?: () => void,
   ): Promise<{ status: number; data: unknown }> {
     // Only advertise a JSON body when we actually send one — Fastify rejects an
     // empty body under `content-type: application/json` (FST_ERR_CTP_EMPTY_JSON_BODY),
@@ -50,40 +59,50 @@ export function registerCrewTools(
     if (cfg.token) headers.authorization = `Bearer ${cfg.token}`;
     else headers["x-postbox-actor"] = opts.actorId;
     if (opts.proof !== undefined) headers["x-postbox-supervisor-proof"] = opts.proof;
-    const res = await fetch(`${base}/v1${path}`, {
-      method: opts.method ?? "GET",
-      headers,
-      ...(opts.body === undefined ? {} : { body: JSON.stringify(opts.body) }),
-    });
-    if (res.ok && opts.method && opts.method !== "GET") { try { cfg.onMutation?.(); } catch { /* observer only */ } }
-    const data = res.status === 204 ? null : await res.json().catch(() => null);
-    return { status: res.status, data };
+    const body = opts.body === undefined ? undefined : JSON.stringify(opts.body);
+    cfg.guard?.assertCurrent();
+    try {
+      onAdmission?.();
+      const res = await fetch(`${cfg.baseUrl.replace(/\/+$/, '')}/v1${path}`, {
+        method: opts.method ?? "GET", headers, signal: cfg.guard?.signal,
+        ...(body === undefined ? {} : { body }),
+      });
+      const data = res.status === 204 ? null : await res.json().catch(() => null);
+      cfg.guard?.assertCurrent();
+      if (res.ok && opts.method && opts.method !== "GET") { try { cfg.onMutation?.(); } catch { /* observer only */ } }
+      return { status: res.status, data };
+    } catch (error) {
+      if (cfg.guard?.signal.aborted) throw new Error(opts.method && opts.method !== 'GET' ? ENGINE_RESPONSE_UNCERTAIN : ENGINE_NOT_READY);
+      throw error;
+    }
   }
 
-  /** Resolve the calling thread to its crew member, or null. */
-  async function member(threadId: string): Promise<Member | null> {
-    const res = await call(`/crew/members/by-thread/${encodeURIComponent(threadId)}`, {
-      actorId: "postbox-crew",
-    });
-    return res.status === 200 ? (res.data as Member) : null;
-  }
-
-  // Helper: run a tool body with the resolved member, or return a clear error.
+  type MemberWithCall = Member & { call: (path: string, opts: Parameters<typeof call>[2]) => ReturnType<typeof call> };
   async function withMember(
-    threadId: string,
-    fn: (m: Member) => Promise<ToolResult>,
+    ctx: { threadId: string; signal?: AbortSignal },
+    fn: (m: MemberWithCall) => Promise<ToolResult>,
   ): Promise<ToolResult> {
+    const cfg = connection(ctx.signal);
+    if (!cfg) return missing();
     if (cfg.token) {
       return err(
         "Native crew member tools cannot use a shared external bearer credential. " +
           "Use per-member authenticated HTTP/MCP credentials instead.",
       );
     }
-    const m = await member(threadId);
-    if (!m) return err("You are not a member of a Postbox crew run; there is nothing to drive.");
+    let admittedMutation = false;
+    const invalidated = () => admittedMutation ? err(ENGINE_RESPONSE_UNCERTAIN) : missing();
     try {
-      return await fn(m);
+      const bound: MemberWithCall['call'] = (path, opts) => call(cfg, path, opts, () => {
+        if (opts.method && opts.method !== 'GET') admittedMutation = true;
+      });
+      const res = await bound(`/crew/members/by-thread/${encodeURIComponent(ctx.threadId)}`, { actorId: 'postbox-crew' });
+      if (!engineIsCurrent(cfg.guard)) return invalidated();
+      if (res.status !== 200 || !res.data) return err('You are not a member of a Postbox crew run; there is nothing to drive.');
+      const result = await fn({ ...(res.data as Member), call: bound });
+      return engineIsCurrent(cfg.guard) ? result : invalidated();
     } catch (e) {
+      if (!engineIsCurrent(cfg.guard)) return invalidated();
       return err(`crew tool failed: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
@@ -95,8 +114,8 @@ export function registerCrewTools(
     description: "Show your crew run's live state: task graph, members, and review decisions.",
     parameters: { type: "object", properties: {} },
     execute: (_params: unknown, ctx: { threadId: string }) =>
-      withMember(ctx.threadId, async (m) => {
-        const r = await call(`/crew/runs/${m.crewRunId}`, { actorId: m.id });
+      withMember(ctx, async (m) => {
+        const r = await m.call(`/crew/runs/${m.crewRunId}`, { actorId: m.id });
         return ok(r.data);
       }),
   });
@@ -123,8 +142,8 @@ export function registerCrewTools(
       required: ["tasks"],
     },
     execute: (params: unknown, ctx: { threadId: string }) =>
-      withMember(ctx.threadId, async (m) => {
-        const r = await call(`/crew/runs/${m.crewRunId}/plan`, {
+      withMember(ctx, async (m) => {
+        const r = await m.call(`/crew/runs/${m.crewRunId}/plan`, {
           method: "PUT",
           body: { tasks: (params as { tasks: unknown[] }).tasks },
           actorId: m.id,
@@ -139,8 +158,8 @@ export function registerCrewTools(
     description: "WORKER: claim the next ready task in your run (returns the task, or none).",
     parameters: { type: "object", properties: {} },
     execute: (_params: unknown, ctx: { threadId: string }) =>
-      withMember(ctx.threadId, async (m) => {
-        const r = await call(`/crew/runs/${m.crewRunId}/tasks/claim`, {
+      withMember(ctx, async (m) => {
+        const r = await m.call(`/crew/runs/${m.crewRunId}/tasks/claim`, {
           method: "POST",
           actorId: m.id,
         });
@@ -166,10 +185,10 @@ export function registerCrewTools(
       additionalProperties: false,
     },
     execute: (params: unknown, ctx: { threadId: string }) =>
-      withMember(ctx.threadId, async (m) => {
+      withMember(ctx, async (m) => {
         const { taskId, ...body } = params as { taskId: string; key: string; expectedRevision: number; reviewId: string; action: string; guidance: string };
         if (!validId(taskId)) return err("invalid taskId");
-        const r = await call(`/crew/runs/${encodeURIComponent(m.crewRunId)}/tasks/${encodeURIComponent(taskId)}/recover-review`, { method: "POST", actorId: m.id, body });
+        const r = await m.call(`/crew/runs/${encodeURIComponent(m.crewRunId)}/tasks/${encodeURIComponent(taskId)}/recover-review`, { method: "POST", actorId: m.id, body });
         return r.status >= 400 ? err(ok(r.data)) : ok(r.data);
       }),
   });
@@ -189,10 +208,10 @@ export function registerCrewTools(
       required: ["taskId", "outcome"],
     },
     execute: (params: unknown, ctx: { threadId: string }) =>
-      withMember(ctx.threadId, async (m) => {
+      withMember(ctx, async (m) => {
         const { taskId, ...body } = params as { taskId: string; outcome: string; note?: string; blocker?: unknown; expectedAttempt?: number };
         if (!validId(taskId)) return err("invalid taskId");
-        const r = await call(
+        const r = await m.call(
           `/crew/runs/${encodeURIComponent(m.crewRunId)}/tasks/${encodeURIComponent(taskId)}/outcome`,
           {
             method: "POST",
@@ -211,8 +230,8 @@ export function registerCrewTools(
     name: "crew_request_change",
     description: "PLANNER: request a bounded graph change in this run.",
     parameters: { type: "object", properties: { key: { type: "string" }, affectedTaskIds: stringArray, scopeRationale: { type: "string" }, reason: { type: "string" }, references: stringArray, evidence: stringArray, blockerId: { type: "string" }, requiresDecision: { type: "boolean" }, assessment }, required: ["key", "affectedTaskIds", "scopeRationale", "reason", "references", "evidence", "requiresDecision"], additionalProperties: false },
-    execute: (params: unknown, ctx: { threadId: string }) => withMember(ctx.threadId, async (m) => {
-      const r = await call(`/crew/runs/${encodeURIComponent(m.crewRunId)}/change-requests`, { method: "POST", body: params, actorId: m.id });
+    execute: (params: unknown, ctx: { threadId: string }) => withMember(ctx, async (m) => {
+      const r = await m.call(`/crew/runs/${encodeURIComponent(m.crewRunId)}/change-requests`, { method: "POST", body: params, actorId: m.id });
       return r.status >= 400 ? err(ok(r.data)) : ok(r.data);
     }),
   });
@@ -220,8 +239,8 @@ export function registerCrewTools(
     name: "crew_amend_graph",
     description: "PLANNER: apply an additive, revision-checked graph amendment.",
     parameters: { type: "object", properties: { key: { type: "string" }, requestId: { type: "string" }, expectedRevision: { type: "integer" }, assessment, tasks: { type: "array", items: { type: "object", properties: { id: { type: "string" }, description: { type: "string" }, dependsOn: stringArray, role: { type: "string" } }, required: ["id", "description"], additionalProperties: false } }, edges: { type: "array", items: { type: "object", properties: { taskId: { type: "string" }, dependsOn: { type: "string" } }, required: ["taskId", "dependsOn"], additionalProperties: false } } }, required: ["key", "requestId", "expectedRevision", "assessment", "tasks", "edges"], additionalProperties: false },
-    execute: (params: unknown, ctx: { threadId: string }) => withMember(ctx.threadId, async (m) => {
-      const r = await call(`/crew/runs/${encodeURIComponent(m.crewRunId)}/amendments`, { method: "POST", body: params, actorId: m.id });
+    execute: (params: unknown, ctx: { threadId: string }) => withMember(ctx, async (m) => {
+      const r = await m.call(`/crew/runs/${encodeURIComponent(m.crewRunId)}/amendments`, { method: "POST", body: params, actorId: m.id });
       return r.status >= 400 ? err(ok(r.data)) : ok(r.data);
     }),
   });
@@ -240,10 +259,10 @@ export function registerCrewTools(
       required: ["taskId", "decision", "feedback"],
     },
     execute: (params: unknown, ctx: { threadId: string }) =>
-      withMember(ctx.threadId, async (m) => {
+      withMember(ctx, async (m) => {
         const { taskId, ...body } = params as { taskId: string; decision: string; feedback: string; expectedAttempt?: number };
         if (!validId(taskId)) return err("invalid taskId");
-        const r = await call(
+        const r = await m.call(
           `/crew/runs/${encodeURIComponent(m.crewRunId)}/tasks/${encodeURIComponent(taskId)}/reviews`,
           {
             method: "POST",
@@ -264,8 +283,8 @@ export function registerCrewTools(
       properties: { currentActivity: { type: "string" } },
     },
     execute: (params: unknown, ctx: { threadId: string }) =>
-      withMember(ctx.threadId, async (m) => {
-        await call(`/presence/heartbeat`, {
+      withMember(ctx, async (m) => {
+        await m.call(`/presence/heartbeat`, {
           method: "POST",
           body: { currentActivity: (params as { currentActivity?: string }).currentActivity ?? "" },
           actorId: m.id,
@@ -283,8 +302,8 @@ export function registerCrewTools(
       required: ["path"],
     },
     execute: (params: unknown, ctx: { threadId: string }) =>
-      withMember(ctx.threadId, async (m) => {
-        const r = await call(`/reservations`, {
+      withMember(ctx, async (m) => {
+        const r = await m.call(`/reservations`, {
           method: "POST",
           body: { path: (params as { path: string }).path, crewRunId: m.crewRunId },
           actorId: m.id,
@@ -303,10 +322,10 @@ export function registerCrewTools(
       required: ["reservationId"],
     },
     execute: (params: unknown, ctx: { threadId: string }) =>
-      withMember(ctx.threadId, async (m) => {
+      withMember(ctx, async (m) => {
         const id = (params as { reservationId: string }).reservationId;
         if (!validId(id)) return err("invalid reservationId");
-        await call(`/reservations/${encodeURIComponent(id)}`, {
+        await m.call(`/reservations/${encodeURIComponent(id)}`, {
           method: "DELETE",
           actorId: m.id,
         });
@@ -314,9 +333,8 @@ export function registerCrewTools(
       }),
   });
 
-  const issuer = cfg.token ? undefined : cfg.issueSupervisorProof;
   const supervisorActor = (context: PluginAgentToolContext) => `postbox-supervisor:${context.threadId}`;
-  const forbidden = () =>
+  const forbidden = (cfg: Connection) =>
     err(JSON.stringify({
       code: "FORBIDDEN",
       message: cfg.token
@@ -329,15 +347,21 @@ export function registerCrewTools(
       description: `OPERATOR: ${contract.description}`,
       parameters: contract.schema,
       execute: async (params: unknown, ctx: PluginAgentToolContext) => {
-        if (!issuer || !ctx.threadId || !ctx.projectId) return forbidden();
+        const cfg = connection(ctx.signal);
+        if (!cfg) return missing();
+        const issuer = cfg.token ? undefined : cfg.issueSupervisorProof;
+        if (!issuer || !ctx.threadId || !ctx.projectId) return forbidden(cfg);
         let proof: string;
-        try { proof = issuer(ctx); } catch { return forbidden(); }
+        try { proof = issuer(ctx); } catch { return engineIsCurrent(cfg.guard) ? forbidden(cfg) : missing(); }
+        let admitted = false;
         try {
-          const result = await call(`/crew/supervision/${contract.path}`, {
+          const result = await call(cfg, `/crew/supervision/${contract.path}`, {
             method: "POST", body: params, actorId: supervisorActor(ctx), proof,
-          });
+          }, () => { admitted = true; });
+          cfg.guard?.assertCurrent();
           return result.status >= 400 ? err(ok(result.data)) : ok(result.data);
         } catch {
+          if ((!admitted || contract.path === 'query') && !engineIsCurrent(cfg.guard)) return missing();
           return err(JSON.stringify({ code: "INTERNAL", message: "Supervision request did not return. Query the original run and reuse the exact command key for any receipt replay." }));
         }
       },
@@ -371,8 +395,11 @@ export function registerCrewTools(
       const mode = p.supervision ?? "auto";
       if (mode !== "auto" && mode !== "required" && mode !== "off")
         return err(JSON.stringify({ code: "INVALID_BODY", message: "Invalid supervision mode." }));
+      const cfg = connection(ctx.signal);
+      if (!cfg) return missing();
+      const issuer = cfg.token ? undefined : cfg.issueSupervisorProof;
       const canIssue = issuer && ctx.threadId && ctx.projectId;
-      if (mode === "required" && !canIssue) return forbidden();
+      if (mode === "required" && !canIssue) return forbidden(cfg);
       if (!ctx.threadId)
         return err("No calling thread id is available, so the repo cannot be resolved.");
       const brief = typeof p.brief === "string" ? p.brief.trim() : "";
@@ -389,15 +416,17 @@ export function registerCrewTools(
       if (p.isolation === "shared" || p.isolation === "worktree") body.isolation = p.isolation;
       let proof: string | undefined;
       if (mode !== "off" && canIssue) {
-        try { proof = issuer(ctx); } catch { return forbidden(); }
+        try { proof = issuer(ctx); } catch { return engineIsCurrent(cfg.guard) ? forbidden(cfg) : missing(); }
       }
+      let admitted = false;
       try {
-        const r = await call("/crew/runs/from-thread", {
+        const r = await call(cfg, "/crew/runs/from-thread", {
           method: "POST",
           body,
           actorId: proof === undefined ? "postbox-crew" : supervisorActor(ctx),
           proof,
-        });
+        }, () => { admitted = true; });
+        cfg.guard?.assertCurrent();
         if (r.status >= 400) return err(`Could not start the crew: ${ok(r.data)}`);
         if (r.status !== 201 || !isCrewStartReceipt(r.data, proof !== undefined)) return err(START_RESPONSE_UNCERTAIN);
         const result = r.data;
@@ -407,6 +436,7 @@ export function registerCrewTools(
           : `supervision=unbound (${result?.supervisionReason ?? "trusted_native_origin_unavailable"}).`;
         return `Started crew run ${runId} for this thread's repo. ${supervision} Watch it in the Postbox panel → Crew runs → ${runId}.`;
       } catch {
+        if (!admitted && !engineIsCurrent(cfg.guard)) return missing();
         return err(START_RESPONSE_UNCERTAIN);
       }
     },

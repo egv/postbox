@@ -490,6 +490,19 @@ export class SupervisionService {
     );
   }
 
+  /** An embedded grant cannot bypass an unresolved owned duty for this task. */
+  hasUnsettledContinuation(run: CrewRun, taskId: string): boolean {
+    const { followups } = readState(
+      this.store.listSupervisionRecords(run.tenantId, { runId: run.id }),
+    );
+    return (
+      this.hasActiveHandoff(run) ||
+      [...followups.values()].some(
+        (duty) => duty.taskId === taskId && duty.status === 'needs_owner' && duty.kind !== 'ship',
+      )
+    );
+  }
+
   continuedTask(task: Task): HandoffView | undefined {
     const record = this.store
       .listSupervisionRecords(task.tenantId, { runId: task.crewRunId })

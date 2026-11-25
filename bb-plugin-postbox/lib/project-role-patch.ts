@@ -45,6 +45,8 @@ export function rowToPatch(row: RoleRow, original?: RolePatch): RolePatch | null
   const f = row.fields;
   const g = row.global;
   const pins: RolePatch = {};
+  const model = f.model.trim() || null;
+  const retainModel = original && Object.hasOwn(original, 'model') && model === (original.model ?? null);
   for (const field of ['provider', 'reasoningLevel'] as const) {
     const value = f[field].trim();
     const retainExplicit =
@@ -58,7 +60,7 @@ export function rowToPatch(row: RoleRow, original?: RolePatch): RolePatch | null
     if (f.label.trim() !== '' && f.label.trim() !== row.key) patch.label = f.label.trim();
     if (f.description !== '') patch.description = f.description;
     if (f.prompt !== '') patch.prompt = f.prompt;
-    if (f.model.trim() !== '') patch.model = f.model.trim();
+    if (model !== null || retainModel) patch.model = model;
     if (f.tags.length > 0) patch.tags = f.tags;
     return patch;
   }
@@ -66,8 +68,7 @@ export function rowToPatch(row: RoleRow, original?: RolePatch): RolePatch | null
   if (f.label.trim() !== g.label) patch.label = f.label.trim();
   if (f.description !== g.description) patch.description = f.description;
   if (f.prompt !== g.prompt) patch.prompt = f.prompt;
-  if (f.model.trim() !== (g.model ?? ''))
-    patch.model = f.model.trim() === '' ? null : f.model.trim();
+  if (retainModel || model !== (g.model ?? null)) patch.model = model;
   if (!sameTags(f.tags, g.tags)) patch.tags = f.tags;
   return Object.keys(patch).length > 0 ? patch : null;
 }

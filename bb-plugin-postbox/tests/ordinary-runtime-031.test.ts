@@ -48,6 +48,25 @@ it('rejects another host with identical project/path before any catalog or spawn
   expect(host.harness.inspection.sdk.callsTo('threads.spawn')).toEqual([]);
   expect(host.harness.inspection.sdk.callsTo('providers.list')).toEqual([]);
 });
+it('refuses fresh SDK work after revocation including when the preceding SDK read ignored abort', async () => {
+  const { host, target } = setup();
+  const epoch = new AbortController();
+  const runtime = createOrdinaryConsultationRuntime(host.bb,'engine-host',epoch.signal);
+  let finish!: () => void;
+  host.harness.sdk.stub('environments.get', async () => {
+    await new Promise<void>(resolve => { finish = resolve; });
+    return { id:'e',projectId:'p',hostId:'engine-host',path:target.canonicalRepoPath,status:'ready',lifecycle:{phase:'active'} };
+  });
+  const catalog = runtime.catalog(target,new AbortController().signal);
+  const catalogRejected = expect(catalog).rejects.toThrow();
+  await expect.poll(() => Boolean(finish)).toBe(true);
+  finish(); epoch.abort();
+  await catalogRejected;
+  const spawn = { target,intentId:'intent',seatKey:'a',profile:{provider:'private-fake',model:'stub',reasoningLevel:'low'},prompt:'fixture' };
+  for (const attempt of [runtime.spawn(spawn),runtime.send({ target,intentId:'send',threadId:'advisor',prompt:'fixture' }),runtime.stop('advisor'),runtime.deleteQueued('advisor','old-queue')]) await expect(attempt).rejects.toThrow();
+  for (const call of ['providers.list','threads.spawn','threads.send','threads.stop','threads.queuedMessages.delete'] as const) expect(host.harness.inspection.sdk.callsTo(call)).toHaveLength(0);
+});
+
 it('spawns a fresh visible normal-capability thread into exact environment with pins and no fork', async () => {
   const { host, target, runtime } = setup();
   host.harness.sdk.stub('threads.spawn', async () => makeThreadResponse({ id: 'advisor' }));

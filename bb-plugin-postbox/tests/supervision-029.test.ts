@@ -57,6 +57,8 @@ it('native starter privately invokes the embedded issuer with pinned SDK context
 
 it('CLI forwarded IDs cannot authorize required supervision', async () => {
   await plugin(host.bb);
+  const { startFakeCommittedService } = await import('./committed-service');
+  await startFakeCommittedService(host);
   const result = await host.harness.behavior.runCli(
     [
       'crew',

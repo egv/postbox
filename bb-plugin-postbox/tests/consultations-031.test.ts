@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import plugin from '../server';
+import { startFakeCommittedService } from './committed-service';
 import { buildProjectFileConfig } from '../lib/project-file-config';
 import { makeHarness, type TestHarness } from '../../tests/helpers';
 import { config } from '../../tests/consultations/inputs';
@@ -23,6 +24,7 @@ beforeEach(async () => {
     settings: { engineBaseUrl: address, organizeCrewThreads: false, hideCrewThreads: false },
   });
   await plugin(host.bb);
+  await startFakeCommittedService(host);
 });
 afterEach(async () => {
   await host?.harness.lifecycle.dispose();
@@ -167,6 +169,7 @@ it('native shared bearer is refused before HTTP forwarding', async () => {
   });
   host = tokenHost;
   await plugin(host.bb);
+  await startFakeCommittedService(host);
   const before = fetchSpy.mock.calls.length;
   expect(
     await host.harness.behavior.callAgentTool('postbox_consultation_prepare', body(), {
@@ -329,6 +332,64 @@ for (const matchingGlobalPin of [false, true])
       });
     },
   );
+it('projects global and inherited roles from one read so a racing global change does not become a local pin', async()=>{
+  const roleService=engine.services.crewRoles;
+  const get=roleService.list.bind(roleService);
+  const worker=get('default').find(role=>role.key==='worker')!;
+  roleService.upsert('default',{...worker,model:'private/model-a'});
+  engine.services.projectConfig.write(dir,{maxParallelWorkers:2,consultations:config});
+  let reads=0;
+  const race=vi.spyOn(roleService,'list').mockImplementation(tenant=>{
+    const snapshot=get(tenant);
+    // Simulate a global change immediately after the first lookup returns a snapshot.
+    if (++reads===1) roleService.upsert(tenant,{...worker,model:'private/model-b'});
+    return snapshot;
+  });
+  const result=await host.harness.behavior.callRpc('getProjectConfig',{repoPath:dir,withRoleBaseline:true}) as import('../server').EngineResult<import('../server').ProjectConfigView>;
+  race.mockRestore();
+  expect(result.ok).toBe(true);
+  if (!result.ok) throw new Error(result.error.message);
+  const view=result.data;
+  const effective=view.roles.find(role=>role.key==='worker')!;
+  const baseline=view.globalRoles?.find(role=>role.key==='worker');
+  const patch=rowToPatch({key:'worker',kind:'worker',global:baseline,fields:fieldsOf(effective)},view.config.roles?.worker);
+  const payload=buildProjectFileConfig(view.config,4,patch?{worker:patch}:{});
+  expect(await host.harness.behavior.callRpc('setProjectConfig',{repoPath:dir,config:payload})).toMatchObject({ok:true});
+  expect(engine.services.projectConfig.read(dir)).toEqual({maxParallelWorkers:4,consultations:config});
+  expect(reads).toBe(1);
+  expect(baseline?.model).toBe(effective.model);
+  roleService.upsert('default',{...worker,model:'private/model-c'});
+  const plain=await host.harness.behavior.callRpc('getProjectConfig',{repoPath:dir});
+  expect(plain).toMatchObject({ok:true,data:{roles:expect.arrayContaining([expect.objectContaining({key:'worker',model:'private/model-c'})])}});
+  expect(plain).not.toHaveProperty('data.globalRoles');
+});
+
+it('accepts a verified legacy external editor baseline and rejects a legacy mixed snapshot', async () => {
+  const realFetch=globalThis.fetch;
+  const wire=vi.spyOn(globalThis,'fetch').mockImplementation((input,init)=>{
+    const url=new URL(String(input));
+    url.searchParams.delete('withRoleBaseline'); // older engine ignores the opt-in flag
+    return realFetch(url,init);
+  });
+  const roleService=engine.services.crewRoles;
+  const get=roleService.list.bind(roleService);
+  const worker=get('default').find(role=>role.key==='worker')!;
+  roleService.upsert('default',{...worker,model:'private/legacy',provider:'codex',reasoningLevel:'high'});
+  engine.services.projectConfig.write(dir,{maxParallelWorkers:2,roles:{worker:{provider:'',reasoningLevel:''}},consultations:config});
+  const input={repoPath:dir,withRoleBaseline:true};
+  expect(await host.harness.behavior.callRpc('getProjectConfig',input)).toMatchObject({ok:true,data:{globalRoles:expect.arrayContaining([expect.objectContaining({key:'worker',model:'private/legacy'})])}});
+  expect(wire.mock.calls).toHaveLength(2);
+  const race=vi.spyOn(roleService,'list').mockImplementationOnce(tenant=>{
+    const snapshot=get(tenant);
+    roleService.upsert(tenant,{...worker,model:'private/updated'});
+    return snapshot;
+  });
+  expect(await host.harness.behavior.callRpc('getProjectConfig',input)).toMatchObject({ok:false,error:{code:'engineError',message:expect.stringContaining('consistent project role baseline')}});
+  race.mockRestore();
+  expect(await host.harness.behavior.callRpc('getProjectConfig',input)).toMatchObject({ok:true,data:{globalRoles:expect.arrayContaining([expect.objectContaining({key:'worker',model:'private/updated'})])}});
+  expect(engine.services.projectConfig.read(dir).maxParallelWorkers).toBe(2);
+});
+
 for (const globallyPinned of [true, false])
   it(
     'cap-only panel/RPC retains explicit pin clears and rejects later global inheritance ' +

@@ -1,0 +1,256 @@
+{
+  "schema": 1,
+  "proposal": "032-advisor-rollout",
+  "revision": "R9",
+  "status": "G1_PENDING",
+  "scope": "narrow release design only",
+  "evidenceRoot": "/home/egv/.bb-handoffs/postbox-rollout-20261124-2464a7fa/evidence/hetzner/g1-r9",
+  "base": {
+    "workspace": "/private/tmp/postbox-installed-release-032",
+    "branch": "release/2026-11-advisor",
+    "commit": "56072d76c7f9a6a58c7d0c0567c5c240ae8e6e44",
+    "parent": "314a1bd885bf7ed519e924ee231e9305b5cf0963",
+    "tree": "be4ce7e314548fc86c27e073534efa96d394dca5",
+    "sourceDigest": "c27e598c1db1f2a7578bd079894d0901e66f21c6927901e5738cfb6a715070bb",
+    "files": 394,
+    "rawGitBlobByteMismatches": 0,
+    "workingTreeModeMismatches": 0,
+    "sourceInventory": {
+      "path": "narrow-design-r6/source-inventory.json",
+      "bytes": 101444,
+      "sha256": "5fe325a47f8573e3c2d600e3ebd95ad8a21b759488078d5c622ba88a996470f6"
+    },
+    "priorSourceManifest": {
+      "path": "/Users/egv/.bb/thread-storage/thr_tn5h2tnnu3/031-ordinary/source-r6.json",
+      "bytes": 67986,
+      "sha256": "365197d9ac3ddb58fa919e21eac5ed6a2225021001501ab6abf76d4a59bee746"
+    },
+    "priorTests": {
+      "passed": 715,
+      "files": 88
+    },
+    "publishedPullRequest": 18
+  },
+  "inputs": {
+    "rootScopeDecision": {
+      "path": "release-scope-decision.json",
+      "bytes": 801,
+      "sha256": "11c385412f82908d375c435548855d6c18446b338b48fecb8a03103d4d87480a"
+    },
+    "scopeAssessment": {
+      "path": "scope-assessment/assessment.md",
+      "bytes": 15477,
+      "sha256": "22a1354c843ca02c1b0d3f3a3459447f09db5a105e5279d98b03c31e33f173c9"
+    },
+    "scopeAssessmentReceipt": {
+      "path": "scope-assessment/receipt.json",
+      "bytes": 29718,
+      "sha256": "2ccb940f9372a88c1bd0a20c34e006e8059f462ef3c2031eff47011d131e4309"
+    },
+    "final031RootIdentity": {
+      "path": "031-ordinary-identity-verification.json",
+      "bytes": 890,
+      "sha256": "be497c4b219427a60a292e6d87e3f5747480fc32391f76f92f01b90d19ae1e69"
+    },
+    "final031Publication": {
+      "path": "pr031-ordinary-published.json",
+      "bytes": 2748,
+      "sha256": "e753a800d4fce1cad9e6fa24d2b7eb550a1e6899313c7ddd41992a5b0bc0f12a"
+    },
+    "final031G1": {
+      "path": "/Users/egv/.bb/thread-storage/thr_p74vupze9u/031-openai-ordinary-design-r5.md",
+      "bytes": 4526,
+      "sha256": "2dc95865e24b4a62e76ec7bb4c18f6a8a65bd14e1b880cc9d5b7fdca23d5b793"
+    },
+    "final031G5": {
+      "path": "/Users/egv/.bb/thread-storage/thr_hi4gcdifn5/031-openai-ordinary-source-r6.md",
+      "bytes": 4902,
+      "sha256": "86ac1525ddd304792a47493e9ea4d96572efa0835790672f9c3817c9295572dd"
+    },
+    "final031Gates": {
+      "path": "/Users/egv/.bb/thread-storage/thr_tn5h2tnnu3/031-ordinary/gates-r6.json",
+      "bytes": 12076,
+      "sha256": "e54e7f1767fbd2ad723f0d3bb1508c17ec038304060c8b4adf3ec50dfba2e4c7"
+    },
+    "installedCaptureManifest": {
+      "path": "installed-source-manifest.json",
+      "bytes": 2338,
+      "sha256": "94a32e99fff6a04f96eae712752dbde3788690f175d940e2b5f2c1c7e0bb3e01"
+    },
+    "installedCaptureRoot": "installed-source",
+    "installedCaptures": [
+      {
+        "path": "bb-plugin-postbox/server.ts",
+        "bytes": 19548,
+        "sha256": "ec47b0cd0fa60ef178280f83603742a70dda6c70148e761b766e2477cac7d4d9"
+      },
+      {
+        "path": "bb-plugin-postbox/app.tsx",
+        "bytes": 51612,
+        "sha256": "71ec04f9b3d4af4ddfb2d0fa2f72e3dde0dcb20a51006bdcf4506274a39d65db"
+      },
+      {
+        "path": "bb-plugin-postbox/lib/worker-decision.ts",
+        "bytes": 860,
+        "sha256": "e031cfa9bc765f7e6db5f5ad4f08e1b3f74aa742dde914aff05cc4395bc3e1d2"
+      },
+      {
+        "path": "bb-plugin-postbox/lib/review-reopen.ts",
+        "bytes": 896,
+        "sha256": "f27d1a7bfc3f8e2ef23cc1896d91e164c29e456a6bb0b0bf5866257a6f6fae69"
+      },
+      {
+        "path": "bb-plugin-postbox/lib/crew-list.ts",
+        "bytes": 904,
+        "sha256": "dff0d82af6a991ddef9581a68bb0f63e76a6f83718eb1570c2ed6e9d8b05c5ca"
+      },
+      {
+        "path": "src/embed.ts",
+        "bytes": 3538,
+        "sha256": "6ddfa12c473f9f8c09294768d7ad0be76a19a488b0759d0c7efd52cc12746160"
+      },
+      {
+        "path": "src/domain/types.ts",
+        "bytes": 9643,
+        "sha256": "1960fee969380b341f56092456592d867da7df02ba4f91e1fe0f7bd9a17ed50e"
+      },
+      {
+        "path": "src/services/crew.ts",
+        "bytes": 41997,
+        "sha256": "8c79b07c837c6b03e43580615f3942563d544d10ad5f8f89dfae43d217b86da5"
+      },
+      {
+        "path": "src/services/reopen-reviewed.ts",
+        "bytes": 4570,
+        "sha256": "8eec084ae9be9628ac626908556397e144e7ae861d7692e9f9bfd7ebd433773e"
+      },
+      {
+        "path": "src/store/sqlite/sqlite-store.ts",
+        "bytes": 33630,
+        "sha256": "390cf8a3946b3c28ef4911d8c84c7eb7e4e1ef9f012092920f209ee3ad340851"
+      },
+      {
+        "path": "tests/integration/reopen-reviewed.test.ts",
+        "bytes": 10427,
+        "sha256": "b091c20b8dc6469daf3b1bd77ee427f7786e29bb674ea106a8f50cdef3d897ee"
+      },
+      {
+        "path": "tests/unit/reopen-approval.test.ts",
+        "bytes": 981,
+        "sha256": "663b9663c9d1a236260324a5cf0d785e66aa740f87062cdeddb49f223dd00c9c"
+      },
+      {
+        "path": "tests/unit/embedded-member-limit.test.ts",
+        "bytes": 1134,
+        "sha256": "62eab7ce6b7981dad5c1b05a3f36c719ee8f4be5324db96b79c8663b69c67bfd"
+      },
+      {
+        "path": "tests/unit/crew-list.test.ts",
+        "bytes": 1259,
+        "sha256": "a1bf9485a19275ecdccd473518d2a81faac187dd9655789a9879d796e2644e0f"
+      },
+      {
+        "path": "tests/integration/crew.elastic.test.ts",
+        "bytes": 8799,
+        "sha256": "5eea53a3436107e57adcbd771ca8910e82bad55a5f3724b79419e0c5018bf5bc"
+      }
+    ],
+    "publicSdkDeclaration": {
+      "path": "/private/tmp/postbox-029-final-independent.viAEtx/node_modules/@get-bb/plugin-sdk/bundled-types/bb-plugin-sdk.d.ts",
+      "bytes": 1191243,
+      "sha256": "3f4e6ebc0a33beb1a1f573abb6d2af322f921c34a23a092aeaf06c7098ac52dc"
+    },
+    "rootOperationalReceipts": [
+      {
+        "path": "backup-receipt-host_bqjiirzvck.json",
+        "bytes": 3844,
+        "sha256": "d99d0310692d27b09ba9392e24515357e88584cdb914d3836fa8f16748cb8d25"
+      },
+      {
+        "path": "backup-receipt-host_ajja5ehcxs.json",
+        "bytes": 3558,
+        "sha256": "bc51679e20cdf1b4ac0cbd2d4d8044010f627f4bdde2300a8fa0442b58037594"
+      },
+      {
+        "path": "host-anchor.log",
+        "bytes": 344,
+        "sha256": "f220aaaddf4c3b89d62c9ba695bff96aef118bbca53703b39ccb5c86a0490649"
+      },
+      {
+        "path": "linux-build-inputs.log",
+        "bytes": 2284,
+        "sha256": "139608770c0a131517495b6d9dc6b73d190175c1b7b8852ac57673222a83d12c"
+      },
+      {
+        "path": "linux-native-inputs.log",
+        "bytes": 2386,
+        "sha256": "c334c32b7a60a7b9f4dac0f7386428f898eb853acaa06e3ce62ee107072cfd4e"
+      }
+    ]
+  },
+  "qualificationPins": {
+    "sourceAndHarnessSdk": "0.6.132",
+    "recordedBuildCli": "0.6.157",
+    "targetBb": "0.50.1",
+    "candidateVersion": "0.2.0",
+    "centralServer": "host_bqjiirzvck",
+    "macClient": "host_ajja5ehcxs",
+    "installedEffectiveMemberLimit": 32
+  },
+  "separate030": {
+    "commit": "8a9f41294ae15a6f91e05c0b119464b88f5d7852",
+    "pullRequest": 17,
+    "G8": "OPEN",
+    "runtimeAdoption": false
+  },
+  "deferredDesign": {
+    "revisions": "R1\u2013R5",
+    "checkout": "/private/tmp/postbox-release-032",
+    "accepted": false,
+    "implemented": false
+  },
+  "files": [
+    {
+      "path": "specs/032-advisor-rollout/acceptance-matrix.md",
+      "bytes": 8866,
+      "sha256": "cdd3ea014c3708bdc1dd8a66dec521ad1c8b37c29d8671dced93f8fd123157e5"
+    },
+    {
+      "path": "specs/032-advisor-rollout/authority.md",
+      "bytes": 3381,
+      "sha256": "65149e462afc5fb1a74539288526386768644522bd62f1f6a4e4cc1228b56942"
+    },
+    {
+      "path": "specs/032-advisor-rollout/contracts.md",
+      "bytes": 19883,
+      "sha256": "de50104cc5cacca418520a5db4084ed66950685eddde7f5a3b55385b8ec81907"
+    },
+    {
+      "path": "specs/032-advisor-rollout/plan.md",
+      "bytes": 3961,
+      "sha256": "add4d87cac0f6ce290f8287be0b0119a3ee500b754d9f15d7dc846392cd9001b"
+    },
+    {
+      "path": "specs/032-advisor-rollout/runbook.md",
+      "bytes": 8727,
+      "sha256": "6fc69f2c900d77eb06bce59188d1099449dc5ff1aa81d1d6564c26d99263b207"
+    },
+    {
+      "path": "specs/032-advisor-rollout/spec.md",
+      "bytes": 3877,
+      "sha256": "6ae5c1025121d0ea0b468d06e908fdba6b42b576c0c13b0d32ebadb7948abe27"
+    },
+    {
+      "path": "specs/032-advisor-rollout/tasks.md",
+      "bytes": 2187,
+      "sha256": "350b263f666a1fa376ec6ed63c616d53b03a359a402421be1e1c66115445a70c"
+    }
+  ],
+  "manifestBinding": "SHA-256 of this manifest captured in the new Hetzner G1 input-verification.json",
+  "supersedes": {
+    "revision": "R8",
+    "manifestSha256": "772123642b06af86ee0b9fb53c27f0b973a8ee6c8834603c65385599f2894506",
+    "independentVerdict": "NEEDS_WORK",
+    "reviewSha256": "a5fbbc6d2e7ba2f6efbd85301ae51290aceb383c2ca7efce94fe175c3bfee297"
+  }
+}

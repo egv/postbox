@@ -268,6 +268,7 @@ function settled(snapshot: OrdinarySnapshot) {
 
 export class OrdinaryConsultations {
   private closed = false;
+  private disposed = false;
   private readonly controller = randomUUID();
   private readonly progresses = new Map<string, Promise<OrdinaryExecution>>();
   constructor(
@@ -329,9 +330,13 @@ export class OrdinaryConsultations {
   private expired(record: OrdinaryRecord) {
     return this.clock.now().getTime() >= Date.parse(record.view.deadlineAt);
   }
-  dispose() {
-    if (this.closed) return;
+  revokeAdmission(): void {
     this.closed = true;
+  }
+  dispose() {
+    this.revokeAdmission();
+    if (this.disposed) return;
+    this.disposed = true;
     this.store.transaction(() => {
       for (const record of this.store.activeOrdinary()) {
         if (record.controller !== this.controller || !this.live(record)) continue;
@@ -385,9 +390,9 @@ export class OrdinaryConsultations {
     );
     const { roster, diagnostics, dispatchProfiles } = choose(prep.view, catalog, named);
     await this.verify(id, target, prep.view.request.repoPath);
+    this.open(); // A detached handler can return after the owning SQLite handle closes.
     let admitted = false;
     const record = this.store.transaction(() => {
-      this.open();
       const prior = existing();
       if (prior) return prior;
       const prepared = this.store.getConsultation(owner.tenantId, owner.actorId, id);

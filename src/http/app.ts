@@ -18,11 +18,14 @@ declare module 'fastify' {
   }
 }
 
-export function buildApp(services: Services): FastifyInstance {
+export function buildApp(
+  services: Services,
+  options: { forceCloseConnections?: true } = {},
+): FastifyInstance {
   // Fastify's own request logging is disabled; lifecycle logging is done
   // explicitly via the structured `logger` (Principle V), keeping the instance
   // type free of a specialized logger provider.
-  const app = Fastify({ logger: false });
+  const app = Fastify({ logger: false, ...options });
 
   app.decorateRequest('correlationId', '');
   app.addHook('onRequest', (request, _reply, done) => {

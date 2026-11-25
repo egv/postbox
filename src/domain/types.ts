@@ -246,7 +246,8 @@ export interface CrewChangeRecord {
     | 'retry'
     | 'review_recovery'
     | 'review_recovery_resolution'
-    | 'review_recovery_dispatch';
+    | 'review_recovery_dispatch'
+    | 'embedded_capacity';
   key: string;
   payload: Record<string, unknown>;
   result: Record<string, unknown>;
@@ -286,6 +287,7 @@ export type CrewActivityKind =
   | 'task_claimed'
   | 'task_completed'
   | 'task_failed'
+  | 'task_reopened'
   | 'review'
   | 'guidance'
   | 'run_paused'

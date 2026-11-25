@@ -11,11 +11,15 @@ import type {
 export function createOrdinaryConsultationRuntime(
   bb: BbPluginApi,
   hostId: string,
+  epoch?: AbortSignal,
 ): OrdinaryConsultationRuntime {
   const reads = consultationSdkReads(bb);
+  const bindSignal = (signal: AbortSignal) => epoch ? AbortSignal.any([signal, epoch]) : signal;
   const optionalWindow = (deadlineAtMs: number) =>
     Math.max(0, Math.min(250, deadlineAtMs - performance.now() - 100));
   const verifyTarget = async (target: OrdinaryTarget, signal: AbortSignal) => {
+    signal = bindSignal(signal);
+    signal.throwIfAborted();
     const environment = await reads.read(signal, (signal) =>
       bb.sdk.environments.get({ environmentId: target.environmentId, signal }),
     );
@@ -43,6 +47,7 @@ export function createOrdinaryConsultationRuntime(
       signal,
       options: { includeDefaults?: boolean; deadlineAtMs?: number } = {},
     ) {
+      signal = bindSignal(signal);
       const deadlineAtMs = options.deadlineAtMs ?? performance.now() + 5000;
       await verifyTarget(target, signal);
       const providers = await reads
@@ -101,6 +106,7 @@ export function createOrdinaryConsultationRuntime(
       };
     },
     async spawn({ target, intentId, seatKey, profile, prompt }) {
+      epoch?.throwIfAborted();
       const thread = await bb.sdk.threads.spawn({
         projectId: target.projectId,
         environment: { type: 'reuse', environmentId: target.environmentId },
@@ -116,6 +122,7 @@ export function createOrdinaryConsultationRuntime(
       return { threadId: thread.id };
     },
     async send({ threadId, prompt }) {
+      epoch?.throwIfAborted();
       const result = await bb.sdk.threads.send({
         threadId,
         mode: 'queue-if-active',
@@ -130,6 +137,8 @@ export function createOrdinaryConsultationRuntime(
       signal,
       options: { includeSettings?: boolean; deadlineAtMs?: number } = {},
     ): Promise<OrdinarySnapshot> {
+      signal = bindSignal(signal);
+      signal.throwIfAborted();
       const deadlineAtMs = options.deadlineAtMs ?? performance.now() + 5000;
       const thread = await reads.read(signal, (signal) => bb.sdk.threads.get({ threadId, signal }));
       const settings =
@@ -161,13 +170,17 @@ export function createOrdinaryConsultationRuntime(
       };
     },
     async output(threadId, signal) {
+      signal = bindSignal(signal);
+      signal.throwIfAborted();
       return (await reads.read(signal, (signal) => bb.sdk.threads.output({ threadId, signal })))
         .output;
     },
     async deleteQueued(threadId, queuedMessageId) {
+      epoch?.throwIfAborted();
       await bb.sdk.threads.queuedMessages.delete({ threadId, queuedMessageId });
     },
     async stop(threadId) {
+      epoch?.throwIfAborted();
       await bb.sdk.threads.stop({ threadId });
     },
   };

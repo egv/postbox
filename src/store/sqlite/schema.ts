@@ -82,7 +82,8 @@ CREATE TABLE IF NOT EXISTS crew_change_record (
   payload TEXT NOT NULL, result TEXT NOT NULL,
   PRIMARY KEY (tenant_id, run_id, kind, key)
 );
-CREATE TRIGGER IF NOT EXISTS crew_record_revision_insert AFTER INSERT ON crew_change_record BEGIN
+CREATE TRIGGER IF NOT EXISTS crew_record_revision_insert AFTER INSERT ON crew_change_record
+WHEN NEW.kind <> 'embedded_capacity' BEGIN
   INSERT INTO crew_revision (tenant_id, run_id, revision) VALUES (NEW.tenant_id, NEW.run_id, 1)
   ON CONFLICT(tenant_id, run_id) DO UPDATE SET revision = revision + 1;
 END;
@@ -97,7 +98,8 @@ CREATE TABLE IF NOT EXISTS task (
   description TEXT NOT NULL, depends_on TEXT NOT NULL DEFAULT '[]',
   role TEXT,
   state TEXT NOT NULL CHECK (state IN ('blocked','ready','claimed','in_progress','completed','failed','needs_human')),
-  claimed_by TEXT, attempt INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  claimed_by TEXT, attempt INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  worker_failure_proof TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_task_run ON task(crew_run_id, state);
 
@@ -136,7 +138,8 @@ CREATE TRIGGER IF NOT EXISTS task_revision_insert AFTER INSERT ON task BEGIN
   INSERT INTO crew_revision (tenant_id, run_id, revision) VALUES (NEW.tenant_id, NEW.crew_run_id, 1)
   ON CONFLICT(tenant_id, run_id) DO UPDATE SET revision = revision + 1;
 END;
-CREATE TRIGGER IF NOT EXISTS task_revision_update AFTER UPDATE ON task BEGIN
+CREATE TRIGGER IF NOT EXISTS task_revision_update
+AFTER UPDATE OF description, depends_on, role, state, claimed_by, attempt, updated_at ON task BEGIN
   INSERT INTO crew_revision (tenant_id, run_id, revision) VALUES (NEW.tenant_id, NEW.crew_run_id, 1)
   ON CONFLICT(tenant_id, run_id) DO UPDATE SET revision = revision + 1;
 END;

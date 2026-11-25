@@ -120,6 +120,7 @@ export interface Store {
   listCrewRuns(tenantId: string): CrewRun[];
   /** Internal maintenance only; never expose cross-tenant results to a caller. */
   listExecutingCrewRuns(): CrewRun[];
+  listCapacityCandidates(afterRunId: string, limit: number): CrewRun[];
 
   // Crew members (member id === its actor id)
   insertCrewMember(member: CrewMember): void;
@@ -165,6 +166,9 @@ export interface Store {
   // Tasks
   insertTask(task: Task): void;
   getTask(tenantId: string, id: string): Task | undefined;
+  /** null = untouched legacy; empty = invalidated; otherwise exact event ID. */
+  getTaskFailureProof(tenantId: string, id: string): string | null;
+  setTaskFailureProof(tenantId: string, id: string, eventId: string): void;
   listTasks(crewRunId: string): Task[];
   updateTask(task: Task): void;
   /**

@@ -82,7 +82,6 @@ export class BbCliSpawner implements Spawner {
   }
 
   private launch(request: SpawnRequest): Promise<SpawnResult> {
-    const goal = buildRolePrompt(request);
     const repoPath = canonicalizeRepoPath(
       request.workingContext.repoPath,
       this.repoRoots,
@@ -92,15 +91,23 @@ export class BbCliSpawner implements Spawner {
     // a fresh git worktree environment off the base branch (research D9).
     // baseBranch/model are caller-influenced, so validate them as safe,
     // non-flag tokens before they reach the argv (no CLI option injection).
-    const envArgs =
-      request.workingContext.isolation === 'worktree'
-        ? [
-            '--new-environment',
-            'worktree',
-            '--base-branch',
-            safeRef(request.workingContext.baseBranch ?? 'main', 'baseBranch'),
-          ]
-        : ['--environment', repoPath];
+    const managedWorktree = request.workingContext.isolation === 'worktree';
+    const envArgs = managedWorktree
+      ? [
+          '--new-environment',
+          'worktree',
+          '--base-branch',
+          safeRef(request.workingContext.baseBranch ?? 'main', 'baseBranch'),
+        ]
+      : ['--environment', repoPath];
+    // BB starts managed sessions in their own checkout, not in the CLI cwd.
+    const goal = buildRoleBrief({
+      prompt: request.promptTemplate,
+      crewRunId: request.crewRunId,
+      workingContextPath: managedWorktree ? '.' : repoPath,
+      brief: request.brief,
+      roleRoster: request.roleRoster,
+    });
     // A per-role provider lets one crew mix providers (e.g. coordinator on
     // claude-code, workers on codex). Without it bb resolves the project's
     // remembered provider, so a cross-provider model would land on the wrong one.
@@ -286,16 +293,6 @@ export function safeModel(value: string, field: string): string {
     throw new PostboxError('INVALID_BODY', `invalid ${field}`);
   }
   return value;
-}
-
-function buildRolePrompt(request: SpawnRequest): string {
-  return buildRoleBrief({
-    prompt: request.promptTemplate,
-    crewRunId: request.crewRunId,
-    workingContextPath: request.workingContext.repoPath,
-    brief: request.brief,
-    roleRoster: request.roleRoster,
-  });
 }
 
 /** Records spawn requests and never launches a process (tests drive the agents). */

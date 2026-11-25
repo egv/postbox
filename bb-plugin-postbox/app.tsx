@@ -1,5 +1,6 @@
 import { fieldsOf, rowToPatch, type RoleFields, type RoleRow } from './lib/project-role-patch';
-import { buildProjectFileConfig } from './lib/project-file-config';
+import { groupRuns } from './lib/crew-list';
+import { buildProjectFileConfig, projectEditorFingerprint } from './lib/project-file-config';
 import { openCrewMember } from "./member-navigation";
 import { createIdentityRegistry } from "./member-model";
 import { readMemberRuntime, type RuntimeObservation } from "./member-runtime";
@@ -146,19 +147,6 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
-const WORKING_STATES = new Set(["planning", "executing", "reviewing", "paused"]);
-
-/** Split runs into Working / Finished groups, newest-first within each (FR-003). */
-function groupRuns(runs: RunSummary[]): Array<{ title: string; runs: RunSummary[] }> {
-  const byNewest = (a: RunSummary, b: RunSummary) => b.createdAt.localeCompare(a.createdAt);
-  const working = runs.filter((r) => WORKING_STATES.has(r.state)).sort(byNewest);
-  const finished = runs.filter((r) => !WORKING_STATES.has(r.state)).sort(byNewest);
-  return [
-    { title: "Working", runs: working },
-    { title: "Finished", runs: finished },
-  ].filter((group) => group.runs.length > 0);
-}
-
 function RunRow({ run, onOpen }: { run: RunSummary; onOpen: (id: string) => void }) {
   return (
     <li>
@@ -179,13 +167,21 @@ function RunRow({ run, onOpen }: { run: RunSummary; onOpen: (id: string) => void
 
 function RunList({ rpc, onOpen }: { rpc: Rpc; onOpen: (id: string) => void }) {
   const { data, status } = usePoll<RunSummary[]>(() => rpc.call("listRuns", null), []);
+  const [showHistory, setShowHistory] = useState(false);
   if (status !== "ok" && !data)
     return status === "loading" ? <Empty>Loading crew runs…</Empty> : <StatusNote status={status} />;
   if (status !== "ok" && data) return <StatusNote status={status} />;
   if (!data || data.length === 0) return <Empty>No crew runs yet.</Empty>;
+  const groups = groupRuns(data, showHistory);
+  const paused = data.filter(run => run.state === "paused").length;
+  const finished = data.filter(run => TERMINAL.has(run.state)).length;
   return (
     <div className="space-y-4">
-      {groupRuns(data).map((group) => (
+      {paused + finished > 0 && <Button variant="outline" size="sm" aria-pressed={showHistory} onClick={() => setShowHistory(value => !value)}>
+        {showHistory ? "Hide paused and finished" : `Show paused (${paused}) and finished (${finished})`}
+      </Button>}
+      {groups.length === 0 && <Empty>No active crews.{paused > 0 ? ` ${paused} paused crews may need attention.` : ""}</Empty>}
+      {groups.map((group) => (
         <Section key={group.title} title={group.title}>
           <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
             {group.runs.map((run) => (
@@ -1170,7 +1166,7 @@ function AddProjectRole({ onAdd }: { onAdd: (key: string, kind: RoleKind) => str
  * uncommitted change the operator commits). Only fields that differ from the
  * global role are written, so the file stays a minimal patch.
  */
-function ProjectConfigEditor({ rpc, repoPath }: { rpc: Rpc; repoPath: string }) {
+export function ProjectConfigEditor({ rpc, repoPath }: { rpc: Rpc; repoPath: string }) {
   const [view, setView] = useState<ProjectConfigView | null>(null);
   const [status, setStatus] = useState<PollStatus>("loading");
   const [maxWorkers, setMaxWorkers] = useState("");
@@ -1179,56 +1175,74 @@ function ProjectConfigEditor({ rpc, repoPath }: { rpc: Rpc; repoPath: string }) 
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [nonce, setNonce] = useState(0);
+  const [baselineChanged, setBaselineChanged] = useState(false);
+  const baseline = useRef<{ rpc: Rpc; repoPath: string; nonce: number; fingerprint: string } | null>(null);
+  const draftEdited = useRef(false);
 
   useEffect(() => {
     let stop = false;
     setStatus("loading");
     setSaved(false);
+    setBaselineChanged(false);
     void (async () => {
-      const [cfgRes, globalRes] = (await Promise.all([
-        rpc.call("getProjectConfig", { repoPath }),
-        rpc.call("listRoles", null),
-      ])) as [EngineResult<ProjectConfigView>, EngineResult<{ roles: RoleDef[] }>];
-      if (stop) return;
-      if (!cfgRes.ok) {
-        setStatus(
-          cfgRes.error.code === "unreachable"
-            ? "unreachable"
-            : cfgRes.error.code === "unauthorized"
-              ? "unauthorized"
-              : "error",
-        );
-        setError(cfgRes.error.message);
-        return;
+      try {
+        const result = (await rpc.call("getProjectConfig", { repoPath, withRoleBaseline: true })) as EngineResult<ProjectConfigView>;
+        if (stop) return;
+        if (!result.ok) {
+          setStatus(result.error.code === "unreachable" ? "unreachable" : result.error.code === "unauthorized" ? "unauthorized" : "error");
+          setError(result.error.message);
+          return;
+        }
+        const next = result.data;
+        if (!Array.isArray(next.globalRoles)) throw new Error("Global role settings are unavailable.");
+        const fingerprint = projectEditorFingerprint(next);
+        if (draftEdited.current && baseline.current?.fingerprint !== fingerprint) {
+          setBaselineChanged(true);
+          throw new Error("Settings changed since this draft was opened. Reload to review the current file before saving.");
+        }
+        if (!draftEdited.current) {
+          const globalByKey = new Map(next.globalRoles.map((role) => [role.key, role]));
+          setView(next);
+          setMaxWorkers(next.config.maxParallelWorkers === undefined ? "" : String(next.config.maxParallelWorkers));
+          setRows(next.roles.map((role) => ({
+            key: role.key, kind: role.kind, global: globalByKey.get(role.key), fields: fieldsOf(role),
+          })));
+        }
+        baseline.current = { rpc, repoPath, nonce, fingerprint };
+        setStatus("ok");
+        setError(null);
+      } catch (cause) {
+        if (!stop) {
+          setStatus("error");
+          setError(cause instanceof Error ? cause.message : String(cause));
+        }
       }
-      const globalByKey = new Map((globalRes.ok ? globalRes.data.roles : []).map((r) => [r.key, r]));
-      setView(cfgRes.data);
-      setMaxWorkers(
-        cfgRes.data.config.maxParallelWorkers === undefined ? "" : String(cfgRes.data.config.maxParallelWorkers),
-      );
-      setRows(
-        cfgRes.data.roles.map((role) => ({
-          key: role.key,
-          kind: role.kind,
-          global: globalByKey.get(role.key),
-          fields: fieldsOf(role),
-        })),
-      );
-      setStatus("ok");
-      setError(null);
     })();
     return () => {
       stop = true;
     };
   }, [rpc, repoPath, nonce]);
 
-  const updateRow = (key: string, fields: RoleFields) =>
+  const canSave = () => {
+    const loaded = baseline.current;
+    return status === "ok" && !busy && view !== null && loaded?.rpc === rpc && loaded.repoPath === repoPath && loaded.nonce === nonce;
+  };
+  const retrySettings = () => {
+    setStatus("loading");
+    setNonce((n) => n + 1);
+  };
+  const updateRow = (key: string, fields: RoleFields) => {
+    draftEdited.current = true;
     setRows((rs) => rs.map((r) => (r.key === key ? { ...r, fields } : r)));
-
-  const removeRow = (key: string) => setRows((rs) => rs.filter((r) => r.key !== key));
+  };
+  const removeRow = (key: string) => {
+    draftEdited.current = true;
+    setRows((rs) => rs.filter((r) => r.key !== key));
+  };
 
   const addRow = (key: string, kind: RoleKind): string | null => {
     if (rows.some((r) => r.key === key)) return `a role named "${key}" already exists`;
+    draftEdited.current = true;
     setRows((rs) => [
       ...rs,
       {
@@ -1242,6 +1256,7 @@ function ProjectConfigEditor({ rpc, repoPath }: { rpc: Rpc; repoPath: string }) 
   };
 
   const save = async () => {
+    if (!canSave() || !view) return;
     const trimmed = maxWorkers.trim();
     const max = trimmed === "" ? undefined : Number.parseInt(trimmed, 10);
     if (max !== undefined && (!Number.isInteger(max) || max < 1)) {
@@ -1250,10 +1265,10 @@ function ProjectConfigEditor({ rpc, repoPath }: { rpc: Rpc; repoPath: string }) 
     }
     const roles: Record<string, RolePatch> = {};
     for (const row of rows) {
-      const patch = rowToPatch(row, view?.config.roles?.[row.key]);
+      const patch = rowToPatch(row, view.config.roles?.[row.key]);
       if (patch) roles[row.key] = patch;
     }
-    const config = buildProjectFileConfig(view?.config ?? {}, max, roles);
+    const config = buildProjectFileConfig({}, max, roles);
     setBusy(true);
     setError(null);
     setSaved(false);
@@ -1263,9 +1278,11 @@ function ProjectConfigEditor({ rpc, repoPath }: { rpc: Rpc; repoPath: string }) 
         config,
       })) as EngineResult<unknown>;
       if (res.ok) {
+        draftEdited.current = false;
         setSaved(true);
-        setNonce((n) => n + 1);
+        retrySettings();
       } else {
+        if (res.error.code === "engineNotReady" || res.error.code === "engineResponseUncertain") setStatus("error");
         setError(res.error.message);
       }
     } catch (cause) {
@@ -1275,11 +1292,16 @@ function ProjectConfigEditor({ rpc, repoPath }: { rpc: Rpc; repoPath: string }) 
     }
   };
 
-  if (status !== "ok" && !view) {
-    return status === "loading" ? (
-      <Empty>Loading project config…</Empty>
-    ) : (
-      <StatusNote status={status} />
+  const retryButton = status !== "ok" && status !== "loading" && (
+    <Button type="button" size="sm" variant="outline" onClick={retrySettings}>Retry settings</Button>
+  );
+  if (!view) {
+    return status === "loading" ? <Empty>Loading project config…</Empty> : (
+      <>
+        <StatusNote status={status} />
+        {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
+        {retryButton}
+      </>
     );
   }
   return (
@@ -1291,11 +1313,15 @@ function ProjectConfigEditor({ rpc, repoPath }: { rpc: Rpc; repoPath: string }) 
         </p>
         {view ? <p className="break-all font-mono">{view.configPath}</p> : null}
       </div>
+      <fieldset disabled={!canSave()} className="m-0 min-w-0 space-y-3 border-0 p-0">
       <div className="space-y-2 rounded-lg border border-border bg-card p-4">
         <Field label="Max parallel workers (blank = global default)">
           <Input
             value={maxWorkers}
-            onChange={(e) => setMaxWorkers(e.target.value)}
+            onChange={(e) => {
+              draftEdited.current = true;
+              setMaxWorkers(e.target.value);
+            }}
             inputMode="numeric"
             placeholder="Global default"
             className="h-9"
@@ -1311,15 +1337,23 @@ function ProjectConfigEditor({ rpc, repoPath }: { rpc: Rpc; repoPath: string }) 
         />
       ))}
       <AddProjectRole onAdd={addRow} />
+      </fieldset>
       {error ? (
         <p role="alert" className="text-sm text-destructive">
           {error}
         </p>
       ) : null}
       <div className="flex items-center gap-2">
-        <Button type="button" size="sm" disabled={busy} onClick={() => void save()}>
+        <Button type="button" size="sm" disabled={!canSave()} onClick={() => void save()}>
           Save file
         </Button>
+        {retryButton}
+        {baselineChanged && status !== "loading" ? (
+          <Button type="button" size="sm" variant="outline" onClick={() => {
+            draftEdited.current = false;
+            retrySettings();
+          }}>Discard draft and reload</Button>
+        ) : null}
         {saved ? <span className="text-xs text-green-600">Saved</span> : null}
       </div>
     </>
@@ -1399,7 +1433,6 @@ function PostboxPage() {
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto">
               <CleanupAction
-                cleanup={() => rpc.call("cleanupFinishedCrewThreads", null)}
                 preview={() => rpc.call("previewFinishedCrewThreads", null)}
                 audit={() => rpc.call("auditCrewThreadCoverage", null)}
               />

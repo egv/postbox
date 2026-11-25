@@ -6,16 +6,23 @@ import type { Services } from './container';
 import { configForSerialization, mergeCrewConfig } from './project-config';
 
 /** Shared HTTP/MCP projection, retaining the established role/config semantics. */
-export function projectConfigView(services: Services, tenantId: string, repoPath: string) {
+export function projectConfigView(
+  services: Services,
+  tenantId: string,
+  repoPath: string,
+  withRoleBaseline = false,
+) {
   const configPath = services.projectConfig.configPath(repoPath);
   const file = services.projectConfig.read(repoPath);
-  const merged = mergeCrewConfig(services.crewRoles.list(tenantId), file);
+  const globalRoles = services.crewRoles.list(tenantId);
+  const merged = mergeCrewConfig(globalRoles, file);
   return {
     repoPath: dirname(dirname(configPath)),
     configPath,
     config: configForSerialization(file),
     roles: merged.roles,
     maxParallelWorkers: merged.maxParallelWorkers,
+    ...(withRoleBaseline ? { globalRoles } : {}),
   };
 }
 export function updateProjectConfig(

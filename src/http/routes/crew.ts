@@ -75,12 +75,14 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
     '/crew/runs',
     { schema: { body: StartCrewRunSchema } },
     async (request, reply) => {
+      services.crew.assertStartAdmission();
       const auth = resolveSupervisorAuth(services, request);
       const run = await services.crew.start(
         requireCaller(auth),
         request.body,
         auth.supervisorProof,
       );
+      services.crew.assertStartAdmission();
       void reply
         .status(201)
         .send(services.crew.supervision.startView(run, request.body.supervision));
@@ -99,6 +101,7 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
     '/crew/runs/from-thread',
     { schema: { body: StartCrewFromThreadSchema } },
     async (request, reply) => {
+      services.crew.assertStartAdmission();
       const auth = resolveSupervisorAuth(services, request);
       const caller = requireCaller(auth);
       const { threadId, brief, workers, isolation, supervision } = request.body;
@@ -112,6 +115,7 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
       // what `bb thread spawn --project` needs, so a chat-started crew needs no
       // flag (the project is authoritative from the calling thread).
       const { repoPath, projectId } = await services.threadResolver.resolve(threadId);
+      services.crew.assertStartAdmission();
       const currentOrigin = services.crew.supervision.startOrigin(
         caller,
         supervision,
@@ -133,6 +137,7 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
         },
         auth.supervisorProof,
       );
+      services.crew.assertStartAdmission();
       void reply.status(201).send(services.crew.supervision.startView(run, supervision));
     },
   );
@@ -203,15 +208,29 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
   // file plus the merged effective roles the panel shows; PUT validates and writes
   // the file (an uncommitted change the operator commits). These replace the 009
   // DB-backed project-settings + project-scoped role routes.
-  app.get<{ Querystring: { repoPath?: string } }>('/crew/projects/config', (request, reply) => {
-    const caller = requireCaller(resolveAuth(services, request));
-    const repoPath = request.query.repoPath;
-    if (!repoPath) {
-      void reply.status(400).send({ code: 'INVALID_BODY', message: 'repoPath query is required' });
-      return;
-    }
-    void reply.status(200).send(projectConfigView(services, caller.tenantId, repoPath));
-  });
+  app.get<{ Querystring: { repoPath?: string; withRoleBaseline?: string } }>(
+    '/crew/projects/config',
+    (request, reply) => {
+      const caller = requireCaller(resolveAuth(services, request));
+      const repoPath = request.query.repoPath;
+      if (!repoPath) {
+        void reply
+          .status(400)
+          .send({ code: 'INVALID_BODY', message: 'repoPath query is required' });
+        return;
+      }
+      void reply
+        .status(200)
+        .send(
+          projectConfigView(
+            services,
+            caller.tenantId,
+            repoPath,
+            request.query.withRoleBaseline === '1',
+          ),
+        );
+    },
+  );
 
   app.put<{ Body: ProjectConfigUpsertInput }>(
     '/crew/projects/config',

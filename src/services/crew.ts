@@ -36,7 +36,7 @@ import type {
   Task,
   Review,
 } from '../domain/types';
-import { BUILTIN_ROLE_KEYS } from '../domain/types';
+import { BUILTIN_ROLE_KEYS, DEFAULT_TENANT } from '../domain/types';
 import { monotonicFactory } from 'ulid';
 import { canonicalCrewPayload, type Store } from '../store/store';
 import type { CrewRolesService } from './crew-roles';
@@ -67,6 +67,17 @@ export interface ReviewRecoveryView {
   feedback: string;
   status: 'pending' | 'retried' | 'escalated' | 'superseded' | 'needs_operator';
 }
+
+export interface EmbeddedApproval {
+  projectId: string;
+  threadId: string;
+  runId: string;
+  taskKey: string;
+  attempt: number;
+  reason: string;
+  failureId?: string;
+}
+export type EmbeddedApprovalResult = 'recorded' | 'alreadyConsumed';
 
 export interface StartCrewInput {
   supervision?: SupervisionMode;
@@ -269,6 +280,16 @@ export class CrewService {
     return id;
   }
 
+  private reviewSummary(taskId: string, decision: ReviewDecision): string {
+    const verdict =
+      decision === 'SHIP'
+        ? 'shipped'
+        : decision === 'NEEDS_WORK'
+          ? 'sent back for rework'
+          : 'flagged for a rethink';
+    return `reviewed ${this.shortTask(taskId)}: ${decision} — ${verdict}`;
+  }
+
   /** Short task label for timeline text: the plan-local suffix after `runId:`. */
   private shortTask(taskId: string): string {
     const idx = taskId.lastIndexOf(':');
@@ -282,8 +303,9 @@ export class CrewService {
    * manual-protocol run drives itself. Waking a live member harmlessly steers it.
    */
   private wakeRole(run: CrewRun, role: CrewRole, reason: string): void {
-    if (run.config.mode !== 'autonomous') return;
+    if (this.recoveryClosed || run.config.mode !== 'autonomous') return;
     for (const member of this.store.listCrewMembers(run.id)) {
+      if (this.recoveryClosed) return;
       if (
         this.slotForRoleKey(run.tenantId, member.role) === role &&
         member.bbThreadId &&
@@ -295,7 +317,13 @@ export class CrewService {
     }
   }
 
+  assertStartAdmission(): void {
+    if (this.config.embeddedAdmission && this.recoveryClosed)
+      throw new PostboxError('CONFLICT', 'This Postbox engine epoch no longer admits crew Start.');
+  }
+
   async start(caller: Caller, input: StartCrewInput, proof?: string): Promise<CrewRun> {
+    this.assertStartAdmission();
     const startingOrigin = this.supervision.startOrigin(caller, input.supervision, proof);
     const territory = this.validateTerritory(input.territory);
     const now = this.clock.now().toISOString();
@@ -316,6 +344,9 @@ export class CrewService {
       startingOrigin?.projectId ??
       input.workingContext.bbProject ??
       (await this.projectResolver.resolve(repoPath));
+    // The client can disconnect while the resolver is outstanding. A
+    // detached old handler must not touch its closed store when it returns.
+    this.assertStartAdmission();
     // Feature 010 FR-001/FR-005: the per-project config lives in the repo, at
     // `<repo>/.postbox/crew.yaml`. Resolve the run's roles (global ← file, merged
     // by key, patch semantics) and worker cap from that file — the DB per-project
@@ -364,11 +395,18 @@ export class CrewService {
       createdAt: now,
       updatedAt: now,
     };
+    let initialPlanner: CrewMember | undefined;
     this.store.transaction(() => {
+      if (this.config.embeddedAdmission && (this.recoveryClosed || !this.hasMemberCapacity(run)))
+        throw new PostboxError(
+          'CONFLICT',
+          'Member capacity is unavailable; no crew run was started.',
+        );
       const origin = this.supervision.startOrigin(caller, input.supervision, proof);
       if (origin) this.supervision.bind(run, origin);
       this.store.insertCrewRun(run);
       this.recordNewOverlaps(run, []);
+      if (this.config.embeddedAdmission) initialPlanner = this.reserveMember(run, 'planner');
     });
     withCrewRun(run.id).info({ brief: input.brief }, 'crew run started; spawning planner');
     this.recordActivity(run, {
@@ -394,7 +432,13 @@ export class CrewService {
       });
     }
     try {
-      await this.spawnMember(run, 'planner', runConfig.models.planner, this.buildRoleRoster(run));
+      await this.spawnMember(
+        run,
+        'planner',
+        runConfig.models.planner,
+        this.buildRoleRoster(run),
+        initialPlanner,
+      );
     } catch (err) {
       // No planner means no run: fail it visibly (the member is already marked
       // dead with the reason on the timeline) instead of sitting in "planning".
@@ -600,7 +644,9 @@ export class CrewService {
       const override = def.key === 'reviewer' ? run.config.models.reviewer : undefined;
       // A reviewer that fails to spawn is recorded (member_dead + timeline) by
       // spawnMember; swallow here so one failure doesn't abort the whole flow.
-      await this.spawnMember(run, def.key, override).catch(() => undefined);
+      await this.spawnMember(run, def.key, override, undefined, undefined, false, true).catch(
+        () => undefined,
+      );
     }
     // Heal the roster (feature 011): spawn the initial worker fan-out now, and on
     // every later transition re-spawn any reviewer/worker that was idle-reaped.
@@ -620,8 +666,8 @@ export class CrewService {
    * Called at plan time and on every unblock (a SHIP that frees dependents, a
    * NEEDS_WORK requeue, or a resume), wherever `wakeRole('worker', …)` fires.
    */
-  private async scaleWorkers(run: CrewRun): Promise<void> {
-    if (this.recoveryClosed) return;
+  private async scaleWorkers(run: CrewRun, guard: () => boolean = () => true): Promise<void> {
+    if (this.recoveryClosed || !guard()) return;
     const effectiveMax = this.maxParallelWorkers(run);
     const members = this.store.listCrewMembers(run.id);
     // Ready, claimable tasks grouped by the worker role that may claim them: an
@@ -639,9 +685,13 @@ export class CrewService {
       let target = Math.min(readyCount, effectiveMax) - liveForRole;
       const model = roleKey === 'worker' ? run.config.models.worker : undefined;
       while (target > 0) {
-        if (this.recoveryClosed) return;
+        if (this.recoveryClosed || !guard()) return;
         // Global hard cap across ALL runs (FR-007): only spawn within headroom.
-        if (this.store.countLiveCrewWorkers(run.tenantId) >= this.config.maxWorkers) return;
+        if (!this.config.embeddedAdmission && !this.hasMemberCapacity(run)) return;
+        if (this.config.embeddedAdmission && !this.hasMemberCapacity(run)) {
+          await this.spawnMember(run, roleKey, model).catch(() => undefined);
+          break;
+        }
         // A worker that fails to spawn is recorded by spawnMember; swallow so the
         // fan-out loop continues (degraded, but visible on the timeline).
         await this.spawnMember(run, roleKey, model).catch(() => undefined);
@@ -659,8 +709,8 @@ export class CrewService {
    * and from the reaper, so a dead member is replaced the moment there is work
    * for its role; a healthy roster spawns nothing.
    */
-  private async healRoster(run: CrewRun): Promise<void> {
-    if (this.recoveryClosed) return;
+  private async healRoster(run: CrewRun, guard: () => boolean = () => true): Promise<void> {
+    if (this.recoveryClosed || !guard()) return;
     if (run.config.mode === 'autonomous') {
       const hasReviewWork = this.store
         .listTasks(run.id)
@@ -668,13 +718,13 @@ export class CrewService {
       if (hasReviewWork) {
         const members = this.store.listCrewMembers(run.id);
         for (const def of this.rolesForRun(run).filter((r) => r.kind === 'reviewer')) {
-          if (this.recoveryClosed) return;
+          if (this.recoveryClosed || !guard()) return;
           const live = members.some(
             (m) => m.role === def.key && (m.state === 'spawning' || m.state === 'active'),
           );
           if (live) continue;
           // Reviewers count against the global cap too (009 FR-007).
-          if (this.store.countLiveCrewWorkers(run.tenantId) >= this.config.maxWorkers) break;
+          if (!this.config.embeddedAdmission && !this.hasMemberCapacity(run)) break;
           const override = def.key === 'reviewer' ? run.config.models.reviewer : undefined;
           // A reviewer that fails to spawn is recorded (member_dead + timeline) by
           // spawnMember; swallow here so one failure doesn't abort the whole flow.
@@ -682,7 +732,7 @@ export class CrewService {
         }
       }
     }
-    if (!this.recoveryClosed) await this.scaleWorkers(run);
+    if (!this.recoveryClosed) await this.scaleWorkers(run, guard);
   }
 
   private validateBlocker(blocker: BlockerInput): void {
@@ -733,13 +783,24 @@ export class CrewService {
       (r) => r.result.status === 'pending' || r.result.status === 'needs_decision',
     );
   }
+  private effectiveAffected(request: CrewChangeRecord): string[] {
+    const decision = request.result.decision as { affectedTaskIds?: string[] } | undefined;
+    return decision?.affectedTaskIds ?? (request.payload.affectedTaskIds as string[]);
+  }
+  private hasOverlappingDecision(request: CrewChangeRecord, pending: CrewChangeRecord[]): boolean {
+    const affected = new Set(this.effectiveAffected(request));
+    return pending.some(
+      (other) =>
+        other.key !== request.key &&
+        other.result.status === 'needs_decision' &&
+        this.effectiveAffected(other).some((id) => affected.has(id)),
+    );
+  }
   private pendingAffected(runId: string, exceptRequestId?: string): Set<string> {
     const ids = new Set<string>();
     for (const request of this.pendingRequests(runId)) {
       if (request.key === exceptRequestId) continue;
-      const decision = request.result.decision as { affectedTaskIds?: string[] } | undefined;
-      for (const id of decision?.affectedTaskIds ?? (request.payload.affectedTaskIds as string[]))
-        ids.add(id);
+      for (const id of this.effectiveAffected(request)) ids.add(id);
     }
     return ids;
   }
@@ -779,24 +840,73 @@ export class CrewService {
       throw new PostboxError('CONFLICT', 'idempotency conflict');
     return previous;
   }
-  private async ensurePlanner(runId: string, tenantId: string): Promise<void> {
+  private async ensurePlanner(
+    runId: string,
+    tenantId: string,
+    deferredOnly = false,
+  ): Promise<void> {
     if (this.recoveryClosed) return;
     const recoveryRun = this.store.getCrewRun(tenantId, runId);
     if (recoveryRun && this.unknownRecoveryDispatch(recoveryRun)) {
-      this.pauseUnknownRecovery(recoveryRun);
+      if (!deferredOnly) this.pauseUnknownRecovery(recoveryRun);
       return;
     }
     if (recoveryRun && this.reviewRecoveries(recoveryRun).some((r) => r.status === 'pending')) {
-      await this.reconcileReviewRecoveries();
+      if (!deferredOnly) await this.reconcileReviewRecoveries();
       return;
     }
     const reserved = this.store.withCrewTransaction(tenantId, runId, null, () => {
       const run = this.store.getCrewRun(tenantId, runId);
       if (!run || !['executing', 'paused', 'reviewing'].includes(run.state)) return null;
-      const live = this.store
-        .listCrewMembers(runId)
-        .some((m) => m.role === 'planner' && (m.state === 'active' || m.state === 'spawning'));
-      return live ? null : { run, member: this.reserveMember(run, 'planner') };
+      const members = this.store.listCrewMembers(runId);
+      if (members.some((m) => m.role === 'planner' && ['active', 'spawning'].includes(m.state)))
+        return null;
+      if (this.config.embeddedAdmission) {
+        if (run.summary?.manualPause === true || this.recoveryClosed) return null;
+        const pending = this.pendingRequests(run.id);
+        const eligible = pending
+          .filter(
+            (request) =>
+              request.result.status === 'pending' &&
+              !this.hasOverlappingDecision(request, pending) &&
+              this.effectiveAffected(request).every((id) => {
+                const task = this.store.getTask(run.tenantId, id);
+                return (
+                  task?.crewRunId === run.id &&
+                  (!this.capParked(task) ||
+                    (request.result.decision as { decision?: string } | undefined)?.decision ===
+                      'authorize') &&
+                  !this.supervision.hasUnsettledContinuation(run, id)
+                );
+              }),
+          )
+          .map((r) => `request:${r.key}`)
+          .filter(
+            (key) =>
+              this.capacityRecorded(run, 'owned', key) &&
+              !this.capacityRecorded(run, 'covered', key),
+          );
+        const safeToDefer =
+          !members.some((m) => m.role === 'planner' && !m.bbThreadId) &&
+          !this.unsettledReviewDispatch(run) &&
+          !this.hasUnresolvedReviewRecovery(run) &&
+          !this.supervision.hasActiveHandoff(run);
+        if (
+          deferredOnly &&
+          (!safeToDefer ||
+            (run.state === 'paused' &&
+              run.summary?.reason !== 'needs_human' &&
+              run.summary?.reason !== 'needs_decision') ||
+            !eligible.some((key) => this.capacityRecorded(run, 'deferred', key)))
+        )
+          return null;
+        if (!this.hasMemberCapacity(run)) {
+          if (safeToDefer) for (const key of eligible) this.recordCapacity(run, 'deferred', key);
+          return null;
+        }
+        return { run, member: this.reserveMember(run, 'planner') };
+      }
+      return { run, member: this.reserveMember(run, 'planner') };
     });
     if (reserved)
       await this.spawnMember(
@@ -806,7 +916,7 @@ export class CrewService {
         this.buildRoleRoster(reserved.run),
         reserved.member,
       ).catch(() => undefined);
-    if (this.recoveryClosed) return;
+    if (this.recoveryClosed || deferredOnly) return;
     const latest = this.store.getCrewRun(tenantId, runId);
     if (latest && ['executing', 'paused', 'reviewing'].includes(latest.state))
       this.wakeRole(
@@ -873,6 +983,7 @@ export class CrewService {
           });
       }
       this.maybeCompleteRun(run, status);
+      if (this.config.embeddedAdmission) this.recordCapacity(run, 'owned', `request:${input.key}`);
       const result = {
         id: input.key,
         status,
@@ -1010,8 +1121,7 @@ export class CrewService {
       if (!request) throw new PostboxError('NOT_FOUND', 'unknown request');
       if (request.result.status !== 'pending')
         throw new PostboxError('FORBIDDEN', 'request needs a decision');
-      const decision = request.result.decision as { affectedTaskIds?: string[] } | undefined;
-      const affected = decision?.affectedTaskIds ?? (request.payload.affectedTaskIds as string[]);
+      const affected = this.effectiveAffected(request);
       this.validateAffected(run, affected);
       for (const id of affected) this.requireNoHandoff(run, id);
       if (
@@ -1022,13 +1132,7 @@ export class CrewService {
           'CONFLICT',
           'cap-parked work requires explicit operator authorization',
         );
-      const unresolved = this.pendingRequests(run.id).some(
-        (other) =>
-          other.key !== request.key &&
-          other.result.status === 'needs_decision' &&
-          (other.payload.affectedTaskIds as string[]).some((id) => affected.includes(id)),
-      );
-      if (unresolved)
+      if (this.hasOverlappingDecision(request, this.pendingRequests(run.id)))
         throw new PostboxError('FORBIDDEN', 'affected task has an unresolved decision');
       if (affected.some((id) => !input.edges.some((edge) => edge.taskId === id)))
         throw new PostboxError('INVALID_PLAN', 'every affected task requires a prerequisite edge');
@@ -1139,6 +1243,34 @@ export class CrewService {
   private recoveryTimer: NodeJS.Timeout | undefined;
   private recoveryPass: Promise<void> | undefined;
   private recoveryClosed = false;
+  private readonly pendingDispatchWaits = new Set<() => void>();
+
+  /** Release the service's wait, not the reservation. The underlying launch may have happened. */
+  private dispatchMember(request: SpawnRequest): Promise<SpawnResult> {
+    if (this.recoveryClosed)
+      return Promise.reject(new SpawnFailure('not_started', 'engine is shutting down'));
+    return new Promise((resolve, reject) => {
+      const waits = this.pendingDispatchWaits;
+      const cancel = () =>
+        reject(new SpawnFailure('unknown', 'engine stopped before member launch settled'));
+      waits.add(cancel);
+      try {
+        void this.spawner.spawn(request).then(
+          (result) => {
+            waits.delete(cancel);
+            resolve(result);
+          },
+          (error) => {
+            waits.delete(cancel);
+            reject(error);
+          },
+        );
+      } catch (error) {
+        waits.delete(cancel);
+        reject(error);
+      }
+    });
+  }
 
   private recoveryResolutions(runId: string): CrewChangeRecord[] {
     return this.changeRecords(runId).filter((r) => r.kind === 'review_recovery_resolution');
@@ -1172,18 +1304,44 @@ export class CrewService {
     );
   }
 
+  private recoveryDispatchStates(run: CrewRun): Array<'pending' | 'unknown' | 'settled'> {
+    const records = this.store
+      .listCrewRecords(run.tenantId, run.id)
+      .filter((r) => r.kind === 'review_recovery_dispatch');
+    const byKey = new Map(records.map((record) => [record.key, record]));
+    const now = this.clock.now().getTime();
+    return records
+      .filter((record) => record.payload.type === 'intent')
+      .map((intent) => {
+        const settlement = byKey.get(`${intent.key}:settled`);
+        const { memberId, reviewId, deadline } = intent.payload;
+        if (
+          typeof memberId !== 'string' ||
+          !memberId ||
+          !(reviewId === null || (typeof reviewId === 'string' && reviewId))
+        )
+          return 'unknown';
+        if (settlement) {
+          return settlement.payload.type === 'settlement' &&
+            settlement.payload.memberId === memberId &&
+            settlement.payload.reviewId === reviewId &&
+            ['joined', 'failed'].includes(settlement.result.status as string)
+            ? 'settled'
+            : 'unknown';
+        }
+        const expiry = typeof deadline === 'string' ? Date.parse(deadline) : NaN;
+        return expiry > now ? 'pending' : 'unknown';
+      });
+  }
+
   private unknownRecoveryDispatch(run: CrewRun): boolean {
-    const records = this.store.listCrewRecords(run.tenantId, run.id);
-    return records.some((record) => {
-      if (record.kind !== 'review_recovery_dispatch' || record.payload.type !== 'intent')
-        return false;
-      const settlement = records.find(
-        (r) => r.kind === 'review_recovery_dispatch' && r.key === `${record.key}:settled`,
-      );
-      return settlement
-        ? settlement.result.status === 'unknown'
-        : Date.parse(record.payload.deadline as string) <= this.clock.now().getTime();
-    });
+    return this.recoveryDispatchStates(run).includes('unknown');
+  }
+
+  private hasUnresolvedReviewRecovery(run: CrewRun): boolean {
+    return this.reviewRecoveries(run).some(
+      (r) => r.status === 'pending' || r.status === 'needs_operator',
+    );
   }
 
   private pauseUnknownRecovery(run: CrewRun): void {
@@ -1259,6 +1417,10 @@ export class CrewService {
     this.recoveryTimer = setInterval(
       () => {
         void this.reconcileReviewRecoveries();
+        void this.reconcileEmbeddedCapacity().catch(() => {
+          if (!this.recoveryClosed)
+            withCrewRun('embedded').warn('Capacity maintenance could not inspect candidates');
+        });
       },
       Math.max(intervalMs, 60_000),
     );
@@ -1266,11 +1428,18 @@ export class CrewService {
     void this.reconcileReviewRecoveries();
   }
 
-  async stopReviewRecoveryLoop(): Promise<void> {
+  revokeAdmission(): void {
+    if (this.recoveryClosed) return;
     this.recoveryClosed = true;
+    for (const cancel of this.pendingDispatchWaits) cancel();
+    this.pendingDispatchWaits.clear();
     clearInterval(this.recoveryTimer);
     this.recoveryTimer = undefined;
-    await this.recoveryPass;
+  }
+
+  async stopReviewRecoveryLoop(): Promise<void> {
+    this.revokeAdmission();
+    await Promise.all([this.recoveryPass, this.capacityPass]);
   }
 
   /** Serialized, restart-safe maintenance; notices never count as resolutions. */
@@ -1487,7 +1656,7 @@ export class CrewService {
     };
     const spawned = Promise.resolve()
       .then(() =>
-        this.spawner.spawn({
+        this.dispatchMember({
           crewRunId: run.id,
           tenantId: run.tenantId,
           memberActorId: intent.member.id,
@@ -1521,6 +1690,12 @@ export class CrewService {
     } finally {
       clearTimeout(timeout);
     }
+  }
+
+  private recoveryGuidanceSummary(action: 'retry' | 'escalate'): string {
+    return action === 'retry'
+      ? 'diagnosed and recovered a capped review'
+      : 'escalated a capped review to the operator';
   }
 
   async recoverReview(
@@ -1588,10 +1763,7 @@ export class CrewService {
         role: 'planner',
         actorId: caller.actorId,
         taskId,
-        summary:
-          input.action === 'retry'
-            ? 'diagnosed and recovered a capped review'
-            : 'escalated a capped review to the operator',
+        summary: this.recoveryGuidanceSummary(input.action),
         detail: input.guidance,
       });
       this.maybeCompleteRun(run);
@@ -1731,6 +1903,7 @@ export class CrewService {
           result: { id: key },
         });
         const status = technical ? 'pending' : 'needs_decision';
+        if (this.config.embeddedAdmission) this.recordCapacity(current, 'owned', `request:${key}`);
         this.store.putCrewRecord({
           tenantId: current.tenantId,
           crewRunId: runId,
@@ -1765,6 +1938,8 @@ export class CrewService {
               : `task ${this.shortTask(taskId)} needs attention`,
         detail: blocker ? JSON.stringify(blocker) : (note ?? null),
       });
+      if (outcome === 'failed' && !blocker)
+        this.store.setTaskFailureProof(current.tenantId, task.id, activityId);
       if (outcome === 'failed')
         this.supervision.recordFollowup(current, task, {
           kind: 'failed',
@@ -1856,18 +2031,12 @@ export class CrewService {
           },
           result: {},
         });
-      const verdict =
-        decision === 'SHIP'
-          ? 'shipped'
-          : decision === 'NEEDS_WORK'
-            ? 'sent back for rework'
-            : 'flagged for a rethink';
       this.recordActivity(run, {
         kind: 'review',
         role: 'reviewer',
         actorId: caller.actorId,
         taskId,
-        summary: `reviewed ${this.shortTask(taskId)}: ${decision} — ${verdict}`,
+        summary: this.reviewSummary(taskId, decision),
         detail: feedback,
       });
       if (decision === 'SHIP' || result.state === 'blocked' || result.state === 'needs_human')
@@ -2059,6 +2228,555 @@ export class CrewService {
     return updated;
   }
 
+  /** Private embedded operator operation. The caller already attested SDK context and exact settings. */
+  continueEmbeddedApproval(input: EmbeddedApproval): EmbeddedApprovalResult {
+    const { threadId, projectId, runId, taskKey, attempt, failureId } = input;
+    const reason = input.reason.trim();
+    if (
+      !this.config.embeddedAdmission ||
+      this.recoveryClosed ||
+      !threadId ||
+      !projectId ||
+      !/^[A-Z0-9]{26}$/.test(runId) ||
+      !/^[A-Za-z0-9_-]{1,128}$/.test(taskKey) ||
+      !Number.isSafeInteger(attempt) ||
+      attempt > 999_999_999 ||
+      (failureId !== undefined
+        ? attempt !== 0 || !/^[A-Z0-9]{26}$/.test(failureId)
+        : attempt < 1) ||
+      !reason ||
+      reason.length > 2000
+    )
+      throw new PostboxError('INVALID_BODY', 'Invalid embedded approval');
+    const caller = { tenantId: DEFAULT_TENANT, actorId: threadId };
+    return this.store.withCrewTransaction(caller.tenantId, runId, null, () => {
+      const run = this.requireRun(caller, runId);
+      this.requireOperator(caller);
+      if (
+        run.workingContext.bbProject !== projectId ||
+        this.store.getCrewMemberByThreadId(run.tenantId, threadId)
+      )
+        throw new PostboxError(
+          'FORBIDDEN',
+          'Requires a non-member operator thread from the run project',
+        );
+      const id = `${runId}:${taskKey}`;
+      const task = this.store.getTask(run.tenantId, id);
+      if (!task || task.crewRunId !== runId) throw new PostboxError('NOT_FOUND', 'Task not found');
+      const runEvents = this.store
+        .listCrewActivity(runId)
+        .filter((e) => e.tenantId === run.tenantId);
+      const events = runEvents.filter((e) => e.taskId === id);
+      const summary = failureId
+        ? `resolved worker refusal ${failureId} for ${taskKey}`
+        : `reopened ${taskKey} for attempt ${attempt}`;
+      const matches = events.filter((e) => e.kind === 'task_reopened' && e.summary === summary);
+      if (matches.length) {
+        if (matches.length !== 1 || matches[0]?.detail !== reason)
+          throw new PostboxError(
+            'CONFLICT',
+            'Approval was already consumed; its scope cannot change',
+          );
+        return 'alreadyConsumed';
+      }
+      if (
+        run.config.mode !== 'autonomous' ||
+        run.state !== 'paused' ||
+        run.summary?.reason !== 'needs_human' ||
+        run.summary.manualPause === true ||
+        task.state !== 'needs_human' ||
+        task.attempt !== attempt ||
+        !this.approvalFollowthroughAllowed(run, id)
+      )
+        throw new PostboxError('CONFLICT', 'Run or task is not eligible for approval');
+      const reviewsByTask = new Map<string, Review[]>();
+      const loadReviews = (reviewed: Task) => {
+        const cached = reviewsByTask.get(reviewed.id);
+        if (cached) return cached;
+        const rows = this.store.listReviewsForTask(reviewed.id);
+        reviewsByTask.set(reviewed.id, rows);
+        return rows;
+      };
+      const reviewBoundToTask = (reviewed: Task, review: Review) =>
+        reviewed.tenantId === run.tenantId &&
+        reviewed.crewRunId === runId &&
+        review.taskId === reviewed.id &&
+        review.crewRunId === runId &&
+        review.tenantId === run.tenantId;
+      const authoritativeReviews = (reviewed: Task) => {
+        const rows = loadReviews(reviewed);
+        if (!rows.every((review) => reviewBoundToTask(reviewed, review)))
+          throw new PostboxError(
+            'CONFLICT',
+            'Retained review does not belong to the approved run and task',
+          );
+        return rows;
+      };
+      const tasks = this.store.listTasks(runId);
+      const shipped = new Set(
+        tasks
+          .filter(
+            (t) => t.state === 'completed' && isCurrentAttemptShipped(t, authoritativeReviews(t)),
+          )
+          .map((t) => t.id),
+      );
+      if (
+        tasks.some(
+          (t) =>
+            ['ready', 'claimed', 'in_progress'].includes(t.state) ||
+            (t.state === 'completed' && !shipped.has(t.id)),
+        ) ||
+        task.dependsOn.some((dependency) => !shipped.has(dependency))
+      )
+        throw new PostboxError('CONFLICT', 'Other work is runnable or a prerequisite is unshipped');
+      const reviews = authoritativeReviews(task);
+      const records = this.store.listCrewRecords(run.tenantId, runId);
+      if (failureId) {
+        const event = events.find((e) => e.id === failureId && e.kind === 'task_failed');
+        const member = event?.actorId
+          ? this.store.getCrewMember(run.tenantId, event.actorId)
+          : undefined;
+        const proof = this.store.getTaskFailureProof(run.tenantId, id);
+        const claims = events.filter((e) => e.kind === 'task_claimed');
+        const legacy =
+          proof === null &&
+          claims.length === 1 &&
+          claims[0]?.actorId === member?.id &&
+          (claims[0]?.role === null || claims[0]?.role === 'worker') &&
+          events.every((e) => e.kind === 'task_claimed' || e.id === failureId) &&
+          !records.some(({ kind, payload }) => {
+            if (!['request', 'decision', 'amendment'].includes(kind)) return false;
+            const namesTask = (value: unknown) => Array.isArray(value) && value.includes(id);
+            return (
+              namesTask(payload.affectedTaskIds) ||
+              ['tasks', 'edges'].some((key) => {
+                const items = payload[key];
+                return (
+                  Array.isArray(items) &&
+                  items.some(
+                    (item) =>
+                      item?.id === id ||
+                      item?.taskId === id ||
+                      item?.dependsOn === id ||
+                      namesTask(item?.dependsOn),
+                  )
+                );
+              })
+            );
+          });
+        if (
+          reviews.length ||
+          !event ||
+          !member ||
+          member.crewRunId !== runId ||
+          ![member.role, 'worker'].includes(event.role ?? '') ||
+          !this.retainedRoleIs(run, member.role, 'worker') ||
+          (task.claimedBy !== null && task.claimedBy !== member.id) ||
+          (proof !== failureId && !legacy) ||
+          records.some((r) => r.kind === 'blocker' && r.payload.taskId === id)
+        )
+          throw new PostboxError('CONFLICT', 'No matching unreviewed worker refusal');
+      } else {
+        const qualifying = reviews.filter(
+          (r) => r.attempt === attempt - 1 && r.decision === 'NEEDS_WORK',
+        );
+        const retainedActor = (actor: unknown, role: CrewRole) => {
+          if (typeof actor !== 'string' || !actor) return false;
+          const member = this.store.getCrewMember(run.tenantId, actor);
+          return member?.crewRunId === runId && this.retainedRoleIs(run, member.role, role);
+        };
+        const claimantsByTask = new Map<string, Set<string>>();
+        for (const event of runEvents) {
+          if (event.kind !== 'task_claimed' || !event.taskId || !event.actorId) continue;
+          const claimants = claimantsByTask.get(event.taskId) ?? new Set<string>();
+          claimants.add(event.actorId);
+          claimantsByTask.set(event.taskId, claimants);
+        }
+        // Apply the same independence test to a named reviewer from either
+        // activity or a receipt, even if the other evidence did not survive.
+        const validReviewer = (reviewed: Task, actor: unknown) =>
+          typeof actor === 'string' &&
+          actor !== reviewed.claimedBy &&
+          !claimantsByTask.get(reviewed.id)?.has(actor) &&
+          retainedActor(actor, 'reviewer');
+        const reviewsById = new Map(reviews.map((review) => [review.id, review]));
+        // Timeline text is corroboration, not a task ID. A shared short label
+        // must not make a sibling's independently matching review look misbound.
+        const label = this.shortTask(id);
+        const matchesActivity = (event: CrewActivityEvent, review: (typeof reviews)[number]) =>
+          event.detail === review.feedback &&
+          event.summary === this.reviewSummary(review.taskId, review.decision);
+        let sameLabelReviews: typeof reviews | undefined;
+        const recoveryByReview = new Map(
+          records.filter((r) => r.kind === 'review_recovery').map((r) => [r.key, r]),
+        );
+        const recoveryMatches = (record: CrewChangeRecord, reviewed: Task, review: Review) =>
+          record.key === review.id &&
+          record.crewRunId === runId &&
+          record.tenantId === run.tenantId &&
+          reviewBoundToTask(reviewed, review) &&
+          review.decision !== 'SHIP' &&
+          record.payload.taskId === reviewed.id &&
+          record.payload.attempt === review.attempt + 1 &&
+          review.attempt + 1 >= run.config.reviewIterationCap &&
+          record.payload.feedback === review.feedback &&
+          validReviewer(reviewed, record.payload.reviewer);
+        const reviewActorAgrees = (reviewed: Task, review: Review, actor: string | null) => {
+          const recovery = recoveryByReview.get(review.id);
+          // Anonymous activity is allowed, but cannot suppress contradictory
+          // named evidence in a retained recovery.
+          if (recovery && !recoveryMatches(recovery, reviewed, review)) return false;
+          return (
+            actor === null ||
+            (validReviewer(reviewed, actor) && (!recovery || recovery.payload.reviewer === actor))
+          );
+        };
+        const activityByReview = new Map<string, CrewActivityEvent>();
+        const creditedSiblingTasks = new Map<string, Task>();
+        const activityConflict = runEvents
+          .filter((e) => e.kind === 'review')
+          .some((event) => {
+            let candidates = reviews.filter((review) => matchesActivity(event, review));
+            if (event.taskId !== id) {
+              if (!candidates.length) return false;
+              sameLabelReviews ??= this.store
+                .listTasks(runId)
+                .filter((t) => t.id !== id && this.shortTask(t.id) === label)
+                .flatMap((t) => loadReviews(t));
+              // A sibling can explain the row only through its own exact,
+              // as-yet-unmatched review, not by sharing the display label.
+              candidates = sameLabelReviews.filter(
+                (review) => review.taskId === event.taskId && matchesActivity(event, review),
+              );
+            }
+            const match = candidates[0];
+            if (
+              candidates.length !== 1 ||
+              !match ||
+              activityByReview.has(match.id) ||
+              (event.role !== null && event.role !== 'reviewer')
+            )
+              return true;
+            const reviewed =
+              match.taskId === id ? task : this.store.getTask(run.tenantId, match.taskId);
+            if (
+              !reviewed ||
+              !reviewBoundToTask(reviewed, match) ||
+              !reviewActorAgrees(reviewed, match, event.actorId)
+            )
+              return true;
+            if (match.taskId !== id) creditedSiblingTasks.set(match.taskId, reviewed);
+            activityByReview.set(match.id, event);
+            return false;
+          });
+        // Check both directions. An orphan specifying this task and a known
+        // review linked to the wrong task are both contradictory, even when 028
+        // considers the old recovery superseded or resolved.
+        const recoveryConflictFor = (reviewed: Task, rows: Review[]) => {
+          const byId = new Map(rows.map((review) => [review.id, review]));
+          return [...recoveryByReview.values()].some((record) => {
+            const review = byId.get(record.key);
+            if (record.payload.taskId !== reviewed.id && !review) return false;
+            const actor = activityByReview.get(record.key)?.actorId;
+            return (
+              !review ||
+              !recoveryMatches(record, reviewed, review) ||
+              (actor != null && actor !== record.payload.reviewer)
+            );
+          });
+        };
+        const recoveryConflict = recoveryConflictFor(task, reviews);
+        const resolutions = records.filter(
+          (record) => record.kind === 'review_recovery_resolution',
+        );
+        const resolutionCounts = new Map<unknown, number>();
+        for (const {
+          payload: { reviewId },
+        } of resolutions)
+          resolutionCounts.set(reviewId, (resolutionCounts.get(reviewId) ?? 0) + 1);
+        // Target and sibling guidance use the same receipt validation. An
+        // alternate record key does not create another resolution of a review.
+        const resolutionMatches = (
+          receipt: CrewChangeRecord,
+          reviewedTask: Task,
+          review: Review,
+        ): boolean => {
+          const { payload, result } = receipt;
+          const recovery = recoveryByReview.get(review.id);
+          const saved = result.task as Task | undefined;
+          if (
+            review.decision !== 'NEEDS_WORK' ||
+            payload.reviewId !== review.id ||
+            typeof payload.key !== 'string' ||
+            !payload.key.trim() ||
+            payload.key !== receipt.key ||
+            resolutionCounts.get(review.id) !== 1 ||
+            payload.taskId !== reviewedTask.id ||
+            saved?.id !== reviewedTask.id ||
+            saved.crewRunId !== runId ||
+            saved.tenantId !== run.tenantId ||
+            !retainedActor(payload.planner, 'planner') ||
+            typeof payload.guidance !== 'string' ||
+            !payload.guidance.trim() ||
+            !recovery ||
+            !recoveryMatches(recovery, reviewedTask, review)
+          )
+            return false;
+          const parkedAttempt = review.attempt + 1;
+          if (payload.action === 'retry')
+            return (
+              saved.attempt === parkedAttempt + 1 &&
+              saved.attempt <= reviewedTask.attempt &&
+              saved.claimedBy === null &&
+              ['ready', 'blocked'].includes(saved.state)
+            );
+          if (
+            payload.action !== 'escalate' ||
+            saved.attempt !== parkedAttempt ||
+            saved.attempt > reviewedTask.attempt ||
+            saved.state !== 'needs_human'
+          )
+            return false;
+          // Null represents absent legacy claimant evidence. A present
+          // claimant must be an independent worker of this run and must
+          // agree with any claimant still retained for the same park.
+          return (
+            saved.claimedBy === null ||
+            (retainedActor(saved.claimedBy, 'worker') &&
+              saved.claimedBy !== recovery.payload.reviewer &&
+              (reviewedTask.attempt !== parkedAttempt ||
+                reviewedTask.claimedBy === null ||
+                saved.claimedBy === reviewedTask.claimedBy))
+          );
+        };
+        const guidanceKey = (actor: string, summary: string, detail: string) =>
+          JSON.stringify([actor, summary, detail]);
+        const targetGuidance = new Set<string>();
+        const guidanceByTask = new Map<string, Map<string, number>>();
+        const creditGuidance = (taskId: string, signature: string) => {
+          const ledger = guidanceByTask.get(taskId) ?? new Map<string, number>();
+          ledger.set(signature, (ledger.get(signature) ?? 0) + 1);
+          guidanceByTask.set(taskId, ledger);
+          if (taskId === id) targetGuidance.add(signature);
+        };
+        // Evidence from a sibling counts only if its attached resolution is
+        // also consistent, even when that resolution uses different guidance.
+        const creditedSiblingReviews = new Map(
+          [...creditedSiblingTasks.values()].flatMap((task) =>
+            loadReviews(task).map((review) => [review.id, { review, task }] as const),
+          ),
+        );
+        const resolutionConflict = resolutions.some((receipt) => {
+          const { payload, result } = receipt;
+          const reviewId = typeof payload.reviewId === 'string' ? payload.reviewId : '';
+          const targetReview = reviewsById.get(reviewId);
+          const siblingReview = creditedSiblingReviews.get(reviewId);
+          const snapshotId = (result.task as Task | undefined)?.id;
+          const linkedTarget =
+            payload.taskId === id || snapshotId === id || targetReview !== undefined;
+          const linkedSibling =
+            siblingReview !== undefined ||
+            (typeof payload.taskId === 'string' && creditedSiblingTasks.has(payload.taskId)) ||
+            (typeof snapshotId === 'string' && creditedSiblingTasks.has(snapshotId));
+          if (!linkedTarget && !linkedSibling) return false;
+          if (
+            linkedSibling &&
+            (!siblingReview ||
+              !resolutionMatches(receipt, siblingReview.task, siblingReview.review))
+          )
+            return true;
+          if (linkedTarget && (!targetReview || !resolutionMatches(receipt, task, targetReview)))
+            return true;
+          creditGuidance(
+            payload.taskId as string,
+            guidanceKey(
+              payload.planner as string,
+              this.recoveryGuidanceSummary(payload.action as 'retry' | 'escalate'),
+              payload.guidance as string,
+            ),
+          );
+          return false;
+        });
+        // The two 028 summaries identify recovery guidance separately from
+        // general planner messages. Missing timeline rows are allowed; any
+        // retained rows must be covered by the corresponding receipt(s).
+        // Siblings not credited by review activity still need independent
+        // evidence before they can explain an overlapping guidance signature.
+        const siblingReviewEvidence = new Map<string, Review[] | null>();
+        const corroboratedSiblingReviews = (sibling: Task): Review[] | null => {
+          if (siblingReviewEvidence.has(sibling.id)) return siblingReviewEvidence.get(sibling.id)!;
+          const rows = loadReviews(sibling);
+          if (
+            !rows.every((review) => reviewBoundToTask(sibling, review)) ||
+            recoveryConflictFor(sibling, rows)
+          ) {
+            siblingReviewEvidence.set(sibling.id, null);
+            return null;
+          }
+          const events = runEvents.filter((event) => event.taskId === sibling.id);
+          const assigned = new Set<string>();
+          const conflicts = events
+            .filter((event) => event.kind === 'review')
+            .some((event) => {
+              const matches = rows.filter((review) => matchesActivity(event, review));
+              const review = matches[0];
+              if (
+                !review ||
+                matches.length !== 1 ||
+                assigned.has(review.id) ||
+                (event.role !== null && event.role !== 'reviewer')
+              )
+                return true;
+              assigned.add(review.id);
+              return !reviewActorAgrees(sibling, review, event.actorId);
+            });
+          const evidence = conflicts ? null : rows;
+          siblingReviewEvidence.set(sibling.id, evidence);
+          return evidence;
+        };
+        const creditedSiblingActivityConflict = [...creditedSiblingTasks.values()].some(
+          (sibling) => corroboratedSiblingReviews(sibling) === null,
+        );
+        for (const receipt of resolutions) {
+          const { taskId, planner, guidance, action, reviewId } = receipt.payload;
+          if (
+            receipt.kind !== 'review_recovery_resolution' ||
+            typeof taskId !== 'string' ||
+            taskId === id ||
+            creditedSiblingTasks.has(taskId) ||
+            typeof planner !== 'string' ||
+            typeof guidance !== 'string' ||
+            typeof reviewId !== 'string' ||
+            (action !== 'retry' && action !== 'escalate')
+          )
+            continue;
+          const signature = guidanceKey(planner, this.recoveryGuidanceSummary(action), guidance);
+          if (!targetGuidance.has(signature)) continue;
+          const siblingTask = this.store.getTask(run.tenantId, taskId);
+          const siblingReview =
+            siblingTask?.crewRunId === runId &&
+            corroboratedSiblingReviews(siblingTask)?.find((review) => review.id === reviewId);
+          if (
+            !siblingTask ||
+            !siblingReview ||
+            !resolutionMatches(receipt, siblingTask, siblingReview)
+          )
+            continue;
+          creditGuidance(taskId, signature);
+        }
+        const guidanceConflict = runEvents.some((event) => {
+          if (
+            event.kind !== 'guidance' ||
+            !['retry', 'escalate'].some(
+              (action) =>
+                event.summary === this.recoveryGuidanceSummary(action as 'retry' | 'escalate'),
+            )
+          )
+            return false;
+          const key = guidanceKey(event.actorId ?? '', event.summary, event.detail ?? '');
+          if (
+            event.taskId !== id &&
+            !(event.taskId !== null && creditedSiblingTasks.has(event.taskId)) &&
+            !targetGuidance.has(key)
+          )
+            return false;
+          if (!event.taskId || event.role !== 'planner' || !event.actorId || event.detail === null)
+            return true;
+          const ledger = guidanceByTask.get(event.taskId);
+          const remaining = ledger?.get(key);
+          if (!ledger || !remaining) return true;
+          ledger.set(key, remaining - 1);
+          return false;
+        });
+        if (
+          attempt < run.config.reviewIterationCap ||
+          qualifying.length !== 1 ||
+          activityConflict ||
+          creditedSiblingActivityConflict ||
+          recoveryConflict ||
+          resolutionConflict ||
+          guidanceConflict ||
+          reviews.some((r) => r.attempt >= attempt || r.decision === 'SHIP')
+        )
+          throw new PostboxError('CONFLICT', 'No qualifying independent review');
+      }
+      this.store.updateTask({
+        ...task,
+        state: 'ready',
+        claimedBy: null,
+        updatedAt: this.clock.now().toISOString(),
+        description: `${task.description}\n\nOperator scope for attempt ${attempt}: ${reason}`,
+      });
+      this.recordActivity(run, {
+        kind: 'task_reopened',
+        role: 'operator',
+        actorId: threadId,
+        taskId: id,
+        summary,
+        detail: reason,
+      });
+      this.transitionRun(run, 'executing');
+      this.recordActivity(run, {
+        kind: 'run_resumed',
+        role: 'operator',
+        actorId: threadId,
+        summary: 'resumed the approved continuation',
+      });
+      this.store.afterCommit(() => {
+        void this.followEmbeddedApproval(run, id, attempt).catch(() => {
+          if (!this.recoveryClosed)
+            withCrewRun(run.id).warn('Approval is recorded; continuation could not be confirmed');
+        });
+      });
+      return 'recorded';
+    });
+  }
+
+  private unsettledReviewDispatch(run: CrewRun): boolean {
+    return this.recoveryDispatchStates(run).some((state) => state !== 'settled');
+  }
+
+  private approvalFollowthroughAllowed(run: CrewRun, id: string): boolean {
+    return (
+      !this.recoveryClosed &&
+      !this.pendingRequests(run.id).length &&
+      !this.hasUnresolvedReviewRecovery(run) &&
+      !this.supervision.hasUnsettledContinuation(run, id) &&
+      !this.unsettledReviewDispatch(run)
+    );
+  }
+
+  private async followEmbeddedApproval(
+    run: CrewRun,
+    taskId: string,
+    attempt: number,
+  ): Promise<void> {
+    const current = () => {
+      if (this.recoveryClosed) return undefined;
+      const live = this.store.getCrewRun(run.tenantId, run.id);
+      const task = this.store.getTask(run.tenantId, taskId);
+      return live?.state === 'executing' &&
+        live.summary?.manualPause !== true &&
+        task?.attempt === attempt &&
+        task.state === 'ready' &&
+        this.approvalFollowthroughAllowed(live, taskId)
+        ? live
+        : undefined;
+    };
+    // Async boundary after commit; any immediate newer pause remains authoritative.
+    await Promise.resolve();
+    const live = current();
+    if (!live) return;
+    await this.healRoster(live, () => Boolean(current()));
+    const latest = current();
+    if (latest)
+      this.wakeRole(
+        latest,
+        'worker',
+        'An approved continuation is ready. Call crew_claim_task for the recorded scope.',
+      );
+  }
+
   private requireNoHandoff(run: CrewRun, taskId: string): void {
     if (this.supervision.hasActiveHandoff(run, taskId))
       throw new PostboxError('CONFLICT', 'task has an active owned handoff');
@@ -2238,7 +2956,9 @@ export class CrewService {
         members: this.store.listCrewMembers(run.id),
         tasks: tasks.map((task) => ({ ...task, awaitingReview: this.awaitingReview(task) })),
         revision: this.store.getCrewRevision(run.tenantId, run.id),
-        changes: this.store.listCrewRecords(run.tenantId, run.id),
+        changes: this.store
+          .listCrewRecords(run.tenantId, run.id)
+          .filter((r) => r.kind !== 'embedded_capacity'),
         requests: this.changeRequests(run.id),
         reviewRecoveries: this.reviewRecoveries(run),
         acceptedTaskIds: tasks.filter((task) => this.isShipped(task)).map((task) => task.id),
@@ -2311,6 +3031,7 @@ export class CrewService {
 
   /** Reaper hook: a dead actor's claimed task is re-queued so work is never stuck. */
   handleActorDead(actorId: string, tenantId: string): void {
+    if (this.recoveryClosed) return;
     const member = this.store.getCrewMember(tenantId, actorId);
     if (!member || member.state === 'dead' || member.state === 'finished') return;
     this.store.updateCrewMember({ ...member, state: 'dead' });
@@ -2396,6 +3117,15 @@ export class CrewService {
    * (coordinator → planner). Falls back to the built-in map then `worker` so a
    * lookup never throws in the wake/claim hot paths (FR-005).
    */
+  private retainedRoleIs(run: CrewRun, key: string, slot: CrewRole): boolean {
+    const captured = run.config.roles?.find((role) => role.key === key)?.kind;
+    const legacy =
+      BUILTIN_ROLE_KEYS[key] ??
+      (!run.config.roles ? this.store.getRoleDefinition(run.tenantId, key)?.kind : undefined);
+    const kind = slot === 'planner' ? 'coordinator' : slot;
+    return (captured ?? legacy) === kind;
+  }
+
   private slotForRoleKey(tenantId: string, roleKey: string): CrewRole {
     const kind =
       this.store.getRoleDefinition(tenantId, roleKey)?.kind ?? BUILTIN_ROLE_KEYS[roleKey];
@@ -2575,7 +3305,144 @@ export class CrewService {
     }
   }
 
+  private capacityGeneration = 0;
+  private capacityCursor = '';
+  private capacityPass: Promise<void> | undefined;
+  private hasMemberCapacity(run: CrewRun): boolean {
+    return this.store.countLiveCrewWorkers(run.tenantId) < this.config.maxWorkers;
+  }
+  private capacityRecorded(
+    run: CrewRun,
+    action: 'owned' | 'deferred' | 'covered',
+    key: string,
+  ): boolean {
+    return Boolean(
+      this.store.getCrewRecord(run.tenantId, run.id, 'embedded_capacity', `${action}:${key}`),
+    );
+  }
+  private recordCapacity(
+    run: CrewRun,
+    action: 'owned' | 'deferred' | 'covered',
+    key: string,
+  ): void {
+    if (this.capacityRecorded(run, action, key)) return;
+    this.store.putCrewRecord({
+      tenantId: run.tenantId,
+      crewRunId: run.id,
+      kind: 'embedded_capacity',
+      key: `${action}:${key}`,
+      payload: { action, placement: key },
+      result: {},
+    });
+  }
+  private embeddedRosterWork(
+    run: CrewRun,
+    role: string,
+    slot: CrewRole,
+    deferredOnly = false,
+  ): boolean {
+    if (
+      this.recoveryClosed ||
+      run.state !== 'executing' ||
+      run.summary?.manualPause === true ||
+      this.unknownRecoveryDispatch(run) ||
+      this.supervision.hasActiveHandoff(run)
+    )
+      return false;
+    const tasks = this.store.listTasks(run.id);
+    const pending = this.pendingAffected(run.id);
+    const available = (task: Task) =>
+      !pending.has(task.id) &&
+      (!deferredOnly || !this.supervision.hasUnsettledContinuation(run, task.id));
+    if (slot === 'reviewer')
+      return tasks.some((t) => t.state === 'completed' && !this.isShipped(t) && available(t));
+    const live = this.store
+      .listCrewMembers(run.id)
+      .filter((m) => m.role === role && ['active', 'spawning'].includes(m.state)).length;
+    const ready = tasks.filter(
+      (t) => t.state === 'ready' && (t.role ?? 'worker') === role && available(t),
+    ).length;
+    return live < Math.min(ready, this.maxParallelWorkers(run));
+  }
+  async setEmbeddedMemberLimit(value: number): Promise<void> {
+    if (this.recoveryClosed || !this.config.embeddedAdmission || value === this.config.maxWorkers)
+      return;
+    const increase = value > this.config.maxWorkers;
+    this.config.maxWorkers = value;
+    const generation = ++this.capacityGeneration;
+    if (increase) {
+      await this.capacityPass;
+      if (this.recoveryClosed || this.capacityGeneration !== generation) return;
+      await this.reconcileEmbeddedCapacity();
+    }
+  }
+  /** Limit only the scan's wait. The issued launch retains its reservation and
+   * owns its normal settlement, including across a limit change. */
+  private async awaitCapacityDispatch(dispatch: Promise<void>): Promise<void> {
+    let timeout: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        dispatch,
+        new Promise<void>((resolve) => {
+          timeout = setTimeout(resolve, 500);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  reconcileEmbeddedCapacity(): Promise<void> {
+    if (!this.config.embeddedAdmission || this.recoveryClosed) return Promise.resolve();
+    if (this.capacityPass) return this.capacityPass;
+    const generation = this.capacityGeneration;
+    const eligible = () => !this.recoveryClosed && generation === this.capacityGeneration;
+    this.capacityPass = Promise.resolve()
+      .then(async () => {
+        if (!eligible()) return;
+        let runs = this.store.listCapacityCandidates(this.capacityCursor, 32);
+        if (!runs.length && this.capacityCursor) {
+          this.capacityCursor = '';
+          runs = this.store.listCapacityCandidates('', 32);
+        }
+        for (const observed of runs) {
+          if (!eligible()) break;
+          this.capacityCursor = observed.id;
+          const run = this.store.getCrewRun(observed.tenantId, observed.id);
+          if (!run || run.config.mode !== 'autonomous' || !this.hasMemberCapacity(run)) continue;
+          try {
+            await this.awaitCapacityDispatch(this.ensurePlanner(run.id, run.tenantId, true));
+            for (const role of this.rolesForRun(run)) {
+              if (!eligible()) break;
+              if (role.kind === 'coordinator') continue;
+              const model =
+                role.key === 'worker'
+                  ? run.config.models.worker
+                  : role.key === 'reviewer'
+                    ? run.config.models.reviewer
+                    : undefined;
+              await this.awaitCapacityDispatch(
+                this.spawnMember(run, role.key, model, undefined, undefined, true).then(
+                  () => undefined,
+                  () => undefined,
+                ),
+              );
+            }
+          } catch {
+            if (!this.recoveryClosed)
+              withCrewRun(run.id).warn('Deferred crew capacity check could not complete');
+          }
+        }
+      })
+      .finally(() => {
+        this.capacityPass = undefined;
+      });
+    return this.capacityPass;
+  }
+
   private reserveMember(run: CrewRun, role: string): CrewMember {
+    if (this.config.embeddedAdmission && (this.recoveryClosed || !this.hasMemberCapacity(run)))
+      throw new PostboxError('CONFLICT', 'No embedded member capacity is available');
     const now = this.clock.now().toISOString();
     const memberActorId = newId();
     const actor: Actor = {
@@ -2598,6 +3465,13 @@ export class CrewService {
       createdAt: now,
     };
     this.store.insertCrewMember(member);
+    if (this.config.embeddedAdmission) {
+      if (role === 'planner') {
+        for (const request of this.pendingRequests(run.id))
+          if (request.result.status === 'pending')
+            this.recordCapacity(run, 'covered', `request:${request.key}`);
+      } else this.recordCapacity(run, 'covered', `role:${role}`);
+    }
     return member;
   }
 
@@ -2607,6 +3481,8 @@ export class CrewService {
     model?: string,
     roleRoster?: string,
     reserved?: CrewMember,
+    deferredOnly = false,
+    eagerReviewer = false,
   ): Promise<CrewMember> {
     if (this.recoveryClosed) throw new SpawnFailure('not_started', 'engine is shutting down');
     const currentRun = this.store.getCrewRun(run.tenantId, run.id);
@@ -2619,7 +3495,54 @@ export class CrewService {
       throw new SpawnFailure('not_started', 'run no longer admits this member');
     const roleDef =
       this.rolesForRun(run).find((r) => r.key === role) ?? this.crewRoles.get(run.tenantId, role);
-    const member = reserved ?? this.reserveMember(run, role);
+    const member =
+      reserved ??
+      (!this.config.embeddedAdmission
+        ? this.reserveMember(run, role)
+        : this.store.withCrewTransaction(run.tenantId, run.id, null, () => {
+            const slot = roleDef.kind === 'coordinator' ? 'planner' : roleDef.kind;
+            const key = `role:${role}`;
+            const members = this.store.listCrewMembers(run.id).filter((m) => m.role === role);
+            const noPrevious = members.length === 0;
+            if (
+              slot === 'reviewer' &&
+              members.some((m) => m.state === 'active' || m.state === 'spawning')
+            )
+              return null;
+            if (
+              deferredOnly &&
+              (this.unsettledReviewDispatch(currentRun) ||
+                !noPrevious ||
+                this.capacityRecorded(currentRun, 'covered', key) ||
+                !this.capacityRecorded(currentRun, 'deferred', key) ||
+                this.hasUnresolvedReviewRecovery(currentRun))
+            )
+              return null;
+            if (
+              slot !== 'planner' &&
+              !this.embeddedRosterWork(currentRun, role, slot, deferredOnly) &&
+              !(
+                eagerReviewer &&
+                slot === 'reviewer' &&
+                currentRun.state === 'executing' &&
+                currentRun.summary?.manualPause !== true
+              )
+            )
+              return null;
+            if (!this.hasMemberCapacity(currentRun)) {
+              if (
+                noPrevious &&
+                !this.capacityRecorded(currentRun, 'covered', key) &&
+                !this.unsettledReviewDispatch(currentRun) &&
+                !this.supervision.hasActiveHandoff(currentRun) &&
+                !this.hasUnresolvedReviewRecovery(currentRun)
+              )
+                this.recordCapacity(currentRun, 'deferred', key);
+              return null;
+            }
+            return this.reserveMember(currentRun, role);
+          }));
+    if (!member) throw new SpawnFailure('not_started', 'no eligible member placement');
     const memberActorId = member.id;
     let result: SpawnResult;
     try {
@@ -2694,7 +3617,7 @@ export class CrewService {
     const recovery = this.changeRecords(run.id)
       .filter((r) => r.kind === 'review_recovery')
       .at(-1);
-    if (!recovery && !this.supervision.originFor(run)) return this.spawner.spawn(request);
+    if (!recovery && !this.supervision.originFor(run)) return this.dispatchMember(request);
     const key = newId();
     this.store.withCrewTransaction(run.tenantId, run.id, null, () => {
       const current = this.store.getCrewRun(run.tenantId, run.id);
@@ -2739,7 +3662,7 @@ export class CrewService {
       });
     };
     let timer: NodeJS.Timeout | undefined;
-    const pending = Promise.resolve().then(() => this.spawner.spawn(request));
+    const pending = Promise.resolve().then(() => this.dispatchMember(request));
     void pending.then(
       (result) => {
         if (this.recoveryClosed) return;

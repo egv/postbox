@@ -7,8 +7,9 @@ in its own process** so there is no separate daemon to run (feature 013).
 
 ## Layout
 
-- `server.ts` — **boots the engine embedded in this (bb-managed) process** on an
-  ephemeral loopback port (feature 013), then exposes typed RPC (`listRuns`,
+- `server.ts` — registers an engine service that boots **after BB commits the
+  plugin**, on an ephemeral loopback port. RPC and tools report not ready
+  during startup or reload. The bridge exposes typed RPC (`listRuns`,
   `getRun`, `pauseRun`/`resumeRun`/`cancelRun`/`steerRun`, roles, project config,
   `startCrewFromThread`) and the crew agent tools over it. Setting `engineBaseUrl`
   instead points it at an **external** engine (the remote / multi-user opt-in), in
@@ -27,8 +28,8 @@ in its own process** so there is no separate daemon to run (feature 013).
 
 ```bash
 npm install
-npm --prefix .. run build:plugin-engine   # generate vendor/engine.mjs from src/embed.ts
-bb plugin install .                        # register this plugin (embeds the engine)
+npm --prefix .. run build:plugin-engine   # generate engine and shared runtime contracts
+bb plugin install .                       # BB 0.50.1 or later
 bb plugin dev                              # rebuild + reload on save
 ```
 
@@ -36,7 +37,19 @@ Open the **Postbox** entry in the bb sidebar. No engine process to start.
 
 ## Settings (`bb plugin config postbox`)
 
-- `hideCrewThreads` — **true by default**. Crew members are hidden from the ordinary sidebar; set to false to show them. Changes reconcile existing members automatically. Manual per-thread visibility changes are reset to this global preference on the next reconciliation.
+- `hideCrewThreads` and `organizeCrewThreads` remain stored for compatibility.
+  This plugin does not organize or archive threads. Use the separate Postbox
+  Organizer companion for those operations.
+- `globalMemberLimit` — tenant-wide cap for active and spawning members of all
+  roles in the embedded engine. `0` inherits a valid `POSTBOX_MAX_WORKERS`
+  setting or defaults to 16. Lowering the cap does not stop existing members.
+- `workerDecisionApproval` and `reviewReopenApproval` — exact, blank-by-default
+  operator grants for `bb postbox resolve-decision` and `bb postbox reopen-review`.
+  These require the embedded engine and a matching CLI thread/project. Consult
+  the command usage and rollout runbook before setting either grant.
+- `consultationHostId` — optional same-engine-host binding for ordinary
+  Advisor/Council. Read at committed startup; reload to pick up a new binding.
+  The agent receives analysis-only guidance, not enforced read-only isolation.
 - `engineBaseUrl` — **blank by default = run the engine in-process.** Set it to an
   external engine's base URL to use that instead (remote / multi-user).
 - `engineToken` — **secret**, server-only; used only with an external multi-user
@@ -68,44 +81,34 @@ Crew writers and reviewers retain their existing publication restrictions.
 ## Build
 
 ```bash
-npm --prefix .. run build:plugin-engine   # vendor/engine.mjs (run when src/ changes)
+npm --prefix .. run build:plugin-engine   # vendor bundles for engine and runtime contracts
 bb plugin build                           # dist/server.js + dist/app.js + dist/app.css
 ```
 
-With the default embedded engine, crew activity triggers thread organization and
-cleanup automatically. For an optional external engine, startup, native thread
-events, and changes made through Postbox's panel or agent tools trigger refreshes.
-A new thread also gets bounded retries for up to ten seconds while its crew link
-is recorded. Direct external-engine changes after that window need a later native or Postbox
-event, or a plugin restart, to refresh titles and grouping. Manual cleanup can
-still preview or archive eligible finished threads.
+The path installer requires both generated `vendor/*.mjs` bundles to be inside
+this directory and the locked Linux/macOS native dependency to match the BB
+worker's Node ABI. `getRuntimeIdentity` is a bounded, read-only check of loaded
+build IDs, readiness, worker ABI, and opened embedded data path.
 
 ## Crew threads and cleanup
 
-Postbox groups each crew beneath its coordinator and gives managed threads short
-role and task titles. Later manual title or parent changes are preserved. The run view shows a compact member overview above the activity feed, even when details are closed. Names are shared with task assignees and activity; numbers remain stable while the run view is open. Runtime status comes from native threads, while terminal crew membership is shown separately. Missing or failed runtime reads appear as unknown. Task and activity text can be inspected via its tooltip. Open a
-hidden member from the overview; direct thread links and crew tools
-continue to work. Visibility is metadata only and does not interrupt agents. Once a
-run is done or stopped, eligible settled threads are archived automatically;
-conversations and crew records remain available.
+The run list shows active crews by default. Toggle **Show paused and finished**
+to see both history groups, newest first. The run view shows member and task
+status; hidden members remain openable from the overview. Missing runtime reads
+appear as unknown.
 
-Select **Clean finished threads** in the crew list to clean the existing backlog.
-The result reports archived, skipped, and failed counts and reasons. Pinned,
-active, queued, interaction-blocked, unsafe worktree, and unknown-environment
-threads remain unarchived (their visibility still follows the global preference). A coordinator stays when archiving it could take unsafe
-work with it. Retry the action after resolving a reported condition.
-
-For noninteractive use, call the Postbox plugin RPCs
-`previewFinishedCrewThreads` or `cleanupFinishedCrewThreads` with `null` input
-using the BB SDK plugin RPC client. Preview is read-only. Results contain totals
-and up to 100 entries; cleanup rechecks eligibility before applying changes.
+**Preview finished threads** remains read-only. Archive or other organization
+operations belong to the companion **Postbox Organizer** panel. The old
+`cleanupFinishedCrewThreads` RPC returns a typed refusal. Neither startup nor
+changes to the saved organizer preferences cause this plugin to write thread
+metadata.
 
 ### Historical crew inventory
 
 To include a trusted, explicitly extracted historical snapshot, install its
 version 1 catalog as `crew-history.json` beside the Postbox plugin storage
 `data.db`. The catalog records the source database path, SHA-256 and capture
-time, plus terminal run details. Postbox reads it on each organization pass; a
+time, plus terminal run details. Postbox reads it during preview and coverage; a
 missing file means no historical inventory, while an unreadable or invalid file
 produces an error. It does not import or reactivate orchestration records.
 
@@ -140,20 +143,15 @@ same-run task. A URL, an issue, or a worker's assertion alone does not satisfy
 the dependency. Postbox does not discover GitHub issues or import another run's
 tasks automatically. Completion awaiting review does not unblock dependents.
 
-## Integrated candidate lifecycle
+## Organizer ownership and recovery
 
-`organizeCrewThreads` controls automatic grouping/cleanup separately from
-`hideCrewThreads`. Manual preview/cleanup remain available with automation off.
-Enabling schedules a fresh reconciliation using the latest visibility choice.
-The integrated controller drains begun native work before its embedded engine
-closes; queued older automatic work is invalidated on preference changes.
-
-For a later coordinated transition from the temporary organizer host, carry its
-`enabled` choice to `organizeCrewThreads`, keep `hideCrewThreads`, the trusted
-history catalog and canonical `postbox.organization` metadata, and establish that
-its old native writes have settled before starting the main controller. Keep one
-writer and preserve manual ownership overrides. These are adoption requirements,
-not permission to reload an active shared engine.
+The independently hosted Postbox organizer companion remains the only writer
+for grouping and cleanup. Configure automation and visibility on the companion,
+not in Postbox: `organizeCrewThreads` and `hideCrewThreads` remain readable for
+compatibility but do not enable writes from this package. Postbox can preview
+cleanup and audit coverage; perform cleanup through the companion. Keep its
+trusted history catalog, canonical `postbox.organization` metadata, and manual
+ownership overrides intact. Do not run a second organizer against the same host.
 
 Recovery forms retain an idempotency key/revision for uncertain responses and
 refresh after definite conflicts. A task with an unresolved structured request

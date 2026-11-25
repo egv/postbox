@@ -83,6 +83,7 @@ export class MemoryStore implements Store {
   private crewRuns = new Map<string, CrewRun>();
   private crewMembers = new Map<string, CrewMember>();
   private tasks = new Map<string, Task>();
+  private taskFailureProofs = new Map<string, string>();
   private crewRevisions = new Map<string, number>();
   private supervisionRecords: SupervisionRecord[] = [];
   private supervisionCursor: SupervisionCursor | undefined;
@@ -180,6 +181,7 @@ export class MemoryStore implements Store {
       crewRuns: this.crewRuns,
       crewMembers: this.crewMembers,
       tasks: this.tasks,
+      taskFailureProofs: this.taskFailureProofs,
       crewRevisions: this.crewRevisions,
       crewRecords: this.crewRecords,
       supervisionRecords: this.supervisionRecords,
@@ -209,6 +211,7 @@ export class MemoryStore implements Store {
       this.crewRuns = snapshot.crewRuns;
       this.crewMembers = snapshot.crewMembers;
       this.tasks = snapshot.tasks;
+      this.taskFailureProofs = snapshot.taskFailureProofs;
       this.crewRevisions = snapshot.crewRevisions;
       this.crewRecords = snapshot.crewRecords;
       this.supervisionRecords = snapshot.supervisionRecords;
@@ -455,6 +458,14 @@ export class MemoryStore implements Store {
       .map((r) => structuredClone(r));
   }
 
+  listCapacityCandidates(afterRunId: string, limit: number): CrewRun[] {
+    return [...this.crewRuns.values()]
+      .filter((r) => r.id > afterRunId && ['executing', 'reviewing', 'paused'].includes(r.state))
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+      .slice(0, limit)
+      .map((r) => structuredClone(r));
+  }
+
   insertCrewMember(member: CrewMember): void {
     assertCrewMutationAllowed();
     this.crewMembers.set(member.id, structuredClone(member));
@@ -529,7 +540,7 @@ export class MemoryStore implements Store {
       JSON.stringify([record.tenantId, record.crewRunId, record.kind, record.key]),
       snapshotRecord(record),
     );
-    this.bumpCrewRevision(record.crewRunId);
+    if (record.kind !== 'embedded_capacity') this.bumpCrewRevision(record.crewRunId);
     return structuredClone(record);
   }
 
@@ -623,9 +634,18 @@ export class MemoryStore implements Store {
       .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
       .map((t) => structuredClone(t));
   }
+  getTaskFailureProof(tenantId: string, id: string): string | null {
+    if (this.tasks.get(id)?.tenantId !== tenantId) return null;
+    return this.taskFailureProofs.get(id) ?? null;
+  }
+  setTaskFailureProof(tenantId: string, id: string, eventId: string): void {
+    assertCrewMutationAllowed();
+    if (this.tasks.get(id)?.tenantId === tenantId) this.taskFailureProofs.set(id, eventId);
+  }
   updateTask(task: Task): void {
     assertCrewMutationAllowed();
     this.tasks.set(task.id, structuredClone(task));
+    this.taskFailureProofs.set(task.id, '');
     this.bumpCrewRevision(task.crewRunId);
   }
   claimOneReadyTask(
@@ -649,6 +669,7 @@ export class MemoryStore implements Store {
     if (!task) return undefined;
     const claimed: Task = { ...task, state: 'claimed', claimedBy: workerActorId, updatedAt: now };
     this.tasks.set(task.id, claimed);
+    this.taskFailureProofs.set(task.id, '');
     this.bumpCrewRevision(crewRunId);
     return structuredClone(claimed);
   }

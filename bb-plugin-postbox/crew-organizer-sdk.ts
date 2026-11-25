@@ -1,10 +1,16 @@
 import type { PluginBbSdk } from '@get-bb/plugin-sdk';
 import { createCrewOrganizer, type NativeAdapter, type ThreadView, type RunSource, type CrewThreadVisibility } from './crew-organizer';
 
-export function createNativeAdapter(sdk: PluginBbSdk): NativeAdapter {
+export function createNativeAdapter(sdk: PluginBbSdk, fence?: { signal: AbortSignal; assertCurrent(): void }): NativeAdapter {
+  async function read<T>(call: (options: { signal?: AbortSignal }) => Promise<T>): Promise<T> {
+    fence?.assertCurrent();
+    const result = await call(fence ? { signal: fence.signal } : {});
+    fence?.assertCurrent();
+    return result;
+  }
   return {
     async get(id): Promise<ThreadView> {
-      const t = await sdk.threads.get({ threadId: id });
+      const t = await read(options => sdk.threads.get({ threadId: id, ...options }));
       return { visibility: t.visibility, id: t.id, title: t.title, parentThreadId: t.parentThreadId, archivedAt: t.archivedAt, deletedAt: t.deletedAt, pinnedAt: t.pinnedAt, status: t.status, runtimeStatus: t.runtime.displayStatus, background: t.activeBackgroundAgentCount, queued: t.queuedMessageCount, environmentId: t.environmentId };
     },
     async setVisibility(id, visibility) {
@@ -12,7 +18,7 @@ export function createNativeAdapter(sdk: PluginBbSdk): NativeAdapter {
       if (result.visibility !== visibility) throw new Error('Visibility update not applied');
     },
     async metadata(id) {
-      const value = await sdk.threads.getPluginMetadata({ threadId: id, pluginId: 'postbox' });
+      const value = await read(options => sdk.threads.getPluginMetadata({ threadId: id, pluginId: 'postbox', ...options }));
       return value.organization ?? null;
     },
     async setMetadata(id, value) {
@@ -23,11 +29,11 @@ export function createNativeAdapter(sdk: PluginBbSdk): NativeAdapter {
       if ((field === 'title' ? result.title : result.parentThreadId) !== value) throw new Error('Update not applied');
     },
     async safe(id) {
-      const thread = await sdk.threads.get({ threadId: id });
+      const thread = await read(options => sdk.threads.get({ threadId: id, ...options }));
       if (thread.deletedAt || thread.archivedAt) return 'Thread unavailable';
       if (thread.pinnedAt !== null) return 'Pinned';
       if (!['idle', 'error'].includes(thread.status) || !['idle', 'error'].includes(thread.runtime.displayStatus) || thread.activeBackgroundAgentCount > 0) return 'Active work';
-      const row = (await sdk.threads.list({ threadIds: [id], includeHidden: true })).find(item => item.id === id);
+      const row = (await read(options => sdk.threads.list({ threadIds: [id], includeHidden: true, ...options }))).find(item => item.id === id);
       if (!row || !row.activity || typeof row.hasPendingInteraction !== 'boolean' || !['none', 'waiting', 'failed'].includes(row.queuedWork)) return 'Unknown activity';
       if (row.environmentId !== thread.environmentId) return 'Environment changed';
       if (row.archivedAt !== null || row.deletedAt !== null) return 'Thread unavailable';
@@ -38,23 +44,24 @@ export function createNativeAdapter(sdk: PluginBbSdk): NativeAdapter {
       if (counts.some(count => count > 0)) return 'Active work';
       if (row.queuedWork !== 'none') return 'Queued work';
       if (row.hasPendingInteraction) return 'Pending interaction';
-      if (thread.queuedMessageCount > 0 || (await sdk.threads.queuedMessages.list({ threadId: id })).length) return 'Queued work';
-      if ((await sdk.threads.interactions.list({ threadId: id })).some(x => x.status === 'pending' || x.status === 'resolving')) return 'Pending interaction';
-      if (!thread.environmentId) return 'Unknown environment';
-      const env = await sdk.environments.get({ environmentId: thread.environmentId });
+      if (thread.queuedMessageCount > 0 || (await read(options => sdk.threads.queuedMessages.list({ threadId: id, ...options }))).length) return 'Queued work';
+      if ((await read(options => sdk.threads.interactions.list({ threadId: id, ...options }))).some(x => x.status === 'pending' || x.status === 'resolving')) return 'Pending interaction';
+      const environmentId = thread.environmentId;
+      if (!environmentId) return 'Unknown environment';
+      const env = await read(options => sdk.environments.get({ environmentId, ...options }));
       if (env.managed !== false || env.workspaceProvisionType !== 'unmanaged') return 'Managed or unknown environment';
       return null;
     },
     async descendants(id) {
-      const descendants = await sdk.threads.experimental_listDescendants({ threadIds: [id], includeArchived: true, includeHidden: true });
-      const cascade = await sdk.threads.experimental_listCascade({ threadIds: [id], action: 'archive' });
+      const descendants = await read(options => sdk.threads.experimental_listDescendants({ threadIds: [id], includeArchived: true, includeHidden: true, ...options }));
+      const cascade = await read(options => sdk.threads.experimental_listCascade({ threadIds: [id], action: 'archive', ...options }));
       const row = descendants.threads.find(x => x.threadId === id);
       const cascadeRow = cascade.threads.find(x => x.threadId === id);
       if (!row || !cascadeRow) throw new Error('Incomplete cascade');
       const all = [];
       for (const archived of [false, true]) {
         for (let offset = 0; ; offset += 100) {
-          const page = await sdk.threads.list({ archived, includeHidden: true, limit: 100, offset });
+          const page = await read(options => sdk.threads.list({ archived, includeHidden: true, limit: 100, offset, ...options }));
           all.push(...page);
           if (page.length < 100) break;
           if (offset >= 100000) throw new Error('Thread list too large');

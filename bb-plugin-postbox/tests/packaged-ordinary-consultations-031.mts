@@ -145,6 +145,8 @@ try {
       };
     });
     await plugin(host.bb);
+    const { startFakeCommittedService } = await import('./committed-service');
+    await startFakeCommittedService(host);
     const tool = host.harness.behavior.callAgentTool;
     if (boot === 1) {
       const prep = JSON.parse(

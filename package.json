@@ -1,6 +1,6 @@
 {
   "name": "postbox",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Agent message bus & crew orchestrator for bb",
   "type": "module",
@@ -16,8 +16,10 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint . && prettier --check .",
     "format": "prettier --write .",
+    "pretest": "npm run build:plugin-contracts",
     "test": "vitest run",
-    "build:plugin-engine": "esbuild src/embed.ts --bundle --platform=node --format=esm --outfile=bb-plugin-postbox/vendor/engine.mjs --external:better-sqlite3"
+    "build:plugin-engine": "esbuild src/embed.ts --bundle --platform=node --format=esm --outfile=bb-plugin-postbox/vendor/engine.mjs --external:better-sqlite3 && npm run build:plugin-contracts",
+    "build:plugin-contracts": "esbuild src/plugin-contracts.ts --bundle --platform=node --format=esm --outfile=bb-plugin-postbox/vendor/plugin-contracts.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",

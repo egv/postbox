@@ -8,6 +8,7 @@ import type { BbPluginApi, JsonValue } from '@get-bb/plugin-sdk';
 import { makeHarness } from '../../tests/helpers';
 import { SqliteStore } from '../../src/store/sqlite/sqlite-store';
 import type { FollowupView, HandoffView } from '../../src/domain/supervision';
+import { startFakeCommittedService } from './committed-service';
 
 const { default: plugin } = (await import(new URL('../dist/server.js', import.meta.url).href)) as {
   default(bb: BbPluginApi): Promise<void>;
@@ -23,12 +24,6 @@ const external = createFakePluginHost({
   settings: { engineBaseUrl: address, organizeCrewThreads: false, hideCrewThreads: false },
 });
 let embedded: ReturnType<typeof createFakePluginHost> | undefined;
-let releaseWrite = () => {};
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => { resolve = done; });
-  return { promise, resolve };
-}
 async function deadline<T>(promise: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -53,6 +48,7 @@ try {
   const task = fake.services.crew.claimTask({ ...op, actorId: worker.id }, run.id)!;
   await fake.services.crew.reportOutcome({ ...op, actorId: worker.id }, run.id, task.id, 'failed');
   await plugin(external.bb);
+  await startFakeCommittedService(external);
   // 028: the actual packaged native tool carries a cap finding through correction.
   const recoveryRun = await fake.services.crew.start(op, {
     brief: 'Synthetic bounded review recovery', workingContext: { repoPath: directory },
@@ -134,10 +130,6 @@ try {
     environmentId: 'synthetic-env', status: 'active', runtime: { ...defaults.runtime, displayStatus: 'active' },
   });
   let metadata: Record<string, JsonValue> = {};
-  let blocked = false;
-  const started = deferred();
-  const barrier = deferred();
-  releaseWrite = barrier.resolve;
   const supervisor = { threadId: 'thr_packaged_owner', projectId: 'prj_packaged' };
   const resolver = join(directory, 'synthetic-thread-resolver');
   writeFileSync(resolver, `#!${process.execPath}\n` + [
@@ -154,23 +146,33 @@ try {
     sdk: { threads: {
       send: async () => { throw new Error('Synthetic lost SDK send response'); },
       get: async ({ threadId }) => {
+        if (threadId === supervisor.threadId) return makeThreadResponse({ id: threadId, projectId: supervisor.projectId });
         if (threadId !== thread.id) throw new Error('Synthetic roster has no organizer metadata');
         return thread;
       },
       getPluginMetadata: async () => metadata,
       updatePluginMetadata: async (input: { set?: Record<string, JsonValue> }) => { metadata = { ...metadata, ...input.set }; return metadata; },
       update: async (input: { title?: string | null; parentThreadId?: string | null; visibility?: 'hidden' | 'visible' }) => {
-        if (blocked && input.visibility) { started.resolve(); await barrier.promise; }
         Object.assign(thread, input);
         return thread;
       },
     } },
   });
   await plugin(embedded.bb);
+  const preReady = await embedded.harness.behavior.callRpc('listRuns', null) as { ok: boolean; error?: { code: string } };
+  assert.equal(preReady.error?.code, 'engineNotReady');
+  const embeddedService = await startFakeCommittedService(embedded);
   assert.equal(embedded.harness.inspection.sdk.callsTo('threads.update').length, 0);
-  const entry = embedded.harness.logEntries.find((item) => item.message.includes('postbox embedded engine listening at'))!;
-  const engineAddress = entry.message.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
-  assert.ok(engineAddress);
+  const identity = await embedded.harness.behavior.callRpc('getRuntimeIdentity', { nonce: 'private_fixture_1234' }) as { ok: boolean; data?: { dataPath: string; nodeAbi: string } };
+  assert.equal(identity.ok, true);
+  assert.equal(identity.data?.dataPath, databasePath);
+  assert.equal(identity.data?.nodeAbi, process.versions.modules);
+  let engineAddress = '';
+  const probeFetch = globalThis.fetch;
+  globalThis.fetch = (input, init) => { engineAddress = new URL(String(input)).origin; return probeFetch(input, init); };
+  try { await embedded.harness.behavior.callRpc('listRuns', null); }
+  finally { globalThis.fetch = probeFetch; }
+  assert.match(engineAddress, /^http:\/\/127\.0\.0\.1:\d+$/);
 
   const native = embedded.harness.behavior.callAgentTool;
   const cli = embedded.harness.behavior.runCli;
@@ -281,39 +283,63 @@ try {
   }
   assert.equal(JSON.stringify({ producer, consumer, owned, linked, disposedDuty, sends, logs: embedded.harness.logEntries })
     .includes(privateProof!), false);
-  await embedded.harness.behavior.setSettings({ organizeCrewThreads: true, hideCrewThreads: true });
-  await embedded.harness.behavior.callRpc('previewFinishedCrewThreads', null);
-  assert.equal(thread.visibility, 'hidden');
-  thread.title = 'Manual title retained across handoff';
-  thread.visibility = 'visible';
-  const directGuidance = () => fetch(`${engineAddress}/v1/crew/runs/synthetic-terminal/guidance`, {
-    method: 'POST', headers: { 'content-type': 'application/json', 'x-postbox-actor': 'synthetic-observer' },
-    body: JSON.stringify({ guidance: 'Synthetic direct activity bridge' }),
+  // Exercise the real bundled grant path, not a direct service call.
+  const approvalRun = await cli(['crew', 'synthetic approval', '--repo', directory, '--project', supervisor.projectId], supervisor);
+  const approvalId = (approvalRun.stdout ?? '').match(/Started crew run ([A-Z0-9]+)/)?.[1];
+  assert.ok(approvalId);
+  await native('crew_submit_plan', { tasks: [{ id: 'accept', description: 'synthetic refusal' }] }, await memberCtx(approvalId, 'planner'));
+  const refusedTask = await claim(approvalId);
+  await native('crew_report_outcome', { taskId: refusedTask.id, expectedAttempt: 0, outcome: 'failed' }, await memberCtx(approvalId, 'worker'));
+  const activity = await readEngine<Array<{ kind: string; id: string }>>(`/crew/runs/${approvalId}/activity`);
+  const failure = activity.find(e => e.kind === 'task_failed')!;
+  const approvalArgv = ['resolve-decision', approvalId, 'accept', failure.id, 'synthetic exact scope'];
+  assert.equal((await cli(approvalArgv, supervisor)).exitCode, 1);
+  await embedded.harness.behavior.setSettings({ workerDecisionApproval: `${supervisor.threadId}/${approvalId}/accept/${failure.id}`, organizeCrewThreads: true, hideCrewThreads: true });
+  assert.match((await cli(approvalArgv, supervisor)).stdout ?? '', /Approval recorded/);
+  assert.match((await cli(approvalArgv, supervisor)).stdout ?? '', /already consumed/);
+  const reviewStart = await fetch(`${engineAddress}/v1/crew/runs`, {
+    method: 'POST', headers: { 'x-postbox-actor': supervisor.threadId, 'content-type': 'application/json' },
+    body: JSON.stringify({ brief: 'synthetic review approval', workingContext: { repoPath: directory, bbProject: supervisor.projectId }, config: { workerConcurrency: 1, reviewIterationCap: 1 } }),
   });
-  assert.equal((await directGuidance()).status, 202);
-  await embedded.harness.behavior.callRpc('previewFinishedCrewThreads', null);
-  assert.equal(thread.visibility, 'hidden');
-  assert.equal(thread.title, 'Manual title retained across handoff');
-  assert.ok(embedded.harness.inspection.sdk.callsTo('threads.updatePluginMetadata').every(([input]) =>
-    input && typeof input === 'object' && 'pluginId' in input && input.pluginId === 'postbox'));
-
-  thread.visibility = 'visible';
-  blocked = true;
-  await directGuidance();
-  await deadline(started.promise);
-  let disposed = false;
-  const shutdown = embedded.harness.lifecycle.dispose().then(() => { disposed = true; });
-  await Promise.resolve();
-  assert.equal(disposed, false);
-  assert.equal((await fetch(`${engineAddress}/v1/crew/runs`, { headers: { 'x-postbox-actor': 'probe' } })).status, 200);
-  releaseWrite();
-  await deadline(shutdown);
+  assert.equal(reviewStart.status, 201);
+  const { id: reviewRunId } = await reviewStart.json() as { id: string };
+  await native('crew_submit_plan', { tasks: [{ id: 'rework', description: 'synthetic review task' }] }, await memberCtx(reviewRunId, 'planner'));
+  const reviewedTask = await claim(reviewRunId);
+  await native('crew_report_outcome', { taskId: reviewedTask.id, expectedAttempt: 0, outcome: 'completed' }, await memberCtx(reviewRunId, 'worker'));
+  const parked = asJson<{ state: string; attempt: number }>(await native('crew_submit_review', {
+    taskId: reviewedTask.id, expectedAttempt: 0, decision: 'NEEDS_WORK', feedback: 'independent synthetic review',
+  }, await memberCtx(reviewRunId, 'reviewer')));
+  assert.equal(parked.state, 'needs_human');
+  assert.equal(parked.attempt, 1);
+  const reviewRun = await readEngine<{ revision: number; reviewRecoveries: { reviewId: string }[] }>(`/crew/runs/${reviewRunId}`);
+  const escalatedReview = asJson<{ state: string }>(await native('crew_recover_review', {
+    taskId: reviewedTask.id, reviewId: reviewRun.reviewRecoveries[0]!.reviewId, key: 'escalate', expectedRevision: reviewRun.revision, action: 'escalate', guidance: 'exact operator review',
+  }, await memberCtx(reviewRunId, 'planner')));
+  assert.equal(escalatedReview.state, 'needs_human');
+  const reviewArgs = ['reopen-review', reviewRunId, 'rework', '1', 'synthetic reviewed scope'];
+  assert.equal((await cli(reviewArgs, supervisor)).exitCode, 1);
+  await embedded.harness.behavior.setSettings({ reviewReopenApproval: `${supervisor.threadId}/${reviewRunId}/rework/1` });
+  assert.match((await cli(reviewArgs, supervisor)).stdout ?? '', /Approval recorded/);
+  assert.match((await cli(reviewArgs, supervisor)).stdout ?? '', /already consumed/);
+  assert.equal((await cli([...reviewArgs.slice(0, 4), 'changed review scope'], supervisor)).exitCode, 1);
+  const preview = await embedded.harness.behavior.callRpc('previewFinishedCrewThreads', null) as { ok: boolean };
+  const cleanup = await embedded.harness.behavior.callRpc('cleanupFinishedCrewThreads', null) as { ok: boolean; error?: { message: string } };
+  assert.equal(preview.ok, true);
+  assert.equal(cleanup.ok, false);
+  assert.match(cleanup.error?.message ?? '', /companion/);
+  assert.equal(thread.visibility, 'visible');
+  assert.equal(embedded.harness.inspection.sdk.callsTo('threads.update').length, 0);
+  assert.equal(embedded.harness.inspection.sdk.callsTo('threads.updatePluginMetadata').length, 0);
+  embeddedService.controller.abort();
+  await deadline(embeddedService.done);
   await assert.rejects(fetch(`${engineAddress}/v1/crew/runs`));
   const reopened = new SqliteStore(databasePath);
   try {
     const persisted = [sourceRun, consumerRun].flatMap((id) => reopened.listSupervisionRecords('default', { runId: id }));
     assert.ok(persisted.some((record) => record.kind === 'command' && record.operation === 'resolve'));
     assert.equal(JSON.stringify(persisted).includes(privateProof!), false);
+    assert.equal(reopened.listCrewActivity(reviewRunId).filter(e => e.kind === 'task_reopened').length, 1);
+    assert.equal(reopened.listReviewsForTask(reviewedTask.id).length, 1);
   } finally { reopened.close(); }
   assert.equal(embedded.harness.inspection.sdk.callsTo('threads.spawn').length, 0);
   assert.equal(external.harness.inspection.sdk.callsTo('threads.spawn').length, 0);
@@ -321,16 +347,16 @@ try {
     packagedServer: 'passed', externalEngine: 'synthetic FakeSpawner/FakeWaker only',
     embeddedEngine: 'actual bundled engine; disposable SQLite, FakeSpawner, NoopWaker and synthetic resolver executable',
     retryReplay: 'same durable result; one attempt', nativeConflictStatus: 409,
-    staleNativeReview: 'rejected; zero reviews inserted', directActivityBridge: 'observed native reconciliation',
-    preferenceAndOwnership: 'disabled startup, hidden before first write, manual title preserved, canonical postbox metadata',
-    sdkLifecycle: 'actual SDK hook awaited begun native write before embedded HTTP closure',
+    staleNativeReview: 'rejected; zero reviews inserted',
+    preferenceAndOwnership: 'read-only preview, cleanup refused, no embedded organizer writes when preferences true',
+    sdkLifecycle: 'committed startup and abort drained before embedded HTTP closure',
+    operatorApproval: 'both real bundled CLI exact grants, durable continuation, and scope-preserving replay',
     nativeSupervision: 'private SDK origin bound; member refused; all four native operator tools exercised; actor-only receipts; no proof leakage',
     cliSupervision: 'forwarded context refuses required without writes; auto and off are unbound',
     supervisorWake: 'actual SDK send seam in auto mode, synthetic lost response',
     sdkAgentsSpawned: 0, liveEngineUsed: false, productionAdoption: false,
   }));
 } finally {
-  releaseWrite();
   await embedded?.harness.lifecycle.dispose();
   await external.harness.lifecycle.dispose();
   await fake.app.close();

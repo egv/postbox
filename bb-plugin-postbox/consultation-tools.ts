@@ -1,16 +1,19 @@
 import { consultationSdkReads } from './consultation-sdk-reads';
+import { engineIsCurrent, ENGINE_NOT_READY, type GetConnection } from './lib/engine-service';
 import type { BbPluginApi, PluginAgentToolContext } from '@get-bb/plugin-sdk';
-import { checked } from '../src/domain/consultation';
-import { PreparationSchema } from '../specs/031-advisor-council/schemas';
 import {
+  checked,
+  PreparationSchema,
   allConsultationOperations as consultationOperations,
   isExecutionOperation,
   OrdinaryExecutionSchema,
-} from '../specs/031-advisor-council/ordinary-schemas';
+} from './vendor/plugin-contracts.mjs';
 interface Connection {
   baseUrl: string;
   token: string;
   ordinaryAvailable?: boolean;
+  signal?: AbortSignal;
+  assertCurrent?(): void;
 }
 type Operation = keyof typeof consultationOperations;
 const error = (code: string, message: string) => ({
@@ -23,14 +26,19 @@ async function forward(
   body: unknown,
   actor: string,
   signal?: AbortSignal,
+  onAdmission?: () => void,
 ) {
   const headers: Record<string, string> = { 'content-type': 'application/json' };
   if (cfg.token) headers.authorization = `Bearer ${cfg.token}`;
   else headers['x-postbox-actor'] = actor;
+  const encoded = JSON.stringify(body);
+  cfg.assertCurrent?.();
+  signal?.throwIfAborted();
+  onAdmission?.();
   const response = await fetch(`${cfg.baseUrl.replace(/\/+$/, '')}/v1/consultations/${operation}`, {
     method: 'POST',
     headers,
-    body: JSON.stringify(body),
+    body: encoded,
     signal,
   });
   const reader = response.body?.getReader();
@@ -60,9 +68,10 @@ async function forward(
       512 * 1024,
     );
   }
+  cfg.assertCurrent?.();
   return { ok: response.ok, data };
 }
-export function registerConsultationTools(bb: BbPluginApi, cfg: Connection): void {
+export function registerConsultationTools(bb: BbPluginApi, source: Connection | GetConnection): void {
   const reads = consultationSdkReads(bb);
   for (const [name, operation] of Object.entries(consultationOperations)) {
     const key = name as Operation;
@@ -84,11 +93,14 @@ export function registerConsultationTools(bb: BbPluginApi, cfg: Connection): voi
         },
       },
       async execute(input: unknown, ctx: PluginAgentToolContext) {
+        const cfg = typeof source === 'function' ? source(ctx.signal) : source;
+        if (!cfg) return error('ENGINE_NOT_READY', ENGINE_NOT_READY);
         if (cfg.token)
           return error(
             'FORBIDDEN',
             'Native consultation tools cannot use a shared external bearer identity; use authenticated HTTP.',
           );
+        let admitted = false;
         try {
           let body = checked(operation.schema, input);
           if (key === 'start') {
@@ -101,9 +113,13 @@ export function registerConsultationTools(bb: BbPluginApi, cfg: Connection): voi
                 'Native consultation execution requires the configured embedded adapter; use authenticated HTTP with explicit destination for external engines.',
               );
             {
-              const thread = await reads.bounded(ctx.signal, (signal) =>
+              const thread = await reads.bounded(cfg.signal ?? ctx.signal, (signal) =>
                 bb.sdk.threads.get({ threadId: ctx.threadId, signal }),
               );
+              // SDK reads may return despite cancellation. Never use those
+              // facts to produce a refusal or dispatch under a dead epoch.
+              cfg.assertCurrent?.();
+              cfg.signal?.throwIfAborted();
               if (
                 thread.id !== ctx.threadId ||
                 thread.projectId !== ctx.projectId ||
@@ -119,8 +135,11 @@ export function registerConsultationTools(bb: BbPluginApi, cfg: Connection): voi
             key,
             body,
             `postbox-consultation:${ctx.threadId}`,
-            ctx.signal,
+            cfg.signal ?? ctx.signal,
+            () => { admitted = true; },
           );
+          cfg.assertCurrent?.();
+          (cfg.signal ?? ctx.signal)?.throwIfAborted();
           return result.ok
             ? JSON.stringify(result.data)
             : {
@@ -128,6 +147,8 @@ export function registerConsultationTools(bb: BbPluginApi, cfg: Connection): voi
                 isError: true,
               };
         } catch {
+          if ((!admitted || key === 'get') && (!engineIsCurrent(cfg) || ctx.signal?.aborted))
+            return error('ENGINE_NOT_READY', ENGINE_NOT_READY);
           return error(
             'INTERNAL',
             'Consultation response unavailable; recover by replaying the same operation key or checking progress. Do not resend with a new key.',
@@ -173,12 +194,18 @@ export async function runConsultationCli(
       }),
     };
   }
+  let admitted = false;
+  const requestSignal = cfg.signal ?? signal;
   try {
-    const result = await forward(cfg, name as Operation, body, actor, signal);
+    const result = await forward(cfg, name as Operation, body, actor, requestSignal, () => { admitted = true; });
+    cfg.assertCurrent?.();
+    requestSignal?.throwIfAborted();
     return result.ok
       ? { exitCode: 0, stdout: JSON.stringify(result.data) }
       : { exitCode: 1, stderr: JSON.stringify(result.data) };
   } catch {
+    if ((!admitted || name === 'get') && (!engineIsCurrent(cfg) || requestSignal?.aborted))
+      return { exitCode: 1, stderr: JSON.stringify({ code: 'ENGINE_NOT_READY', message: ENGINE_NOT_READY }) };
     return {
       exitCode: 1,
       stderr: JSON.stringify({

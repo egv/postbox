@@ -53,6 +53,8 @@ export interface Config {
    * `max_parallel_workers` and the run gave no override (FR-006).
    */
   defaultProjectMaxWorkers: number;
+  /** Enforce the installed member cap at all reservation boundaries in embedded mode. */
+  embeddedAdmission?: boolean;
   /**
    * Max bytes of a repo's `.postbox/crew.yaml` the engine will read/parse
    * (feature 010 FR-002/FR-006). A larger file is rejected (treated as a parse

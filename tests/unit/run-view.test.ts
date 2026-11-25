@@ -1,4 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { makeHarness } from '../helpers';
+import { preservingConfigOperation } from '../../specs/031-advisor-council/schemas';
+import { config as consultations } from '../consultations/inputs';
 
 // A small hook host renders the real view and its children, with deterministic
 // effects and timers; SDK and RPC responses remain under each test's control.
@@ -123,6 +129,161 @@ afterEach(() => {
   dispose();
   vi.useRealTimers();
   vi.clearAllMocks();
+});
+
+it('blocks project Save on a mixed settings read, retries the pair, and retains cap drafts without pinning inherited roles', async () => {
+  // @ts-expect-error The plugin compiles JSX with its own tsconfig.
+  const { ProjectConfigEditor } = await import('../../bb-plugin-postbox/app.tsx');
+  const repoPath = mkdtempSync(join(tmpdir(), 'postbox-editor-baseline-'));
+  const engine = await makeHarness();
+  try {
+    const roles = engine.services.crewRoles;
+    const worker = roles.list('default').find((row) => row.key === 'worker')!;
+    roles.upsert('default', {
+      ...worker,
+      model: 'openai/inherited',
+      provider: 'codex',
+      reasoningLevel: 'high',
+    });
+    const rolePatches = {
+      worker: { label: 'Project worker', provider: '' },
+      reviewer: { label: 'Project reviewer', model: null },
+    };
+    engine.services.projectConfig.write(repoPath, {
+      maxParallelWorkers: 2,
+      roles: rolePatches,
+      consultations,
+    });
+    const fail = {
+      ok: false,
+      error: { code: 'engineNotReady', message: 'engine restarted while reading roles' },
+    };
+    let release!: (value: unknown) => void;
+    let held: Promise<unknown> | undefined = new Promise((resolve) => {
+      release = resolve;
+    });
+    const wrap = async (p: PromiseLike<{ statusCode: number; json(): unknown }>) => {
+      const res = await p;
+      expect(res.statusCode).toBe(200);
+      return { ok: true, data: res.json() };
+    };
+    const list = () =>
+      held ??
+      wrap(
+        engine.app.inject({
+          method: 'GET',
+          url: '/v1/crew/roles',
+          headers: { 'x-postbox-actor': 'operator' },
+        }),
+      );
+    const set = vi.fn((input: Record<string, unknown>) =>
+      wrap(
+        engine.app.inject({
+          method: 'POST',
+          url: '/v1' + preservingConfigOperation.path,
+          headers: { 'x-postbox-actor': 'operator' },
+          payload: input,
+        }),
+      ),
+    );
+    const call = async (op: string, input: Record<string, unknown>) => {
+      if (op === 'listRoles') return list();
+      if (op === 'setProjectConfig') return set(input);
+      expect(op).toBe('getProjectConfig');
+      const path = `/v1/crew/projects/config?repoPath=${encodeURIComponent(repoPath)}`;
+      if (input.withRoleBaseline && held) return held;
+      const cfg = await wrap(
+        engine.app.inject({
+          method: 'GET',
+          url: input.withRoleBaseline ? `${path}&withRoleBaseline=1` : path,
+          headers: { 'x-postbox-actor': 'operator' },
+        }),
+      );
+      // Frozen C18 uses the former two-read projection with the same fixture.
+      if (!input.withRoleBaseline || Object.hasOwn(cfg.data as object, 'globalRoles')) return cfg;
+      const baseline = (await list()) as { ok: boolean; data?: { roles: unknown } };
+      return baseline.ok
+        ? { ok: true, data: { ...(cfg.data as object), globalRoles: baseline.data!.roles } }
+        : baseline;
+    };
+    const root = { type: ProjectConfigEditor, props: { rpc: { call }, repoPath } };
+    const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+    const settle = async () => {
+      for (let i = 0; i < 8; i++) {
+        render(root);
+        host.effects.splice(0).forEach((effect) => effect());
+        await tick();
+      }
+      return all(render(root));
+    };
+    const button = (nodes: Node[], text: string) =>
+      nodes.find((node) => node.type === 'button' && node.text === text);
+    const click = (node: Node) => (node.props.onClick as () => void)();
+    const max = (nodes: Node[]) =>
+      nodes.find((node) => node.type === 'input' && node.props.placeholder === 'Global default')!;
+    await settle();
+    release(fail);
+    let nodes = await settle();
+    expect(button(nodes, 'Save file')?.props.disabled ?? true).toBe(true);
+    expect(set).not.toHaveBeenCalled();
+    held = undefined;
+    click(button(nodes, 'Retry settings')!);
+    nodes = await settle();
+    expect(button(nodes, 'Save file')?.props.disabled).toBe(false);
+    (max(nodes).props.onChange as (event: unknown) => void)({ target: { value: '4' } });
+    // A failed refresh with an existing draft must not re-enable the old save.
+    held = Promise.resolve(fail);
+    root.props.rpc = { call };
+    nodes = await settle();
+    expect(max(nodes).props.value).toBe('4');
+    expect(button(nodes, 'Save file')?.props.disabled).toBe(true);
+    click(button(nodes, 'Save file')!); // command guard, not just the disabled button
+    expect(set).not.toHaveBeenCalled();
+    held = undefined;
+    const newerConsultations = { ...consultations, advisor: 'b' };
+    engine.services.projectConfig.write(repoPath, {
+      maxParallelWorkers: 2,
+      consultations: newerConsultations,
+      roles: { reviewer: rolePatches.reviewer, worker: rolePatches.worker },
+    });
+    click(button(nodes, 'Retry settings')!);
+    nodes = await settle();
+    expect(max(nodes).props.value).toBe('4');
+    expect(button(nodes, 'Save file')?.props.disabled).toBe(false);
+    click(button(nodes, 'Save file')!);
+    await expect
+      .poll(() => engine.services.projectConfig.read(repoPath).maxParallelWorkers)
+      .toBe(4);
+    expect(set).toHaveBeenCalledOnce();
+    expect(engine.services.projectConfig.read(repoPath)).toEqual({
+      maxParallelWorkers: 4,
+      roles: { ...rolePatches, worker: { ...rolePatches.worker, provider: undefined } },
+      consultations: newerConsultations,
+    });
+    nodes = await settle();
+    (max(nodes).props.onChange as (event: unknown) => void)({ target: { value: '6' } });
+    roles.upsert('default', { ...worker, model: 'openai/changed' });
+    root.props.rpc = { call };
+    nodes = await settle();
+    expect(max(nodes).props.value).toBe('6');
+    expect(button(nodes, 'Save file')?.props.disabled).toBe(true);
+    expect(set).toHaveBeenCalledOnce();
+    click(button(nodes, 'Discard draft and reload')!);
+    nodes = await settle();
+    expect(max(nodes).props.value).toBe('4');
+    expect(button(nodes, 'Save file')?.props.disabled).toBe(false);
+    const fresh = await engine.app.inject({
+      method: 'GET',
+      url: `/v1/crew/projects/config?repoPath=${encodeURIComponent(repoPath)}`,
+      headers: { 'x-postbox-actor': 'operator' },
+    });
+    expect(fresh.json().roles.find((role: { key: string }) => role.key === 'worker').model).toBe(
+      'openai/changed',
+    );
+  } finally {
+    await engine.app.close();
+    rmSync(repoPath, { recursive: true, force: true });
+  }
 });
 
 it('wires the real run view to legacy RPC, SDK reads, identities, details and split navigation', async () => {

@@ -1,3 +1,5 @@
+import { PostboxError } from '../domain/errors';
+
 /**
  * In-process per-actor wakeup registry. A long-poll fetch waits here; a delivery
  * to that actor signals it to return promptly (research D6). Correctness never
@@ -5,6 +7,19 @@
  */
 export class WakeupRegistry {
   private waiters = new Map<string, Set<() => void>>();
+  private closed = false;
+
+  assertOpen(): void {
+    if (this.closed)
+      throw new PostboxError('CONFLICT', 'This Postbox engine epoch no longer serves bus waits.');
+  }
+
+  /** Wake all pending callers without letting them resume work under the old owner. */
+  close(): void {
+    this.closed = true;
+    for (const waiters of this.waiters.values()) for (const done of waiters) done();
+    this.waiters.clear();
+  }
 
   signal(actorId: string): void {
     const set = this.waiters.get(actorId);
@@ -14,13 +29,16 @@ export class WakeupRegistry {
 
   /** Resolve when the actor is signalled or after timeoutMs, whichever first. */
   wait(actorId: string, timeoutMs: number): Promise<void> {
+    if (this.closed) return Promise.resolve();
     return new Promise((resolve) => {
       let settled = false;
       const done = (): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        this.waiters.get(actorId)?.delete(done);
+        const pending = this.waiters.get(actorId);
+        pending?.delete(done);
+        if (pending?.size === 0) this.waiters.delete(actorId);
         resolve();
       };
       const timer = setTimeout(done, timeoutMs);

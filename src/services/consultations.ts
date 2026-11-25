@@ -196,6 +196,9 @@ export class ConsultationsService {
   reconcile(caller: Caller, input: unknown) {
     return this.ordinary.reconcile(this.owner(caller), input);
   }
+  revokeAdmission(): void {
+    this.ordinary.revokeAdmission();
+  }
   dispose() {
     this.ordinary.dispose();
   }

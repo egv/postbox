@@ -320,19 +320,41 @@ function toCrewActivity(r: CrewActivityRow): CrewActivityEvent {
 }
 
 /** Durable SQLite-backed Store (better-sqlite3, synchronous). */
+export type OpenSqliteDatabase = (path: string) => DB;
+
 export class SqliteStore implements Store {
   private db: DB;
 
-  constructor(dbPath: string) {
-    this.db = new Database(dbPath);
+  constructor(dbPath: string, openDatabase: OpenSqliteDatabase = (path) => new Database(path)) {
+    this.db = openDatabase(dbPath);
     // WAL + a busy timeout so a file-backed DB tolerates concurrent access
     // (e.g. the embedded engine plus any ad-hoc CLI/dev connection). Harmless
     // no-ops for the in-memory DB used in tests.
-    this.db.pragma('journal_mode = WAL');
-    this.db.pragma('busy_timeout = 5000');
-    this.db.exec(SCHEMA_SQL);
-    this.migrate();
-    this.seedBuiltinRoles(DEFAULT_TENANT);
+    try {
+      this.db.pragma('journal_mode = WAL');
+      this.db.pragma('busy_timeout = 5000');
+      this.db
+        .transaction(() => {
+          // Private evidence neither alters public crew revision nor replaces
+          // the original task/change revision transitions used by older stores.
+          const definition = this.db
+            .prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?")
+            .pluck();
+          const recordTrigger = definition.get('crew_record_revision_insert') as string | undefined;
+          if (recordTrigger && !recordTrigger.includes("WHEN NEW.kind <> 'embedded_capacity'"))
+            this.db.exec('DROP TRIGGER crew_record_revision_insert');
+          const taskTrigger = definition.get('task_revision_update') as string | undefined;
+          if (taskTrigger && !taskTrigger.includes('AFTER UPDATE OF'))
+            this.db.exec('DROP TRIGGER task_revision_update');
+          this.db.exec(SCHEMA_SQL);
+          this.migrate();
+          this.seedBuiltinRoles(DEFAULT_TENANT);
+        })
+        .immediate();
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
   }
 
   /**
@@ -471,6 +493,8 @@ export class SqliteStore implements Store {
     if (!taskColumns.includes('role')) {
       this.db.exec('ALTER TABLE task ADD COLUMN role TEXT');
     }
+    if (!taskColumns.includes('worker_failure_proof'))
+      this.db.exec('ALTER TABLE task ADD COLUMN worker_failure_proof TEXT');
     const roleColumns = (
       this.db.prepare('PRAGMA table_info(crew_role)').all() as Array<{ name: string }>
     ).map((c) => c.name);
@@ -907,6 +931,16 @@ export class SqliteStore implements Store {
     ).map(toCrewRun);
   }
 
+  listCapacityCandidates(afterRunId: string, limit: number): CrewRun[] {
+    return (
+      this.db
+        .prepare(
+          "SELECT * FROM crew_run WHERE id > ? AND state IN ('executing','reviewing','paused') ORDER BY id LIMIT ?",
+        )
+        .all(afterRunId, limit) as CrewRunRow[]
+    ).map(toCrewRun);
+  }
+
   insertCrewMember(m: CrewMember): void {
     assertCrewMutationAllowed();
     this.db
@@ -1164,6 +1198,18 @@ export class SqliteStore implements Store {
       .get(tenantId, id) as TaskRow | undefined;
     return r ? toTask(r) : undefined;
   }
+  getTaskFailureProof(tenantId: string, id: string): string | null {
+    const row = this.db
+      .prepare('SELECT worker_failure_proof FROM task WHERE tenant_id=? AND id=?')
+      .get(tenantId, id) as { worker_failure_proof: string | null } | undefined;
+    return row?.worker_failure_proof ?? null;
+  }
+  setTaskFailureProof(tenantId: string, id: string, eventId: string): void {
+    assertCrewMutationAllowed();
+    this.db
+      .prepare('UPDATE task SET worker_failure_proof=? WHERE tenant_id=? AND id=?')
+      .run(eventId, tenantId, id);
+  }
   listTasks(crewRunId: string): Task[] {
     const rows = this.db
       .prepare('SELECT * FROM task WHERE crew_run_id = ? ORDER BY id ASC')
@@ -1174,7 +1220,7 @@ export class SqliteStore implements Store {
     assertCrewMutationAllowed();
     this.db
       .prepare(
-        `UPDATE task SET description = ?, depends_on = ?, role = ?, state = ?, claimed_by = ?, attempt = ?, updated_at = ? WHERE id = ?`,
+        `UPDATE task SET description = ?, depends_on = ?, role = ?, state = ?, claimed_by = ?, attempt = ?, updated_at = ?, worker_failure_proof = '' WHERE id = ?`,
       )
       .run(
         t.description,
@@ -1206,7 +1252,9 @@ export class SqliteStore implements Store {
         .get(crewRunId, roleKey, roleKey) as TaskRow | undefined;
       if (!row) return undefined;
       this.db
-        .prepare("UPDATE task SET state = 'claimed', claimed_by = ?, updated_at = ? WHERE id = ?")
+        .prepare(
+          "UPDATE task SET state = 'claimed', claimed_by = ?, updated_at = ?, worker_failure_proof = '' WHERE id = ?",
+        )
         .run(workerActorId, now, row.id);
       return toTask({ ...row, state: 'claimed', claimed_by: workerActorId, updated_at: now });
     });

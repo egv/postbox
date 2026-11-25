@@ -119,6 +119,21 @@ it('native binds start to calling project and exact environment, rejecting an ov
   expect(calls.filter((c) => c.url.endsWith('/start'))).toHaveLength(prior);
 });
 
+it.each([true,false])('discards a late native Start readback after revocation (matching=%s)',async matches=>{
+  const {cfg,calls}=await engine(execution());
+  const epoch=new AbortController();
+  let release: ((value:ReturnType<typeof makeThreadResponse>)=>void)|undefined;
+  const host=createFakePluginHost({pluginId:'postbox',sdk:{threads:{get:async()=>new Promise<ReturnType<typeof makeThreadResponse>>(resolve=>{release=resolve;})}}});
+  hosts.push(host);
+  registerConsultationTools(host.bb,{...cfg,ordinaryAvailable:true,signal:epoch.signal,assertCurrent:()=>epoch.signal.throwIfAborted()});
+  const pending=host.harness.behavior.callAgentTool('postbox_consultation_start',{id:'consult'},{threadId:'caller',projectId:'project'});
+  await expect.poll(()=>Boolean(release)).toBe(true);
+  epoch.abort();
+  release!(makeThreadResponse({id:'caller',projectId:matches?'project':'stale-project',environmentId:'environment'}));
+  expect(await pending).toMatchObject({isError:true,content:[{type:'text',text:expect.stringContaining('ENGINE_NOT_READY')}]});
+  expect(calls).toEqual([]);
+});
+
 it('bounds and retrieves a schema-valid wire execution larger than the old 256KiB adapter limit', async () => {
   const view = execution();
   // Unicode in citations tests UTF8 wire bytes, not JS character counts.

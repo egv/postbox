@@ -3,7 +3,7 @@ import type { OrganizationResult } from "./crew-organizer";
 import type { EngineResult } from "./server";
 import type { CrewCoverage } from "./crew-organizer-history";
 
-export function CleanupAction({ cleanup, preview, audit }: { cleanup: () => Promise<EngineResult<OrganizationResult>>; preview?: () => Promise<EngineResult<OrganizationResult>>; audit?: () => Promise<EngineResult<CrewCoverage>> }) {
+export function CleanupAction({ cleanup, preview, audit }: { cleanup?: () => Promise<EngineResult<OrganizationResult>>; preview?: () => Promise<EngineResult<OrganizationResult>>; audit?: () => Promise<EngineResult<CrewCoverage>> }) {
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<OrganizationResult | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -11,7 +11,7 @@ export function CleanupAction({ cleanup, preview, audit }: { cleanup: () => Prom
   const [isPreview, setIsPreview] = useState(false);
 
   async function run() {
-    if (busy) return;
+    if (busy || !cleanup) return;
     setBusy(true);
     setError(null);
     setResult(null);
@@ -46,9 +46,9 @@ export function CleanupAction({ cleanup, preview, audit }: { cleanup: () => Prom
   return (
     <div className="mb-3 space-y-2">
       {preview && audit ? <button type="button" onClick={runPreview} disabled={busy} className="mr-2 rounded border border-border px-2 py-1 text-sm disabled:opacity-50">Preview finished threads</button> : null}
-      <button type="button" onClick={run} disabled={busy} className="rounded border border-border px-2 py-1 text-sm disabled:opacity-50">
+      {cleanup ? <button type="button" onClick={run} disabled={busy} className="rounded border border-border px-2 py-1 text-sm disabled:opacity-50">
         {busy ? "Cleaning…" : "Clean finished threads"}
-      </button>
+      </button> : <p className="text-xs text-muted-foreground">Use the Postbox Organizer companion panel to clean up finished threads.</p>}
       {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
       {result ? <div role="status" className="text-sm text-muted-foreground">
         <p>{isPreview ? `${result.eligible} eligible · ${result.skipped} skipped · ${result.errors} failed` : `${result.archived} archived · ${result.skipped} skipped · ${result.errors} failed`}</p>

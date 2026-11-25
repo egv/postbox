@@ -1,11 +1,15 @@
+import { realpathSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import type { OrdinaryConsultationRuntime } from './domain/ordinary-consultation';
 import { loadConfig } from './config/config';
 import { systemClock } from './domain/clock';
 import { BbCliSpawner, FakeSpawner } from './services/spawner';
 import { BbCliWaker, NoopWaker } from './services/waker';
 import { buildServices } from './services/container';
+import type { EmbeddedApproval, EmbeddedApprovalResult } from './services/crew';
 import { buildApp } from './http/app';
-import { SqliteStore } from './store/sqlite/sqlite-store';
+import type { onRequestHookHandler } from 'fastify';
+import { SqliteStore, type OpenSqliteDatabase } from './store/sqlite/sqlite-store';
 import {
   createSupervisorProofAuthority,
   type IssueSupervisorProof,
@@ -13,11 +17,39 @@ import {
 } from './services/supervisor-proof';
 
 /** A running embedded engine: the loopback base URL to call, and teardown. */
+// Use the engine's own merge rules when checking a legacy external editor projection.
+export { mergeCrewConfig, validateCrewFileConfig } from './services/project-config';
+
 export interface EmbeddedEngine {
   baseUrl: string;
+  identity?: Readonly<{ engineBuildId: string; dataPath: string }>;
   dispose: () => Promise<void>;
   onActivity: (listener: () => void) => () => void;
   issueSupervisorProof?: IssueSupervisorProof;
+  activate(memberLimit: number): void;
+  getGlobalMemberLimit(): number;
+  setGlobalMemberLimit(value: number): Promise<void>;
+  continueApproval(request: EmbeddedApproval): EmbeddedApprovalResult;
+}
+
+export interface EmbeddedEngineOptions {
+  /** Explicit plugin-local SQLite constructor; avoid BB's host module redirect. */
+  openDatabase?: OpenSqliteDatabase;
+  memberLimit?: number;
+  deferActivation?: boolean;
+  signal?: AbortSignal;
+}
+
+function inheritedLimit(raw: string | undefined): number {
+  const value = raw?.trim() ?? '';
+  const n = /^\d+$/.test(value) ? Number(value) : 0;
+  return n >= 1 && n <= 256 ? n : 16;
+}
+
+function memberLimit(value: number, fallback: number): number {
+  if (!Number.isInteger(value) || value < 0 || value > 256)
+    throw new RangeError('member limit must be an integer from 0 through 256');
+  return value || fallback;
 }
 
 /**
@@ -35,50 +67,126 @@ export async function startEmbeddedEngine(
   dbPath: string,
   wakeSupervisor?: SupervisorBridge['wake'],
   ordinaryRuntime?: OrdinaryConsultationRuntime,
+  options: EmbeddedEngineOptions = {},
 ): Promise<EmbeddedEngine> {
+  options.signal?.throwIfAborted();
   const config = loadConfig({ ...process.env, AUTH_MODE: 'local', POSTBOX_DB: dbPath });
-  const store = new SqliteStore(config.dbPath);
-  const authority = wakeSupervisor ? createSupervisorProofAuthority(store, systemClock) : undefined;
-  const fake = process.env.POSTBOX_SPAWNER === 'none';
-  const services = buildServices(
-    config,
-    store,
-    systemClock,
-    fake ? new FakeSpawner() : new BbCliSpawner(),
-    fake ? new NoopWaker() : new BbCliWaker(),
-    undefined,
-    undefined,
-    authority && wakeSupervisor ? { verify: authority.verify, wake: wakeSupervisor } : undefined,
-    fake ? undefined : ordinaryRuntime,
-  );
-  const app = buildApp(services);
-  let addr: string;
+  const baseline = inheritedLimit(process.env.POSTBOX_MAX_WORKERS);
+  config.maxWorkers = memberLimit(options.memberLimit ?? 0, baseline);
+  config.embeddedAdmission = true;
+  let dataPath: string | undefined;
+  if (config.dbPath !== ':memory:') {
+    try {
+      dataPath = realpathSync(config.dbPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      dataPath = join(realpathSync(dirname(config.dbPath)), basename(config.dbPath));
+    }
+  }
+  const store = new SqliteStore(dataPath ?? config.dbPath, options.openDatabase);
+  let authority: ReturnType<typeof createSupervisorProofAuthority> | undefined;
+  let services: ReturnType<typeof buildServices>;
+  let app: ReturnType<typeof buildApp>;
   try {
-    addr = await app.listen({ port: 0, host: '127.0.0.1' });
+    authority = wakeSupervisor ? createSupervisorProofAuthority(store, systemClock) : undefined;
+    const fake = process.env.POSTBOX_SPAWNER === 'none';
+    services = buildServices(
+      config,
+      store,
+      systemClock,
+      fake ? new FakeSpawner() : new BbCliSpawner(),
+      fake ? new NoopWaker() : new BbCliWaker(),
+      undefined,
+      undefined,
+      authority && wakeSupervisor ? { verify: authority.verify, wake: wakeSupervisor } : undefined,
+      fake ? undefined : ordinaryRuntime,
+    );
+    // A detached or partial upload must not prevent serial handover. The
+    // services independently fence already-admitted application work.
+    app = buildApp(services, { forceCloseConnections: true });
   } catch (error) {
-    services.consultations.dispose();
     authority?.close();
     store.close();
     throw error;
   }
-  services.reaper.start(config.heartbeatIntervalMs);
-  services.retention.start(Math.max(config.retentionMs, 60_000));
-  services.crew.startReviewRecoveryLoop(config.heartbeatIntervalMs);
-  services.crew.supervision.startMaintenance();
-  const dispose = async (): Promise<void> => {
-    services.consultations.dispose();
-    authority?.close();
-    services.crew.supervision.stopMaintenance();
-    services.reaper.stop();
-    services.retention.stop();
-    await services.crew.stopReviewRecoveryLoop();
-    await app.close();
-    store.close();
+  let state: 'starting' | 'ready' | 'closed' = 'starting';
+  let disposal: Promise<void> | undefined;
+  const revoke = () => {
+    services.wakeup.close();
+    services.crew.revokeAdmission();
+    services.consultations.revokeAdmission();
   };
-  return {
-    baseUrl: addr.replace(/\/+$/, ''),
-    dispose,
-    onActivity: (listener) => services.crew.onActivity(listener),
-    issueSupervisorProof: authority?.issue,
+  options.signal?.addEventListener('abort', revoke, { once: true });
+  const admit: onRequestHookHandler = (_request, reply, done) => {
+    if (state !== 'ready' || options.signal?.aborted) {
+      void reply.code(503).send({ code: 'UNAVAILABLE', message: 'Postbox engine is not ready' });
+      return;
+    }
+    done();
   };
+  app.addHook('onRequest', admit);
+  // A request may have passed onRequest and then blocked on its body.
+  app.addHook('preHandler', admit);
+  function dispose(): Promise<void> {
+    if (disposal) return disposal;
+    state = 'closed';
+    revoke();
+    options.signal?.removeEventListener('abort', revoke);
+    return (disposal = (async () => {
+      authority?.close();
+      services.crew.supervision.stopMaintenance();
+      services.reaper.stop();
+      services.retention.stop();
+      const drain = services.crew.stopReviewRecoveryLoop();
+      try {
+        services.consultations.dispose();
+      } finally {
+        try {
+          const results = await Promise.allSettled([drain, app.close()]);
+          for (const result of results) if (result.status === 'rejected') throw result.reason;
+        } finally {
+          store.close();
+        }
+      }
+    })());
+  }
+  function activate(value: number): void {
+    options.signal?.throwIfAborted();
+    if (state !== 'starting') throw new Error('Postbox engine cannot activate twice');
+    config.maxWorkers = memberLimit(value, baseline);
+    state = 'ready';
+    services.reaper.start(config.heartbeatIntervalMs);
+    services.retention.start(Math.max(config.retentionMs, 60_000));
+    services.crew.startReviewRecoveryLoop(config.heartbeatIntervalMs);
+    services.crew.supervision.startMaintenance();
+  }
+  try {
+    const addr = await app.listen({ port: 0, host: '127.0.0.1' });
+    options.signal?.throwIfAborted();
+    if (!options.deferActivation) activate(options.memberLimit ?? 0);
+    return {
+      baseUrl: addr.replace(/\/+$/, ''),
+      identity: dataPath
+        ? Object.freeze({ engineBuildId: 'postbox-engine-0.2.0-r9-c23-db5805bd', dataPath })
+        : undefined,
+      dispose,
+      activate,
+      getGlobalMemberLimit: () => config.maxWorkers,
+      setGlobalMemberLimit: async (value) => {
+        options.signal?.throwIfAborted();
+        if (state !== 'ready') throw new Error('Postbox engine is not ready');
+        await services.crew.setEmbeddedMemberLimit(memberLimit(value, baseline));
+      },
+      continueApproval: (request) => {
+        options.signal?.throwIfAborted();
+        if (state !== 'ready') throw new Error('Postbox engine is not ready');
+        return services.crew.continueEmbeddedApproval(request);
+      },
+      onActivity: (listener) => services.crew.onActivity(listener),
+      issueSupervisorProof: authority?.issue,
+    };
+  } catch (error) {
+    await dispose();
+    throw error;
+  }
 }

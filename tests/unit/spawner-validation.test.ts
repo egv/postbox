@@ -1,15 +1,24 @@
 import { describe, it, expect, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 
 const calls = vi.hoisted(() => [] as string[][]);
+const received = vi.hoisted(() => [] as Array<{ cwd: string; prompt: string }>);
 vi.mock('node:child_process', () => ({
-  spawn: (_bin: string, args: string[]) => {
+  spawn: (_bin: string, args: string[], opts?: { cwd?: string }) => {
     calls.push(args);
     const child = Object.assign(new EventEmitter(), {
       stdin: new PassThrough(),
       stdout: new PassThrough(),
       stderr: new PassThrough(),
+    });
+    const input = { cwd: opts?.cwd ?? '', prompt: '' };
+    received.push(input);
+    child.stdin.on('data', (chunk: Buffer) => {
+      input.prompt += chunk.toString();
     });
     queueMicrotask(() => {
       child.stdout.emit('data', Buffer.from('{"id":"thread"}'));
@@ -89,6 +98,56 @@ it('passes hidden native visibility for all role keys', async () => {
       '--visibility',
       'hidden',
     ]);
+});
+
+it('renders the worktree-relative path without changing selection, template, or source cwd', async () => {
+  const { BbCliSpawner } = await import('../../src/services/spawner');
+  const root = mkdtempSync(join(tmpdir(), 'postbox-workspace-render-'));
+  try {
+    const source = join(root, 'source');
+    const alias = join(root, 'alias');
+    mkdirSync(source);
+    symlinkSync(source, alias);
+    const canonical = realpathSync(source);
+    received.length = 0;
+    calls.length = 0;
+    const spawner = new BbCliSpawner('fake', undefined, [root], false);
+    for (const isolation of ['shared', 'worktree'] as const) {
+      await spawner.spawn({
+        crewRunId: 'run',
+        tenantId: 'tenant',
+        role: 'custom',
+        memberActorId: 'member',
+        brief: 'synthetic brief',
+        workingContext: {
+          repoPath: alias,
+          isolation,
+          baseBranch: 'release/private',
+          bbProject: 'proj_fixture',
+        },
+        promptTemplate: 'Open {workingContextPath} only. {brief} / {crewRunId}',
+        model: 'openai/fixture',
+        provider: 'fixture',
+        reasoningLevel: 'high',
+      });
+    }
+    const args = (i: number, flag: string) => calls[i]![calls[i]!.indexOf(flag) + 1];
+    expect(args(0, '--environment')).toBe(canonical);
+    expect(args(1, '--new-environment')).toBe('worktree');
+    expect(args(1, '--base-branch')).toBe('release/private');
+    for (const i of [0, 1]) {
+      expect(args(i, '--project')).toBe('proj_fixture');
+      expect(args(i, '--model')).toBe('openai/fixture');
+      expect(args(i, '--provider')).toBe('fixture');
+      expect(args(i, '--reasoning-level')).toBe('high');
+    }
+    expect(received).toEqual([
+      { cwd: canonical, prompt: `Open ${canonical} only. synthetic brief / run` },
+      { cwd: canonical, prompt: 'Open . only. synthetic brief / run' },
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 it('wakes a hidden member by its native thread id', async () => {

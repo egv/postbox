@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { makeHarness, type TestHarness } from '../helpers';
 import { DEFAULT_TENANT } from '../../src/domain/types';
+import { startFakeCommittedService } from '../../bb-plugin-postbox/tests/committed-service';
 
 // These organizer cases use a fake external engine; embedded startup is forbidden.
 vi.mock('../../bb-plugin-postbox/vendor/engine.mjs', async (importOriginal) => {
@@ -44,7 +45,7 @@ it('notifies after member linkage and task claims without propagating listener f
   expect(events).toBe(before);
 });
 
-it('recovers early linkage and archives only after native idle', async () => {
+it('does not organize on native idle, early linkage, preferences, cleanup or service restart', async () => {
   const testingPath =
     '../../bb-plugin-postbox/node_modules/@get-bb/plugin-sdk/dist/testing/index.js';
   const { createFakePluginHost, makeThreadResponse } = (await import(
@@ -67,12 +68,24 @@ it('recovers early linkage and archives only after native idle', async () => {
     tasks: [] as Array<{ id: string; description: string; state: string; claimedBy: string }>,
   };
   let archives = 0;
+  let blockSafety = false;
+  let reads = 0;
+  let completeSafety: (() => void) | undefined;
+  let safetySignal: AbortSignal | undefined;
   let meta: Record<string, unknown> = {};
   const fake = createFakePluginHost({
-    settings: { engineBaseUrl: 'http://engine' },
+    settings: { engineBaseUrl: 'http://engine', organizeCrewThreads: true, hideCrewThreads: true },
     sdk: {
       threads: {
-        get: async () => thread,
+        get: async (args: { signal?: AbortSignal }) => {
+          if (blockSafety && ++reads === 2) {
+            safetySignal = args.signal;
+            await new Promise<void>((resolve) => {
+              completeSafety = resolve;
+            });
+          }
+          return thread;
+        },
         getPluginMetadata: async () => meta,
         updatePluginMetadata: async (args: { set?: Record<string, unknown> }) => {
           meta = { ...meta, ...args.set };
@@ -137,64 +150,65 @@ it('recovers early linkage and archives only after native idle', async () => {
   );
   try {
     await plugin(fake.bb);
-    await fake.harness.callRpc('previewFinishedCrewThreads', null);
-    vi.useFakeTimers();
+    const service = await startFakeCommittedService(fake);
     await fake.harness.emitThreadEvent('thread.created', { thread });
-    await fake.harness.callRpc('previewFinishedCrewThreads', null);
-    expect(thread.title).toBe('postbox worker run');
     run.members[0]!.bbThreadId = 'member';
-    await vi.advanceTimersByTimeAsync(250);
-    await fake.harness.callRpc('previewFinishedCrewThreads', null);
-    expect(thread.title).toContain('Crew');
-    expect(thread.visibility).toBe('hidden');
-    expect((await fake.bb.sdk.threads.get({ threadId: 'member' })).id).toBe('member');
     expect(
       await fake.harness.callAgentTool('crew_claim_task', {}, { threadId: 'member' }),
     ).toContain('task');
     await fake.harness.setSettings({ hideCrewThreads: false });
-    await fake.harness.callRpc('previewFinishedCrewThreads', null);
-    expect(thread.visibility).toBe('visible');
-    thread.title = 'Manual title';
     await fake.harness.setSettings({ hideCrewThreads: true });
-    await fake.harness.callRpc('previewFinishedCrewThreads', null);
-    expect(thread.visibility).toBe('hidden');
-    expect(thread.title).toBe('Manual title');
-    thread.visibility = 'visible';
-    const beforePreview = fake.harness.sdk.callsTo('threads.update').length;
-    await fake.harness.callRpc('previewFinishedCrewThreads', null);
-    expect(thread.visibility).toBe('visible');
-    expect(fake.harness.sdk.callsTo('threads.update')).toHaveLength(beforePreview);
     await fake.harness.emitThreadEvent('thread.active', { thread });
-    await fake.harness.callRpc('previewFinishedCrewThreads', null);
-    expect(thread.visibility).toBe('hidden');
-    vi.useRealTimers();
     run.tasks.push({ id: 't', description: 'Fix #42', state: 'claimed', claimedBy: 'm' });
     await fake.harness.emitThreadEvent('experimental_thread.events', { thread, sequence: 1 });
-    await fake.harness.callRpc('previewFinishedCrewThreads', null);
-    expect(thread.title).toBe('Manual title');
-    const writes = fake.harness.sdk.callsTo('threads.updatePluginMetadata').length;
-    const preview = await fake.harness.callRpc('previewFinishedCrewThreads', null);
-    expect(preview).toMatchObject({ ok: true, data: { archived: 0 } });
-    expect(fake.harness.sdk.callsTo('threads.updatePluginMetadata')).toHaveLength(writes);
-    await expect(fake.harness.callRpc('cleanupFinishedCrewThreads', {})).rejects.toThrow();
-    failure = true;
-    expect(await fake.harness.callRpc('cleanupFinishedCrewThreads', null)).toMatchObject({
-      ok: false,
-      error: { code: 'unauthorized' },
-    });
-    failure = false;
     run.state = 'done';
-    await fake.harness.emitThreadEvent('thread.active', { thread });
-    await fake.harness.callRpc('previewFinishedCrewThreads', null);
-    expect(archives).toBe(0);
     thread.status = 'idle';
     thread.runtime.displayStatus = 'idle';
     await fake.harness.emitThreadEvent('thread.idle', { thread, lastAssistantText: null });
-    await fake.harness.callRpc('previewFinishedCrewThreads', null);
-    expect(archives).toBe(1);
+    expect(await fake.harness.callRpc('previewFinishedCrewThreads', null)).toMatchObject({
+      ok: true,
+      data: { eligible: 1, archived: 0 },
+    });
+    await expect(fake.harness.callRpc('cleanupFinishedCrewThreads', {})).rejects.toThrow();
+    failure = true;
+    expect(await fake.harness.callRpc('previewFinishedCrewThreads', null)).toMatchObject({
+      ok: false,
+      error: { code: 'unauthorized' },
+    });
+    expect(await fake.harness.callRpc('cleanupFinishedCrewThreads', null)).toMatchObject({
+      ok: false,
+      error: { message: expect.stringContaining('companion') },
+    });
+    failure = false;
+    blockSafety = true;
+    const oldPreview = fake.harness.callRpc('previewFinishedCrewThreads', null);
+    await expect.poll(() => Boolean(completeSafety)).toBe(true);
+    const readsAfterGet = () =>
+      (
+        [
+          'threads.list',
+          'threads.queuedMessages.list',
+          'threads.interactions.list',
+          'environments.get',
+          'threads.experimental_listDescendants',
+          'threads.experimental_listCascade',
+        ] as const
+      ).map((name) => fake.harness.sdk.callsTo(name).length);
+    const beforeAbort = readsAfterGet();
+    service.controller.abort();
+    await service.done;
+    await startFakeCommittedService(fake);
+    completeSafety!();
+    expect(await oldPreview).toMatchObject({ ok: false, error: { code: 'engineNotReady' } });
+    expect(safetySignal?.aborted).toBe(true);
+    expect(readsAfterGet()).toEqual(beforeAbort);
+    expect(thread.title).toBe('postbox worker run');
+    expect(thread.visibility).toBe('visible');
+    expect(archives).toBe(0);
+    expect(fake.harness.sdk.callsTo('threads.update')).toHaveLength(0);
+    expect(fake.harness.sdk.callsTo('threads.updatePluginMetadata')).toHaveLength(0);
   } finally {
     await fake.harness.dispose();
-    vi.useRealTimers();
     vi.unstubAllGlobals();
   }
 });
@@ -291,6 +305,7 @@ it('includes an explicitly imported historical member in the existing preview RP
         }),
       );
       await plugin(fake.bb);
+      await startFakeCommittedService(fake);
       const response = await fake.harness.callRpc('previewFinishedCrewThreads', null);
       expect(response).toMatchObject({
         ok: true,

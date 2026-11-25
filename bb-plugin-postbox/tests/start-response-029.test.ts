@@ -5,6 +5,7 @@ import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { registerCrewTools } from '../../bb-plugin-postbox/crew-tools';
 import plugin from '../../bb-plugin-postbox/server';
+import { startFakeCommittedService } from './committed-service';
 import { loadConfig } from '../../src/config/config';
 import { FakeClock } from '../../src/domain/clock';
 import { buildApp } from '../../src/http/app';
@@ -106,6 +107,7 @@ describe.each(['memory', 'sqlite'] as const)('029 committed start response %s', 
 
   it.each(['read_failure', 'null', 'missing_id', 'wrong_supervision', 'non_timestamp', 'impossible_day', 'accepted'] as const)('CLI refuses incomplete committed receipt: %s', async (damage) => {
     await plugin(host.bb);
+    await startFakeCommittedService(host);
     damageResponse(damage, '/v1/crew/runs');
     const result = await host.harness.behavior.runCli(['crew', 'committed CLI response fixture',
       '--repo', directory, '--project', context.projectId], context);
@@ -141,6 +143,7 @@ describe.each(['memory', 'sqlite'] as const)('029 committed start response %s', 
 
   it('CLI accepts a valid legacy external receipt as explicitly unbound', async () => {
     await plugin(host.bb);
+    await startFakeCommittedService(host);
     damageResponse('legacy', '/v1/crew/runs');
     const result = await host.harness.behavior.runCli(['crew', 'legacy external CLI response fixture',
       '--repo', directory, '--project', context.projectId], context);

@@ -49,6 +49,8 @@ try {
       settings: { engineBaseUrl: '', organizeCrewThreads: false, hideCrewThreads: false },
     });
     await plugin(host.bb);
+    const { startFakeCommittedService } = await import('./committed-service');
+    await startFakeCommittedService(host);
     const tool = host.harness.behavior.callAgentTool;
     if (boot === 1) {
       const view = json(await tool('postbox_consultation_prepare', body, context));
@@ -58,8 +60,12 @@ try {
       assert.match(view.packet, /NOT an enforced read-only capability/);
       const initial = (await host.harness.behavior.callRpc('getProjectConfig', {
         repoPath: directory,
-      })) as { ok: true; data: { config: unknown } };
+        withRoleBaseline: true,
+      })) as { ok: true; data: { config: unknown; globalRoles: { key: string; label: string }[]; roles: { key: string; label: string }[] } };
       assert.equal(initial.ok, true);
+      assert.equal(initial.data.roles.find((role) => role.key === 'worker')?.label, 'Packaged worker');
+      assert.notEqual(initial.data.globalRoles.find((role) => role.key === 'worker')?.label, 'Packaged worker');
+      assert(initial.data.globalRoles.some((role) => role.key === 'worker'));
       const editedYaml = readFileSync(join(directory, '.postbox', 'crew.yaml'), 'utf8').replace(
         '      model: fixture-model',
         '      prompt: Newer YAML edit\n      model: fixture-model',
