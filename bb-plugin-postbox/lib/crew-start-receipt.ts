@@ -1,3 +1,5 @@
+import { validInputHttp } from '../vendor/plugin-contracts.mjs';
+
 /** A caller may report a start only after receiving the complete creation receipt. */
 export interface CrewStartReceipt {
   id: string;
@@ -5,6 +7,7 @@ export interface CrewStartReceipt {
   createdAt: string;
   supervision?: 'supervised' | 'unbound';
   supervisionReason?: string;
+  initialDispatch?: "retry_scheduled" | "deferred";
 }
 
 export const START_RESPONSE_UNCERTAIN =
@@ -13,7 +16,8 @@ export const START_RESPONSE_UNCERTAIN =
   'postbox_supervision and paginate all results. An empty page, planning state, or unknownDispatch=false ' +
   'does not prove that no planner started. Do not automatically resend Start or replace an unresolved launch.';
 
-export function isCrewStartReceipt(value: unknown, supervised: boolean): value is CrewStartReceipt {
+export function isCrewStartReceipt(value: unknown, supervised: boolean, strict = false): value is CrewStartReceipt {
+  if (strict) return validInputHttp(supervised ? 'SupervisedStartReceipt' : 'UnboundStartReceipt', value);
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const receipt = value as Record<string, unknown>;
   if (

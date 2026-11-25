@@ -96,7 +96,15 @@ export type EngineResult<T> =
 
 // Display types the frontend casts engine payloads to (the engine is the
 // source of truth and already validated these shapes).
+interface InputStatus {
+  binding: "unbound" | "original" | "adopted";
+  phase: string;
+  inputCounts: { waitingOwner: number; waitingMemberAck: number; acknowledgedHeld: number; needsOperator: number };
+  diagnoses: Array<{ cause: string; nextAction: string }>;
+}
+
 export interface RunSummary {
+  inputSupervision?: InputStatus;
   id: string;
   title: string;
   state: string;
@@ -129,6 +137,7 @@ export interface ChangeDecisionBody {
   affectedTaskIds: string[];
 }
 export interface RunDetail {
+  inputSupervision?: InputStatus;
   id: string;
   title: string;
   state: string;

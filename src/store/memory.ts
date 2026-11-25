@@ -1,5 +1,14 @@
+import { isAbsolute } from 'node:path';
 import type { ConsultationRecord } from '../domain/consultation';
 import { terminal, type OrdinaryRecord } from '../domain/ordinary-consultation';
+import {
+  isDutyDue,
+  type Duty,
+  type InputFilter,
+  type InputKind,
+  type InputRecord,
+  type InputWrite,
+} from '../domain/crew-input';
 import {
   supervisorOriginKey,
   type SupervisorOrigin,
@@ -73,6 +82,50 @@ function snapshotRecord(record: CrewChangeRecord): CrewChangeRecord {
 
 /** In-memory Store for fast tests. Not durable. */
 export class MemoryStore implements Store {
+  readonly attributableCrewIdentity = true;
+  private inputRows = new Map<string, InputRecord<InputKind>>();
+  private inputSequence = 0;
+
+  saveInput<K extends InputKind>(record: InputWrite<K>): void {
+    assertCrewMutationAllowed();
+    const key = JSON.stringify([record.kind, record.tenantId, record.runId, record.key]);
+    const sequence = this.inputRows.get(key)?.sequence ?? ++this.inputSequence;
+    this.inputRows.set(key, structuredClone({ ...record, sequence }));
+  }
+
+  input<K extends InputKind>(
+    kind: K,
+    tenantId: string,
+    runId: string,
+    key: string,
+  ): InputRecord<K> | undefined {
+    return structuredClone(this.inputRows.get(JSON.stringify([kind, tenantId, runId, key]))) as
+      InputRecord<K> | undefined;
+  }
+
+  listInput<K extends InputKind>(kind: K, filter: InputFilter): InputRecord<K>[] {
+    return structuredClone(
+      [...this.inputRows.values()]
+        .filter(
+          (row) =>
+            row.kind === kind &&
+            row.tenantId === filter.tenantId &&
+            (filter.runId === undefined || row.runId === filter.runId) &&
+            (filter.index === undefined || row.index === filter.index) &&
+            (filter.memberIndex === undefined || row.memberIndex === filter.memberIndex) &&
+            (filter.dueBy === undefined ||
+              (row.kind === 'duty' && isDutyDue(row.value as Duty, filter.dueBy))) &&
+            row.sequence > (filter.after ?? 0) &&
+            row.sequence <= (filter.through ?? Infinity),
+        )
+        .slice(0, filter.limit),
+    ) as InputRecord<K>[];
+  }
+
+  inputHighWater(): number {
+    return this.inputSequence;
+  }
+
   private tenants = new Map<string, Tenant>();
   private actors = new Map<string, Actor>();
   private credentials = new Map<string, Credential>();
@@ -172,6 +225,8 @@ export class MemoryStore implements Store {
       ordinary: this.ordinary,
       ordinaryThreads: this.ordinaryThreads,
       tenants: this.tenants,
+      inputRows: this.inputRows,
+      inputSequence: this.inputSequence,
       actors: this.actors,
       credentials: this.credentials,
       messages: this.messages,
@@ -202,6 +257,8 @@ export class MemoryStore implements Store {
       this.ordinary = snapshot.ordinary;
       this.ordinaryThreads = snapshot.ordinaryThreads;
       this.tenants = snapshot.tenants;
+      this.inputRows = snapshot.inputRows;
+      this.inputSequence = snapshot.inputSequence;
       this.actors = snapshot.actors;
       this.credentials = snapshot.credentials;
       this.messages = snapshot.messages;
@@ -407,12 +464,13 @@ export class MemoryStore implements Store {
     path: string,
     crewRunId?: string | null,
   ): Reservation | undefined {
+    const globalScope = isAbsolute(path);
     const scope = crewRunId ?? '';
     for (const r of this.reservations.values()) {
       if (
         r.tenantId === tenantId &&
         r.path === path &&
-        (r.crewRunId ?? '') === scope &&
+        (globalScope || (r.crewRunId ?? '') === scope) &&
         r.state === 'held'
       ) {
         return structuredClone(r);
@@ -463,6 +521,22 @@ export class MemoryStore implements Store {
       .map((r) => structuredClone(r));
   }
 
+  newestCrewRunId(tenantId: string): string | undefined {
+    let newest: string | undefined;
+    for (const run of this.crewRuns.values()) {
+      if (run.tenantId === tenantId && (!newest || run.id > newest)) newest = run.id;
+    }
+    return newest;
+  }
+
+  listCrewRunsAfter(tenantId: string, after: string, through: string, limit: number): CrewRun[] {
+    return [...this.crewRuns.values()]
+      .filter((run) => run.tenantId === tenantId && run.id > after && run.id <= through)
+      .sort((a, b) => (a.id < b.id ? -1 : 1))
+      .slice(0, limit)
+      .map(snapshotRun);
+  }
+
   listExecutingCrewRuns(): CrewRun[] {
     return [...this.crewRuns.values()]
       .filter((r) => r.state === 'executing')
@@ -496,6 +570,16 @@ export class MemoryStore implements Store {
     }
     return undefined;
   }
+  getUniqueCrewMemberByThreadId(tenantId: string, threadId: string): CrewMember | undefined {
+    let member: CrewMember | undefined;
+    for (const candidate of this.crewMembers.values()) {
+      if (candidate.tenantId !== tenantId || candidate.bbThreadId !== threadId) continue;
+      if (member) return undefined;
+      member = candidate;
+    }
+    return member && structuredClone(member);
+  }
+
   updateCrewMember(member: CrewMember): void {
     assertCrewMutationAllowed();
     this.crewMembers.set(member.id, structuredClone(member));
@@ -553,6 +637,15 @@ export class MemoryStore implements Store {
     );
     if (record.kind !== 'embedded_capacity') this.bumpCrewRevision(record.crewRunId);
     return structuredClone(record);
+  }
+
+  hasSupervisionThread(tenantId: string, threadId: string): boolean {
+    return this.supervisionRecords.some(
+      (record) =>
+        record.kind === 'origin' &&
+        record.origin.tenantId === tenantId &&
+        record.origin.threadId === threadId,
+    );
   }
 
   appendSupervisionRecord(record: SupervisionRecord): void {
@@ -664,6 +757,7 @@ export class MemoryStore implements Store {
     workerActorId: string,
     roleKey: string,
     now: string,
+    excluded: string[] = [],
   ): Task | undefined {
     assertCrewMutationAllowed();
     // A task with no role is a plain `worker` task; a tagged task is claimable
@@ -673,6 +767,7 @@ export class MemoryStore implements Store {
         (t) =>
           t.crewRunId === crewRunId &&
           t.state === 'ready' &&
+          !excluded.includes(t.id) &&
           (t.role ? t.role === roleKey : roleKey === 'worker'),
       )
       .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));

@@ -1,4 +1,5 @@
 import { consultationTools } from './tools/consultations';
+import { inputError } from '../contracts/crew-input';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import {
   CallToolRequestSchema,
@@ -60,10 +61,48 @@ export function createMcpServer(
         isError: true,
       };
     }
+    const args = request.params.arguments ?? {};
+    const phase =
+      tool.name === 'postbox_crew_submit_plan'
+        ? 'planning'
+        : tool.name === 'postbox_crew_report_outcome'
+          ? 'worker'
+          : tool.name === 'postbox_crew_submit_review'
+            ? 'reviewer'
+            : undefined;
+    const control = ['postbox_crew_pause', 'postbox_crew_resume'].includes(tool.name);
+    const protectedScope =
+      (phase || control) &&
+      ctx.actorId !== null &&
+      typeof args.crewRunId === 'string' &&
+      (!control || services.store.getCrewRun(ctx.tenantId, args.crewRunId)?.state === 'planning') &&
+      services.crew.isProtectedOutput(
+        { tenantId: ctx.tenantId, actorId: ctx.actorId },
+        args.crewRunId,
+        phase ?? 'planning',
+        typeof args.taskId === 'string' ? args.taskId : undefined,
+      );
+    const protect =
+      tool.name.startsWith('postbox_crew_input_') ||
+      protectedScope ||
+      ((phase || control) &&
+        (ctx.memberProof !== undefined ||
+          ctx.supervisorProof !== undefined ||
+          'inputContinuationId' in args));
     try {
       const result = await tool.handler(services, ctx, request.params.arguments ?? {});
       return { content: [{ type: 'text' as const, text: JSON.stringify(result ?? null) }] };
     } catch (error) {
+      if (protect)
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text: JSON.stringify(inputError(error, phase === 'planning')),
+            },
+          ],
+          isError: true,
+        };
       if (error instanceof PostboxError) {
         return {
           content: [

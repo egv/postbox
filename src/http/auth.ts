@@ -14,6 +14,7 @@ export interface AuthContext {
   actorId: string | null;
   /** Trusted transport context only. Tool inputs cannot populate this field. */
   supervisorProof?: string;
+  memberProof?: string;
 }
 
 /**

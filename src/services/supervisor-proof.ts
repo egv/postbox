@@ -1,3 +1,4 @@
+import type { NativeOperation } from '../domain/crew-input';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Clock } from '../domain/clock';
 import { PostboxError } from '../domain/errors';
@@ -8,8 +9,8 @@ import type { Store } from '../store/store';
 export type NativeSupervisorContext = { threadId: string; projectId: string; signal: AbortSignal };
 export type IssueSupervisorProof = (context: NativeSupervisorContext) => string;
 export interface SupervisorBridge {
-  verify(caller: Caller, proof: string): SupervisorOrigin;
-  wake(threadId: string, text: string): Promise<void>;
+  verify(caller: Caller, proof: string, operation?: NativeOperation): SupervisorOrigin;
+  wake(threadId: string, text: string, signal?: AbortSignal): Promise<void>;
 }
 
 export function supervisorForbidden(): PostboxError {

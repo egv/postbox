@@ -397,7 +397,7 @@ it.each(['memory', 'sqlite'] as const)(
     const full = await h.crew.start(op, input('capacity holder'));
     const run = await h.crew.start(op, {
       ...input('recovery blocks deferral'),
-      config: { workerConcurrency: 1, reviewIterationCap: 1 },
+      config: { workerConcurrency: 2, reviewIterationCap: 1 },
     });
     await h.crew.submitPlan(h.member(run.id, 'planner'), run.id, [
       { id: 'regular', description: 'first task' },

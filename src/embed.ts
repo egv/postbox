@@ -11,10 +11,11 @@ import { buildApp } from './http/app';
 import type { onRequestHookHandler } from 'fastify';
 import { SqliteStore, type OpenSqliteDatabase } from './store/sqlite/sqlite-store';
 import {
-  createSupervisorProofAuthority,
-  type IssueSupervisorProof,
-  type SupervisorBridge,
-} from './services/supervisor-proof';
+  createInputAuthority,
+  type RegisterNativeInput,
+  type ResolveConventionalOutput,
+} from './services/input-authority';
+import type { SupervisorBridge } from './services/supervisor-proof';
 
 /** A running embedded engine: the loopback base URL to call, and teardown. */
 // Use the engine's own merge rules when checking a legacy external editor projection.
@@ -25,7 +26,8 @@ export interface EmbeddedEngine {
   identity?: Readonly<{ engineBuildId: string; dataPath: string }>;
   dispose: () => Promise<void>;
   onActivity: (listener: () => void) => () => void;
-  issueSupervisorProof?: IssueSupervisorProof;
+  registerNativeInput?: RegisterNativeInput;
+  resolveConventionalOutput?: ResolveConventionalOutput;
   activate(memberLimit: number): void;
   getGlobalMemberLimit(): number;
   setGlobalMemberLimit(value: number): Promise<void>;
@@ -84,11 +86,13 @@ export async function startEmbeddedEngine(
     }
   }
   const store = new SqliteStore(dataPath ?? config.dbPath, options.openDatabase);
-  let authority: ReturnType<typeof createSupervisorProofAuthority> | undefined;
+  let authority: ReturnType<typeof createInputAuthority> | undefined;
   let services: ReturnType<typeof buildServices>;
   let app: ReturnType<typeof buildApp>;
   try {
-    authority = wakeSupervisor ? createSupervisorProofAuthority(store, systemClock) : undefined;
+    authority = wakeSupervisor
+      ? createInputAuthority(store, systemClock, wakeSupervisor)
+      : undefined;
     const fake = process.env.POSTBOX_SPAWNER === 'none';
     services = buildServices(
       config,
@@ -98,7 +102,7 @@ export async function startEmbeddedEngine(
       fake ? new NoopWaker() : new BbCliWaker(),
       undefined,
       undefined,
-      authority && wakeSupervisor ? { verify: authority.verify, wake: wakeSupervisor } : undefined,
+      authority?.bridge,
       fake ? undefined : ordinaryRuntime,
     );
     // A detached or partial upload must not prevent serial handover. The
@@ -183,7 +187,8 @@ export async function startEmbeddedEngine(
         return services.crew.continueEmbeddedApproval(request);
       },
       onActivity: (listener) => services.crew.onActivity(listener),
-      issueSupervisorProof: authority?.issue,
+      registerNativeInput: authority?.register,
+      resolveConventionalOutput: authority ? services.crew.conventionalNativeOutput : undefined,
     };
   } catch (error) {
     await dispose();

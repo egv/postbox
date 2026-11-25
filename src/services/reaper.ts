@@ -20,6 +20,7 @@ export class LivenessReaper {
     private readonly store: Store,
     private readonly clock: Clock,
     private readonly livenessWindowMs: number,
+    private readonly expectedWait: (actorId: string, tenantId: string) => boolean = () => false,
   ) {}
 
   onActorDead(handler: OnActorDead): void {
@@ -31,16 +32,26 @@ export class LivenessReaper {
     const now = this.clock.now().toISOString();
     const deadActors: string[] = [];
     for (const p of this.store.listOnlinePresenceAllTenants()) {
-      const stale = nowMs - new Date(p.lastHeartbeatAt).getTime() > this.livenessWindowMs;
-      if (!stale) continue;
-      this.store.setPresenceOnline(p.actorId, false, now);
-      const releasedPaths = this.store.releaseHeldReservationsByHolder(p.actorId, now);
-      logger.info(
-        { actorId: p.actorId, tenantId: p.tenantId, releasedPaths },
-        'reaped dead actor: presence offline, reservations released',
-      );
-      for (const handler of this.handlers) handler(p.actorId, p.tenantId);
-      deadActors.push(p.actorId);
+      const reaped = this.store.transaction(() => {
+        const fresh = this.store.getPresence(p.tenantId, p.actorId);
+        if (
+          !fresh?.online ||
+          nowMs - new Date(fresh.lastHeartbeatAt).getTime() <= this.livenessWindowMs ||
+          this.expectedWait(p.actorId, p.tenantId)
+        )
+          return false;
+        this.store.setPresenceOnline(p.actorId, false, now);
+        const releasedPaths = this.store.releaseHeldReservationsByHolder(p.actorId, now);
+        for (const handler of this.handlers) handler(p.actorId, p.tenantId);
+        this.store.afterCommit(() =>
+          logger.info(
+            { actorId: p.actorId, tenantId: p.tenantId, releasedPaths },
+            'reaped dead actor: presence offline, reservations released',
+          ),
+        );
+        return true;
+      });
+      if (reaped) deadActors.push(p.actorId);
     }
     return { deadActors };
   }

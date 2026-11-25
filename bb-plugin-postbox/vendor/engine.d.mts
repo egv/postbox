@@ -13,6 +13,8 @@ export interface EmbeddedEngine {
   dispose: () => Promise<void>;
   onActivity: (listener: () => void) => () => void;
   issueSupervisorProof?: (context: { threadId: string; projectId: string; signal: AbortSignal }) => string;
+  resolveConventionalOutput?: import('../../src/services/input-authority').ResolveConventionalOutput;
+  registerNativeInput?: import('../../src/services/input-authority').RegisterNativeInput;
   activate(memberLimit: number): void;
   getGlobalMemberLimit(): number;
   setGlobalMemberLimit(value: number): Promise<void>;
@@ -28,4 +30,4 @@ export interface EmbeddedEngineOptions {
 
 /** Boot the engine embedded in the current process on an ephemeral loopback
  *  port, backed by the SQLite file at `dbPath`. See src/embed.ts. */
-export function startEmbeddedEngine(dbPath: string, wakeSupervisor?: (threadId: string, text: string) => Promise<void>, ordinaryRuntime?: OrdinaryConsultationRuntime, options?: EmbeddedEngineOptions): Promise<EmbeddedEngine>;
+export function startEmbeddedEngine(dbPath: string, wakeSupervisor?: (threadId: string, text: string, signal?: AbortSignal) => Promise<void>, ordinaryRuntime?: OrdinaryConsultationRuntime, options?: EmbeddedEngineOptions): Promise<EmbeddedEngine>;

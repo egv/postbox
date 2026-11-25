@@ -70,7 +70,6 @@ export function buildServices(
   const livenessWindowMs = config.livenessWindowMs;
   const presence = new PresenceService(store, clock, livenessWindowMs);
   const reservations = new ReservationService(store, clock);
-  const reaper = new LivenessReaper(store, clock, livenessWindowMs);
   const retention = new RetentionService(store, clock, config.retentionMs);
   const crewRoles = new CrewRolesService(store);
   const crewProjects = new CrewProjectsService(store, config);
@@ -88,6 +87,9 @@ export function buildServices(
     projectResolver,
     bus,
     supervisorBridge,
+  );
+  const reaper = new LivenessReaper(store, clock, livenessWindowMs, (actorId, tenantId) =>
+    crew.input.expectedWait(actorId, tenantId),
   );
   // A reaped actor's claimed crew task is re-queued so work is never stuck (FR-025).
   reaper.onActorDead((actorId, tenantId) => crew.handleActorDead(actorId, tenantId));

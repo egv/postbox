@@ -1,3 +1,7 @@
+import { InputError } from '../contracts/crew-input';
+import type { NativeOperation } from '../domain/crew-input';
+import type { InputPrincipal } from './input-authority';
+import type { CrewInputService } from './crew-input';
 import { Value } from '@sinclair/typebox/value';
 import type { Static, TSchema } from '@sinclair/typebox';
 import {
@@ -38,6 +42,7 @@ type EventInput = Pick<FollowupEvent, 'kind' | 'triggerId' | 'nextDuty' | 'evide
 
 export interface SupervisionCrew {
   hasUnknownDispatch(run: CrewRun): boolean;
+  initialDispatch?(run: CrewRun): 'retry_scheduled' | 'deferred' | undefined;
   validateParked(run: CrewRun, task: Task): void;
   continueTask(
     caller: Caller,
@@ -95,12 +100,17 @@ export class SupervisionService {
     private readonly bus: BusService,
     private readonly crew: SupervisionCrew,
     private readonly bridge?: SupervisorBridge,
+    private readonly input?: CrewInputService,
   ) {}
 
-  private authorize(caller: Caller, proof?: string): SupervisorOrigin {
+  private authorize(
+    caller: Caller,
+    proof: string | undefined,
+    operation: NativeOperation,
+  ): SupervisorOrigin {
     if (this.closed || !this.bridge || proof === undefined || caller.tenantId !== DEFAULT_TENANT)
       throw supervisorForbidden();
-    return this.bridge.verify(caller, proof);
+    return this.bridge.verify(caller, proof, operation);
   }
 
   startOrigin(
@@ -108,7 +118,7 @@ export class SupervisionService {
     mode: SupervisionMode | undefined,
     proof?: string,
   ): SupervisorOrigin | undefined {
-    const origin = proof === undefined ? undefined : this.authorize(caller, proof);
+    const origin = proof === undefined ? undefined : this.authorize(caller, proof, 'start');
     if (mode === 'off') return undefined;
     if (mode === 'required' && !origin) throw supervisorForbidden();
     return origin;
@@ -118,10 +128,12 @@ export class SupervisionService {
     for (const record of this.store.listSupervisionRecords(run.tenantId, { origin })) {
       if (record.kind !== 'origin') continue;
       const boundRun = this.store.getCrewRun(run.tenantId, record.runId);
-      if (boundRun && this.crew.hasUnknownDispatch(boundRun))
+      if (boundRun && this.crew.hasUnknownDispatch(boundRun)) {
+        if (this.input?.native) throw new InputError('CONFLICT', 'dispatch_unknown');
         conflict('inspect the original unknown crew dispatch before starting another run');
+      }
     }
-    if (!this.store.getActor(run.tenantId, origin.actorId)) {
+    if (!this.input?.native && !this.store.getActor(run.tenantId, origin.actorId)) {
       this.store.insertActor({
         id: origin.actorId,
         tenantId: run.tenantId,
@@ -140,9 +152,15 @@ export class SupervisionService {
   }
 
   startView(run: CrewRun, mode?: SupervisionMode) {
-    const started = { id: run.id, state: run.state, createdAt: run.createdAt };
+    const current = this.store.getCrewRun(run.tenantId, run.id) ?? run;
+    const started = { id: current.id, state: current.state, createdAt: current.createdAt };
+    const initialDispatch = current.state === 'planning' && this.crew.initialDispatch?.(current);
     return this.originFor(run)
-      ? { ...started, supervision: 'supervised' as const }
+      ? {
+          ...started,
+          supervision: 'supervised' as const,
+          ...(initialDispatch ? { initialDispatch } : {}),
+        }
       : {
           ...started,
           supervision: 'unbound' as const,
@@ -172,27 +190,32 @@ export class SupervisionService {
     });
     // The event insert fences duplicate notices. The normal bus operation joins
     // this transaction, including both message and delivery.
-    this.bus.send(origin, {
-      destKind: 'actor',
-      dest: origin.actorId,
-      type: 'event',
-      body: {
-        type: 'crew_supervisor_followup',
-        runId: run.id,
-        taskId: task.id,
-        attempt: task.attempt,
-        eventId: event.id,
-      },
-    });
-    this.store.afterCommit(() => this.wake(origin));
+    const body = {
+      type: 'crew_supervisor_followup',
+      runId: run.id,
+      taskId: task.id,
+      attempt: task.attempt,
+      eventId: event.id,
+    };
+    if (this.input?.native) this.input.followup(run, origin, event.id, body);
+    else {
+      this.bus.send(origin, { destKind: 'actor', dest: origin.actorId, type: 'event', body });
+      this.store.afterCommit(() => this.wake(origin));
+    }
     return event;
   }
 
   query(caller: Caller, proof: string | undefined, body: unknown) {
     const input: SupervisionQueryInput = parse(SupervisionQuery, body);
     return this.store.transaction(() => {
-      const origin = this.authorize(caller, proof);
-      const records = this.store.listSupervisionRecords(caller.tenantId, { origin });
+      const origin = this.authorize(caller, proof, 'supervision-query');
+      const records = this.store
+        .listSupervisionRecords(caller.tenantId, { origin })
+        .filter((record) => {
+          if (!(origin as InputPrincipal).restricted) return true;
+          const run = this.store.getCrewRun(caller.tenantId, record.runId);
+          return !!run && !!this.input?.owns(run, origin as InputPrincipal);
+        });
       const { followups, handoffs } = readState(records);
       const originRuns = records.flatMap((record) => {
         if (record.kind !== 'origin') return [];
@@ -258,8 +281,8 @@ export class SupervisionService {
   resolve(caller: Caller, proof: string | undefined, body: unknown): FollowupView {
     const input: ResolveFollowupInput = parse(ResolveFollowup, body);
     return this.store.transaction(() => {
-      const origin = this.authorize(caller, proof);
-      this.ownedRun(origin, input.runId);
+      const origin = this.authorize(caller, proof, 'supervision-resolve');
+      const run = this.ownedRun(origin, input.runId);
       const replay = this.replay(origin, 'resolve', input);
       if (replay?.operation === 'resolve') return replay.result;
       const { followups, handoffs } = readState(
@@ -292,6 +315,7 @@ export class SupervisionService {
         input,
         result,
       });
+      if (result.status !== 'needs_owner') this.input?.closeFollowup(run, result.id);
       return result;
     });
   }
@@ -334,7 +358,7 @@ export class SupervisionService {
   link(caller: Caller, proof: string | undefined, body: unknown): HandoffView {
     const input: LinkHandoffInput = parse(LinkHandoff, body);
     return this.store.transaction(() => {
-      const origin = this.authorize(caller, proof);
+      const origin = this.authorize(caller, proof, 'supervision-link');
       const producerRun = this.ownedRun(origin, input.producer.runId);
       const consumerRun = this.ownedRun(origin, input.consumer.runId);
       const replay = this.replay(origin, 'link', input);
@@ -396,7 +420,7 @@ export class SupervisionService {
   advance(caller: Caller, proof: string | undefined, body: unknown): HandoffView {
     const input: AdvanceHandoffInput = parse(AdvanceHandoff, body);
     return this.store.transaction(() => {
-      const origin = this.authorize(caller, proof);
+      const origin = this.authorize(caller, proof, 'supervision-advance');
       const run = this.ownedRun(origin, input.consumerRunId);
       const replay = this.replay(origin, 'advance', input);
       if (replay?.operation === 'advance') return replay.result;
@@ -539,7 +563,23 @@ export class SupervisionService {
       });
   }
 
+  reconcileNativeFollowups(run: CrewRun) {
+    const origin = this.originFor(run);
+    if (!this.input?.native || !origin) return;
+    const { followups } = readState(
+      this.store.listSupervisionRecords(run.tenantId, { runId: run.id }),
+    );
+    for (const event of followups.values()) {
+      if (event.status === 'needs_owner') this.input.followup(run, origin, event.id);
+      else this.input.closeFollowup(run, event.id);
+    }
+  }
+
   startMaintenance(): void {
+    if (this.input?.native) {
+      this.input.delivery.start();
+      return;
+    }
     if (this.closed || !this.bridge || this.timer) return;
     const tick = () => {
       if (this.closed) return;
@@ -579,6 +619,7 @@ export class SupervisionService {
   }
 
   stopMaintenance(): void {
+    this.input?.delivery.stop();
     this.closed = true;
     clearInterval(this.timer);
     this.timer = undefined;

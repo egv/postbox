@@ -54,6 +54,7 @@ export type StartCrewFromThreadInput = Static<typeof StartCrewFromThreadSchema>;
 
 export const PlanSubmissionSchema = Type.Object(
   {
+    inputContinuationId: Type.Optional(Type.String({ pattern: '^[A-Za-z0-9_.:-]{1,200}$' })),
     tasks: Type.Array(
       Type.Object({
         id: Type.String({ minLength: 1 }),
@@ -146,6 +147,7 @@ export type DecisionInput = Static<typeof DecisionSchema>;
 
 export const OutcomeSchema = Type.Object(
   {
+    inputContinuationId: Type.Optional(Type.String({ pattern: '^[A-Za-z0-9_.:-]{1,200}$' })),
     outcome: Type.Union([Type.Literal('completed'), Type.Literal('failed')]),
     note: Type.Optional(Type.String()),
     blocker: Type.Optional(BlockerSchema),
@@ -157,6 +159,7 @@ export type OutcomeInput = Static<typeof OutcomeSchema>;
 
 export const ReviewSubmissionSchema = Type.Object(
   {
+    inputContinuationId: Type.Optional(Type.String({ pattern: '^[A-Za-z0-9_.:-]{1,200}$' })),
     decision: Type.Union([
       Type.Literal('SHIP'),
       Type.Literal('NEEDS_WORK'),

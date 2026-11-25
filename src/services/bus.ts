@@ -1,3 +1,4 @@
+import { neutralInputActor } from '../contracts/crew-input';
 import type { Clock } from '../domain/clock';
 import { PostboxError } from '../domain/errors';
 import { newCorrelationId, newId } from '../domain/ids';
@@ -65,6 +66,24 @@ export class BusService {
   ) {}
 
   send(caller: Caller, input: SendInput): SendResult {
+    return this.deliver(caller, input);
+  }
+
+  /** A private selector is only a routing address and never becomes an actor. */
+  sendPrivateHint(tenantId: string, alias: string, body: object): void {
+    this.deliver(
+      { tenantId, actorId: neutralInputActor },
+      {
+        destKind: 'actor',
+        dest: alias,
+        body,
+        type: 'event',
+      },
+      alias,
+    );
+  }
+
+  private deliver(caller: Caller, input: SendInput, privateAlias?: string): SendResult {
     const bodyBytes = Buffer.byteLength(JSON.stringify(input.body ?? null), 'utf8');
     if (bodyBytes > this.maxBodyBytes) {
       throw new PostboxError('INVALID_BODY', `body exceeds ${this.maxBodyBytes} bytes`);
@@ -81,7 +100,9 @@ export class BusService {
       }
     }
 
-    const recipients = this.resolveRecipients(caller.tenantId, input);
+    const recipients = privateAlias
+      ? [privateAlias]
+      : this.resolveRecipients(caller.tenantId, input);
     const now = this.clock.now().toISOString();
     const correlationId = input.correlationId ?? newCorrelationId();
     const message: Message = {
@@ -101,10 +122,11 @@ export class BusService {
     this.store.insertMessage(message);
 
     const log = withCorrelation(correlationId);
-    log.info(
-      { messageId: message.id, dest: input.dest, destKind: input.destKind },
-      'message accepted',
-    );
+    if (!privateAlias)
+      log.info(
+        { messageId: message.id, dest: input.dest, destKind: input.destKind },
+        'message accepted',
+      );
 
     for (const recipientActorId of recipients) {
       const delivery: Delivery = {
@@ -117,7 +139,8 @@ export class BusService {
         ackedAt: null,
       };
       this.store.insertDelivery(delivery);
-      log.info({ messageId: message.id, recipientActorId }, 'message delivered to inbox');
+      if (!privateAlias)
+        log.info({ messageId: message.id, recipientActorId }, 'message delivered to inbox');
       this.store.afterCommit(() => this.wakeup.signal(recipientActorId));
     }
 
@@ -171,10 +194,11 @@ export class BusService {
     for (const item of toAck) {
       if (!item.alreadyAcked) {
         this.store.setDeliveryState(item.deliveryId, 'acknowledged', now);
-        withCorrelation(item.messageId).info(
-          { messageId: item.messageId, actorId: caller.actorId },
-          'message acknowledged',
-        );
+        if (!this.isPrivateAlias(caller.tenantId, caller.actorId))
+          withCorrelation(item.messageId).info(
+            { messageId: item.messageId, actorId: caller.actorId },
+            'message acknowledged',
+          );
       }
       acknowledged.push(item.messageId);
     }
@@ -203,8 +227,11 @@ export class BusService {
     if (this.authMode === 'multi' && caller.actorId !== actorId) {
       throw new PostboxError('FORBIDDEN', "cannot read another actor's inbox");
     }
-    if (!this.store.getActor(caller.tenantId, actorId)) {
-      throw new PostboxError('NOT_FOUND', `unknown actor: ${actorId}`);
+    if (
+      !this.store.getActor(caller.tenantId, actorId) &&
+      !this.isPrivateAlias(caller.tenantId, actorId)
+    ) {
+      throw new PostboxError('NOT_FOUND', 'unknown actor');
     }
     return this.store.listInboxForActor(caller.tenantId, actorId, limit).map((e) => ({
       deliveryId: e.delivery.id,
@@ -216,6 +243,10 @@ export class BusService {
       state: e.delivery.state,
       createdAt: e.message.createdAt,
     }));
+  }
+
+  private isPrivateAlias(tenantId: string, alias: string) {
+    return this.store.input('audit', tenantId, '', alias)?.value.operation === 'route-allocation';
   }
 
   private toItem(deliveryId: string, m: Message): InboxItem {

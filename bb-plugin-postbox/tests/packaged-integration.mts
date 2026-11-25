@@ -7,6 +7,7 @@ import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/tes
 import type { BbPluginApi, JsonValue } from '@get-bb/plugin-sdk';
 import { makeHarness } from '../../tests/helpers';
 import { SqliteStore } from '../../src/store/sqlite/sqlite-store';
+import Database from 'better-sqlite3';
 import type { FollowupView, HandoffView } from '../../src/domain/supervision';
 import { startFakeCommittedService } from './committed-service';
 
@@ -24,6 +25,12 @@ const external = createFakePluginHost({
   settings: { engineBaseUrl: address, organizeCrewThreads: false, hideCrewThreads: false },
 });
 let embedded: ReturnType<typeof createFakePluginHost> | undefined;
+let releaseDeadlineSend = () => {};
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
 async function deadline<T>(promise: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -131,10 +138,11 @@ try {
   });
   let metadata: Record<string, JsonValue> = {};
   const supervisor = { threadId: 'thr_packaged_owner', projectId: 'prj_packaged' };
+  const deadlineOwner = { ...supervisor, threadId: 'thr_packaged_deadline_owner' };
   const resolver = join(directory, 'synthetic-thread-resolver');
   writeFileSync(resolver, `#!${process.execPath}\n` + [
     'const [, , scope, verb, thread, format] = process.argv;',
-    `if (scope !== 'thread' || verb !== 'show' || thread !== ${JSON.stringify(supervisor.threadId)} || format !== '--json') process.exit(37);`,
+    `if (scope !== 'thread' || verb !== 'show' || !${JSON.stringify([supervisor.threadId, deadlineOwner.threadId])}.includes(thread) || format !== '--json') process.exit(37);`,
     `console.log(${JSON.stringify(JSON.stringify({ environment: { path: directory }, thread: { projectId: supervisor.projectId } }))});`,
   ].join('\n'), { mode: 0o700 });
   process.env.POSTBOX_DB = databasePath;
@@ -146,9 +154,10 @@ try {
     sdk: { threads: {
       send: async () => { throw new Error('Synthetic lost SDK send response'); },
       get: async ({ threadId }) => {
-        if (threadId === supervisor.threadId) return makeThreadResponse({ id: threadId, projectId: supervisor.projectId });
-        if (threadId !== thread.id) throw new Error('Synthetic roster has no organizer metadata');
-        return thread;
+        if (threadId === thread.id) return thread;
+        if (threadId === supervisor.threadId || threadId === deadlineOwner.threadId || threadId.startsWith('fake-thread-'))
+          return makeThreadResponse({ id: threadId, projectId: supervisor.projectId });
+        throw new Error('Synthetic roster has no organizer metadata');
       },
       getPluginMetadata: async () => metadata,
       updatePluginMetadata: async (input: { set?: Record<string, JsonValue> }) => { metadata = { ...metadata, ...input.set }; return metadata; },
@@ -276,11 +285,11 @@ try {
   assert.equal(disposedDuty.status, 'handled');
   const sends = embedded.harness.inspection.sdk.callsTo('threads.send');
   assert.ok(sends.length > 0);
-  for (const [input] of sends) {
-    assert.deepEqual(input, { threadId: supervisor.threadId, mode: 'auto', input: [{
-      type: 'text', text: 'Postbox has unresolved follow-up for your crew. Use postbox_supervision to inspect and act on your owned duties. Inspect any unknown launch before retrying or starting a replacement.', mentions: [],
-    }] });
-  }
+  const ownerWake = sends.find(([input]) => (input as { threadId?: string }).threadId === supervisor.threadId);
+  assert.deepEqual(ownerWake?.[0], { threadId: supervisor.threadId, mode: 'auto', input: [{
+    type: 'text', text: 'Postbox has a crew update. Use postbox_input_query or postbox_supervision to inspect your duties.', mentions: [],
+  }] });
+  assert.equal(sends.filter(([input]) => (input as { threadId?: string }).threadId === supervisor.threadId).length, 1);
   assert.equal(JSON.stringify({ producer, consumer, owned, linked, disposedDuty, sends, logs: embedded.harness.logEntries })
     .includes(privateProof!), false);
   // Exercise the real bundled grant path, not a direct service call.
@@ -330,6 +339,62 @@ try {
   assert.equal(thread.visibility, 'visible');
   assert.equal(embedded.harness.inspection.sdk.callsTo('threads.update').length, 0);
   assert.equal(embedded.harness.inspection.sdk.callsTo('threads.updatePluginMetadata').length, 0);
+
+  // The actual packaged SDK send has no AbortSignal. Its original promise must
+  // stay reserved beyond the real ten-second observation deadline and disposal.
+  const sdkSendStarted = deferred();
+  const sdkSendRelease = deferred();
+  releaseDeadlineSend = sdkSendRelease.resolve;
+  let sdkSendSettled = false;
+  let deadlineOwnerCalls = 0;
+  embedded.harness.sdk.stub('threads.send', async (input: { threadId: string }) => {
+    if (input.threadId !== deadlineOwner.threadId) throw new Error('Synthetic lost SDK send response');
+    deadlineOwnerCalls += 1;
+    sdkSendStarted.resolve();
+    await sdkSendRelease.promise;
+    sdkSendSettled = true;
+    return {};
+  });
+  const askDeadlineQuestion = async (key: string) => {
+    const id = runId(await native('postbox_start_crew', {
+      brief: 'Synthetic packaged deadline hold', workers: 1, supervision: 'required',
+    }, deadlineOwner));
+    const detail = await readEngine<{ revision: number }>(`/crew/runs/${id}`);
+    const asked = asJson<{ item: { itemId: string } }>(await native('crew_input_ask', {
+      runId: id, key, expectedRevision: detail.revision, scope: { phase: 'planning' },
+      category: 'technical', question: 'Synthetic deadline question', references: [],
+    }, await memberCtx(id, 'planner')));
+    return { runId: id, itemId: asked.item.itemId };
+  };
+  const firstDeadline = await askDeadlineQuestion('packaged-deadline-one');
+  await deadline(sdkSendStarted.promise);
+  await new Promise(resolve => setTimeout(resolve, 10_150));
+  assert.equal(sdkSendSettled, false);
+  const deadlineDelivery = async (item: { runId: string; itemId: string }) => {
+    const queried = asJson<{ items: Array<{ item: { delivery: { question: { state: string; attempts: number } } } }> }>(
+      await native('postbox_input_query', item, deadlineOwner));
+    return queried.items[0]!.item.delivery.question;
+  };
+  assert.deepEqual(await deadlineDelivery(firstDeadline), { state: 'blocked', attempts: 1, rearmed: false, nextDue: null });
+  const secondDeadline = await askDeadlineQuestion('packaged-deadline-two');
+  assert.deepEqual(await deadlineDelivery(secondDeadline), { state: 'blocked', attempts: 0, rearmed: false, nextDue: null });
+  assert.equal(deadlineOwnerCalls, 1);
+
+  const prepare = Database.prototype.prepare;
+  let prepareCalls = 0;
+  const observedPrepare = new Proxy(prepare, {
+    apply(target, receiver, args) {
+      prepareCalls += 1;
+      return Reflect.apply(target, receiver, args);
+    },
+  });
+  try {
+    Database.prototype.prepare = observedPrepare;
+    const current = await readEngine<{ id: string }>(`/crew/runs/${secondDeadline.runId}`);
+    assert.equal(current.id, secondDeadline.runId);
+    assert.ok(prepareCalls > 0, 'the live packaged engine must use the observed SQLite driver');
+  } finally { Database.prototype.prepare = prepare; }
+
   embeddedService.controller.abort();
   await deadline(embeddedService.done);
   await assert.rejects(fetch(`${engineAddress}/v1/crew/runs`));
@@ -341,6 +406,17 @@ try {
     assert.equal(reopened.listCrewActivity(reviewRunId).filter(e => e.kind === 'task_reopened').length, 1);
     assert.equal(reopened.listReviewsForTask(reviewedTask.id).length, 1);
   } finally { reopened.close(); }
+  assert.equal(sdkSendSettled, false);
+  prepareCalls = 0;
+  try {
+    Database.prototype.prepare = observedPrepare;
+    releaseDeadlineSend();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    assert.equal(sdkSendSettled, true);
+    assert.equal(deadlineOwnerCalls, 1);
+    assert.equal(prepareCalls, 0);
+  } finally { Database.prototype.prepare = prepare; }
   assert.equal(embedded.harness.inspection.sdk.callsTo('threads.spawn').length, 0);
   assert.equal(external.harness.inspection.sdk.callsTo('threads.spawn').length, 0);
   console.log(JSON.stringify({
@@ -354,9 +430,11 @@ try {
     nativeSupervision: 'private SDK origin bound; member refused; all four native operator tools exercised; actor-only receipts; no proof leakage',
     cliSupervision: 'forwarded context refuses required without writes; auto and off are unbound',
     supervisorWake: 'actual SDK send seam in auto mode, synthetic lost response',
+    inputDeadline: 'actual ten-second timer; unresolved SDK promise holds two duties through disposal; late settlement makes zero SQLite prepare calls',
     sdkAgentsSpawned: 0, liveEngineUsed: false, productionAdoption: false,
   }));
 } finally {
+  releaseDeadlineSend();
   await embedded?.harness.lifecycle.dispose();
   await external.harness.lifecycle.dispose();
   await fake.app.close();

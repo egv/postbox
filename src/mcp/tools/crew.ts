@@ -1,3 +1,5 @@
+import { inputContract, inputOperations } from '../../contracts/crew-input-schemas';
+import { InputError } from '../../contracts/crew-input';
 import { supervisionOperations } from '../../../specs/029-owned-followthrough/schemas';
 import { Type, type TSchema } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
@@ -77,11 +79,27 @@ function validateTool(schema: TSchema, args: unknown): void {
 
 interface PlanArgs {
   crewRunId: string;
+  inputContinuationId?: string;
   tasks: Array<{ id: string; description: string; dependsOn?: string[]; role?: string }>;
 }
 
 /** Crew orchestration tools (US1), mirroring the HTTP operations. */
 export const crewTools: ToolDef[] = [
+  ...inputOperations.map((operation): ToolDef => {
+    const contract = inputContract(operation);
+    return {
+      name: contract.name,
+      description: contract.description,
+      inputSchema: contract.schema as unknown as TSchema,
+      handler: (services, ctx, args) =>
+        services.crew.input.call(
+          operation,
+          requireCaller(ctx),
+          { owner: ctx.supervisorProof, member: ctx.memberProof },
+          args,
+        ),
+    };
+  }),
   ...Object.entries(supervisionOperations).map(([operation, contract]): ToolDef => {
     const name = operation as keyof typeof supervisionOperations;
     return {
@@ -99,6 +117,7 @@ export const crewTools: ToolDef[] = [
     handler: async (services, ctx, args) => {
       validateTool(StartCrewRunSchema, args);
       const input = args as StartCrewRunInput;
+      if (ctx.memberProof !== undefined) throw new InputError('FORBIDDEN');
       const run = await services.crew.start(requireCaller(ctx), input, ctx.supervisorProof);
       return services.crew.supervision.startView(run, input.supervision);
     },
@@ -172,7 +191,8 @@ export const crewTools: ToolDef[] = [
     description: 'Pause dispatch; in-flight tasks continue, no new waves start.',
     inputSchema: RunIdSchema,
     handler: (services, ctx, args) => {
-      services.crew.pause(requireCaller(ctx), args.crewRunId as string);
+      if (ctx.memberProof !== undefined) throw new InputError('FORBIDDEN');
+      services.crew.pause(requireCaller(ctx), args.crewRunId as string, ctx.supervisorProof);
       return { ok: true };
     },
   },
@@ -181,7 +201,8 @@ export const crewTools: ToolDef[] = [
     description: 'Resume a paused crew run.',
     inputSchema: RunIdSchema,
     handler: async (services, ctx, args) => {
-      await services.crew.resume(requireCaller(ctx), args.crewRunId as string);
+      if (ctx.memberProof !== undefined) throw new InputError('FORBIDDEN');
+      await services.crew.resume(requireCaller(ctx), args.crewRunId as string, ctx.supervisorProof);
       return { ok: true };
     },
   },
@@ -199,8 +220,22 @@ export const crewTools: ToolDef[] = [
     description: 'Planner role: submit the task graph (validated as a DAG before execution).',
     inputSchema: PlanToolSchema,
     handler: async (services, ctx, args) => {
+      if (ctx.supervisorProof !== undefined) throw new InputError('FORBIDDEN');
+      validateTool(
+        Type.Object(
+          { crewRunId: Type.String(), ...PlanSubmissionSchema.properties },
+          { additionalProperties: false },
+        ),
+        args,
+      );
       const a = args as unknown as PlanArgs;
-      await services.crew.submitPlan(requireCaller(ctx), a.crewRunId, a.tasks);
+      await services.crew.submitPlan(
+        requireCaller(ctx),
+        a.crewRunId,
+        a.tasks,
+        ctx.memberProof,
+        a.inputContinuationId,
+      );
       return { ok: true };
     },
   },
@@ -265,6 +300,7 @@ export const crewTools: ToolDef[] = [
     description: 'Worker role: report a claimed task; include expectedAttempt from the claim.',
     inputSchema: OutcomeToolSchema,
     handler: async (services, ctx, args) => {
+      if (ctx.supervisorProof !== undefined) throw new InputError('FORBIDDEN');
       validateTool(OutcomeToolSchema, args);
       await services.crew.reportOutcome(
         requireCaller(ctx),
@@ -274,6 +310,8 @@ export const crewTools: ToolDef[] = [
         args.blocker as BlockerInput | undefined,
         args.note as string | undefined,
         args.expectedAttempt as number | undefined,
+        ctx.memberProof,
+        args.inputContinuationId as string | undefined,
       );
       return { ok: true };
     },
@@ -327,6 +365,7 @@ export const crewTools: ToolDef[] = [
       'Reviewer role: SHIP / NEEDS_WORK / MAJOR_RETHINK with feedback and expectedAttempt from the inspected task.',
     inputSchema: ReviewToolSchema,
     handler: (services, ctx, args) => {
+      if (ctx.supervisorProof !== undefined) throw new InputError('FORBIDDEN');
       validateTool(ReviewToolSchema, args);
       return services.crew.submitReview(
         requireCaller(ctx),
@@ -335,6 +374,8 @@ export const crewTools: ToolDef[] = [
         args.decision as ReviewDecision,
         args.feedback as string,
         args.expectedAttempt as number | undefined,
+        ctx.memberProof,
+        args.inputContinuationId as string | undefined,
       );
     },
   },

@@ -132,6 +132,23 @@ either way it is the single source of truth, applied the next time a crew starts
 Watch progress in the **Postbox** sidebar panel (task graph, members, review
 decisions; Pause / Resume / Cancel / Steer).
 
+## Crew questions in the launching chat
+
+On a Postbox input wake, use `postbox_input_query`. Inspect the exact question,
+run, current hold and available technical evidence. Investigate technical
+facts and act under authority already provided before asking the human.
+Bring a genuine permission or product choice to the human in this chat with
+the specific decision and evidence. Use `postbox_input_defer` while waiting
+for that decision, then end the turn. Reply through `postbox_input_reply`
+with guidance or a refusal under existing authority. A reply carries no graph
+edit, retry, acceptance or manual resume authority.
+
+For protected planning, use `postbox_pause_crew` and `postbox_resume_crew`
+from this chat. Resume releases the manual pause. The asking member still
+acknowledges the exact answer, requests continuation, then commits its
+original phase output. Inspect the run if Start or a phase output returns an
+uncertain response. An unresolved launch needs inspection before replacing it.
+
 ## Acting on owned follow-ups
 
 When Postbox wakes your originating supervisor thread, call `postbox_supervision`

@@ -36,6 +36,7 @@ export class SpawnFailure extends PostboxError {
   constructor(
     readonly dispatch: 'not_started' | 'unknown',
     message: string,
+    readonly prestartReason?: 'EAGAIN' | 'ENOMEM',
   ) {
     super('INTERNAL', message);
   }
@@ -169,9 +170,18 @@ export class BbCliSpawner implements Spawner {
       let errOut = '';
       child.stdout.on('data', (d: Buffer) => (out += d.toString()));
       child.stderr.on('data', (d: Buffer) => (errOut += d.toString()));
-      child.on('error', (err) =>
-        reject(new SpawnFailure(child.pid === undefined ? 'not_started' : 'unknown', err.message)),
-      );
+      child.on('error', (err: NodeJS.ErrnoException) => {
+        const neverInvoked = child.pid === undefined;
+        const resourcePressure =
+          err.code === 'EAGAIN' || err.code === 'ENOMEM' ? err.code : undefined;
+        reject(
+          new SpawnFailure(
+            neverInvoked ? 'not_started' : 'unknown',
+            err.message,
+            neverInvoked ? resourcePressure : undefined,
+          ),
+        );
+      });
       child.on('close', (code) => {
         const bbThreadId = parseThreadId(out);
         if (code !== 0 || bbThreadId === null || inputError) {
