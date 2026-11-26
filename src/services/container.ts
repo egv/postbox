@@ -23,10 +23,12 @@ import { BbCliThreadResolver, type ThreadResolver } from './thread-resolver';
 import { NoopWaker, type Waker } from './waker';
 import { WakeupRegistry } from './wakeup';
 import type { SupervisorBridge } from './supervisor-proof';
+import { GeneratedStorageService, type GeneratedStorageOptions } from './generated-storage';
 
 /** Wired application services shared by the HTTP and MCP transports. */
 export interface Services {
   consultations: ConsultationsService;
+  generatedStorage: GeneratedStorageService;
   config: Config;
   store: Store;
   clock: Clock;
@@ -57,6 +59,7 @@ export function buildServices(
   projectResolver: ProjectResolver = new BbCliProjectResolver(),
   supervisorBridge?: SupervisorBridge,
   ordinaryRuntime?: OrdinaryConsultationRuntime,
+  storageOptions: GeneratedStorageOptions = {},
 ): Services {
   ensureDefaultTenant(store, clock);
   const wakeup = new WakeupRegistry();
@@ -95,6 +98,7 @@ export function buildServices(
   reaper.onActorDead((actorId, tenantId) => crew.handleActorDead(actorId, tenantId));
   return {
     consultations: new ConsultationsService(store, clock, projectConfig, ordinaryRuntime),
+    generatedStorage: new GeneratedStorageService(store, clock, config, storageOptions),
     config,
     store,
     clock,

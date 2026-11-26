@@ -35,6 +35,13 @@ import {
   RoleUpsertSchema,
 } from './crew';
 import { ModelsResponseSchema } from './models';
+import {
+  StorageAcquireSchema,
+  StorageReleaseSchema,
+  StorageReconcileSchema,
+  StoragePinSchema,
+  StorageEmptySchema,
+} from './storage';
 
 /**
  * Assemble inherited HTTP schemas and the accepted 030 operations into one OpenAPI document.
@@ -164,6 +171,38 @@ export function buildOpenApiDocument(): Record<string, unknown> {
                 '404': errorResponse,
                 '409': errorResponse,
                 '501': errorResponse,
+              },
+            },
+          },
+        ]),
+      ),
+      ...Object.fromEntries(
+        [
+          ['status', 'get', undefined],
+          ['inventory', 'get', undefined],
+          ['acquire', 'post', StorageAcquireSchema],
+          ['release', 'post', StorageReleaseSchema],
+          ['reconcile', 'post', StorageReconcileSchema],
+          ['pin', 'post', StoragePinSchema],
+          ['preview', 'post', StorageEmptySchema],
+          ['cleanup', 'post', StorageEmptySchema],
+        ].map(([operation, method, schema]) => [
+          `/storage/${operation}`,
+          {
+            [method as string]: {
+              operationId: `storage_${operation}`,
+              ...(schema
+                ? { requestBody: { required: true, content: json(schema as { $id: string }) } }
+                : {}),
+              responses: {
+                '200': {
+                  description: 'Owned storage result; deletion unsupported_host_fence',
+                  content: { 'application/json': { schema: { type: 'object' } } },
+                },
+                '400': errorResponse,
+                '401': errorResponse,
+                '403': errorResponse,
+                '409': errorResponse,
               },
             },
           },
@@ -368,6 +407,11 @@ export function buildOpenApiDocument(): Record<string, unknown> {
         ...Object.fromEntries(
           Object.values(consultationOperations).map((op) => [op.schema.$id, op.schema]),
         ),
+        StorageAcquire: StorageAcquireSchema,
+        StorageRelease: StorageReleaseSchema,
+        StorageReconcile: StorageReconcileSchema,
+        StoragePin: StoragePinSchema,
+        StorageEmpty: StorageEmptySchema,
         TaskOutcome: OutcomeSchema,
         ...Object.fromEntries(
           Object.entries(inputCatalog.components.schemas).map(([name, schema]) => [

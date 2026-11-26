@@ -94,3 +94,16 @@ advice, with per-pass thread/settings provenance. No automatic thread cleanup or
 launcher-question integration is claimed. HTTP retains per-actor authentication;
 MCP refuses multi mode because stdio context labels do not authenticate an owner.
 Tests use fakeSDK/providers; they do not establish live-provider acceptance.
+
+### Owned generated storage (025)
+
+For interrupted generated-storage allocations, the operator-only
+`POST /v1/storage/reconcile` (MCP `postbox_storage_reconcile`, native
+`storageReconcile`) accepts `{poolId,key,expectedRevision}`. It can resolve known
+terminal/dead owners' pending metadata after anchored absence/ownership and complete
+accounting checks. It retains ownership reservations, files, active leases and
+pins; old acquisition keys become abandoned. Every later inventory/admission checks
+for late directory creation again. Unknown contents remain blocked. This is metadata
+recovery, not cache cleanup or process settlement. Actual host data directories and
+both declared/resolved database parent directories are always protected; missing
+trusted host inventory disables admission and leaves accounting unmeasured.

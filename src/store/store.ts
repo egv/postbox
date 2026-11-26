@@ -9,6 +9,7 @@ import type {
 } from '../domain/supervision';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { PostboxError } from '../domain/errors';
+import type { GeneratedStorageRegistry } from '../storage/types';
 import type {
   Actor,
   Credential,
@@ -59,6 +60,11 @@ export interface Store {
   transaction<T>(operation: () => T & (T extends PromiseLike<unknown> ? never : unknown)): T;
   /** Run after outer commit; rollback discards queued callbacks. */
   afterCommit(callback: () => void): void;
+  getGeneratedStorageRegistry(): GeneratedStorageRegistry | undefined;
+  saveGeneratedStorageRegistry(
+    expectedRevision: number,
+    value: GeneratedStorageRegistry,
+  ): GeneratedStorageRegistry;
 
   /** True only for a database created under the native identity-marker protocol. */
   readonly attributableCrewIdentity: boolean;

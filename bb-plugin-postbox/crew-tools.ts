@@ -73,7 +73,7 @@ export function registerCrewTools(
 
   async function call(
     cfg: Connection, path: string,
-    opts: { method?: string; body?: unknown; actorId: string; proof?: string; memberProof?: string; signal?: AbortSignal },
+    opts: { method?: string; body?: unknown; actorId: string; proof?: string; memberProof?: string; signal?: AbortSignal; notify?: boolean },
     onAdmission?: () => void,
   ): Promise<{ status: number; data: unknown }> {
     // Only advertise a JSON body when we actually send one — Fastify rejects an
@@ -98,7 +98,7 @@ export function registerCrewTools(
       });
       const data = res.status === 204 ? null : await res.json().catch(() => null);
       cfg.guard?.assertCurrent();
-      if (res.ok && opts.method && opts.method !== "GET") { try { cfg.onMutation?.(); } catch { /* observer only */ } }
+      if (res.ok && opts.method && opts.method !== "GET" && opts.notify !== false) { try { cfg.onMutation?.(); } catch { /* observer only */ } }
       return { status: res.status, data };
     } catch (error) {
       if (cfg.guard?.signal.aborted) throw new Error(opts.method && opts.method !== 'GET' ? ENGINE_RESPONSE_UNCERTAIN : ENGINE_NOT_READY);
@@ -212,6 +212,24 @@ export function registerCrewTools(
   const isOk = (value: unknown) => validInputHttp("Ok", value);
 
   const ok = (data: unknown): string => (typeof data === "string" ? data : JSON.stringify(data));
+
+  const storageCommand = { key: { type: "string", minLength: 1, maxLength: 200 }, expectedRevision: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER } };
+  for (const [name, properties] of [
+    ["acquire", storageCommand],
+    ["release", { leaseId: { type: "string", minLength: 1, maxLength: 200 }, ...storageCommand }],
+    ["pin", { poolId: { type: "string", minLength: 1, maxLength: 200 }, reference: { type: "string", minLength: 1, maxLength: 2000 }, reason: { type: "string", minLength: 1, maxLength: 2000 }, ...storageCommand }],
+  ] as const) {
+    bb.agents.registerTool({
+      name: `crew_storage_${name}`,
+      description: `Owned Go cache ${name}; advisory leases do not enable cleanup or fence producers.`,
+      parameters: { type: "object", properties, required: Object.keys(properties), additionalProperties: false },
+      execute: (params: unknown, ctx: { threadId: string; signal?: AbortSignal }) => withMember(ctx, async (member) => {
+        const body = { ...(params as Record<string, unknown>), ...(name === "release" ? {} : { runId: member.crewRunId }), ...(name === "acquire" ? { kind: "go-build-cache" } : {}) };
+        const result = await member.call(`/storage/${name}`, { actorId: member.id, method: "POST", body, notify: false, signal: ctx.signal });
+        return result.status >= 400 ? err(ok(result.data)) : ok(result.data);
+      }),
+    });
+  }
 
   bb.agents.registerTool({
     name: "crew_status",

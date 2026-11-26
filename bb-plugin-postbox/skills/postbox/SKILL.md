@@ -118,3 +118,16 @@ stdio refuses unverified ownership. Explicit full config replacement remains
 available through the existing HTTP PUT. Invalid raw fields and oversized final
 YAML fail before truncation. String limits follow JSON Schema Unicode code points,
 with separate UTF8 request/file limits.
+
+## Owned storage inventory
+
+The optional 025 storage API offers new reusable Go cache pools, advisory use
+leases, permanent retention pins, interval-based logical accounting and soft
+admission budgets. Operator RPCs `storageStatus`, `storageInventory`,
+`storagePreview` and `storageCleanup` take null. Preview/cleanup perform no
+explicit file/registry/lease/permission/timestamp writes; ordinary kernel access
+times can change. Cleanup reports `unsupported_host_fence`, deleted zero and
+unknown reclaimed bytes. No hard deletion or legacy directory adoption is
+supported. Native dispatch/idle/lsof/TTL observations do not provide the required
+host producer/descendant/descriptor exclusion. Do not present this as completed
+Go-cache autocleanup or confuse thread archival with storage reclamation.

@@ -19,6 +19,11 @@ CREATE TABLE IF NOT EXISTS consultation_preparation (
 );
 CREATE INDEX IF NOT EXISTS ix_consultation_prepared ON consultation_preparation(tenant_id,actor_id,state);
 
+CREATE TABLE IF NOT EXISTS generated_storage_registry (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  revision INTEGER NOT NULL,
+  document TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS tenant (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL
 );

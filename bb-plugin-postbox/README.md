@@ -35,6 +35,46 @@ bb plugin dev                              # rebuild + reload on save
 
 Open the **Postbox** entry in the bb sidebar. No engine process to start.
 
+## Owned Go cache pools (025)
+
+New storage support allocates one reusable Go build-cache pool per tenant, local
+host and actual member workspace. Task/review/attempt IDs do not create more cache
+directories. It is opt-in at startup with `POSTBOX_STORAGE_ROOT` (a new private
+root outside repositories/protected storage) and `POSTBOX_STORAGE_HOST_ID` (the
+local BB host ID). The embedded adapter verifies the actual member environment
+against the server's primary host. Missing/remote/stale identity refuses; the
+original run repository is never substituted for a worktree. Standalone engines
+without a trusted workspace resolver cannot allocate.
+
+Members use `crew_storage_acquire` with a request key and current registry
+revision, then explicitly use the returned `GOCACHE` for the command. Existing
+commands, global Go settings and old caches are not changed. Each use has an
+advisory lease, released with `crew_storage_release`; TTL expiry does not prove
+process settlement. `crew_storage_pin` adds a permanent retention veto/reference.
+Keep accepted output, source, credentials, reports and evidence outside mutable
+cache pools. A pin does not make a writable cache immutable.
+
+Operators can use `storageStatus`, `storageInventory`, `storagePreview` and
+`storageCleanup` plugin RPCs (null input), or `/v1/storage` HTTP and corresponding
+`postbox_storage_*` MCP methods. Operator acquisition requires an explicit live
+`memberId`. Shared-bearer native member tools retain their existing refusal.
+Scratch/build-output pooling is unsupported because arbitrary concurrent output
+writers are unsafe; no per-task cache namespace is introduced as a workaround.
+
+Defaults are 24h idle retention, 8GiB per pool and 32GiB per tenant soft admission
+budgets, 64 pools and bounded metadata/scans. Measurements describe an observation
+interval; concurrent writers can exceed budgets. Logical bytes and filesystem
+available bytes are separate. Preview makes no explicit content, registry, lease,
+permission or timestamp writes; ordinary filesystem access times may change.
+
+**Automatic and manual hard deletion are unsupported.** The current SDK has no
+enforced host command-broker/native-dispatch and descendant/descriptor settlement
+fence. Cleanup reports `unsupported_host_fence`, `deleted: 0` and
+`reclaimedBytes: null`. There is no force setting, legacy-directory adoption or
+recursive removal fallback. See `specs/025-storage-retention/host-capability.md`
+for the contract required before real Go-cache autocleanup can be implemented.
+Thread archival and all run/task/review/attempt history remain separate.
+
 ## Settings (`bb plugin config postbox`)
 
 - `hideCrewThreads` and `organizeCrewThreads` remain stored for compatibility.

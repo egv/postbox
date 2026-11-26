@@ -16,6 +16,7 @@ import {
   type ResolveConventionalOutput,
 } from './services/input-authority';
 import type { SupervisorBridge } from './services/supervisor-proof';
+import type { GeneratedStorageOptions } from './services/generated-storage';
 
 /** A running embedded engine: the loopback base URL to call, and teardown. */
 // Use the engine's own merge rules when checking a legacy external editor projection.
@@ -40,6 +41,10 @@ export interface EmbeddedEngineOptions {
   memberLimit?: number;
   deferActivation?: boolean;
   signal?: AbortSignal;
+  storageOptions?: Pick<
+    GeneratedStorageOptions,
+    'resolveWorkspace' | 'resolveHost' | 'protectedRoots'
+  >;
 }
 
 function inheritedLimit(raw: string | undefined): number {
@@ -104,6 +109,7 @@ export async function startEmbeddedEngine(
       undefined,
       authority?.bridge,
       fake ? undefined : ordinaryRuntime,
+      options.storageOptions,
     );
     // A detached or partial upload must not prevent serial handover. The
     // services independently fence already-admitted application work.

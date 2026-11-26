@@ -26,6 +26,11 @@ export interface EmbeddedEngineOptions {
   memberLimit?: number;
   deferActivation?: boolean;
   signal?: AbortSignal;
+  storageOptions?: {
+    resolveWorkspace?: (threadId: string) => Promise<{ hostId: string; environmentId: string; path: string }>;
+    resolveHost?: () => Promise<{ hostId: string; protectedRoots: readonly string[] }>;
+    protectedRoots?: readonly string[];
+  };
 }
 
 /** Boot the engine embedded in the current process on an ephemeral loopback

@@ -383,3 +383,16 @@ YAML fail before truncation. String limits follow JSON Schema Unicode code point
 with separate UTF8 request/file limits.
 
 Cap-only settings saves retain loaded executable provider/reasoning pins, including explicit inherited-pin clears. Candidate roles are resolved against the tenant roster before any file replacement; missing custom kinds fail while the prior config remains readable.
+
+## Reusing owned Go caches
+
+When the separately configured storage capability is available, call
+`crew_storage_acquire` with a stable request key and current storage registry
+revision. Use the returned `GOCACHE` explicitly for that command; do not create a
+new private cache for each task/review/attempt. Pool identity follows your actual
+member workspace. Release the use lease explicitly after use; expiry does not
+prove a producer has stopped. Keep accepted source/output/evidence outside the
+mutable cache and pin retention references when needed. Scratch/build-output
+sharing is not supported. The feature does not change existing commands or
+global Go settings and does not support automatic/manual deletion on this host.
+`unsupported_host_fence` cannot be bypassed by idle status, TTL or a setting.

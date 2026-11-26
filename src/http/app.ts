@@ -13,6 +13,7 @@ import { registerCrewRoutes } from './routes/crew';
 import { registerModelsRoutes } from './routes/models';
 import { registerTopicRoutes } from './routes/topics';
 import { registerRequestReplyRoutes } from './routes/requestreply';
+import { registerStorageRoutes } from './routes/storage';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -94,6 +95,7 @@ export function buildApp(
       registerModelsRoutes(v1, services);
       registerTopicRoutes(v1, services);
       registerRequestReplyRoutes(v1, services);
+      registerStorageRoutes(v1, services);
     },
     { prefix: '/v1' },
   );

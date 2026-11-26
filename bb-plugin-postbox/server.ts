@@ -8,6 +8,7 @@ import { consultationSdkReads } from './consultation-sdk-reads';
 import { identityInput, identityOutput, identityResult } from './lib/runtime-identity';
 import { decisionUsage, workerDecisionRequest } from './lib/worker-decision';
 import { reopenUsage, reviewReopenRequest } from './lib/review-reopen';
+import { createStorageWorkspaceResolver, createStorageHostResolver } from "./storage-adapter";
 // bb-plugin-postbox — backend entry.
 //
 // This is a thin, credential-holding proxy in front of the Postbox engine
@@ -85,6 +86,11 @@ async function bootEmbeddedEngine(bb: BbPluginApi, settings: EngineSettings, sig
   }, host && process.env.POSTBOX_SPAWNER !== "none" ? createOrdinaryConsultationRuntime(bb, host, signal) : undefined,
   { memberLimit: settings.globalMemberLimit, deferActivation: true, signal,
     openDatabase: path => new Database(path, { nativeBinding }),
+    storageOptions: {
+      resolveWorkspace: createStorageWorkspaceResolver(bb.sdk),
+      resolveHost: createStorageHostResolver(bb.sdk),
+      protectedRoots: [dirname(bb.storage.database().name)],
+    },
   });
 }
 
@@ -346,6 +352,14 @@ export function createHostedHistorySource(live: RunSource, catalogPath: string):
 }
 
 export const rpcContract = defineRpcContract({
+  storageStatus: { input: z.null(), output: z.unknown() },
+  storageInventory: { input: z.null(), output: z.unknown() },
+  storagePreview: { input: z.null(), output: z.unknown() },
+  storageCleanup: { input: z.null(), output: z.unknown() },
+  storageAcquire: { input: z.object({ runId: z.string().min(1).max(200), memberId: z.string().min(1).max(200).optional(), kind: z.literal("go-build-cache"), key: z.string().min(1).max(200), expectedRevision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER) }).strict(), output: z.unknown() },
+  storageReconcile: { input: z.object({ poolId: z.string().min(1).max(200), key: z.string().min(1).max(200), expectedRevision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER) }).strict(), output: z.unknown() },
+  storageRelease: { input: z.object({ leaseId: z.string().min(1).max(200), key: z.string().min(1).max(200), expectedRevision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER) }).strict(), output: z.unknown() },
+  storagePin: { input: z.object({ poolId: z.string().min(1).max(200), runId: z.string().min(1).max(200), reference: z.string().min(1).max(2000), reason: z.string().min(1).max(2000), key: z.string().min(1).max(200), expectedRevision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER) }).strict(), output: z.unknown() },
   auditCrewThreadCoverage: { input: z.null(), output: coverageResponseSchema },
   previewFinishedCrewThreads: { input: z.null(), output: organizationResponseSchema },
   cleanupFinishedCrewThreads: { input: z.null(), output: organizationResponseSchema },
@@ -522,6 +536,14 @@ export default async function plugin(bb: BbPluginApi) {
       return conn.embedded ? { ok: true, data: { limit: conn.embedded.getGlobalMemberLimit() } }
         : { ok: false, error: { code: 'engineError', message: 'Requires the embedded engine' } };
     },
+    storageStatus: (_input, ctx) => engineFetch("/storage/status", { signal: ctx?.experimental_signal }),
+    storageInventory: (_input, ctx) => engineFetch("/storage/inventory", { signal: ctx?.experimental_signal }),
+    storagePreview: (_input, ctx) => engineFetch("/storage/preview", { method: "POST", body: {}, signal: ctx?.experimental_signal }),
+    storageCleanup: (_input, ctx) => engineFetch("/storage/cleanup", { method: "POST", body: {}, signal: ctx?.experimental_signal }),
+    storageAcquire: (input, ctx) => engineFetch("/storage/acquire", { method: "POST", body: input, signal: ctx?.experimental_signal }),
+    storageReconcile: (input, ctx) => engineFetch("/storage/reconcile", { method: "POST", body: input, signal: ctx?.experimental_signal }),
+    storageRelease: (input, ctx) => engineFetch("/storage/release", { method: "POST", body: input, signal: ctx?.experimental_signal }),
+    storagePin: (input, ctx) => engineFetch("/storage/pin", { method: "POST", body: input, signal: ctx?.experimental_signal }),
     auditCrewThreadCoverage: (_input, ctx) => {
       const conn = getConnection(ctx?.experimental_signal);
       if (!conn) return notReady();

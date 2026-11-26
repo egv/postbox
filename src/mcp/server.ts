@@ -15,10 +15,12 @@ import { crewTools } from './tools/crew';
 import { topicTools } from './tools/topics';
 import { requestReplyTools } from './tools/requestreply';
 import type { ToolDef } from './tools/registry';
+import { storageTools } from './tools/storage';
 
 /** The full MCP tool set. Grows per user story. */
 export const allTools: ToolDef[] = [
   ...consultationTools,
+  ...storageTools,
   ...messagingTools,
   ...coordinationTools,
   ...crewTools,
