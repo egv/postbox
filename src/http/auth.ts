@@ -1,3 +1,4 @@
+import { assertLegacyAccess, isSharedTenant } from '../services/shared-access';
 import { createHash } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { PostboxError } from '../domain/errors';
@@ -15,6 +16,8 @@ export interface AuthContext {
   /** Trusted transport context only. Tool inputs cannot populate this field. */
   supervisorProof?: string;
   memberProof?: string;
+  /** Dedicated bearer context; never a legacy actor/tenant override. */
+  sharedBearer?: string;
 }
 
 /**
@@ -27,6 +30,7 @@ export function resolveAuth(services: Services, request: FastifyRequest): AuthCo
   if (services.config.authMode === 'local') {
     const header = request.headers['x-postbox-actor'];
     const actorId = typeof header === 'string' && header.length > 0 ? header : null;
+    assertLegacyAccess(services.store, DEFAULT_TENANT, actorId ?? undefined);
     return { tenantId: DEFAULT_TENANT, actorId };
   }
 
@@ -39,11 +43,14 @@ export function resolveAuth(services: Services, request: FastifyRequest): AuthCo
   if (!credential || credential.revokedAt !== null) {
     throw new PostboxError('UNAUTHENTICATED', 'invalid credential');
   }
+  assertLegacyAccess(services.store, credential.tenantId, credential.actorId);
   return { tenantId: credential.tenantId, actorId: credential.actorId };
 }
 
 /** Require an acting actor (for actor-scoped operations like send/fetch/ack). */
 export function requireCaller(ctx: AuthContext): Caller {
+  if (isSharedTenant(ctx.tenantId))
+    throw new PostboxError('FORBIDDEN', 'shared resources require dedicated authorization');
   if (ctx.actorId === null) {
     throw new PostboxError('UNAUTHENTICATED', 'an acting actor is required');
   }

@@ -1,3 +1,4 @@
+import { isSharedTenant } from './shared-access';
 import type { Clock } from '../domain/clock';
 import { logger } from '../obs/logger';
 import type { Store } from '../store/store';
@@ -32,6 +33,7 @@ export class LivenessReaper {
     const now = this.clock.now().toISOString();
     const deadActors: string[] = [];
     for (const p of this.store.listOnlinePresenceAllTenants()) {
+      if (isSharedTenant(p.tenantId)) continue;
       const reaped = this.store.transaction(() => {
         const fresh = this.store.getPresence(p.tenantId, p.actorId);
         if (

@@ -1,3 +1,4 @@
+import { assertLegacyAccess } from './shared-access';
 import type { Clock } from '../domain/clock';
 import { newId } from '../domain/ids';
 import { DEFAULT_TENANT, type Actor, type ActorKind } from '../domain/types';
@@ -15,6 +16,7 @@ export class ActorService {
   ) {}
 
   register(tenantId: string, input: RegisterActorInput): Actor {
+    assertLegacyAccess(this.store, tenantId);
     const actor: Actor = {
       id: newId(),
       tenantId,
@@ -28,6 +30,7 @@ export class ActorService {
 
   /** Read-only: list the tenant's actors as summaries (feature 002). */
   list(tenantId: string): Array<{ id: string; displayName: string; kind: Actor['kind'] }> {
+    assertLegacyAccess(this.store, tenantId);
     return this.store
       .listActors(tenantId)
       .map((a) => ({ id: a.id, displayName: a.displayName, kind: a.kind }));

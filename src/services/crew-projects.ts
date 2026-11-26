@@ -1,3 +1,4 @@
+import { assertLegacyAccess } from './shared-access';
 import type { Config } from '../config/config';
 import { PostboxError } from '../domain/errors';
 import type { ProjectSettings } from '../domain/types';
@@ -38,6 +39,7 @@ export class CrewProjectsService {
    * exists yet.
    */
   get(tenantId: string, repoPath: string): ProjectSettings {
+    assertLegacyAccess(this.store, tenantId);
     const projectPath = this.canonicalize(repoPath);
     return (
       this.store.getProject(tenantId, projectPath) ?? {
@@ -50,6 +52,7 @@ export class CrewProjectsService {
 
   /** Create or update a project's `max_parallel_workers` (canonicalizing the path). */
   upsert(tenantId: string, repoPath: string, maxParallelWorkers: number | null): ProjectSettings {
+    assertLegacyAccess(this.store, tenantId);
     const projectPath = this.canonicalize(repoPath);
     const normalized = normalizeMaxWorkers(maxParallelWorkers);
     this.store.upsertProject({ tenantId, projectPath, maxParallelWorkers: normalized });
@@ -64,6 +67,7 @@ export class CrewProjectsService {
 
   /** All known projects for the tenant (the settings scope picker). */
   list(tenantId: string): ProjectSettings[] {
+    assertLegacyAccess(this.store, tenantId);
     return this.store.listProjects(tenantId);
   }
 

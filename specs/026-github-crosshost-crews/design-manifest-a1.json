@@ -1,0 +1,102 @@
+{
+  "schemaVersion": "1.0",
+  "kind": "proposed-independent-design-amendment",
+  "amendmentId": "026-A1-runner-capabilities",
+  "feature": "026-github-crosshost-crews",
+  "status": "PROPOSED_AWAITING_INDEPENDENT_AMENDMENT_REVIEW",
+  "authorThreadId": "thr_akc86pichj",
+  "baseCommit": "f084bf35898d7277f239eb4676549a15e85c2a01",
+  "baseDesign": {
+    "nativeRunId": "01M7A0GFFPQ7ABJR9D6HZ8VS5E",
+    "nativeTaskId": "01M7A0GFFPQ7ABJR9D6HZ8VS5E:design-026",
+    "nativeAttempt": 1,
+    "manifestSha256": "3befe193d9e1b820d66870424bfa2710ef123fb9d285fb3e43282f1d74e7fef9",
+    "acceptedSourceArchive": "/Users/egv/.bb/thread-storage/thr_akc86pichj/github-crews-026-20261113/design-accepted-attempt-1",
+    "originVerificationSha256": "dafdac1cc441d1fbe327035b849e0e6b724ff3b066bf4fed7fd3799f16d4842f",
+    "note": "Real native D0 approval applies only to its preserved base bytes, not this proposed amendment."
+  },
+  "affectedCurrentWork": {
+    "runId": "01M7A4NJYRJNVQZRFYH82NX00Z",
+    "taskId": "01M7A4NJYRJNVQZRFYH82NX00Z:s4-runner",
+    "attempt": 0,
+    "nativeTaskMutation": false
+  },
+  "contractVersion": "1.0",
+  "compatibility": "Additive optional private config field; omission preserves empty advertisement. All18 public operation pairs and server authority rules unchanged; no version has been deployed.",
+  "change": "Optional top-level RunnerConfiguration.capabilities, existing HostRegisterInput bounds, omitted->[] normalization before registration; no untrusted inference.",
+  "artifacts": [
+    {
+      "path": "specs/026-github-crosshost-crews/acceptance-matrix.md",
+      "bytes": 22812,
+      "sha256": "e7843ac0154d4e47bd182f15d6d5cac3358bfaf9c5fd81d4ea8e26b14a02a23c"
+    },
+    {
+      "path": "specs/026-github-crosshost-crews/checklists/requirements.md",
+      "bytes": 2538,
+      "sha256": "7ed95a644f8116054e19be8247dbf383f4a30dc4b847ca454904872bd57bbaab"
+    },
+    {
+      "path": "specs/026-github-crosshost-crews/contracts/mcp.schema.json",
+      "bytes": 76959,
+      "sha256": "9691506b009b3cf4d35cffeba0c90bd5fdd06ea79f20326411f1236cca1c7a51"
+    },
+    {
+      "path": "specs/026-github-crosshost-crews/contracts/openapi.yaml",
+      "bytes": 97426,
+      "sha256": "15c7630b80532d50ba3a172c4d37d26fb25ac47f1e5301736e1784e51c66bcad"
+    },
+    {
+      "path": "specs/026-github-crosshost-crews/data-model.md",
+      "bytes": 42870,
+      "sha256": "9fbea38c25fb582300ea1566009cc1c736016b7c18906827c600f4d545edff82"
+    },
+    {
+      "path": "specs/026-github-crosshost-crews/plan.md",
+      "bytes": 23036,
+      "sha256": "a801db296039648360535770ff685277a27efc137f201109c26f5c42bc0d3bf8"
+    },
+    {
+      "path": "specs/026-github-crosshost-crews/quickstart.md",
+      "bytes": 13387,
+      "sha256": "9683ca20afb67c6c95a3c3636880dcba9fa05f5a06fbc8b59e66d0654d07f305"
+    },
+    {
+      "path": "specs/026-github-crosshost-crews/research.md",
+      "bytes": 11480,
+      "sha256": "143d781b86fec0ad83a9758600292352ab24034f1fe9d1cc4c718242603696ce"
+    },
+    {
+      "path": "specs/026-github-crosshost-crews/security.md",
+      "bytes": 19030,
+      "sha256": "9e6d476af1c18b18ebc663815a8e4ff97b550ea12ce0d79fdd6f70db76697317"
+    },
+    {
+      "path": "specs/026-github-crosshost-crews/spec.md",
+      "bytes": 13706,
+      "sha256": "3a9ca9101a6d00927474108bf926ca02c2d16bfb9dbb203bf89dc1a662a107c7"
+    },
+    {
+      "path": "specs/026-github-crosshost-crews/tasks.md",
+      "bytes": 17146,
+      "sha256": "da32be47e44a825212976431212938c1dbae283ec9bc69b4e230506ad27b4ebb"
+    }
+  ],
+  "changedArtifacts": [
+    "specs/026-github-crosshost-crews/acceptance-matrix.md",
+    "specs/026-github-crosshost-crews/contracts/mcp.schema.json",
+    "specs/026-github-crosshost-crews/contracts/openapi.yaml",
+    "specs/026-github-crosshost-crews/data-model.md",
+    "specs/026-github-crosshost-crews/plan.md",
+    "specs/026-github-crosshost-crews/quickstart.md",
+    "specs/026-github-crosshost-crews/security.md",
+    "specs/026-github-crosshost-crews/tasks.md"
+  ],
+  "manifestSelfHash": "Recorded outside this file in independent review/adoption receipts.",
+  "governance": "A separately labeled independent design amendment review must accept exact bytes before affected implementation/canonical adoption. No new task, native design verdict, closed-task rewrite, crew, runtime or release acceptance is implied.",
+  "adoption": "Coordinated private canonical source update and atomically published base+amendment current-design proof; old source/manifest/proofs remain archived and immutable.",
+  "openReleaseGates": [
+    "Actual S4 nonempty-capability causal RED/GREEN and S5 two-supervisor A34",
+    "Remaining P1/P2 and final sequential/package gates",
+    "Real accounts/two hosts/providers/GitHub/constitutional agent roundtrip and deployment"
+  ]
+}

@@ -1,3 +1,6 @@
+import { loadSharedFile } from './shared-file';
+import { validateSharedConfiguration } from '../contracts/shared';
+import type { SharedConfiguration } from '../domain/shared';
 import { delimiter } from 'node:path';
 
 export type AuthMode = 'local' | 'multi';
@@ -17,6 +20,8 @@ export interface Config {
   storageRoot?: string;
   storageHostId?: string;
   dbPath: string;
+  listenerProfile: 'legacy' | 'shared';
+  shared?: SharedConfiguration;
   authMode: AuthMode;
   port: number;
   /** Bind address. In local (unauthenticated) mode this is forced to loopback. */
@@ -92,11 +97,27 @@ function modelsFromEnv(value: string | undefined): string[] {
   return models.length > 0 ? models : [...DEFAULT_MODELS];
 }
 
-export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+export function loadConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  shared?: SharedConfiguration,
+): Config {
+  if (env.POSTBOX_LISTENER_PROFILE && !['legacy', 'shared'].includes(env.POSTBOX_LISTENER_PROFILE))
+    throw new Error('invalid listener profile');
+  if (env.SHARED_CONFIG_FILE && env.POSTBOX_LISTENER_PROFILE !== 'shared')
+    throw new Error('private shared configuration requires shared profile');
+  if (env.POSTBOX_LISTENER_PROFILE === 'shared' && !shared && env.SHARED_CONFIG_FILE)
+    shared = loadSharedFile(env.SHARED_CONFIG_FILE);
+  if (env.POSTBOX_LISTENER_PROFILE === 'shared' && !shared)
+    throw new Error(
+      'shared startup requires a privately provisioned registry, replay key and repository verifier',
+    );
+  if (shared) validateSharedConfiguration(shared);
   const authMode: AuthMode = env.AUTH_MODE === 'multi' ? 'multi' : 'local';
   return {
     storageRoot: env.POSTBOX_STORAGE_ROOT || undefined,
     storageHostId: env.POSTBOX_STORAGE_HOST_ID || undefined,
+    listenerProfile: env.POSTBOX_LISTENER_PROFILE === 'shared' ? 'shared' : 'legacy',
+    ...(shared ? { shared } : {}),
     dbPath: env.POSTBOX_DB ?? ':memory:',
     authMode,
     port: intFromEnv(env.PORT, 7000),

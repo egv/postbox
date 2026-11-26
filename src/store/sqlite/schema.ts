@@ -24,6 +24,36 @@ CREATE TABLE IF NOT EXISTS generated_storage_registry (
   revision INTEGER NOT NULL,
   document TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS shared_webhook (
+  tenant_id TEXT NOT NULL, integration_id TEXT NOT NULL, delivery_id TEXT NOT NULL, payload TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, integration_id, delivery_id)
+);
+CREATE TABLE IF NOT EXISTS shared_reconcile_lease (
+  tenant_id TEXT NOT NULL, integration_id TEXT NOT NULL, payload TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, integration_id)
+);
+
+CREATE TABLE IF NOT EXISTS shared_scope (
+  tenant_id TEXT NOT NULL, scope_id TEXT NOT NULL, payload TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, scope_id)
+);
+CREATE TABLE IF NOT EXISTS shared_grant (
+  tenant_id TEXT NOT NULL, scope_id TEXT NOT NULL, pool_id TEXT NOT NULL, payload TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, scope_id, pool_id)
+);
+CREATE TABLE IF NOT EXISTS shared_session (
+  tenant_id TEXT NOT NULL, session_id TEXT NOT NULL, payload TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, session_id)
+);
+CREATE TABLE IF NOT EXISTS shared_request (
+  tenant_id TEXT NOT NULL, credential_id TEXT NOT NULL, operation TEXT NOT NULL, request_id TEXT NOT NULL, payload TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, credential_id, operation, request_id)
+);
+CREATE TABLE IF NOT EXISTS shared_run (
+  tenant_id TEXT NOT NULL, run_id TEXT NOT NULL, payload TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, run_id)
+);
 CREATE TABLE IF NOT EXISTS tenant (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL
 );

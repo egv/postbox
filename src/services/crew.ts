@@ -5,6 +5,7 @@ import { CrewInputService, terminalInputRun } from './crew-input';
 import { InputDiagnosis } from './input-diagnosis';
 import { nativeBridge, type ResolveConventionalOutput } from './input-authority';
 import type { ThreadResolver } from './thread-resolver';
+import { assertLegacyAccess } from './shared-access';
 import { execFileSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -634,6 +635,7 @@ export class CrewService {
   }
 
   start(caller: Caller, input: StartCrewInput, proof?: string): Promise<CrewRun> {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId);
     this.assertStartAdmission();
     if (this.input.native && (proof !== undefined || input.supervision === 'required'))
       throw supervisorForbidden();
@@ -652,6 +654,7 @@ export class CrewService {
     proof: string,
     resolver: ThreadResolver,
   ): Promise<CrewRun> {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId);
     this.assertStartAdmission();
     const origin = this.input.verify(caller, proof, 'owner', 'start');
     if (origin.threadId !== threadId) throw new InputError('FORBIDDEN');
@@ -681,6 +684,7 @@ export class CrewService {
     proof?: string,
     resolvedProject?: string,
   ): Promise<CrewRun> {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId);
     const startingOrigin = this.supervision.startOrigin(caller, input.supervision, proof);
     const territory = this.validateTerritory(input.territory);
     const now = this.clock.now().toISOString();
@@ -907,10 +911,12 @@ export class CrewService {
   }
 
   registry(caller: Caller, repoPath: string) {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId);
     return this.activeRuns(caller.tenantId, repoPath).map((run) => this.registryView(run));
   }
 
   overlaps(caller: Caller, runId: string) {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId, runId);
     const run = this.requireRun(caller, runId);
     if (['done', 'stopped', 'failed'].includes(run.state)) return [];
     return this.activeRuns(run.tenantId, run.workingContext.repoPath)
@@ -944,6 +950,7 @@ export class CrewService {
   }
 
   setTerritory(caller: Caller, runId: string, entries: string[]): string[] {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId, runId);
     const territory = this.validateTerritory(entries);
     return this.store.withCrewTransaction(caller.tenantId, runId, null, () => {
       const run = this.requireRun(caller, runId);
@@ -967,6 +974,7 @@ export class CrewService {
     proof?: string,
     continuationId?: string,
   ): Promise<void> {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId, runId);
     const run = this.requireRun(caller, runId);
     const planTasks: PlanTask[] = tasks.map((t) => ({
       id: t.id,
@@ -1495,6 +1503,7 @@ export class CrewService {
     runId: string,
     input: ChangeRequestInput,
   ): Promise<Record<string, unknown>> {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId, runId);
     const result = this.store.withCrewTransaction(caller.tenantId, runId, null, () => {
       const run = this.requireRun(caller, runId);
       const member = this.store.getCrewMember(caller.tenantId, caller.actorId);
@@ -1581,6 +1590,7 @@ export class CrewService {
     requestId: string,
     input: DecisionInput,
   ): Promise<Record<string, unknown>> {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId, runId);
     const result = this.store.withCrewTransaction(caller.tenantId, runId, null, () => {
       const run = this.requireRun(caller, runId);
       this.requireOperator(caller);
@@ -1667,6 +1677,7 @@ export class CrewService {
     runId: string,
     input: AmendmentInput,
   ): Promise<Record<string, unknown>> {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId, runId);
     const result = this.store.withCrewTransaction(caller.tenantId, runId, null, () => {
       const run = this.requireRun(caller, runId);
       this.requireLivePlanner(caller, run);
@@ -2314,6 +2325,7 @@ export class CrewService {
     taskId: string,
     input: ReviewRecoveryInput,
   ): Promise<Task> {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId, runId);
     const result = this.store.withCrewTransaction(caller.tenantId, runId, null, () => {
       const run = this.requireRun(caller, runId);
       this.requireNoInputHold(run, taskId);
@@ -2385,6 +2397,7 @@ export class CrewService {
   }
 
   claimTask(caller: Caller, runId: string): TaskClaim | null {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId, runId);
     const claimed = this.store.withCrewTransaction(caller.tenantId, runId, null, () => {
       const run = this.requireRun(caller, runId);
       const member = this.requireMemberRole(caller, run, 'worker');
@@ -2492,6 +2505,7 @@ export class CrewService {
     proof?: string,
     continuationId?: string,
   ): Promise<void> {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId, runId);
     const run = this.store.withCrewTransaction(caller.tenantId, runId, null, () => {
       const current = this.requireRun(caller, runId);
       const member = this.requireMemberRole(caller, current, 'worker');
@@ -2624,6 +2638,7 @@ export class CrewService {
     proof?: string,
     continuationId?: string,
   ): Promise<Task> {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId, runId);
     const updated = this.store.withCrewTransaction(caller.tenantId, runId, null, () => {
       const run = this.requireRun(caller, runId);
       const task = this.store.getTask(run.tenantId, taskId);
@@ -2737,6 +2752,7 @@ export class CrewService {
   }
 
   cancel(caller: Caller, runId: string): void {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId, runId);
     this.store.withCrewTransaction(caller.tenantId, runId, null, () => {
       const run = this.requireRun(caller, runId);
       const now = this.clock.now().toISOString();
@@ -2759,6 +2775,7 @@ export class CrewService {
   }
 
   pause(caller: Caller, runId: string, proof?: string): void {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId, runId);
     this.store.withCrewTransaction(caller.tenantId, runId, null, () => {
       const run = this.requireRun(caller, runId);
       this.requireOperator(caller);
@@ -2791,6 +2808,7 @@ export class CrewService {
   }
 
   async resume(caller: Caller, runId: string, proof?: string): Promise<void> {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId, runId);
     const released = this.store.withCrewTransaction(caller.tenantId, runId, null, () => {
       const run = this.requireRun(caller, runId);
       this.requireOperator(caller);
@@ -2838,6 +2856,7 @@ export class CrewService {
     description?: string,
     command?: { key?: string; expectedRevision?: number },
   ): Promise<Task> {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId, runId);
     if (
       typeof guidance !== 'string' ||
       !guidance.trim() ||
@@ -3610,6 +3629,7 @@ export class CrewService {
   }
 
   steer(caller: Caller, runId: string, guidance: string): void {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId, runId);
     const run = this.requireRun(caller, runId);
     this.recordActivity(run, {
       kind: 'guidance',
@@ -3637,6 +3657,7 @@ export class CrewService {
     acceptedTaskIds: string[];
     inputSupervision: ReturnType<InputDiagnosis['projection']>;
   } {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId, runId);
     return this.store.withCrewTransaction(caller.tenantId, runId, null, () => {
       const run = this.requireRun(caller, runId);
       const tasks = this.store.listTasks(run.id);
@@ -3658,11 +3679,13 @@ export class CrewService {
 
   /** Resolve a crew member by its bb thread id (feature 003 identity). */
   memberByThreadId(caller: Caller, bbThreadId: string): CrewMember | undefined {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId, bbThreadId);
     return this.store.getCrewMemberByThreadId(caller.tenantId, bbThreadId);
   }
 
   /** The run's activity timeline in chronological order (feature 004). */
   listActivity(caller: Caller, runId: string): CrewActivityEvent[] {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId, runId);
     const run = this.requireRun(caller, runId);
     return this.store.listCrewActivity(run.id);
   }
@@ -3671,6 +3694,7 @@ export class CrewService {
   listRuns(
     caller: Caller,
   ): Array<CrewRunSummary & { inputSupervision: ReturnType<InputDiagnosis['projection']> }> {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId);
     return this.store.listCrewRuns(caller.tenantId).map((run) => {
       const tasks = this.store.listTasks(run.id);
       return {
@@ -3692,6 +3716,7 @@ export class CrewService {
 
   /** Mark crew members still 'spawning' past the join timeout as dead (FR-018). */
   checkSpawnTimeouts(caller: Caller, runId: string): { deadMembers: string[] } {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId, runId);
     return this.store.withCrewTransaction(caller.tenantId, runId, null, () => {
       const run = this.requireRun(caller, runId);
       const nowMs = this.clock.now().getTime();
@@ -3732,6 +3757,7 @@ export class CrewService {
 
   /** Reaper hook: a dead actor's claimed task is re-queued so work is never stuck. */
   handleActorDead(actorId: string, tenantId: string): void {
+    assertLegacyAccess(this.store, tenantId, actorId);
     if (this.recoveryClosed) return;
     this.store.transaction(() => {
       const member = this.store.getCrewMember(tenantId, actorId);

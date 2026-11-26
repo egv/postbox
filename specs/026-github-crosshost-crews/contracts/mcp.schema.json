@@ -1,0 +1,3527 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:postbox:shared:mcp:1.0",
+  "title": "Postbox shared-pool MCP 1.0",
+  "contractVersion": "1.0",
+  "description": "Version 1.0 proposed catalog, revised before first acceptance. Shared-only authenticated listener and reserved shared tenant/service guards protect all records. Tools publish only implemented phase. Identity is transport context; HTTP and MCP use the same services. Fresh scope-only supervisors discover distinguishable planning/work/review invitations through existing bus; claims revalidate current authority and readiness. PlanningAssignment carries trusted registry-resolved DesignAuthorization.",
+  "tools": [
+    {
+      "name": "postbox_shared_scope_put",
+      "description": "operator; FR-001 FR-002 FR-003",
+      "http": {
+        "method": "POST",
+        "path": "/v1/shared/scopes/put"
+      },
+      "inputSchema": {
+        "$ref": "#/$defs/ScopePutInput"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/ScopeView"
+      },
+      "deliveryPhase": "P1"
+    },
+    {
+      "name": "postbox_shared_grant_put",
+      "description": "pool owner; allowed pool consent; FR-002 FR-003 FR-014",
+      "http": {
+        "method": "POST",
+        "path": "/v1/shared/grants/put"
+      },
+      "inputSchema": {
+        "$ref": "#/$defs/GrantPutInput"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/GrantView"
+      },
+      "deliveryPhase": "P1"
+    },
+    {
+      "name": "postbox_shared_host_register",
+      "description": "contributor; FR-002 FR-003 FR-011 FR-014",
+      "http": {
+        "method": "POST",
+        "path": "/v1/shared/hosts/register"
+      },
+      "inputSchema": {
+        "$ref": "#/$defs/HostRegisterInput"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/SessionView"
+      },
+      "deliveryPhase": "P1"
+    },
+    {
+      "name": "postbox_shared_heartbeat",
+      "description": "bound session; FR-002 FR-011",
+      "http": {
+        "method": "POST",
+        "path": "/v1/shared/hosts/heartbeat"
+      },
+      "inputSchema": {
+        "$ref": "#/$defs/HeartbeatInput"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/SessionView"
+      },
+      "deliveryPhase": "P1"
+    },
+    {
+      "name": "postbox_shared_admit",
+      "description": "watcher or operator; FR-001 FR-004 FR-008",
+      "http": {
+        "method": "POST",
+        "path": "/v1/shared/admissions"
+      },
+      "inputSchema": {
+        "$ref": "#/$defs/AdmitInput"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/RunView"
+      },
+      "deliveryPhase": "P1"
+    },
+    {
+      "name": "postbox_shared_plan",
+      "description": "planner; FR-004 FR-005 FR-007 FR-017",
+      "http": {
+        "method": "POST",
+        "path": "/v1/shared/plans"
+      },
+      "inputSchema": {
+        "$ref": "#/$defs/PlanInput"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/RunView"
+      },
+      "deliveryPhase": "P1"
+    },
+    {
+      "name": "postbox_shared_claim",
+      "description": "bound worker/reviewer; FR-003 FR-004 FR-006 FR-007",
+      "http": {
+        "method": "POST",
+        "path": "/v1/shared/claims"
+      },
+      "inputSchema": {
+        "$ref": "#/$defs/ClaimInput"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/ClaimResult"
+      },
+      "deliveryPhase": "P1"
+    },
+    {
+      "name": "postbox_shared_outcome",
+      "description": "current work assignment owner; FR-006 FR-007 FR-008 FR-012",
+      "http": {
+        "method": "POST",
+        "path": "/v1/shared/outcomes"
+      },
+      "inputSchema": {
+        "$ref": "#/$defs/OutcomeInput"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/TaskView"
+      },
+      "deliveryPhase": "P1"
+    },
+    {
+      "name": "postbox_shared_lease_renew",
+      "description": "Bound active planning/work/review process supervisor; FR-006 FR-008 FR-011. Fresh per-job renewal only; host heartbeat alone never renews assignments.",
+      "http": {
+        "method": "POST",
+        "path": "/v1/shared/leases/renew"
+      },
+      "inputSchema": {
+        "$ref": "#/$defs/LeaseRenewInput"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/LeaseView"
+      },
+      "deliveryPhase": "P1"
+    },
+    {
+      "name": "postbox_shared_review",
+      "description": "independent current review assignment owner; FR-006 FR-007 FR-008",
+      "http": {
+        "method": "POST",
+        "path": "/v1/shared/reviews"
+      },
+      "inputSchema": {
+        "$ref": "#/$defs/ReviewInput"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/TaskView"
+      },
+      "deliveryPhase": "P1"
+    },
+    {
+      "name": "postbox_shared_recover",
+      "description": "operator; FR-008 FR-011",
+      "http": {
+        "method": "POST",
+        "path": "/v1/shared/recoveries"
+      },
+      "inputSchema": {
+        "$ref": "#/$defs/RecoverInput"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/RunView"
+      },
+      "deliveryPhase": "P1"
+    },
+    {
+      "name": "postbox_shared_change_request",
+      "description": "affected worker/planner/operator; FR-012 FR-013",
+      "http": {
+        "method": "POST",
+        "path": "/v1/shared/changes/request"
+      },
+      "inputSchema": {
+        "$ref": "#/$defs/ChangeRequestInput"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/ChangeView"
+      },
+      "deliveryPhase": "P2"
+    },
+    {
+      "name": "postbox_shared_change_decide",
+      "description": "operator; FR-012 FR-013",
+      "http": {
+        "method": "POST",
+        "path": "/v1/shared/changes/decide"
+      },
+      "inputSchema": {
+        "$ref": "#/$defs/ChangeDecideInput"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/ChangeView"
+      },
+      "deliveryPhase": "P2"
+    },
+    {
+      "name": "postbox_shared_change_amend",
+      "description": "planner, approved bounded scope; FR-012 FR-017",
+      "http": {
+        "method": "POST",
+        "path": "/v1/shared/changes/amend"
+      },
+      "inputSchema": {
+        "$ref": "#/$defs/ChangeAmendInput"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/RunView"
+      },
+      "deliveryPhase": "P2"
+    },
+    {
+      "name": "postbox_shared_reconcile",
+      "description": "operator or reconciler; FR-005 FR-008 FR-009 FR-010 FR-013",
+      "http": {
+        "method": "POST",
+        "path": "/v1/shared/reconcile"
+      },
+      "inputSchema": {
+        "$ref": "#/$defs/ReconcileInput"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/ReconcileView"
+      },
+      "deliveryPhase": "P1"
+    },
+    {
+      "name": "postbox_shared_status",
+      "description": "scoped observer or participant; FR-002 FR-009 FR-015",
+      "http": {
+        "method": "POST",
+        "path": "/v1/shared/status"
+      },
+      "inputSchema": {
+        "$ref": "#/$defs/StatusInput"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/RunView"
+      },
+      "deliveryPhase": "P1"
+    },
+    {
+      "name": "postbox_shared_inbox",
+      "description": "bound session; FR-002 FR-004 FR-015",
+      "http": {
+        "method": "POST",
+        "path": "/v1/shared/inbox"
+      },
+      "inputSchema": {
+        "$ref": "#/$defs/InboxInput"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/InboxView"
+      },
+      "deliveryPhase": "P1"
+    },
+    {
+      "name": "postbox_shared_inbox_ack",
+      "description": "bound current recipient; FR-002 FR-004 FR-006",
+      "http": {
+        "method": "POST",
+        "path": "/v1/shared/inbox/ack"
+      },
+      "inputSchema": {
+        "$ref": "#/$defs/InboxAckInput"
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/AckView"
+      },
+      "deliveryPhase": "P1"
+    }
+  ],
+  "$defs": {
+    "Id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "RemoteId": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]{0,29}$"
+    },
+    "Digest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "Time": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "Role": {
+      "type": "string",
+      "enum": [
+        "planner",
+        "worker",
+        "reviewer"
+      ]
+    },
+    "Artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "uri": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "format": "uri"
+        },
+        "digest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "shareWithTaskIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          },
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "source",
+            "evidence",
+            "pr"
+          ]
+        }
+      },
+      "required": [
+        "uri",
+        "digest",
+        "shareWithTaskIds",
+        "kind"
+      ]
+    },
+    "Check": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pass",
+            "fail",
+            "pending"
+          ]
+        },
+        "evidenceDigest": {
+          "$ref": "#/$defs/Digest"
+        }
+      },
+      "required": [
+        "name",
+        "status",
+        "evidenceDigest"
+      ]
+    },
+    "Workspace": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "repositoryId": {
+          "$ref": "#/$defs/RemoteId"
+        },
+        "isolation": {
+          "type": "string",
+          "enum": [
+            "exclusive",
+            "isolated"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "repositoryId",
+        "isolation"
+      ]
+    },
+    "TaskInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "key": {
+          "$ref": "#/$defs/Id"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192
+        },
+        "dependsOn": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          },
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "substantial": {
+          "type": "boolean"
+        },
+        "integration": {
+          "type": "boolean"
+        },
+        "role": {
+          "type": "string",
+          "const": "worker"
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "maxItems": 32,
+          "uniqueItems": true
+        },
+        "existingIssueId": {
+          "$ref": "#/$defs/RemoteId"
+        },
+        "selectedMemberId": {
+          "$ref": "#/$defs/Id"
+        },
+        "reviewCapabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "maxItems": 32,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "key",
+        "title",
+        "description",
+        "dependsOn",
+        "substantial",
+        "integration",
+        "role",
+        "capabilities",
+        "reviewCapabilities"
+      ]
+    },
+    "Blocker": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "classification": {
+          "type": "string",
+          "enum": [
+            "in_scope_prerequisite",
+            "owner_decision",
+            "authority_decision",
+            "execution_failure"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "affectedTaskIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          },
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "evidenceDigest": {
+          "$ref": "#/$defs/Digest"
+        }
+      },
+      "required": [
+        "classification",
+        "reason",
+        "affectedTaskIds",
+        "evidenceDigest"
+      ]
+    },
+    "MemberView": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "memberId": {
+          "$ref": "#/$defs/Id"
+        },
+        "userId": {
+          "$ref": "#/$defs/Id"
+        },
+        "poolId": {
+          "$ref": "#/$defs/Id"
+        },
+        "hostId": {
+          "$ref": "#/$defs/Id"
+        },
+        "agentId": {
+          "$ref": "#/$defs/Id"
+        },
+        "role": {
+          "$ref": "#/$defs/Role"
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "activity": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "available",
+            "active",
+            "suspect",
+            "offline",
+            "fenced"
+          ]
+        }
+      },
+      "required": [
+        "memberId",
+        "userId",
+        "poolId",
+        "hostId",
+        "agentId",
+        "role",
+        "number",
+        "activity",
+        "updatedAt",
+        "status"
+      ]
+    },
+    "TaskView": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "taskId": {
+          "$ref": "#/$defs/Id"
+        },
+        "key": {
+          "$ref": "#/$defs/Id"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "blocked",
+            "ready",
+            "claimed",
+            "awaiting_review",
+            "accepted",
+            "failed",
+            "needs_decision"
+          ]
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "dependsOn": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          },
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "assignmentId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sourceDigest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "evidenceDigest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "issueId": {
+          "$ref": "#/$defs/RemoteId"
+        },
+        "issueNumber": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "blocker": {
+          "$ref": "#/$defs/Blocker"
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Check"
+          },
+          "maxItems": 32,
+          "uniqueItems": true
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Artifact"
+          },
+          "maxItems": 32,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "taskId",
+        "key",
+        "title",
+        "state",
+        "attempt",
+        "dependsOn"
+      ]
+    },
+    "RunView": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "scopeId": {
+          "$ref": "#/$defs/Id"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "planning",
+            "executing",
+            "reviewing",
+            "paused",
+            "done",
+            "stopped",
+            "failed"
+          ]
+        },
+        "parentIssueId": {
+          "$ref": "#/$defs/RemoteId"
+        },
+        "tasks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TaskView"
+          },
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MemberView"
+          },
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "dashboardCommentId": {
+          "$ref": "#/$defs/RemoteId"
+        },
+        "projectionState": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "confirmed",
+            "uncertain",
+            "blocked"
+          ]
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "planningAttempt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "planningState": {
+          "type": "string",
+          "enum": [
+            "queued",
+            "claimed",
+            "planned",
+            "suspect",
+            "complete"
+          ]
+        },
+        "leases": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LeaseSummary"
+          },
+          "maxItems": 100,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "runId",
+        "scopeId",
+        "revision",
+        "state",
+        "parentIssueId",
+        "tasks",
+        "members",
+        "projectionState",
+        "updatedAt",
+        "planningAttempt",
+        "planningState",
+        "leases"
+      ]
+    },
+    "AssignmentView": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ExecutionAssignment"
+        },
+        {
+          "$ref": "#/$defs/PlanningAssignment"
+        }
+      ]
+    },
+    "ScopeView": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "scopeId": {
+          "$ref": "#/$defs/Id"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "installationId": {
+          "$ref": "#/$defs/RemoteId"
+        },
+        "repositoryId": {
+          "$ref": "#/$defs/RemoteId"
+        },
+        "allowedPoolIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          },
+          "maxItems": 32,
+          "uniqueItems": true
+        },
+        "requiredChecks": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "maxItems": 32,
+          "uniqueItems": true
+        },
+        "plannerPoolIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          },
+          "maxItems": 32,
+          "uniqueItems": true
+        },
+        "maxConcurrent": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "acceptedDesignReceiptId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "scopeId",
+        "revision",
+        "enabled",
+        "installationId",
+        "repositoryId",
+        "allowedPoolIds",
+        "requiredChecks",
+        "plannerPoolIds",
+        "maxConcurrent",
+        "acceptedDesignReceiptId"
+      ]
+    },
+    "GrantView": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "scopeId": {
+          "$ref": "#/$defs/Id"
+        },
+        "poolId": {
+          "$ref": "#/$defs/Id"
+        },
+        "ownerUserId": {
+          "$ref": "#/$defs/Id"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Role"
+          },
+          "maxItems": 3,
+          "uniqueItems": true
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "maxItems": 32,
+          "uniqueItems": true
+        },
+        "workspaceIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          },
+          "maxItems": 32,
+          "uniqueItems": true
+        },
+        "maxConcurrent": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        }
+      },
+      "required": [
+        "scopeId",
+        "poolId",
+        "ownerUserId",
+        "revision",
+        "enabled",
+        "roles",
+        "capabilities",
+        "workspaceIds",
+        "maxConcurrent"
+      ]
+    },
+    "SessionView": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "scopeId": {
+          "$ref": "#/$defs/Id"
+        },
+        "userId": {
+          "$ref": "#/$defs/Id"
+        },
+        "poolId": {
+          "$ref": "#/$defs/Id"
+        },
+        "hostId": {
+          "$ref": "#/$defs/Id"
+        },
+        "agentId": {
+          "$ref": "#/$defs/Id"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "active",
+            "suspect",
+            "fenced"
+          ]
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Role"
+          },
+          "maxItems": 3,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "sessionId",
+        "scopeId",
+        "userId",
+        "poolId",
+        "hostId",
+        "agentId",
+        "generation",
+        "expiresAt",
+        "status",
+        "roles"
+      ]
+    },
+    "ChangeView": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "approved",
+            "declined",
+            "applied"
+          ]
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "affectedTaskIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          },
+          "maxItems": 100,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "requestId",
+        "state",
+        "revision",
+        "affectedTaskIds"
+      ]
+    },
+    "ReconcileView": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "confirmed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pending": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "uncertain": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "blocked": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "runId",
+        "revision",
+        "confirmed",
+        "pending",
+        "uncertain",
+        "blocked"
+      ]
+    },
+    "BusEnvelope": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ControlBusEnvelope"
+        },
+        {
+          "$ref": "#/$defs/DiscoveryBusEnvelope"
+        },
+        {
+          "$ref": "#/$defs/ExecutionBusEnvelope"
+        }
+      ]
+    },
+    "InboxView": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "deliveries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BusEnvelope"
+          },
+          "maxItems": 100,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "deliveries"
+      ]
+    },
+    "AckView": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "acknowledged": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          },
+          "maxItems": 100,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "acknowledged"
+      ]
+    },
+    "Error": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "type": "string",
+          "enum": [
+            "BAD_REQUEST",
+            "UNAUTHENTICATED",
+            "FORBIDDEN",
+            "NOT_FOUND",
+            "CONFLICT",
+            "STALE_REVISION",
+            "STALE_ASSIGNMENT",
+            "CAPACITY_EXCEEDED",
+            "DEPENDENCY_BLOCKED",
+            "DESIGN_NOT_ACCEPTED",
+            "UNCERTAIN",
+            "EXTERNAL_UNAVAILABLE",
+            "UNSUPPORTED_CAPABILITY",
+            "RATE_LIMITED",
+            "INTERNAL"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "retryAfterMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3600000
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "correlationId"
+      ]
+    },
+    "ScopePutInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contractVersion": {
+          "const": "1.0",
+          "type": "string"
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "requestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "scopeId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "integrationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "installationId": {
+          "$ref": "#/$defs/RemoteId"
+        },
+        "repositoryId": {
+          "$ref": "#/$defs/RemoteId"
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "repository": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "eligibleLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "allowedPoolIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          },
+          "maxItems": 32,
+          "uniqueItems": true
+        },
+        "requiredChecks": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "maxItems": 32,
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "maxConcurrent": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "plannerPoolIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          },
+          "maxItems": 32,
+          "uniqueItems": true
+        },
+        "acceptedDesignReceiptId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "contractVersion",
+        "correlationId",
+        "requestId",
+        "scopeId",
+        "expectedRevision",
+        "integrationId",
+        "installationId",
+        "repositoryId",
+        "owner",
+        "repository",
+        "eligibleLabel",
+        "allowedPoolIds",
+        "requiredChecks",
+        "maxConcurrent",
+        "enabled",
+        "plannerPoolIds",
+        "acceptedDesignReceiptId"
+      ]
+    },
+    "GrantPutInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contractVersion": {
+          "const": "1.0",
+          "type": "string"
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "requestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "scopeId": {
+          "$ref": "#/$defs/Id"
+        },
+        "poolId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Role"
+          },
+          "maxItems": 3,
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "maxItems": 32,
+          "uniqueItems": true
+        },
+        "workspaces": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Workspace"
+          },
+          "maxItems": 32,
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "maxConcurrent": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "contractVersion",
+        "correlationId",
+        "requestId",
+        "scopeId",
+        "poolId",
+        "expectedRevision",
+        "roles",
+        "capabilities",
+        "workspaces",
+        "maxConcurrent",
+        "enabled"
+      ]
+    },
+    "HostRegisterInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contractVersion": {
+          "const": "1.0",
+          "type": "string"
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "requestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "scopeId": {
+          "$ref": "#/$defs/Id"
+        },
+        "hostId": {
+          "$ref": "#/$defs/Id"
+        },
+        "agentId": {
+          "$ref": "#/$defs/Id"
+        },
+        "bootId": {
+          "$ref": "#/$defs/Id"
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Role"
+          },
+          "maxItems": 3,
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "maxItems": 32,
+          "uniqueItems": true
+        },
+        "workspaceIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          },
+          "maxItems": 32,
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "maxConcurrent": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "runnerType": {
+          "type": "string",
+          "enum": [
+            "cli",
+            "mcp",
+            "bb"
+          ]
+        },
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "contractVersion",
+        "correlationId",
+        "requestId",
+        "scopeId",
+        "hostId",
+        "agentId",
+        "bootId",
+        "roles",
+        "capabilities",
+        "workspaceIds",
+        "maxConcurrent",
+        "runnerType",
+        "provider"
+      ]
+    },
+    "HeartbeatInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contractVersion": {
+          "const": "1.0",
+          "type": "string"
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "requestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "scopeId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "activity": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        }
+      },
+      "required": [
+        "contractVersion",
+        "correlationId",
+        "requestId",
+        "scopeId",
+        "sessionId",
+        "generation",
+        "activity"
+      ]
+    },
+    "AdmitInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contractVersion": {
+          "const": "1.0",
+          "type": "string"
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "requestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "scopeId": {
+          "$ref": "#/$defs/Id"
+        },
+        "parentIssueId": {
+          "$ref": "#/$defs/RemoteId"
+        },
+        "parentIssueNumber": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "contractVersion",
+        "correlationId",
+        "requestId",
+        "scopeId",
+        "parentIssueId",
+        "parentIssueNumber"
+      ]
+    },
+    "PlanInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contractVersion": {
+          "const": "1.0",
+          "type": "string"
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "requestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "designManifestDigest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "designReviewReceiptId": {
+          "$ref": "#/$defs/Id"
+        },
+        "tasks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TaskInput"
+          },
+          "maxItems": 100,
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "sessionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "assignmentId": {
+          "$ref": "#/$defs/Id"
+        },
+        "token": {
+          "type": "string",
+          "minLength": 43,
+          "maxLength": 128
+        },
+        "planningAttempt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "processInstanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedDesignRegistryRevision": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "contractVersion",
+        "correlationId",
+        "requestId",
+        "runId",
+        "expectedRevision",
+        "designManifestDigest",
+        "designReviewReceiptId",
+        "tasks",
+        "sessionId",
+        "generation",
+        "assignmentId",
+        "token",
+        "planningAttempt",
+        "processInstanceId",
+        "expectedDesignRegistryRevision"
+      ]
+    },
+    "ClaimInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contractVersion": {
+          "const": "1.0",
+          "type": "string"
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "requestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "planning",
+            "work",
+            "review"
+          ]
+        },
+        "taskId": {
+          "$ref": "#/$defs/Id"
+        },
+        "processInstanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "invitationMessageId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedAttempt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "expectedPlanningAttempt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "expectedSourceDigest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "designReviewReceiptId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "contractVersion",
+        "correlationId",
+        "requestId",
+        "runId",
+        "sessionId",
+        "generation",
+        "kind",
+        "processInstanceId",
+        "invitationMessageId"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "planning"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "expectedPlanningAttempt",
+              "designReviewReceiptId"
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "taskId"
+                  ]
+                },
+                {
+                  "required": [
+                    "expectedAttempt"
+                  ]
+                },
+                {
+                  "required": [
+                    "expectedSourceDigest"
+                  ]
+                }
+              ]
+            }
+          },
+          "else": {
+            "required": [
+              "taskId",
+              "expectedAttempt"
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "expectedPlanningAttempt"
+                  ]
+                },
+                {
+                  "required": [
+                    "designReviewReceiptId"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "review"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "expectedSourceDigest"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "expectedSourceDigest"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "ClaimResult": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AssignmentView"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "OutcomeInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contractVersion": {
+          "const": "1.0",
+          "type": "string"
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "requestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "taskId": {
+          "$ref": "#/$defs/Id"
+        },
+        "assignmentId": {
+          "$ref": "#/$defs/Id"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "token": {
+          "type": "string",
+          "minLength": 43,
+          "maxLength": 128
+        },
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "completed",
+            "failed"
+          ]
+        },
+        "sourceDigest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "evidenceDigest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Check"
+          },
+          "maxItems": 32,
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Artifact"
+          },
+          "maxItems": 32,
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "note": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "blocker": {
+          "$ref": "#/$defs/Blocker"
+        },
+        "processInstanceId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "contractVersion",
+        "correlationId",
+        "requestId",
+        "runId",
+        "sessionId",
+        "generation",
+        "taskId",
+        "assignmentId",
+        "attempt",
+        "token",
+        "outcome",
+        "evidenceDigest",
+        "processInstanceId"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "completed"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "sourceDigest",
+              "checks",
+              "artifacts"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "failed"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "note"
+            ]
+          }
+        }
+      ]
+    },
+    "ReviewInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contractVersion": {
+          "const": "1.0",
+          "type": "string"
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "requestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "taskId": {
+          "$ref": "#/$defs/Id"
+        },
+        "assignmentId": {
+          "$ref": "#/$defs/Id"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "token": {
+          "type": "string",
+          "minLength": 43,
+          "maxLength": 128
+        },
+        "sourceDigest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "evidenceDigest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "SHIP",
+            "NEEDS_WORK",
+            "MAJOR_RETHINK"
+          ]
+        },
+        "feedback": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "processInstanceId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "contractVersion",
+        "correlationId",
+        "requestId",
+        "runId",
+        "sessionId",
+        "generation",
+        "taskId",
+        "assignmentId",
+        "attempt",
+        "token",
+        "sourceDigest",
+        "evidenceDigest",
+        "decision",
+        "feedback",
+        "processInstanceId"
+      ]
+    },
+    "RecoverInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contractVersion": {
+          "const": "1.0",
+          "type": "string"
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "requestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "assignmentId": {
+          "$ref": "#/$defs/Id"
+        },
+        "proofKind": {
+          "type": "string",
+          "enum": [
+            "verified_stop",
+            "isolated_workspace"
+          ]
+        },
+        "proofEvidenceDigest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "replacementWorkspaceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "note": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "expectedLeaseRevision": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "contractVersion",
+        "correlationId",
+        "requestId",
+        "runId",
+        "expectedRevision",
+        "assignmentId",
+        "proofKind",
+        "proofEvidenceDigest",
+        "note",
+        "expectedLeaseRevision"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "proofKind": {
+                "const": "isolated_workspace"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "replacementWorkspaceId"
+            ]
+          }
+        }
+      ]
+    },
+    "ChangeRequestInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contractVersion": {
+          "const": "1.0",
+          "type": "string"
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "requestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "blocker": {
+          "$ref": "#/$defs/Blocker"
+        }
+      },
+      "required": [
+        "contractVersion",
+        "correlationId",
+        "requestId",
+        "runId",
+        "blocker"
+      ]
+    },
+    "ChangeDecideInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contractVersion": {
+          "const": "1.0",
+          "type": "string"
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "requestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "changeRequestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "approved",
+            "declined"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        }
+      },
+      "required": [
+        "contractVersion",
+        "correlationId",
+        "requestId",
+        "runId",
+        "changeRequestId",
+        "expectedRevision",
+        "decision",
+        "reason"
+      ]
+    },
+    "ChangeAmendInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contractVersion": {
+          "const": "1.0",
+          "type": "string"
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "requestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "changeRequestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "designManifestDigest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "designReviewReceiptId": {
+          "$ref": "#/$defs/Id"
+        },
+        "newTasks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TaskInput"
+          },
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "addDependencies": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "taskId": {
+                "$ref": "#/$defs/Id"
+              },
+              "dependsOn": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Id"
+                },
+                "maxItems": 100,
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "taskId",
+              "dependsOn"
+            ]
+          },
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "sessionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "assignmentId": {
+          "$ref": "#/$defs/Id"
+        },
+        "token": {
+          "type": "string",
+          "minLength": 43,
+          "maxLength": 128
+        },
+        "planningAttempt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "processInstanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedDesignRegistryRevision": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "contractVersion",
+        "correlationId",
+        "requestId",
+        "runId",
+        "changeRequestId",
+        "expectedRevision",
+        "designManifestDigest",
+        "designReviewReceiptId",
+        "newTasks",
+        "addDependencies",
+        "sessionId",
+        "generation",
+        "assignmentId",
+        "token",
+        "planningAttempt",
+        "processInstanceId",
+        "expectedDesignRegistryRevision"
+      ]
+    },
+    "ReconcileInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contractVersion": {
+          "const": "1.0",
+          "type": "string"
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "requestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "contractVersion",
+        "correlationId",
+        "requestId",
+        "runId"
+      ]
+    },
+    "StatusInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contractVersion": {
+          "const": "1.0",
+          "type": "string"
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "contractVersion",
+        "correlationId",
+        "runId"
+      ]
+    },
+    "InboxInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contractVersion": {
+          "const": "1.0",
+          "type": "string"
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "scopeId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "waitMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 25000
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "role": {
+          "$ref": "#/$defs/Role"
+        }
+      },
+      "required": [
+        "contractVersion",
+        "correlationId",
+        "scopeId",
+        "sessionId",
+        "generation",
+        "waitMs",
+        "limit",
+        "role"
+      ]
+    },
+    "InboxAckInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contractVersion": {
+          "const": "1.0",
+          "type": "string"
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "requestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "scopeId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "messageIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          },
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "role": {
+          "$ref": "#/$defs/Role"
+        }
+      },
+      "required": [
+        "contractVersion",
+        "correlationId",
+        "requestId",
+        "scopeId",
+        "sessionId",
+        "generation",
+        "messageIds",
+        "role"
+      ]
+    },
+    "DesignReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "taskId": {
+          "$ref": "#/$defs/Id"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "authorMemberId": {
+          "$ref": "#/$defs/Id"
+        },
+        "reviewerMemberId": {
+          "$ref": "#/$defs/Id"
+        },
+        "reviewerUserId": {
+          "$ref": "#/$defs/Id"
+        },
+        "manifestDigest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "decision": {
+          "const": "SHIP",
+          "type": "string"
+        },
+        "proofEvidenceDigest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "validatedByOperatorId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "id",
+        "runId",
+        "taskId",
+        "attempt",
+        "authorMemberId",
+        "reviewerMemberId",
+        "reviewerUserId",
+        "manifestDigest",
+        "decision",
+        "proofEvidenceDigest",
+        "validatedByOperatorId"
+      ]
+    },
+    "SourceManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repositoryId": {
+          "$ref": "#/$defs/RemoteId"
+        },
+        "baseRevision": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{40,64}$"
+        },
+        "files": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10000,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "digest": {
+                "$ref": "#/$defs/Digest"
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "file",
+                  "executable",
+                  "deleted"
+                ]
+              }
+            },
+            "required": [
+              "path",
+              "digest",
+              "mode"
+            ]
+          }
+        }
+      },
+      "required": [
+        "repositoryId",
+        "baseRevision",
+        "files"
+      ]
+    },
+    "ExecutionAssignment": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "assignmentId": {
+          "$ref": "#/$defs/Id"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "work",
+            "review"
+          ]
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "taskId": {
+          "$ref": "#/$defs/Id"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "memberId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "workspaceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "leaseExpiresAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "token": {
+          "type": "string",
+          "minLength": 43,
+          "maxLength": 128
+        },
+        "sourceDigest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "requiredChecks": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "maxItems": 32,
+          "uniqueItems": true
+        },
+        "context": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Artifact"
+          },
+          "maxItems": 32,
+          "uniqueItems": true
+        },
+        "leaseRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "processInstanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "progressSequence": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "noProgressDeadlineAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "continuousDeadlineAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "renewBy": {
+          "$ref": "#/$defs/Time"
+        }
+      },
+      "required": [
+        "assignmentId",
+        "kind",
+        "runId",
+        "taskId",
+        "attempt",
+        "memberId",
+        "sessionId",
+        "generation",
+        "workspaceId",
+        "leaseExpiresAt",
+        "token",
+        "requiredChecks",
+        "context",
+        "artifacts",
+        "leaseRevision",
+        "processInstanceId",
+        "progressSequence",
+        "noProgressDeadlineAt",
+        "continuousDeadlineAt",
+        "renewBy"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "review"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "sourceDigest"
+            ]
+          }
+        }
+      ]
+    },
+    "PlanningAssignment": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "assignmentId": {
+          "$ref": "#/$defs/Id"
+        },
+        "kind": {
+          "type": "string",
+          "const": "planning"
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "scopeId": {
+          "$ref": "#/$defs/Id"
+        },
+        "planningAttempt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "memberId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "workspaceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "leaseExpiresAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "token": {
+          "type": "string",
+          "minLength": 43,
+          "maxLength": 128
+        },
+        "context": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Artifact"
+          },
+          "maxItems": 32,
+          "uniqueItems": true
+        },
+        "leaseRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "processInstanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "progressSequence": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "noProgressDeadlineAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "continuousDeadlineAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "renewBy": {
+          "$ref": "#/$defs/Time"
+        },
+        "designAuthorization": {
+          "$ref": "#/$defs/DesignAuthorization"
+        }
+      },
+      "required": [
+        "assignmentId",
+        "kind",
+        "runId",
+        "scopeId",
+        "planningAttempt",
+        "memberId",
+        "sessionId",
+        "generation",
+        "workspaceId",
+        "leaseExpiresAt",
+        "token",
+        "context",
+        "artifacts",
+        "leaseRevision",
+        "processInstanceId",
+        "progressSequence",
+        "noProgressDeadlineAt",
+        "continuousDeadlineAt",
+        "renewBy",
+        "designAuthorization"
+      ]
+    },
+    "LeaseRenewInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contractVersion": {
+          "type": "string",
+          "const": "1.0"
+        },
+        "requestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "assignmentId": {
+          "$ref": "#/$defs/Id"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "planning",
+            "work",
+            "review"
+          ]
+        },
+        "token": {
+          "type": "string",
+          "minLength": 43,
+          "maxLength": 128
+        },
+        "processInstanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedLeaseRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "renewSequence": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "progressSequence": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "processState": {
+          "type": "string",
+          "enum": [
+            "running",
+            "waiting"
+          ]
+        },
+        "progressDigest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "taskId": {
+          "$ref": "#/$defs/Id"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "planningAttempt": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "contractVersion",
+        "requestId",
+        "correlationId",
+        "runId",
+        "sessionId",
+        "generation",
+        "assignmentId",
+        "kind",
+        "token",
+        "processInstanceId",
+        "expectedLeaseRevision",
+        "renewSequence",
+        "progressSequence",
+        "processState"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "planning"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "planningAttempt"
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "taskId"
+                  ]
+                },
+                {
+                  "required": [
+                    "attempt"
+                  ]
+                }
+              ]
+            }
+          },
+          "else": {
+            "required": [
+              "taskId",
+              "attempt"
+            ],
+            "properties": {
+              "processState": {
+                "const": "running"
+              }
+            },
+            "not": {
+              "required": [
+                "planningAttempt"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "progressSequence": {
+                "minimum": 1
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "progressDigest"
+            ]
+          }
+        }
+      ]
+    },
+    "LeaseView": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "assignmentId": {
+          "$ref": "#/$defs/Id"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "planning",
+            "work",
+            "review"
+          ]
+        },
+        "leaseRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "leaseExpiresAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "sessionExpiresAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "processInstanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "renewSequence": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "progressSequence": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "state": {
+          "type": "string",
+          "const": "active"
+        },
+        "noProgressDeadlineAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "continuousDeadlineAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "renewBy": {
+          "$ref": "#/$defs/Time"
+        }
+      },
+      "required": [
+        "assignmentId",
+        "kind",
+        "leaseRevision",
+        "leaseExpiresAt",
+        "sessionExpiresAt",
+        "processInstanceId",
+        "renewSequence",
+        "progressSequence",
+        "state",
+        "noProgressDeadlineAt",
+        "continuousDeadlineAt",
+        "renewBy"
+      ]
+    },
+    "ControlBusEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "messageId": {
+          "$ref": "#/$defs/Id"
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "scopeId": {
+          "$ref": "#/$defs/Id"
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "createdAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "planning_request",
+            "change_request",
+            "coordinator_fenced"
+          ]
+        },
+        "planningAttempt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "changeRequestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "blocker": {
+          "$ref": "#/$defs/Blocker"
+        }
+      },
+      "required": [
+        "messageId",
+        "correlationId",
+        "scopeId",
+        "runId",
+        "summary",
+        "createdAt",
+        "kind",
+        "planningAttempt"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "change_request"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "changeRequestId",
+              "blocker"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "blocker"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "ExecutionBusEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "messageId": {
+          "$ref": "#/$defs/Id"
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "scopeId": {
+          "$ref": "#/$defs/Id"
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "createdAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "assignment",
+            "review_assigned",
+            "assignment_fenced"
+          ]
+        },
+        "taskId": {
+          "$ref": "#/$defs/Id"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "assignmentId": {
+          "$ref": "#/$defs/Id"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "assignmentKind": {
+          "type": "string",
+          "enum": [
+            "work",
+            "review"
+          ]
+        }
+      },
+      "required": [
+        "messageId",
+        "correlationId",
+        "scopeId",
+        "runId",
+        "summary",
+        "createdAt",
+        "kind",
+        "taskId",
+        "attempt",
+        "assignmentId",
+        "generation",
+        "assignmentKind"
+      ]
+    },
+    "PlannerProposal": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tasks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TaskInput"
+          },
+          "maxItems": 100,
+          "uniqueItems": true,
+          "minItems": 1
+        }
+      },
+      "required": [
+        "tasks"
+      ]
+    },
+    "RunnerConfiguration": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "coordinatorUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "format": "uri"
+        },
+        "credentialFile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "scopeId": {
+          "$ref": "#/$defs/Id"
+        },
+        "hostId": {
+          "$ref": "#/$defs/Id"
+        },
+        "agentId": {
+          "$ref": "#/$defs/Id"
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "maxItems": 32,
+          "uniqueItems": true,
+          "default": [],
+          "description": "Explicit local capability advertisement for this logical supervisor identity across its configured roles; omitted means an empty set. Registration still requires current server grant and credential authority."
+        },
+        "maxConcurrent": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "workspaces": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/Id"
+              },
+              "root": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2048
+              },
+              "repositoryId": {
+                "$ref": "#/$defs/RemoteId"
+              },
+              "isolation": {
+                "type": "string",
+                "enum": [
+                  "exclusive",
+                  "isolated"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "root",
+              "repositoryId",
+              "isolation"
+            ]
+          },
+          "maxItems": 32,
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "profiles": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "role": {
+                "$ref": "#/$defs/Role"
+              },
+              "provider": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "transport": {
+                "type": "string",
+                "enum": [
+                  "cli",
+                  "mcp"
+                ]
+              },
+              "executable": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2048
+              },
+              "args": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 8192
+                },
+                "maxItems": 64,
+                "uniqueItems": true
+              },
+              "allowedEnvKeys": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "maxItems": 64,
+                "uniqueItems": true
+              },
+              "toolName": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "required": [
+              "role",
+              "provider",
+              "transport",
+              "executable",
+              "args",
+              "allowedEnvKeys"
+            ],
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "transport": {
+                      "const": "mcp"
+                    }
+                  }
+                },
+                "then": {
+                  "required": [
+                    "toolName"
+                  ]
+                }
+              }
+            ]
+          },
+          "maxItems": 3,
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "acceptedDesignReceiptId": {
+          "$ref": "#/$defs/Id"
+        },
+        "artifactOrigins": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048,
+            "format": "uri"
+          },
+          "maxItems": 32,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "coordinatorUrl",
+        "credentialFile",
+        "scopeId",
+        "hostId",
+        "agentId",
+        "maxConcurrent",
+        "workspaces",
+        "profiles",
+        "artifactOrigins"
+      ],
+      "description": "Private local configuration; never sent to shared API or GitHub. See data-model.md for strict executable/credential/workspace validation and planner receipt requirement.",
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "profiles": {
+                "contains": {
+                  "properties": {
+                    "role": {
+                      "const": "planner"
+                    }
+                  },
+                  "required": [
+                    "role"
+                  ]
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "acceptedDesignReceiptId"
+            ]
+          }
+        }
+      ]
+    },
+    "DiscoveryBusEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "messageId": {
+          "$ref": "#/$defs/Id"
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "scopeId": {
+          "$ref": "#/$defs/Id"
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "taskId": {
+          "$ref": "#/$defs/Id"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "createdAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "work_available",
+            "review_available"
+          ]
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "maxItems": 32,
+          "uniqueItems": true
+        },
+        "sourceDigest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "checksDigest": {
+          "$ref": "#/$defs/Digest"
+        }
+      },
+      "required": [
+        "messageId",
+        "correlationId",
+        "scopeId",
+        "runId",
+        "taskId",
+        "attempt",
+        "summary",
+        "createdAt",
+        "kind",
+        "capabilities"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "review_available"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "sourceDigest",
+              "checksDigest"
+            ]
+          },
+          "else": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "sourceDigest"
+                  ]
+                },
+                {
+                  "required": [
+                    "checksDigest"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "AcceptedDesignEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "receiptId": {
+          "$ref": "#/$defs/Id"
+        },
+        "receipt": {
+          "$ref": "#/$defs/DesignReceipt"
+        },
+        "authorizedScopeIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          },
+          "maxItems": 100,
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "registryRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "receiptId",
+        "receipt",
+        "authorizedScopeIds",
+        "registryRevision",
+        "enabled"
+      ]
+    },
+    "DesignAuthorization": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "receiptId": {
+          "$ref": "#/$defs/Id"
+        },
+        "manifestDigest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "registryRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "scopeId": {
+          "$ref": "#/$defs/Id"
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "designRunId": {
+          "$ref": "#/$defs/Id"
+        },
+        "designTaskId": {
+          "$ref": "#/$defs/Id"
+        },
+        "designTaskAttempt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reviewerMemberId": {
+          "$ref": "#/$defs/Id"
+        },
+        "decision": {
+          "type": "string",
+          "const": "SHIP"
+        }
+      },
+      "required": [
+        "receiptId",
+        "manifestDigest",
+        "registryRevision",
+        "scopeId",
+        "runId",
+        "designRunId",
+        "designTaskId",
+        "designTaskAttempt",
+        "reviewerMemberId",
+        "decision"
+      ]
+    },
+    "LeaseSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "assignmentId": {
+          "$ref": "#/$defs/Id"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "planning",
+            "work",
+            "review"
+          ]
+        },
+        "runId": {
+          "$ref": "#/$defs/Id"
+        },
+        "taskId": {
+          "$ref": "#/$defs/Id"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "planningAttempt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "leaseRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sessionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "memberId": {
+          "$ref": "#/$defs/Id"
+        },
+        "processInstanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "workspaceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "leaseExpiresAt": {
+          "$ref": "#/$defs/Time"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "active",
+            "suspect",
+            "completed",
+            "reviewed",
+            "fenced"
+          ]
+        }
+      },
+      "required": [
+        "assignmentId",
+        "kind",
+        "runId",
+        "leaseRevision",
+        "sessionId",
+        "generation",
+        "memberId",
+        "processInstanceId",
+        "workspaceId",
+        "leaseExpiresAt",
+        "state"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "planning"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "planningAttempt"
+            ]
+          },
+          "else": {
+            "required": [
+              "taskId",
+              "attempt"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "serialization": "This is a versioned schema catalog. Before MCP tools/list publication, resolve each inputSchema against this document $defs and emit a self-contained object schema with type=object (inline refs or include transitive $defs). Never send a dangling catalog reference. outputSchema describes the JSON text payload returned by the tool, identical to HTTP success JSON; error text follows Error and isError=true. Auth context is attached by authenticated HTTP bridge or server-provisioned stdio session, never input arguments."
+}

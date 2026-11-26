@@ -7,6 +7,15 @@ import type {
   SupervisionOriginPageEntry,
   SupervisionRecord,
 } from '../domain/supervision';
+import type {
+  SharedWebhookRecord,
+  SharedReconcileLease,
+  SharedScopeRecord,
+  SharedGrantRecord,
+  SharedSessionRecord,
+  SharedRequestRecord,
+  SharedRunRecord,
+} from '../domain/shared';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { PostboxError } from '../domain/errors';
 import type { GeneratedStorageRegistry } from '../storage/types';
@@ -56,6 +65,19 @@ export interface Store {
   countPreparedConsultations(tenantId: string, actorId: string): number;
   insertConsultation(record: ConsultationRecord): void;
   replaceConsultation(record: ConsultationRecord, expectedVersion: number): void;
+  getSharedReconcileLease(
+    tenantId: string,
+    integrationId: string,
+  ): SharedReconcileLease | undefined;
+  putSharedReconcileLease(record: SharedReconcileLease): void;
+  listSharedScopes(tenantId: string): SharedScopeRecord[];
+  getSharedWebhook(
+    tenantId: string,
+    integrationId: string,
+    deliveryId: string,
+  ): SharedWebhookRecord | undefined;
+  putSharedWebhook(record: SharedWebhookRecord): void;
+  listSharedWebhooks(tenantId: string, integrationId: string): SharedWebhookRecord[];
   /** Complete synchronous transaction, with nested savepoint semantics. */
   transaction<T>(operation: () => T & (T extends PromiseLike<unknown> ? never : unknown)): T;
   /** Run after outer commit; rollback discards queued callbacks. */
@@ -77,6 +99,27 @@ export interface Store {
   ): InputRecord<K> | undefined;
   listInput<K extends InputKind>(kind: K, filter: InputFilter): InputRecord<K>[];
   inputHighWater(): number;
+
+  /** Metadata-only isolation probe; never returns private payloads. */
+  isSharedResourceId(id: string): boolean;
+  getSharedScope(tenantId: string, scopeId: string): SharedScopeRecord | undefined;
+  putSharedScope(record: SharedScopeRecord): void;
+  getSharedGrant(tenantId: string, scopeId: string, poolId: string): SharedGrantRecord | undefined;
+  putSharedGrant(record: SharedGrantRecord): void;
+  getSharedSession(tenantId: string, sessionId: string): SharedSessionRecord | undefined;
+  putSharedSession(record: SharedSessionRecord): void;
+  getSharedRequest(
+    tenantId: string,
+    credentialId: string,
+    operation: string,
+    requestId: string,
+  ): SharedRequestRecord | undefined;
+  putSharedRequest(record: SharedRequestRecord): void;
+  listSharedRuns(tenantId: string): SharedRunRecord[];
+  getSharedRun(tenantId: string, runId: string): SharedRunRecord | undefined;
+  putSharedRun(record: SharedRunRecord): void;
+  listSharedGrants(tenantId: string, scopeId: string): SharedGrantRecord[];
+  listSharedSessions(tenantId: string, scopeId?: string): SharedSessionRecord[];
 
   // Tenants
   getTenant(id: string): Tenant | undefined;

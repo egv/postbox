@@ -1,3 +1,4 @@
+import { assertLegacyAccess } from './shared-access';
 import { newCorrelationId } from '../domain/ids';
 import type { Caller } from '../domain/types';
 import type { Store } from '../store/store';
@@ -28,6 +29,7 @@ export class RequestReplyService {
     deadlineSeconds: number,
   ): Promise<ReplyResult> {
     this.wakeup.assertOpen();
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId, dest);
     const correlationId = newCorrelationId();
     this.bus.send(caller, { destKind: 'actor', dest, body, type: 'request', correlationId });
 
@@ -47,6 +49,7 @@ export class RequestReplyService {
   }
 
   reply(caller: Caller, correlationId: string, dest: string, body: unknown): SendResult {
+    assertLegacyAccess(this.store, caller.tenantId, caller.actorId, dest);
     return this.bus.send(caller, { destKind: 'actor', dest, body, type: 'reply', correlationId });
   }
 

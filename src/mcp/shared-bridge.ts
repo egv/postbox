@@ -1,0 +1,121 @@
+import { lstat, readFile, realpath } from 'node:fs/promises';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { Value } from '@sinclair/typebox/value';
+import {
+  CallToolRequestSchema,
+  ListToolsRequestSchema,
+  McpError,
+  ErrorCode,
+} from '@modelcontextprotocol/sdk/types.js';
+import { validateRunnerConfiguration, type RunnerConfiguration } from '../adapters/shared-runner';
+import {
+  sharedCatalog,
+  sharedCorrelationId,
+  sharedSchema,
+  sharedDefinition,
+} from '../contracts/shared';
+import type { SharedOperation } from '../domain/shared';
+import { newCorrelationId } from '../domain/ids';
+
+const MAX_BYTES = 1024 * 1024;
+
+async function privateFile(path: string, maxBytes: number): Promise<string> {
+  const info = await lstat(path);
+  if (
+    !info.isFile() ||
+    info.isSymbolicLink() ||
+    info.mode & 0o077 ||
+    info.size > maxBytes ||
+    (await realpath(path)) !== path ||
+    (process.getuid && info.uid !== process.getuid())
+  )
+    throw new Error('Expected canonical owner-only file');
+  return readFile(path, 'utf8');
+}
+
+export async function readSharedRunnerConfiguration(path: string): Promise<RunnerConfiguration> {
+  return validateRunnerConfiguration(JSON.parse(await privateFile(path, MAX_BYTES)));
+}
+
+/** This process has no Store or service: each call uses the same authenticated REST listener. */
+export function createSharedBridge(config: RunnerConfiguration): Server {
+  const server = new Server(
+    { name: 'postbox-shared-bridge', version: '0.1.0' },
+    { capabilities: { tools: {} } },
+  );
+  const shutdown = new AbortController();
+  server.onclose = () => shutdown.abort();
+  const tools = new Map(sharedCatalog.map((tool) => [tool.name, tool]));
+  const errorSchema = sharedDefinition('Error');
+  const outputs = new Map(
+    sharedCatalog.map((tool) => [
+      tool.name,
+      sharedDefinition(tool.outputSchema.$ref.replace('#/$defs/', '')),
+    ]),
+  );
+  server.setRequestHandler(ListToolsRequestSchema, () => ({
+    tools: sharedCatalog.map((tool) => ({
+      name: tool.name,
+      description: tool.description,
+      inputSchema: sharedSchema(tool.name.slice('postbox_shared_'.length) as SharedOperation),
+    })),
+  }));
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    const correlationId =
+      sharedCorrelationId(request.params.arguments?.correlationId) ?? newCorrelationId();
+    const failure = (code: string, message: string) => ({
+      content: [{ type: 'text' as const, text: JSON.stringify({ code, message, correlationId }) }],
+      isError: true,
+    });
+    const tool = tools.get(request.params.name);
+    if (!tool) return failure('NOT_FOUND', 'unknown tool');
+    let bearer: string;
+    try {
+      // Re-read on every request; neither environment nor tool arguments provide authentication.
+      bearer = (await privateFile(config.credentialFile, 8192)).trim();
+      if (!bearer || /\s/.test(bearer)) return failure('UNAUTHENTICATED', 'invalid credential');
+    } catch {
+      return failure('UNAUTHENTICATED', 'invalid credential');
+    }
+    try {
+      const response = await fetch(new URL(tool.http.path, config.coordinatorUrl), {
+        method: 'POST',
+        redirect: 'error',
+        headers: { authorization: `Bearer ${bearer}`, 'content-type': 'application/json' },
+        body: JSON.stringify(request.params.arguments ?? {}),
+        signal: AbortSignal.any([shutdown.signal, extra.signal, AbortSignal.timeout(10000)]),
+      });
+      const reader = response.body?.getReader();
+      if (!reader) throw new Error('invalid coordinator response');
+      let bytes = 0;
+      const chunks: Uint8Array[] = [];
+      try {
+        for (;;) {
+          const next = await reader.read();
+          if (next.done) break;
+          bytes += next.value.byteLength;
+          if (bytes > MAX_BYTES) throw new Error('invalid coordinator response');
+          chunks.push(next.value);
+        }
+      } finally {
+        await reader.cancel();
+      }
+      const value: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (!value || typeof value !== 'object' || Array.isArray(value))
+        throw new Error('invalid coordinator response');
+      if (!Value.Check(response.ok ? outputs.get(tool.name)! : errorSchema, value))
+        throw new Error('invalid coordinator response');
+      return {
+        content: [{ type: 'text' as const, text: JSON.stringify(value) }],
+        ...(!response.ok ? { isError: true } : {}),
+      };
+    } catch {
+      // No HTTP result is known. Keep this a transport failure so supervisors can
+      // retry the unchanged idempotency envelope, rather than treating it as a denial.
+      throw new McpError(ErrorCode.InternalError, 'coordinator response unknown', {
+        correlationId,
+      });
+    }
+  });
+  return server;
+}

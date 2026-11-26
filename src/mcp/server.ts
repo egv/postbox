@@ -1,5 +1,9 @@
 import { consultationTools } from './tools/consultations';
 import { inputError } from '../contracts/crew-input';
+import { sharedCorrelationId } from '../contracts/shared';
+import { sharedTools } from './tools/shared';
+import { assertLegacyAccess } from '../services/shared-access';
+import { newCorrelationId } from '../domain/ids';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import {
   CallToolRequestSchema,
@@ -39,6 +43,8 @@ export function createMcpServer(
   ctx: AuthContext,
   tools: ToolDef[] = allTools,
 ): Server {
+  const isShared = services.config.listenerProfile === 'shared';
+  if (isShared) tools = sharedTools;
   const server = new Server({ name: 'postbox', version: '0.1.0' }, { capabilities: { tools: {} } });
   const byName = new Map(tools.map((t) => [t.name, t]));
 
@@ -51,19 +57,24 @@ export function createMcpServer(
   }));
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const args = request.params.arguments ?? {};
+    const correlationId = sharedCorrelationId(args.correlationId) ?? newCorrelationId();
     const tool = byName.get(request.params.name);
     if (!tool) {
       return {
         content: [
           {
             type: 'text' as const,
-            text: JSON.stringify({ code: 'NOT_FOUND', message: 'unknown tool' }),
+            text: JSON.stringify({
+              code: 'NOT_FOUND',
+              message: 'unknown tool',
+              ...(isShared ? { correlationId } : {}),
+            }),
           },
         ],
         isError: true,
       };
     }
-    const args = request.params.arguments ?? {};
     const phase =
       tool.name === 'postbox_crew_submit_plan'
         ? 'planning'
@@ -92,6 +103,7 @@ export function createMcpServer(
           ctx.supervisorProof !== undefined ||
           'inputContinuationId' in args));
     try {
+      if (!isShared) assertLegacyAccess(services.store, ctx.tenantId, ctx.actorId ?? undefined);
       const result = await tool.handler(services, ctx, request.params.arguments ?? {});
       return { content: [{ type: 'text' as const, text: JSON.stringify(result ?? null) }] };
     } catch (error) {
@@ -110,12 +122,26 @@ export function createMcpServer(
           content: [
             {
               type: 'text' as const,
-              text: JSON.stringify({ code: error.code, message: error.message }),
+              text: JSON.stringify({
+                code: error.code,
+                message: error.message,
+                ...(isShared ? { correlationId } : {}),
+              }),
             },
           ],
           isError: true,
         };
       }
+      if (isShared)
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text: JSON.stringify({ code: 'INTERNAL', message: 'internal error', correlationId }),
+            },
+          ],
+          isError: true,
+        };
       throw error;
     }
   });
