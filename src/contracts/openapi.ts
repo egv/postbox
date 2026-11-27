@@ -36,6 +36,12 @@ import {
 } from './crew';
 import { ModelsResponseSchema } from './models';
 import {
+  PREFLIGHT_DESCRIPTION,
+  PREFLIGHT_PATH,
+  PreflightReportSchema,
+  PreflightRequestSchema,
+} from './preflight-charter';
+import {
   StorageAcquireSchema,
   StorageReleaseSchema,
   StorageReconcileSchema,
@@ -208,6 +214,23 @@ export function buildOpenApiDocument(): Record<string, unknown> {
           },
         ]),
       ),
+      [PREFLIGHT_PATH]: {
+        post: {
+          operationId: 'crew_preflight',
+          description: PREFLIGHT_DESCRIPTION,
+          requestBody: { required: true, content: json(PreflightRequestSchema) },
+          responses: {
+            '200': {
+              description: 'Readiness report, including any blocking checks',
+              content: json(PreflightReportSchema),
+            },
+            '400': errorResponse,
+            '401': errorResponse,
+            '403': errorResponse,
+            '413': errorResponse,
+          },
+        },
+      },
       '/crew/runs/from-thread': {
         post: {
           operationId: 'startCrewFromThread',
@@ -403,6 +426,8 @@ export function buildOpenApiDocument(): Record<string, unknown> {
         ConsultationPreparation: PreparationSchema,
         OrdinaryConsultationExecution: OrdinaryExecutionSchema,
         ProjectConfigUpsert: ProjectConfigUpsertSchema,
+        PreflightRequest: PreflightRequestSchema,
+        PreflightReport: PreflightReportSchema,
         CrewProjectConfig: CrewProjectConfigSchema,
         ...Object.fromEntries(
           Object.values(consultationOperations).map((op) => [op.schema.$id, op.schema]),

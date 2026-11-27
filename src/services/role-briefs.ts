@@ -6,15 +6,16 @@ export interface RoleBriefParams {
   brief: string;
   /** The planner's available-roles roster block ({roleRoster}); '' when none. */
   roleRoster?: string;
+  /** Rendered engineering charter pinned for this run. */
+  charter?: string;
 }
 
 /**
  * Resolve a role's prompt template into the concrete initial brief a spawned
  * crew agent receives (feature 006 FR-004). The template is the stored, editable
  * {@link RoleDefinition.prompt}; this interpolates the run placeholders in a
- * single pass so brief text is inserted literally and never re-expanded. A
- * built-in preset interpolates to exactly the pre-006 output, so behavior is
- * unchanged until the preset is edited.
+ * single pass so brief text is inserted literally and never re-expanded.
+ * The charter is appended to built-in and custom prompts alike.
  */
 export function buildRoleBrief(p: RoleBriefParams): string {
   const values: Record<string, string> = {
@@ -23,8 +24,9 @@ export function buildRoleBrief(p: RoleBriefParams): string {
     brief: p.brief,
     roleRoster: p.roleRoster ?? '',
   };
-  return p.prompt.replace(
+  const prompt = p.prompt.replace(
     /\{(crewRunId|workingContextPath|brief|roleRoster)\}/g,
     (_match, key: string) => values[key] ?? '',
   );
+  return p.charter ? `${prompt}\n\n# Project Charter\n\n${p.charter}` : prompt;
 }

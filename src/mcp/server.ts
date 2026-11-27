@@ -16,6 +16,7 @@ import type { Services } from '../services/container';
 import { messagingTools } from './tools/messaging';
 import { coordinationTools } from './tools/coordination';
 import { crewTools } from './tools/crew';
+import { preflightTools } from './tools/preflight';
 import { topicTools } from './tools/topics';
 import { requestReplyTools } from './tools/requestreply';
 import type { ToolDef } from './tools/registry';
@@ -28,6 +29,7 @@ export const allTools: ToolDef[] = [
   ...messagingTools,
   ...coordinationTools,
   ...crewTools,
+  ...preflightTools,
   ...topicTools,
   ...requestReplyTools,
 ];

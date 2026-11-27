@@ -160,6 +160,13 @@ export interface RolePatch {
   provider?: string;
 }
 
+export interface CrewGateConfig {
+  requireSpecSections?: string[];
+  requireCleanSharedCheckout?: boolean;
+  analystRole?: string;
+  strictIssueSections?: boolean;
+}
+
 /**
  * The parsed-and-validated shape of a repo's `.postbox/crew.yaml` (feature 010).
  * It is the single per-project source of truth: the engine reads it at crew
@@ -171,6 +178,8 @@ export interface CrewFileConfig {
   consultations?: ConsultationConfig;
   maxParallelWorkers?: number;
   roles?: Record<string, RolePatch>;
+  stacks?: string[];
+  gate?: CrewGateConfig;
 }
 
 /** The built-in role keys and their kinds; these roles cannot be deleted. */

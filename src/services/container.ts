@@ -19,6 +19,7 @@ import { CrewService } from './crew';
 import { CrewRolesService } from './crew-roles';
 import { CrewProjectsService } from './crew-projects';
 import { ProjectConfigService } from './project-config';
+import { PreflightService } from './preflight';
 import { BbCliSpawner, type Spawner } from './spawner';
 import { BbCliProjectResolver, type ProjectResolver } from './project-resolver';
 import { BbCliThreadResolver, type ThreadResolver } from './thread-resolver';
@@ -49,6 +50,7 @@ export interface Services {
   crewRoles: CrewRolesService;
   crewProjects: CrewProjectsService;
   projectConfig: ProjectConfigService;
+  preflight: PreflightService;
   threadResolver: ThreadResolver;
 }
 
@@ -127,6 +129,7 @@ export function buildServices(
     crewRoles,
     crewProjects,
     projectConfig,
+    preflight: new PreflightService({ config, store, projectConfig, projectResolver, crew }),
     threadResolver,
   };
 }

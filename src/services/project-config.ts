@@ -7,6 +7,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  realpathSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -18,10 +19,12 @@ import { PostboxError } from '../domain/errors';
 import {
   BUILTIN_ROLE_KEYS,
   type CrewFileConfig,
+  type CrewGateConfig,
   type RoleDefinition,
   type RoleKind,
   type RolePatch,
 } from '../domain/types';
+import { getStackCharter } from './charter-presets';
 import { canonicalizeRepoPath, parseRepoRoots, safeModel, safeToken } from './spawner';
 
 /** The namespaced dir and file the per-project crew config lives in. */
@@ -143,6 +146,56 @@ function validatePatch(key: string, value: unknown): RolePatch {
   return patch;
 }
 
+function validateStacks(value: unknown): string[] {
+  if (!Array.isArray(value)) throw new PostboxError('INVALID_BODY', 'stacks must be an array');
+  const stacks = new Set<string>();
+  for (const stack of value) {
+    if (typeof stack !== 'string' || !getStackCharter(stack))
+      throw new PostboxError('INVALID_BODY', 'stacks must contain supported charter stack names');
+    stacks.add(stack);
+  }
+  return [...stacks];
+}
+
+function validateGate(value: unknown): CrewGateConfig {
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    throw new PostboxError('INVALID_BODY', 'gate must be a mapping');
+  const gate: CrewGateConfig = {};
+  for (const [field, entry] of Object.entries(value as Record<string, unknown>)) {
+    switch (field) {
+      case 'requireSpecSections': {
+        if (!Array.isArray(entry))
+          throw new PostboxError('INVALID_BODY', 'gate.requireSpecSections must be an array');
+        const headings = new Set<string>();
+        for (const heading of entry) {
+          if (typeof heading !== 'string' || !heading.trim() || /[\r\n]/.test(heading))
+            throw new PostboxError(
+              'INVALID_BODY',
+              'gate.requireSpecSections needs non-empty headings',
+            );
+          headings.add(heading.trim());
+        }
+        gate.requireSpecSections = [...headings];
+        break;
+      }
+      case 'requireCleanSharedCheckout':
+      case 'strictIssueSections':
+        if (typeof entry !== 'boolean')
+          throw new PostboxError('INVALID_BODY', `gate.${field} must be a boolean`);
+        gate[field] = entry;
+        break;
+      case 'analystRole':
+        if (typeof entry !== 'string')
+          throw new PostboxError('INVALID_BODY', 'gate.analystRole must be a string');
+        gate.analystRole = safeToken(entry, 'gate.analystRole');
+        break;
+      default:
+        throw new PostboxError('INVALID_BODY', 'unknown field in gate configuration');
+    }
+  }
+  return gate;
+}
+
 /**
  * Validate an arbitrary parsed value into a {@link CrewFileConfig}, enforcing the
  * same invariants {@link CrewRolesService} applies to DB roles (safe-token model/
@@ -166,6 +219,8 @@ export function validateCrewFileConfig(parsed: unknown): CrewFileConfig {
   }
   if (Object.hasOwn(obj, 'consultations'))
     config.consultations = validateConsultationConfig(obj.consultations);
+  if (Object.hasOwn(obj, 'stacks')) config.stacks = validateStacks(obj.stacks);
+  if (Object.hasOwn(obj, 'gate')) config.gate = validateGate(obj.gate);
   const roles = obj.roles;
   if (roles !== undefined && roles !== null) {
     if (typeof roles !== 'object' || Array.isArray(roles)) {
@@ -287,9 +342,18 @@ export class ProjectConfigService {
     const path = this.configPath(repoPath);
     if (!this.dirIsRealOrAbsent(dirname(path))) return {};
     let fd: number;
+    let entry: ReturnType<typeof lstatSync>;
     try {
-      fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+      entry = lstatSync(path);
+      if (entry.isSymbolicLink()) {
+        throw new PostboxError('FORBIDDEN', '.postbox/crew.yaml must not be a symlink');
+      }
+      if (!entry.isFile()) {
+        throw new PostboxError('INVALID_BODY', '.postbox/crew.yaml must be a regular file');
+      }
+      fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
     } catch (err) {
+      if (err instanceof PostboxError) throw err;
       if (isErrno(err) && err.code === 'ENOENT') return {};
       if (isErrno(err) && (err.code === 'ELOOP' || err.code === 'EMLINK')) {
         throw new PostboxError('FORBIDDEN', '.postbox/crew.yaml must not be a symlink');
@@ -298,13 +362,20 @@ export class ProjectConfigService {
     }
     let raw: string;
     try {
-      if (fstatSync(fd).size > this.config.crewFileMaxBytes) {
+      const opened = fstatSync(fd);
+      if (opened.dev !== entry.dev || opened.ino !== entry.ino || realpathSync(path) !== path) {
+        throw new PostboxError('FORBIDDEN', '.postbox/crew.yaml changed while opening');
+      }
+      if (opened.size > this.config.crewFileMaxBytes) {
         throw new PostboxError(
           'INVALID_BODY',
           `.postbox/crew.yaml exceeds the ${this.config.crewFileMaxBytes}-byte limit`,
         );
       }
       raw = readFileSync(fd, 'utf8');
+    } catch (err) {
+      if (err instanceof PostboxError) throw err;
+      throw new PostboxError('INVALID_BODY', 'cannot read .postbox/crew.yaml');
     } finally {
       closeSync(fd);
     }
@@ -326,10 +397,16 @@ export class ProjectConfigService {
    */
   write(repoPath: string, config: CrewFileConfig, preserveConsultations = false): void {
     const validated = validateCrewFileConfig(config);
-    if (preserveConsultations) {
+    // Older settings clients omit these YAML fields when saving other settings.
+    if (preserveConsultations || validated.stacks === undefined || validated.gate === undefined) {
       const current = this.read(repoPath);
-      delete validated.consultations;
-      if (current.consultations) validated.consultations = current.consultations;
+      if (validated.stacks === undefined && current.stacks !== undefined)
+        validated.stacks = current.stacks;
+      if (validated.gate === undefined && current.gate !== undefined) validated.gate = current.gate;
+      if (preserveConsultations) {
+        delete validated.consultations;
+        if (current.consultations) validated.consultations = current.consultations;
+      }
     }
     const serialized = stringifyYaml(configForSerialization(validated));
     if (Buffer.byteLength(serialized, 'utf8') > this.config.crewFileMaxBytes)

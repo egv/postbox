@@ -12,6 +12,7 @@ import { registerActorRoutes } from './routes/actors';
 import { registerMessagingRoutes } from './routes/messaging';
 import { registerCoordinationRoutes } from './routes/coordination';
 import { registerCrewRoutes } from './routes/crew';
+import { registerPreflightRoutes } from './routes/preflight';
 import { registerModelsRoutes } from './routes/models';
 import { registerTopicRoutes } from './routes/topics';
 import { registerRequestReplyRoutes } from './routes/requestreply';
@@ -116,6 +117,7 @@ export function buildApp(
       registerMessagingRoutes(v1, services);
       registerCoordinationRoutes(v1, services);
       registerCrewRoutes(v1, services);
+      registerPreflightRoutes(v1, services);
       registerConsultationRoutes(v1, services);
       registerModelsRoutes(v1, services);
       registerTopicRoutes(v1, services);

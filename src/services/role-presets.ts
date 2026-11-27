@@ -3,9 +3,7 @@ import type { RoleDefinition } from '../domain/types';
 /**
  * The shared prefix every built-in role brief opens with, with the run/context/
  * brief values expressed as interpolation placeholders. The spawner replaces
- * `{crewRunId}`, `{workingContextPath}` and `{brief}` at spawn time (feature
- * 006). This is byte-for-byte the text buildRoleBrief emitted before 006, so
- * existing behavior is unchanged while the presets stay untouched.
+ * `{crewRunId}`, `{workingContextPath}` and `{brief}` at spawn time (feature 006).
  */
 const COMMON_PREFIX =
   `You are part of a Postbox crew (run {crewRunId}) working in {workingContextPath}. ` +
@@ -17,8 +15,7 @@ const COMMON_PREFIX =
   `feature by its spec key (e.g. "005-crew-console-ux"). Before doing anything, read that ` +
   `feature's specs/<key>/spec.md (and plan.md / tasks.md if present) and treat its functional ` +
   `requirements (FR-00x) and acceptance criteria as the source of truth. Honor the repo's ` +
-  `CLAUDE.md / constitution (e.g. Go: no interface{}, no time.Sleep; keep it simple; delete old ` +
-  `code rather than versioning it). Do NOT commit, branch, or open PRs — leave your work in the ` +
+  `instruction files and constitution. Do NOT commit, branch, or open PRs — leave your work in the ` +
   `working checkout for the operator to review.\n\nProject brief: {brief}\n\n`;
 
 /**
@@ -50,9 +47,9 @@ const WORKER_PROMPT =
   `{workingContextPath}, matching the surrounding code's style and the repo's conventions. ` +
   `Read any reviewFeedback and diagnosis in the claimed task, correct those exact findings and ` +
   `run the named regression before resubmitting. Always include expectedAttempt from the claim ` +
-  `in crew_report_outcome. Then RUN THE PROJECT'S CHECKS before reporting: for the engine use \`npm run build\` ` +
-  `(typecheck), \`npm test\`, and \`npm run lint\`; for the bb-plugin-postbox package run its ` +
-  `\`npx tsc --noEmit\`. Call crew_report_outcome with outcome "completed" only if the change is ` +
+  `in crew_report_outcome. Then RUN THE PROJECT'S CHECKS before reporting. Follow the project ` +
+  `charter and repository instructions for the required commands. Call crew_report_outcome with ` +
+  `outcome "completed" only if the change is ` +
   `done and the checks pass, otherwise "failed" with a short note on what blocked you. Call ` +
   `crew_heartbeat occasionally. When crew_claim_task returns no task, stop.`;
 
@@ -69,8 +66,7 @@ const REVIEWER_PROMPT =
 /**
  * The three built-in role definitions, seeded into the store on first open
  * (feature 006). They are editable (label/description/prompt/model) but not
- * deletable, and their prompts interpolate to exactly today's buildRoleBrief
- * output so built-in behavior is unchanged until edited.
+ * deletable.
  */
 export const BUILTIN_ROLE_PRESETS: RoleDefinition[] = [
   {
