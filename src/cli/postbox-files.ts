@@ -154,13 +154,13 @@ export async function readSkills(
 export async function readShippedSkills(path: string): Promise<Record<string, string>> {
   const root = resolve(path);
   const plugin = 'bb-plugin-postbox/skills';
-  const system = 'skills/system';
+  const portable = 'skills';
   const git = await lstat(join(root, '.git')).catch((error: unknown) => {
     if (!missing(error)) throw error;
   });
   let tracked: Set<string> | undefined;
   if (git) {
-    const { stdout } = await exec('git', ['ls-files', '-z', '--', plugin, system], {
+    const { stdout } = await exec('git', ['ls-files', '-z', '--', plugin, portable], {
       cwd: root,
       shell: false,
       timeout: 10_000,
@@ -169,11 +169,11 @@ export async function readShippedSkills(path: string): Promise<Record<string, st
   }
   const includes = (file: string) =>
     !tracked || tracked.has(relative(root, file).split(sep).join('/'));
-  const [systemSkills, pluginSkills] = await Promise.all([
-    readSkills(join(root, system), includes),
+  const [portableSkills, pluginSkills] = await Promise.all([
+    readSkills(join(root, portable), includes),
     readSkills(join(root, plugin), includes),
   ]);
-  return { ...systemSkills, ...pluginSkills };
+  return { ...portableSkills, ...pluginSkills };
 }
 
 export async function installSkills(home: string, skills: Record<string, string>): Promise<number> {
