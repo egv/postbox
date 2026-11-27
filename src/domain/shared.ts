@@ -1,4 +1,5 @@
 import type { GitHubClient } from '../adapters/github';
+import type { SlotProgressPhase } from './wave1-types';
 /** Dedicated shared coordination identity and persisted foundation records. */
 export type SharedRole = 'planner' | 'worker' | 'reviewer';
 export type SharedPermission = 'operator' | 'contribute' | 'plan' | 'watch' | 'audit' | 'reconcile';
@@ -330,7 +331,13 @@ export type SharedClaimInput = SharedEnvelope &
         designReviewReceiptId?: never;
       }
   );
+type SharedProgressReport = {
+  phase?: SlotProgressPhase;
+  summary?: string;
+  lastProgressAt?: string;
+};
 export type SharedLeaseRenewInput = SharedEnvelope &
+  SharedProgressReport &
   SharedExecutionIdentity & {
     assignmentId: string;
     token: string;
@@ -464,6 +471,7 @@ export interface SharedAssignmentRecord {
   renewSequence: number;
   progressSequence: number;
   progressDigest: string | null;
+  progress?: SharedProgressReport & { lastProgressAt: string };
   leaseExpiresAt: string;
   renewBy: string;
   noProgressDeadlineAt: string;

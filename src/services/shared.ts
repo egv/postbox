@@ -46,6 +46,7 @@ import { canonicalCrewPayload, type Store } from '../store/store';
 import type { ActorService } from './actors';
 import type { PresenceService } from './presence';
 import { sharedServiceAccess } from './shared-access';
+import { topologicalWaves } from './mission-control';
 
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
 const subset = <T>(values: T[], ceiling: T[]) => values.every((value) => ceiling.includes(value));
@@ -77,6 +78,7 @@ export class SharedService {
     private readonly presence: PresenceService,
     private readonly bus: BusService,
     private readonly wakeup: WakeupRegistry,
+    private readonly missionControlUrl?: string,
   ) {
     validateSharedConfiguration(config);
     this.tenantId = `shared:${config.collaborationId}`;
@@ -96,6 +98,83 @@ export class SharedService {
         ),
       project: (bearer, runId, fence) => this.projectAutomatically(bearer, runId, fence),
     });
+  }
+
+  missionControlAccess(bearer: string | undefined): {
+    tenantId: string;
+    scopes: ReadonlySet<string>;
+  } {
+    const { credential } = this.authenticate(bearer);
+    reject(
+      credential.permissions.some(
+        (permission) =>
+          permission === 'watch' || permission === 'audit' || permission === 'operator',
+      ),
+    );
+    const scopes = new Set<string>();
+    for (const scopeId of credential.scopeIds) {
+      try {
+        this.scope(credential, scopeId);
+        scopes.add(scopeId);
+      } catch (error) {
+        if (!(error instanceof PostboxError) || !['NOT_FOUND', 'FORBIDDEN'].includes(error.code))
+          throw error;
+      }
+    }
+    return { tenantId: this.tenantId, scopes };
+  }
+
+  missionControlAccepted(
+    metadata: Coordination.SharedRunRecord,
+    scope: SharedScopeRecord,
+    task: Task,
+  ): boolean {
+    return this.accepted(metadata, scope, task);
+  }
+
+  private missionControlDashboard(
+    runId: string,
+    tasks: Task[],
+    openTaskIds: string[],
+    contributors: number,
+  ): string[] {
+    if (!this.missionControlUrl) return [];
+    let url: URL;
+    try {
+      url = new URL(this.missionControlUrl);
+    } catch {
+      return [];
+    }
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return [];
+    const basePath = url.pathname.replace(/\/+$/, '');
+    url.pathname = basePath.endsWith('/mission-control') ? basePath : `${basePath}/mission-control`;
+    url.search = '';
+    url.hash = '';
+    url.searchParams.set('run', runId);
+    const waves = topologicalWaves(tasks);
+    const total = Math.max(0, ...waves.values());
+    const current = openTaskIds.length
+      ? Math.min(...openTaskIds.map((id) => waves.get(id) ?? 1))
+      : total;
+    const completed = tasks.length - openTaskIds.length;
+    const stage =
+      tasks.length === 0
+        ? 'Clarifying'
+        : completed === tasks.length
+          ? 'Delivered'
+          : tasks.some((task) => task.state === 'completed' && openTaskIds.includes(task.id))
+            ? 'Code Review'
+            : tasks.some(({ state }) => state === 'claimed' || state === 'in_progress')
+              ? 'In Dev'
+              : 'Queued';
+    return [
+      `[Mission Control](<${url.href.replace(/[<>`]/g, (character) => encodeURIComponent(character))}>)`,
+      '',
+      '| Stage | Wave | Shipped | Contributors |',
+      '| --- | --- | --- | --- |',
+      `| ${stage} | ${current} / ${total} | ${completed} / ${tasks.length} | ${contributors} |`,
+      '',
+    ];
   }
 
   private authenticate(bearer: string | undefined): {
@@ -911,9 +990,12 @@ export class SharedService {
     const updated = [run.updatedAt];
     const assignments = metadata.coordination?.assignments ?? [];
     for (const assignment of assignments) updated.push(assignment.updatedAt);
-    const rows = this.store.listTasks(run.id).map((task) => {
+    const tasks = this.store.listTasks(run.id);
+    const openTaskIds: string[] = [];
+    const rows = tasks.map((task) => {
       updated.push(task.updatedAt);
       const view = this.taskView(metadata, scope, task);
+      if (view.state !== 'accepted') openTaskIds.push(task.id);
       const issue = metadata.projection!.tasks[task.id];
       const outcome = metadata.coordination?.outcomes.find(
         (o) => o.taskId === task.id && o.attempt === task.attempt,
@@ -964,6 +1046,7 @@ export class SharedService {
     return [
       `Shared crew ${metadata.runId}`,
       `State: ${run.state}; planning: ${metadata.planningState}; revision: ${this.store.getCrewRevision(this.tenantId, run.id)}`,
+      ...this.missionControlDashboard(run.id, tasks, openTaskIds, members.length),
       rows.length ? 'Tasks' : 'Awaiting planner',
       ...rows,
       'Contributors',
@@ -2253,11 +2336,31 @@ export class SharedService {
             (!input.progressDigest || input.progressDigest === assignment.progressDigest))
         )
           throw new PostboxError('CONFLICT', 'progress sequence/digest mismatch');
+        const progressAdvanced = input.progressSequence > assignment.progressSequence;
+        const previous = assignment.progress;
+        const { phase, summary, lastProgressAt } = input;
+        const reportedAt = lastProgressAt === undefined ? undefined : Date.parse(lastProgressAt);
+        if (
+          !progressAdvanced &&
+          ((phase !== undefined && phase !== previous?.phase) ||
+            (summary !== undefined && summary !== previous?.summary) ||
+            (reportedAt !== undefined && reportedAt !== Date.parse(previous?.lastProgressAt ?? '')))
+        )
+          throw new PostboxError('CONFLICT', 'new progress metadata requires a new checkpoint');
         const now = this.clock.now().getTime();
-        if (input.progressSequence > assignment.progressSequence)
-          assignment.noProgressDeadlineAt = new Date(
-            now + (this.config.leasePolicy?.noProgressMs ?? 900_000),
-          ).toISOString();
+        if (progressAdvanced) {
+          const window = this.config.leasePolicy?.noProgressMs ?? 900_000;
+          const previousAt = Date.parse(previous?.lastProgressAt ?? assignment.createdAt);
+          assignment.progress = {
+            ...previous,
+            ...(phase === undefined ? {} : { phase }),
+            ...(summary === undefined ? {} : { summary }),
+            lastProgressAt: new Date(
+              Math.min(now, Math.max(previousAt, reportedAt ?? now)),
+            ).toISOString(),
+          };
+          assignment.noProgressDeadlineAt = new Date(now + window).toISOString();
+        }
         assignment.progressSequence = input.progressSequence;
         assignment.progressDigest = input.progressDigest ?? null;
         assignment.leaseRevision++;

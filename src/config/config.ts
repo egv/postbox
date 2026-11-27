@@ -22,6 +22,9 @@ export interface Config {
   dbPath: string;
   listenerProfile: 'legacy' | 'shared';
   shared?: SharedConfiguration;
+  missionControlUrl?: string;
+  /** Shared scope IDs deliberately published to anonymous Mission Control viewers. */
+  missionControlPublicScopes?: string[];
   authMode: AuthMode;
   port: number;
   /** Bind address. In local (unauthenticated) mode this is forced to loopback. */
@@ -113,11 +116,23 @@ export function loadConfig(
     );
   if (shared) validateSharedConfiguration(shared);
   const authMode: AuthMode = env.AUTH_MODE === 'multi' ? 'multi' : 'local';
+  const missionControlPublicScopes = [
+    ...new Set(
+      (env.POSTBOX_MISSION_CONTROL_PUBLIC_SCOPES ?? '')
+        .split(',')
+        .map((id) => id.trim())
+        .filter(Boolean),
+    ),
+  ];
   return {
     storageRoot: env.POSTBOX_STORAGE_ROOT || undefined,
     storageHostId: env.POSTBOX_STORAGE_HOST_ID || undefined,
     listenerProfile: env.POSTBOX_LISTENER_PROFILE === 'shared' ? 'shared' : 'legacy',
     ...(shared ? { shared } : {}),
+    ...(env.POSTBOX_MISSION_CONTROL_URL?.trim()
+      ? { missionControlUrl: env.POSTBOX_MISSION_CONTROL_URL.trim() }
+      : {}),
+    ...(missionControlPublicScopes.length ? { missionControlPublicScopes } : {}),
     dbPath: env.POSTBOX_DB ?? ':memory:',
     authMode,
     port: intFromEnv(env.PORT, 7000),

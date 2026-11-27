@@ -1,7 +1,21 @@
 import { Type, type Static } from '@sinclair/typebox';
 
 export const HeartbeatSchema = Type.Object(
-  { currentActivity: Type.Optional(Type.String()) },
+  {
+    currentActivity: Type.Optional(Type.String()),
+    phase: Type.Optional(
+      Type.Union([
+        Type.Literal('idle'),
+        Type.Literal('reading'),
+        Type.Literal('editing'),
+        Type.Literal('testing'),
+        Type.Literal('reviewing'),
+        Type.Literal('pushing'),
+      ]),
+    ),
+    summary: Type.Optional(Type.String({ maxLength: 120 })),
+    lastProgressAt: Type.Optional(Type.String({ minLength: 1 })),
+  },
   { $id: 'Heartbeat', additionalProperties: false },
 );
 export type HeartbeatInput = Static<typeof HeartbeatSchema>;

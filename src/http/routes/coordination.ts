@@ -1,20 +1,32 @@
 import type { FastifyInstance } from 'fastify';
+import { Value } from '@sinclair/typebox/value';
 import {
   HeartbeatSchema,
   ReserveRequestSchema,
   type HeartbeatInput,
   type ReserveRequestInput,
 } from '../../contracts/coordination';
+import { PostboxError } from '../../domain/errors';
 import type { Services } from '../../services/container';
 import { requireCaller, resolveAuth } from '../auth';
 
 export function registerCoordinationRoutes(app: FastifyInstance, services: Services): void {
   app.post<{ Body: HeartbeatInput }>(
     '/presence/heartbeat',
-    { schema: { body: HeartbeatSchema } },
+    {
+      schema: { body: HeartbeatSchema },
+      preValidation: (request, _reply, done) => {
+        done(
+          Value.Check(HeartbeatSchema, request.body)
+            ? undefined
+            : new PostboxError('INVALID_BODY', 'invalid heartbeat'),
+        );
+      },
+    },
     (request, reply) => {
       const caller = requireCaller(resolveAuth(services, request));
-      services.presence.heartbeat(caller, request.body.currentActivity);
+      const { currentActivity, ...progress } = request.body;
+      services.presence.heartbeat(caller, currentActivity, progress);
       void reply.status(200).send({ ok: true });
     },
   );

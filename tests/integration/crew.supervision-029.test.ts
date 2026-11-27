@@ -619,7 +619,7 @@ describe.each(['memory', 'sqlite'] as const)('029 %s', (backend) => {
       'independent operator recovery',
     );
     expect(ordinary.attempt).toBe(p.task.attempt + 1);
-    expect(h.store.getCrewRun('default', p.consumer.id)?.state).toBe('paused');
+    expect(h.store.getCrewRun('default', p.consumer.id)?.state).toBe('executing');
 
     const resolve = {
       runId: p.sourceEvent.runId,

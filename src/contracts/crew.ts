@@ -188,6 +188,7 @@ export const RetryTaskSchema = Type.Object(
   {
     guidance: Type.String({ minLength: 1 }),
     description: Type.Optional(Type.String({ minLength: 1 })),
+    autoResume: Type.Optional(Type.Boolean()),
     key: Type.Optional(NonEmpty),
     expectedRevision: Type.Optional(Type.Integer({ minimum: 0 })),
   },

@@ -286,7 +286,7 @@ it('blocks project Save on a mixed settings read, retries the pair, and retains 
   }
 });
 
-it('wires the real run view to legacy RPC, SDK reads, identities, details and split navigation', async () => {
+it('keeps legacy tasks and milestones visible with SDK member reads and split navigation', async () => {
   vi.useFakeTimers();
   // @ts-expect-error The plugin compiles JSX with its own tsconfig.
   const { RunDetailView } = await import('../../bb-plugin-postbox/app.tsx');
@@ -349,7 +349,7 @@ it('wires the real run view to legacy RPC, SDK reads, identities, details and sp
               tasks,
             },
           }
-        : activityFails
+        : name === 'getRunBoard' || activityFails
           ? { ok: false, error: { code: 'unreachable', message: 'offline' } }
           : { ok: true, data: events },
     ),
@@ -385,7 +385,10 @@ it('wires the real run view to legacy RPC, SDK reads, identities, details and sp
   expect(flat.some((n) => n.props['aria-label'] === 'Member overview')).toBe(true);
   expect(flat.some((n) => n.text === 'Worker 1' && n.type === 'button')).toBe(true);
   expect(flat.some((n) => n.text === 'Working')).toBe(true);
-  expect(flat.some((n) => n.text === 'Finished work')).toBe(false);
+  expect(flat.some((n) => n.text === 'Finished work')).toBe(true);
+  expect(flat.filter((n) => n.type === 'span' && n.text === 'Awaiting review')).toHaveLength(1);
+  expect(flat.some((n) => n.text === 'Milestones')).toBe(true);
+  expect(rpc.call).toHaveBeenCalledWith('getRunBoard', { runId: 'run' });
   const overview = flat.find((n) => n.props['aria-label'] === 'Member overview')!;
   expect(String(overview.props.className)).toContain('grid-cols-[repeat(auto-fit');
   expect(String(overview.props.className)).toContain('max-h-[min(38vh,18rem)]');
@@ -402,21 +405,12 @@ it('wires the real run view to legacy RPC, SDK reads, identities, details and sp
       archived: false,
     }),
   );
-  const details = flat.find((n) => n.props['aria-label'] === 'Show run details')!;
-  (details.props.onClick as () => void)();
-  await settle();
-  flat = all(nodes);
-  expect(flat.some((n) => n.text === 'Finished work')).toBe(true);
-  expect(flat.filter((n) => n.type === 'span' && n.text === 'Awaiting review')).toHaveLength(1);
-  expect(flat.filter((n) => n.text === 'Worker 1').length).toBeGreaterThanOrEqual(3);
-  (flat.find((n) => n.props['aria-label'] === 'Hide run details')!.props.onClick as () => void)();
-  await settle();
   activityFails = true;
   await vi.advanceTimersByTimeAsync(3000);
   await settle();
   flat = all(nodes);
   expect(
-    flat.some((n) => n.text.includes('Activity refresh failed; showing previous history.')),
+    flat.some((n) => n.text.includes('Activity refresh failed. Showing previous milestones.')),
   ).toBe(true);
   expect(flat.some((n) => n.text === 'Working')).toBe(true);
   host.sdk.threads.list.mockRejectedValue(new Error('offline'));

@@ -399,7 +399,11 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
           request.params.taskId,
           request.body.guidance,
           request.body.description,
-          { key: request.body.key, expectedRevision: request.body.expectedRevision },
+          {
+            key: request.body.key,
+            expectedRevision: request.body.expectedRevision,
+            autoResume: request.body.autoResume,
+          },
         ),
       );
     },

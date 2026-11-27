@@ -158,9 +158,13 @@ describe('parked task retry', () => {
         payload: { guidance: 'Try again', description: 'revised' },
       });
       expect(response.statusCode).toBe(200);
-      expect(h.services.crew.getRunDetail(op, run.id).run.state).toBe('paused');
+      expect(h.services.crew.getRunDetail(op, run.id).run.state).toBe('executing');
       expect(h.services.crew.getRunDetail(op, run.id).run.summary?.needsHuman).toBe(0);
-      await h.services.crew.resume(op, run.id);
+      expect(h.services.crew.getRunDetail(op, run.id).run.summary?.reason).toBeUndefined();
+      expect(h.services.crew.listActivity(op, run.id).at(-1)?.kind).not.toBe('run_paused');
+      expect(h.services.crew.listActivity(op, run.id).map((event) => event.kind)).toContain(
+        'run_resumed',
+      );
       const replacement = byRole(run.id, 'worker').at(-1)!;
       expect(replacement).not.toBe(worker);
       const retried = h.services.crew.claimTask(caller(replacement), run.id)!;

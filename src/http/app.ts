@@ -16,6 +16,8 @@ import { registerModelsRoutes } from './routes/models';
 import { registerTopicRoutes } from './routes/topics';
 import { registerRequestReplyRoutes } from './routes/requestreply';
 import { registerStorageRoutes } from './routes/storage';
+import { registerMissionControlRoutes } from './routes/mission-control';
+import { registerMissionControlWebRoutes } from './routes/mission-control-web';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -92,6 +94,8 @@ export function buildApp(
     },
   );
 
+  registerMissionControlWebRoutes(app, services);
+
   if (services.config.listenerProfile === 'shared') {
     app.addHook('onReady', async () => {
       services.shared?.webhooks.start();
@@ -100,6 +104,7 @@ export function buildApp(
       await services.shared?.webhooks.stop();
     });
     registerSharedRoutes(app, services);
+    registerMissionControlRoutes(app, services, '/v1');
     app.setNotFoundHandler((request, reply) =>
       reply.status(404).send({
         code: 'NOT_FOUND',
@@ -116,6 +121,7 @@ export function buildApp(
       registerMessagingRoutes(v1, services);
       registerCoordinationRoutes(v1, services);
       registerCrewRoutes(v1, services);
+      registerMissionControlRoutes(v1, services);
       registerConsultationRoutes(v1, services);
       registerModelsRoutes(v1, services);
       registerTopicRoutes(v1, services);

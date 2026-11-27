@@ -8,6 +8,14 @@ import {
 import inputCatalog from '../../specs/030-crew-input-supervision/openapi.json';
 import { supervisionOperations } from '../../specs/029-owned-followthrough/schemas';
 import { ActorSchema, ErrorSchema, RegisterActorSchema } from './common';
+import { HeartbeatSchema } from './coordination';
+import {
+  CrewStatsQuerySchema,
+  CrewStatsResponseSchema,
+  MissionControlQuerySchema,
+  MissionControlSnapshotSchema,
+  RunBoardProjectionSchema,
+} from './mission-control';
 import {
   AckRequestSchema,
   AckResultSchema,
@@ -60,6 +68,30 @@ export function buildOpenApiDocument(): Record<string, unknown> {
   const json = (schema: { $id?: string }) => ({
     'application/json': { schema: { $ref: `#/components/schemas/${schema.$id}` } },
   });
+  const missionRead = (
+    operationId: string,
+    description: string,
+    schema: string,
+    parameters: unknown[],
+  ) => ({
+    get: {
+      operationId,
+      description,
+      parameters,
+      responses: {
+        '200': { description, content: json({ $id: schema }) },
+        '400': errorResponse,
+        '401': errorResponse,
+        '403': errorResponse,
+        '404': errorResponse,
+      },
+    },
+  });
+  const missionProjectPath = {
+    name: 'projectPath',
+    in: 'query',
+    schema: CrewStatsQuerySchema.properties.projectPath,
+  };
 
   const supervisionPaths = Object.fromEntries(
     Object.values(supervisionOperations).map((op) => [
@@ -118,6 +150,24 @@ export function buildOpenApiDocument(): Record<string, unknown> {
       mapCatalog(operation),
     ]),
   );
+  const inheritedDetail = inputCatalog.components.schemas.RunDetail;
+  const inheritedTasks = inheritedDetail.properties.tasks;
+  const runDetail = {
+    ...inheritedDetail,
+    properties: {
+      ...inheritedDetail.properties,
+      tasks: {
+        ...inheritedTasks,
+        items: {
+          ...inheritedTasks.items,
+          properties: {
+            ...inheritedTasks.items.properties,
+            workerFailureProof: { $ref: '#/components/schemas/Id' },
+          },
+        },
+      },
+    },
+  };
   return {
     'x-private-error-policy': mapCatalog(inputCatalog['x-private-error-policy']),
     'x-input-routing-policy': mapCatalog(inputCatalog['x-input-routing-policy']),
@@ -130,6 +180,43 @@ export function buildOpenApiDocument(): Record<string, unknown> {
     servers: [{ url: 'http://localhost:7000/v1' }],
     paths: {
       ...supervisionPaths,
+      '/crew/now': missionRead(
+        'postbox_crew_now',
+        'Live Mission Control snapshot',
+        'MissionControlSnapshot',
+        [
+          missionProjectPath,
+          {
+            name: 'recentHours',
+            in: 'query',
+            schema: MissionControlQuerySchema.properties.recentHours,
+          },
+        ],
+      ),
+      '/crew/stats': missionRead(
+        'postbox_crew_stats',
+        'Crew delivery and review statistics',
+        'CrewStatsResponse',
+        [missionProjectPath],
+      ),
+      '/crew/runs/{id}/board': missionRead(
+        'postbox_crew_board',
+        'Run stage and dependency-wave board',
+        'RunBoardProjection',
+        [pathParam('id')],
+      ),
+      '/presence/heartbeat': {
+        post: {
+          operationId: 'postbox_heartbeat',
+          requestBody: { required: true, content: json(HeartbeatSchema) },
+          responses: {
+            '200': { description: 'Presence updated' },
+            '400': errorResponse,
+            '401': errorResponse,
+            '403': errorResponse,
+          },
+        },
+      },
       [preservingConfigOperation.path]: {
         post: {
           operationId: preservingConfigOperation.mcp,
@@ -419,6 +506,7 @@ export function buildOpenApiDocument(): Record<string, unknown> {
             mapCatalog(schema),
           ]),
         ),
+        [schemaName('RunDetail')]: mapCatalog(runDetail),
         CrewChangeRequest: ChangeRequestSchema,
         CrewAmendment: AmendmentSchema,
         CrewChangeDecision: DecisionSchema,
@@ -434,6 +522,10 @@ export function buildOpenApiDocument(): Record<string, unknown> {
           Object.values(supervisionOperations).map(({ schema }) => [schema.$id, schema]),
         ),
         RetryTask: RetryTaskSchema,
+        Heartbeat: HeartbeatSchema,
+        MissionControlSnapshot: MissionControlSnapshotSchema,
+        CrewStatsResponse: CrewStatsResponseSchema,
+        RunBoardProjection: RunBoardProjectionSchema,
         TerritoryUpdate: TerritoryUpdateSchema,
         RegistryEntry: RegistryEntrySchema,
         CrewRegistry: RegistrySchema,

@@ -1,13 +1,14 @@
-import { useState } from "react";
-import type { FormEvent } from "react";
-import type { EngineResult } from "./server";
-import { commandFor, finishCommand } from "./lib/crew-view";
+import { useState } from 'react';
+import type { FormEvent } from 'react';
+import type { EngineResult } from './server';
+import { commandFor, finishCommand } from './lib/crew-view';
 
 interface RecoveryInput {
   runId: string;
   taskId: string;
   guidance: string;
   description?: string;
+  autoResume: boolean;
   key: string;
   expectedRevision: number;
 }
@@ -25,8 +26,9 @@ export function RecoveryForm({
   retry: (input: RecoveryInput) => Promise<unknown>;
   refresh: () => void;
 }) {
-  const [guidance, setGuidance] = useState("");
-  const [description, setDescription] = useState("");
+  const [guidance, setGuidance] = useState('');
+  const [description, setDescription] = useState('');
+  const [autoResume, setAutoResume] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -34,18 +36,23 @@ export function RecoveryForm({
     event.preventDefault();
     if (!guidance.trim() || busy) return;
     if (description && !description.trim()) {
-      setError("Revised description must not be blank.");
+      setError('Revised description must not be blank.');
       return;
     }
     setBusy(true);
     setError(null);
-    const scope = JSON.stringify([runId, taskId, "retry"]);
-    const command = commandFor(scope, JSON.stringify({ guidance, description }), revision);
+    const scope = JSON.stringify([runId, taskId, 'retry']);
+    const command = commandFor(
+      scope,
+      JSON.stringify({ guidance, description, autoResume }),
+      revision,
+    );
     try {
       const result = (await retry({
         runId,
         taskId,
         guidance,
+        autoResume,
         key: command.key,
         expectedRevision: command.revision!,
         ...(description.trim() ? { description } : {}),
@@ -86,6 +93,16 @@ export function RecoveryForm({
         className="w-full rounded border border-input bg-background p-2 text-sm"
         rows={2}
       />
+      <label className="flex items-center gap-2 text-sm">
+        <input
+          type="checkbox"
+          aria-label="Auto-resume paused run"
+          checked={autoResume}
+          disabled={busy}
+          onChange={(event) => setAutoResume(event.target.checked)}
+        />
+        Auto-resume paused run
+      </label>
       {error ? (
         <p role="alert" className="text-sm text-destructive">
           {error}
@@ -96,7 +113,7 @@ export function RecoveryForm({
         disabled={busy || !guidance.trim()}
         className="rounded border border-border px-2 py-1 text-sm disabled:opacity-50"
       >
-        {busy ? "Retrying…" : "Retry task"}
+        {busy ? 'Retrying…' : 'Retry task'}
       </button>
     </form>
   );

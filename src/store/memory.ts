@@ -47,6 +47,12 @@ import type {
 } from '../domain/types';
 import { DEFAULT_TENANT } from '../domain/types';
 import { PostboxError } from '../domain/errors';
+import type {
+  QuotaWindowState,
+  RunGitState,
+  TaskAttemptGitRecord,
+  TaskDecisionRecord,
+} from '../domain/wave1-types';
 import {
   assertCrewMutationAllowed,
   assertSynchronousCrewCallback,
@@ -54,6 +60,8 @@ import {
   canonicalCrewPayload,
   type InboxEntry,
   type Store,
+  type StoredRunGitState,
+  type StoredSlotQuota,
 } from './store';
 import { TransactionEffects } from './transaction-effects';
 import { BUILTIN_ROLE_PRESETS } from '../services/role-presets';
@@ -88,6 +96,11 @@ function snapshotRecord(record: CrewChangeRecord): CrewChangeRecord {
     payload: jsonSnapshot(record.payload),
     result: jsonSnapshot(record.result),
   };
+}
+
+/** Match SQLite's default BINARY ordering for persisted text. */
+function compareText(a: string, b: string): number {
+  return Buffer.compare(Buffer.from(a), Buffer.from(b));
 }
 
 /** In-memory Store for fast tests. Not durable. */
@@ -159,6 +172,10 @@ export class MemoryStore implements Store {
   private supervisionRecords: SupervisionRecord[] = [];
   private supervisionCursor: SupervisionCursor | undefined;
   private crewRecords = new Map<string, CrewChangeRecord>();
+  private taskDecisions = new Map<string, TaskDecisionRecord>();
+  private runGitStates = new Map<string, StoredRunGitState>();
+  private taskAttemptGit = new Map<string, TaskAttemptGitRecord>();
+  private slotQuotas = new Map<string, StoredSlotQuota>();
   private reviews = new Map<string, Review>();
   private crewActivity: CrewActivityEvent[] = [];
   private topics = new Map<string, Topic>();
@@ -265,6 +282,10 @@ export class MemoryStore implements Store {
       taskFailureProofs: this.taskFailureProofs,
       crewRevisions: this.crewRevisions,
       crewRecords: this.crewRecords,
+      taskDecisions: this.taskDecisions,
+      runGitStates: this.runGitStates,
+      taskAttemptGit: this.taskAttemptGit,
+      slotQuotas: this.slotQuotas,
       supervisionRecords: this.supervisionRecords,
       supervisionCursor: this.supervisionCursor,
       reviews: this.reviews,
@@ -305,6 +326,10 @@ export class MemoryStore implements Store {
       this.taskFailureProofs = snapshot.taskFailureProofs;
       this.crewRevisions = snapshot.crewRevisions;
       this.crewRecords = snapshot.crewRecords;
+      this.taskDecisions = snapshot.taskDecisions;
+      this.runGitStates = snapshot.runGitStates;
+      this.taskAttemptGit = snapshot.taskAttemptGit;
+      this.slotQuotas = snapshot.slotQuotas;
       this.supervisionRecords = snapshot.supervisionRecords;
       this.supervisionCursor = snapshot.supervisionCursor;
       this.reviews = snapshot.reviews;
@@ -814,6 +839,81 @@ export class MemoryStore implements Store {
     );
     if (record.kind !== 'embedded_capacity') this.bumpCrewRevision(record.crewRunId);
     return structuredClone(record);
+  }
+
+  insertTaskDecision(record: TaskDecisionRecord): void {
+    assertCrewMutationAllowed();
+    if (this.taskDecisions.has(record.id))
+      throw new PostboxError('CONFLICT', 'duplicate task decision');
+    this.taskDecisions.set(record.id, structuredClone(record));
+  }
+
+  listTaskDecisions(tenantId: string, crewRunId: string): TaskDecisionRecord[] {
+    return structuredClone(
+      [...this.taskDecisions.values()]
+        .filter((row) => row.tenantId === tenantId && row.crewRunId === crewRunId)
+        .sort((a, b) => compareText(a.createdAt, b.createdAt) || compareText(a.id, b.id)),
+    );
+  }
+
+  upsertRunGitState(state: RunGitState & { charterSha256?: string | null }): void {
+    assertCrewMutationAllowed();
+    const key = JSON.stringify([state.tenantId, state.crewRunId]);
+    const charterSha256 =
+      state.charterSha256 === undefined
+        ? (this.runGitStates.get(key)?.charterSha256 ?? null)
+        : state.charterSha256;
+    this.runGitStates.set(key, structuredClone({ ...state, charterSha256 }));
+  }
+
+  getRunGitState(tenantId: string, crewRunId: string): StoredRunGitState | undefined {
+    return structuredClone(this.runGitStates.get(JSON.stringify([tenantId, crewRunId])));
+  }
+
+  upsertTaskAttemptGit(record: TaskAttemptGitRecord): void {
+    assertCrewMutationAllowed();
+    const { tenantId, crewRunId, taskId, attempt } = record;
+    this.taskAttemptGit.set(
+      JSON.stringify([tenantId, crewRunId, taskId, attempt]),
+      structuredClone(record),
+    );
+  }
+
+  getTaskAttemptGit(
+    tenantId: string,
+    crewRunId: string,
+    taskId: string,
+    attempt: number,
+  ): TaskAttemptGitRecord | undefined {
+    return structuredClone(
+      this.taskAttemptGit.get(JSON.stringify([tenantId, crewRunId, taskId, attempt])),
+    );
+  }
+
+  listTaskAttemptGit(tenantId: string, crewRunId: string): TaskAttemptGitRecord[] {
+    return structuredClone(
+      [...this.taskAttemptGit.values()]
+        .filter((row) => row.tenantId === tenantId && row.crewRunId === crewRunId)
+        .sort((a, b) => compareText(a.taskId, b.taskId) || a.attempt - b.attempt),
+    );
+  }
+
+  upsertSlotQuotaState(tenantId: string, nodeId: string, quota: QuotaWindowState): void {
+    assertCrewMutationAllowed();
+    this.slotQuotas.set(
+      JSON.stringify([tenantId, nodeId, quota.provider]),
+      structuredClone({ ...quota, tenantId, nodeId }),
+    );
+  }
+
+  listSlotQuotaStates(tenantId: string, nodeId?: string): StoredSlotQuota[] {
+    return structuredClone(
+      [...this.slotQuotas.values()]
+        .filter(
+          (row) => row.tenantId === tenantId && (nodeId === undefined || row.nodeId === nodeId),
+        )
+        .sort((a, b) => compareText(a.nodeId, b.nodeId) || compareText(a.provider, b.provider)),
+    );
   }
 
   hasSupervisionThread(tenantId: string, threadId: string): boolean {

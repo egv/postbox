@@ -2706,6 +2706,28 @@
         "progressDigest": {
           "$ref": "#/$defs/Digest"
         },
+        "phase": {
+          "type": "string",
+          "enum": [
+            "idle",
+            "reading",
+            "editing",
+            "testing",
+            "reviewing",
+            "pushing"
+          ],
+          "description": "Current activity for this assignment. New values require a new progress checkpoint."
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Short progress update for this assignment."
+        },
+        "lastProgressAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Observed progress timestamp for the checkpoint. Defaults to coordinator time."
+        },
         "taskId": {
           "$ref": "#/$defs/Id"
         },

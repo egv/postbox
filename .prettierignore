@@ -4,5 +4,7 @@ coverage/
 .specify/
 .claude/
 specs/
+# ACP injects these runtime skills into the workspace.
+skills/system/
 package-lock.json
 bb-plugin-postbox/
