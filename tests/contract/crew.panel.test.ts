@@ -26,6 +26,7 @@ type Props = {
     taskId: string;
     guidance: string;
     description?: string;
+    autoResume: boolean;
   }) => Promise<unknown>;
   refresh: () => void;
 };
@@ -83,6 +84,7 @@ describe('parked task recovery form', () => {
       expectedRevision: 0,
       guidance: 'correct the scope',
       description: 'new description',
+      autoResume: true,
     });
     expect(refresh).toHaveBeenCalledOnce();
   });
@@ -124,7 +126,28 @@ describe('parked task recovery form', () => {
       key: expect.any(String),
       expectedRevision: 0,
       guidance: 'instruction',
+      autoResume: true,
     });
+  });
+  it('lets the operator opt out and gives the changed retry request a new key', async () => {
+    const Form = await component();
+    const retry = vi
+      .fn()
+      .mockResolvedValue({ ok: false, error: { message: 'retry response unknown' } });
+    const props = { runId: 'paused', taskId: 'task', retry, refresh: vi.fn() };
+    let tree = render(Form, props);
+    change(field(tree, 'Recovery guidance'), 'keep paused while I check this');
+    tree = render(Form, props);
+    expect(field(tree, 'Auto-resume paused run').props.checked).toBe(true);
+    await submit(tree);
+    tree = render(Form, props);
+    (field(tree, 'Auto-resume paused run').props.onChange as (event: unknown) => void)({
+      target: { checked: false },
+    });
+    await submit(render(Form, props));
+    expect(retry.mock.calls[0]?.[0]).toMatchObject({ autoResume: true });
+    expect(retry.mock.calls[1]?.[0]).toMatchObject({ autoResume: false });
+    expect(retry.mock.calls[1]?.[0].key).not.toBe(retry.mock.calls[0]?.[0].key);
   });
 });
 

@@ -40,6 +40,23 @@ function validId(v: unknown): v is string {
   return typeof v === "string" && /^[A-Za-z0-9_:.-]{1,200}$/.test(v);
 }
 
+function missionControlLink(baseUrl: string, runId: string, state: string): string {
+  try {
+    const url = new URL(process.env.POSTBOX_MISSION_CONTROL_URL?.trim() || baseUrl);
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return '';
+    url.username = '';
+    url.password = '';
+    url.hash = '';
+    url.search = '';
+    const path = url.pathname.replace(/\/+$/, '');
+    url.pathname = path.endsWith('/mission-control') ? path : `${path}/mission-control`;
+    url.searchParams.set('run', runId);
+    return ` [Mission Control](<${url.href}>) · ${state}.`;
+  } catch {
+    return '';
+  }
+}
+
 export function registerCrewTools(
   bb: BbPluginApi,
   source: GetConnection | {
@@ -257,6 +274,7 @@ export function registerCrewTools(
               id: { type: "string" },
               description: { type: "string" },
               dependsOn: { type: "array", items: { type: "string" } },
+              role: { type: "string" },
             },
             required: ["id", "description"],
           },
@@ -419,19 +437,26 @@ export function registerCrewTools(
 
   bb.agents.registerTool({
     name: "crew_heartbeat",
-    description: "Signal you are alive and set your current activity.",
+    description: "Signal liveness and optionally report current progress.",
     parameters: {
       type: "object",
-      properties: { currentActivity: { type: "string" } },
+      properties: {
+        currentActivity: { type: "string" },
+        phase: { type: "string", enum: ["idle", "reading", "editing", "testing", "reviewing", "pushing"] },
+        summary: { type: "string", maxLength: 120 },
+        lastProgressAt: { type: "string", minLength: 1 },
+      },
+      additionalProperties: false,
     },
-    execute: (params: unknown, ctx: { threadId: string }) =>
+    execute: (params: unknown, ctx: { threadId: string; signal?: AbortSignal }) =>
       withMember(ctx, async (m) => {
-        await m.call(`/presence/heartbeat`, {
+        const response = await m.call(`/presence/heartbeat`, {
           method: "POST",
-          body: { currentActivity: (params as { currentActivity?: string }).currentActivity ?? "" },
+          body: params ?? {},
           actorId: m.id,
+          signal: ctx.signal,
         });
-        return "ok";
+        return response.status === 200 ? "ok" : err(ok(response.data));
       }),
   });
 
@@ -638,9 +663,10 @@ export function registerCrewTools(
         const supervision = result?.supervision === "supervised"
           ? "supervision=supervised. Inspect owned follow-ups with postbox_supervision."
           : `supervision=unbound (${result?.supervisionReason ?? "trusted_native_origin_unavailable"}).`;
-        if (result.initialDispatch) return `Created supervised crew run ${runId}. Initial placement ${result.initialDispatch === "deferred" ? "deferred" : "retry scheduled"}. Inspect postbox_supervision and the existing run before any new launch.`;
-        if (result.state === "stopped") return `Created crew run ${runId}. It is now stopped. Inspect the existing run before any new launch.`;
-        return `Started crew run ${runId} for this thread's repo. ${supervision} Watch it in the Postbox panel → Crew runs → ${runId}.`;
+        const liveView = missionControlLink(cfg.baseUrl, runId, result.state);
+        if (result.initialDispatch) return `Created supervised crew run ${runId}. Initial placement ${result.initialDispatch === "deferred" ? "deferred" : "retry scheduled"}. Inspect postbox_supervision and the existing run before any new launch.${liveView}`;
+        if (result.state === "stopped") return `Created crew run ${runId}. It is now stopped. Inspect the existing run before any new launch.${liveView}`;
+        return `Started crew run ${runId} for this thread's repo. ${supervision} Watch it in the Postbox panel → Crew runs → ${runId}.${liveView}`;
       } catch {
         if (!admitted && !engineIsCurrent(cfg.guard)) return missing();
         return err(START_RESPONSE_UNCERTAIN);
