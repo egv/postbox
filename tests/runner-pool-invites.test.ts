@@ -910,14 +910,11 @@ describe.each(['memory', 'sqlite'] as const)('%s contributor pool', (kind) => {
   });
 });
 
-it('does not enroll QA-only invitees with broader 026 reviewer authority', async () => {
+it('creates an invite scoped to QA only', async () => {
   const h = await harness();
   const response = await h.create({ ...createInput, allowedRoles: ['qa'] });
-  expect(response.statusCode).toBe(422);
-  expect(response.json()).toMatchObject({
-    code: 'UNSUPPORTED_CAPABILITY',
-    message: 'QA-only invites require a coordinator with a distinct QA role',
-  });
+  expect(response.statusCode, response.body).toBe(201);
+  expect(response.json<PoolInviteCreated>().invite.allowedRoles).toEqual(['qa']);
 });
 
 it('stores invitation code hashes and can reload issued credentials from SQLite', async () => {

@@ -26,16 +26,19 @@ import { parseSharedInput, sharedDefinition } from '../contracts/shared';
 import { systemClock, type Clock } from '../domain/clock';
 import { PostboxError } from '../domain/errors';
 import { newCorrelationId, newId } from '../domain/ids';
-import type {
-  SharedConfiguration,
-  SharedAssignmentRecord,
-  SharedCredential,
-  SharedCoordinationState,
-  SharedDesignAuthorization,
-  SharedGrantRecord,
-  SharedRepositoryIdentity,
-  SharedRole,
-  SharedScopeRecord,
+import {
+  normalizeSharedRole,
+  type CanonicalSharedRole,
+  type SharedAssignmentKind,
+  type SharedAssignmentRecord,
+  type SharedConfiguration,
+  type SharedCoordinationState,
+  type SharedCredential,
+  type SharedDesignAuthorization,
+  type SharedGrantRecord,
+  type SharedRepositoryIdentity,
+  type SharedRole,
+  type SharedScopeRecord,
 } from '../domain/shared';
 import type { Task } from '../domain/types';
 import type {
@@ -109,7 +112,6 @@ function validArtifactPath(path: string) {
 }
 
 type PublicationTarget = Pick<PublicationRecord, 'runId' | 'taskId' | 'attempt'>;
-type RunPin = NonNullable<PoolGitStateResult['run']> & { integrationSha: string };
 type AttemptSource = {
   assignmentId: string;
   sourceDigest: string;
@@ -447,14 +449,32 @@ function safeOrigin(value: string): URL {
 }
 
 const shellQuote = (value: string) => `'${value.replaceAll("'", "'\"'\"'")}'`;
-const sharedRoles: Record<PoolInvite['allowedRoles'][number], SharedRole[]> = {
-  pm: ['planner'],
-  dev: ['worker'],
-  reviewer: ['reviewer'],
-  // 026 matches capabilities as a subset. A reviewer with `qa` would also be
-  // eligible for ordinary reviews that do not require `qa`.
-  qa: [],
+const sharedRoles: Record<
+  PoolInvite['allowedRoles'][number],
+  { roles: SharedRole[]; capabilities?: string[] }
+> = {
+  pm: { roles: ['planner'] },
+  dev: { roles: ['worker'] },
+  reviewer: { roles: ['reviewer'] },
+  // The v1 pool contract carries QA through the capability list.
+  qa: { roles: [], capabilities: ['qa'] },
 };
+const assignmentRoles: Record<SharedAssignmentKind, CanonicalSharedRole> = {
+  planning: 'planner',
+  work: 'worker',
+  review: 'reviewer',
+  qa: 'qa',
+};
+
+function hasRole(
+  authority: Pick<SharedCredential, 'roles' | 'capabilities'>,
+  role: CanonicalSharedRole,
+) {
+  return (
+    authority.roles.some((granted) => normalizeSharedRole(granted) === role) ||
+    (role === 'qa' && authority.capabilities.includes('qa'))
+  );
+}
 
 const publicationColumns = `scope_id AS scopeId, crew_run_id AS runId, task_id AS taskId, attempt,
   assignment_id AS assignmentId, source_digest AS sourceDigest, base_sha AS baseSha,
@@ -472,7 +492,6 @@ export class PoolInvitesService {
   private readonly reworkAffinityMs: number;
   private readonly quotaStates = new Map<string, QuotaWindowState>();
   private readonly publications = new Map<string, PublicationRecord>();
-  private readonly runPins = new Map<string, RunPin>();
   private readonly attemptSources = new Map<string, AttemptSource>();
 
   constructor(private readonly options: PoolInvitesOptions) {
@@ -530,7 +549,6 @@ export class PoolInvitesService {
     }
   }
 
-  /** QA-only enrollment depends on the Wave 2 Crew D (045) registration and assignment contract. */
   create(bearer: string | undefined, raw: unknown): PoolInviteCreated {
     const operator = this.operator(bearer);
     const input = parsePoolInviteInput(poolInviteContract.create.inputSchema, raw);
@@ -544,12 +562,6 @@ export class PoolInvitesService {
         )
       ) {
         throw new PostboxError('FORBIDDEN', 'operator lacks authority for this repository scope');
-      }
-      if (input.allowedRoles.every((role) => sharedRoles[role].length === 0)) {
-        throw new PostboxError(
-          'UNSUPPORTED_CAPABILITY',
-          'QA-only invites require a coordinator with a distinct QA role',
-        );
       }
       const inviteCode = randomBytes(32).toString('base64url');
       const repoScope = `${scope.owner}/${scope.repository}`.toLowerCase();
@@ -630,7 +642,7 @@ export class PoolInvitesService {
     return this.options.store.transaction(() => {
       const invite = this.redeemableInvite(input.inviteCode);
       const scope = this.inviteScope(invite);
-      const roles = invite.allowedRoles.flatMap((role) => sharedRoles[role]);
+      const roles = invite.allowedRoles.flatMap((role) => sharedRoles[role].roles);
       if (
         scope.allowedPoolIds.length >= 32 ||
         (roles.includes('planner') && scope.plannerPoolIds.length >= 32)
@@ -650,7 +662,9 @@ export class PoolInvitesService {
         repositoryId,
         isolation: 'isolated' as const,
       }));
-      const capabilities = invite.allowedRoles.includes('qa') ? ['qa'] : [];
+      const capabilities = invite.allowedRoles.flatMap(
+        (role) => sharedRoles[role].capabilities ?? [],
+      );
       const grant: SharedGrantRecord = {
         tenantId: this.tenantId,
         scopeId: scope.scopeId,
@@ -755,18 +769,19 @@ export class PoolInvitesService {
   enforceClaimEligibility(bearer: string | undefined, raw: unknown): void {
     const credential = this.credential(bearer);
     const input = parseSharedInput('claim', raw);
-    if (input.kind !== 'work') return;
     const { store } = this.options;
     store.transaction(() => {
       const metadata = store.getSharedRun(this.tenantId, input.runId);
       if (!metadata?.coordination) return;
       const now = this.clock.now().getTime();
-      const { scope, session } = this.contributorSession(
+      const { scope, session, allows } = this.contributorSession(
         credential,
         { ...input, scopeId: metadata.scopeId },
         now,
       );
-      if (!session.roles.includes('worker')) return;
+      if (!allows(assignmentRoles[input.kind]))
+        throw new PostboxError('FORBIDDEN', 'assignment role is no longer granted');
+      if (input.kind !== 'work') return;
       const task = store.getTask(this.tenantId, input.taskId);
       if (!task || task.crewRunId !== metadata.runId || task.attempt !== input.expectedAttempt)
         return;
@@ -828,9 +843,9 @@ export class PoolInvitesService {
         preferred.status !== 'active' ||
         preferred.scopeId !== scope.scopeId ||
         !(Date.parse(preferred.expiresAt) > now) ||
-        !preferred.roles.includes('worker') ||
+        !hasRole(preferred, 'worker') ||
         !grant?.enabled ||
-        !grant.roles.includes('worker')
+        !hasRole(grant, 'worker')
       )
         return;
       const quota = this.quotaState(producer.poolId, preferred.provider as ProviderDriverId);
@@ -856,11 +871,12 @@ export class PoolInvitesService {
     store.transaction(() => {
       const intent = this.getPublication(input);
       if (!intent || intent.state === 'retired') return;
-      this.contributorSession(
+      const { allows } = this.contributorSession(
         credential,
         { ...input, scopeId: intent.scopeId },
         this.clock.now().getTime(),
       );
+      if (!allows('reviewer')) throw new PostboxError('FORBIDDEN', 'reviewer authority required');
       if (intent.assignmentId !== input.assignmentId || intent.sourceDigest !== input.sourceDigest)
         throw new PostboxError('STALE_ASSIGNMENT', 'review does not match its publication intent');
     });
@@ -903,15 +919,12 @@ export class PoolInvitesService {
       throw new PostboxError('FORBIDDEN', 'planning permission required');
     const { store } = this.options;
     return store.transaction(() => {
-      const { scope, session, grant, poolId } = this.contributorSession(
+      const { scope, poolId, allows } = this.contributorSession(
         credential,
         input,
         this.clock.now().getTime(),
       );
-      if (
-        !scope.plannerPoolIds.includes(poolId) ||
-        ![session.roles, grant.roles, credential.roles].every((roles) => roles.includes('planner'))
-      )
+      if (!scope.plannerPoolIds.includes(poolId) || !allows('planner'))
         throw new PostboxError('FORBIDDEN', 'eligible planner session required');
       if (
         store.getSharedRun(this.tenantId, input.runId)?.scopeId !== scope.scopeId ||
@@ -983,7 +996,17 @@ export class PoolInvitesService {
     const input = parsePoolInviteInput(poolInviteContract.gitState.inputSchema, raw);
     const { database, store } = this.options;
     const runScope = (now: number) => {
-      const { scope } = this.contributorSession(credential, input, now);
+      const { scope, allows } = this.contributorSession(credential, input, now);
+      if (
+        input.action === 'pin_run' &&
+        !allows('planner') &&
+        !allows('worker') &&
+        !allows('reviewer')
+      )
+        throw new PostboxError(
+          'FORBIDDEN',
+          'planning, work, or review authority required to pin a run',
+        );
       const metadata = store.getSharedRun(this.tenantId, input.runId);
       if (metadata?.scopeId !== scope.scopeId || !store.getCrewRun(this.tenantId, input.runId))
         throw new PostboxError('NOT_FOUND', 'run not found in the scoped pool');
@@ -1018,7 +1041,6 @@ export class PoolInvitesService {
             'repository scope changed during run base verification',
           );
         const { baseBranch, baseSha, runId } = input;
-        pin = { baseBranch, baseSha, integrationSha: baseSha };
         if (database) {
           database
             .prepare(
@@ -1036,11 +1058,18 @@ export class PoolInvitesService {
               baseSha,
               now.toISOString(),
             );
-          pin = this.getRunPin(runId)!;
         } else {
-          const first = pin;
-          store.afterCommit(() => this.runPins.set(runId, first));
+          store.upsertRunGitState({
+            tenantId: this.tenantId,
+            crewRunId: runId,
+            baseBranch,
+            baseSha,
+            integrationBranch: `postbox/run-${runId}`,
+            integrationSha: baseSha,
+            updatedAt: now.toISOString(),
+          });
         }
+        pin = this.getRunPin(runId);
       }
 
       const result: PoolGitStateResult = {
@@ -1086,16 +1115,8 @@ export class PoolInvitesService {
     });
   }
 
-  private getRunPin(runId: string): RunPin | undefined {
-    const { database } = this.options;
-    return database
-      ? database
-          .prepare<[string, string], RunPin>(
-            `SELECT base_branch AS baseBranch, base_sha AS baseSha, integration_sha AS integrationSha
-           FROM run_git_state WHERE tenant_id = ? AND crew_run_id = ?`,
-          )
-          .get(this.tenantId, runId)
-      : this.runPins.get(runId);
+  private getRunPin(runId: string) {
+    return this.options.store.getRunGitState(this.tenantId, runId);
   }
 
   private getAttemptSource(target: PublicationTarget): AttemptSource | undefined {
@@ -1118,6 +1139,20 @@ export class PoolInvitesService {
     const { database, store } = this.options;
     const { runId, taskId, attempt, baseSha, reviewedSha, assignmentId, sourceDigest } = target;
     if (!database) {
+      const existing = store.getTaskAttemptGit(this.tenantId, runId, taskId, attempt);
+      if ((existing?.integratedSha ?? null) !== null)
+        throw new PostboxError('CONFLICT', 'task attempt is already integrated');
+      store.upsertTaskAttemptGit({
+        tenantId: this.tenantId,
+        crewRunId: runId,
+        taskId,
+        attempt,
+        baseSha,
+        reviewedSha,
+        integratedSha: null,
+        rescueRef: existing?.rescueRef ?? null,
+        updatedAt: at,
+      });
       store.afterCommit(() =>
         this.attemptSources.set(publicationKey(target), {
           assignmentId,
@@ -1206,12 +1241,8 @@ export class PoolInvitesService {
   }
 
   private publicationScope(credential: SharedCredential, input: PoolPublicationInput, now: number) {
-    const { session, scope, grant } = this.contributorSession(credential, input, now);
-    if (
-      !(['worker', 'reviewer'] as const).some((role) =>
-        [session.roles, grant.roles, credential.roles].every((roles) => roles.includes(role)),
-      )
-    )
+    const { scope, allows } = this.contributorSession(credential, input, now);
+    if (!allows('worker') && !allows('reviewer'))
       throw new PostboxError('FORBIDDEN', 'worker or reviewer authority required for publication');
     return scope;
   }
@@ -1307,10 +1338,16 @@ export class PoolInvitesService {
           .run(observed, at, this.tenantId, intent.runId, observed);
         if (!database) {
           const pin = this.getRunPin(intent.runId);
-          if (pin)
-            store.afterCommit(() =>
-              this.runPins.set(intent.runId, { ...pin, integrationSha: observed }),
-            );
+          if (pin && pin.integrationSha !== observed)
+            store.upsertRunGitState({
+              tenantId: this.tenantId,
+              crewRunId: intent.runId,
+              baseBranch: pin.baseBranch,
+              baseSha: pin.baseSha,
+              integrationBranch: `postbox/run-${intent.runId}`,
+              integrationSha: observed,
+              updatedAt: at,
+            });
         }
         if (intent.state === 'published') return this.publicationView(intent);
         const published = {
@@ -1468,6 +1505,26 @@ export class PoolInvitesService {
   private savePublication(record: PublicationRecord): void {
     const { database, store } = this.options;
     if (!database) {
+      const { runId, taskId, attempt, baseSha, reviewedSha, integratedSha, updatedAt } = record;
+      const existing = store.getTaskAttemptGit(this.tenantId, runId, taskId, attempt);
+      if (
+        existing &&
+        (existing.baseSha !== baseSha ||
+          (existing.reviewedSha !== null && existing.reviewedSha !== reviewedSha) ||
+          (existing.integratedSha !== null && existing.integratedSha !== integratedSha))
+      )
+        throw new PostboxError('CONFLICT', 'publication does not match existing Git evidence');
+      store.upsertTaskAttemptGit({
+        tenantId: this.tenantId,
+        crewRunId: runId,
+        taskId,
+        attempt,
+        baseSha,
+        reviewedSha,
+        integratedSha,
+        rescueRef: existing?.rescueRef ?? null,
+        updatedAt,
+      });
       store.afterCommit(() => this.publications.set(publicationKey(record), record));
       return;
     }
@@ -1516,6 +1573,7 @@ export class PoolInvitesService {
           'coordinator quota release is unavailable',
         );
       const work = assignment.kind === 'work' && task;
+      const qa = assignment.kind === 'qa';
       const taskState = work
         ? this.workCanResume(
             task,
@@ -1527,10 +1585,9 @@ export class PoolInvitesService {
           : 'blocked'
         : ('completed' as const);
       const planningState = metadata.planningState === 'planned' ? 'planned' : 'queued';
+      const role = assignmentRoles[assignment.kind];
       const mailbox =
-        assignment.kind === 'planning'
-          ? coordination.coordinatorActorId
-          : scope.mailboxes?.[assignment.kind === 'work' ? 'worker' : 'reviewer'];
+        role === 'planner' ? coordination.coordinatorActorId : scope.mailboxes?.[role];
       if (!mailbox || mailbox !== invitation.mailboxActorId) throw staleAssignment();
 
       assignment.state = 'fenced';
@@ -1559,20 +1616,35 @@ export class PoolInvitesService {
         });
       }
       if (work) store.updateTask({ ...work, state: taskState, claimedBy: null, updatedAt: at });
-      if (!task) metadata.planningState = planningState;
+      if (role === 'planner') metadata.planningState = planningState;
 
       const correlationId = input.correlationId ?? newCorrelationId();
       if (taskState !== 'blocked') {
-        const target = task
+        const target = qa
           ? {
-              taskId: task.id,
-              attempt: task.attempt,
-              ...(work
-                ? {}
-                : { sourceDigest: invitation.sourceDigest, checksDigest: invitation.checksDigest }),
+              attempt: assignment.attempt,
+              reviewedIntegrationSha: assignment.reviewedIntegrationSha,
             }
-          : { planningAttempt: metadata.planningAttempt };
+          : task
+            ? {
+                taskId: task.id,
+                attempt: task.attempt,
+                ...(work
+                  ? {}
+                  : {
+                      sourceDigest: invitation.sourceDigest,
+                      checksDigest: invitation.checksDigest,
+                    }),
+              }
+            : { planningAttempt: metadata.planningAttempt };
         const label = task && metadata.taskLabels[task.id]!;
+        const kind = qa
+          ? 'qa_available'
+          : !task
+            ? 'planning_request'
+            : work
+              ? 'work_available'
+              : 'review_available';
         const sent = sharedServiceAccess(
           {
             credentialId: credential.id,
@@ -1593,12 +1665,14 @@ export class PoolInvitesService {
               body: {
                 scopeId: scope.scopeId,
                 runId: metadata.runId,
-                kind: !task ? 'planning_request' : work ? 'work_available' : 'review_available',
-                summary: label ? label.title : 'Scoped planning',
+                kind,
+                summary: label ? label.title : qa ? 'Verify integrated run' : 'Scoped planning',
                 createdAt: at,
-                ...(label
-                  ? { capabilities: work ? label.capabilities : label.reviewCapabilities }
-                  : {}),
+                ...(qa
+                  ? { capabilities: [] }
+                  : label
+                    ? { capabilities: work ? label.capabilities : label.reviewCapabilities }
+                    : {}),
                 ...target,
               },
             },
@@ -1648,8 +1722,8 @@ export class PoolInvitesService {
         assignmentId: assignment.assignmentId,
         retryCost: 0,
         quota,
-        ...(task
-          ? { taskId: task.id, attempt: task.attempt, taskState }
+        ...(input.taskId !== undefined && input.attempt !== undefined
+          ? { taskId: input.taskId, attempt: input.attempt, taskState }
           : { planningAttempt: metadata.planningAttempt, planningState }),
       };
     });
@@ -1735,7 +1809,9 @@ export class PoolInvitesService {
       session.userId !== credential.userId
     )
       throw new PostboxError('STALE_ASSIGNMENT', 'current matching contributor session required');
-    return { scope, session, grant, poolId };
+    const allows = (role: CanonicalSharedRole) =>
+      [session, credential, grant].every((authority) => hasRole(authority, role));
+    return { scope, session, grant, poolId, allows };
   }
 
   private currentAssignment(credential: SharedCredential, input: AssignmentAuthority, now: number) {
@@ -1747,7 +1823,11 @@ export class PoolInvitesService {
     )
       throw new PostboxError('BAD_REQUEST', 'exactly one assignment target is required');
     const { store } = this.options;
-    const { scope, session, grant, poolId } = this.contributorSession(credential, input, now);
+    const { scope, session, grant, poolId, allows } = this.contributorSession(
+      credential,
+      input,
+      now,
+    );
     if (input.provider !== undefined && session.provider !== input.provider)
       throw staleAssignment();
     const run = store.getCrewRun(this.tenantId, input.runId);
@@ -1783,14 +1863,9 @@ export class PoolInvitesService {
     ) {
       throw staleAssignment();
     }
-    const role =
-      assignment.kind === 'planning'
-        ? 'planner'
-        : assignment.kind === 'work'
-          ? 'worker'
-          : 'reviewer';
+    const role = assignmentRoles[assignment.kind];
     if (
-      ![session.roles, credential.roles, grant.roles].every((roles) => roles.includes(role)) ||
+      !allows(role) ||
       !session.workspaceIds.includes(assignment.workspaceId) ||
       ![credential.workspaces, grant.workspaces].every((workspaces) =>
         workspaces.some(
@@ -1817,6 +1892,21 @@ export class PoolInvitesService {
       invitation.sessionId !== session.sessionId
     ) {
       throw staleAssignment();
+    }
+    if (assignment.kind === 'qa') {
+      // The v1 charter and quota contracts address QA using the run ID in taskId.
+      if (
+        input.taskId !== run.id ||
+        metadata.qaState !== 'in_qa' ||
+        input.attempt !== metadata.qaAttempt ||
+        input.attempt !== assignment.attempt ||
+        input.attempt !== invitation.attempt ||
+        !metadata.reviewedIntegrationSha ||
+        assignment.reviewedIntegrationSha !== metadata.reviewedIntegrationSha ||
+        invitation.reviewedIntegrationSha !== metadata.reviewedIntegrationSha
+      )
+        throw staleAssignment();
+      return { scope, session, metadata, coordination, assignment, member, invitation };
     }
     if (assignment.kind === 'planning') {
       if (

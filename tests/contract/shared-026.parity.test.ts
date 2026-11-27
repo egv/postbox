@@ -1,8 +1,11 @@
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { parse } from 'yaml';
 import catalog from '../../specs/026-github-crosshost-crews/contracts/mcp.schema.json';
-import { tokens, tenant, mcpResult } from '../helpers/shared-026';
+import { sharedCatalog } from '../../src/contracts/shared';
+import { envelope, tokens, tenant, mcpResult } from '../helpers/shared-026';
 import { e2eHarness } from '../helpers/shared-026.e2e';
 const api = parse(
   readFileSync(
@@ -23,22 +26,42 @@ const api = parse(
 };
 const p1 = catalog.tools.filter((tool) => tool.deliveryPhase === 'P1');
 describe.each(['memory', 'sqlite'] as const)('%s current P1+P2 transport contract', (kind) => {
-  it('publishes all18 resolved pairs while retaining all15 P1 and rejects actual wire schema errors before effects', async () => {
+  it('publishes 21 resolved pairs while retaining the 15 P1 tools and rejects wire schema errors before effects', async () => {
     const h = await e2eHarness(kind);
     try {
       const client = h.operator;
+      const credentialFile = join(h.root, 'pipeline-operator-credential');
+      const configPath = join(h.root, 'pipeline-operator-config.json');
+      await writeFile(credentialFile, tokens.operator, { mode: 0o600 });
+      await writeFile(
+        configPath,
+        JSON.stringify({
+          ...JSON.parse(await readFile(h.ownerConfigs.a!, 'utf8')),
+          credentialFile,
+          coordinatorUrl: h.coordinatorUrl,
+        }),
+        { mode: 0o600 },
+      );
+      const pipelineClient = await h.bridge(configPath);
       const listed = await client.listTools();
       expect(p1).toHaveLength(15);
       expect(listed.tools.map((tool) => tool.name).sort()).toEqual(
-        catalog.tools.map((tool) => tool.name).sort(),
+        [
+          ...catalog.tools.map((tool) => tool.name),
+          'postbox_shared_qa_submit',
+          'postbox_shared_question_ask',
+          'postbox_shared_question_sync',
+        ].sort(),
       );
       expect(catalog.tools).toHaveLength(18);
-      for (const tool of catalog.tools) {
+      for (const tool of sharedCatalog) {
         const operation = tool.name.replace('postbox_shared_', '');
-        const http = api.paths[tool.http.path]!.post!;
-        expect(http.operationId).toBe('shared_' + operation);
-        expect(http['x-delivery-phase']).toBe(tool.deliveryPhase);
-        expect(http.responses['200']).toBeDefined();
+        if (tool.deliveryPhase !== '045') {
+          const http = api.paths[tool.http.path]!.post!;
+          expect(http.operationId).toBe('shared_' + operation);
+          expect(http['x-delivery-phase']).toBe(tool.deliveryPhase);
+          expect(http.responses['200']).toBeDefined();
+        }
         const schema = listed.tools.find((candidate) => candidate.name === tool.name)!.inputSchema;
         expect(schema.type).toBe('object');
         expect(JSON.stringify(schema)).not.toContain('"$ref"');
@@ -57,12 +80,60 @@ describe.each(['memory', 'sqlite'] as const)('%s current P1+P2 transport contrac
           body: JSON.stringify(input),
         });
         const body = (await response.json()) as Record<string, unknown>;
-        const mcp = await mcpResult(client, operation, input);
+        const mcp = await mcpResult(
+          tool.deliveryPhase === '045' ? pipelineClient : client,
+          operation,
+          input,
+        );
         expect(response.status).toBe(400);
         expect(mcp.isError).toBe(true);
         expect(body).toMatchObject({ code: 'BAD_REQUEST', correlationId: input.correlationId });
         expect(mcp.body).toMatchObject({ code: 'BAD_REQUEST', correlationId: input.correlationId });
         expect(JSON.stringify([body, mcp.body])).not.toContain('PRIVATE-PARITY-CANARY');
+      }
+      const sha = 'a'.repeat(40);
+      const missingRun = { ...envelope('unknown-run'), runId: 'unknown-run' };
+      const requests = {
+        question_ask: {
+          ...missingRun,
+          question: 'What should the product do after expiry?',
+          reasonCategory: 'user_behavior_scope',
+          impactedBoundary: 'Expiry behavior',
+        },
+        question_sync: missingRun,
+        qa_submit: {
+          ...missingRun,
+          sessionId: 'qa-session',
+          generation: 0,
+          processInstanceId: 'qa-process',
+          assignmentId: 'qa-assignment',
+          token: 'Q'.repeat(43),
+          attempt: 0,
+          reviewedIntegrationSha: sha,
+          headSha: sha,
+          observedTreeSha: sha,
+          worktreeDirty: false,
+          verdict: 'QA_PASS',
+          criteriaChecks: [{ criterion: 'Expiry is handled', passed: true }],
+          commandEvidence: [{ command: 'npm test', exitCode: 0 }],
+          findings: [],
+        },
+      };
+      for (const [operation, input] of Object.entries(requests)) {
+        const tool = sharedCatalog.find(({ name }) => name === 'postbox_shared_' + operation)!;
+        const http = await fetch(h.coordinatorUrl + tool.http.path, {
+          method: tool.http.method,
+          headers: {
+            'content-type': 'application/json',
+            authorization: 'Bearer ' + tokens.operator,
+          },
+          body: JSON.stringify(input),
+        });
+        expect(http.status).toBe(404);
+        const mcp = await mcpResult(pipelineClient, operation, input);
+        expect(mcp.isError).toBe(true);
+        expect(mcp.body).toEqual(await http.json());
+        expect(mcp.body).toMatchObject({ code: 'NOT_FOUND', correlationId: input.correlationId });
       }
       expect(h.store.getTenant(tenant)).toBeUndefined();
       expect(h.store.listSharedRuns(tenant)).toEqual([]);

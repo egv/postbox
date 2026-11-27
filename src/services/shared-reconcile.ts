@@ -8,7 +8,9 @@ import type {
   SharedScopeRecord,
   SharedCredential,
   SharedAdmitInput,
+  SharedGitHubComment,
   SharedReconcileLease,
+  SharedWebhookRecord,
 } from '../domain/shared';
 import type { Store } from '../store/store';
 import { newId } from '../domain/ids';
@@ -16,6 +18,7 @@ import { GitHubFailure, GitHubIssueUnavailable } from '../adapters/github';
 import { readAutomationCredential } from '../config/shared-file';
 import { canonicalCrewPayload } from '../store/store';
 import { logger } from '../obs/logger';
+import { isGitHubLogin } from './shared-github';
 
 /** Private automatic admission outcomes; ordinary manual admission keeps its public errors. */
 export class AutomaticAdmissionConflict extends PostboxError {
@@ -52,6 +55,116 @@ const remoteId = (v: unknown): string | undefined => {
   if (typeof v === 'string' && /^[1-9][0-9]*$/.test(v)) return v;
   return undefined;
 };
+
+function webhookActor(value: unknown): SharedWebhookRecord['issueActor'] {
+  const user = object(value);
+  if (
+    isGitHubLogin(user?.login) &&
+    typeof user.type === 'string' &&
+    /^[A-Za-z]{1,32}$/.test(user.type)
+  )
+    return { userLogin: user.login, userType: user.type };
+  return undefined;
+}
+
+function humanLogin(value: unknown): string | undefined {
+  const actor = webhookActor(value);
+  if (actor?.userType === 'User' && !/\[bot\]$/i.test(actor.userLogin)) return actor.userLogin;
+  return undefined;
+}
+
+function webhookComment(
+  value: unknown,
+  sender: SharedWebhookRecord['issueActor'],
+): SharedGitHubComment | undefined {
+  const comment = object(value);
+  const id = remoteId(comment?.id);
+  const author = webhookActor(comment?.user);
+  if (
+    !comment ||
+    !id ||
+    !author ||
+    typeof comment.body !== 'string' ||
+    comment.body.length > 65536 ||
+    (sender &&
+      (sender.userLogin.toLowerCase() !== author.userLogin.toLowerCase() ||
+        sender.userType !== author.userType))
+  )
+    return undefined;
+  const association = comment.author_association;
+  const createdAt =
+    typeof comment.created_at === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(comment.created_at)
+      ? Date.parse(comment.created_at)
+      : NaN;
+  return {
+    id,
+    ...author,
+    body: comment.body.replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ''),
+    authorAssociation:
+      typeof association === 'string' && /^[A-Z_]{1,40}$/.test(association) ? association : 'NONE',
+    appCreator: Boolean(remoteId(object(comment.performed_via_github_app)?.id)),
+    ...(Number.isFinite(createdAt) ? { createdAt: new Date(createdAt).toISOString() } : {}),
+  };
+}
+
+function questionWebhookHints(
+  event: string,
+  body: Record<string, unknown>,
+  issue: Record<string, unknown>,
+): Partial<
+  Pick<
+    SharedWebhookRecord,
+    | 'comment'
+    | 'issueActor'
+    | 'issueAuthorLogin'
+    | 'issueAssigneeLogins'
+    | 'issueLabels'
+    | 'issueBodySha256'
+  >
+> {
+  const issueComment =
+    event === 'issue_comment' && ['created', 'edited'].includes(String(body.action));
+  const issueChange = event === 'issues' && ['unlabeled', 'edited'].includes(String(body.action));
+  if ((!issueComment && !issueChange) || issue.pull_request) return {};
+
+  const issueActor = webhookActor(body.sender);
+  const issueAuthorLogin = humanLogin(issue.user);
+  const assignees = Array.isArray(issue.assignees) ? issue.assignees.slice(0, 100) : [];
+  const issueAssigneeLogins = [
+    ...new Set(
+      [issue.assignee, ...assignees].map(humanLogin).filter((login) => login !== undefined),
+    ),
+  ];
+  const issueLabels = Array.isArray(issue.labels)
+    ? [
+        ...new Set(
+          issue.labels
+            .slice(0, 100)
+            .map((value: unknown) => object(value)?.name)
+            .filter(
+              (name): name is string =>
+                typeof name === 'string' &&
+                name.length > 0 &&
+                name.length <= 128 &&
+                !/[\x00-\x1f\x7f]/.test(name),
+            ),
+        ),
+      ]
+    : undefined;
+  const comment = issueComment ? webhookComment(body.comment, issueActor) : undefined;
+  const issueBodySha256 =
+    issueChange && typeof issue.body === 'string' && issue.body.length <= 65536
+      ? createHash('sha256').update(issue.body).digest('hex')
+      : undefined;
+  return {
+    ...(comment ? { comment } : {}),
+    ...(issueActor ? { issueActor } : {}),
+    ...(issueAuthorLogin ? { issueAuthorLogin } : {}),
+    issueAssigneeLogins,
+    ...(issueLabels ? { issueLabels } : {}),
+    ...(issueBodySha256 ? { issueBodySha256 } : {}),
+  };
+}
 /** Raw ingress only records verified hints. It never grants actor or graph authority. */
 export class SharedReconciler {
   readonly tenantId: string;
@@ -585,9 +698,9 @@ export class SharedReconciler {
         }
         return { deliveryId: deliveryId as string, state: 'duplicate' };
       }
-      const issue = object(body.issue),
-        issueId = remoteId(issue?.id),
-        issueNumber = issue?.number;
+      const issue = object(body.issue);
+      const issueId = remoteId(issue?.id);
+      const issueNumber = issue?.number;
       this.store.putSharedWebhook({
         tenantId: this.tenantId,
         integrationId,
@@ -599,11 +712,15 @@ export class SharedReconciler {
         repositoryIds: [...new Set(current.map((s) => s.repositoryId))],
         receivedAt: this.clock.now().toISOString(),
         state: 'queued',
-        ...(issueId &&
+        ...(issue &&
+        issueId &&
         typeof issueNumber === 'number' &&
         Number.isSafeInteger(issueNumber) &&
         issueNumber > 0
-          ? { issue: { id: issueId, number: issueNumber } }
+          ? {
+              issue: { id: issueId, number: issueNumber },
+              ...questionWebhookHints(event, body, issue),
+            }
           : {}),
         ...(correlationId ? { correlationId } : {}),
       });
