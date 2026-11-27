@@ -1,0 +1,410 @@
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { promisify } from 'node:util';
+import Database from 'better-sqlite3';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { sanitizeSubtaskMessage, verifyWorkerTree } from '../src/adapters/git-guards';
+import { SqliteWorktreeStateStore, WorktreeSlotPool } from '../src/adapters/worktree-slots';
+import type { WorktreeSlot } from '../src/adapters/worktree-slots';
+import { SCHEMA_SQL } from '../src/store/sqlite/schema';
+
+const execute = promisify(execFile);
+async function git(cwd: string, ...args: string[]) {
+  const result = await execute(
+    'git',
+    [
+      '-c',
+      'user.name=Fixture',
+      '-c',
+      'user.email=fixture@example.test',
+      '-c',
+      'commit.gpgSign=false',
+      ...args,
+    ],
+    { cwd, shell: false, timeout: 15_000 },
+  );
+  return result.stdout.trim();
+}
+
+const run = { tenantId: 'team', runId: 'run-1' };
+const assignment = (taskId: string, attempt = 0) => ({ ...run, taskId, attempt });
+let root: string;
+let remote: string;
+let postboxHome: string;
+let pool: WorktreeSlotPool;
+let baseSha: string;
+
+async function openRun(activePool = pool) {
+  return activePool.prepareRun({
+    ...run,
+    repoScope: 'org/project',
+    remoteUrl: remote,
+    baseBranch: 'main',
+  });
+}
+
+async function commit(
+  slot: WorktreeSlot,
+  path: string,
+  text: string,
+  message = 'Implement change',
+) {
+  await writeFile(join(slot.path, path), text);
+  await git(slot.path, 'add', '--', path);
+  await git(slot.path, 'commit', '-m', message);
+  return git(slot.path, 'rev-parse', 'HEAD');
+}
+
+beforeEach(async () => {
+  root = await realpath(await mkdtemp(join(tmpdir(), 'postbox-worktree-')));
+  remote = join(root, 'original');
+  postboxHome = join(root, '.postbox');
+  await mkdir(remote);
+  await git(remote, 'init', '-b', 'main');
+  await writeFile(join(remote, 'tracked file.txt'), 'original\n');
+  await git(remote, 'add', '.');
+  await git(remote, 'commit', '-m', 'Initial tree');
+  baseSha = await git(remote, 'rev-parse', 'HEAD');
+  pool = new WorktreeSlotPool({ postboxHome, maxSlots: 2 });
+}, 15_000);
+
+afterEach(async () => {
+  await rm(root, { recursive: true, force: true });
+});
+
+describe('033: an isolated worktree pool', () => {
+  it('hands the reviewer the exact worker SHA and starts the next wave from the shipped tip', async () => {
+    const state = await openRun();
+    expect(state).toMatchObject({
+      baseSha,
+      integrationSha: baseSha,
+      integrationBranch: 'postbox/run-run-1',
+    });
+    const slot = await pool.claimWork(assignment('first'));
+    expect(slot.path).toContain(join(postboxHome, 'worktrees', 'org', 'project'));
+    expect(await git(slot.path, 'branch', '--show-current')).toBe('postbox/run-1/first/a0');
+    const head = await commit(slot, 'new.txt', 'first wave\n');
+    expect(await pool.completeWork(slot)).toMatchObject({ baseSha, reviewedSha: head });
+
+    const review = await pool.claimReview(assignment('first'));
+    expect(await git(review.path, 'branch', '--show-current')).toBe('');
+    expect(await git(review.path, 'rev-parse', 'HEAD')).toBe(head);
+    expect(
+      await git(review.path, 'diff', '--name-only', `${review.baseSha}...${review.reviewedSha}`),
+    ).toBe('new.txt');
+    await expect(pool.completeReview(review, 'SHIP')).resolves.toMatchObject({
+      record: { reviewedSha: head, integratedSha: head },
+      integration: { kind: 'integrated', integrationSha: head },
+    });
+    const next = await pool.claimWork(assignment('second'));
+    expect(next.baseSha).toBe(head);
+    expect(await readFile(join(next.path, 'new.txt'), 'utf8')).toBe('first wave\n');
+    expect(await git(remote, 'rev-parse', 'HEAD')).toBe(baseSha);
+    expect(await git(remote, 'status', '--porcelain')).toBe('');
+    await pool.release(next);
+  }, 20_000);
+
+  it('rejects dirty, empty and unchanged rework without advancing review state', async () => {
+    await openRun();
+    const first = await pool.claimWork(assignment('task'));
+    await expect(pool.completeWork(first)).rejects.toHaveProperty('code', 'NO_COMMITS_PRODUCED');
+    await writeFile(join(first.path, 'untracked'), 'scratch');
+    await expect(pool.completeWork(first)).rejects.toHaveProperty('code', 'DIRTY_WORKTREE');
+    await rm(join(first.path, 'untracked'));
+    const previous = await commit(first, 'tracked file.txt', 'worker change\n');
+    await pool.completeWork(first);
+    await pool.completeReview(await pool.claimReview(assignment('task')), 'NEEDS_WORK');
+
+    const sibling = await pool.claimWork(assignment('sibling'));
+    await commit(sibling, 'unrelated.txt', 'unrelated integration change\n');
+    await pool.completeWork(sibling);
+    await pool.completeReview(await pool.claimReview(assignment('sibling')), 'SHIP');
+
+    const rework = await pool.claimWork(assignment('task', 1));
+    expect(rework.baseSha).toBe(previous);
+    await expect(pool.completeWork(rework)).rejects.toHaveProperty('code', 'NO_REWORK_COMMIT');
+    await git(rework.path, 'reset', '--hard', baseSha);
+    await expect(verifyWorkerTree(rework.path, { baseSha: previous })).rejects.toHaveProperty(
+      'code',
+      'NO_COMMITS_PRODUCED',
+    );
+    await git(rework.path, 'reset', '--hard', previous);
+    const head = await commit(rework, 'tracked file.txt', 'review fix\n');
+    await expect(pool.completeWork(rework)).resolves.toMatchObject({
+      attempt: 1,
+      baseSha: previous,
+      reviewedSha: head,
+    });
+  }, 20_000);
+
+  it('reopens pinned run and attempt state from the canonical SQLite tables', async () => {
+    const dbPath = join(root, 'state.db');
+    const task = assignment(`${run.runId}:task`);
+    const first = new Database(dbPath);
+    let reviewedSha: string;
+    try {
+      first.exec(SCHEMA_SQL);
+      const store = new SqliteWorktreeStateStore(first);
+      const originalPool = new WorktreeSlotPool({ postboxHome, store });
+      await openRun(originalPool);
+      const slot = await originalPool.claimWork(task);
+      reviewedSha = await commit(slot, 'persistent.txt', 'durable revision\n');
+      await originalPool.completeWork(slot);
+    } finally {
+      first.close();
+    }
+    const second = new Database(dbPath);
+    try {
+      const store = new SqliteWorktreeStateStore(second);
+      const resumedPool = new WorktreeSlotPool({ postboxHome, store });
+      await expect(openRun(resumedPool)).resolves.toMatchObject({ baseSha });
+      const review = await resumedPool.claimReview(task);
+      expect(review.reviewedSha).toBe(reviewedSha);
+      await resumedPool.completeReview(review, 'SHIP');
+      expect(store.getRun(run)).toMatchObject({ baseSha, integrationSha: reviewedSha });
+      expect(store.getAttempt(task)).toMatchObject({
+        reviewedSha,
+        integratedSha: reviewedSha,
+      });
+    } finally {
+      second.close();
+    }
+  }, 15_000);
+
+  it('fetches a pinned review commit on a separate host and refreshes an existing run ref', async () => {
+    const reviewerPool = new WorktreeSlotPool({ postboxHome: join(root, 'reviewer-home') });
+    const state = await openRun();
+    await openRun(reviewerPool);
+    const slot = await pool.claimWork(assignment('remote-task'));
+    const reviewedSha = await commit(slot, 'remote.txt', 'from another host\n');
+    await pool.completeWork(slot);
+    await git(slot.repositoryPath, 'push', 'origin', `refs/heads/${slot.branch}`);
+
+    const review = await reviewerPool.claimReview({
+      ...assignment('remote-task'),
+      baseSha,
+      reviewedSha,
+    });
+    expect(await git(review.path, 'rev-parse', 'HEAD')).toBe(reviewedSha);
+    await reviewerPool.completeReview(review, 'SHIP');
+    await git(review.repositoryPath, 'push', 'origin', `refs/heads/${state.integrationBranch}`);
+    await expect(openRun()).resolves.toMatchObject({ baseSha, integrationSha: reviewedSha });
+    const next = await pool.claimWork(assignment('next'));
+    expect(next.baseSha).toBe(reviewedSha);
+    expect(await git(remote, 'rev-parse', 'HEAD')).toBe(baseSha);
+    await pool.release(next);
+  }, 25_000);
+
+  it.each(['untracked changes', 'moving HEAD'])(
+    'rejects a reviewer making %s and allows a clean re-review',
+    async (change) => {
+      const state = await openRun();
+      const work = await pool.claimWork(assignment('task'));
+      const head = await commit(work, 'tracked file.txt', 'worker change\n');
+      await pool.completeWork(work);
+      const review = await pool.claimReview(assignment('task'));
+      if (change === 'moving HEAD') await git(review.path, 'reset', '--hard', baseSha);
+      else await writeFile(join(review.path, 'untracked'), 'unsafe reviewer edit');
+      await expect(pool.completeReview(review, 'SHIP')).rejects.toHaveProperty(
+        'code',
+        'REVIEWER_MODIFIED_TREE',
+      );
+      expect(await git(work.repositoryPath, 'rev-parse', state.integrationBranch)).toBe(baseSha);
+      await expect(readFile(join(review.path, 'untracked'))).rejects.toHaveProperty(
+        'code',
+        'ENOENT',
+      );
+      const retry = await pool.claimReview(assignment('task'));
+      expect(await git(retry.path, 'rev-parse', 'HEAD')).toBe(head);
+      await expect(pool.completeReview(retry, 'SHIP')).resolves.toMatchObject({
+        record: { integratedSha: head },
+      });
+    },
+    20_000,
+  );
+
+  it('quarantines review metadata pointing outside its assigned worktree', async () => {
+    await openRun();
+    const worker = await pool.claimWork(assignment('task'));
+    const reviewedSha = await commit(worker, 'changed.txt', 'worker change\n');
+    await pool.completeWork(worker);
+    const review = await pool.claimReview(assignment('task'));
+    await rm(join(review.path, '.git'));
+    await symlink(join(remote, '.git'), join(review.path, '.git'));
+    await expect(pool.completeReview(review, 'SHIP')).rejects.toHaveProperty(
+      'code',
+      'REVIEWER_MODIFIED_TREE',
+    );
+    const retry = await pool.claimReview(assignment('task'));
+    expect(retry.path).not.toBe(review.path);
+    expect(await git(retry.path, 'rev-parse', 'HEAD')).toBe(reviewedSha);
+    expect(await git(remote, 'rev-parse', 'HEAD')).toBe(baseSha);
+    await pool.release(retry);
+  }, 15_000);
+
+  it('merges disjoint sibling commits and reports a conflict without advancing the run ref', async () => {
+    const state = await openRun();
+    const left = await pool.claimWork(assignment('left'));
+    const right = await pool.claimWork(assignment('right'));
+    const [leftSha, rightSha] = await Promise.all([
+      commit(left, 'left.txt', 'left\n'),
+      commit(right, 'right.txt', 'right\n'),
+    ]);
+    await Promise.all([pool.completeWork(left), pool.completeWork(right)]);
+    await pool.completeReview(await pool.claimReview(assignment('left')), 'SHIP');
+    const merged = await pool.completeReview(await pool.claimReview(assignment('right')), 'SHIP');
+    expect(merged.integration?.kind).toBe('integrated');
+    const integrationSha = merged.record.integratedSha!;
+    expect(await git(left.repositoryPath, 'show', '-s', '--format=%P', integrationSha)).toBe(
+      `${leftSha} ${rightSha}`,
+    );
+
+    const winner = await pool.claimWork(assignment('winner'));
+    const conflicting = await pool.claimWork(assignment('conflicting'));
+    expect(winner.baseSha).toBe(integrationSha);
+    const [winnerSha, conflictSha] = await Promise.all([
+      commit(winner, 'tracked file.txt', 'winning side\n'),
+      commit(conflicting, 'tracked file.txt', 'conflicting side\n'),
+    ]);
+    await Promise.all([pool.completeWork(winner), pool.completeWork(conflicting)]);
+    await pool.completeReview(await pool.claimReview(assignment('winner')), 'SHIP');
+    await expect(
+      pool.completeReview(await pool.claimReview(assignment('conflicting')), 'SHIP'),
+    ).resolves.toMatchObject({
+      record: { integratedSha: null, reviewedSha: conflictSha },
+      integration: {
+        kind: 'integration_conflict',
+        integrationSha: winnerSha,
+        paths: ['tracked file.txt'],
+      },
+    });
+    expect(await git(left.repositoryPath, 'rev-parse', state.integrationBranch)).toBe(winnerSha);
+    expect((await pool.claimWork(assignment('conflicting', 1))).baseSha).toBe(winnerSha);
+  }, 30_000);
+
+  it('preserves uncommitted work in a rescue ref before returning the bounded slot', async () => {
+    pool = new WorktreeSlotPool({ postboxHome, maxSlots: 1 });
+    await openRun();
+    const first = await pool.claimWork(assignment('interrupted'));
+    await writeFile(join(first.path, 'tracked file.txt'), 'dirty tracked\n');
+    await writeFile(join(first.path, 'abandoned.txt'), 'dirty untracked\n');
+    await expect(pool.claimWork(assignment('blocked'))).rejects.toHaveProperty(
+      'code',
+      'NO_FREE_WORKTREE_SLOT',
+    );
+    const record = await pool.release(first, { interrupted: true });
+    expect(record?.rescueRef).toBe('refs/postbox/rescue/run-1/interrupted/0');
+    expect(await git(first.repositoryPath, 'show', `${record!.rescueRef}:abandoned.txt`)).toBe(
+      'dirty untracked',
+    );
+    expect(await git(first.repositoryPath, 'show', `${record!.rescueRef}:tracked file.txt`)).toBe(
+      'dirty tracked',
+    );
+    const next = await pool.claimWork(assignment('next'));
+    expect(next.path).toBe(first.path);
+    expect(await git(next.path, 'status', '--porcelain')).toBe('');
+    await expect(pool.release(first)).rejects.toHaveProperty('code', 'STALE_WORKTREE_SLOT');
+    await pool.release(next);
+  }, 20_000);
+
+  it('recovers a dead worker from a fresh pool while protecting the same lease when its owner is alive', async () => {
+    const task = assignment('crashed');
+    const config = { ...run, repoScope: 'org/project', remoteUrl: remote, baseBranch: 'main' };
+    const child = spawn(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        '--input-type=module',
+        '-e',
+        `import { WorktreeSlotPool } from ${JSON.stringify(new URL('../src/adapters/worktree-slots.ts', import.meta.url).href)};
+         import { writeFile } from 'node:fs/promises';
+         import { join } from 'node:path';
+         const pool = new WorktreeSlotPool({ postboxHome: ${JSON.stringify(postboxHome)}, maxSlots: 1 });
+         await pool.prepareRun(${JSON.stringify(config)});
+         const slot = await pool.claimWork(${JSON.stringify(task)});
+         await writeFile(join(slot.path, 'tracked file.txt'), ${JSON.stringify('orphan edit\n')});
+         await writeFile(join(slot.path, 'orphan.txt'), ${JSON.stringify('orphan untracked\n')});
+         process.stdout.write(JSON.stringify(slot) + '\\n');
+         process.stdin.resume();`,
+      ],
+      { cwd: process.cwd(), stdio: ['pipe', 'pipe', 'inherit'], shell: false },
+    );
+    const ended = once(child, 'close');
+    const lines = createInterface({ input: child.stdout });
+    try {
+      const line = await Promise.race([
+        once(lines, 'line').then(([value]) => String(value)),
+        ended.then(() => {
+          throw new Error('Worker exited before leasing a slot');
+        }),
+      ]);
+      const interrupted = JSON.parse(line) as WorktreeSlot;
+      const replacement = new WorktreeSlotPool({ postboxHome, maxSlots: 1 });
+      await openRun(replacement);
+      await expect(replacement.recoverInterrupted(task)).rejects.toThrow(/still active/);
+      await expect(replacement.claimWork(assignment('next'))).rejects.toHaveProperty(
+        'code',
+        'NO_FREE_WORKTREE_SLOT',
+      );
+      expect(await readFile(join(interrupted.path, 'orphan.txt'), 'utf8')).toBe(
+        'orphan untracked\n',
+      );
+
+      child.kill('SIGTERM');
+      await ended;
+      const rescued = await replacement.recoverInterrupted(task);
+      expect(rescued).toMatchObject({ baseSha, rescueRef: 'refs/postbox/rescue/run-1/crashed/0' });
+      expect(
+        await git(interrupted.repositoryPath, 'show', `${rescued!.rescueRef}:orphan.txt`),
+      ).toBe('orphan untracked');
+      expect(
+        await git(interrupted.repositoryPath, 'show', `${rescued!.rescueRef}:tracked file.txt`),
+      ).toBe('orphan edit');
+      const next = await replacement.claimWork(assignment('next'));
+      expect(next.path).toBe(interrupted.path);
+      expect(await git(next.path, 'status', '--porcelain')).toBe('');
+      await expect(replacement.recoverInterrupted(task)).resolves.toBeNull();
+      await replacement.release(next);
+    } finally {
+      lines.close();
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      await ended;
+    }
+  }, 30_000);
+
+  it('rejects traversal and a symlinked slot root', async () => {
+    await openRun();
+    await expect(pool.claimWork(assignment('../escape'))).rejects.toThrow(/task ID/);
+    const outside = join(root, 'outside');
+    await mkdir(outside);
+    await mkdir(join(postboxHome, 'worktrees'), { recursive: true });
+    await symlink(outside, join(postboxHome, 'worktrees', 'org'));
+    await expect(pool.claimWork(assignment('task'))).rejects.toThrow(/directory/);
+    expect(await git(remote, 'rev-parse', 'HEAD')).toBe(baseSha);
+  }, 15_000);
+
+  it('sanitizes closure keywords across sub-task commits before selecting the reviewed SHA', async () => {
+    await openRun();
+    const work = await pool.claimWork(assignment('task'));
+    const original = await commit(work, 'first.txt', 'one\n', 'Fixes #25');
+    await commit(work, 'second.txt', 'two\n', 'Second commit\n\nCloses #26. Resolves #27.');
+    const result = await pool.completeWork(work);
+    expect(result.reviewedSha).not.toBe(original);
+    const log = await git(
+      work.repositoryPath,
+      'log',
+      '--format=%an:%B',
+      `${baseSha}..${result.reviewedSha}`,
+    );
+    expect(log).toContain('Fixture:Refs #25');
+    expect(log).toContain('Refs #26. Refs #27.');
+    expect(sanitizeSubtaskMessage('Reopen #4 and fixes docs. Closed: #4.')).toBe(
+      'Reopen #4 and fixes docs. Refs #4.',
+    );
+  }, 20_000);
+});

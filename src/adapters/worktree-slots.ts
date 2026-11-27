@@ -1,0 +1,1270 @@
+import { randomUUID } from 'node:crypto';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { link, lstat, mkdir, open, readdir, realpath, unlink } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import type { RunGitState, TaskAttemptGitRecord } from '../domain/wave1-types';
+import {
+  GitGuardError,
+  gitIsAncestor,
+  integrateReviewedCommit,
+  optionalGitRef,
+  planReviewedIntegration,
+  preserveRescueRef,
+  resolveGitCommit,
+  runGit,
+  sanitizeWorkerCommits,
+  validSha,
+  verifyReviewerTree,
+  verifyWorkerTree,
+} from './git-guards';
+import type { GitAuthentication, GitIntegrationResult } from './git-guards';
+import { probeBbThreadSettlement } from './providers/bb';
+import { findExecutable, record, sessionId } from './providers/runtime';
+import type { BbThreadDispatch } from './providers/types';
+
+interface RunIdentity {
+  tenantId: string;
+  runId: string;
+}
+
+interface RunConfiguration extends RunIdentity {
+  repoScope: string;
+  remoteUrl: string;
+  baseBranch?: string;
+  baseSha?: string;
+}
+
+interface AttemptIdentity extends RunIdentity {
+  taskId: string;
+  attempt: number;
+}
+
+interface WorkerClaim extends AttemptIdentity {
+  previousReviewedSha?: string;
+}
+
+interface ReviewClaim extends AttemptIdentity {
+  // A different host may receive the immutable coordinates from the coordinator.
+  baseSha?: string;
+  reviewedSha?: string;
+}
+
+export type WorktreeSlot = Readonly<
+  AttemptIdentity & {
+    leaseId: string;
+    path: string;
+    repositoryPath: string;
+    role: 'worker' | 'reviewer';
+    branch: string | null;
+    baseSha: string;
+    reviewedSha: string | null;
+  }
+>;
+
+export interface WorktreeStateStore {
+  getRun(identity: RunIdentity): RunGitState | undefined;
+  saveRun(state: RunGitState): void;
+  getAttempt(identity: AttemptIdentity): TaskAttemptGitRecord | undefined;
+  saveAttempt(record: TaskAttemptGitRecord): void;
+}
+
+const runKey = ({ tenantId, runId }: RunIdentity) => JSON.stringify([tenantId, runId]);
+const attemptKey = ({ tenantId, runId, taskId, attempt }: AttemptIdentity) =>
+  JSON.stringify([tenantId, runId, taskId, attempt]);
+
+export class MemoryWorktreeStateStore implements WorktreeStateStore {
+  private readonly runs = new Map<string, RunGitState>();
+  private readonly attempts = new Map<string, TaskAttemptGitRecord>();
+
+  getRun(identity: RunIdentity) {
+    const state = this.runs.get(runKey(identity));
+    return state && { ...state };
+  }
+  saveRun(state: RunGitState) {
+    this.runs.set(runKey({ tenantId: state.tenantId, runId: state.crewRunId }), { ...state });
+  }
+  getAttempt(identity: AttemptIdentity) {
+    const record = this.attempts.get(attemptKey(identity));
+    return record && { ...record };
+  }
+  saveAttempt(record: TaskAttemptGitRecord) {
+    this.attempts.set(attemptKey({ ...record, runId: record.crewRunId }), { ...record });
+  }
+}
+
+type StoredGitState = {
+  runs: Record<string, RunGitState>;
+  attempts: Record<string, TaskAttemptGitRecord>;
+};
+
+export class FileWorktreeStateStore implements WorktreeStateStore {
+  private readonly path: string;
+
+  constructor(private readonly home: string) {
+    this.path = join(home, 'git-state.json');
+  }
+
+  private read(): StoredGitState {
+    if (realpathSync(this.home) !== this.home)
+      throw new Error('Postbox Git state requires a canonical home');
+    let fd: number;
+    try {
+      if (!lstatSync(this.path).isFile() || realpathSync(this.path) !== this.path)
+        throw new Error('Unsafe Postbox Git state file');
+      fd = openSync(
+        this.path,
+        constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | constants.O_NONBLOCK,
+      );
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { runs: {}, attempts: {} };
+      throw error;
+    }
+    try {
+      const stat = fstatSync(fd);
+      if (
+        !stat.isFile() ||
+        (stat.mode & 0o077) !== 0 ||
+        (process.getuid && stat.uid !== process.getuid())
+      )
+        throw new Error('Postbox Git state must be an owner-private file');
+      const state = JSON.parse(readFileSync(fd, 'utf8')) as StoredGitState;
+      if (!record(state?.runs) || !record(state?.attempts))
+        throw new Error('Invalid Postbox Git state');
+      return state;
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  getRun(identity: RunIdentity) {
+    return this.read().runs[runKey(identity)];
+  }
+
+  saveRun(state: RunGitState) {
+    const data = this.read();
+    const key = runKey({ tenantId: state.tenantId, runId: state.crewRunId });
+    const existing = data.runs[key];
+    if (
+      existing &&
+      (existing.baseBranch !== state.baseBranch || existing.baseSha !== state.baseSha)
+    )
+      throw new Error('Run base is already pinned');
+    data.runs[key] = state;
+    replacePrivateFile(this.path, JSON.stringify(data));
+  }
+
+  getAttempt(identity: AttemptIdentity) {
+    return this.read().attempts[attemptKey(identity)];
+  }
+
+  saveAttempt(state: TaskAttemptGitRecord) {
+    const data = this.read();
+    data.attempts[attemptKey({ ...state, runId: state.crewRunId })] = state;
+    replacePrivateFile(this.path, JSON.stringify(data));
+  }
+}
+
+interface GitStateDatabase {
+  prepare(sql: string): { get(...params: unknown[]): unknown; run(...params: unknown[]): unknown };
+}
+
+// The coordinator may supply SQLite, without adding a native import to the client.
+export class SqliteWorktreeStateStore implements WorktreeStateStore {
+  constructor(private readonly database: GitStateDatabase) {}
+
+  getRun({ tenantId, runId }: RunIdentity) {
+    return this.database
+      .prepare(
+        `
+      SELECT tenant_id AS tenantId, crew_run_id AS crewRunId,
+        base_branch AS baseBranch, base_sha AS baseSha, integration_branch AS integrationBranch,
+        integration_sha AS integrationSha, updated_at AS updatedAt
+      FROM run_git_state WHERE tenant_id = ? AND crew_run_id = ?
+    `,
+      )
+      .get(tenantId, runId) as RunGitState | undefined;
+  }
+  saveRun(state: RunGitState) {
+    this.database
+      .prepare(
+        `
+      INSERT INTO run_git_state (tenant_id, crew_run_id, base_branch, base_sha,
+        integration_branch, integration_sha, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (tenant_id, crew_run_id) DO UPDATE SET
+        integration_sha = excluded.integration_sha, updated_at = excluded.updated_at
+    `,
+      )
+      .run(
+        state.tenantId,
+        state.crewRunId,
+        state.baseBranch,
+        state.baseSha,
+        state.integrationBranch,
+        state.integrationSha,
+        state.updatedAt,
+      );
+  }
+  getAttempt({ tenantId, runId, taskId, attempt }: AttemptIdentity) {
+    return this.database
+      .prepare(
+        `
+      SELECT tenant_id AS tenantId, crew_run_id AS crewRunId, task_id AS taskId, attempt,
+        base_sha AS baseSha, reviewed_sha AS reviewedSha, integrated_sha AS integratedSha,
+        rescue_ref AS rescueRef, updated_at AS updatedAt
+      FROM task_attempt_git WHERE tenant_id = ? AND crew_run_id = ? AND task_id = ? AND attempt = ?
+    `,
+      )
+      .get(tenantId, runId, taskId, attempt) as TaskAttemptGitRecord | undefined;
+  }
+  saveAttempt(record: TaskAttemptGitRecord) {
+    this.database
+      .prepare(
+        `
+      INSERT INTO task_attempt_git (tenant_id, crew_run_id, task_id, attempt,
+        base_sha, reviewed_sha, integrated_sha, rescue_ref, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (tenant_id, crew_run_id, task_id, attempt) DO UPDATE SET
+        base_sha = excluded.base_sha, reviewed_sha = excluded.reviewed_sha,
+        integrated_sha = excluded.integrated_sha, rescue_ref = excluded.rescue_ref, updated_at = excluded.updated_at
+    `,
+      )
+      .run(
+        record.tenantId,
+        record.crewRunId,
+        record.taskId,
+        record.attempt,
+        record.baseSha,
+        record.reviewedSha,
+        record.integratedSha,
+        record.rescueRef,
+        record.updatedAt,
+      );
+  }
+}
+
+interface BoundRun {
+  scope: [owner: string, repository: string];
+  repositoryPath: string;
+  remoteUrl: string;
+}
+
+interface OccupiedSlot {
+  slot: WorktreeSlot;
+  leasePath: string;
+  gitDir: string;
+  previousReviewedSha: string | null;
+}
+
+type SlotLease = AttemptIdentity &
+  Pick<WorktreeSlot, 'leaseId' | 'role' | 'baseSha' | 'reviewedSha'> & {
+    ownerPid: number;
+    providerPid?: 'starting' | number;
+    bbDispatch?: BbThreadDispatch;
+  };
+
+function segment(value: string, field: string): string {
+  if (
+    !/^[a-z0-9][a-z0-9._-]{0,127}$/i.test(value) ||
+    value.includes('..') ||
+    value.endsWith('.') ||
+    value.endsWith('.lock')
+  )
+    throw new Error(`Invalid ${field}`);
+  return value;
+}
+
+function scopeParts(scope: string): BoundRun['scope'] {
+  const [owner, repository, extra] = scope.split('/');
+  if (!owner || !repository || extra !== undefined)
+    throw new Error('Expected org/repository scope');
+  return [segment(owner, 'repository owner'), segment(repository, 'repository name')];
+}
+
+function taskRefSegment(taskId: string): string {
+  if (!taskId.includes(':')) return segment(taskId, 'task ID');
+  segment(taskId.replaceAll(':', '_'), 'task ID');
+  // Namespaced task IDs contain colons, which Git disallows in refs. The
+  // prefix separates encoded IDs from all permitted literal task names.
+  return `%${Buffer.from(taskId).toString('base64url')}`;
+}
+
+function taskBranch({ runId, taskId, attempt }: AttemptIdentity): string {
+  if (!Number.isSafeInteger(attempt) || attempt < 0) throw new Error('Invalid task attempt');
+  return `postbox/${segment(runId, 'run ID')}/${taskRefSegment(taskId)}/a${attempt}`;
+}
+
+export function validateWorktreeRemote(value: string): string {
+  if (isAbsolute(value)) return value;
+  const url = new URL(value);
+  if (
+    (url.protocol !== 'https:' && url.protocol !== 'ssh:') ||
+    (url.username && (url.protocol !== 'ssh:' || url.username !== 'git')) ||
+    url.password ||
+    url.search ||
+    url.hash
+  )
+    throw new Error('Repository remote must use HTTPS or SSH without embedded credentials');
+  return value;
+}
+
+function now() {
+  return new Date().toISOString();
+}
+
+async function entry(path: string) {
+  try {
+    return await lstat(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+
+async function ensureDirectory(path: string) {
+  const stat = await entry(path);
+  if (stat) {
+    if (!stat.isDirectory() || (await realpath(path)) !== path)
+      throw new Error('Postbox requires a canonical directory without symlinks');
+    return;
+  }
+  await ensureDirectory(dirname(path));
+  try {
+    await mkdir(path, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+  }
+  if (!(await lstat(path)).isDirectory() || (await realpath(path)) !== path)
+    throw new Error('Postbox requires a canonical directory without symlinks');
+}
+
+async function readMetadata(path: string) {
+  if (!(await lstat(path)).isFile()) throw new Error('Unsafe Postbox worktree metadata file');
+  const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const status = await file.stat();
+    if (!status.isFile() || status.size > 4096)
+      throw new Error('Unsafe Postbox worktree metadata file');
+    return (await file.readFile('utf8')).trim();
+  } finally {
+    await file.close();
+  }
+}
+
+function validPid(pid: unknown): pid is number {
+  return typeof pid === 'number' && Number.isInteger(pid) && pid > 0 && pid <= 0x7fffffff;
+}
+
+function processExists(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === 'ESRCH') return false;
+    if (code === 'EPERM') return true;
+    throw error;
+  }
+}
+
+function providerProcessActive({ providerPid }: SlotLease): boolean {
+  if (providerPid === undefined) return false;
+  if (providerPid === 'starting') return true;
+  // Detached POSIX providers lead their own group. Keep checking the group
+  // after its leader exits, as descendants may still be using the worktree.
+  return (
+    (process.platform !== 'win32' && processExists(-providerPid)) || processExists(providerPid)
+  );
+}
+
+function bbDispatchActive({ bbDispatch }: SlotLease): boolean {
+  return bbDispatch !== undefined && bbDispatch.state !== 'settled';
+}
+
+function validBbDispatch(value: unknown): value is BbThreadDispatch {
+  const dispatch = record(value);
+  if (
+    typeof dispatch?.executable !== 'string' ||
+    !isAbsolute(dispatch.executable) ||
+    dispatch.executable.includes('\0')
+  )
+    return false;
+  if (dispatch.state === 'dispatching' && dispatch.threadId === undefined) return true;
+  return (
+    (dispatch.state === 'dispatching' ||
+      dispatch.state === 'spawned' ||
+      dispatch.state === 'settled') &&
+    sessionId(dispatch.threadId) !== null
+  );
+}
+
+function assertInactiveLease(lease: SlotLease) {
+  if (
+    processExists(lease.ownerPid) ||
+    providerProcessActive(lease) ||
+    lease.bbDispatch?.state === 'dispatching'
+  )
+    throw new GitGuardError(
+      'STALE_WORKTREE_SLOT',
+      'Worktree lease owner or provider is still active or unverified',
+    );
+}
+
+function readSlotLease(leasePath: string): SlotLease | undefined {
+  let fd: number;
+  try {
+    if (!lstatSync(leasePath).isFile()) throw new Error('Unsafe Postbox worktree metadata file');
+    fd = openSync(
+      leasePath,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  let content: string;
+  try {
+    const status = fstatSync(fd);
+    if (!status.isFile() || status.size > 4096)
+      throw new Error('Unsafe Postbox worktree metadata file');
+    content = readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+  let lease: Partial<SlotLease> | null;
+  try {
+    lease = JSON.parse(content) as Partial<SlotLease> | null;
+  } catch {
+    return;
+  }
+  if (
+    !lease ||
+    typeof lease.leaseId !== 'string' ||
+    !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(lease.leaseId) ||
+    !validPid(lease.ownerPid) ||
+    (lease.providerPid !== undefined &&
+      lease.providerPid !== 'starting' &&
+      !validPid(lease.providerPid)) ||
+    (lease.bbDispatch !== undefined && !validBbDispatch(lease.bbDispatch)) ||
+    typeof lease.tenantId !== 'string' ||
+    typeof lease.runId !== 'string' ||
+    typeof lease.taskId !== 'string' ||
+    !Number.isSafeInteger(lease.attempt) ||
+    typeof lease.baseSha !== 'string' ||
+    !validSha(lease.baseSha) ||
+    (lease.role === 'worker'
+      ? lease.reviewedSha !== null
+      : lease.role !== 'reviewer' ||
+        typeof lease.reviewedSha !== 'string' ||
+        !validSha(lease.reviewedSha))
+  )
+    return;
+  return lease as SlotLease;
+}
+
+function serializeSlotLease(lease: SlotLease): string {
+  const body = JSON.stringify(lease);
+  if (Buffer.byteLength(body) > 4096)
+    throw new Error('Worktree slot lease exceeds the metadata limit');
+  return body;
+}
+
+function replacePrivateFile(path: string, body: string): void {
+  const pending = `${path}.${randomUUID()}.pending`;
+  writeFileSync(pending, body, { flag: 'wx', mode: 0o600 });
+  try {
+    renameSync(pending, path);
+  } catch (error) {
+    unlinkSync(pending);
+    throw error;
+  }
+}
+
+function replaceSlotLease(leasePath: string, lease: SlotLease): void {
+  replacePrivateFile(leasePath, serializeSlotLease(lease));
+}
+
+async function publishSlotLease(leasePath: string, lease: SlotLease): Promise<boolean> {
+  const body = serializeSlotLease(lease);
+  const pending = `${leasePath}.${lease.leaseId}.pending`;
+  const file = await open(pending, 'wx', 0o600);
+  try {
+    try {
+      await file.writeFile(body);
+    } finally {
+      await file.close();
+    }
+    // Publish complete metadata without replacing a competing allocation.
+    await link(pending, leasePath);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    throw error;
+  } finally {
+    await unlink(pending);
+  }
+}
+
+async function lockSlotRecovery(repositoryPath: string, leaseId: string) {
+  const ref = `refs/postbox/worktree-recovery/${leaseId}`;
+  const readRecovery = async () =>
+    (
+      await runGit(repositoryPath, ['rev-parse', '--verify', '--quiet', '--end-of-options', ref], {
+        allow: [1],
+      })
+    ).stdout.trim();
+  const previous = await readRecovery();
+  if (previous) {
+    const { stdout } = await runGit(repositoryPath, ['cat-file', 'blob', previous]);
+    const previousPid = Number(stdout.split('\n', 1)[0]);
+    if (!validPid(previousPid) || processExists(previousPid))
+      throw new GitGuardError('STALE_WORKTREE_SLOT', 'Worktree recovery is already active');
+  }
+  const recovery = (
+    await runGit(repositoryPath, ['hash-object', '-w', '--stdin'], {
+      input: `${process.pid}\n${randomUUID()}\n`,
+    })
+  ).stdout.trim();
+  // The old object ID fences concurrent recovery processes, including retries
+  // after a previous recovery process died partway through cleanup.
+  try {
+    await runGit(repositoryPath, [
+      'update-ref',
+      ref,
+      recovery,
+      previous || '0'.repeat(recovery.length),
+    ]);
+  } catch (error) {
+    if ((await readRecovery()) !== previous)
+      throw new GitGuardError(
+        'STALE_WORKTREE_SLOT',
+        'A competing worktree recovery changed the lease',
+      );
+    throw error;
+  }
+  return async () => {
+    await runGit(repositoryPath, ['update-ref', '-d', ref, recovery]);
+  };
+}
+
+async function worktreeGitDir(path: string, repositoryPath: string) {
+  if (!(await lstat(path)).isDirectory() || (await realpath(path)) !== path)
+    throw new Error('Unsafe Postbox worktree directory');
+  const pointer = await readMetadata(join(path, '.git'));
+  const gitDir = pointer.startsWith('gitdir: ') ? pointer.slice(8) : '';
+  if (
+    dirname(gitDir) !== join(repositoryPath, 'worktrees') ||
+    !(await lstat(gitDir)).isDirectory() ||
+    (await realpath(gitDir)) !== gitDir ||
+    (await readMetadata(join(gitDir, 'commondir'))) !== '../..' ||
+    (await readMetadata(join(gitDir, 'gitdir'))) !== join(path, '.git')
+  ) {
+    throw new Error('Worktree Git metadata escaped the Postbox repository cache');
+  }
+  return gitDir;
+}
+
+async function publishReviewedCommit(
+  repositoryPath: string,
+  branch: string,
+  reviewedSha: string,
+  authorize: () => Promise<void>,
+  authentication?: GitAuthentication,
+): Promise<GitIntegrationResult> {
+  const ref = `refs/heads/${branch}`;
+  const tracking = `refs/remotes/origin/${branch}`;
+  let base = await resolveGitCommit(repositoryPath, ref);
+  for (let retry = 0; ; retry++) {
+    const integration = await planReviewedIntegration(repositoryPath, base, reviewedSha);
+    if (integration.kind !== 'integrated') return integration;
+    const tip = integration.integrationSha;
+    await authorize();
+    try {
+      await runGit(repositoryPath, ['push', '--porcelain', 'origin', `${tip}:${ref}`], {
+        authentication,
+      });
+      await runGit(repositoryPath, ['update-ref', ref, tip, base]);
+      return integration;
+    } catch (error) {
+      let current: string;
+      try {
+        await runGit(
+          repositoryPath,
+          ['fetch', '--no-tags', '--no-recurse-submodules', 'origin', `+${ref}:${tracking}`],
+          { authentication },
+        );
+        current = await resolveGitCommit(repositoryPath, tracking);
+      } catch {
+        throw error;
+      }
+      if (await gitIsAncestor(repositoryPath, tip, current)) {
+        await runGit(repositoryPath, ['update-ref', ref, current, base]);
+        return { kind: 'integrated', integrationSha: current };
+      }
+      if (current === base || !(await gitIsAncestor(repositoryPath, base, current))) {
+        throw error;
+      }
+      // Keep the run branch at the confirmed remote tip and recompute the
+      // unpublished merge against it.
+      await runGit(repositoryPath, ['update-ref', ref, current, base]);
+      if (retry >= 2) throw error;
+      base = current;
+    }
+  }
+}
+
+export class WorktreeSlotPool {
+  private readonly home: string;
+  private readonly maxSlots: number;
+  private readonly store: WorktreeStateStore;
+  private readonly detectBbExecutable: () => Promise<string | null>;
+  private readonly authentication?: GitAuthentication;
+  private readonly runs = new Map<string, BoundRun>();
+  private readonly slots = new Map<string, OccupiedSlot>();
+  private queue: Promise<unknown> = Promise.resolve();
+
+  constructor(
+    options: {
+      postboxHome?: string;
+      maxSlots?: number;
+      store?: WorktreeStateStore;
+      detectBbExecutable?: () => Promise<string | null>;
+      authentication?: GitAuthentication;
+    } = {},
+  ) {
+    this.home = resolve(options.postboxHome ?? join(homedir(), '.postbox'));
+    this.maxSlots = options.maxSlots ?? 4;
+    if (dirname(this.home) === this.home)
+      throw new Error('Postbox root must be a dedicated directory');
+    if (!Number.isSafeInteger(this.maxSlots) || this.maxSlots < 1)
+      throw new Error('Worktree pool requires at least one slot');
+    this.store = options.store ?? new FileWorktreeStateStore(this.home);
+    this.detectBbExecutable = options.detectBbExecutable ?? (() => findExecutable('bb'));
+    this.authentication = options.authentication;
+  }
+
+  private serial<T>(action: () => Promise<T>): Promise<T> {
+    const result = this.queue.then(action);
+    this.queue = result.catch(() => undefined);
+    return result;
+  }
+
+  private async fetchRunRepository(input: RunConfiguration): Promise<BoundRun> {
+    const scope = scopeParts(input.repoScope);
+    segment(input.runId, 'run ID');
+    const remoteUrl = validateWorktreeRemote(input.remoteUrl);
+    if (this.authentication && this.authentication.remoteUrl !== remoteUrl)
+      throw new Error('Git credential belongs to another remote');
+    const repositoryPath = join(this.home, 'repos', ...scope);
+    const prior = this.runs.get(runKey(input));
+    if (prior && (prior.repositoryPath !== repositoryPath || prior.remoteUrl !== remoteUrl))
+      throw new Error('Run is already bound to another repository');
+    await ensureDirectory(dirname(repositoryPath));
+    if (!(await entry(repositoryPath))) {
+      await runGit(
+        dirname(repositoryPath),
+        ['clone', '--bare', '--no-local', '--no-tags', '--', remoteUrl, repositoryPath],
+        { timeoutMs: 120_000, authentication: this.authentication },
+      );
+    }
+    await ensureDirectory(repositoryPath);
+    if (
+      !(await lstat(join(repositoryPath, 'config'))).isFile() ||
+      (await runGit(repositoryPath, ['rev-parse', '--is-bare-repository'])).stdout.trim() !==
+        'true' ||
+      (await runGit(repositoryPath, ['remote', 'get-url', 'origin'])).stdout.trim() !== remoteUrl
+    )
+      throw new Error('Repository cache does not match the assigned bare repository');
+    await runGit(
+      repositoryPath,
+      [
+        'fetch',
+        '--no-tags',
+        '--no-recurse-submodules',
+        'origin',
+        '+refs/heads/*:refs/remotes/origin/*',
+      ],
+      { timeoutMs: 120_000, authentication: this.authentication },
+    );
+    return { scope, repositoryPath, remoteUrl };
+  }
+
+  private async runBaseBranch(input: RunConfiguration, repo: BoundRun, saved?: RunGitState) {
+    const { repositoryPath } = repo;
+    const baseBranch =
+      input.baseBranch?.replace(/^refs\/heads\//, '') ??
+      saved?.baseBranch ??
+      (await runGit(repositoryPath, ['symbolic-ref', '--short', 'HEAD'])).stdout.trim();
+    await runGit(repositoryPath, ['check-ref-format', `refs/heads/${baseBranch}`]);
+    if (saved && saved.baseBranch !== baseBranch)
+      throw new Error('Run base branch is already pinned');
+    return baseBranch;
+  }
+
+  resolveRemoteBase(input: RunConfiguration): Promise<{ baseBranch: string; baseSha: string }> {
+    return this.serial(async () => {
+      const repo = await this.fetchRunRepository(input);
+      const saved = this.store.getRun(input);
+      const baseBranch = await this.runBaseBranch(input, repo, saved);
+      const baseSha =
+        saved?.baseSha ??
+        (await resolveGitCommit(repo.repositoryPath, `refs/remotes/origin/${baseBranch}`));
+      return { baseBranch, baseSha };
+    });
+  }
+
+  prepareRun(input: RunConfiguration): Promise<RunGitState> {
+    return this.serial(async () => {
+      const repo = await this.fetchRunRepository(input);
+      const { repositoryPath } = repo;
+      const runId = input.runId;
+      const saved = this.store.getRun(input);
+      const baseBranch = await this.runBaseBranch(input, repo, saved);
+      if (input.baseSha !== undefined && !validSha(input.baseSha))
+        throw new Error('Invalid run base SHA');
+      if (saved && input.baseSha && saved.baseSha !== input.baseSha)
+        throw new Error('Run base SHA is already pinned');
+      const baseSha =
+        saved?.baseSha ??
+        input.baseSha ??
+        (await resolveGitCommit(repositoryPath, `refs/remotes/origin/${baseBranch}`));
+      const integrationBranch = `postbox/run-${runId}`;
+      const ref = `refs/heads/${integrationBranch}`;
+      const localTip = await optionalGitRef(repositoryPath, ref);
+      const remoteTip = await optionalGitRef(
+        repositoryPath,
+        `refs/remotes/origin/${integrationBranch}`,
+      );
+      let integrationSha = localTip ?? remoteTip ?? baseSha;
+      if (localTip && remoteTip && localTip !== remoteTip) {
+        if (await gitIsAncestor(repositoryPath, localTip, remoteTip)) integrationSha = remoteTip;
+        else if (!(await gitIsAncestor(repositoryPath, remoteTip, localTip)))
+          throw new Error('Local and remote run integration refs have diverged');
+      }
+      if (!(await gitIsAncestor(repositoryPath, baseSha, integrationSha)))
+        throw new Error('Integration ref is outside the run base history');
+      if (localTip !== integrationSha) {
+        await runGit(repositoryPath, [
+          'update-ref',
+          ref,
+          integrationSha,
+          localTip ?? '0'.repeat(baseSha.length),
+        ]);
+      }
+      const state = {
+        ...saved,
+        crewRunId: runId,
+        tenantId: input.tenantId,
+        baseBranch,
+        baseSha,
+        integrationBranch,
+        integrationSha,
+        updatedAt: now(),
+      };
+      this.store.saveRun(state);
+      this.runs.set(runKey(input), repo);
+      return state;
+    });
+  }
+
+  private requireRun(input: RunIdentity) {
+    const repo = this.runs.get(runKey(input));
+    const state = this.store.getRun(input);
+    if (!repo || !state) throw new Error('Prepare the run before claiming a worktree');
+    return { repo, state };
+  }
+
+  private async allocate(
+    slot: Omit<WorktreeSlot, 'leaseId' | 'path'>,
+    repo: BoundRun,
+    previousReviewedSha: string | null,
+  ) {
+    const root = join(this.home, 'worktrees', ...repo.scope);
+    await ensureDirectory(root);
+    for (let index = 1; index <= this.maxSlots; index++) {
+      const path = join(root, `slot-${index}`);
+      const leasePath = join(root, `.slot-${index}.lease`);
+      const leaseId = randomUUID();
+      const { tenantId, runId, taskId, attempt, role, baseSha, reviewedSha } = slot;
+      const lease = {
+        leaseId,
+        ownerPid: process.pid,
+        tenantId,
+        runId,
+        taskId,
+        attempt,
+        role,
+        baseSha,
+        reviewedSha,
+      };
+      if (!(await publishSlotLease(leasePath, lease))) {
+        const previous = readSlotLease(leasePath);
+        if (previous) {
+          if (previous.tenantId !== tenantId) continue;
+          try {
+            // The repository pool is shared by all of this scope's runs. Use
+            // the stranded lease's coordinates when saving its rescue ref.
+            await this.recoverSlot(repo, path, leasePath, previous);
+          } catch (error) {
+            if (error instanceof GitGuardError && error.code === 'STALE_WORKTREE_SLOT') continue;
+            throw error;
+          }
+        }
+        if (!(await publishSlotLease(leasePath, lease))) continue;
+      }
+      if (await entry(path)) {
+        await unlink(leasePath);
+        continue;
+      }
+      try {
+        await runGit(repo.repositoryPath, [
+          'worktree',
+          'add',
+          ...(slot.branch ? ['-B', slot.branch] : ['--detach']),
+          '--',
+          path,
+          slot.reviewedSha ?? slot.baseSha,
+        ]);
+        const gitDir = await worktreeGitDir(path, repo.repositoryPath);
+        const occupied = {
+          slot: { ...slot, path, leaseId },
+          leasePath,
+          gitDir,
+          previousReviewedSha,
+        };
+        this.slots.set(leaseId, occupied);
+        return { ...occupied.slot };
+      } catch (error) {
+        if (!(await entry(path))) await unlink(leasePath);
+        throw error;
+      }
+    }
+    throw new GitGuardError(
+      'NO_FREE_WORKTREE_SLOT',
+      'All worktree slots for this repository are occupied',
+    );
+  }
+
+  claimWork(input: WorkerClaim): Promise<WorktreeSlot> {
+    return this.serial(async () => {
+      const branch = taskBranch(input);
+      const { repo, state } = this.requireRun(input);
+      const existing = this.store.getAttempt(input);
+      if (existing?.reviewedSha) throw new Error('Task attempt already has a reviewed SHA');
+      const previous =
+        input.attempt > 0
+          ? (input.previousReviewedSha ??
+            this.store.getAttempt({ ...input, attempt: input.attempt - 1 })?.reviewedSha ??
+            null)
+          : null;
+      const treeTip = await resolveGitCommit(
+        repo.repositoryPath,
+        `refs/heads/${state.integrationBranch}`,
+      );
+      if (previous && !validSha(previous)) throw new Error('Invalid previously reviewed SHA');
+      if (previous && !(await optionalGitRef(repo.repositoryPath, previous))) {
+        const previousBranch = taskBranch({ ...input, attempt: input.attempt - 1 });
+        await runGit(
+          repo.repositoryPath,
+          [
+            'fetch',
+            '--no-tags',
+            '--no-recurse-submodules',
+            'origin',
+            `refs/heads/${previousBranch}`,
+          ],
+          { timeoutMs: 120_000, authentication: this.authentication },
+        );
+        if (!(await optionalGitRef(repo.repositoryPath, previous)))
+          throw new Error('Previously reviewed commit is unavailable');
+      }
+      const reusable =
+        previous &&
+        (
+          await runGit(
+            repo.repositoryPath,
+            ['merge-tree', '--write-tree', '--quiet', treeTip, previous],
+            { allow: [1] },
+          )
+        ).code === 0;
+      const baseSha = reusable ? previous : treeTip;
+      const slot = await this.allocate(
+        {
+          ...input,
+          branch,
+          baseSha,
+          reviewedSha: null,
+          role: 'worker',
+          repositoryPath: repo.repositoryPath,
+        },
+        repo,
+        previous,
+      );
+      this.store.saveAttempt({
+        crewRunId: input.runId,
+        tenantId: input.tenantId,
+        taskId: input.taskId,
+        attempt: input.attempt,
+        baseSha,
+        reviewedSha: null,
+        integratedSha: null,
+        rescueRef: this.store.getAttempt(input)?.rescueRef ?? null,
+        updatedAt: now(),
+      });
+      return slot;
+    });
+  }
+
+  claimReview(input: ReviewClaim): Promise<WorktreeSlot> {
+    return this.serial(async () => {
+      const branch = taskBranch(input);
+      const { repo } = this.requireRun(input);
+      const existing = this.store.getAttempt(input);
+      const baseSha = existing?.baseSha ?? input.baseSha;
+      const reviewedSha = existing?.reviewedSha ?? input.reviewedSha;
+      if (
+        !baseSha ||
+        !reviewedSha ||
+        !validSha(baseSha) ||
+        !validSha(reviewedSha) ||
+        (input.baseSha && input.baseSha !== baseSha) ||
+        (input.reviewedSha && input.reviewedSha !== reviewedSha)
+      )
+        throw new Error('Review requires matching pinned commit coordinates');
+      if (!(await optionalGitRef(repo.repositoryPath, reviewedSha))) {
+        await runGit(
+          repo.repositoryPath,
+          ['fetch', '--no-tags', '--no-recurse-submodules', 'origin', `refs/heads/${branch}`],
+          { timeoutMs: 120_000, authentication: this.authentication },
+        );
+      }
+      if (
+        baseSha === reviewedSha ||
+        !(await gitIsAncestor(repo.repositoryPath, baseSha, reviewedSha))
+      )
+        throw new Error('Reviewed commit does not advance the task attempt base');
+      if (!existing?.reviewedSha)
+        this.store.saveAttempt({
+          crewRunId: input.runId,
+          tenantId: input.tenantId,
+          taskId: input.taskId,
+          attempt: input.attempt,
+          baseSha,
+          reviewedSha,
+          integratedSha: null,
+          rescueRef: existing?.rescueRef ?? null,
+          updatedAt: now(),
+        });
+      return this.allocate(
+        {
+          ...input,
+          branch: null,
+          baseSha,
+          reviewedSha,
+          role: 'reviewer',
+          repositoryPath: repo.repositoryPath,
+        },
+        repo,
+        null,
+      );
+    });
+  }
+
+  private slotLease(slot: WorktreeSlot, role?: WorktreeSlot['role']) {
+    const occupied = this.slots.get(slot.leaseId);
+    if (!occupied || occupied.slot.path !== slot.path || (role && occupied.slot.role !== role))
+      throw new GitGuardError('STALE_WORKTREE_SLOT', 'The worktree slot lease is no longer held');
+    const lease = readSlotLease(occupied.leasePath);
+    if (lease?.leaseId !== slot.leaseId || lease.ownerPid !== process.pid)
+      throw new GitGuardError('STALE_WORKTREE_SLOT', 'The worktree slot lease is no longer held');
+    return { occupied, lease };
+  }
+
+  recordProviderProcess(slot: WorktreeSlot, pid: SlotLease['providerPid']): void {
+    const {
+      occupied: { leasePath },
+      lease,
+    } = this.slotLease(slot);
+    if (
+      pid === 'starting'
+        ? providerProcessActive(lease) || bbDispatchActive(lease)
+        : lease.providerPid !== 'starting'
+    )
+      throw new GitGuardError(
+        'STALE_WORKTREE_SLOT',
+        'Unsafe provider launch for this worktree lease',
+      );
+    if (typeof pid === 'number' && !validPid(pid)) throw new Error('Invalid provider PID');
+
+    // Publish the launch marker before spawn. A supervisor killed between
+    // spawn and PID publication leaves a quarantined lease with no stop proof.
+    replaceSlotLease(leasePath, { ...lease, providerPid: pid });
+  }
+
+  recordBbDispatch(slot: WorktreeSlot, dispatch: BbThreadDispatch): void {
+    const {
+      occupied: { leasePath },
+      lease,
+    } = this.slotLease(slot);
+    if (!validBbDispatch(dispatch)) throw new Error('Invalid BB thread dispatch');
+    const previous = lease.bbDispatch;
+    const allowed =
+      dispatch.state === 'dispatching'
+        ? !bbDispatchActive(lease) && !providerProcessActive(lease)
+        : previous?.executable === dispatch.executable &&
+          (dispatch.state === 'spawned'
+            ? previous.state === 'dispatching' &&
+              (previous.threadId === undefined || previous.threadId === dispatch.threadId)
+            : previous.state === 'spawned' && previous.threadId === dispatch.threadId);
+    if (!allowed)
+      throw new GitGuardError('STALE_WORKTREE_SLOT', 'Unsafe BB dispatch for this worktree lease');
+    replaceSlotLease(leasePath, { ...lease, bbDispatch: dispatch });
+  }
+
+  private async held(slot: WorktreeSlot, role?: WorktreeSlot['role']) {
+    const { occupied, lease } = this.slotLease(slot, role);
+    if (providerProcessActive(lease) || bbDispatchActive(lease))
+      throw new GitGuardError('STALE_WORKTREE_SLOT', 'Worktree lease provider has not settled');
+    try {
+      if (
+        (await worktreeGitDir(occupied.slot.path, occupied.slot.repositoryPath)) !== occupied.gitDir
+      )
+        throw new Error('The worktree Git metadata no longer matches the leased slot');
+    } catch (error) {
+      if (role === 'reviewer')
+        throw new GitGuardError(
+          'REVIEWER_MODIFIED_TREE',
+          'Reviewer changed Git metadata and the worktree was quarantined',
+        );
+      throw error;
+    }
+    return occupied;
+  }
+
+  private async remove(occupied: OccupiedSlot, force: boolean) {
+    const { slot, leasePath } = occupied;
+    await runGit(slot.repositoryPath, [
+      'worktree',
+      'remove',
+      ...(force ? ['--force'] : []),
+      '--',
+      slot.path,
+    ]);
+    await unlink(leasePath);
+    this.slots.delete(slot.leaseId);
+  }
+
+  completeWork(
+    input: WorktreeSlot,
+    observe?: (record: Readonly<TaskAttemptGitRecord>) => Promise<void>,
+  ): Promise<TaskAttemptGitRecord> {
+    return this.serial(async () => {
+      const occupied = await this.held(input, 'worker');
+      const { slot, previousReviewedSha } = occupied;
+      const head = await verifyWorkerTree(slot.path, {
+        baseSha: slot.baseSha,
+        previousReviewedSha,
+      });
+      const branch = await runGit(slot.path, ['symbolic-ref', '--quiet', 'HEAD'], { allow: [1] });
+      if (branch.stdout.trim() !== `refs/heads/${slot.branch}`)
+        throw new GitGuardError(
+          'NO_COMMITS_PRODUCED',
+          'Worker must commit on the assigned task branch',
+        );
+      const existing = this.store.getAttempt(slot);
+      if (!existing) throw new Error('Worker slot is stale for this attempt');
+      const reviewedSha = await sanitizeWorkerCommits(slot.path, slot.baseSha, head);
+      if (reviewedSha === previousReviewedSha)
+        throw new GitGuardError(
+          'NO_REWORK_COMMIT',
+          'Rework must advance the previously reviewed commit',
+        );
+      const record = { ...existing, reviewedSha, updatedAt: now() };
+      await observe?.(record);
+      this.store.saveAttempt(record);
+      await this.remove(occupied, true);
+      return record;
+    });
+  }
+
+  verifySlot(input: WorktreeSlot): Promise<void> {
+    return this.serial(async () => void (await this.held(input, input.role)));
+  }
+
+  completeReview(
+    input: WorktreeSlot,
+    decision: 'SHIP' | 'NEEDS_WORK' | 'MAJOR_RETHINK',
+    authorizePush?: () => Promise<void>,
+  ): Promise<{ record: TaskAttemptGitRecord; integration: GitIntegrationResult | null }> {
+    return this.serial(async () => {
+      const occupied = await this.held(input, 'reviewer');
+      const { slot } = occupied;
+      const existing = this.store.getAttempt(slot);
+      if (!existing || !slot.reviewedSha || existing.reviewedSha !== slot.reviewedSha)
+        throw new Error('Review slot is stale for this attempt');
+      try {
+        await verifyReviewerTree(slot.path, slot.reviewedSha);
+      } catch (error) {
+        if (error instanceof GitGuardError && error.code === 'REVIEWER_MODIFIED_TREE')
+          await this.remove(occupied, true);
+        throw error;
+      }
+      const { state } = this.requireRun(slot);
+      const integration =
+        decision === 'SHIP'
+          ? await (authorizePush
+              ? publishReviewedCommit(
+                  slot.repositoryPath,
+                  state.integrationBranch,
+                  slot.reviewedSha,
+                  authorizePush,
+                  this.authentication,
+                )
+              : integrateReviewedCommit(
+                  slot.repositoryPath,
+                  state.integrationBranch,
+                  slot.reviewedSha,
+                ))
+          : null;
+      const record = { ...existing };
+      if (integration?.kind === 'integrated') {
+        record.integratedSha ??= integration.integrationSha;
+        record.updatedAt = now();
+        this.store.saveAttempt(record);
+      }
+      if (integration) {
+        this.store.saveRun({
+          ...state,
+          integrationSha: integration.integrationSha,
+          updatedAt: now(),
+        });
+      }
+      await this.remove(occupied, true);
+      return { record, integration };
+    });
+  }
+
+  release(
+    input: WorktreeSlot,
+    options: { interrupted?: boolean } = {},
+  ): Promise<TaskAttemptGitRecord | null> {
+    return this.serial(async () => {
+      const occupied = await this.held(input);
+      const { slot } = occupied;
+      const record =
+        options.interrupted && slot.role === 'worker' ? await this.rescueWorker(slot) : null;
+      await this.remove(occupied, options.interrupted === true || slot.role === 'reviewer');
+      return record;
+    });
+  }
+
+  /** Recover a named lease after the coordinator fences its assignment and its provider stops. */
+  recoverInterrupted(
+    input: AttemptIdentity & { leaseId?: string },
+  ): Promise<TaskAttemptGitRecord | null> {
+    return this.serial(async () => {
+      taskBranch(input);
+      const { repo } = this.requireRun(input);
+      const root = join(this.home, 'worktrees', ...repo.scope);
+      await ensureDirectory(root);
+      const expectedAttempt = attemptKey(input);
+      for (const name of await readdir(root)) {
+        const index = /^\.slot-([1-9][0-9]*)\.lease$/.exec(name)?.[1];
+        if (!index) continue;
+        const leasePath = join(root, name);
+        const lease = readSlotLease(leasePath);
+        if (
+          !lease ||
+          attemptKey(lease) !== expectedAttempt ||
+          (input.leaseId && input.leaseId !== lease.leaseId)
+        )
+          continue;
+        const recovered = await this.recoverSlot(
+          repo,
+          join(root, `slot-${index}`),
+          leasePath,
+          lease,
+        );
+        if (recovered !== undefined) return recovered;
+      }
+      return null;
+    });
+  }
+
+  private async recoverSlot(repo: BoundRun, path: string, leasePath: string, lease: SlotLease) {
+    assertInactiveLease(lease);
+    const branch = taskBranch(lease);
+    const unlock = await lockSlotRecovery(repo.repositoryPath, lease.leaseId);
+    try {
+      const current = readSlotLease(leasePath);
+      if (current?.leaseId !== lease.leaseId) return;
+      assertInactiveLease(current);
+      const dispatch = current.bbDispatch;
+      if (dispatch?.state === 'spawned') {
+        // The lease names the original CLI, but only execute a locally detected binary.
+        const executable = await this.detectBbExecutable().catch(() => null);
+        if (
+          executable !== dispatch.executable ||
+          !(await probeBbThreadSettlement(executable, dispatch.threadId, path, repo.repositoryPath))
+        )
+          throw new GitGuardError('STALE_WORKTREE_SLOT', 'BB thread settlement is unverified');
+      }
+      if (!(await entry(path))) {
+        const worktrees = await runGit(repo.repositoryPath, [
+          'worktree',
+          'list',
+          '--porcelain',
+          '-z',
+        ]);
+        if (worktrees.stdout.split('\0').includes(`worktree ${path}`))
+          await runGit(repo.repositoryPath, ['worktree', 'remove', '--force', '--', path]);
+        await unlink(leasePath);
+        return null;
+      }
+
+      const slot: WorktreeSlot = {
+        ...lease,
+        path,
+        repositoryPath: repo.repositoryPath,
+        branch: lease.role === 'worker' ? branch : null,
+      };
+      const gitDir = await worktreeGitDir(path, repo.repositoryPath);
+      const record = slot.role === 'worker' ? await this.rescueWorker(slot) : null;
+      await this.remove({ slot, gitDir, leasePath, previousReviewedSha: null }, true);
+      return record;
+    } finally {
+      await unlock();
+    }
+  }
+
+  private async rescueWorker(slot: WorktreeSlot): Promise<TaskAttemptGitRecord> {
+    const existing = this.store.getAttempt(slot);
+    if (existing && existing.baseSha !== slot.baseSha)
+      throw new GitGuardError('STALE_WORKTREE_SLOT', 'Worker slot is stale for this attempt');
+    const rescueRef = `refs/postbox/rescue/${slot.runId}/${taskRefSegment(slot.taskId)}/${slot.attempt}`;
+    await preserveRescueRef(slot.path, slot.repositoryPath, rescueRef);
+    const record = {
+      crewRunId: slot.runId,
+      tenantId: slot.tenantId,
+      taskId: slot.taskId,
+      attempt: slot.attempt,
+      baseSha: slot.baseSha,
+      reviewedSha: existing?.reviewedSha ?? null,
+      integratedSha: existing?.integratedSha ?? null,
+      rescueRef,
+      updatedAt: now(),
+    };
+    this.store.saveAttempt(record);
+    return record;
+  }
+}
