@@ -1,7 +1,152 @@
-import type { GitHubClient } from '../adapters/github';
-import type { SlotProgressPhase } from './wave1-types';
+import type { GitHubClient, GitHubIssue } from '../adapters/github';
+import type { PipelineStage, ReviewFinding, SlotProgressPhase, WaitReason } from './wave1-types';
 /** Dedicated shared coordination identity and persisted foundation records. */
-export type SharedRole = 'planner' | 'worker' | 'reviewer';
+export const SHARED_ROLES = ['planner', 'worker', 'reviewer', 'qa', 'pm', 'dev'] as const;
+export type SharedTeamRole = (typeof SHARED_ROLES)[number];
+export type CanonicalSharedRole = Exclude<SharedTeamRole, 'pm' | 'dev'>;
+/** Role identifiers supported by the legacy runner and pool join transport. */
+export type SharedRole = Exclude<CanonicalSharedRole, 'qa'>;
+export function normalizeSharedRole(role: SharedTeamRole): CanonicalSharedRole {
+  if (role === 'pm') return 'planner';
+  if (role === 'dev') return 'worker';
+  return role;
+}
+
+export const CANONICAL_STAGE_LABELS = [
+  'postbox',
+  'needs-author',
+  'in-dev',
+  'in-review',
+  'in-qa',
+  'pr-ready',
+] as const;
+export type CanonicalGitHubStageLabel = (typeof CANONICAL_STAGE_LABELS)[number];
+export const CLASS_C_REASON_CATEGORIES = [
+  'spec_contradiction',
+  'architecture_or_schema_boundary',
+  'security_or_auth_policy',
+  'user_behavior_scope',
+  'missing_external_prerequisite',
+] as const;
+export type ClassCReasonCategory = (typeof CLASS_C_REASON_CATEGORIES)[number];
+
+export interface SharedTacticalDecisionInput {
+  what: string;
+  why: string;
+  alternative: string;
+}
+
+export interface GitHubQuestionThread {
+  questionId: string;
+  runId: string;
+  taskId?: string;
+  githubIssueNumber: number;
+  question: string;
+  numberedQuestions?: string[];
+  reasonCategory: ClassCReasonCategory;
+  impactedBoundary: string;
+  questionCommentId?: string;
+  askedAt: string;
+  status: 'open' | 'answered' | 'superseded';
+  answerCommentId?: string;
+  answeredByLogin?: string;
+}
+
+export interface QaCriterionCheck {
+  criterion: string;
+  passed: boolean;
+  evidence?: string;
+}
+export interface QaCommandEvidence {
+  command: string;
+  exitCode: number;
+  evidence?: string;
+}
+export interface QaVerificationReport {
+  runId: string;
+  attempt: number;
+  reviewedIntegrationSha: string;
+  verdict: 'QA_PASS' | 'QA_FAIL';
+  criteriaChecks: QaCriterionCheck[];
+  commandEvidence: QaCommandEvidence[];
+  findings: ReviewFinding[];
+}
+export interface DeliveryPullRequest {
+  runId: string;
+  prNumber: number;
+  prUrl: string;
+  headBranch: string;
+  headSha: string;
+  baseBranch: string;
+  updatedAt: string;
+}
+export interface FollowUpIssueRecord {
+  findingId: string;
+  issueId: string;
+  issueNumber: number;
+  issueUrl: string;
+}
+
+export interface SharedGitHubComment {
+  id: string;
+  body: string;
+  userLogin: string;
+  userType: string;
+  authorAssociation: string;
+  appCreator?: boolean;
+  createdAt?: string;
+}
+export interface SharedGitHubIssueDetails extends GitHubIssue {
+  authorLogin: string;
+  assigneeLogins: string[];
+}
+export interface SharedGitHubPullRequest {
+  number: number;
+  url: string;
+  headBranch: string;
+  headSha: string;
+  baseBranch: string;
+}
+export interface SharedGitHubPullRequestInput {
+  title: string;
+  body: string;
+  headBranch: string;
+  headSha: string;
+  baseBranch: string;
+  number?: number;
+}
+export interface SharedGitHubExtendedApi {
+  getIssueDetails?(
+    scope: SharedRepositoryIdentity,
+    number: number,
+  ): Promise<SharedGitHubIssueDetails>;
+  listIssueCommentsDetailed?(
+    scope: SharedRepositoryIdentity,
+    number: number,
+  ): Promise<SharedGitHubComment[]>;
+  /** Add and remove only the requested labels, applying the delta to the issue's current labels. */
+  syncIssueLabels?(
+    scope: SharedRepositoryIdentity,
+    number: number,
+    change: { add: CanonicalGitHubStageLabel[]; remove: string[] },
+    authorize: () => void,
+  ): Promise<void>;
+  checkCollaboratorStanding?(scope: SharedRepositoryIdentity, login: string): Promise<boolean>;
+  getIntegrationRevision?(
+    scope: SharedRepositoryIdentity,
+    branch: string,
+  ): Promise<{ headSha: string; treeSha: string }>;
+  listPullRequests?(
+    scope: SharedRepositoryIdentity,
+    headBranch: string,
+    baseBranch: string,
+  ): Promise<SharedGitHubPullRequest[]>;
+  upsertPullRequest?(
+    scope: SharedRepositoryIdentity,
+    input: SharedGitHubPullRequestInput,
+    authorize?: () => void,
+  ): Promise<SharedGitHubPullRequest>;
+}
 export type SharedPermission = 'operator' | 'contribute' | 'plan' | 'watch' | 'audit' | 'reconcile';
 export interface SharedWorkspace {
   id: string;
@@ -25,7 +170,7 @@ export interface SharedCredential {
   scopeIds: string[];
   permissions: SharedPermission[];
   repositories: SharedRepository[];
-  roles: SharedRole[];
+  roles: SharedTeamRole[];
   capabilities: string[];
   workspaces: SharedWorkspace[];
   maxConcurrent: number;
@@ -37,7 +182,7 @@ export interface SharedConfiguration {
   automationCredentialFile?: string;
   /** Trusted App webhook origin secret; never a contributor/owner credential. */
   webhookSecret?: Uint8Array;
-  github?: GitHubClient;
+  github?: GitHubClient & SharedGitHubExtendedApi;
   collaborationId: string;
   keyId: string;
   replayKey: Uint8Array;
@@ -50,6 +195,12 @@ export interface SharedConfiguration {
 }
 export interface SharedWebhookRecord {
   issue?: { id: string; number: number };
+  comment?: SharedGitHubComment;
+  issueActor?: { userLogin: string; userType: string };
+  issueAuthorLogin?: string;
+  issueAssigneeLogins?: string[];
+  issueLabels?: string[];
+  issueBodySha256?: string;
   correlationId?: string;
   conflicts?: Array<{ digest: string; event: string; receivedAt: string; correlationId?: string }>;
   tenantId: string;
@@ -122,12 +273,14 @@ export interface SharedScopeInput extends SharedEnvelope, SharedRepositoryIdenti
   maxConcurrent: number;
   enabled: boolean;
   acceptedDesignReceiptId: string;
+  qaStage?: 'required' | 'off';
+  baseBranch?: string;
 }
 export interface SharedGrantInput extends SharedEnvelope {
   scopeId: string;
   poolId: string;
   expectedRevision: number;
-  roles: SharedRole[];
+  roles: SharedTeamRole[];
   capabilities: string[];
   workspaces: SharedWorkspace[];
   maxConcurrent: number;
@@ -138,7 +291,7 @@ export interface SharedRegisterInput extends SharedEnvelope {
   hostId: string;
   agentId: string;
   bootId: string;
-  roles: SharedRole[];
+  roles: SharedTeamRole[];
   capabilities: string[];
   workspaceIds: string[];
   maxConcurrent: number;
@@ -177,6 +330,9 @@ export interface SharedInputs {
   change_request: SharedChangeRequestInput;
   change_decide: SharedChangeDecideInput;
   change_amend: SharedChangeAmendInput;
+  question_ask: SharedQuestionAskInput;
+  question_sync: SharedQuestionSyncInput;
+  qa_submit: SharedQaSubmitInput;
 }
 export type SharedOperation = keyof SharedInputs;
 export interface SharedScopeRecord extends Omit<
@@ -184,7 +340,7 @@ export interface SharedScopeRecord extends Omit<
   keyof SharedEnvelope | 'expectedRevision'
 > {
   tenantId: string;
-  mailboxes?: { worker: string; reviewer: string };
+  mailboxes?: { worker: string; reviewer: string; qa?: string };
   revision: number;
   createdAt: string;
   updatedAt: string;
@@ -245,16 +401,29 @@ export interface SharedRunRecord {
   dashboardCommentId?: string;
   taskLabels: Record<string, SharedTaskDefinition>;
   requiredChecks?: string[];
+  stage?: PipelineStage;
+  qaStage?: 'required' | 'off';
+  baseBranch?: string;
+  qaAttempt?: number;
+  qaState?: 'idle' | 'in_qa' | 'passed' | 'failed';
+  reviewedIntegrationSha?: string;
+  reviewedIntegrationTreeSha?: string;
+  waitReason?: WaitReason;
+  ownerNeeded?: boolean;
+  questions?: GitHubQuestionThread[];
+  qaReports?: QaVerificationReport[];
+  deliveryPr?: DeliveryPullRequest;
+  followUpIssues?: FollowUpIssueRecord[];
   coordination?: SharedCoordinationState;
   memberIdentities: Array<{
     memberId: string;
     sessionId: string;
-    role: SharedRole;
+    role: SharedTeamRole;
     number: number;
   }>;
 }
 
-export type SharedAssignmentKind = 'planning' | 'work' | 'review';
+export type SharedAssignmentKind = 'planning' | 'work' | 'review' | 'qa';
 export interface SharedCheck {
   name: string;
   status: 'pass' | 'fail' | 'pending';
@@ -313,6 +482,7 @@ export type SharedClaimInput = SharedEnvelope &
         taskId?: never;
         expectedAttempt?: never;
         expectedSourceDigest?: never;
+        expectedIntegrationSha?: never;
       }
     | {
         kind: 'work';
@@ -321,12 +491,23 @@ export type SharedClaimInput = SharedEnvelope &
         expectedSourceDigest?: never;
         expectedPlanningAttempt?: never;
         designReviewReceiptId?: never;
+        expectedIntegrationSha?: never;
       }
     | {
         kind: 'review';
         taskId: string;
         expectedAttempt: number;
         expectedSourceDigest: string;
+        expectedPlanningAttempt?: never;
+        designReviewReceiptId?: never;
+        expectedIntegrationSha?: never;
+      }
+    | {
+        kind: 'qa';
+        expectedAttempt: number;
+        expectedIntegrationSha: string;
+        taskId?: never;
+        expectedSourceDigest?: never;
         expectedPlanningAttempt?: never;
         designReviewReceiptId?: never;
       }
@@ -351,12 +532,22 @@ export type SharedLeaseRenewInput = SharedEnvelope &
         planningAttempt: number;
         taskId?: never;
         attempt?: never;
+        expectedIntegrationSha?: never;
         processState: 'running' | 'waiting';
       }
     | {
         kind: 'work' | 'review';
         taskId: string;
         attempt: number;
+        planningAttempt?: never;
+        expectedIntegrationSha?: never;
+        processState: 'running';
+      }
+    | {
+        kind: 'qa';
+        attempt: number;
+        expectedIntegrationSha: string;
+        taskId?: never;
         planningAttempt?: never;
         processState: 'running';
       }
@@ -370,6 +561,7 @@ interface SharedResultIdentity extends SharedEnvelope, SharedExecutionIdentity {
 }
 export type SharedOutcomeInput = SharedResultIdentity & {
   note?: string;
+  decisions?: SharedTacticalDecisionInput[];
   blocker?: {
     classification:
       'in_scope_prerequisite' | 'owner_decision' | 'authority_decision' | 'execution_failure';
@@ -396,6 +588,28 @@ export interface SharedReviewInput extends SharedResultIdentity {
   sourceDigest: string;
   decision: 'SHIP' | 'NEEDS_WORK' | 'MAJOR_RETHINK';
   feedback: string;
+  findings?: ReviewFinding[];
+}
+export interface SharedQuestionAskInput extends SharedEnvelope {
+  runId: string;
+  taskId?: string;
+  sessionId?: string;
+  generation?: number;
+  question: string;
+  numberedQuestions?: string[];
+  reasonCategory: ClassCReasonCategory;
+  impactedBoundary: string;
+}
+export interface SharedQuestionSyncInput extends SharedEnvelope {
+  runId: string;
+}
+export interface SharedQaSubmitInput
+  extends SharedEnvelope, SharedExecutionIdentity, QaVerificationReport {
+  assignmentId: string;
+  token: string;
+  headSha: string;
+  observedTreeSha: string;
+  worktreeDirty: boolean;
 }
 export type SharedRecoverInput = SharedEnvelope & {
   runId: string;
@@ -416,14 +630,14 @@ export interface SharedInboxInput {
   generation: number;
   waitMs: number;
   limit: number;
-  role: SharedRole;
+  role: SharedTeamRole;
 }
 export interface SharedInboxAckInput extends SharedEnvelope {
   scopeId: string;
   sessionId: string;
   generation: number;
   messageIds: string[];
-  role: SharedRole;
+  role: SharedTeamRole;
 }
 export interface SharedTaskDefinition {
   key: string;
@@ -441,6 +655,7 @@ export interface SharedInvitationRecord {
   attempt?: number;
   planningAttempt?: number;
   sourceDigest?: string;
+  reviewedIntegrationSha?: string;
   checksDigest?: string;
   state: 'active' | 'claimed' | 'retired';
   eligibilityGeneration: number;
@@ -479,6 +694,7 @@ export interface SharedAssignmentRecord {
   state: 'active' | 'suspect' | 'completed' | 'reviewed' | 'fenced';
   requiredChecks: string[];
   sourceDigest?: string;
+  reviewedIntegrationSha?: string;
   checksDigest?: string;
   designAuthorization?: SharedDesignAuthorization;
   createdAt: string;
@@ -499,6 +715,7 @@ export interface SharedOutcomeRecord {
   checksDigest: string;
   artifacts: SharedArtifact[];
   note?: string;
+  decisions?: SharedTacticalDecisionInput[];
   completedAt: string;
 }
 export interface SharedReviewBinding {
@@ -551,7 +768,7 @@ export interface SharedPlanTask extends SharedTaskDefinition {
   description: string;
   dependsOn: string[];
   substantial: boolean;
-  role: 'worker';
+  role: 'worker' | 'dev';
   existingIssueId?: string;
 }
 export interface SharedPlanInput extends SharedEnvelope, SharedExecutionIdentity {
@@ -569,7 +786,8 @@ export interface SharedReconcileInput extends SharedEnvelope {
 }
 export interface SharedProjectionIntent {
   key: string;
-  kind: 'issue' | 'child' | 'dependency' | 'dashboard';
+  kind: 'issue' | 'child' | 'dependency' | 'dashboard' | 'question';
+  questionId?: string;
   taskId?: string;
   dependencyId?: string;
   marker: string;
