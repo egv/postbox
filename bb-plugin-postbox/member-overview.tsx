@@ -43,7 +43,8 @@ function shortTime(value: string): string {
       });
 }
 
-function NativeMemberCard({
+function renderNativeMemberCard({
+  key,
   member,
   node,
   tasks,
@@ -56,7 +57,7 @@ function NativeMemberCard({
 }: Pick<
   Props,
   'tasks' | 'events' | 'activityStatus' | 'identities' | 'runtime' | 'nav' | 'nowMs'
-> & { member: Member; node?: ContributorPoolNodeView }) {
+> & { key: string; member: Member; node?: ContributorPoolNodeView }) {
   const assignment = currentAssignments(member, tasks);
   const assignmentText = assignment.length
     ? assignment.map((task) => task.description).join(' · ')
@@ -67,7 +68,7 @@ function NativeMemberCard({
   const ended = member.state === 'dead' || member.state === 'finished';
   const pulse = node?.activeAssignments[0]?.pulse ?? member.pulse;
   return (
-    <li className={cardClass}>
+    <li key={key} className={cardClass}>
       <div className="flex flex-wrap items-center gap-2">
         {member.bbThreadId ? (
           <button
@@ -203,15 +204,15 @@ export function MemberOverview({
       )}
       {live.length || external.length ? (
         <ul className={memberGrid} aria-label="Member overview">
-          {live.map((member) => (
-            <NativeMemberCard
-              key={member.id}
-              member={member}
-              node={online.find(({ nodeId }) => nodeId === member.id)}
-              nowMs={nowMs}
-              {...props}
-            />
-          ))}
+          {live.map((member) =>
+            renderNativeMemberCard({
+              key: member.id,
+              member,
+              node: online.find(({ nodeId }) => nodeId === member.id),
+              nowMs,
+              ...props,
+            }),
+          )}
           {external.map((node) => (
             <ContributorCard key={node.nodeId} node={node} nowMs={nowMs} />
           ))}
@@ -227,9 +228,9 @@ export function MemberOverview({
             +{historical.length} finished
           </summary>
           <ul className={memberGrid} aria-label="Finished crew members">
-            {historical.map((member) => (
-              <NativeMemberCard key={member.id} member={member} {...props} />
-            ))}
+            {historical.map((member) =>
+              renderNativeMemberCard({ key: member.id, member, ...props }),
+            )}
           </ul>
         </details>
       )}
