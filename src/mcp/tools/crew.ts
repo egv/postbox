@@ -21,6 +21,7 @@ import {
   AmendmentSchema,
   DecisionSchema,
   type BlockerInput,
+  type OutcomeInput,
   type ChangeRequestInput,
   type AmendmentInput,
   type DecisionInput,
@@ -28,7 +29,7 @@ import {
   StartCrewRunSchema,
 } from '../../contracts/crew';
 import { requireCaller } from '../../http/auth';
-import type { ReviewDecision } from '../../domain/review';
+import type { ReviewDecision, ReviewFindingInput } from '../../domain/review';
 import { crewRunView } from '../../services/crew';
 import type { StartCrewRunInput } from '../../contracts/crew';
 import type { ToolDef } from './registry';
@@ -53,7 +54,7 @@ const ReviewRecoveryToolSchema = Type.Object(
     taskId: Type.String({ minLength: 1 }),
     ...ReviewRecoverySchema.properties,
   },
-  { additionalProperties: false },
+  { additionalProperties: false, anyOf: ReviewRecoverySchema.anyOf },
 );
 const SteerSchema = Type.Object(
   { crewRunId: Type.String(), guidance: Type.String() },
@@ -348,7 +349,7 @@ export const crewTools: ToolDef[] = [
   },
   {
     name: 'postbox_crew_recover_review',
-    description: 'Live planner: diagnose a capped NEEDS_WORK review; retry once or escalate.',
+    description: 'Live coordinator: resolve a review Step-Back with simplify, split, or escalate.',
     inputSchema: ReviewRecoveryToolSchema,
     handler: (services, ctx, args) => {
       validateTool(ReviewRecoveryToolSchema, args);
@@ -385,6 +386,8 @@ export const crewTools: ToolDef[] = [
         args.expectedAttempt as number | undefined,
         ctx.memberProof,
         args.inputContinuationId as string | undefined,
+        args.decisions as OutcomeInput['decisions'],
+        services.threadResolver,
       );
       return { ok: true };
     },
@@ -435,7 +438,7 @@ export const crewTools: ToolDef[] = [
   {
     name: 'postbox_crew_submit_review',
     description:
-      'Reviewer role: SHIP / NEEDS_WORK / MAJOR_RETHINK with feedback and expectedAttempt from the inspected task.',
+      'Reviewer role: SHIP / NEEDS_WORK / MAJOR_RETHINK with calibrated findings and expectedAttempt. A Step-Back A-Round requires findings with inDiff.',
     inputSchema: ReviewToolSchema,
     handler: (services, ctx, args) => {
       if (ctx.supervisorProof !== undefined) throw new InputError('FORBIDDEN');
@@ -449,6 +452,7 @@ export const crewTools: ToolDef[] = [
         args.expectedAttempt as number | undefined,
         ctx.memberProof,
         args.inputContinuationId as string | undefined,
+        args.findings as ReviewFindingInput[] | undefined,
       );
     },
   },

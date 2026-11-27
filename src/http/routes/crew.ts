@@ -370,6 +370,12 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
       description: task.description,
       attempt: task.attempt,
       ...(task.reviewFeedback ? { reviewFeedback: task.reviewFeedback } : {}),
+      ...(task.decisions ? { decisions: task.decisions } : {}),
+      ...(task.isStepbackRound !== undefined ? { isStepbackRound: task.isStepbackRound } : {}),
+      ...(task.stepbackBaseSha !== undefined ? { stepbackBaseSha: task.stepbackBaseSha } : {}),
+      ...(task.diagnosis !== undefined ? { diagnosis: task.diagnosis } : {}),
+      ...(task.keepFindings !== undefined ? { keepFindings: task.keepFindings } : {}),
+      ...(task.origin ? { origin: task.origin } : {}),
     });
   });
 
@@ -426,6 +432,8 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
         request.body.expectedAttempt,
         auth.member,
         request.body.inputContinuationId,
+        request.body.decisions,
+        services.threadResolver,
       );
       void reply.status(200).send({ ok: true });
     },
@@ -485,6 +493,7 @@ export function registerCrewRoutes(app: FastifyInstance, services: Services): vo
         request.body.expectedAttempt,
         auth.member,
         request.body.inputContinuationId,
+        request.body.findings,
       );
       void reply.status(200).send({ id: task.id, state: task.state, attempt: task.attempt });
     },

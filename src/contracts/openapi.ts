@@ -9,6 +9,7 @@ import inputCatalog from '../../specs/030-crew-input-supervision/openapi.json';
 import { supervisionOperations } from '../../specs/029-owned-followthrough/schemas';
 import { ActorSchema, ErrorSchema, RegisterActorSchema } from './common';
 import { HeartbeatSchema } from './coordination';
+import { classCEscalationProperties } from './crew-input-schemas';
 import {
   CrewStatsQuerySchema,
   CrewStatsResponseSchema,
@@ -38,6 +39,14 @@ import {
   AmendmentSchema,
   DecisionSchema,
   OutcomeSchema,
+  StartCrewRunSchema,
+  QualityReportSchema,
+  TaskDecisionLedgerSchema,
+  ReviewFindingSchema,
+  ReviewHistorySchema,
+  ReviewRecoverySchema,
+  ReviewSubmissionSchema,
+  StepbackTaskProperties,
   RoleDefinitionSchema,
   RoleListSchema,
   RoleUpsertSchema,
@@ -156,12 +165,22 @@ export function buildOpenApiDocument(): Record<string, unknown> {
       mapCatalog(operation),
     ]),
   );
+  const inheritedAsk = inputCatalog.components.schemas.AskRequest;
+  const ask = {
+    ...inheritedAsk,
+    properties: { ...inheritedAsk.properties, ...classCEscalationProperties },
+  };
   const inheritedDetail = inputCatalog.components.schemas.RunDetail;
+  const inheritedReview = inputCatalog.components.schemas.ReviewRequest;
+  const inheritedOutcome = inputCatalog.components.schemas.OutcomeRequest;
+  const inheritedStart = inputCatalog.components.schemas.StartRequest;
   const inheritedTasks = inheritedDetail.properties.tasks;
   const runDetail = {
     ...inheritedDetail,
     properties: {
       ...inheritedDetail.properties,
+      decisionsDigest: TaskDecisionLedgerSchema,
+      decisionsMarkdown: { type: 'string' },
       tasks: {
         ...inheritedTasks,
         items: {
@@ -169,6 +188,13 @@ export function buildOpenApiDocument(): Record<string, unknown> {
           properties: {
             ...inheritedTasks.items.properties,
             workerFailureProof: { $ref: '#/components/schemas/Id' },
+            ...StepbackTaskProperties,
+            findings: { type: 'array', items: ReviewFindingSchema },
+            reviews: ReviewHistorySchema,
+            taskDecisions: TaskDecisionLedgerSchema,
+            decisionContext: { type: 'string' },
+            qualityReport: QualityReportSchema,
+            qualityReviewContext: { type: 'string' },
           },
         },
       },
@@ -396,6 +422,21 @@ export function buildOpenApiDocument(): Record<string, unknown> {
           },
         },
       },
+      '/crew/runs/{id}/tasks/{taskId}/recover-review': {
+        post: {
+          operationId: 'recoverCrewReview',
+          parameters: [pathParam('id'), pathParam('taskId')],
+          requestBody: { required: true, content: json(ReviewRecoverySchema) },
+          responses: {
+            '200': { description: 'Recorded review recovery' },
+            '400': errorResponse,
+            '401': errorResponse,
+            '403': errorResponse,
+            '404': errorResponse,
+            '409': errorResponse,
+          },
+        },
+      },
       '/crew/runs/{id}/overlaps': {
         get: {
           operationId: 'crewOverlaps',
@@ -531,7 +572,46 @@ export function buildOpenApiDocument(): Record<string, unknown> {
             mapCatalog(schema),
           ]),
         ),
+        [schemaName('AskRequest')]: mapCatalog(ask),
+        [schemaName('OutcomeRequest')]: mapCatalog({
+          ...inheritedOutcome,
+          properties: {
+            ...inheritedOutcome.properties,
+            decisions: OutcomeSchema.properties.decisions,
+            blocker: {
+              ...inheritedOutcome.properties.blocker,
+              properties: {
+                ...inheritedOutcome.properties.blocker.properties,
+                escalationClass: OutcomeSchema.properties.blocker.properties.escalationClass,
+                reasonCategory: OutcomeSchema.properties.blocker.properties.reasonCategory,
+              },
+            },
+          },
+        }),
+        [schemaName('StartRequest')]: mapCatalog({
+          ...inheritedStart,
+          properties: {
+            ...inheritedStart.properties,
+            config: {
+              ...inheritedStart.properties.config,
+              properties: {
+                ...inheritedStart.properties.config.properties,
+                qualityCheck: StartCrewRunSchema.properties.config.properties.qualityCheck,
+                allowRepoQualityCommands:
+                  StartCrewRunSchema.properties.config.properties.allowRepoQualityCommands,
+              },
+            },
+          },
+        }),
+        [schemaName('ReviewRequest')]: mapCatalog({
+          ...inheritedReview,
+          properties: {
+            ...inheritedReview.properties,
+            findings: ReviewSubmissionSchema.properties.findings,
+          },
+        }),
         [schemaName('RunDetail')]: mapCatalog(runDetail),
+        CrewReviewRecovery: ReviewRecoverySchema,
         CrewChangeRequest: ChangeRequestSchema,
         CrewAmendment: AmendmentSchema,
         CrewChangeDecision: DecisionSchema,

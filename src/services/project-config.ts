@@ -20,11 +20,13 @@ import {
   BUILTIN_ROLE_KEYS,
   type CrewFileConfig,
   type CrewGateConfig,
+  type CrewQualityCheckConfig,
   type RoleDefinition,
   type RoleKind,
   type RolePatch,
 } from '../domain/types';
 import { getStackCharter } from './charter-presets';
+import { isQualityWorkspacePath, MAX_QUALITY_TIMEOUT_MS } from './quality-runner';
 import { canonicalizeRepoPath, parseRepoRoots, safeModel, safeToken } from './spawner';
 
 /** The namespaced dir and file the per-project crew config lives in. */
@@ -48,7 +50,7 @@ function isErrno(err: unknown): err is NodeJS.ErrnoException {
 /**
  * Validate a role's `kind` reusing the exact {@link CrewRolesService} invariant:
  * the value must be a known kind, a built-in's kind cannot change, and a custom
- * role must be worker- or reviewer-kind (never a coordinator).
+ * role is worker- or reviewer-kind, with architect reserved for Step-Back.
  */
 function validateKind(key: string, kind: unknown): RoleKind {
   if (typeof kind !== 'string' || !VALID_KINDS.includes(kind as RoleKind)) {
@@ -59,7 +61,7 @@ function validateKind(key: string, kind: unknown): RoleKind {
     if (kind !== builtin) {
       throw new PostboxError('FORBIDDEN', `cannot change kind of built-in role: ${key}`);
     }
-  } else if (kind === 'coordinator') {
+  } else if (kind === 'coordinator' && key !== 'architect') {
     throw new PostboxError('INVALID_BODY', 'custom roles must be worker- or reviewer-kind');
   }
   return kind as RoleKind;
@@ -196,6 +198,58 @@ function validateGate(value: unknown): CrewGateConfig {
   return gate;
 }
 
+function validateQualityTrust(value: unknown): boolean {
+  if (typeof value !== 'boolean')
+    throw new PostboxError('INVALID_BODY', 'allowRepoQualityCommands must be a boolean');
+  return value;
+}
+
+function validateQualityCheck(value: unknown): CrewQualityCheckConfig {
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    throw new PostboxError('INVALID_BODY', 'qualityCheck must be a mapping');
+  const { command, argv, reportJsonPath, timeoutMs, timeoutSeconds, allowRepoQualityCommands } =
+    value as Record<string, unknown>;
+  const args = command ?? argv;
+  if (
+    (command !== undefined && argv !== undefined) ||
+    !Array.isArray(args) ||
+    !args.length ||
+    !args.every(
+      (arg): arg is string => typeof arg === 'string' && arg.trim() !== '' && !arg.includes('\0'),
+    )
+  ) {
+    throw new PostboxError('INVALID_BODY', 'qualityCheck requires a non-empty argument array');
+  }
+  const config: CrewQualityCheckConfig = { command: [...args] };
+  if (reportJsonPath !== undefined) {
+    if (!isQualityWorkspacePath(reportJsonPath))
+      throw new PostboxError(
+        'INVALID_BODY',
+        'qualityCheck.reportJsonPath must be workspace relative',
+      );
+    config.reportJsonPath = reportJsonPath;
+  }
+  if (timeoutMs !== undefined || timeoutSeconds !== undefined) {
+    const duration = timeoutMs ?? (typeof timeoutSeconds === 'number' ? timeoutSeconds * 1000 : 0);
+    if (
+      (timeoutMs !== undefined && timeoutSeconds !== undefined) ||
+      typeof duration !== 'number' ||
+      !Number.isInteger(duration) ||
+      duration < 1 ||
+      duration > MAX_QUALITY_TIMEOUT_MS
+    ) {
+      throw new PostboxError(
+        'INVALID_BODY',
+        'qualityCheck timeout must be within 1 ms and 300 seconds',
+      );
+    }
+    config.timeoutMs = duration;
+  }
+  if (allowRepoQualityCommands !== undefined)
+    config.allowRepoQualityCommands = validateQualityTrust(allowRepoQualityCommands);
+  return config;
+}
+
 /**
  * Validate an arbitrary parsed value into a {@link CrewFileConfig}, enforcing the
  * same invariants {@link CrewRolesService} applies to DB roles (safe-token model/
@@ -221,6 +275,9 @@ export function validateCrewFileConfig(parsed: unknown): CrewFileConfig {
     config.consultations = validateConsultationConfig(obj.consultations);
   if (Object.hasOwn(obj, 'stacks')) config.stacks = validateStacks(obj.stacks);
   if (Object.hasOwn(obj, 'gate')) config.gate = validateGate(obj.gate);
+  if (obj.qualityCheck !== undefined) config.qualityCheck = validateQualityCheck(obj.qualityCheck);
+  if (obj.allowRepoQualityCommands !== undefined)
+    config.allowRepoQualityCommands = validateQualityTrust(obj.allowRepoQualityCommands);
   const roles = obj.roles;
   if (roles !== undefined && roles !== null) {
     if (typeof roles !== 'object' || Array.isArray(roles)) {
@@ -398,11 +455,24 @@ export class ProjectConfigService {
   write(repoPath: string, config: CrewFileConfig, preserveConsultations = false): void {
     const validated = validateCrewFileConfig(config);
     // Older settings clients omit these YAML fields when saving other settings.
-    if (preserveConsultations || validated.stacks === undefined || validated.gate === undefined) {
+    if (
+      preserveConsultations ||
+      validated.stacks === undefined ||
+      validated.gate === undefined ||
+      validated.qualityCheck === undefined ||
+      validated.allowRepoQualityCommands === undefined
+    ) {
       const current = this.read(repoPath);
       if (validated.stacks === undefined && current.stacks !== undefined)
         validated.stacks = current.stacks;
       if (validated.gate === undefined && current.gate !== undefined) validated.gate = current.gate;
+      if (validated.qualityCheck === undefined && current.qualityCheck !== undefined)
+        validated.qualityCheck = current.qualityCheck;
+      if (
+        validated.allowRepoQualityCommands === undefined &&
+        current.allowRepoQualityCommands !== undefined
+      )
+        validated.allowRepoQualityCommands = current.allowRepoQualityCommands;
       if (preserveConsultations) {
         delete validated.consultations;
         if (current.consultations) validated.consultations = current.consultations;

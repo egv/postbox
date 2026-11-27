@@ -160,9 +160,9 @@ async function setup(backend: string, transport: string, extraTask = false) {
   const accepted = structuredClone(store.getTask('default', String(kept!.id)));
   const status = async () =>
     (await wire(operator.actorId, 'status', `/crew/runs/${run.id}`, undefined, 'GET')).body!;
-  async function cap(decision: 'NEEDS_WORK' | 'MAJOR_RETHINK' = 'NEEDS_WORK', feedback?: string) {
-    await finish((await claim())!, decision, feedback);
-    await finish((await claim())!, decision, feedback);
+  async function cap(feedback?: string) {
+    await finish((await claim())!, 'NEEDS_WORK', feedback);
+    await finish((await claim())!, 'NEEDS_WORK', feedback);
     return (await status()).reviewRecoveries as Recovery[];
   }
   const command = (reviewId: string, action = 'retry', key = 'recover-once') => ({
@@ -321,13 +321,34 @@ describe.each(['memory', 'sqlite'])('review recovery 028 (%s)', (backend) => {
       expect(h.snapshot()).toEqual(before);
     });
 
-    it('keeps MAJOR_RETHINK and blank findings parked for an operator', async () => {
+    it('keeps blank feedback on a capped review parked for an operator', async () => {
       const h = await setup(backend, transport);
-      await h.cap('MAJOR_RETHINK', 'Requires a new owner decision');
+      const recoveries = await h.cap('   ');
+      expect(recoveries).toEqual([expect.objectContaining({ status: 'needs_operator' })]);
       expect((await h.status()).state).toBe('paused');
-      expect(
-        ((await h.status()).reviewRecoveries as Recovery[]).some((r) => r.status === 'pending'),
-      ).toBe(false);
+    });
+
+    it('routes substantive MAJOR_RETHINK to the coordinator on attempt zero', async () => {
+      const h = await setup(backend, transport);
+      const task = (await h.claim())!;
+      expect(task.attempt).toBe(0);
+      await h.finish(task, 'MAJOR_RETHINK', 'Requires a new owner decision');
+      expect(h.store.getTask('default', String(task.id))).toMatchObject({
+        state: 'needs_human',
+        attempt: 1,
+      });
+      const detail = await h.status();
+      expect(detail.state).toBe('executing');
+      const [pending] = detail.reviewRecoveries as Recovery[];
+      expect(pending).toMatchObject({ taskId: task.id, attempt: 1, status: 'pending' });
+      expect(await h.claim()).toBeNull();
+      expect((await h.recover(h.command(pending!.reviewId, 'escalate'))).status).toBe(200);
+      expect(await h.status()).toMatchObject({
+        state: 'paused',
+        reviewRecoveries: [
+          expect.objectContaining({ reviewId: pending!.reviewId, status: 'escalated' }),
+        ],
+      });
     });
 
     it('fences late unversioned results on a recovered attempt', async () => {
