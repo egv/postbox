@@ -110,12 +110,17 @@ export function topologicalWaves(tasks: readonly Task[]): Map<string, number> {
 
 function findings(reviews: readonly Review[]): BoardTaskCardView['findingsSummary'] {
   const counts = { p1: 0, p2: 0, p3: 0 };
-  const text = reviews.at(-1)?.feedback ?? '';
+  const latest = reviews.at(-1);
+  const text = latest?.feedback ?? '';
   const add = (severity: unknown) => {
     if (severity === 'P1') counts.p1++;
     else if (severity === 'P2') counts.p2++;
     else if (severity === 'P3') counts.p3++;
   };
+  if (Array.isArray(latest?.findings)) {
+    for (const finding of latest.findings) add(finding.severity);
+    return counts;
+  }
   if (text.trimStart().startsWith('{')) {
     try {
       const parsed = JSON.parse(text) as { findings?: unknown } | null;

@@ -167,7 +167,7 @@ CREATE TABLE IF NOT EXISTS review (
   id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, crew_run_id TEXT NOT NULL,
   task_id TEXT NOT NULL, attempt INTEGER NOT NULL,
   decision TEXT NOT NULL CHECK (decision IN ('SHIP','NEEDS_WORK','MAJOR_RETHINK')),
-  feedback TEXT NOT NULL, created_at TEXT NOT NULL
+  feedback TEXT NOT NULL, findings_json TEXT, created_at TEXT NOT NULL
 );
 CREATE TRIGGER IF NOT EXISTS task_revision_insert AFTER INSERT ON task BEGIN
   INSERT INTO crew_revision (tenant_id, run_id, revision) VALUES (NEW.tenant_id, NEW.crew_run_id, 1)

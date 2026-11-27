@@ -45,6 +45,7 @@ import { DEFAULT_TENANT } from '../../domain/types';
 import { PostboxError } from '../../domain/errors';
 import type {
   QuotaWindowState,
+  ReviewFinding,
   RunGitState,
   TaskAttemptGitRecord,
   TaskDecisionRecord,
@@ -295,11 +296,12 @@ interface ReviewRow {
   attempt: number;
   decision: string;
   feedback: string;
+  findings_json?: string | null;
   created_at: string;
 }
 
 function toReview(r: ReviewRow): Review {
-  return {
+  const review: Review = {
     id: r.id,
     tenantId: r.tenant_id,
     crewRunId: r.crew_run_id,
@@ -309,6 +311,10 @@ function toReview(r: ReviewRow): Review {
     feedback: r.feedback,
     createdAt: r.created_at,
   };
+  if (r.findings_json !== undefined && r.findings_json !== null) {
+    review.findings = JSON.parse(r.findings_json) as ReviewFinding[];
+  }
+  return review;
 }
 
 interface CrewActivityRow {
@@ -637,6 +643,11 @@ export class SqliteStore implements Store {
     }
     if (!taskColumns.includes('worker_failure_proof'))
       this.db.exec('ALTER TABLE task ADD COLUMN worker_failure_proof TEXT');
+    const reviewColumns = (
+      this.db.prepare('PRAGMA table_info(review)').all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    if (!reviewColumns.includes('findings_json'))
+      this.db.exec('ALTER TABLE review ADD COLUMN findings_json TEXT');
     const roleColumns = (
       this.db.prepare('PRAGMA table_info(crew_role)').all() as Array<{ name: string }>
     ).map((c) => c.name);
@@ -1459,17 +1470,53 @@ export class SqliteStore implements Store {
     if (!result.changes) throw new PostboxError('CONFLICT', 'duplicate task decision');
   }
 
-  listTaskDecisions(tenantId: string, crewRunId: string): TaskDecisionRecord[] {
-    const rows = this.db
-      .prepare(
-        `SELECT id, tenant_id AS tenantId, crew_run_id AS crewRunId, task_id AS taskId,
-          decision_class AS decisionClass, question, choice, rationale,
-          alternatives_rejected AS alternativesRejected, decided_by AS decidedBy,
-          created_at AS createdAt
-        FROM task_decision WHERE tenant_id = ? AND crew_run_id = ?
-        ORDER BY created_at, id`,
-      )
-      .all(tenantId, crewRunId) as TaskDecisionRow[];
+  appendTaskDecisions(
+    first: string | readonly TaskDecisionRecord[],
+    second?: readonly TaskDecisionRecord[],
+  ): void {
+    assertCrewMutationAllowed();
+    const tenantId = typeof first === 'string' ? first : undefined;
+    const entries = typeof first === 'string' ? (second ?? []) : first;
+    if (entries.length === 0) return;
+    const tx = this.db.transaction(() => {
+      for (const entry of entries) {
+        if (tenantId !== undefined && entry.tenantId !== tenantId) {
+          throw new PostboxError('INVALID_BODY', 'task decision tenant mismatch');
+        }
+        this.insertTaskDecision(entry);
+      }
+    });
+    tx();
+  }
+
+  listTaskDecisions(
+    tenantId: string,
+    crewRunId: string,
+    taskId?: string | null,
+  ): TaskDecisionRecord[] {
+    const rows = (
+      taskId !== undefined && taskId !== null
+        ? this.db
+            .prepare(
+              `SELECT id, tenant_id AS tenantId, crew_run_id AS crewRunId, task_id AS taskId,
+                decision_class AS decisionClass, question, choice, rationale,
+                alternatives_rejected AS alternativesRejected, decided_by AS decidedBy,
+                created_at AS createdAt
+              FROM task_decision WHERE tenant_id = ? AND crew_run_id = ? AND task_id = ?
+              ORDER BY created_at, id`,
+            )
+            .all(tenantId, crewRunId, taskId)
+        : this.db
+            .prepare(
+              `SELECT id, tenant_id AS tenantId, crew_run_id AS crewRunId, task_id AS taskId,
+                decision_class AS decisionClass, question, choice, rationale,
+                alternatives_rejected AS alternativesRejected, decided_by AS decidedBy,
+                created_at AS createdAt
+              FROM task_decision WHERE tenant_id = ? AND crew_run_id = ?
+              ORDER BY created_at, id`,
+            )
+            .all(tenantId, crewRunId)
+    ) as TaskDecisionRow[];
     return rows.map((row) => ({
       ...row,
       alternativesRejected: JSON.parse(row.alternativesRejected) as string[],
@@ -1789,8 +1836,8 @@ export class SqliteStore implements Store {
         throw new PostboxError('CONFLICT', 'review already recorded for attempt');
       this.db
         .prepare(
-          `INSERT INTO review (id, tenant_id, crew_run_id, task_id, attempt, decision, feedback, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO review (id, tenant_id, crew_run_id, task_id, attempt, decision, feedback, findings_json, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           r.id,
@@ -1800,6 +1847,7 @@ export class SqliteStore implements Store {
           r.attempt,
           r.decision,
           r.feedback,
+          r.findings === undefined ? null : JSON.stringify(r.findings),
           r.createdAt,
         );
     });

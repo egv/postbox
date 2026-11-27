@@ -848,10 +848,41 @@ export class MemoryStore implements Store {
     this.taskDecisions.set(record.id, structuredClone(record));
   }
 
-  listTaskDecisions(tenantId: string, crewRunId: string): TaskDecisionRecord[] {
+  appendTaskDecisions(
+    first: string | readonly TaskDecisionRecord[],
+    second?: readonly TaskDecisionRecord[],
+  ): void {
+    assertCrewMutationAllowed();
+    const tenantId = typeof first === 'string' ? first : undefined;
+    const entries = typeof first === 'string' ? (second ?? []) : first;
+    const seen = new Set<string>();
+    for (const entry of entries) {
+      if (tenantId !== undefined && entry.tenantId !== tenantId) {
+        throw new PostboxError('INVALID_BODY', 'task decision tenant mismatch');
+      }
+      if (seen.has(entry.id) || this.taskDecisions.has(entry.id)) {
+        throw new PostboxError('CONFLICT', 'duplicate task decision');
+      }
+      seen.add(entry.id);
+    }
+    for (const entry of entries) {
+      this.taskDecisions.set(entry.id, structuredClone(entry));
+    }
+  }
+
+  listTaskDecisions(
+    tenantId: string,
+    crewRunId: string,
+    taskId?: string | null,
+  ): TaskDecisionRecord[] {
     return structuredClone(
       [...this.taskDecisions.values()]
-        .filter((row) => row.tenantId === tenantId && row.crewRunId === crewRunId)
+        .filter(
+          (row) =>
+            row.tenantId === tenantId &&
+            row.crewRunId === crewRunId &&
+            (taskId === undefined || taskId === null || row.taskId === taskId),
+        )
         .sort((a, b) => compareText(a.createdAt, b.createdAt) || compareText(a.id, b.id)),
     );
   }

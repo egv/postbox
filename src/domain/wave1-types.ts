@@ -1,10 +1,8 @@
 /**
  * Canonical shared domain contracts for Wave 1 & Wave 2 (specs 033–045).
  *
- * Step 0 Spine: freezes cross-track wire & store interfaces so parallel crews
- * (Crew A: Mission Control UI & Now Pulse, Crew B: Standalone Runner & Worktree
- * Pool, Crew C: Skills, Charter, Preflight & Red-Flags) import identical types
- * without colliding on shared files.
+ * Step 0 & Wave 2 Spine: freezes cross-track wire & store interfaces so parallel
+ * crews import identical types without colliding on shared files.
  */
 
 import type { CrewMemberState, CrewRunState } from './types';
@@ -56,6 +54,10 @@ export interface SlotProgressPulse {
 /** Calibrated finding severities (034): P1 blocks, in-diff lean P2 blocks, P3 advisory. */
 export type FindingSeverity = 'P1' | 'P2' | 'P3';
 
+export type ReviewFindingClass = 'security' | 'data_loss' | 'auth' | 'standard';
+
+export type ReviewFindingDisposition = 'blocking' | 'advisory' | 'deferred';
+
 export interface ReviewFinding {
   id: string;
   severity: FindingSeverity;
@@ -64,6 +66,10 @@ export interface ReviewFinding {
   inDiff: boolean;
   title: string;
   detail: string;
+  /** Non-deferrable risk class in Step-Back A-Rounds (034 FR-001/FR-006). */
+  class?: ReviewFindingClass | null;
+  /** Evaluated blocking vs deferred/advisory disposition on recorded reviews (034). */
+  disposition?: ReviewFindingDisposition;
   /** Required by anti-bloat rule when a P2 proposes adding code/abstractions (034). */
   deleteOrSimplifyTarget?: string | null;
   /** Populated when promoted or carried from a deterministic 037 RED FLAG check. */
@@ -103,6 +109,9 @@ export interface TaskDecisionRecord {
   decidedBy: string;
   createdAt: string;
 }
+
+/** Alias used by Wave 2 decision-ledger callers (036, 045). */
+export type TaskDecisionEntry = TaskDecisionRecord;
 
 // ---------------------------------------------------------------------------
 // Worktree Git Guards, Asymmetric Sessions, Quota & Runner Pool (033, 035, 040, 044)

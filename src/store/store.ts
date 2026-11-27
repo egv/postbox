@@ -24,6 +24,7 @@ import type {
   QuotaWindowState,
   RunGitState,
   TaskAttemptGitRecord,
+  TaskDecisionEntry,
   TaskDecisionRecord,
 } from '../domain/wave1-types';
 import type {
@@ -235,9 +236,15 @@ export interface Store {
   ): CrewChangeRecord | undefined;
   listCrewRecords(tenantId: string, runId: string): CrewChangeRecord[];
 
-  // Mission Control observability
+  // Mission Control observability & Wave 2 Decision Ledger (036, 043, 045)
   insertTaskDecision(record: TaskDecisionRecord): void;
-  listTaskDecisions(tenantId: string, crewRunId: string): TaskDecisionRecord[];
+  appendTaskDecisions(entries: readonly TaskDecisionEntry[]): void;
+  appendTaskDecisions(tenantId: string, entries: readonly TaskDecisionEntry[]): void;
+  listTaskDecisions(
+    tenantId: string,
+    crewRunId: string,
+    taskId?: string | null,
+  ): TaskDecisionRecord[];
   /** Omit the charter hash to preserve an existing pin, or pass null to clear it. */
   upsertRunGitState(state: RunGitState & { charterSha256?: string | null }): void;
   getRunGitState(tenantId: string, crewRunId: string): StoredRunGitState | undefined;

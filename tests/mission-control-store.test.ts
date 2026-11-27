@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type {
   QuotaWindowState,
+  ReviewFinding,
   RunGitState,
   TaskAttemptGitRecord,
   TaskDecisionRecord,
@@ -98,6 +99,68 @@ describe.each(backends)('%s Mission Control store storage', (_backend, make) => 
       'duplicate task decision',
     );
     expect(store.listTaskDecisions('missing', crewRunId)).toEqual([]);
+  });
+
+  it('appends batch task decisions atomically, filters by taskId, and round-trips Review.findings', () => {
+    store.appendTaskDecisions(tenantId, [
+      { ...decision, id: 'dec-1', taskId: 'task-a' },
+      { ...decision, id: 'dec-2', taskId: 'task-b', createdAt: later },
+    ]);
+    store.appendTaskDecisions([{ ...decision, id: 'dec-3', taskId: 'task-a', createdAt: later }]);
+    expect(store.listTaskDecisions(tenantId, crewRunId, 'task-a').map(({ id }) => id)).toEqual([
+      'dec-1',
+      'dec-3',
+    ]);
+    expect(store.listTaskDecisions(tenantId, crewRunId, 'task-b').map(({ id }) => id)).toEqual([
+      'dec-2',
+    ]);
+    expect(() =>
+      store.appendTaskDecisions(tenantId, [
+        { ...decision, id: 'dec-4', taskId: 'task-a' },
+        { ...decision, id: 'dec-1', taskId: 'task-a' },
+      ]),
+    ).toThrow('duplicate task decision');
+    expect(store.listTaskDecisions(tenantId, crewRunId).map(({ id }) => id)).toEqual([
+      'dec-1',
+      'dec-2',
+      'dec-3',
+    ]);
+
+    const finding: ReviewFinding = {
+      id: 'f-1',
+      severity: 'P2',
+      filePath: 'src/app.ts',
+      line: 42,
+      inDiff: false,
+      title: 'Out-of-diff cleanup',
+      detail: 'Deferred to follow-up task',
+      class: 'standard',
+      disposition: 'deferred',
+    };
+    store.insertReview({
+      id: 'rev-0',
+      tenantId,
+      crewRunId,
+      taskId: 'task-a',
+      attempt: 0,
+      decision: 'NEEDS_WORK',
+      feedback: 'legacy review without structured findings',
+      createdAt: time,
+    });
+    store.insertReview({
+      id: 'rev-1',
+      tenantId,
+      crewRunId,
+      taskId: 'task-a',
+      attempt: 1,
+      decision: 'SHIP',
+      feedback: 'scoped step-back round passed',
+      findings: [finding],
+      createdAt: later,
+    });
+    const reviews = store.listReviewsForTask('task-a');
+    expect(reviews[0]?.findings).toBeUndefined();
+    expect(reviews[1]?.findings).toEqual([finding]);
   });
 
   it('upserts and isolates run Git state, preserves omitted charter hashes, and clears explicit nulls', () => {
