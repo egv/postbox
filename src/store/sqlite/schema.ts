@@ -245,4 +245,74 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_reservation_held
   ON reservation(tenant_id, COALESCE(crew_run_id, ''), path) WHERE state = 'held';
 CREATE UNIQUE INDEX IF NOT EXISTS ux_reservation_held_abs
   ON reservation(tenant_id, path) WHERE state = 'held' AND path LIKE '/%';
+
+-- Wave 1 & 2 additive tables (specs 033, 036, 040, 044): pre-declared in Step 0
+-- so parallel crews never collide on schema.ts.
+CREATE TABLE IF NOT EXISTS task_decision (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  crew_run_id TEXT NOT NULL,
+  task_id TEXT,
+  decision_class TEXT NOT NULL CHECK (decision_class IN ('A','B','C')),
+  question TEXT NOT NULL,
+  choice TEXT NOT NULL,
+  rationale TEXT NOT NULL,
+  alternatives_rejected TEXT NOT NULL DEFAULT '[]',
+  decided_by TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_task_decision_run ON task_decision(tenant_id, crew_run_id, created_at);
+
+CREATE TABLE IF NOT EXISTS run_git_state (
+  tenant_id TEXT NOT NULL,
+  crew_run_id TEXT NOT NULL,
+  base_branch TEXT NOT NULL,
+  base_sha TEXT NOT NULL,
+  integration_branch TEXT NOT NULL,
+  integration_sha TEXT NOT NULL,
+  charter_sha256 TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, crew_run_id)
+);
+
+CREATE TABLE IF NOT EXISTS task_attempt_git (
+  tenant_id TEXT NOT NULL,
+  crew_run_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  base_sha TEXT NOT NULL,
+  reviewed_sha TEXT,
+  integrated_sha TEXT,
+  rescue_ref TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, crew_run_id, task_id, attempt)
+);
+
+CREATE TABLE IF NOT EXISTS pool_invite (
+  invite_id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  code_hash TEXT NOT NULL UNIQUE,
+  repo_scope TEXT NOT NULL,
+  allowed_roles TEXT NOT NULL DEFAULT '[]',
+  max_slots_ceiling INTEGER NOT NULL,
+  expires_at TEXT NOT NULL,
+  max_uses INTEGER NOT NULL,
+  used_count INTEGER NOT NULL DEFAULT 0,
+  created_by_actor_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_pool_invite_tenant ON pool_invite(tenant_id, repo_scope);
+
+CREATE TABLE IF NOT EXISTS slot_quota_state (
+  tenant_id TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('ok','soft_throttle','paused_limit')),
+  utilization_pct REAL,
+  resets_at TEXT,
+  reason TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, node_id, provider)
+);
 `;
