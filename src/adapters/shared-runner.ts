@@ -1,15 +1,25 @@
-import { spawn, execFile, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, sep } from 'node:path';
-import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
+import { Value } from '@sinclair/typebox/value';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { ReadBuffer, serializeMessage } from '@modelcontextprotocol/sdk/shared/stdio.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import catalog from '../../specs/026-github-crosshost-crews/contracts/mcp.schema.json';
+import {
+  maxRunCharterBytes,
+  poolInviteContract,
+  type PoolArtifactUploadInput,
+  type PoolGitStateInput,
+  type PoolGitStateResult,
+  type PoolPublicationInput,
+  type PoolPublicationResult,
+  type PoolRunCharterResult,
+} from '../contracts/runner-pool';
 import { canonicalCrewPayload } from '../store/store';
 import type {
   SharedArtifact,
@@ -18,14 +28,33 @@ import type {
   SharedDesignAuthorization,
   SharedRole,
 } from '../domain/shared';
+import type { SlotProgressPulse, WaitReason } from '../domain/wave1-types';
+import {
+  GitGuardError,
+  runGit,
+  validSha,
+  type GitAuthentication,
+  type GitIntegrationResult,
+} from './git-guards';
+import type { ProviderDriver } from './providers/types';
+import { QuotaRamGuard, type QuotaRamGuardOptions } from './quota-ram-guard';
+import { SessionPolicy, verifyCharterPin, type SessionPolicyOptions } from './session-policy';
+import { WorktreeSlotPool, validateWorktreeRemote, type WorktreeSlot } from './worktree-slots';
 
-const exec = promisify(execFile);
 const digest = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 const MAX_BYTES = 1024 * 1024;
 const definitions = catalog.$defs as Record<string, unknown>;
 const routes: Record<string, string> = Object.fromEntries(
   catalog.tools.map((tool) => [tool.name.replace('postbox_shared_', ''), tool.http.path]),
 );
+function poolOperation(operation: string) {
+  if (operation === 'quota_release') return poolInviteContract.quotaRelease;
+  if (operation === 'planning_authority') return poolInviteContract.planningAuthority;
+  if (operation === 'git_state') return poolInviteContract.gitState;
+  if (operation === 'run_charter') return poolInviteContract.runCharter;
+  if (operation === 'pool_publication') return poolInviteContract.publication;
+  return undefined;
+}
 function ensure(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
 }
@@ -154,8 +183,13 @@ function safeUrl(value: string): URL {
   );
   return url;
 }
-export function validateRunnerConfiguration(value: unknown): RunnerConfiguration {
-  const config = structuredClone(checked<RunnerConfiguration>('RunnerConfiguration', value));
+export function validateRunnerConfiguration(value: unknown, turnkey = false): RunnerConfiguration {
+  const schema = object(definitions.RunnerConfiguration);
+  ensure(
+    matches(turnkey ? { ...schema, allOf: undefined } : schema, value),
+    'invalid RunnerConfiguration',
+  );
+  const config = structuredClone(value as RunnerConfiguration);
   config.capabilities = config.capabilities ?? [];
   safeUrl(config.coordinatorUrl);
   config.artifactOrigins = config.artifactOrigins.map((origin) => {
@@ -194,16 +228,7 @@ export function validateRunnerConfiguration(value: unknown): RunnerConfiguration
   return structuredClone(config);
 }
 const within = (root: string, path: string) => path === root || path.startsWith(root + sep);
-const protectedRoots = [
-  join(homedir(), '.bb'),
-  join(homedir(), '.aws'),
-  join(homedir(), '.ssh'),
-  '/Users/egv/dev/bbplugin',
-  '/private/tmp/postbox-integration-024',
-  '/private/tmp/postbox-storage-025',
-  '/private/tmp/bbplugin-continuation',
-  '/private/tmp/postbox-github-crews-026',
-];
+const protectedRoots = [join(homedir(), '.aws'), join(homedir(), '.ssh')];
 async function canonicalRoot(root: string): Promise<string> {
   ensure(
     isAbsolute(root) && resolve(root) === root && root !== sep,
@@ -215,24 +240,15 @@ async function canonicalRoot(root: string): Promise<string> {
     ),
     'protected workspace root',
   );
-  ensure(!/fleetos/i.test(root), 'protected FleetOS workspace');
   ensure(
     (await realpath(root)) === root && (await lstat(root)).isDirectory(),
     'workspace symlink/canonical root rejected',
   );
   return root;
 }
-const gitEnv = {
-  GIT_CONFIG_NOSYSTEM: '1',
-  GIT_CONFIG_GLOBAL: '/dev/null',
-  GIT_OPTIONAL_LOCKS: '0',
-};
 async function git(root: string, args: string[]): Promise<string> {
-  const { stdout } = await exec(
-    '/usr/bin/git',
-    ['-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', ...args],
-    { cwd: root, env: gitEnv, maxBuffer: MAX_BYTES },
-  );
+  const { stdout } = await runGit(root, args);
+  ensure(Buffer.byteLength(stdout) <= MAX_BYTES, 'Git response exceeds the runner limit');
   return stdout;
 }
 async function verifyWorkspace(workspace: RunnerWorkspace) {
@@ -354,6 +370,7 @@ interface Invitation {
   changeRequestId?: string;
   blocker?: SharedBlocker;
   assignmentId?: string;
+  createdAt?: string;
 }
 interface Assignment {
   assignmentId: string;
@@ -389,6 +406,7 @@ interface Job {
   workspace: RunnerWorkspace;
   child?: ChildProcessWithoutNullStreams;
   client?: Client;
+  starting: boolean;
   live: boolean;
   waiting: boolean;
   fenced: boolean;
@@ -397,16 +415,69 @@ interface Job {
   renewSequence: number;
   progressDigest?: string;
   pending?: { operation: string; body: Record<string, unknown> };
+  stagedReview?: { slot: WorktreeSlot; recorded: boolean; submitted: boolean };
+  submitting?: Promise<void>;
   execution?: Promise<void>;
   cancellation?: Promise<void>;
   controller: AbortController;
   stopped?: () => void;
   outputDigest?: string;
+  pulse?: SlotProgressPulse;
+  guardRetry?: { code: GitGuardError['code']; slot?: WorktreeSlot };
 }
+
+type PendingPublication = Extract<
+  PoolPublicationResult,
+  { publications: unknown }
+>['publications'][number];
+type PublicationTarget = Omit<PendingPublication, 'artifacts'>;
+
+function samePublication(left: PublicationTarget, right: PublicationTarget): boolean {
+  return (
+    left.runId === right.runId &&
+    left.taskId === right.taskId &&
+    left.attempt === right.attempt &&
+    left.sourceDigest === right.sourceDigest &&
+    left.baseSha === right.baseSha &&
+    left.reviewedSha === right.reviewedSha
+  );
+}
+
+export interface TurnkeyPublication {
+  runId: string;
+  taskId: string;
+  attempt: number;
+  reviewedSha: string;
+  manifest: string;
+  evidence: string;
+  files: ReadonlyMap<string, Buffer>;
+}
+
+export interface TurnkeyRunnerOptions {
+  driver: ProviderDriver;
+  postboxHome: string;
+  repoScope: string;
+  remoteUrl: string;
+  baseBranch?: string;
+  gitAuthentication?: GitAuthentication;
+  quota?: QuotaRamGuardOptions;
+  sessions?: SessionPolicyOptions;
+  loadCharter?: (
+    runId: string,
+  ) => Promise<{ charterSha256: string; renderedMarkdown: string } | null>;
+  resolvePlanningReceipt?: (runId: string) => Promise<string | undefined>;
+  /** Publish content to a coordinator-granted origin. Source file URLs are relative to the manifest. */
+  publishArtifacts?: (
+    result: TurnkeyPublication,
+    authority: Omit<PoolArtifactUploadInput, 'manifest' | 'evidence' | 'files'>,
+  ) => Promise<{ sourceUri: string; evidenceUri: string }>;
+}
+
 export interface RunnerOptions {
   now?: () => number;
   mcpClient?: Client;
   onEvent?: (event: Readonly<Record<string, unknown>>) => void;
+  turnkey?: TurnkeyRunnerOptions;
 }
 class CoordinatorError extends Error {
   constructor(readonly code: string) {
@@ -456,6 +527,7 @@ export class SharedRunner {
   private stopping?: Promise<void>;
   private initialized = false;
   private heartbeatAt = 0;
+  private slotWaitReason?: WaitReason;
   private jobs = new Map<string, Job>();
   private claimRequests = new Map<
     string,
@@ -464,12 +536,81 @@ export class SharedRunner {
   private seen = new Set<string>();
   private now: () => number;
   private stepping?: Promise<void>;
+  private readonly pool?: WorktreeSlotPool;
+  private readonly quota?: QuotaRamGuard;
+  private readonly sessions?: SessionPolicy;
   constructor(
     config: unknown,
     private options: RunnerOptions = {},
   ) {
-    this.config = validateRunnerConfiguration(config);
+    this.config = validateRunnerConfiguration(config, options.turnkey !== undefined);
     this.now = options.now ?? Date.now;
+    if (options.turnkey) {
+      const { postboxHome, driver, publishArtifacts, repoScope, remoteUrl } = options.turnkey;
+      ensure(
+        isAbsolute(postboxHome) && resolve(postboxHome) === postboxHome && postboxHome !== sep,
+        'turnkey Postbox home must be a canonical absolute path',
+      );
+      ensure(
+        !protectedRoots.some((root) => within(root, postboxHome) || within(postboxHome, root)),
+        'protected Postbox home',
+      );
+      ensure(
+        /^[a-z0-9][a-z0-9._-]{0,127}\/[a-z0-9][a-z0-9._-]{0,127}$/i.test(repoScope) &&
+          !repoScope.includes('..'),
+        'invalid turnkey repository scope',
+      );
+      validateWorktreeRemote(remoteUrl);
+      ensure(
+        this.config.profiles.every((profile) => profile.provider === driver.id),
+        'turnkey session must use one provider',
+      );
+      ensure(
+        this.config.workspaces.every(({ isolation }) => isolation === 'isolated'),
+        'turnkey workspaces must be isolated',
+      );
+      ensure(
+        !this.config.profiles.some(({ role }) => role === 'worker') || publishArtifacts,
+        'turnkey workers require a source and evidence publisher',
+      );
+      ensure(
+        !within(join(postboxHome, 'worktrees'), this.config.credentialFile),
+        'credential cannot be inside the worktree pool',
+      );
+      const clock = { now: () => new Date(this.now()) };
+      this.pool = new WorktreeSlotPool({
+        postboxHome,
+        maxSlots: this.config.maxConcurrent,
+        detectBbExecutable: driver.id === 'bb' ? () => driver.detect() : undefined,
+        authentication: options.turnkey.gitAuthentication,
+      });
+      this.quota = new QuotaRamGuard({ ...options.turnkey.quota, clock });
+      this.sessions = new SessionPolicy(
+        { maxParallelWorkers: this.config.maxConcurrent, ...options.turnkey.sessions },
+        clock,
+      );
+    }
+  }
+  setPaused(paused: boolean): void {
+    this.quota?.setManuallyPaused(paused);
+  }
+
+  contributorStatus() {
+    const provider = this.options.turnkey?.driver.id;
+    const active = [...this.jobs.values()].filter((job) => !job.done && !job.fenced);
+    return {
+      registered: this.session !== undefined,
+      busySlots: active.length,
+      maxSlots: this.config.maxConcurrent,
+      provider,
+      quota: provider ? this.quota?.quota(provider) : null,
+      waitReason: this.slotWaitReason,
+      slots: active.map((job) => ({
+        kind: job.assignment.kind,
+        pulse: job.pulse,
+        waitReason: job.guardRetry?.code,
+      })),
+    };
   }
   private event(event: string, details: Record<string, unknown> = {}) {
     const entry = { event, at: new Date(this.now()).toISOString(), ...details };
@@ -479,7 +620,7 @@ export class SharedRunner {
   }
   private envelope(operation: string, seed: string, correlationId = seed) {
     return {
-      contractVersion: '1.0',
+      contractVersion: '1.0' as const,
       correlationId,
       requestId: digest(`${this.bootId}:${operation}:${seed}`),
     };
@@ -499,10 +640,13 @@ export class SharedRunner {
     body: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
     ensure(!this.stopped, 'runner stopped');
+    const pool = poolOperation(operation);
+    // The opt-in coordinator enforces pool claim and review gates at its HTTP routes.
+    const poolGated = this.options.turnkey && (operation === 'claim' || operation === 'review');
     // Retrying transport uncertainty uses exactly the same request envelope, never a new claim/result.
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        if (this.options.mcpClient) {
+        if (this.options.mcpClient && !pool && !poolGated) {
           const response = await this.options.mcpClient.callTool(
             { name: `postbox_shared_${operation}`, arguments: body },
             undefined,
@@ -519,11 +663,15 @@ export class SharedRunner {
           this.validateResponse(operation, value);
           return value;
         }
-        ensure(routes[operation], 'unknown coordinator operation');
-        const response = await fetch(new URL(routes[operation], this.config.coordinatorUrl), {
+        const path = pool?.path ?? routes[operation];
+        ensure(path, 'unknown coordinator operation');
+        const response = await fetch(new URL(path, this.config.coordinatorUrl), {
           method: 'POST',
           redirect: 'error',
-          signal: AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(10000)]),
+          signal: AbortSignal.any([
+            this.shutdown.signal,
+            AbortSignal.timeout(operation === 'pool_publication' ? 30_000 : 10_000),
+          ]),
           headers: { authorization: `Bearer ${this.bearer}`, 'content-type': 'application/json' },
           body: JSON.stringify(body),
         });
@@ -550,6 +698,11 @@ export class SharedRunner {
     return code;
   }
   private validateResponse(operation: string, value: unknown) {
+    const pool = poolOperation(operation);
+    if (pool) {
+      ensure(Value.Check(pool.outputSchema, value), 'invalid pool response');
+      return;
+    }
     const tool = catalog.tools.find((tool) => tool.name === `postbox_shared_${operation}`);
     ensure(tool && matches(tool.outputSchema, value), 'unknown or invalid coordinator response');
   }
@@ -570,6 +723,11 @@ export class SharedRunner {
     );
     this.bearer = (await readFile(this.config.credentialFile, 'utf8')).trim();
     ensure(this.bearer.length > 0 && !/\s/.test(this.bearer), 'invalid credential');
+    if (this.options.turnkey) {
+      ensure(await this.options.turnkey.driver.detect(), 'turnkey provider executable unavailable');
+      this.initialized = true;
+      return;
+    }
     for (const workspace of this.config.workspaces) {
       ensure(
         !within(workspace.root, this.config.credentialFile),
@@ -605,10 +763,12 @@ export class SharedRunner {
       runnerType: this.config.profiles.some((profile) => profile.transport === 'mcp')
         ? 'mcp'
         : 'cli',
-      provider: this.config.profiles
-        .map((profile) => profile.provider)
-        .join('+')
-        .slice(0, 128),
+      provider:
+        this.options.turnkey?.driver.id ??
+        this.config.profiles
+          .map((profile) => profile.provider)
+          .join('+')
+          .slice(0, 128),
     });
     ensure(
       typeof session.sessionId === 'string' &&
@@ -664,9 +824,12 @@ export class SharedRunner {
   }
   private async turn(): Promise<void> {
     if (this.stopped) return;
+    this.slotWaitReason = undefined;
     await this.register();
     if (this.stopped) return;
     const session = this.session!;
+    for (const provider of this.quota?.reconcileQuotaResumes() ?? [])
+      this.event('quota_resumed', { provider });
     if (this.now() - this.heartbeatAt >= 15000) {
       try {
         await this.call('heartbeat', {
@@ -674,7 +837,14 @@ export class SharedRunner {
           scopeId: this.config.scopeId,
           sessionId: session.sessionId,
           generation: session.generation,
-          activity: 'Supervising configured jobs',
+          activity: this.options.turnkey
+            ? JSON.stringify(
+                [...this.jobs.values()]
+                  .filter((job) => job.live && job.pulse)
+                  .slice(0, 4)
+                  .map(({ pulse }) => pulse),
+              ).slice(0, 2000)
+            : 'Supervising configured jobs',
         });
       } catch (error) {
         await Promise.all(
@@ -694,12 +864,42 @@ export class SharedRunner {
       else if ((job.done || job.waiting) && !job.acknowledged)
         await this.ack(job, [job.invitation.messageId]);
       if (
-        (job.live || job.waiting) &&
+        (job.live || job.waiting || job.guardRetry) &&
         !job.fenced &&
         this.now() >= Date.parse(job.assignment.renewBy) - 1000
       )
         await this.renew(job);
+      if (
+        job.guardRetry &&
+        !job.live &&
+        !job.starting &&
+        this.executionOpen(job) &&
+        this.quota &&
+        this.options.turnkey
+      ) {
+        const busySlots = [...this.jobs.values()].filter(
+          (other) =>
+            other !== job && !other.done && !other.fenced && (other.live || other.starting),
+        ).length;
+        const provider = this.options.turnkey.driver.id;
+        const gate = await this.quota.admit(provider, busySlots);
+        if (!gate.allowed) {
+          this.slotWaitReason = gate.waitReason;
+          this.event('slot_waiting', {
+            assignmentId: job.assignment.assignmentId,
+            provider,
+            ...gate,
+          });
+        } else if (this.executionOpen(job)) this.startExecution(job);
+      }
     }
+    if (
+      this.pool &&
+      session.roles.some((role) => role === 'worker' || role === 'reviewer') &&
+      ![...this.jobs.values()].some((job) => !job.done && !job.fenced)
+    )
+      await this.reconcilePublications();
+    if (this.stopped) return;
     for (const profile of this.config.profiles) {
       const response = await this.call('inbox', {
         contractVersion: '1.0',
@@ -748,11 +948,22 @@ export class SharedRunner {
           continue;
         }
         if (this.seen.has(invitation.messageId)) continue;
-        if (
-          [...this.jobs.values()].filter((job) => !job.done && !job.fenced).length >=
-          this.config.maxConcurrent
-        )
-          break;
+        const active = [...this.jobs.values()].filter((job) => !job.done && !job.fenced);
+        if (active.length >= this.config.maxConcurrent) break;
+        if (this.quota && this.options.turnkey) {
+          const admission = await this.quota.admit(this.options.turnkey.driver.id, active.length);
+          if (!admission.allowed) {
+            this.slotWaitReason = admission.waitReason;
+            this.event('slot_waiting', { provider: this.options.turnkey.driver.id, ...admission });
+            break;
+          }
+          if (
+            profile.role === 'reviewer' &&
+            active.filter((job) => job.profile.role === 'reviewer').length >=
+              this.sessions!.config.maxParallelReviewers
+          )
+            break;
+        }
         await this.claim(invitation, profile);
       }
     }
@@ -804,15 +1015,45 @@ export class SharedRunner {
     job.controller = new AbortController();
     this.jobs.set(invitation.messageId, job);
     this.seen.add(invitation.messageId);
-    job.execution = this.execute(job).catch(() =>
-      this.event('provider_change_rejected', { changeRequestId: invitation.changeRequestId }),
-    );
+    this.startExecution(job);
+  }
+  private async planningReceipt(invitation: Invitation): Promise<string | undefined> {
+    const { acceptedDesignReceiptId } = this.config;
+    const { turnkey } = this.options;
+    if (acceptedDesignReceiptId !== undefined || !turnkey) return acceptedDesignReceiptId;
+    if (turnkey.resolvePlanningReceipt) return turnkey.resolvePlanningReceipt(invitation.runId);
+    const { sessionId, generation } = this.session!;
+    const { scopeId } = this.config;
+    const { runId, messageId, correlationId } = invitation;
+    try {
+      const result = await this.call('planning_authority', {
+        ...this.envelope('planning_authority', messageId, correlationId),
+        scopeId,
+        runId,
+        sessionId,
+        generation,
+      });
+      ensure(result.scopeId === scopeId && result.runId === runId, 'planning authority mismatch');
+      if (typeof result.acceptedDesignReceiptId === 'string') return result.acceptedDesignReceiptId;
+    } catch (error) {
+      if (
+        !(error instanceof CoordinatorError) ||
+        !['DESIGN_NOT_ACCEPTED', 'FORBIDDEN', 'NOT_FOUND'].includes(error.code)
+      )
+        throw error;
+    }
   }
   private async claim(invitation: Invitation, profile: RunnerProfile) {
     if (this.stopped) return;
     let request = this.claimRequests.get(invitation.messageId);
     if (!request) {
       const session = this.session!;
+      const receipt =
+        profile.role === 'planner' ? await this.planningReceipt(invitation) : undefined;
+      if (profile.role === 'planner' && !receipt) {
+        this.event('planning_authority_unavailable', { runId: invitation.runId });
+        return;
+      }
       const body: Record<string, unknown> = {
         ...this.envelope('claim', invitation.messageId, invitation.correlationId),
         runId: invitation.runId,
@@ -824,7 +1065,7 @@ export class SharedRunner {
           ? {
               kind: 'planning',
               expectedPlanningAttempt: invitation.planningAttempt,
-              designReviewReceiptId: this.config.acceptedDesignReceiptId,
+              designReviewReceiptId: receipt,
             }
           : {
               kind: profile.role === 'worker' ? 'work' : 'review',
@@ -863,12 +1104,12 @@ export class SharedRunner {
         (workspace) => workspace.id === assignment.workspaceId,
       );
       ensure(workspace, 'assignment workspace not locally granted');
-      await verifyWorkspace(workspace);
+      if (!this.options.turnkey) await verifyWorkspace(workspace);
       if (this.stopped) return;
       if (assignment.kind === 'planning') {
         const authority = assignment.designAuthorization!;
         ensure(
-          authority.receiptId === this.config.acceptedDesignReceiptId &&
+          authority.receiptId === request.body.designReviewReceiptId &&
             authority.scopeId === this.config.scopeId &&
             authority.runId === assignment.runId &&
             authority.decision === 'SHIP',
@@ -880,6 +1121,7 @@ export class SharedRunner {
         assignment,
         profile,
         workspace,
+        starting: false,
         live: false,
         waiting: false,
         fenced: false,
@@ -895,9 +1137,7 @@ export class SharedRunner {
         kind: assignment.kind,
         processInstanceId: assignment.processInstanceId,
       });
-      job.execution = this.execute(job).catch(() => {
-        this.event('provider_result_rejected', { assignmentId: assignment.assignmentId });
-      });
+      this.startExecution(job);
     } catch (error) {
       if (this.stopped) {
         this.event('claim_cancelled', { processInstanceId: request.body.processInstanceId });
@@ -912,6 +1152,7 @@ export class SharedRunner {
           'CONFLICT',
           'CAPACITY_EXCEEDED',
           'NOT_READY',
+          'DEPENDENCY_BLOCKED',
           'STALE_ASSIGNMENT',
           'DESIGN_NOT_ACCEPTED',
           'FORBIDDEN',
@@ -923,6 +1164,23 @@ export class SharedRunner {
   }
   private executionOpen(job: Job) {
     return !this.stopped && !job.fenced && !job.controller.signal.aborted;
+  }
+  private startExecution(job: Job) {
+    job.starting = true;
+    job.execution = this.execute(job)
+      .catch((error) => {
+        if (job.change) {
+          this.event('provider_change_rejected', { changeRequestId: job.change.requestId });
+          return;
+        }
+        this.event('provider_result_rejected', {
+          assignmentId: job.assignment.assignmentId,
+          ...(error instanceof GitGuardError ? { code: error.code } : {}),
+        });
+      })
+      .finally(() => {
+        job.starting = false;
+      });
   }
   private async canStart(job: Job): Promise<boolean> {
     if (!this.executionOpen(job)) return false;
@@ -972,6 +1230,488 @@ export class SharedRunner {
     });
     return false;
   }
+  private turnkeyRun(runId: string) {
+    const options = this.options.turnkey!;
+    return {
+      tenantId: this.config.scopeId,
+      runId,
+      repoScope: options.repoScope,
+      remoteUrl: options.remoteUrl,
+      baseBranch: options.baseBranch,
+    };
+  }
+  private async gitState(input: PoolGitStateInput): Promise<PoolGitStateResult> {
+    return (await this.call('git_state', input)) as PoolGitStateResult;
+  }
+  private async prepareTurnkeyRun(runId: string) {
+    const pool = this.pool!;
+    const run = this.turnkeyRun(runId);
+    const authority = { ...this.poolSession(), runId, correlationId: randomUUID() };
+    const state = await this.gitState({ ...authority, action: 'get' });
+    const pin =
+      state.run ??
+      (
+        await this.gitState({
+          ...authority,
+          ...(await pool.resolveRemoteBase(run)),
+          action: 'pin_run',
+        })
+      ).run;
+    ensure(pin, 'coordinator did not pin the run base');
+    await pool.prepareRun({ ...run, ...pin });
+  }
+
+  private async loadTurnkeyCharter(job: Job, options: TurnkeyRunnerOptions) {
+    const { assignment, invitation } = job;
+    try {
+      if (options.loadCharter) {
+        const charter = await options.loadCharter(assignment.runId);
+        return verifyCharterPin(charter?.charterSha256, charter?.renderedMarkdown);
+      }
+      const state = (await this.call('run_charter', {
+        ...this.envelope('run-charter', assignment.assignmentId, invitation.correlationId),
+        scopeId: this.config.scopeId,
+        ...this.identity(assignment),
+        ...(assignment.kind === 'planning'
+          ? { planningAttempt: assignment.planningAttempt }
+          : { taskId: assignment.taskId, attempt: assignment.attempt }),
+      })) as PoolRunCharterResult;
+      ensure(state.runId === assignment.runId, 'charter belongs to another run');
+      if (!state.charter) return undefined;
+      const { charterSha256, renderedMarkdown } = state.charter;
+      ensure(
+        Buffer.byteLength(renderedMarkdown) <= maxRunCharterBytes,
+        'run charter exceeds the byte limit',
+      );
+      return verifyCharterPin(charterSha256, renderedMarkdown);
+    } catch (error) {
+      this.event('charter_rejected', { assignmentId: assignment.assignmentId });
+      throw error;
+    }
+  }
+
+  private async executeTurnkey(job: Job, options: TurnkeyRunnerOptions) {
+    const { assignment, invitation } = job;
+    const pool = this.pool!;
+    const sessions = this.sessions!;
+    const quota = this.quota!;
+    const runnerId = assignment.sessionId;
+    const target = {
+      runId: assignment.runId,
+      taskId: assignment.taskId ?? 'planning',
+      attempt: assignment.attempt ?? assignment.planningAttempt!,
+    };
+    const attempt = { ...target, tenantId: this.config.scopeId };
+    const correction = job.guardRetry;
+    job.guardRetry = undefined;
+    let slot = correction?.slot;
+    let reviewId: string | undefined;
+    job.live = true;
+    try {
+      if (!(await this.canStart(job))) return;
+      const pinned = await this.loadTurnkeyCharter(job, options);
+      await this.prepareTurnkeyRun(assignment.runId);
+      let previousReviewedSha: string | undefined;
+      if (assignment.kind === 'work' && target.attempt > 0 && !slot) {
+        const state = await this.gitState({
+          ...this.envelope('git-state-rework', assignment.assignmentId, invitation.correlationId),
+          scopeId: this.config.scopeId,
+          ...this.identity(assignment),
+          taskId: target.taskId,
+          attempt: target.attempt,
+          action: 'get_rework',
+        });
+        previousReviewedSha = state.previousReviewedSha ?? undefined;
+        if (!previousReviewedSha && state.previousEvidence) {
+          const pin = await this.turnkeyReviewEvidence(
+            { ...target, attempt: target.attempt - 1, ...state.previousEvidence },
+            job.workspace.repositoryId,
+            job.controller.signal,
+          );
+          previousReviewedSha = pin.reviewedSha;
+        }
+      }
+      const review =
+        assignment.kind === 'review'
+          ? await this.turnkeyReviewEvidence(
+              assignment,
+              job.workspace.repositoryId,
+              job.controller.signal,
+            )
+          : undefined;
+      slot ??= review
+        ? await pool.claimReview({
+            ...attempt,
+            baseSha: review.baseSha,
+            reviewedSha: review.reviewedSha,
+          })
+        : await pool.claimWork({ ...attempt, previousReviewedSha });
+      await canonicalRoot(slot.path);
+      await pool.verifySlot(slot);
+      job.workspace = { ...job.workspace, root: slot.path };
+      if (review) {
+        reviewId = sessions.beginReview(target, 'reviewer').id;
+        await this.verifyArtifacts(
+          assignment.artifacts,
+          assignment.sourceDigest!,
+          job.workspace,
+          assignment.requiredChecks,
+          undefined,
+          job.controller.signal,
+          review.baseSha,
+        );
+      }
+      if (!(await this.canStart(job)) || !this.executionOpen(job)) return;
+
+      const created = Date.parse(invitation.createdAt ?? '');
+      const resumeWindow = sessions.config.reworkAffinitySeconds * 1000;
+      if (
+        assignment.kind === 'work' &&
+        target.attempt > 0 &&
+        Number.isFinite(created) &&
+        this.now() - created < resumeWindow
+      ) {
+        const prior = [...this.jobs.values()].find(
+          (candidate) =>
+            candidate.done &&
+            candidate.assignment.kind === 'work' &&
+            candidate.assignment.sessionId === runnerId &&
+            candidate.assignment.runId === target.runId &&
+            candidate.assignment.taskId === target.taskId &&
+            candidate.assignment.attempt === target.attempt - 1,
+        );
+        if (prior) sessions.recordRework(target, runnerId);
+      }
+      const resume =
+        assignment.kind === 'work'
+          ? sessions.workerSession(target, runnerId, options.driver.id).resumeSessionId
+          : undefined;
+      this.event('provider_started', {
+        assignmentId: assignment.assignmentId,
+        provider: options.driver.id,
+        cwd: slot.path,
+      });
+      const providerSlot = slot;
+      const result = await options.driver.executeTurn({
+        cwd: slot.path,
+        role: job.profile.role,
+        prompt: this.turnkeyPrompt(
+          job,
+          slot,
+          pinned,
+          correction?.code === 'NO_FREE_WORKTREE_SLOT' ? undefined : correction?.code,
+        ),
+        resumeSessionId: resume,
+        signal: job.controller.signal,
+        recordProcess: (pid) => pool.recordProviderProcess(providerSlot, pid),
+        recordBbDispatch: (dispatch) => pool.recordBbDispatch(providerSlot, dispatch),
+        onPulse: (pulse) => {
+          job.pulse = pulse;
+          job.outputDigest = digest(
+            canonicalCrewPayload({ phase: pulse.phase, lastProgressAt: pulse.lastProgressAt }),
+          );
+          this.event('slot_progress', { assignmentId: assignment.assignmentId, pulse });
+        },
+        onQuota: (window) => quota.recordQuota(window),
+      });
+      if (!this.executionOpen(job)) return;
+
+      if (result.kind === 'quota') {
+        ensure(result.quota.provider === options.driver.id, 'provider quota identity mismatch');
+        quota.recordQuota(result.quota);
+        await pool.release(slot, { interrupted: true });
+        slot = undefined;
+        job.live = false;
+        await quota.hibernateAssignment(
+          result.quota,
+          target.attempt,
+          async ({ provider, resetsAt }) => {
+            this.event('quota_hibernating', {
+              assignmentId: assignment.assignmentId,
+              provider,
+              resetsAt,
+            });
+            if (!this.executionOpen(job)) return;
+            job.pending = {
+              operation: 'quota_release',
+              body: {
+                contractVersion: '1.0',
+                correlationId: invitation.correlationId,
+                scopeId: this.config.scopeId,
+                ...this.identity(assignment),
+                ...(assignment.kind === 'planning'
+                  ? { planningAttempt: assignment.planningAttempt }
+                  : { taskId: assignment.taskId, attempt: assignment.attempt }),
+                provider,
+                resetsAt,
+              },
+            };
+            await this.submitPending(job);
+          },
+        );
+        return;
+      }
+
+      if (!(await this.canStart(job))) return;
+      let outcome: unknown = result.outcome;
+      if (assignment.kind === 'work') {
+        if (result.outcome.outcome === 'completed') {
+          const completed = await this.publishTurnkeyWork(job, slot, result.outcome, options);
+          slot = undefined;
+          outcome = completed;
+          if (result.sessionId)
+            sessions.rememberWorkerSession(target, runnerId, options.driver.id, result.sessionId);
+        } else {
+          ensure(result.outcome.outcome === 'failed', 'invalid turnkey worker outcome');
+          await pool.release(slot, { interrupted: true });
+          slot = undefined;
+          outcome = {
+            outcome: 'failed',
+            note: 'Provider reported incomplete work',
+            evidenceDigest: digest(canonicalCrewPayload(result.outcome)),
+            ...(result.outcome.blocker ? { blocker: result.outcome.blocker } : {}),
+          };
+        }
+      } else if (assignment.kind === 'review') {
+        sessions.assertReviewTarget(reviewId!, target);
+        const { decision, feedback } = result.outcome;
+        ensure(
+          (decision === 'SHIP' || decision === 'NEEDS_WORK' || decision === 'MAJOR_RETHINK') &&
+            typeof feedback === 'string',
+          'invalid turnkey review outcome',
+        );
+        if (decision === 'SHIP') {
+          await this.prepareTurnkeyRun(assignment.runId);
+          job.stagedReview = { slot, recorded: false, submitted: false };
+        } else {
+          await pool.completeReview(slot, decision);
+        }
+        slot = undefined;
+        const verdict = { decision, feedback };
+        outcome = {
+          ...verdict,
+          sourceDigest: assignment.sourceDigest,
+          evidenceDigest: digest(
+            canonicalCrewPayload({ reviewedSha: review!.reviewedSha, ...verdict }),
+          ),
+        };
+      } else {
+        await pool.release(slot);
+        slot = undefined;
+      }
+      job.live = false;
+      if (this.executionOpen(job))
+        await this.reportResult(job, outcome, assignment.kind === 'work');
+      if (reviewId && job.done) sessions.finishReview(reviewId, target);
+    } catch (error) {
+      if (
+        !slot &&
+        error instanceof GitGuardError &&
+        error.code === 'NO_FREE_WORKTREE_SLOT' &&
+        this.executionOpen(job)
+      ) {
+        job.guardRetry = { code: error.code };
+        this.event('slot_waiting', { assignmentId: assignment.assignmentId, code: error.code });
+        return;
+      }
+      if (slot && error instanceof GitGuardError && this.executionOpen(job)) {
+        if (
+          assignment.kind === 'work' &&
+          ['DIRTY_WORKTREE', 'NO_COMMITS_PRODUCED', 'NO_REWORK_COMMIT'].includes(error.code)
+        ) {
+          job.guardRetry = { code: error.code, slot };
+          slot = undefined;
+        } else if (assignment.kind === 'review' && error.code === 'REVIEWER_MODIFIED_TREE') {
+          job.guardRetry = { code: error.code };
+        }
+      }
+      throw error;
+    } finally {
+      job.live = false;
+      if (reviewId) sessions.releaseReview(reviewId);
+      if (slot) await this.releaseInterruptedSlot(job, slot);
+    }
+  }
+  private async releaseInterruptedSlot(job: Job, slot: WorktreeSlot) {
+    try {
+      await this.pool!.release(slot, { interrupted: true });
+    } catch (error) {
+      if (!(error instanceof GitGuardError && error.code === 'STALE_WORKTREE_SLOT'))
+        this.event('worktree_quarantined', { assignmentId: job.assignment.assignmentId });
+    }
+  }
+  private turnkeyPrompt(
+    job: Job,
+    slot: WorktreeSlot,
+    charter?: string,
+    correction?: GitGuardError['code'],
+  ) {
+    const assignment = job.assignment;
+    const instructions =
+      assignment.kind === 'work'
+        ? 'Commit changes on the assigned branch and leave the worktree clean. Do not push. Return JSON with outcome and checks (each name and pass/fail status).'
+        : assignment.kind === 'review'
+          ? `Review ${slot.baseSha}...${slot.reviewedSha} without changing files or Git state. Return JSON with decision and feedback.`
+          : 'Return the proposed tasks as JSON with a tasks array.';
+    return [
+      instructions,
+      `Required checks: ${(assignment.requiredChecks ?? []).join(', ')}`,
+      assignment.context,
+      ...(correction
+        ? [
+            `The previous turn was rejected with ${correction}. Correct the issue and submit a fresh result for this attempt.`,
+          ]
+        : []),
+      ...(job.change ? [JSON.stringify(job.change)] : []),
+      ...(charter ? [charter] : []),
+    ].join('\n\n');
+  }
+  private async turnkeyReviewEvidence(
+    target: Pick<Assignment, 'runId' | 'taskId' | 'attempt' | 'sourceDigest' | 'artifacts'>,
+    repositoryId: string,
+    signal?: AbortSignal,
+  ) {
+    const evidence = target.artifacts.filter(({ kind }) => kind === 'evidence');
+    ensure(evidence.length === 1, 'expected one worktree evidence artifact');
+    const artifact = evidence[0]!;
+    const bytes = await this.artifactBytes(artifact.uri, artifact.digest, signal);
+    const pin = object(JSON.parse(bytes.toString('utf8')));
+    ensure(
+      pin.kind === 'postbox-worktree' &&
+        pin.runId === target.runId &&
+        pin.taskId === target.taskId &&
+        pin.attempt === target.attempt &&
+        pin.repositoryId === repositoryId &&
+        pin.sourceDigest === target.sourceDigest &&
+        typeof pin.baseSha === 'string' &&
+        validSha(pin.baseSha) &&
+        typeof pin.reviewedSha === 'string' &&
+        validSha(pin.reviewedSha),
+      'invalid pinned worktree evidence',
+    );
+    return { baseSha: pin.baseSha, reviewedSha: pin.reviewedSha };
+  }
+  private async publishTurnkeyWork(
+    job: Job,
+    slot: WorktreeSlot,
+    result: Record<string, unknown>,
+    options: TurnkeyRunnerOptions,
+  ) {
+    const { assignment, workspace } = job;
+    const checks = (assignment.requiredChecks ?? []).map((name) => {
+      ensure(
+        Array.isArray(result.checks) &&
+          result.checks.some((entry: unknown) => {
+            const check = object(entry);
+            return check.name === name && check.status === 'pass';
+          }),
+        'required provider check evidence missing',
+      );
+      return { name, status: 'pass' as const };
+    });
+    let outcome: Record<string, unknown> | undefined;
+    await this.pool!.completeWork(slot, async ({ reviewedSha, baseSha }) => {
+      ensure(reviewedSha && slot.branch, 'worker Git result is missing');
+      const paths = (
+        await git(slot.path, ['diff', '--no-ext-diff', '--name-only', '-z', baseSha, '--'])
+      )
+        .split('\0')
+        .filter(Boolean);
+      const manifest = await collectSourceManifest(
+        slot.path,
+        workspace.repositoryId,
+        baseSha,
+        paths,
+      );
+      const source = canonicalCrewPayload(manifest);
+      const sourceDigest = digest(source);
+      const evidence = canonicalCrewPayload({
+        kind: 'postbox-worktree',
+        runId: slot.runId,
+        taskId: slot.taskId,
+        attempt: slot.attempt,
+        repositoryId: workspace.repositoryId,
+        baseSha,
+        reviewedSha,
+        sourceDigest,
+        checks,
+      });
+      const evidenceDigest = digest(evidence);
+      const files = new Map<string, Buffer>();
+      for (const file of manifest.files) {
+        if (file.mode === 'deleted') continue;
+        const bytes = await readFile(join(slot.path, file.path));
+        ensure(digest(bytes) === file.digest, 'source changed after collection');
+        files.set(file.path, bytes);
+      }
+      ensure(await this.canStart(job), 'assignment fenced before publication');
+      const published = await options.publishArtifacts!(
+        {
+          runId: slot.runId,
+          taskId: slot.taskId,
+          attempt: slot.attempt,
+          reviewedSha,
+          manifest: source,
+          evidence,
+          files,
+        },
+        {
+          ...this.envelope(
+            'publish-artifacts',
+            assignment.assignmentId,
+            job.invitation.correlationId,
+          ),
+          scopeId: this.config.scopeId,
+          ...this.identity(assignment),
+          taskId: slot.taskId,
+          attempt: slot.attempt,
+        },
+      );
+      const artifacts: SharedArtifact[] = [
+        {
+          kind: 'source',
+          uri: published.sourceUri,
+          digest: sourceDigest,
+          shareWithTaskIds: [slot.taskId],
+        },
+        {
+          kind: 'evidence',
+          uri: published.evidenceUri,
+          digest: evidenceDigest,
+          shareWithTaskIds: [slot.taskId],
+        },
+      ];
+      const proofs = checks.map((check) => ({ ...check, evidenceDigest }));
+      await this.verifyArtifacts(
+        artifacts,
+        sourceDigest,
+        workspace,
+        assignment.requiredChecks,
+        proofs,
+        job.controller.signal,
+      );
+      ensure(await this.canStart(job), 'assignment fenced before Git push');
+      await runGit(
+        slot.repositoryPath,
+        ['push', '--porcelain', 'origin', `${reviewedSha}:refs/heads/${slot.branch}`],
+        { authentication: options.gitAuthentication },
+      );
+      await this.gitState({
+        ...this.identity(assignment),
+        scopeId: this.config.scopeId,
+        action: 'record_attempt',
+        correlationId: randomUUID(),
+        taskId: slot.taskId,
+        attempt: slot.attempt,
+        baseSha,
+        reviewedSha,
+        sourceDigest,
+      });
+      outcome = { outcome: 'completed', sourceDigest, evidenceDigest, checks: proofs, artifacts };
+    });
+    ensure(outcome, 'worker evidence publication missing');
+    return outcome;
+  }
   private async execute(job: Job) {
     if (!this.executionOpen(job)) return;
     const assignment = job.assignment;
@@ -993,6 +1733,10 @@ export class SharedRunner {
         await this.ack(job, [job.invitation.messageId]);
         return;
       }
+    }
+    if (this.options.turnkey) {
+      await this.executeTurnkey(job, this.options.turnkey);
+      return;
     }
     // Tokens/credential/local configuration never enter provider context, including MCP arguments.
     const context = {
@@ -1154,6 +1898,10 @@ export class SharedRunner {
       value = JSON.parse(stdout.toString('utf8'));
     }
     if (this.stopped || job.fenced) return;
+    await this.reportResult(job, value);
+  }
+  private async reportResult(job: Job, value: unknown, verifiedWorktree = false) {
+    const assignment = job.assignment;
     const envelope = this.envelope(
       assignment.kind === 'planning'
         ? job.change
@@ -1235,14 +1983,15 @@ export class SharedRunner {
             ),
           'required check evidence missing',
         );
-        await this.verifyArtifacts(
-          result.artifacts as SharedArtifact[],
-          result.sourceDigest as string,
-          job.workspace,
-          assignment.requiredChecks,
-          checks,
-          job.controller.signal,
-        );
+        if (!verifiedWorktree)
+          await this.verifyArtifacts(
+            result.artifacts as SharedArtifact[],
+            result.sourceDigest as string,
+            job.workspace,
+            assignment.requiredChecks,
+            checks,
+            job.controller.signal,
+          );
       }
       job.pending = { operation: 'outcome', body };
     } else {
@@ -1266,7 +2015,210 @@ export class SharedRunner {
     }
     await this.submitPending(job);
   }
-  private async submitPending(job: Job) {
+  private async publication(input: PoolPublicationInput): Promise<PoolPublicationResult> {
+    return (await this.call('pool_publication', input)) as PoolPublicationResult;
+  }
+  private poolSession() {
+    const { sessionId, generation } = this.session!;
+    return { scopeId: this.config.scopeId, sessionId, generation };
+  }
+  private async pendingPublications(): Promise<PendingPublication[]> {
+    const receipt = await this.publication({
+      ...this.poolSession(),
+      action: 'pending',
+      correlationId: randomUUID(),
+    });
+    ensure('publications' in receipt, 'pending publication response mismatch');
+    return receipt.publications;
+  }
+  private async reportPublication(target: PublicationTarget, integration: GitIntegrationResult) {
+    const { runId, taskId, attempt, sourceDigest, reviewedSha } = target;
+    const request = {
+      ...this.poolSession(),
+      runId,
+      taskId,
+      attempt,
+      sourceDigest,
+      reviewedSha,
+      correlationId: randomUUID(),
+    };
+    const receipt = await this.publication(
+      integration.kind === 'integrated'
+        ? {
+            ...request,
+            action: 'confirm',
+            integratedSha: integration.integrationSha,
+          }
+        : {
+            ...request,
+            action: 'conflict',
+            conflictingPaths: integration.paths,
+          },
+    );
+    const published = integration.kind === 'integrated';
+    ensure(
+      !('publications' in receipt) &&
+        samePublication(target, receipt) &&
+        (published
+          ? receipt.state === 'published' && receipt.integratedSha !== null
+          : receipt.state === 'conflict'),
+      'Git publication acknowledgement mismatch',
+    );
+    this.event(published ? 'publication_confirmed' : 'integration_conflict', {
+      runId: target.runId,
+      taskId: target.taskId,
+      attempt: target.attempt,
+      ...(integration.kind === 'integration_conflict' ? { paths: integration.paths } : {}),
+    });
+  }
+  private publicationDeferred(target: PublicationTarget, error: unknown) {
+    if (this.stopped) return;
+    this.event('publication_deferred', {
+      runId: target.runId,
+      taskId: target.taskId,
+      attempt: target.attempt,
+      code: error instanceof CoordinatorError ? error.code : 'UNKNOWN',
+    });
+  }
+  private async reconcilePublications() {
+    let publications: PendingPublication[];
+    try {
+      publications = await this.pendingPublications();
+    } catch (error) {
+      if (error instanceof CoordinatorError && error.code === 'STALE_ASSIGNMENT') throw error;
+      if (!this.stopped)
+        this.event('publication_discovery_failed', {
+          code: error instanceof CoordinatorError ? error.code : 'UNKNOWN',
+        });
+      return;
+    }
+    const pool = this.pool!;
+    for (const { artifacts, ...target } of publications) {
+      if (this.stopped) return;
+      let slot: WorktreeSlot | undefined;
+      try {
+        const workspace = this.config.workspaces[0]!;
+        const pin = await this.turnkeyReviewEvidence(
+          { ...target, artifacts },
+          workspace.repositoryId,
+        );
+        ensure(
+          pin.baseSha === target.baseSha && pin.reviewedSha === target.reviewedSha,
+          'durable publication does not match the source evidence',
+        );
+        await this.prepareTurnkeyRun(target.runId);
+        this.shutdown.signal.throwIfAborted();
+        slot = await pool.claimReview({ ...target, tenantId: this.config.scopeId });
+        await this.verifyArtifacts(
+          artifacts,
+          target.sourceDigest,
+          { ...workspace, root: slot.path },
+          [],
+          undefined,
+          this.shutdown.signal,
+          target.baseSha,
+        );
+        const { integration } = await pool.completeReview(slot, 'SHIP', async () => {
+          const current = await this.pendingPublications();
+          ensure(
+            current.some((entry) => samePublication(entry, target)),
+            'publication authority changed',
+          );
+          this.shutdown.signal.throwIfAborted();
+        });
+        slot = undefined;
+        ensure(integration, 'missing recovered integration result');
+        await this.reportPublication(target, integration);
+      } catch (error) {
+        this.publicationDeferred(target, error);
+      } finally {
+        if (slot)
+          await pool
+            .release(slot, { interrupted: true })
+            .catch((error: unknown) => this.publicationDeferred(target, error));
+      }
+    }
+  }
+  private async publishAcceptedReview(job: Job, body: Record<string, unknown>) {
+    const staged = job.stagedReview!;
+    const { assignment } = job;
+    ensure(assignment.sourceDigest && staged.slot.reviewedSha, 'publication pin missing');
+    const target = {
+      runId: assignment.runId,
+      taskId: staged.slot.taskId,
+      attempt: staged.slot.attempt,
+      sourceDigest: assignment.sourceDigest,
+      baseSha: staged.slot.baseSha,
+      reviewedSha: staged.slot.reviewedSha,
+    };
+    let accepted: Record<string, unknown> | undefined;
+    const { integration } = await this.pool!.completeReview(staged.slot, 'SHIP', async () => {
+      ensure(this.executionOpen(job), 'review publication cancelled');
+      if (!staged.recorded) {
+        const intent = await this.publication({
+          ...this.envelope(
+            'publication-intent',
+            assignment.assignmentId,
+            job.invitation.correlationId,
+          ),
+          action: 'intent',
+          scopeId: this.config.scopeId,
+          ...this.identity(assignment),
+          taskId: target.taskId,
+          attempt: target.attempt,
+          sourceDigest: target.sourceDigest,
+          baseSha: target.baseSha,
+          reviewedSha: target.reviewedSha,
+        });
+        ensure(
+          !('publications' in intent) &&
+            intent.state === 'intent' &&
+            samePublication(intent, target),
+          'durable publication intent mismatch',
+        );
+        staged.recorded = true;
+      }
+      ensure(this.executionOpen(job), 'review publication cancelled');
+      staged.submitted = true;
+      const result = await this.call('review', body);
+      ensure(
+        result.taskId === assignment.taskId &&
+          result.attempt === assignment.attempt &&
+          result.sourceDigest === assignment.sourceDigest &&
+          result.state === 'accepted',
+        'review acceptance identity mismatch',
+      );
+      ensure(this.executionOpen(job), 'review publication cancelled');
+      accepted = result;
+    });
+    job.stagedReview = undefined;
+    ensure(integration, 'missing review integration result');
+    if (integration.kind === 'integration_conflict' && !accepted) {
+      this.event('integration_conflict', {
+        assignmentId: assignment.assignmentId,
+        paths: integration.paths,
+      });
+      if (staged.submitted) {
+        job.fenced = true;
+        throw new Error('submitted review requires publication reconciliation');
+      }
+      body.decision = 'NEEDS_WORK';
+      body.feedback = `Integration conflict in ${integration.paths.join(', ')}`.slice(0, 2000);
+      return this.call('review', body);
+    }
+    ensure(accepted, 'review publication did not establish acceptance');
+    await this.reportPublication(target, integration).catch((error: unknown) =>
+      this.publicationDeferred(target, error),
+    );
+    return accepted;
+  }
+  private submitPending(job: Job): Promise<void> {
+    job.submitting ??= this.submitCurrent(job).finally(() => {
+      job.submitting = undefined;
+    });
+    return job.submitting;
+  }
+  private async submitCurrent(job: Job) {
     const pending = job.pending;
     if (!pending || this.stopped || job.fenced) return;
     try {
@@ -1276,8 +2228,30 @@ export class SharedRunner {
         await this.ack(job, [job.invitation.messageId]);
         if (!this.executionOpen(job)) return;
       }
-      const result = await this.call(pending.operation, pending.body);
+      const result =
+        pending.operation === 'review' && job.stagedReview
+          ? await this.publishAcceptedReview(job, pending.body)
+          : await this.call(pending.operation, pending.body);
       if (!this.executionOpen(job)) return;
+      if (pending.operation === 'quota_release') {
+        const { assignment } = job;
+        ensure(
+          result.assignmentId === assignment.assignmentId &&
+            (assignment.kind === 'planning'
+              ? result.planningAttempt === assignment.planningAttempt
+              : result.taskId === assignment.taskId && result.attempt === assignment.attempt),
+          'quota release identity mismatch',
+        );
+        job.pending = undefined;
+        job.done = true;
+        job.acknowledged = true;
+        this.event('quota_released', {
+          assignmentId: assignment.assignmentId,
+          attempt: assignment.attempt ?? assignment.planningAttempt,
+          retryCost: 0,
+        });
+        return;
+      }
       ensure(
         ['plan', 'change_amend'].includes(pending.operation)
           ? result.runId === job.assignment.runId
@@ -1310,7 +2284,7 @@ export class SharedRunner {
             blocker: pending.body.blocker,
           },
         };
-        await this.submitPending(job);
+        await this.submitCurrent(job);
         return;
       }
       job.pending = undefined;
@@ -1323,6 +2297,24 @@ export class SharedRunner {
       });
       if (!job.acknowledged) await this.ack(job, [job.invitation.messageId]);
     } catch (error) {
+      if (
+        error instanceof GitGuardError &&
+        error.code === 'REVIEWER_MODIFIED_TREE' &&
+        job.stagedReview &&
+        this.executionOpen(job)
+      ) {
+        const { slot, submitted } = job.stagedReview;
+        job.pending = undefined;
+        job.stagedReview = undefined;
+        if (!submitted) job.guardRetry = { code: error.code };
+        else job.fenced = true;
+        this.event('provider_result_rejected', {
+          assignmentId: job.assignment.assignmentId,
+          code: error.code,
+        });
+        await this.releaseInterruptedSlot(job, slot);
+        return;
+      }
       this.event('report_unknown_or_rejected', {
         assignmentId: job.assignment.assignmentId,
         code: error instanceof CoordinatorError ? error.code : 'UNKNOWN',
@@ -1351,7 +2343,7 @@ export class SharedRunner {
     this.event('acknowledged', { assignmentId: job.assignment.assignmentId });
   }
   private async renew(job: Job) {
-    if (this.stopped || job.fenced || (!job.live && !job.waiting)) return;
+    if (this.stopped || job.fenced || (!job.live && !job.waiting && !job.guardRetry)) return;
     const assignment = job.assignment;
     if (this.now() >= Date.parse(assignment.leaseExpiresAt)) {
       job.fenced = true;
@@ -1424,6 +2416,7 @@ export class SharedRunner {
     requiredChecks: string[] = [],
     checks?: SharedCheck[],
     signal?: AbortSignal,
+    baseSha?: string,
   ) {
     ensure(
       artifacts.length <= 32 &&
@@ -1434,6 +2427,10 @@ export class SharedRunner {
     ensure(source.digest === sourceDigest, 'source artifact mismatch');
     const bytes = await this.artifactBytes(source.uri, sourceDigest, signal);
     const manifest = checked<SourceManifest>('SourceManifest', JSON.parse(bytes.toString('utf8')));
+    ensure(
+      !baseSha || manifest.baseRevision === baseSha,
+      'source manifest does not match the pinned base',
+    );
     const sorted = {
       ...manifest,
       files: [...manifest.files].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
@@ -1487,7 +2484,15 @@ export class SharedRunner {
       );
   }
   private async cancel(job: Job, abortExecution = true) {
-    if (abortExecution) job.controller.abort();
+    if (abortExecution) {
+      job.controller.abort();
+      const slot = job.guardRetry?.slot;
+      job.guardRetry = undefined;
+      if (slot) await this.releaseInterruptedSlot(job, slot);
+      const staged = job.stagedReview?.slot;
+      job.stagedReview = undefined;
+      if (staged) await this.releaseInterruptedSlot(job, staged);
+    }
     const child = job.child;
     if (!child || child.exitCode !== null || child.signalCode !== null) {
       job.live = false;

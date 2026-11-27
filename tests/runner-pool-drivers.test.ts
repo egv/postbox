@@ -1,0 +1,630 @@
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  BbDriver,
+  detectInstalledProviders,
+  probeBbThreadSettlement,
+} from '../src/adapters/providers/bb';
+import { ClaudeCodeDriver } from '../src/adapters/providers/claude-code';
+import { CodexDriver } from '../src/adapters/providers/codex';
+import type { ProviderTurnRequest } from '../src/adapters/providers/types';
+import type { SlotProgressPulse } from '../src/domain/wave1-types';
+
+let root: string;
+let cwd: string;
+
+beforeEach(async () => {
+  root = await realpath(await mkdtemp(join(tmpdir(), 'postbox-provider-')));
+  cwd = join(root, 'worktree');
+  await mkdir(cwd);
+});
+
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  await rm(root, { recursive: true, force: true });
+});
+
+async function executable(name: string, body: string) {
+  const path = join(root, name);
+  await writeFile(path, `#!${process.execPath}\n${body}\n`, { mode: 0o700 });
+  return path;
+}
+
+const emit = 'const emit = (event) => process.stdout.write(JSON.stringify(event) + "\\n");';
+const input = `const prompt = require('node:fs').readFileSync(0, 'utf8');
+const args = process.argv.slice(2);
+const capture = { prompt, args, cwd: process.cwd(), token: process.env.POSTBOX_RUNNER_TOKEN,
+  gh: process.env.GH_TOKEN, options: process.env.NODE_OPTIONS };`;
+const idleBbThread = {
+  id: 'thr_job',
+  environmentId: 'env_worktree',
+  status: 'idle',
+  runtime: { displayStatus: 'idle' },
+  queuedMessageCount: 0,
+  activeBackgroundAgentCount: 0,
+};
+const idleBbActivity = {
+  activeBackgroundAgentCount: 0,
+  activeBackgroundCommandCount: 0,
+  activePlanModeCount: 0,
+  activeWorkflowCount: 0,
+};
+const idleBbRow = {
+  id: idleBbThread.id,
+  environmentId: idleBbThread.environmentId,
+  status: idleBbThread.status,
+  runtime: idleBbThread.runtime,
+  queuedWork: 'none',
+  hasPendingInteraction: false,
+  activity: idleBbActivity,
+};
+
+describe.skipIf(process.platform === 'win32')('standalone provider executable drivers', () => {
+  it('discovers canonical binaries on PATH, follows executable links and skips unsafe entries', async () => {
+    const claude = await executable('claude-real', '');
+    await symlink(claude, join(root, 'claude'));
+    await mkdir(join(root, 'codex'));
+    const bb = await executable('bb', '');
+    const nonExecutable = await executable('not-runnable', '');
+    await chmod(nonExecutable, 0o600);
+    vi.stubEnv('PATH', root);
+
+    expect(await new ClaudeCodeDriver().detect()).toBe(claude);
+    expect(await new BbDriver({ executable: bb }).detect()).toBe(bb);
+    expect(await new BbDriver({ executable: nonExecutable }).detect()).toBeNull();
+    expect(await new ClaudeCodeDriver({ executable: './claude' }).detect()).toBeNull();
+    expect(await detectInstalledProviders()).toEqual(['claude-code', 'bb']);
+  });
+
+  it('streams Claude tool phases before exit and passes a literal prompt through stdin', async () => {
+    const prompt = '--help; touch unsafe $(touch unsafe) `touch unsafe`\nUnicode: café';
+    vi.stubEnv('POSTBOX_RUNNER_TOKEN', 'runner-secret');
+    vi.stubEnv('GH_TOKEN', 'git-secret');
+    vi.stubEnv('NODE_OPTIONS', '--not-a-real-node-option');
+    const path = await executable(
+      'claude',
+      `${emit}
+${input}
+emit({ type: 'system', subtype: 'init', session_id: 'session-1' });
+for (const [name, command] of [['Read'], ['Edit'], ['Bash', 'npm test'], ['Bash', 'git push origin task']]) {
+  emit({ type: 'assistant', message: { content: [{ type: 'tool_use', name, input: { command } }] } });
+}
+const fs = require('node:fs');
+const done = setInterval(() => {
+  if (!fs.existsSync('ack')) return;
+  clearInterval(done);
+  emit({ type: 'result', subtype: 'success', session_id: 'session-1',
+    result: JSON.stringify({ outcome: 'completed', capture }) });
+}, 10);`,
+    );
+    const pulses: SlotProgressPulse[] = [];
+    const result = await new ClaudeCodeDriver({ executable: path }).executeTurn({
+      cwd,
+      prompt,
+      role: 'worker',
+      resumeSessionId: 'previous-1',
+      signal: AbortSignal.timeout(3000),
+      onPulse: (pulse) => {
+        pulses.push(pulse);
+        if (pulse.phase === 'pushing') void writeFile(join(cwd, 'ack'), '');
+      },
+    });
+
+    expect(pulses.map((pulse) => pulse.phase)).toEqual([
+      'reading',
+      'reading',
+      'editing',
+      'testing',
+      'pushing',
+    ]);
+    expect(result).toMatchObject({
+      kind: 'completed',
+      sessionId: 'session-1',
+      outcome: { outcome: 'completed', capture: { prompt, cwd } },
+    });
+    if (result.kind !== 'completed') throw new Error('Expected completed turn');
+    expect(result.outcome.capture).toEqual({
+      prompt,
+      cwd,
+      args: expect.arrayContaining([
+        '-p',
+        '--output-format',
+        'stream-json',
+        '--resume',
+        'previous-1',
+      ]),
+    });
+    await expect(readFile(join(cwd, 'unsafe'))).rejects.toHaveProperty('code', 'ENOENT');
+  });
+
+  it('uses a fresh Codex review session and extracts the final JSONL verdict', async () => {
+    const path = await executable(
+      'codex',
+      `${emit}
+${input}
+emit({ type: 'thread.started', thread_id: 'new-session' });
+emit({ type: 'item.completed', item: { type: 'agent_message', text: '{"decision":"NEEDS_WORK"}' } });
+emit({ type: 'item.started', item: { type: 'command_execution', command: 'git diff HEAD' } });
+emit({ type: 'item.completed', item: { type: 'agent_message', text: '\x60\x60\x60json\\n' +
+  JSON.stringify({ decision: 'SHIP', feedback: 'Looks good', capture }) + '\\n\x60\x60\x60' } });
+emit({ type: 'turn.completed' });`,
+    );
+    const onPulse = vi.fn();
+    const driver = new CodexDriver({ executable: path });
+    const result = await driver.executeTurn({
+      cwd,
+      prompt: 'Review the change',
+      role: 'reviewer',
+      resumeSessionId: 'prior',
+      onPulse,
+    });
+    expect(result).toMatchObject({
+      kind: 'completed',
+      sessionId: 'new-session',
+      outcome: {
+        decision: 'SHIP',
+        feedback: 'Looks good',
+        capture: {
+          prompt: 'Review the change',
+          cwd,
+          args: expect.arrayContaining(['exec', '--json', '--ephemeral', '-']),
+        },
+      },
+    });
+    expect(JSON.stringify(result)).not.toContain('prior');
+    expect(onPulse).toHaveBeenCalledWith(expect.objectContaining({ phase: 'reviewing' }));
+    await expect(driver.executeTurn({ cwd, prompt: 'Wrong role', role: 'worker' })).rejects.toThrow(
+      /structured worker outcome/,
+    );
+  });
+
+  it('resumes Codex with the exact worker session and discards an earlier failed draft', async () => {
+    const path = await executable(
+      'codex',
+      `${emit}
+${input}
+emit({ type: 'thread.started', thread_id: 'same-session' });
+emit({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ outcome: 'completed', capture }) } });
+emit({ type: 'turn.completed' });`,
+    );
+    const driver = new CodexDriver({ executable: path });
+    await expect(
+      driver.executeTurn({
+        cwd,
+        prompt: 'Rework',
+        role: 'worker',
+        resumeSessionId: 'same-session',
+      }),
+    ).resolves.toMatchObject({
+      kind: 'completed',
+      sessionId: 'same-session',
+      outcome: {
+        capture: {
+          args: [
+            'exec',
+            '--cd',
+            cwd,
+            '--sandbox',
+            'workspace-write',
+            'resume',
+            '--json',
+            '--',
+            'same-session',
+            '-',
+          ],
+        },
+      },
+    });
+    const broken = await executable(
+      'codex-failed',
+      `${emit}
+emit({ type: 'item.completed', item: { type: 'agent_message', text: '{"outcome":"completed"}' } });
+emit({ type: 'turn.failed', error: { message: 'Disconnected' } });`,
+    );
+    await expect(
+      new CodexDriver({ executable: broken }).executeTurn({ cwd, prompt: 'Work', role: 'worker' }),
+    ).rejects.toThrow(/codex.*failed/i);
+  });
+
+  it('rejects a worktree that was replaced with a symlink', async () => {
+    const binary = await executable(
+      'codex',
+      `${emit}
+emit({ type: 'item.completed', item: { type: 'agent_message', text: '{"outcome":"completed"}' } });
+emit({ type: 'turn.completed' });`,
+    );
+    const alias = join(root, 'aliased-worktree');
+    await symlink(cwd, alias);
+    await expect(
+      new CodexDriver({ executable: binary }).executeTurn({
+        cwd: alias,
+        prompt: 'Work',
+        role: 'worker',
+      }),
+    ).rejects.toThrow(/worktree must be a directory/);
+  });
+
+  it('waits for BB background commands to finish before reading final output', async () => {
+    const path = await executable(
+      'bb',
+      `${emit}
+${input}
+const fs = require('node:fs');
+const row = ${JSON.stringify(idleBbRow)};
+if (args[1] === 'spawn') {
+  if (args[args.indexOf('--environment') + 1] !== process.cwd() || !args.includes('prj_crew')) process.exit(2);
+  fs.writeFileSync('prompt', prompt);
+  emit({ id: row.id });
+} else if (args[1] === 'log') {
+  emit([{ seq: 1, type: 'tool_call', data: { name: 'Read' } }]);
+} else if (args[1] === 'show') {
+  emit({ thread: ${JSON.stringify(idleBbThread)}, environment: { path: process.cwd() } });
+} else if (args[1] === 'list') {
+  if (args.slice(2).join(' ') !== '--thread thr_job --include-hidden --include-archived --json') process.exit(2);
+  const count = fs.existsSync('activity-checks') ? Number(fs.readFileSync('activity-checks', 'utf8')) : 0;
+  fs.writeFileSync('activity-checks', String(count + 1));
+  emit([{ ...row, activity: { ...row.activity, activeBackgroundCommandCount: count === 0 ? 1 : 0 } }]);
+} else if (args[1] === 'output') {
+  emit({ output: '{"tasks":[{"key":"t1"}]}' });
+} else {
+  process.exit(9);
+}`,
+    );
+    const onPulse = vi.fn();
+    const recordBbDispatch = vi.fn<NonNullable<ProviderTurnRequest['recordBbDispatch']>>();
+    const driver = new BbDriver({ executable: path, projectId: 'prj_crew', pollIntervalMs: 10 });
+    await expect(
+      driver.executeTurn({
+        cwd,
+        prompt: 'Plan the work',
+        role: 'planner',
+        signal: AbortSignal.timeout(4000),
+        onPulse,
+        recordBbDispatch,
+      }),
+    ).resolves.toEqual({
+      kind: 'completed',
+      sessionId: 'thr_job',
+      outcome: { tasks: [{ key: 't1' }] },
+    });
+    expect(onPulse).toHaveBeenCalledTimes(2);
+    expect(recordBbDispatch.mock.calls.map(([dispatch]) => dispatch.state)).toEqual([
+      'dispatching',
+      'spawned',
+      'settled',
+    ]);
+    expect(await readFile(join(cwd, 'activity-checks'), 'utf8')).toBe('2');
+    expect(await readFile(join(cwd, 'prompt'), 'utf8')).toBe('Plan the work');
+  });
+
+  it.each([
+    {
+      label: 'a background agent',
+      row: { activity: { ...idleBbActivity, activeBackgroundAgentCount: 1 } },
+    },
+    {
+      label: 'a background command',
+      row: { activity: { ...idleBbActivity, activeBackgroundCommandCount: 1 } },
+    },
+    { label: 'active plan mode', row: { activity: { ...idleBbActivity, activePlanModeCount: 1 } } },
+    {
+      label: 'an active workflow',
+      row: { activity: { ...idleBbActivity, activeWorkflowCount: 1 } },
+    },
+    { label: 'a missing counter', row: { activity: { activeBackgroundAgentCount: 0 } } },
+    {
+      label: 'a nonnumeric counter',
+      row: { activity: { ...idleBbActivity, activeBackgroundCommandCount: '0' } },
+    },
+    { label: 'missing activity', row: { activity: undefined } },
+    { label: 'a different thread', row: { id: 'thr_other' } },
+    { label: 'a different environment', row: { environmentId: 'env_other' } },
+    { label: 'an active status', row: { status: 'active' } },
+    { label: 'an active runtime', row: { runtime: { displayStatus: 'running' } } },
+    { label: 'queued work', row: { queuedWork: 'waiting' } },
+    { label: 'a pending interaction', row: { hasPendingInteraction: true } },
+    { label: 'invalid JSON', list: 'process.stdout.write("{");' },
+    { label: 'a failed command', list: 'process.exit(2);' },
+  ])('withholds BB settlement for $label', async ({ row, list }) => {
+    const path = await executable(
+      'bb',
+      `${emit}
+const [, command] = process.argv.slice(2);
+if (command === 'show') {
+  emit({ thread: ${JSON.stringify(idleBbThread)}, environment: { path: ${JSON.stringify(cwd)} } });
+} else if (command === 'list') {
+  ${list ?? `emit(${JSON.stringify([{ ...idleBbRow, ...row }])});`}
+} else process.exit(2);`,
+    );
+    await expect(probeBbThreadSettlement(path, idleBbThread.id, cwd, root)).resolves.toBe(false);
+  });
+
+  it('terminates a running child and escalates to SIGKILL when SIGTERM is ignored', async () => {
+    const path = await executable(
+      'claude',
+      `${emit}
+const fs = require('node:fs');
+fs.writeFileSync('pid', String(process.pid));
+process.on('SIGTERM', () => fs.writeFileSync('term', 'received'));
+emit({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read' }] } });
+setInterval(() => {}, 50);`,
+    );
+    const controller = new AbortController();
+    const driver = new ClaudeCodeDriver({ executable: path, killGraceMs: 100 });
+    const result = driver.executeTurn({
+      cwd,
+      prompt: 'Work',
+      role: 'worker',
+      signal: controller.signal,
+      onPulse: (pulse) => {
+        if (pulse.summary === 'Reading files') controller.abort();
+      },
+    });
+    await expect(result).rejects.toHaveProperty('name', 'AbortError');
+    expect(await readFile(join(cwd, 'term'), 'utf8')).toBe('received');
+    const pid = Number(await readFile(join(cwd, 'pid'), 'utf8'));
+    expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+  }, 4000);
+
+  it('marks an active slot silent without losing its last known phase', async () => {
+    const path = await executable(
+      'codex',
+      `${emit}
+process.on('SIGTERM', () => process.exit(0));
+emit({ type: 'item.started', item: { type: 'command_execution', command: 'npm test' } });
+setInterval(() => {}, 50);`,
+    );
+    const controller = new AbortController();
+    const now = vi.spyOn(Date, 'now');
+    const pulses: SlotProgressPulse[] = [];
+    try {
+      await expect(
+        new CodexDriver({ executable: path, pulseIntervalMs: 10 }).executeTurn({
+          cwd,
+          prompt: 'Work',
+          role: 'worker',
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(3000)]),
+          onPulse: (pulse) => {
+            pulses.push(pulse);
+            if (pulse.phase === 'testing') {
+              if (pulse.isSilent) controller.abort();
+              else now.mockReturnValue(Date.parse(pulse.lastProgressAt!) + 300_000);
+            }
+          },
+        }),
+      ).rejects.toHaveProperty('name', 'AbortError');
+      expect(pulses.at(-1)).toMatchObject({
+        phase: 'testing',
+        silentSeconds: 300,
+        isSilent: true,
+        waitReason: 'silent_member',
+      });
+    } finally {
+      now.mockRestore();
+    }
+  }, 5000);
+
+  it.each([0, 1])(
+    'checks BB activity after stopping a cancelled turn (%i commands)',
+    async (commands) => {
+      const controller = new AbortController();
+      const recordBbDispatch = vi.fn<NonNullable<ProviderTurnRequest['recordBbDispatch']>>();
+      const path = await executable(
+        'bb',
+        `${emit}
+const fs = require('node:fs');
+const command = process.argv[3];
+if (command === 'spawn') {
+  fs.writeFileSync('dispatch', 'started');
+  setTimeout(() => emit({ id: 'thr_cancel' }), 250);
+} else if (command === 'stop' && process.argv[4] === 'thr_cancel') {
+  fs.writeFileSync('stopped', 'confirmed');
+  emit({ ok: true });
+} else if (command === 'show' && fs.existsSync('stopped')) {
+  emit({ thread: { ...${JSON.stringify(idleBbThread)}, id: 'thr_cancel', status: 'stopped' },
+    environment: { path: process.cwd() } });
+} else if (command === 'list' && fs.existsSync('stopped')) {
+  const row = ${JSON.stringify(idleBbRow)};
+  emit([{ ...row, id: 'thr_cancel', status: 'stopped',
+    activity: { ...row.activity, activeBackgroundCommandCount: ${commands} } }]);
+} else {
+  process.exit(2);
+}`,
+      );
+      const observer = setInterval(() => {
+        void readFile(join(cwd, 'dispatch')).then(
+          () => controller.abort(),
+          () => undefined,
+        );
+      }, 10);
+      try {
+        await expect(
+          new BbDriver({ executable: path, projectId: 'prj_crew' }).executeTurn({
+            cwd,
+            prompt: 'Work',
+            role: 'worker',
+            signal: AbortSignal.any([controller.signal, AbortSignal.timeout(4000)]),
+            recordBbDispatch,
+          }),
+        ).rejects.toHaveProperty('name', 'AbortError');
+        expect(await readFile(join(cwd, 'stopped'), 'utf8')).toBe('confirmed');
+        expect(recordBbDispatch.mock.lastCall?.[0].state).toBe(
+          commands === 0 ? 'settled' : 'spawned',
+        );
+      } finally {
+        clearInterval(observer);
+      }
+    },
+    6000,
+  );
+
+  it('classifies a structured Claude rejection even when the child exits successfully', async () => {
+    const resetsAt = Date.now() + 3_600_000;
+    const path = await executable(
+      'claude',
+      `${emit}
+emit({type:'rate_limit_event',rate_limit_info:{status:'rejected',resetsAt:${resetsAt}}});
+emit({type:'result',session_id:'quota-session',is_error:true,result:'Usage limit reached'});`,
+    );
+    await expect(
+      new ClaudeCodeDriver({ executable: path }).executeTurn({
+        cwd,
+        prompt: 'Work',
+        role: 'worker',
+      }),
+    ).resolves.toMatchObject({
+      kind: 'quota',
+      sessionId: 'quota-session',
+      quota: { state: 'paused_limit', resetsAt: new Date(resetsAt).toISOString() },
+    });
+  });
+
+  it('classifies nested Codex quota codes on terminal errors with their reset', async () => {
+    const reset = Math.floor(Date.now() / 1000) + 3600;
+    const path = await executable(
+      'codex-quota',
+      `${emit}
+emit({ type: 'thread.started', thread_id: 'quota-session' });
+emit({ type: 'turn.failed', error: { type: 'usage_limit_reached', resets_at: ${reset} } });
+process.exitCode = 1;`,
+    );
+    await expect(
+      new CodexDriver({ executable: path }).executeTurn({
+        cwd,
+        prompt: 'Work',
+        role: 'worker',
+      }),
+    ).resolves.toMatchObject({
+      kind: 'quota',
+      sessionId: 'quota-session',
+      quota: { state: 'paused_limit', resetsAt: new Date(reset * 1000).toISOString() },
+    });
+  });
+
+  it('does not pause Codex when a rate-limits telemetry request fails', async () => {
+    const message = 'Unable to fetch rate limits: connection refused';
+    const path = await executable(
+      'codex-telemetry',
+      `${emit}
+emit({ type: 'error', message: ${JSON.stringify(message)} });
+emit({ type: 'turn.failed', error: { type: 'connection_error', message: ${JSON.stringify(message)} } });
+process.exitCode = 1;`,
+    );
+    const driver = new CodexDriver({ executable: path });
+    await expect(driver.executeTurn({ cwd, prompt: 'Work', role: 'worker' })).rejects.toThrow(
+      /codex turn failed/,
+    );
+    expect(driver.classifyQuotaError({ code: 'request_rejected', status: 'rejected' })).toBeNull();
+  });
+
+  it('reports live soft quota telemetry and accepts successful in-flight work', async () => {
+    const resetsAt = Date.now() + 3_600_000;
+    const path = await executable(
+      'claude',
+      `${emit}
+emit({type:'rate_limit_event',rate_limit_info:{status:'allowed_warning',utilization:0.96,resetsAt:${resetsAt}}});
+emit({type:'result',session_id:'soft-session',structured_output:{outcome:'completed'}});`,
+    );
+    const onQuota = vi.fn();
+    await expect(
+      new ClaudeCodeDriver({ executable: path }).executeTurn({
+        cwd,
+        prompt: 'Work',
+        role: 'worker',
+        onQuota,
+      }),
+    ).resolves.toMatchObject({
+      kind: 'completed',
+      sessionId: 'soft-session',
+    });
+    expect(onQuota).toHaveBeenCalledWith(
+      expect.objectContaining({
+        state: 'soft_throttle',
+        utilizationPct: 96,
+        resetsAt: new Date(resetsAt).toISOString(),
+      }),
+    );
+  });
+});
+
+describe('provider quota diagnostics', () => {
+  const now = new Date('2026-11-27T12:00:00Z');
+
+  it('extracts explicit, relative, and fallback resets without echoing the diagnostic', () => {
+    const claude = new ClaudeCodeDriver();
+    const codex = new CodexDriver();
+    expect(
+      claude.classifyQuotaError(
+        "You've hit your weekly limit · resets at 2026-11-30T00:00:00Z",
+        now,
+      ),
+    ).toMatchObject({
+      state: 'paused_limit',
+      resetsAt: '2026-11-30T00:00:00.000Z',
+    });
+    expect(
+      codex.classifyQuotaError(
+        { type: 'error', status: 429, message: 'Retry after 90 seconds. token=secret' },
+        now,
+      ),
+    ).toMatchObject({
+      state: 'paused_limit',
+      resetsAt: '2026-11-27T12:01:30.000Z',
+    });
+    expect(JSON.stringify(codex.classifyQuotaError('HTTP 429 token=secret', now))).not.toContain(
+      'token=secret',
+    );
+    expect(codex.classifyQuotaError({ code: 'usage_limit_reached' }, now)).toMatchObject({
+      state: 'paused_limit',
+      resetsAt: '2026-11-27T12:30:00.000Z',
+    });
+    expect(codex.classifyQuotaError('HTTP 401: cannot authenticate', now)).toBeNull();
+    expect(
+      claude.classifyQuotaError("You've hit your limit · resets 2pm (Europe/Berlin)", now),
+    ).toMatchObject({
+      state: 'paused_limit',
+      resetsAt: '2026-11-27T13:00:00.000Z',
+    });
+    expect(
+      claude.classifyQuotaError(
+        { type: 'rate_limit_event', rate_limit_info: { status: 'allowed', utilization: 0.3 } },
+        now,
+      ),
+    ).toBeNull();
+  });
+
+  it('selects the later exhausted window and distinguishes low utilization from a 95% soft hold', () => {
+    const driver = new CodexDriver();
+    const rateLimits = (primary: number, secondary: number) => ({
+      type: 'rate_limits',
+      rate_limits: {
+        primary: { used_percent: primary, resets_at: Date.parse('2026-11-27T14:00:00Z') / 1000 },
+        secondary: {
+          used_percent: secondary,
+          resets_at: Date.parse('2026-12-01T14:00:00Z') / 1000,
+        },
+      },
+    });
+    expect(driver.classifyQuotaError(rateLimits(20, 80), now)).toBeNull();
+    expect(driver.classifyQuotaError(rateLimits(95, 94), now)).toMatchObject({
+      state: 'soft_throttle',
+      utilizationPct: 95,
+      resetsAt: '2026-11-27T14:00:00.000Z',
+    });
+    expect(driver.classifyQuotaError(rateLimits(100, 100), now)).toMatchObject({
+      state: 'paused_limit',
+      resetsAt: '2026-12-01T14:00:00.000Z',
+    });
+  });
+});
