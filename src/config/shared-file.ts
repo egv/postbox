@@ -1,6 +1,6 @@
 import { openSync, closeSync, fstatSync, readFileSync, realpathSync, constants } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { GitHubClient } from '../adapters/github';
+import { GitHubClient, PipelineGitHubClient } from '../adapters/github';
 import { validateSharedConfiguration } from '../contracts/shared';
 import type { SharedConfiguration } from '../domain/shared';
 
@@ -67,14 +67,17 @@ export function loadSharedFile(path: string): SharedConfiguration {
       'privateKeyFile',
       'apiVersion',
       'maxPages',
+      'pipelineExtensions',
     ]);
     if (
       !['baseUrl', 'appId', 'appSlug'].every((k) => typeof github[k] === 'string') ||
+      (github.pipelineExtensions !== undefined && typeof github.pipelineExtensions !== 'boolean') ||
       !Array.isArray(value.acceptedDesigns) ||
       value.acceptedDesigns.length === 0
     )
       throw new Error('invalid private authority');
-    const client = new GitHubClient({
+    const ClientClass = github.pipelineExtensions === true ? PipelineGitHubClient : GitHubClient;
+    const client = new ClientClass({
       baseUrl: github.baseUrl as string,
       appId: github.appId as string,
       appSlug: github.appSlug as string,

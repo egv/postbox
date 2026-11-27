@@ -17,6 +17,7 @@ import { readAvailableMemoryMb } from '../adapters/quota-ram-guard';
 import {
   SharedRunner,
   type RunnerConfiguration,
+  type RunnerProfile,
   type TurnkeyRunnerOptions,
 } from '../adapters/shared-runner';
 import { validateWorktreeRemote } from '../adapters/worktree-slots';
@@ -282,6 +283,10 @@ async function makeRunner(context: Context, settings: PoolJoinConfig, signal: Ab
   const driver = factories[selected.id](selected.executable);
   const defaultRemote = `https://github.com/${settings.repoScope}.git`;
   const remoteUrl = validateWorktreeRemote(context.env.POSTBOX_GIT_REMOTE ?? defaultRemote);
+  const profileRoles: Array<RunnerProfile['role']> = [
+    ...settings.roles,
+    ...(settings.capabilities.includes('qa') ? (['qa'] as const) : []),
+  ];
   const runnerConfig: RunnerConfiguration = {
     coordinatorUrl: coordinator.origin,
     credentialFile,
@@ -289,7 +294,7 @@ async function makeRunner(context: Context, settings: PoolJoinConfig, signal: Ab
     capabilities: settings.capabilities,
     hostId: settings.hostId,
     agentId: `postbox-${settings.hostId}`,
-    profiles: settings.roles.map((role) => ({
+    profiles: profileRoles.map((role) => ({
       role,
       provider: driver.id,
       transport: 'cli',

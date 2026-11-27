@@ -9,7 +9,6 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { ReadBuffer, serializeMessage } from '@modelcontextprotocol/sdk/shared/stdio.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
-import catalog from '../../specs/026-github-crosshost-crews/contracts/mcp.schema.json';
 import {
   maxRunCharterBytes,
   poolInviteContract,
@@ -20,11 +19,13 @@ import {
   type PoolPublicationResult,
   type PoolRunCharterResult,
 } from '../contracts/runner-pool';
+import { sharedCatalog, sharedSchemaDefinitions } from '../contracts/shared-schema';
 import { canonicalCrewPayload } from '../store/store';
 import type {
+  CanonicalSharedRole,
   SharedArtifact,
-  SharedCheck,
   SharedBlocker,
+  SharedCheck,
   SharedDesignAuthorization,
   SharedRole,
 } from '../domain/shared';
@@ -33,6 +34,7 @@ import {
   GitGuardError,
   runGit,
   validSha,
+  verifyReviewerTree,
   type GitAuthentication,
   type GitIntegrationResult,
 } from './git-guards';
@@ -43,9 +45,9 @@ import { WorktreeSlotPool, validateWorktreeRemote, type WorktreeSlot } from './w
 
 const digest = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 const MAX_BYTES = 1024 * 1024;
-const definitions = catalog.$defs as Record<string, unknown>;
+const definitions = sharedSchemaDefinitions;
 const routes: Record<string, string> = Object.fromEntries(
-  catalog.tools.map((tool) => [tool.name.replace('postbox_shared_', ''), tool.http.path]),
+  sharedCatalog.map((tool) => [tool.name.replace('postbox_shared_', ''), tool.http.path]),
 );
 function poolOperation(operation: string) {
   if (operation === 'quota_release') return poolInviteContract.quotaRelease;
@@ -115,6 +117,7 @@ function matches(schemaValue: unknown, value: unknown): boolean {
       }
     }
   }
+  if (schema.type === 'null' && value !== null) return false;
   if (schema.type === 'boolean' && typeof value !== 'boolean') return false;
   if (schema.type === 'integer' && !Number.isInteger(value)) return false;
   if (typeof schema.minimum === 'number' && (typeof value !== 'number' || value < schema.minimum))
@@ -143,7 +146,7 @@ function checked<T>(name: string, value: unknown): T {
   return value as T;
 }
 export interface RunnerProfile {
-  role: SharedRole;
+  role: CanonicalSharedRole;
   provider: string;
   transport: 'cli' | 'mcp';
   executable: string;
@@ -355,7 +358,7 @@ interface Session {
   hostId: string;
   agentId: string;
   status: string;
-  roles: SharedRole[];
+  roles: Array<SharedRole | 'qa'>;
 }
 interface Invitation {
   messageId: string;
@@ -367,6 +370,7 @@ interface Invitation {
   attempt?: number;
   planningAttempt?: number;
   sourceDigest?: string;
+  reviewedIntegrationSha?: string;
   changeRequestId?: string;
   blocker?: SharedBlocker;
   assignmentId?: string;
@@ -374,7 +378,7 @@ interface Invitation {
 }
 interface Assignment {
   assignmentId: string;
-  kind: 'planning' | 'work' | 'review';
+  kind: 'planning' | 'work' | 'review' | 'qa';
   runId: string;
   scopeId?: string;
   taskId?: string;
@@ -396,6 +400,7 @@ interface Assignment {
   requiredChecks?: string[];
   artifacts: SharedArtifact[];
   sourceDigest?: string;
+  reviewedIntegrationSha?: string;
   designAuthorization?: SharedDesignAuthorization;
 }
 interface Job {
@@ -703,7 +708,7 @@ export class SharedRunner {
       ensure(Value.Check(pool.outputSchema, value), 'invalid pool response');
       return;
     }
-    const tool = catalog.tools.find((tool) => tool.name === `postbox_shared_${operation}`);
+    const tool = sharedCatalog.find((tool) => tool.name === `postbox_shared_${operation}`);
     ensure(tool && matches(tool.outputSchema, value), 'unknown or invalid coordinator response');
   }
   private async initialize() {
@@ -755,7 +760,9 @@ export class SharedRunner {
       hostId: this.config.hostId,
       agentId: this.config.agentId,
       bootId: this.bootId,
-      roles: this.config.profiles.map((profile) => profile.role),
+      roles: this.config.profiles
+        .map((profile) => profile.role)
+        .filter((role) => role !== 'qa' || !this.config.capabilities!.includes('qa')),
       // One validated identity-wide vector, stable across registration retries; grants remain authoritative.
       capabilities: [...this.config.capabilities!],
       workspaceIds: this.config.workspaces.map((workspace) => workspace.id),
@@ -937,9 +944,11 @@ export class SharedRunner {
             ? 'planning_request'
             : profile.role === 'worker'
               ? 'work_available'
-              : 'review_available';
+              : profile.role === 'qa'
+                ? 'qa_available'
+                : 'review_available';
         if (invitation.kind !== kind) {
-          if (['assignment', 'review_assigned'].includes(invitation.kind)) {
+          if (['assignment', 'review_assigned', 'qa_assigned'].includes(invitation.kind)) {
             const job = [...this.jobs.values()].find(
               (job) => job.assignment.assignmentId === invitation.assignmentId,
             );
@@ -958,9 +967,9 @@ export class SharedRunner {
             break;
           }
           if (
-            profile.role === 'reviewer' &&
-            active.filter((job) => job.profile.role === 'reviewer').length >=
-              this.sessions!.config.maxParallelReviewers
+            (profile.role === 'reviewer' || profile.role === 'qa') &&
+            active.filter((job) => job.profile.role === 'reviewer' || job.profile.role === 'qa')
+              .length >= this.sessions!.config.maxParallelReviewers
           )
             break;
         }
@@ -1067,14 +1076,20 @@ export class SharedRunner {
               expectedPlanningAttempt: invitation.planningAttempt,
               designReviewReceiptId: receipt,
             }
-          : {
-              kind: profile.role === 'worker' ? 'work' : 'review',
-              taskId: invitation.taskId,
-              expectedAttempt: invitation.attempt,
-              ...(profile.role === 'reviewer'
-                ? { expectedSourceDigest: invitation.sourceDigest }
-                : {}),
-            }),
+          : profile.role === 'qa'
+            ? {
+                kind: 'qa',
+                expectedAttempt: invitation.attempt,
+                expectedIntegrationSha: invitation.reviewedIntegrationSha,
+              }
+            : {
+                kind: profile.role === 'worker' ? 'work' : 'review',
+                taskId: invitation.taskId,
+                expectedAttempt: invitation.attempt,
+                ...(profile.role === 'reviewer'
+                  ? { expectedSourceDigest: invitation.sourceDigest }
+                  : {}),
+              }),
       };
       request = { body, profile };
       this.claimRequests.set(invitation.messageId, request);
@@ -1083,7 +1098,11 @@ export class SharedRunner {
       const raw = await this.call('claim', request.body);
       if (this.stopped) return;
       const assignment = checked<Assignment>(
-        profile.role === 'planner' ? 'PlanningAssignment' : 'ExecutionAssignment',
+        profile.role === 'planner'
+          ? 'PlanningAssignment'
+          : profile.role === 'qa'
+            ? 'QaAssignment'
+            : 'ExecutionAssignment',
         raw,
       );
       ensure(
@@ -1097,7 +1116,10 @@ export class SharedRunner {
       ensure(
         profile.role === 'planner'
           ? assignment.planningAttempt === invitation.planningAttempt
-          : assignment.taskId === invitation.taskId && assignment.attempt === invitation.attempt,
+          : profile.role === 'qa'
+            ? assignment.attempt === invitation.attempt &&
+              assignment.reviewedIntegrationSha === invitation.reviewedIntegrationSha
+            : assignment.taskId === invitation.taskId && assignment.attempt === invitation.attempt,
         'assignment attempt mismatch',
       );
       const workspace = this.config.workspaces.find(
@@ -1214,10 +1236,16 @@ export class SharedRunner {
         lease.memberId === assignment.memberId &&
         (assignment.kind === 'planning'
           ? lease.planningAttempt === assignment.planningAttempt
-          : lease.taskId === assignment.taskId &&
-            lease.attempt === assignment.attempt &&
-            task?.attempt === assignment.attempt &&
-            (assignment.kind !== 'review' || task?.sourceDigest === assignment.sourceDigest));
+          : assignment.kind === 'qa'
+            ? lease.attempt === assignment.attempt &&
+              lease.reviewedIntegrationSha === assignment.reviewedIntegrationSha &&
+              status.qaState === 'in_qa' &&
+              status.qaAttempt === assignment.attempt &&
+              status.reviewedIntegrationSha === assignment.reviewedIntegrationSha
+            : lease.taskId === assignment.taskId &&
+              lease.attempt === assignment.attempt &&
+              task?.attempt === assignment.attempt &&
+              (assignment.kind !== 'review' || task?.sourceDigest === assignment.sourceDigest));
       if (current) return true;
     } catch {
       /* An unknown or rejected authority read cannot authorize a new process. */
@@ -1258,7 +1286,7 @@ export class SharedRunner {
         })
       ).run;
     ensure(pin, 'coordinator did not pin the run base');
-    await pool.prepareRun({ ...run, ...pin });
+    return pool.prepareRun({ ...run, ...pin });
   }
 
   private async loadTurnkeyCharter(job: Job, options: TurnkeyRunnerOptions) {
@@ -1274,7 +1302,7 @@ export class SharedRunner {
         ...this.identity(assignment),
         ...(assignment.kind === 'planning'
           ? { planningAttempt: assignment.planningAttempt }
-          : { taskId: assignment.taskId, attempt: assignment.attempt }),
+          : { taskId: assignment.taskId ?? assignment.runId, attempt: assignment.attempt }),
       })) as PoolRunCharterResult;
       ensure(state.runId === assignment.runId, 'charter belongs to another run');
       if (!state.charter) return undefined;
@@ -1298,7 +1326,8 @@ export class SharedRunner {
     const runnerId = assignment.sessionId;
     const target = {
       runId: assignment.runId,
-      taskId: assignment.taskId ?? 'planning',
+      taskId:
+        assignment.kind === 'qa' ? `qa-${assignment.runId}` : (assignment.taskId ?? 'planning'),
       attempt: assignment.attempt ?? assignment.planningAttempt!,
     };
     const attempt = { ...target, tenantId: this.config.scopeId };
@@ -1310,7 +1339,7 @@ export class SharedRunner {
     try {
       if (!(await this.canStart(job))) return;
       const pinned = await this.loadTurnkeyCharter(job, options);
-      await this.prepareTurnkeyRun(assignment.runId);
+      const runPin = await this.prepareTurnkeyRun(assignment.runId);
       let previousReviewedSha: string | undefined;
       if (assignment.kind === 'work' && target.attempt > 0 && !slot) {
         const state = await this.gitState({
@@ -1345,7 +1374,13 @@ export class SharedRunner {
             baseSha: review.baseSha,
             reviewedSha: review.reviewedSha,
           })
-        : await pool.claimWork({ ...attempt, previousReviewedSha });
+        : assignment.kind === 'qa'
+          ? await pool.claimReview({
+              ...attempt,
+              baseSha: runPin.baseSha,
+              reviewedSha: assignment.reviewedIntegrationSha!,
+            })
+          : await pool.claimWork({ ...attempt, previousReviewedSha });
       await canonicalRoot(slot.path);
       await pool.verifySlot(slot);
       job.workspace = { ...job.workspace, root: slot.path };
@@ -1360,6 +1395,8 @@ export class SharedRunner {
           job.controller.signal,
           review.baseSha,
         );
+      } else if (assignment.kind === 'qa') {
+        reviewId = sessions.beginReview(target, 'qa').id;
       }
       if (!(await this.canStart(job)) || !this.executionOpen(job)) return;
 
@@ -1441,7 +1478,7 @@ export class SharedRunner {
                 ...this.identity(assignment),
                 ...(assignment.kind === 'planning'
                   ? { planningAttempt: assignment.planningAttempt }
-                  : { taskId: assignment.taskId, attempt: assignment.attempt }),
+                  : { taskId: assignment.taskId ?? assignment.runId, attempt: assignment.attempt }),
                 provider,
                 resetsAt,
               },
@@ -1474,10 +1511,11 @@ export class SharedRunner {
         }
       } else if (assignment.kind === 'review') {
         sessions.assertReviewTarget(reviewId!, target);
-        const { decision, feedback } = result.outcome;
+        const { decision, feedback, findings } = result.outcome;
         ensure(
           (decision === 'SHIP' || decision === 'NEEDS_WORK' || decision === 'MAJOR_RETHINK') &&
-            typeof feedback === 'string',
+            typeof feedback === 'string' &&
+            (findings === undefined || Array.isArray(findings)),
           'invalid turnkey review outcome',
         );
         if (decision === 'SHIP') {
@@ -1487,13 +1525,41 @@ export class SharedRunner {
           await pool.completeReview(slot, decision);
         }
         slot = undefined;
-        const verdict = { decision, feedback };
+        const verdict = {
+          decision,
+          feedback,
+          ...(findings !== undefined ? { findings } : {}),
+        };
         outcome = {
           ...verdict,
           sourceDigest: assignment.sourceDigest,
           evidenceDigest: digest(
             canonicalCrewPayload({ reviewedSha: review!.reviewedSha, ...verdict }),
           ),
+        };
+      } else if (assignment.kind === 'qa') {
+        sessions.assertReviewTarget(reviewId!, target);
+        await verifyReviewerTree(slot.path, assignment.reviewedIntegrationSha!);
+        const headSha = (await git(slot.path, ['rev-parse', 'HEAD'])).trim();
+        const observedTreeSha = (await git(slot.path, ['rev-parse', 'HEAD^{tree}'])).trim();
+        const { verdict, criteriaChecks, commandEvidence, findings = [] } = result.outcome;
+        ensure(
+          (verdict === 'QA_PASS' || verdict === 'QA_FAIL') &&
+            Array.isArray(criteriaChecks) &&
+            Array.isArray(commandEvidence) &&
+            Array.isArray(findings),
+          'invalid turnkey QA outcome',
+        );
+        await pool.release(slot);
+        slot = undefined;
+        outcome = {
+          verdict,
+          criteriaChecks,
+          commandEvidence,
+          findings,
+          headSha,
+          observedTreeSha,
+          worktreeDirty: false,
         };
       } else {
         await pool.release(slot);
@@ -1521,7 +1587,10 @@ export class SharedRunner {
         ) {
           job.guardRetry = { code: error.code, slot };
           slot = undefined;
-        } else if (assignment.kind === 'review' && error.code === 'REVIEWER_MODIFIED_TREE') {
+        } else if (
+          (assignment.kind === 'review' || assignment.kind === 'qa') &&
+          error.code === 'REVIEWER_MODIFIED_TREE'
+        ) {
           job.guardRetry = { code: error.code };
         }
       }
@@ -1552,7 +1621,9 @@ export class SharedRunner {
         ? 'Commit changes on the assigned branch and leave the worktree clean. Do not push. Return JSON with outcome and checks (each name and pass/fail status).'
         : assignment.kind === 'review'
           ? `Review ${slot.baseSha}...${slot.reviewedSha} without changing files or Git state. Return JSON with decision and feedback.`
-          : 'Return the proposed tasks as JSON with a tasks array.';
+          : assignment.kind === 'qa'
+            ? `Verify the integrated run at ${slot.reviewedSha} without changing tracked or untracked files or Git state. Return JSON with verdict ("QA_PASS" or "QA_FAIL"), criteriaChecks, commandEvidence, and findings.`
+            : 'Return the proposed tasks as JSON with a tasks array.';
     return [
       instructions,
       `Required checks: ${(assignment.requiredChecks ?? []).join(', ')}`,
@@ -1707,7 +1778,14 @@ export class SharedRunner {
         reviewedSha,
         sourceDigest,
       });
-      outcome = { outcome: 'completed', sourceDigest, evidenceDigest, checks: proofs, artifacts };
+      outcome = {
+        outcome: 'completed',
+        sourceDigest,
+        evidenceDigest,
+        checks: proofs,
+        artifacts,
+        ...(Array.isArray(result.decisions) ? { decisions: result.decisions } : {}),
+      };
     });
     ensure(outcome, 'worker evidence publication missing');
     return outcome;
@@ -1748,6 +1826,7 @@ export class SharedRunner {
         taskId: assignment.taskId,
         attempt: assignment.attempt,
         planningAttempt: assignment.planningAttempt,
+        reviewedIntegrationSha: assignment.reviewedIntegrationSha,
         processInstanceId: assignment.processInstanceId,
         context: assignment.context,
         requiredChecks: assignment.requiredChecks ?? [],
@@ -1909,7 +1988,9 @@ export class SharedRunner {
           : 'plan'
         : assignment.kind === 'work'
           ? 'outcome'
-          : 'review',
+          : assignment.kind === 'qa'
+            ? 'qa_submit'
+            : 'review',
       job.invitation.messageId,
       job.invitation.correlationId,
     );
@@ -1962,6 +2043,7 @@ export class SharedRunner {
             'artifacts',
             'note',
             'blocker',
+            'decisions',
           ].includes(key),
         ),
         'provider may not supply assignment authority',
@@ -1994,11 +2076,37 @@ export class SharedRunner {
           );
       }
       job.pending = { operation: 'outcome', body };
+    } else if (assignment.kind === 'qa') {
+      const result = object(value);
+      ensure(
+        Object.keys(result).every((key) =>
+          [
+            'verdict',
+            'criteriaChecks',
+            'commandEvidence',
+            'findings',
+            'headSha',
+            'observedTreeSha',
+            'worktreeDirty',
+          ].includes(key),
+        ),
+        'provider may not supply QA authority',
+      );
+      const body = {
+        ...result,
+        findings: result.findings ?? [],
+        ...envelope,
+        ...this.identity(assignment),
+        attempt: assignment.attempt,
+        reviewedIntegrationSha: assignment.reviewedIntegrationSha,
+      };
+      checked('QaSubmitInput', body);
+      job.pending = { operation: 'qa_submit', body };
     } else {
       const result = object(value);
       ensure(
         Object.keys(result).every((key) =>
-          ['sourceDigest', 'evidenceDigest', 'decision', 'feedback'].includes(key),
+          ['sourceDigest', 'evidenceDigest', 'decision', 'feedback', 'findings'].includes(key),
         ),
         'provider may not supply review authority',
       );
@@ -2239,7 +2347,8 @@ export class SharedRunner {
           result.assignmentId === assignment.assignmentId &&
             (assignment.kind === 'planning'
               ? result.planningAttempt === assignment.planningAttempt
-              : result.taskId === assignment.taskId && result.attempt === assignment.attempt),
+              : result.taskId === (assignment.taskId ?? assignment.runId) &&
+                result.attempt === assignment.attempt),
           'quota release identity mismatch',
         );
         job.pending = undefined;
@@ -2255,9 +2364,13 @@ export class SharedRunner {
       ensure(
         ['plan', 'change_amend'].includes(pending.operation)
           ? result.runId === job.assignment.runId
-          : pending.operation === 'change_request'
-            ? typeof result.requestId === 'string'
-            : result.taskId === job.assignment.taskId,
+          : pending.operation === 'qa_submit'
+            ? result.runId === job.assignment.runId &&
+              result.attempt === job.assignment.attempt &&
+              result.reviewedIntegrationSha === job.assignment.reviewedIntegrationSha
+            : pending.operation === 'change_request'
+              ? typeof result.requestId === 'string'
+              : result.taskId === job.assignment.taskId,
         'durable result identity mismatch',
       );
       if (pending.operation === 'outcome')
@@ -2365,7 +2478,12 @@ export class SharedRunner {
       processState: job.waiting ? 'waiting' : 'running',
       ...(assignment.kind === 'planning'
         ? { planningAttempt: assignment.planningAttempt }
-        : { taskId: assignment.taskId, attempt: assignment.attempt }),
+        : assignment.kind === 'qa'
+          ? {
+              attempt: assignment.attempt,
+              expectedIntegrationSha: assignment.reviewedIntegrationSha,
+            }
+          : { taskId: assignment.taskId, attempt: assignment.attempt }),
     };
     try {
       const lease = await this.call('lease_renew', body);
@@ -2386,7 +2504,7 @@ export class SharedRunner {
       job.progressDigest = progressDigest;
       this.event('renewed', {
         assignmentId: assignment.assignmentId,
-        leaseRevision: assignment.leaseRevision,
+        leaseRevision: lease.leaseRevision,
       });
     } catch {
       job.fenced = true;
