@@ -183,7 +183,7 @@ export async function startEmbeddedEngine(
     return {
       baseUrl: addr.replace(/\/+$/, ''),
       identity: dataPath
-        ? Object.freeze({ engineBuildId: 'postbox-engine-0.2.0-r9-c23-db5805bd', dataPath })
+        ? Object.freeze({ engineBuildId: 'postbox-engine-0.2.0-r10-c45-3d1033dc', dataPath })
         : undefined,
       dispose,
       activate,

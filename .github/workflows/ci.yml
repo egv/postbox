@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install root dependencies
+        run: npm ci
+
+      - name: Install plugin dependencies
+        working-directory: bb-plugin-postbox
+        run: npm ci
+
+      - name: Build plugin engine & contracts
+        run: npm run build:plugin-engine
+
+      - name: Build & compile standalone Linux client binary
+        run: |
+          node scripts/build-client-binary.mjs --compile --target bun-linux-x64
+          ./dist/postbox-linux-x64 --help
+
+      - name: Lint & format check
+        run: npm run lint
+
+      - name: Typecheck engine & BB plugin
+        run: |
+          npm run typecheck
+          npx --prefix bb-plugin-postbox tsc --noEmit
+
+      - name: Run test suite
+        run: npx vitest run --minWorkers=1 --maxWorkers=4
