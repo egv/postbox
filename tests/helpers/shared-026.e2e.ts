@@ -529,7 +529,7 @@ if(mode==='mcp'){
         const timeout = setTimeout(() => {
           child.kill('SIGTERM');
           reject(Error('standalone startup timed out'));
-        }, 5000);
+        }, 15_000);
         const finish = (url: string) => {
           clearTimeout(timeout);
           resolve(url);

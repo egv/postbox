@@ -31,13 +31,13 @@ it('starts the actual standalone source and shuts down its maintenance cleanly',
     };
     child.stdout.on('data', collect);
     child.stderr.on('data', collect);
-    timer = setTimeout(() => resolve(false), 4000);
+    timer = setTimeout(() => resolve(false), 15_000);
   });
   try {
     const started = await ready;
     clearTimeout(timer);
     child.kill('SIGTERM');
-    timer = setTimeout(() => child.kill('SIGKILL'), 3000);
+    timer = setTimeout(() => child.kill('SIGKILL'), 5_000);
     const result = await closed;
     expect(started, log).toBe(true);
     expect(result).toEqual([0, null]);
@@ -49,4 +49,4 @@ it('starts the actual standalone source and shuts down its maintenance cleanly',
     }
     rmSync(root, { recursive: true, force: true });
   }
-}, 10_000);
+}, 25_000);

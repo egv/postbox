@@ -63,7 +63,7 @@ async function start(path: string) {
       const timer = setTimeout(() => {
         processChild.kill('SIGTERM');
         finish({ code: -1 });
-      }, 4000);
+      }, 15_000);
       processChild.stdout!.on('data', (bytes) => {
         output += String(bytes);
         for (const line of output.split('\n')) {

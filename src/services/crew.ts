@@ -2327,6 +2327,7 @@ export class CrewService {
           run.config.mode !== 'autonomous' ||
           !review ||
           review.decision === 'SHIP' ||
+          (review.decision === 'MAJOR_RETHINK' && attempt >= run.config.reviewIterationCap) ||
           !review.feedback.trim() ||
           review.attempt + 1 !== attempt ||
           this.coordinatorRetried(task) ||

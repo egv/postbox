@@ -6,11 +6,15 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
-  verify:
+  checks:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -48,5 +52,31 @@ jobs:
           npm run typecheck
           npx --prefix bb-plugin-postbox tsc --noEmit
 
-      - name: Run test suite
-        run: npx vitest run --minWorkers=1 --maxWorkers=4
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install root dependencies
+        run: npm ci
+
+      - name: Install plugin dependencies
+        working-directory: bb-plugin-postbox
+        run: npm ci
+
+      - name: Build plugin engine & contracts
+        run: npm run build:plugin-engine
+
+      - name: Run test shard ${{ matrix.shard }}/4
+        run: npx vitest run --shard=${{ matrix.shard }}/4 --minWorkers=1 --maxWorkers=2
