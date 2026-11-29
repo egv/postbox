@@ -1,0 +1,15 @@
+# .postbox/crew.yaml — Postbox Wave 1+ Crew Configuration
+maxParallelWorkers: 2
+
+roles:
+  planner:
+    provider: acp-antigravity
+    model: gemini-4-carbon
+  worker:
+    provider: codex
+    model: gpt-6.2-sol
+    reasoningLevel: xhigh
+  reviewer:
+    provider: codex
+    model: gpt-6.2-astra
+    reasoningLevel: xhigh

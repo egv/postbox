@@ -93,16 +93,20 @@ export function isPermanentlyBlocked(task: TaskLike, byId: Map<string, TaskLike>
   });
 }
 
-/** Validate an additive patch without mutating any input. */
+type StepbackGraphAmendment =
+  { kind: 'split'; taskId: string; description: string } | { kind: 'followup'; taskId: string };
+
+/** Validate a graph patch without mutating any input. The caller persists the result atomically. */
 export function amendTaskGraph(input: {
   runId: string;
   existing: Array<PlanTask & { state: TaskState }>;
   affectedTaskIds: string[];
   tasks: PlanTask[];
   edges: Array<{ taskId: string; dependsOn: string }>;
+  stepback?: StepbackGraphAmendment;
 }): PlanTask[] {
   const prefix = `${input.runId}:`;
-  const existingIds = new Set(input.existing.map((task) => task.id));
+  const existingById = new Map(input.existing.map((task) => [task.id, task]));
   const affected = new Set(input.affectedTaskIds);
   const tasks = [...input.existing, ...input.tasks].map((t) => ({
     id: t.id,
@@ -116,11 +120,10 @@ export function amendTaskGraph(input: {
     const target = byId.get(edge.taskId);
     if (!target || !byId.has(edge.dependsOn))
       throw new PostboxError('INVALID_PLAN', 'unknown dependency');
-    if (existingIds.has(edge.taskId)) {
-      const original = input.existing.find((t) => t.id === edge.taskId);
+    const original = existingById.get(edge.taskId);
+    if (original) {
       if (
         !affected.has(edge.taskId) ||
-        !original ||
         original.state === 'claimed' ||
         original.state === 'in_progress' ||
         original.state === 'completed'
@@ -136,16 +139,36 @@ export function amendTaskGraph(input: {
       throw new PostboxError('INVALID_PLAN', 'duplicate dependency');
   }
   validatePlan(tasks);
+  for (const id of affected) {
+    if (!existingById.has(id)) throw new PostboxError('INVALID_PLAN', 'unknown affected task');
+  }
+  if (input.stepback) {
+    const stepback = input.stepback;
+    const original = existingById.get(stepback.taskId);
+    if (stepback.kind === 'split') {
+      if (original?.state !== 'needs_human')
+        throw new PostboxError('CONFLICT', 'Step-Back split requires a parked task');
+      const description = stepback.description.trim();
+      if (!description)
+        throw new PostboxError('INVALID_PLAN', 'Step-Back split requires task scope');
+      return tasks.map((task) => (task.id === stepback.taskId ? { ...task, description } : task));
+    }
+    if (original?.state !== 'completed')
+      throw new PostboxError('CONFLICT', 'Step-Back follow-ups require a completed task');
+    if (input.tasks.some(({ id }) => !byId.get(id)?.dependsOn.includes(stepback.taskId)))
+      throw new PostboxError(
+        'INVALID_PLAN',
+        'Step-Back follow-ups must depend on their parent task',
+      );
+    return tasks;
+  }
   const reachable = new Set<string>();
   const visit = (id: string): void => {
     if (reachable.has(id)) return;
     reachable.add(id);
     for (const dep of byId.get(id)?.dependsOn ?? []) visit(dep);
   };
-  for (const id of affected) {
-    if (!existingIds.has(id)) throw new PostboxError('INVALID_PLAN', 'unknown affected task');
-    visit(id);
-  }
+  for (const id of affected) visit(id);
   if (input.tasks.some((task) => !reachable.has(task.id)))
     throw new PostboxError('INVALID_PLAN', 'new task is not a prerequisite of an affected task');
   return tasks;

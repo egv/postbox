@@ -6,7 +6,12 @@ import { systemClock } from './domain/clock';
 import { BbCliSpawner, FakeSpawner } from './services/spawner';
 import { BbCliWaker, NoopWaker } from './services/waker';
 import { buildServices } from './services/container';
-import type { EmbeddedApproval, EmbeddedApprovalResult } from './services/crew';
+import type {
+  EmbeddedApproval,
+  EmbeddedApprovalResult,
+  UiScopedApprovalInput,
+} from './services/crew';
+import type { Caller, Task } from './domain/types';
 import { buildApp } from './http/app';
 import type { onRequestHookHandler } from 'fastify';
 import { SqliteStore, type OpenSqliteDatabase } from './store/sqlite/sqlite-store';
@@ -33,6 +38,7 @@ export interface EmbeddedEngine {
   getGlobalMemberLimit(): number;
   setGlobalMemberLimit(value: number): Promise<void>;
   continueApproval(request: EmbeddedApproval): EmbeddedApprovalResult;
+  continueUiApproval(caller: Caller, request: UiScopedApprovalInput): Promise<Task>;
 }
 
 export interface EmbeddedEngineOptions {
@@ -177,7 +183,7 @@ export async function startEmbeddedEngine(
     return {
       baseUrl: addr.replace(/\/+$/, ''),
       identity: dataPath
-        ? Object.freeze({ engineBuildId: 'postbox-engine-0.2.0-r9-c23-db5805bd', dataPath })
+        ? Object.freeze({ engineBuildId: 'postbox-engine-0.2.0-r10-c45-3d1033dc', dataPath })
         : undefined,
       dispose,
       activate,
@@ -191,6 +197,11 @@ export async function startEmbeddedEngine(
         options.signal?.throwIfAborted();
         if (state !== 'ready') throw new Error('Postbox engine is not ready');
         return services.crew.continueEmbeddedApproval(request);
+      },
+      continueUiApproval: async (caller, request) => {
+        options.signal?.throwIfAborted();
+        if (state !== 'ready') throw new Error('Postbox engine is not ready');
+        return services.crew.continueUiApproval(caller, request);
       },
       onActivity: (listener) => services.crew.onActivity(listener),
       registerNativeInput: authority?.register,

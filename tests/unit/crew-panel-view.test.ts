@@ -58,6 +58,7 @@ vi.mock('../../bb-plugin-postbox/node_modules/react/index.js', async (original) 
 });
 vi.mock('../../bb-plugin-postbox/node_modules/@get-bb/plugin-sdk/dist/app.js', () => ({
   definePluginApp: (fn: unknown) => fn,
+  useBbContext: () => ({ projectId: null, threadId: null }),
   useBbNavigate: () => ({ toThread: vi.fn() }),
   useRpc: () => host.rpc,
   useSdk: () => host.sdk,
@@ -158,13 +159,16 @@ it('renders decision evidence and awaiting-review status from the real engine pr
     second.id,
     'completed',
   );
-  host.rpc.call.mockImplementation(async (name: string) =>
-    name === 'listRuns'
-      ? { ok: true, data: h.services.crew.listRuns(operator) }
-      : name === 'getRun'
-        ? { ok: true, data: crewRunView(h.services.crew.getRunDetail(operator, run.id)) }
-        : { ok: true, data: [] },
-  );
+  host.rpc.call.mockImplementation(async (name: string) => {
+    if (name === 'listRuns') return { ok: true, data: h.services.crew.listRuns(operator) };
+    if (name === 'getRun')
+      return { ok: true, data: crewRunView(h.services.crew.getRunDetail(operator, run.id)) };
+    if (name === 'getMissionControlNow')
+      return { ok: true, data: h.services.missionControl.getNow(operator.tenantId) };
+    if (name === 'getRunBoard')
+      return { ok: true, data: h.services.missionControl.getBoard(operator.tenantId, run.id) };
+    return { ok: true, data: [] };
+  });
   // @ts-expect-error The plugin is built with its own JSX config.
   const plugin = (await import('../../bb-plugin-postbox/app.tsx')).default;
   let page: unknown;
@@ -200,23 +204,12 @@ it('renders decision evidence and awaiting-review status from the real engine pr
   expect(all(nodes).some((node) => node.props['aria-label'] === 'Current coordination waits')).toBe(
     true,
   );
-  (
-    all(nodes).find((node) => node.props['aria-label'] === 'Show run details')!.props
-      .onClick as () => void
-  )();
-  await settle();
-  expect(all(nodes).some((node) => node.text.includes('Awaiting review'))).toBe(true);
-  expect(
-    all(nodes).find((node) => node.props['aria-label'] === 'Crew activity')!.props.hidden,
-  ).toBe(true);
-  (
-    all(nodes).find((node) => node.props['aria-label'] === 'Hide run details')!.props
-      .onClick as () => void
-  )();
-  await settle();
-  expect(
-    all(nodes).find((node) => node.props['aria-label'] === 'Crew activity')!.props.hidden,
-  ).toBe(false);
+  const taskPipeline = all(nodes).find((node) => node.props['aria-label'] === 'Task pipeline')!;
+  expect(taskPipeline.text).toContain('Code Review');
+  expect(taskPipeline.text).toContain('Review task');
+  expect(all(nodes).find((node) => node.props['aria-label'] === 'Crew activity')!.text).toContain(
+    'Milestones',
+  );
 });
 
 it('retains a failed request draft and reuses its key for an identical retry', async () => {

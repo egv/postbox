@@ -1,0 +1,420 @@
+import { spawn } from 'node:child_process';
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { constants } from 'node:fs';
+import { access, lstat, realpath, stat } from 'node:fs/promises';
+import { delimiter, extname, isAbsolute, join } from 'node:path';
+import type {
+  ProviderDriverId,
+  QuotaWindowState,
+  SlotProgressPhase,
+} from '../../domain/wave1-types';
+import { classifyProviderQuota } from './quota';
+import type {
+  ProviderDriver,
+  ProviderDriverOptions,
+  ProviderTurnRequest,
+  ProviderTurnResult,
+} from './types';
+
+const windows = process.platform === 'win32';
+const MAX_FRAME = 2 * 1024 * 1024;
+const STDERR_LIMIT = 32 * 1024;
+const shortId = /^[\w][\w.-]{0,199}$/;
+
+function searchPath(): string[] {
+  return (process.env.PATH ?? (windows ? '' : '/usr/bin:/bin'))
+    .split(delimiter)
+    .map((part) => (windows ? part.replace(/^"(.*)"$/, '$1') : part))
+    .filter(isAbsolute);
+}
+
+export async function findExecutable(name: string, override?: string): Promise<string | null> {
+  const names = windows ? [`${name}.exe`, `${name}.com`] : [name];
+  const candidates =
+    override === undefined
+      ? searchPath().flatMap((directory) => names.map((file) => join(directory, file)))
+      : [override];
+  for (const candidate of candidates) {
+    if (!isAbsolute(candidate)) continue;
+    try {
+      const path = await realpath(candidate);
+      if (windows && !['.exe', '.com'].includes(extname(path).toLowerCase())) continue;
+      if (!(await stat(path)).isFile()) continue;
+      await access(path, constants.X_OK);
+      return path;
+    } catch {
+      // A missing or non-executable candidate is skipped.
+    }
+  }
+  return null;
+}
+
+const environmentKeys = [
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'USERPROFILE',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'SYSTEMROOT',
+  'WINDIR',
+  'COMSPEC',
+  'TEMP',
+  'TMP',
+  'TMPDIR',
+  'LANG',
+  'LC_ALL',
+  'LC_CTYPE',
+  'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME',
+  'XDG_CACHE_HOME',
+  'XDG_RUNTIME_DIR',
+];
+const providerEnvironment: Record<ProviderDriverId, string[]> = {
+  'claude-code': ['CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'],
+  codex: ['CODEX_HOME', 'OPENAI_API_KEY', 'CODEX_API_KEY'],
+  bb: ['BB_DATA_DIR'],
+};
+
+function childEnv(provider: ProviderDriverId): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { PATH: searchPath().join(delimiter), GIT_TERMINAL_PROMPT: '0' };
+  for (const key of [...environmentKeys, ...providerEnvironment[provider]]) {
+    const value = process.env[key];
+    if (value !== undefined) env[key] = value;
+  }
+  return env;
+}
+
+export function record(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === 'object' && !Array.isArray(value))
+    return value as Record<string, unknown>;
+}
+
+export function parseJson(value: string): unknown {
+  try {
+    return JSON.parse(value);
+  } catch {
+    return undefined;
+  }
+}
+
+export function sessionId(value: unknown): string | null {
+  return typeof value === 'string' && shortId.test(value) ? value : null;
+}
+
+export function workerResumeId(turn: ProviderTurnRequest): string | null {
+  if (turn.role !== 'worker' || turn.resumeSessionId === undefined) return null;
+  const resume = sessionId(turn.resumeSessionId);
+  if (!resume) throw new Error('Invalid provider session ID');
+  return resume;
+}
+
+export function isReview(turn: ProviderTurnRequest): boolean {
+  return turn.role === 'reviewer' || turn.role === 'qa';
+}
+
+export async function checkedCwd(cwd: string): Promise<string> {
+  if (!isAbsolute(cwd)) throw new Error('Provider worktree path must be absolute');
+  if (!(await lstat(cwd)).isDirectory()) throw new Error('Provider worktree must be a directory');
+  return realpath(cwd);
+}
+
+interface ProcessOptions {
+  cwd: string;
+  input?: string;
+  signal?: AbortSignal;
+  killGraceMs?: number;
+  onLine?: (line: string) => void;
+  recordProcess?: ProviderTurnRequest['recordProcess'];
+}
+
+interface ProcessResult {
+  stdout: string;
+  stderr: string;
+  code: number | null;
+}
+
+export function runProviderProcess(
+  provider: ProviderDriverId,
+  executable: string,
+  args: string[],
+  options: ProcessOptions,
+): Promise<ProcessResult> {
+  const { cwd, input, signal, killGraceMs = 2000, onLine, recordProcess } = options;
+  signal?.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    recordProcess?.('starting');
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = spawn(executable, args, {
+        cwd,
+        env: childEnv(provider),
+        shell: false,
+        detached: !windows,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      recordProcess?.(undefined);
+      throw error;
+    }
+    let stdout = '';
+    let stderr = '';
+    let failure: unknown;
+    let killTimer: NodeJS.Timeout | undefined;
+    let stopping = false;
+
+    function kill(target: NodeJS.Signals) {
+      if (child.pid === undefined) return;
+      try {
+        if (windows) child.kill(target);
+        else process.kill(-child.pid, target);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') failure ??= error;
+      }
+    }
+
+    function stop(error: unknown) {
+      failure ??= error;
+      if (stopping) return;
+      stopping = true;
+      kill('SIGTERM');
+      killTimer = setTimeout(() => kill('SIGKILL'), killGraceMs);
+      killTimer.unref();
+    }
+
+    const onAbort = () => stop(signal?.reason);
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    child.on('error', (error) => stop(error));
+    child.stdin.on('error', (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'EPIPE') stop(error);
+    });
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+      stderr = (stderr + chunk).slice(-STDERR_LIMIT);
+    });
+    function consume(line: string) {
+      if (line.length > MAX_FRAME) throw new Error(`${provider} output exceeded the frame limit`);
+      onLine?.(line);
+    }
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+      if (stopping) return;
+      try {
+        stdout += chunk;
+        if (onLine) {
+          let start = 0;
+          for (let end = stdout.indexOf('\n'); end !== -1; end = stdout.indexOf('\n', start)) {
+            consume(stdout.slice(start, end));
+            start = end + 1;
+            if (stopping) break;
+          }
+          stdout = stdout.slice(start);
+        }
+        if (stdout.length > MAX_FRAME)
+          throw new Error(`${provider} output exceeded the frame limit`);
+      } catch (error) {
+        stop(error);
+      }
+    });
+    child.once('close', (code) => {
+      signal?.removeEventListener('abort', onAbort);
+      clearTimeout(killTimer);
+      if (stopping) {
+        // Reap children that closed their pipes but ignored group SIGTERM.
+        if (!windows) kill('SIGKILL');
+        reject(failure);
+        return;
+      }
+      try {
+        if (onLine && stdout.trim()) consume(stdout);
+        resolve({ stdout: onLine ? '' : stdout, stderr, code });
+      } catch (error) {
+        reject(error);
+      }
+    });
+    try {
+      recordProcess?.(child.pid);
+      child.stdin.end(input);
+    } catch (error) {
+      stop(error);
+    }
+  });
+}
+
+export type Progress = readonly [phase: SlotProgressPhase, summary: string];
+export function toolProgress(name: string, command?: unknown): Progress | undefined {
+  const action = typeof command === 'string' ? command : '';
+  if (/\bgit\s+push\b/i.test(action)) return ['pushing', 'Pushing changes'];
+  if (/\b(?:test|vitest|pytest|jest|check|typecheck|lint|build|cargo check)\b/i.test(action))
+    return ['testing', 'Running checks'];
+  if (/\bgit\s+(?:diff|show|log)\b/i.test(action)) return ['reviewing', 'Inspecting changes'];
+  if (/edit|write|file_change|apply_patch|notebook/i.test(name))
+    return ['editing', 'Editing files'];
+  if (/read|glob|grep|search|list|command_execution|bash/i.test(name))
+    return ['reading', 'Reading files'];
+}
+
+export function trackProgress(turn: ProviderTurnRequest, interval = 15_000) {
+  const initial: Progress = isReview(turn)
+    ? ['reviewing', 'Starting review']
+    : ['reading', 'Starting turn'];
+  let [phase, summary] = initial;
+  let lastProgress = Date.now();
+  const send = () => {
+    const silentSeconds = Math.max(0, Math.floor((Date.now() - lastProgress) / 1000));
+    const isSilent = silentSeconds >= 300;
+    turn.onPulse?.({
+      phase,
+      summary,
+      lastProgressAt: new Date(lastProgress).toISOString(),
+      silentSeconds,
+      isSilent,
+      waitReason: isSilent ? 'silent_member' : 'none',
+    });
+  };
+  send();
+  let callbackError: unknown;
+  const timer =
+    turn.onPulse &&
+    setInterval(() => {
+      try {
+        send();
+      } catch (error) {
+        callbackError ??= error;
+      }
+    }, interval);
+  timer?.unref();
+  return {
+    report(progress?: Progress) {
+      if (callbackError !== undefined) throw callbackError;
+      if (progress) [phase, summary] = progress;
+      lastProgress = Date.now();
+      send();
+    },
+    close() {
+      if (timer) clearInterval(timer);
+    },
+  };
+}
+
+export function validatedOutcome(
+  provider: ProviderDriverId,
+  role: ProviderTurnRequest['role'],
+  value: unknown,
+) {
+  if (typeof value === 'string') {
+    const text = value.trim();
+    const fenced = /^```(?:json)?\s*\n([\s\S]+)\n```$/i.exec(text);
+    value = parseJson(fenced?.[1] ?? text);
+  }
+  const outcome = record(value);
+  const valid =
+    outcome &&
+    (role === 'planner'
+      ? Array.isArray(outcome.tasks) && outcome.tasks.length > 0
+      : role === 'worker'
+        ? outcome.outcome === 'completed' || outcome.outcome === 'failed'
+        : outcome.decision === 'SHIP' ||
+          outcome.decision === 'NEEDS_WORK' ||
+          outcome.decision === 'MAJOR_RETHINK');
+  if (!valid) throw new Error(`${provider} did not return a structured ${role} outcome`);
+  return outcome;
+}
+
+export interface StreamEvent {
+  progress?: Progress | true;
+  sessionId?: unknown;
+  output?: unknown;
+  terminal?: 'success' | 'failure';
+  diagnostic?: unknown;
+}
+
+interface StreamProtocol {
+  id: ProviderDriverId;
+  command: string;
+  args: (turn: ProviderTurnRequest, resume: string | null, cwd: string) => string[];
+  read: (event: Record<string, unknown>) => StreamEvent | undefined;
+}
+
+export class StreamingDriver implements ProviderDriver {
+  readonly id: ProviderDriverId;
+
+  constructor(
+    private readonly protocol: StreamProtocol,
+    private readonly options: ProviderDriverOptions,
+  ) {
+    this.id = protocol.id;
+  }
+
+  detect() {
+    return findExecutable(this.protocol.command, this.options.executable);
+  }
+
+  classifyQuotaError(diagnostic: unknown, now?: Date | number) {
+    return classifyProviderQuota(
+      this.id,
+      diagnostic,
+      now,
+      this.options.quotaCooldownMinutes,
+      this.options.quotaSoftCeilingPercent,
+    );
+  }
+
+  async executeTurn(turn: ProviderTurnRequest): Promise<ProviderTurnResult> {
+    turn.signal?.throwIfAborted();
+    const resume = workerResumeId(turn);
+    const [binary, cwd] = await Promise.all([this.detect(), checkedCwd(turn.cwd)]);
+    if (!binary) throw new Error(`${this.id} executable unavailable`);
+    const progress = trackProgress(turn, this.options.pulseIntervalMs);
+    let outcome: unknown;
+    let terminal: StreamEvent['terminal'];
+    let session = resume;
+    const diagnostics: unknown[] = [];
+    let reportedSoft: QuotaWindowState | null = null;
+    try {
+      const exit = await runProviderProcess(
+        this.id,
+        binary,
+        this.protocol.args(turn, resume, cwd),
+        {
+          cwd,
+          input: turn.prompt,
+          signal: turn.signal,
+          killGraceMs: this.options.killGraceMs,
+          recordProcess: turn.recordProcess,
+          onLine: (line) => {
+            const raw = record(parseJson(line));
+            const event = raw && this.protocol.read(raw);
+            if (!event) return;
+            if (event.progress)
+              progress.report(event.progress === true ? undefined : event.progress);
+            session = sessionId(event.sessionId) ?? session;
+            if (event.output !== undefined) outcome = event.output;
+            terminal = event.terminal ?? terminal;
+            if (event.diagnostic !== undefined) {
+              if (diagnostics.length === 32) diagnostics.shift();
+              diagnostics.push(event.diagnostic);
+              const quota = this.classifyQuotaError(event.diagnostic);
+              if (quota?.state === 'soft_throttle' && quota.resetsAt !== reportedSoft?.resetsAt) {
+                reportedSoft = quota;
+                turn.onQuota?.(quota);
+              }
+            }
+          },
+        },
+      );
+      turn.signal?.throwIfAborted();
+      if (exit.code === 0 && terminal === 'success') {
+        return {
+          kind: 'completed',
+          sessionId: session,
+          outcome: validatedOutcome(this.id, turn.role, outcome),
+        };
+      }
+      const quota = this.classifyQuotaError([...diagnostics, exit.stderr]);
+      if (quota?.state === 'paused_limit') return { kind: 'quota', quota, sessionId: session };
+      throw new Error(`${this.id} turn failed (exit ${exit.code ?? 'signal'})`);
+    } finally {
+      progress.close();
+    }
+  }
+}

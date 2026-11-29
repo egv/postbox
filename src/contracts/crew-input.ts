@@ -1,7 +1,9 @@
 import Ajv from 'ajv';
 import httpCatalog from '../../specs/030-crew-input-supervision/openapi.json';
+import { ClassBAutonomyRequiredError, validateClassCEscalation } from '../domain/decisions';
 import { PostboxError } from '../domain/errors';
 import type { InputOperation } from '../domain/crew-input';
+import { ContradictoryVerdictError } from '../domain/review';
 import { inputContract, inputOperations } from './crew-input-schemas';
 
 const ajv = new Ajv({ strict: false });
@@ -43,6 +45,10 @@ export function validInputReceipt(operation: InputOperation, value: unknown): bo
 }
 
 export function validateInput(operation: InputOperation, body: unknown): void {
+  if (operation === 'ask' && body && typeof body === 'object') {
+    const { classCRequired, escalationClass, reasonCategory } = body as Record<string, unknown>;
+    validateClassCEscalation({ escalationClass, reasonCategory }, classCRequired === true);
+  }
   if (!validators.get(operation)?.(body) || Buffer.byteLength(JSON.stringify(body)) > 32_768)
     throw new InputError('INVALID_BODY');
 }
@@ -78,7 +84,12 @@ export function inputError(error: unknown, allowInvalidPlan = false) {
           : 'INTERNAL';
   return {
     code,
-    message: safeMessages[code]!,
+    message:
+      error instanceof ContradictoryVerdictError
+        ? 'CONTRADICTORY_VERDICT: The verdict conflicts with its findings.'
+        : error instanceof ClassBAutonomyRequiredError
+          ? error.message
+          : safeMessages[code]!,
     ...(error instanceof InputError && error.detail ? { detail: error.detail } : {}),
   };
 }

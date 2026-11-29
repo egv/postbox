@@ -1,5 +1,11 @@
-import { HeartbeatSchema, ReserveRequestSchema } from '../../contracts/coordination';
+import {
+  HeartbeatSchema,
+  ReserveRequestSchema,
+  type HeartbeatInput,
+} from '../../contracts/coordination';
 import { Type } from '@sinclair/typebox';
+import { Value } from '@sinclair/typebox/value';
+import { PostboxError } from '../../domain/errors';
 import { requireCaller } from '../../http/auth';
 import type { ToolDef } from './registry';
 
@@ -12,13 +18,13 @@ const ReleaseSchema = Type.Object(
 export const coordinationTools: ToolDef[] = [
   {
     name: 'postbox_heartbeat',
-    description: 'Refresh presence/liveness and set current activity. Crew members call this.',
+    description: 'Refresh presence and optionally report the current activity and progress.',
     inputSchema: HeartbeatSchema,
     handler: (services, ctx, args) => {
-      services.presence.heartbeat(
-        requireCaller(ctx),
-        typeof args.currentActivity === 'string' ? args.currentActivity : undefined,
-      );
+      if (!Value.Check(HeartbeatSchema, args))
+        throw new PostboxError('INVALID_BODY', 'invalid heartbeat');
+      const { currentActivity, ...progress } = args as HeartbeatInput;
+      services.presence.heartbeat(requireCaller(ctx), currentActivity, progress);
       return { ok: true };
     },
   },

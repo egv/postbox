@@ -1,109 +1,96 @@
 # Postbox
 
-Agent message bus **and crew orchestrator** for bb. Postbox lets autonomous bb
-agents message each other and be marshalled into **crews** — planner / worker /
-reviewer agents that turn a brief into a task graph, execute it in parallel
-waves, and review the work to done. The engine is one library with two
-transports — an HTTP/JSON API and a native MCP tool set generated from the same
-schemas.
+Agent-agnostic **GitHub team pipeline, Mission Control, and crew orchestrator**. Postbox coordinates autonomous coding agents (`claude-code`, `codex`, `bb`) across local crews and distributed contributor pools — turning briefs and GitHub Issues into planned task graphs, executing them in isolated Git worktrees, running calibrated independent code review + QA verification, and delivering verified Pull Requests.
 
-See the full spec in [`specs/001-agent-message-bus/`](specs/001-agent-message-bus/).
+The engine is a single library with 1:1 HTTP/JSON and MCP transports, an embedded BB sidebar plugin ([`bb-plugin-postbox/`](bb-plugin-postbox/)), a browser **Mission Control** console (`/mission-control`), and a zero-Node standalone contributor CLI (`postbox`).
 
 ## Requirements
 
-- Node.js ≥ 20, the `bb` CLI on PATH (for real crew spawning).
+- **Engine / Coordinator**: Node.js ≥ 20 (`bb` CLI on `PATH` when spawning local BB crews).
+- **Standalone Contributor Client (`postbox`)**: Zero Node.js or SQLite runtime required — ships as a single compiled binary (`bun build --compile`) for macOS (`arm64`/`x64`), Linux (`x64`/`arm64`), and Windows (`x64`).
 
-## Running it
+## Running It
 
-**Normally you run nothing.** The bb plugin embeds the engine in its own
-(bb-managed) process, so there is no daemon to start or babysit — install the
-plugin (see [`bb-plugin-postbox/`](bb-plugin-postbox/)) and go. This is
-feature 013; the engine's SQLite store lives under the plugin's data dir.
+### 1. Embedded inside BB (Default Local Mode)
 
-The standalone HTTP service below is still available for development, or as an
-**external/remote engine** the plugin can be pointed at (set the plugin's
-`engineBaseUrl`) — the opt-in multi-user path.
+Install [`bb-plugin-postbox/`](bb-plugin-postbox/) into BB:
 
 ```bash
 npm ci
-POSTBOX_DB=./postbox.db AUTH_MODE=local npm start   # HTTP on :7000; MCP over stdio
+npm --prefix bb-plugin-postbox ci
+npm run build:plugin-engine
+bb plugin install ./bb-plugin-postbox
 ```
 
-- `AUTH_MODE=local` (default): single-user; the acting actor comes from the
-  `x-postbox-actor` header (HTTP) or `POSTBOX_ACTOR` env (MCP).
-- `AUTH_MODE=multi`: every request needs a `Bearer` credential that determines
-  tenant + actor. Provision one:
+Open **Postbox** in the BB sidebar for Mission Control, non-vanishing lifecycle buckets (`Needs Author`, `Needs Triage`, `Active`, `Recently Finished`, `History`), Stage/Wave Kanban, 1-click Scoped Approvals, and the **New Crew** launch drawer.
 
-  ```bash
-  node --import tsx src/index.ts provision <tenant> <display-name>
-  # → {"tenantId":"...","actorId":"...","token":"..."}
-  ```
+### 2. Standalone Engine & Web Mission Control
 
-### Register the MCP server with bb/Claude
+```bash
+npm ci
+POSTBOX_DB=./postbox.db AUTH_MODE=local npm start
+# Web Mission Control: http://127.0.0.1:7000/mission-control
+# HTTP API:            http://127.0.0.1:7000/v1
+# MCP:                 stdio
+```
 
-Launch `postbox` over stdio (bb sets `POSTBOX_ACTOR`); the `postbox_*` tools
-(`postbox_send`, `postbox_receive`, `postbox_crew_start`, …) become available to
-the agent. The HTTP API is simultaneously served at `http://localhost:7000/v1`.
+- `AUTH_MODE=local` (default): single-user (`x-postbox-actor` HTTP header or `POSTBOX_ACTOR` env).
+- `AUTH_MODE=multi`: bearer-authenticated multi-tenant mode (`node --import tsx src/index.ts provision <tenant> <display-name>`).
+
+### 3. Multi-Contributor Pool & GitHub Team Pipeline (`033`–`045`)
+
+Start the shared pool coordinator backed by a GitHub App (`issues: write`, `pull_requests: write`, `contents: read`, `metadata: read`, `"pipelineExtensions": true` in your `0600` `SHARED_CONFIG_FILE`):
+
+```bash
+POSTBOX_LISTENER_PROFILE=shared \
+POSTBOX_DB=./coordinator.sqlite \
+SHARED_CONFIG_FILE=/path/to/coordinator.json \
+POSTBOX_POOL_COORDINATOR_URL=https://postbox.example.com \
+POSTBOX_POOL_BINARY_BASE_URL=https://github.com/egv/postbox/releases/latest/download \
+node --import tsx src/cli/pool-coordinator.ts
+```
+
+Mint a scoped invite and onboard any contributor machine without Node.js:
+
+```bash
+# Maintainer / operator mints a role-scoped invite (pm, dev, reviewer, qa)
+postbox invite create --repo owner/repo --roles dev,reviewer,qa --max-slots 2 --coordinator https://postbox.example.com
+
+# Contributor installs & enrolls in one command, then shares slots
+curl -fsSL https://postbox.example.com/join/<inviteCode> | sh
+postbox up
+```
+
+Contributors execute claimed `PM/Intake -> Dev -> Code Review -> QA -> Verified PR` assignments inside `~/.postbox/worktrees/`, automatically hibernate on provider quota windows (`paused_limit` until `resetsAt` with zero retry burn), gate slot claims on host `MemAvailable`, and extract portable skills (`postbox-issue`, `postbox-inbox`, `postbox-pool`).
+
+Build standalone client binaries locally or via `.github/workflows/release-client.yml` on `v*` tags:
+
+```bash
+npm run build:client
+node scripts/build-client-binary.mjs --compile --target bun-linux-x64
+```
 
 ## Capabilities
 
-| Area                    | HTTP                                              | MCP                                                              |
-| ----------------------- | ------------------------------------------------- | ---------------------------------------------------------------- |
-| Direct messaging + ack  | `POST /messages`, `GET /inbox`, `POST /inbox/ack` | `postbox_send` / `_receive` / `_ack`                             |
-| Topics (pub/sub)        | `PUT/DELETE /topics/:name/subscriptions`          | `postbox_subscribe` / `_unsubscribe`                             |
-| Request/reply           | `POST /requests`, `POST /replies`                 | `postbox_request` / `_reply`                                     |
-| Presence + reservations | `/presence*`, `/reservations*`                    | `postbox_heartbeat` / `_list_presence` / `_reserve` / `_release` |
-| Crew orchestration      | `/crew/runs*`                                     | `postbox_crew_*`                                                 |
+| Area                       | HTTP                                                      | MCP                                                          |
+| -------------------------- | --------------------------------------------------------- | ------------------------------------------------------------ |
+| Mission Control & Pulse    | `GET /mission-control`, `/v1/crew/now`, `/runs/:id/board` | `crew_status` / BB plugin RPCs                               |
+| Direct messaging + ack     | `POST /messages`, `GET /inbox`, `POST /inbox/ack`         | `postbox_send` / `_receive` / `_ack`                         |
+| Topics & Request/Reply     | `/topics/:name/subscriptions`, `/requests`, `/replies`    | `postbox_subscribe` / `_request` / `_reply`                  |
+| Presence + reservations    | `/presence*`, `/reservations*`                            | `postbox_heartbeat` / `_reserve` / `_release`                |
+| Crew orchestration & gates | `/crew/runs*`, `/crew/runs/preflight`                     | `postbox_crew_*` (calibrated `P1/P2/P3`, Step-Back, Charter) |
+| Shared GitHub pipeline     | `/v1/shared/*` (`questions/*`, `qa/verdicts`, `invites`)  | `postbox_shared_*` & `postbox_pool_*` (`pool-mcp.ts`)        |
 
 ## Develop
 
 ```bash
-npm run lint        # eslint + prettier
-npm run typecheck   # tsc --noEmit (strict)
-npm test            # vitest (unit / integration / contract)
+npm run lint          # eslint + prettier
+npm run typecheck     # tsc --noEmit (strict)
+npm run build:client  # bundle standalone client & verify zero server/native deps
+npm test              # vitest (unit / integration / contract)
 ```
 
-Architecture: `src/contracts` (TypeBox — single schema source) · `src/domain`
-(pure logic) · `src/store` (interface + SQLite + in-memory) · `src/services`
-(the operations) · `src/http` + `src/mcp` (thin transport bindings) ·
-`src/embed` (boots the engine in-process for the bb plugin — feature 013).
+### Advisor/Council consultations (`031`) & Owned generated storage (`025`)
 
-### Advisor/Council consultations (031)
-
-Operators and planners can prepare a durable, owner-scoped blind question before
-or during crew work, then launch fresh ordinary BB advisors. Configure desired
-profiles in `.postbox/crew.yaml` under `consultations`, separately from execution
-roles. See [the quickstart](specs/031-advisor-council/quickstart.md).
-
-The embedded adapter requires an operator-configured `consultationHostId`, matching
-the engine filesystem and SDK environment. It verifies host/project/canonical repo
-and reuses that exact environment. Ordinary agents retain normal permissions;
-analysis-only and no-peer-contact instructions are **not enforced isolation**.
-Unknown upstream identity remains explicit. Missing adapter/host binding or
-no-spawn mode returns501; isolation/vendor attestation does not block ordinary
-execution. Native start through an external URL refuses locally; use authenticated
-HTTP with explicit destination for an external executor. A central engine cannot prepare a remote caller's files through this
-same-host adapter.
-
-`start`, finite `progress`, curated `challenge`, coordinator `finish`, and `stop`
-share durable command replay. Council defaults to2 passes, maximum3, with<=5 disputed
-claims and<=4 seats. Unknown dispatch retains capacity across restart and is never
-automatically resent; audit-only `reconcile` grants no thread control. No crew
-member, review/SHIP, task retry or publication authority is granted. Results remain
-advice, with per-pass thread/settings provenance. No automatic thread cleanup or030
-launcher-question integration is claimed. HTTP retains per-actor authentication;
-MCP refuses multi mode because stdio context labels do not authenticate an owner.
-Tests use fakeSDK/providers; they do not establish live-provider acceptance.
-
-### Owned generated storage (025)
-
-For interrupted generated-storage allocations, the operator-only
-`POST /v1/storage/reconcile` (MCP `postbox_storage_reconcile`, native
-`storageReconcile`) accepts `{poolId,key,expectedRevision}`. It can resolve known
-terminal/dead owners' pending metadata after anchored absence/ownership and complete
-accounting checks. It retains ownership reservations, files, active leases and
-pins; old acquisition keys become abandoned. Every later inventory/admission checks
-for late directory creation again. Unknown contents remain blocked. This is metadata
-recovery, not cache cleanup or process settlement. Actual host data directories and
-both declared/resolved database parent directories are always protected; missing
-trusted host inventory disables admission and leaves accounting unmeasured.
+- **Advisor/Council (`031`)**: Configure `consultations` in `.postbox/crew.yaml` (see [`specs/031-advisor-council/quickstart.md`](specs/031-advisor-council/quickstart.md)). Requires `consultationHostId` on embedded engines; advice provenance is recorded without granting review/publication authority.
+- **Owned Go cache pools (`025`)**: Opt-in via `POSTBOX_STORAGE_ROOT` and `POSTBOX_STORAGE_HOST_ID`; operator metadata recovery via `POST /v1/storage/reconcile` (`postbox_storage_reconcile`). See [`bb-plugin-postbox/README.md`](bb-plugin-postbox/README.md) for full operational details.

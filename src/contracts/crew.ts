@@ -2,6 +2,20 @@ import { ConsultationConfigSchema } from '../../specs/031-advisor-council/schema
 import { Type, type Static } from '@sinclair/typebox';
 import { SupervisionModeSchema } from '../../specs/029-owned-followthrough/schemas';
 
+const QualityCheckSchema = Type.Object(
+  {
+    command: Type.Array(Type.String({ minLength: 1 }), { minItems: 1 }),
+    reportJsonPath: Type.Optional(Type.String({ minLength: 1 })),
+    timeoutMs: Type.Optional(Type.Integer({ minimum: 1, maximum: 300_000 })),
+    allowRepoQualityCommands: Type.Optional(
+      Type.Boolean({
+        description: 'Repository metadata. Execution requires a separate operator grant.',
+      }),
+    ),
+  },
+  { additionalProperties: false },
+);
+
 export const StartCrewRunSchema = Type.Object(
   {
     supervision: Type.Optional(SupervisionModeSchema),
@@ -18,6 +32,16 @@ export const StartCrewRunSchema = Type.Object(
         mode: Type.Optional(Type.Union([Type.Literal('autonomous'), Type.Literal('single_wave')])),
         workerConcurrency: Type.Optional(Type.Integer({ minimum: 1, maximum: 10 })),
         reviewIterationCap: Type.Optional(Type.Integer({ minimum: 1, maximum: 10 })),
+        qualityCheck: Type.Optional({
+          ...QualityCheckSchema,
+          description: 'Operator override for the quality command pinned to this run.',
+        }),
+        allowRepoQualityCommands: Type.Optional(
+          Type.Boolean({
+            description:
+              'Grant or revoke operator approval to execute quality commands for the project. Omit to keep the current project approval.',
+          }),
+        ),
         models: Type.Optional(
           Type.Object({
             planner: Type.Optional(Type.String()),
@@ -83,6 +107,10 @@ export const BlockerSchema = Type.Object(
     references: Type.Array(NonEmpty),
     evidence: Type.Array(NonEmpty),
     suggestedPrerequisite: Type.Optional(NonEmpty),
+    escalationClass: Type.Optional(Type.String({ description: 'Only Class C can be escalated.' })),
+    reasonCategory: Type.Optional(
+      Type.String({ description: 'Class C reason category for escalating this blocker.' }),
+    ),
   },
   { additionalProperties: false },
 );
@@ -145,17 +173,136 @@ export const DecisionSchema = Type.Object(
 );
 export type DecisionInput = Static<typeof DecisionSchema>;
 
+const DecisionText = Type.String({
+  minLength: 1,
+  description: '1 to 512 characters after trimming.',
+});
+export const WorkerDecisionSchema = Type.Object(
+  { what: DecisionText, why: DecisionText, alternative: DecisionText },
+  { additionalProperties: false },
+);
+export const TaskDecisionLedgerSchema = Type.Array(
+  Type.Object(
+    {
+      id: Type.String(),
+      tenantId: Type.String(),
+      crewRunId: Type.String(),
+      taskId: Type.Union([Type.String(), Type.Null()]),
+      decisionClass: Type.Union([Type.Literal('A'), Type.Literal('B'), Type.Literal('C')]),
+      question: Type.String(),
+      choice: Type.String(),
+      rationale: Type.String(),
+      alternativesRejected: Type.Array(Type.String()),
+      decidedBy: Type.String(),
+      createdAt: Type.String(),
+    },
+    { additionalProperties: false },
+  ),
+);
+export const QualityReportSchema = Type.Object(
+  {
+    runId: Type.String(),
+    taskId: Type.String(),
+    attempt: Type.Integer({ minimum: 0 }),
+    scannerStatus: Type.Union([Type.Literal('ok'), Type.Literal('runner_failed')]),
+    advisories: Type.Array(
+      Type.Object(
+        {
+          rule: Type.String(),
+          file: Type.String(),
+          line: Type.Optional(Type.Integer({ minimum: 1 })),
+          summary: Type.String(),
+          redFlag: Type.Boolean(),
+          severity: Type.Literal('P3'),
+        },
+        { additionalProperties: false },
+      ),
+    ),
+    redFlags: Type.Array(
+      Type.Object(
+        {
+          code: Type.String(),
+          filePath: Type.String(),
+          line: Type.Union([Type.Integer({ minimum: 1 }), Type.Null()]),
+          snippet: Type.String(),
+          explanation: Type.String(),
+        },
+        { additionalProperties: false },
+      ),
+    ),
+  },
+  { additionalProperties: false },
+);
+
 export const OutcomeSchema = Type.Object(
   {
     inputContinuationId: Type.Optional(Type.String({ pattern: '^[A-Za-z0-9_.:-]{1,200}$' })),
     outcome: Type.Union([Type.Literal('completed'), Type.Literal('failed')]),
     note: Type.Optional(Type.String()),
     blocker: Type.Optional(BlockerSchema),
+    decisions: Type.Optional(Type.Array(WorkerDecisionSchema, { maxItems: 12 })),
     expectedAttempt: Type.Optional(Type.Integer({ minimum: 0 })),
   },
   { $id: 'TaskOutcome', additionalProperties: false },
 );
 export type OutcomeInput = Static<typeof OutcomeSchema>;
+
+const FindingSeverity = Type.Union([Type.Literal('P1'), Type.Literal('P2'), Type.Literal('P3')]);
+const CriticalFindingClass = Type.Union([
+  Type.Literal('security'),
+  Type.Literal('data_loss'),
+  Type.Literal('auth'),
+]);
+const CanonicalFindingFields = {
+  id: NonEmpty,
+  severity: FindingSeverity,
+  filePath: Type.Union([NonEmpty, Type.Null()]),
+  line: Type.Union([Type.Integer({ minimum: 1 }), Type.Null()]),
+  title: NonEmpty,
+  detail: Type.String(),
+  class: Type.Optional(Type.Union([CriticalFindingClass, Type.Literal('standard'), Type.Null()])),
+  deleteOrSimplifyTarget: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+  sourceRedFlagCode: Type.Optional(
+    Type.Union([
+      Type.Literal('SKIPPED_OR_FOCUSED_TEST'),
+      Type.Literal('TYPE_OR_LINT_SUPPRESSION'),
+      Type.Literal('EMPTY_CATCH_OR_SWALLOWED_ERROR'),
+      Type.Literal('NEW_SOURCE_WITHOUT_TESTS'),
+      Type.Literal('SUSPECTED_SECRET_LITERAL'),
+      Type.Literal('UNSAFE_CLOSURE_KEYWORD'),
+      Type.Literal('CUSTOM_QUALITY_CHECK_WARNING'),
+      Type.Null(),
+    ]),
+  ),
+  disposition: Type.Optional(
+    Type.Union([Type.Literal('blocking'), Type.Literal('advisory'), Type.Literal('deferred')]),
+  ),
+};
+export const ReviewFindingSchema = Type.Object(
+  {
+    ...CanonicalFindingFields,
+    inDiff: Type.Boolean(),
+    origin: Type.Optional(Type.Literal('engine_quality')),
+  },
+  { additionalProperties: false },
+);
+const ReviewFindingInputSchema = Type.Union([
+  Type.Object(
+    {
+      severity: FindingSeverity,
+      file: NonEmpty,
+      line: Type.Optional(Type.Integer({ minimum: 1 })),
+      summary: NonEmpty,
+      inDiff: Type.Optional(Type.Boolean()),
+      class: Type.Optional(CriticalFindingClass),
+    },
+    { additionalProperties: false },
+  ),
+  Type.Object(
+    { ...CanonicalFindingFields, inDiff: Type.Optional(Type.Boolean()) },
+    { additionalProperties: false },
+  ),
+]);
 
 export const ReviewSubmissionSchema = Type.Object(
   {
@@ -166,21 +313,56 @@ export const ReviewSubmissionSchema = Type.Object(
       Type.Literal('MAJOR_RETHINK'),
     ]),
     feedback: Type.String(),
+    findings: Type.Optional(Type.Array(ReviewFindingInputSchema)),
     expectedAttempt: Type.Optional(Type.Integer({ minimum: 0 })),
   },
   { $id: 'ReviewSubmission', additionalProperties: false },
 );
 export type ReviewSubmissionInput = Static<typeof ReviewSubmissionSchema>;
 
+const StepbackProposalSchema = Type.Union([
+  Type.Literal('simplify'),
+  Type.Literal('split'),
+  Type.Literal('escalate'),
+]);
+export const StepbackTaskProperties = {
+  isStepbackRound: Type.Boolean(),
+  stepbackBaseSha: Type.Union([Type.String(), Type.Null()]),
+  diagnosis: Type.String(),
+  keepFindings: Type.Array(Type.String()),
+  origin: Type.Literal('stepback_followup'),
+};
+export const ReviewHistorySchema = Type.Array(
+  Type.Object(
+    {
+      id: Type.String(),
+      attempt: Type.Integer({ minimum: 0 }),
+      decision: ReviewSubmissionSchema.properties.decision,
+      feedback: Type.String(),
+      findings: Type.Optional(Type.Array(ReviewFindingSchema)),
+    },
+    { additionalProperties: false },
+  ),
+);
+
 export const ReviewRecoverySchema = Type.Object(
   {
     key: NonEmpty,
     expectedRevision: Type.Integer({ minimum: 0 }),
     reviewId: NonEmpty,
-    action: Type.Union([Type.Literal('retry'), Type.Literal('escalate')]),
+    action: Type.Optional(Type.Union([Type.Literal('retry'), Type.Literal('escalate')])),
+    proposal: Type.Optional(StepbackProposalSchema),
+    diagnosis: Type.Optional(NonEmpty),
     guidance: NonEmpty,
+    keepFindings: Type.Optional(Type.Array(NonEmpty)),
+    description: Type.Optional(NonEmpty),
+    splitTasks: Type.Optional(Type.Array(AmendmentSchema.properties.tasks.items, { minItems: 1 })),
   },
-  { $id: 'CrewReviewRecovery', additionalProperties: false },
+  {
+    $id: 'CrewReviewRecovery',
+    additionalProperties: false,
+    anyOf: [{ required: ['action'] }, { required: ['proposal', 'diagnosis'] }],
+  },
 );
 export type ReviewRecoveryInput = Static<typeof ReviewRecoverySchema>;
 
@@ -188,6 +370,7 @@ export const RetryTaskSchema = Type.Object(
   {
     guidance: Type.String({ minLength: 1 }),
     description: Type.Optional(Type.String({ minLength: 1 })),
+    autoResume: Type.Optional(Type.Boolean()),
     key: Type.Optional(NonEmpty),
     expectedRevision: Type.Optional(Type.Integer({ minimum: 0 })),
   },
@@ -282,6 +465,12 @@ export const CrewFileConfigSchema = Type.Object(
     consultations: Type.Optional(ConsultationConfigSchema),
     maxParallelWorkers: Type.Optional(Type.Integer({ minimum: 1 })),
     roles: Type.Optional(Type.Record(Type.String(), RolePatchSchema)),
+    qualityCheck: Type.Optional(QualityCheckSchema),
+    allowRepoQualityCommands: Type.Optional(
+      Type.Boolean({
+        description: 'Repository metadata. Execution requires a separate operator grant.',
+      }),
+    ),
   },
   { additionalProperties: false },
 );

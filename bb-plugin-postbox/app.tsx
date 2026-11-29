@@ -1,20 +1,25 @@
 import { fieldsOf, rowToPatch, type RoleFields, type RoleRow } from './lib/project-role-patch';
-import { groupRuns } from './lib/crew-list';
+import { groupRuns, runAttention } from './lib/crew-list';
 import { buildProjectFileConfig, projectEditorFingerprint } from './lib/project-file-config';
 import { openCrewMember } from "./member-navigation";
 import { createIdentityRegistry } from "./member-model";
 import { readMemberRuntime, type RuntimeObservation } from "./member-runtime";
 import { MemberOverview } from "./member-overview";
 import { createPollController, taskReviewLabel } from "./member-poll";
+import { NowPulseStrip, PipelineBoard } from './mission-control-board';
+import { MilestoneTimeline } from './milestone-timeline';
+import { ScopedApprovalModal, type ScopedApprovalTarget } from './scoped-approval-modal';
+import { NewCrewDrawer, type ProjectSpecsPreview } from './new-crew-drawer';
+import type { CrewBoardResponse, MissionControlResponse } from '../src/contracts/mission-control';
 // bb-plugin-postbox — frontend entry (the Postbox sidebar panel).
 //
 // Renders natively in bb desktop/web/mobile. Talks ONLY to the plugin server
 // RPC (no engine URL or token here). Views: crew-run list and run detail (a
-// chat-first conversation with compact controls + a steer composer). Data is
+// task pipeline with compact controls, milestones and a steer composer). Data is
 // kept current by periodic polling (≤5s).
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode, TextareaHTMLAttributes } from "react";
-import { definePluginApp, useRpc, useBbNavigate, useSdk } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, useRpc, useBbContext, useBbNavigate, useSdk } from "@get-bb/plugin-sdk/app";
 import type {
   ActivityItem,
   EngineResult,
@@ -114,11 +119,11 @@ function StateChip({ state }: { state: string }) {
         state === "done" && "bg-green-500/15 text-green-600",
         state === "failed" && "bg-destructive/15 text-destructive",
         state === "stopped" && "bg-muted text-muted-foreground",
-        state === "paused" && "bg-amber-500/15 text-amber-600",
+        (state === "paused" || state === "paused_limit") && "bg-amber-500/15 text-amber-600",
         (state === "executing" || state === "reviewing" || state === "planning") && "bg-blue-500/15 text-blue-600",
       )}
     >
-      {state === "needs_human" ? "needs help" : state}
+      {state === "needs_human" ? "needs help" : state === 'paused_limit' ? 'Hibernating' : state}
     </span>
   );
 }
@@ -148,6 +153,7 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 }
 
 function RunRow({ run, onOpen }: { run: RunSummary; onOpen: (id: string) => void }) {
+  const attention = runAttention(run);
   return (
     <li>
       <button
@@ -156,9 +162,9 @@ function RunRow({ run, onOpen }: { run: RunSummary; onOpen: (id: string) => void
       >
         <StatusDot state={run.state} />
         <span className="min-w-0 flex-1 truncate">{run.title}</span>
-        {run.inputSupervision?.phase === "planning_blocked" && (
-          <span className="shrink-0 text-xs text-muted-foreground">Waiting for input</span>
-        )}
+        {attention ? <span className="shrink-0 text-xs font-medium text-amber-700 dark:text-amber-400">
+          {attention.ownerNeeded ? 'Needs Author' : 'Needs Triage'}
+        </span> : run.state === 'paused_limit' ? <span className="shrink-0 text-xs text-muted-foreground">Hibernating</span> : null}
         <span className="shrink-0 text-xs text-muted-foreground">
           {run.counts.shipped}/{run.counts.tasks}
         </span>
@@ -168,31 +174,125 @@ function RunRow({ run, onOpen }: { run: RunSummary; onOpen: (id: string) => void
   );
 }
 
-function RunList({ rpc, onOpen }: { rpc: Rpc; onOpen: (id: string) => void }) {
-  const { data, status } = usePoll<RunSummary[]>(() => rpc.call("listRuns", null), []);
+function mergeRunSummaries(
+  runs: RunSummary[],
+  snapshot: MissionControlResponse | null,
+): RunSummary[] {
+  if (!snapshot) return runs;
+  const { needsAttention, active, recentCompleted } = snapshot.buckets;
+  const boards = [...needsAttention, ...active, ...recentCompleted];
+  const visible = new Set(boards.map(({ runId }) => runId));
+  const summaries = new Map(
+    runs.map((run) => [
+      run.id,
+      {
+        ...run,
+        ...(run.state === 'failed' && !visible.has(run.id) ? { acknowledged: true } : {}),
+      },
+    ]),
+  );
+  for (const board of boards) {
+    const summary = summaries.get(board.runId);
+    summaries.set(board.runId, {
+      ...summary,
+      id: board.runId,
+      title: summary?.title ?? board.title,
+      state: board.state,
+      createdAt: board.createdAt,
+      updatedAt: board.updatedAt,
+      ownerNeeded: board.ownerNeeded,
+      counts: summary?.counts ?? {
+        tasks: board.counts.totalTasks,
+        shipped: board.counts.shippedTasks,
+        needsHuman: board.counts.needsAuthorTasks + board.counts.needsTriageTasks,
+        failed: board.tasks.filter(({ state }) => state === 'failed').length,
+        blocked: board.counts.blockedTasks,
+      },
+    });
+  }
+  return [...summaries.values()];
+}
+
+export function CrewRunSections({
+  runs,
+  snapshot,
+  onOpen,
+}: {
+  runs: RunSummary[];
+  snapshot: MissionControlResponse | null;
+  onOpen: (id: string) => void;
+}) {
   const [showHistory, setShowHistory] = useState(false);
-  if (status !== "ok" && !data)
-    return status === "loading" ? <Empty>Loading crew runs…</Empty> : <StatusNote status={status} />;
-  if (status !== "ok" && data) return <StatusNote status={status} />;
-  if (!data || data.length === 0) return <Empty>No crew runs yet.</Empty>;
-  const groups = groupRuns(data, showHistory);
-  const paused = data.filter(run => run.state === "paused").length;
-  const finished = data.filter(run => TERMINAL.has(run.state)).length;
+  const groups = groupRuns(mergeRunSummaries(runs, snapshot), showHistory, {
+    nowMs: snapshot ? Date.parse(snapshot.generatedAt) : Date.now(),
+  });
+  const historyCount = Math.max(groups.historyCount, snapshot?.buckets.historyCount ?? 0);
+  const history = groups.find(({ bucket }) => bucket === 'history');
+  const visible = groups.filter(({ bucket }) => bucket !== 'history');
+  const rows = (items: RunSummary[]) => (
+    <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
+      {items.map((run) => (
+        <RunRow key={run.id} run={run} onOpen={onOpen} />
+      ))}
+    </ul>
+  );
   return (
     <div className="space-y-4">
-      {paused + finished > 0 && <Button variant="outline" size="sm" aria-pressed={showHistory} onClick={() => setShowHistory(value => !value)}>
-        {showHistory ? "Hide paused and finished" : `Show paused (${paused}) and finished (${finished})`}
-      </Button>}
-      {groups.length === 0 && <Empty>No active crews.{paused > 0 ? ` ${paused} paused crews may need attention.` : ""}</Empty>}
-      {groups.map((group) => (
-        <Section key={group.title} title={group.title}>
-          <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
-            {group.runs.map((run) => (
-              <RunRow key={run.id} run={run} onOpen={onOpen} />
-            ))}
-          </ul>
+      {snapshot ? <NowPulseStrip snapshot={snapshot} /> : null}
+      {visible.length === 0 && !historyCount ? <Empty>No crew runs yet.</Empty> : null}
+      {visible.map((group) => (
+        <Section key={group.bucket} title={group.title}>
+          {rows(group.runs)}
         </Section>
       ))}
+      {historyCount > 0 ? (
+        <div className="space-y-2">
+          <Button
+            variant="outline"
+            size="sm"
+            aria-expanded={showHistory}
+            onClick={() => setShowHistory((value) => !value)}
+          >
+            History ({historyCount})
+          </Button>
+          {showHistory ? (
+            history ? (
+              rows(history.runs)
+            ) : (
+              <Empty>History is available in web Mission Control.</Empty>
+            )
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function RunList({
+  rpc,
+  onOpen,
+  snapshot,
+  missionStatus,
+}: {
+  rpc: Rpc;
+  onOpen: (id: string) => void;
+  snapshot: MissionControlResponse | null;
+  missionStatus: PollStatus;
+}) {
+  const { data, status } = usePoll<RunSummary[]>(() => rpc.call('listRuns', null), []);
+  if (!snapshot && !data) {
+    if (status === 'loading' || missionStatus === 'loading')
+      return <Empty>Loading crew runs…</Empty>;
+    return <StatusNote status={status} />;
+  }
+  return (
+    <div className="space-y-2">
+      {snapshot && missionStatus !== 'ok' ? (
+        <p role="status" className="text-xs text-amber-700 dark:text-amber-400">
+          Mission Control refresh failed. Showing the last view.
+        </p>
+      ) : null}
+      <CrewRunSections runs={data ?? []} snapshot={snapshot} onOpen={onOpen} />
     </div>
   );
 }
@@ -281,155 +381,36 @@ function Composer({
   );
 }
 
-/** Display metadata per crew role: label, avatar initial, and bubble accent. */
-function roleMeta(role: string | null): { label: string; initial: string; accent: string } {
-  switch (role) {
-    case "planner":
-      return { label: "Planner", initial: "P", accent: "bg-indigo-500/15 text-indigo-600" };
-    case "worker":
-      return { label: "Worker", initial: "W", accent: "bg-blue-500/15 text-blue-600" };
-    case "reviewer":
-      return { label: "Reviewer", initial: "R", accent: "bg-purple-500/15 text-purple-600" };
-    case "operator":
-      return { label: "You", initial: "Y", accent: "bg-green-500/15 text-green-600" };
-    default:
-      return { label: "System", initial: "·", accent: "bg-muted text-muted-foreground" };
-  }
-}
-
-function shortTime(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-}
-
-/** One chat entry. Operator ("You") is right-aligned like your own messages;
- *  clicking an agent entry opens that member's bb thread (if we know it). */
-function ChatBubble({
-  event,
-  threadId,
-  onOpenThread,
-  label,
+export function RunDetailView({
+  rpc,
+  runId,
+  onBack,
+  snapshot,
 }: {
-  event: ActivityItem;
-  threadId: string | null;
-  onOpenThread: (threadId: string) => void;
-  label: string;
+  rpc: Rpc;
+  runId: string;
+  onBack: () => void;
+  snapshot?: MissionControlResponse | null;
 }) {
-  const [open, setOpen] = useState(false);
-  const meta = roleMeta(event.role);
-  const mine = event.role === "operator";
-  const system = event.role === "system" || (event.role === null && event.actorId === null);
-  const clickable = threadId !== null;
-
-  if (system) {
-    return (
-      <div className="my-2 flex justify-center">
-        <span className="rounded-full bg-muted px-3 py-1 text-xs text-muted-foreground">
-          {event.summary} · {shortTime(event.createdAt)}
-        </span>
-      </div>
-    );
-  }
-
-  return (
-    <div className={cn("flex gap-2", mine ? "flex-row-reverse" : "flex-row")}>
-      <span
-        className={cn(
-          "mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full text-xs font-semibold",
-          meta.accent,
-        )}
-      >
-        {meta.initial}
-      </span>
-      <div className={cn("flex min-w-0 max-w-[85%] flex-col", mine && "items-end")}>
-        <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-          <button
-            type="button"
-            disabled={!clickable}
-            onClick={() => threadId && onOpenThread(threadId)}
-            className={cn("font-medium", clickable && "text-foreground hover:underline")}
-            title={clickable ? "Open this agent's bb thread" : undefined}
-          >
-            {label}
-          </button>
-          <span>{shortTime(event.createdAt)}</span>
-        </div>
-        <button
-          type="button"
-          onClick={() => event.detail && setOpen((v) => !v)}
-          className={cn(
-            "mt-0.5 rounded-lg px-3 py-1.5 text-left text-sm",
-            mine ? "bg-primary/10" : "bg-card border border-border",
-            event.detail ? "cursor-pointer" : "cursor-default",
-          )}
-        >
-          <span className="break-words">{event.summary}</span>
-          {event.detail ? <span className="ml-1 text-xs text-muted-foreground">{open ? "▲" : "▼"}</span> : null}
-          {open && event.detail ? (
-            <pre className="mt-1.5 max-w-full overflow-x-auto whitespace-pre-wrap border-t border-border/50 pt-1.5 text-xs text-muted-foreground">
-              {event.detail}
-            </pre>
-          ) : null}
-        </button>
-      </div>
-    </div>
-  );
-}
-
-/** The conversation view — the run as a readable group chat. */
-function Conversation({
-  data,
-  hidden = false,
-  status,
-  identities,
-  threadFor,
-  onOpenThread,
-}: {
-  data: ActivityItem[] | null;
-  hidden?: boolean;
-  status: PollStatus;
-  identities: ReturnType<typeof createIdentityRegistry>;
-  threadFor: (actorId: string | null) => string | null;
-  onOpenThread: (threadId: string) => void;
-}) {
-  const scrollRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const scroller = scrollRef.current;
-    if (scroller && !hidden) scroller.scrollTop = scroller.scrollHeight;
-  }, [data?.length, hidden]);
-
-  return (
-    <div ref={scrollRef} aria-label="Crew activity" hidden={hidden} className={hidden ? "hidden" : "min-h-0 flex-1 overflow-y-auto"}>
-    {status !== "ok" && !data ? (status === "loading" ? <Empty>Loading conversation…</Empty> : <StatusNote status={status} />) : !data || data.length === 0 ? (status === "ok" ? <Empty>No activity yet — the crew is getting started.</Empty> : <StatusNote status={status} />) : <div className="space-y-2.5 rounded-lg border border-border bg-muted/20 p-3">
-      {status !== "ok" && <p role="status" className="text-xs text-amber-600">Activity refresh failed; showing previous history.</p>}
-      {data.map((e) => (
-        <ChatBubble
-          key={e.id}
-          event={e}
-          label={e.role === "operator" ? "You" : identities.actorLabel(e.actorId, e.role)}
-          threadId={threadFor(e.actorId)}
-          onOpenThread={onOpenThread}
-        />
-      ))}
-    </div>}
-    </div>
-  );
-}
-
-export function RunDetailView({ rpc, runId, onBack }: { rpc: Rpc; runId: string; onBack: () => void }) {
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [showDetails, setShowDetails] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
   const nav = useBbNavigate();
   const sdk = useSdk();
   const identities = useRef(createIdentityRegistry()).current;
   const [runtime, setRuntime] = useState<ReadonlyMap<string, RuntimeObservation>>(new Map());
-  const { data, status } = usePoll<RunDetail>(() => rpc.call("getRun", { runId }), [runId, refreshKey]);
+  const { data, status } = usePoll<RunDetail>(
+    () => rpc.call('getRun', { runId }),
+    [runId, refreshKey],
+  );
+  const { data: fetchedBoard, status: boardStatus } = usePoll<CrewBoardResponse>(
+    () => rpc.call('getRunBoard', { runId }),
+    [runId, refreshKey],
+  );
+  const board = fetchedBoard?.runId === runId ? fetchedBoard : null;
 
   const { data: events, status: activityStatus } = usePoll<ActivityItem[]>(
-    () => rpc.call("getActivity", { runId }),
+    () => rpc.call('getActivity', { runId }),
     [runId, refreshKey],
     !!data,
   );
@@ -476,13 +457,99 @@ export function RunDetailView({ rpc, runId, onBack }: { rpc: Rpc; runId: string;
   }, []);
 
   const terminal = data ? TERMINAL.has(data.state) : true;
+  const refresh = () => setRefreshKey((value) => value + 1);
+  const runNodes =
+    snapshot?.contributorPool.filter((node) => {
+      return (
+        node.activeAssignments.some((assignment) => assignment.runId === runId) ||
+        data?.members.some((member) => member.id === node.nodeId)
+      );
+    }) ?? [];
+  const activityState =
+    activityStatus === 'ok' ? 'ok' : activityStatus === 'loading' ? 'loading' : 'error';
+  const runState = board?.state ?? data?.state;
+  const runTitle = data?.title ?? board?.title;
+
+  function taskActions(
+    task: RunDetail['tasks'][number],
+    findings?: CrewBoardResponse['tasks'][number]['findingsSummary'],
+  ) {
+    if (
+      !data ||
+      task.state !== 'needs_human' ||
+      (data.state !== 'paused' && data.state !== 'executing')
+    )
+      return null;
+    const review = data.reviewRecoveries?.find(
+      (entry) =>
+        entry.taskId === task.id &&
+        entry.attempt === task.attempt &&
+        entry.status === 'needs_operator',
+    );
+    const failure = task.workerFailureProof;
+    const base = { runId, taskId: task.id, expectedRevision: data.revision ?? 0 };
+    let target: ScopedApprovalTarget | undefined;
+    if (data.revision !== undefined && review) {
+      target = {
+        ...base,
+        kind: 'reopen_review',
+        parkedAttempt: review.attempt,
+        verdict: 'NEEDS_WORK',
+        summary: review.feedback,
+        findings,
+      };
+    } else if (data.revision !== undefined && failure) {
+      const event = events?.find((item) => item.id === failure);
+      target = {
+        ...base,
+        kind: 'resolve_decision',
+        failureEventId: failure,
+        summary: event?.detail ?? event?.summary,
+      };
+    }
+    const recovery = (
+      <RecoveryForm
+        runId={runId}
+        taskId={task.id}
+        revision={data.revision ?? 0}
+        retry={(input) => rpc.call('retryTask', input)}
+        refresh={refresh}
+      />
+    );
+    return target ? (
+      <div className="space-y-2 pt-2">
+        <ScopedApprovalModal
+          target={target}
+          refresh={refresh}
+          approve={({ parkedAttempt, failureEventId, ...input }) => {
+            if (parkedAttempt !== undefined)
+              return rpc.call('reopenReviewFromUi', { ...input, parkedAttempt }) as Promise<
+                EngineResult<unknown>
+              >;
+            if (failureEventId === undefined) throw new Error('Missing worker refusal event.');
+            return rpc.call('resolveWorkerDecisionFromUi', { ...input, failureEventId }) as Promise<
+              EngineResult<unknown>
+            >;
+          }}
+        />
+        <details>
+          <summary className="cursor-pointer text-xs text-muted-foreground">Retry options</summary>
+          {recovery}
+        </details>
+      </div>
+    ) : (
+      recovery
+    );
+  }
+
+  const tasksById = new Map(data?.tasks.map((task) => [task.id, task]));
   return (
     <div className="flex h-full min-h-0 flex-col gap-3">
       <div className="flex shrink-0 items-center gap-2">
         <IconControl label="Back to runs" icon="ChevronLeft" variant="ghost" onClick={onBack} />
-        {data ? <StateChip state={data.state} /> : null}
-        <span className="min-w-0 flex-1 truncate text-sm font-medium" title={data?.title ?? runId}>
-          {data?.title ?? "Loading…"}
+        {runState ? <StateChip state={runState} /> : null}
+        <span className="min-w-0 flex-1 truncate text-sm font-medium" title={runTitle ?? runId}>
+          {runTitle ?? 'Loading…'}
         </span>
         {data ? (
           <div className="flex items-center gap-1">
@@ -490,29 +557,23 @@ export function RunDetailView({ rpc, runId, onBack }: { rpc: Rpc; runId: string;
               label="Pause run"
               icon="Pause"
               disabled={busy || terminal}
-              onClick={() => void act(() => rpc.call("pauseRun", { runId }))}
+              onClick={() => void act(() => rpc.call('pauseRun', { runId }))}
             />
             <IconControl
               label="Resume run"
               icon="Play"
-              disabled={busy || data.state !== "paused"}
-              onClick={() => void act(() => rpc.call("resumeRun", { runId }))}
+              disabled={busy || data.state !== 'paused'}
+              onClick={() => void act(() => rpc.call('resumeRun', { runId }))}
             />
             <IconControl
               label="Cancel run"
               icon="X"
               disabled={busy || terminal}
               onClick={() => {
-                if (confirm("Cancel this crew run?")) {
-                  void act(() => rpc.call("cancelRun", { runId }));
+                if (confirm('Cancel this crew run?')) {
+                  void act(() => rpc.call('cancelRun', { runId }));
                 }
               }}
-            />
-            <IconControl
-              label={showDetails ? "Hide run details" : "Show run details"}
-              icon="PanelRightOpen"
-              pressed={showDetails}
-              onClick={() => setShowDetails((v) => !v)}
             />
           </div>
         ) : null}
@@ -524,98 +585,114 @@ export function RunDetailView({ rpc, runId, onBack }: { rpc: Rpc; runId: string;
         </p>
       ) : null}
 
-      {status !== "ok" && !data ? (
-        status === "loading" ? (
+      {!data && !board ? (
+        status === 'loading' || boardStatus === 'loading' ? (
           <Empty>Loading run…</Empty>
         ) : (
           <StatusNote status={status} />
         )
-      ) : data ? (
+      ) : (
         <>
-          <MemberOverview
-            runStale={status !== "ok" && status !== "loading"}
-            members={data.members}
-            tasks={data.tasks}
-            events={events}
-            activityStatus={activityStatus === "ok" ? "ok" : activityStatus === "loading" ? "loading" : "error"}
-            identities={identities}
-            runtime={runtime}
-            nav={nav}
-          />
-          <div className="flex min-h-0 flex-1 flex-col gap-2">
-            <CoordinationPanel
-              compact
-              key={runId}
-              detail={data}
-              onRequest={(body) =>
-                rpc.call("requestChange", { runId, ...body }) as Promise<EngineResult<unknown>>
-              }
-              onDecision={(body) =>
-                rpc.call("decideChange", { runId, ...body }) as Promise<EngineResult<unknown>>
-              }
-              onChanged={() => setRefreshKey((value) => value + 1)}
-            />
-            <Conversation
-              hidden={showDetails}
-              data={events}
-              status={activityStatus}
-              identities={identities}
-              threadFor={threadFor}
-              onOpenThread={openThread}
-            />
-            <div aria-label="Run details" hidden={!showDetails} className={showDetails ? "min-h-0 flex-1 space-y-3 overflow-y-auto rounded-lg border border-border bg-muted/20 p-3" : "hidden"}>
+          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto">
+            {board?.github?.issueUrl ? (
+              <a
+                href={board.github.issueUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="text-sm underline"
+              >
+                GitHub issue
+              </a>
+            ) : null}
+            {board ? (
+              <PipelineBoard
+                board={board}
+                renderTaskActions={(card) => {
+                  const task = tasksById.get(card.taskId);
+                  return task ? taskActions(task, card.findingsSummary) : null;
+                }}
+              />
+            ) : data ? (
               <Section title="Tasks">
                 {data.tasks.length === 0 ? (
-                  <Empty>No tasks yet (planner working).</Empty>
+                  <Empty>No tasks yet.</Empty>
                 ) : (
                   <ul className="divide-y divide-border rounded-lg border border-border bg-card">
-                    {data.tasks.map((t) => (
-                      <li key={t.id}>
-                        <div className="flex items-center gap-3 px-3 py-2 text-sm">
-                          <TaskStateLabel task={t} detail={data} />
-                          <span className="min-w-0 flex-1 truncate">{t.description || t.id}</span>
-                          {t.claimedBy ? (
+                    {data.tasks.map((task) => (
+                      <li key={task.id}>
+                        <div className="flex flex-wrap items-center gap-3 px-3 py-2 text-sm">
+                          <TaskStateLabel task={task} detail={data} />
+                          <span className="min-w-0 flex-1">{task.description || task.id}</span>
+                          {task.claimedBy ? (
                             <span className="text-xs text-muted-foreground">
-                              {identities.actorLabel(t.claimedBy, null)}
+                              {identities.actorLabel(task.claimedBy, null)}
                             </span>
                           ) : null}
-                          {t.state === "completed" && t.awaitingReview !== true && t.accepted === undefined && taskReviewLabel(t) ? (
-                            <span className="text-xs text-muted-foreground">{taskReviewLabel(t)}</span>
+                          {task.state === 'completed' &&
+                          task.awaitingReview !== true &&
+                          task.accepted === undefined &&
+                          taskReviewLabel(task) ? (
+                            <span className="text-xs text-muted-foreground">
+                              {taskReviewLabel(task)}
+                            </span>
                           ) : null}
-                          {t.attempt > 0 ? <span className="text-xs text-muted-foreground">a{t.attempt}</span> : null}
                         </div>
-                        {t.state === "needs_human" && (data.state === "paused" || data.state === "executing") ? (
-                          <RecoveryForm
-                            runId={runId}
-                            taskId={t.id}
-                            revision={data.revision ?? 0}
-                            retry={(input) => rpc.call("retryTask", input)}
-                            refresh={() => setRefreshKey((value) => value + 1)}
-                          />
-                        ) : null}
+                        {taskActions(task)}
                       </li>
                     ))}
                   </ul>
                 )}
               </Section>
-
-              {data.summary ? (
-                <Section title="Summary">
-                  <pre className="overflow-x-auto rounded-lg border border-border bg-card p-3 text-xs">
-                    {JSON.stringify(data.summary, null, 2)}
-                  </pre>
-                </Section>
-              ) : null}
-            </div>
+            ) : null}
+            <MemberOverview
+              runStale={data ? status !== 'ok' && status !== 'loading' : boardStatus !== 'ok'}
+              members={data?.members ?? []}
+              tasks={data?.tasks ?? []}
+              events={events}
+              activityStatus={activityState}
+              identities={identities}
+              runtime={runtime}
+              nav={nav}
+              contributorPool={runNodes}
+              nowMs={snapshot ? Date.parse(snapshot.generatedAt) : Date.now()}
+            />
+            {data ? (
+              <CoordinationPanel
+                compact
+                key={runId}
+                detail={data}
+                onRequest={(body) =>
+                  rpc.call('requestChange', { runId, ...body }) as Promise<EngineResult<unknown>>
+                }
+                onDecision={(body) =>
+                  rpc.call('decideChange', { runId, ...body }) as Promise<EngineResult<unknown>>
+                }
+                onChanged={refresh}
+              />
+            ) : null}
+            {data ? (
+              <MilestoneTimeline
+                events={events}
+                status={activityState}
+                summary={data.summary}
+                actorLabel={(actorId, role) =>
+                  role === 'operator' ? 'You' : identities.actorLabel(actorId, role)
+                }
+                threadFor={threadFor}
+                onOpenThread={openThread}
+              />
+            ) : null}
           </div>
 
-          <Composer
-            busy={busy}
-            terminal={terminal}
-            onSend={(g) => void act(() => rpc.call("steerRun", { runId, guidance: g }))}
-          />
+          {data ? (
+            <Composer
+              busy={busy}
+              terminal={terminal}
+              onSend={(g) => void act(() => rpc.call('steerRun', { runId, guidance: g }))}
+            />
+          ) : null}
         </>
-      ) : null}
+      )}
     </div>
   );
 }
@@ -1419,27 +1496,86 @@ function SettingsView({ rpc, onBack }: { rpc: Rpc; onBack: () => void }) {
 
 function PostboxPage() {
   const rpc = useRpc<typeof rpcContract>();
+  const { projectId } = useBbContext();
   const [openRun, setOpenRun] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const { data: snapshot, status: missionStatus } = usePoll<MissionControlResponse>(
+    () => rpc.call('getMissionControlNow', {}),
+    [],
+    !showSettings,
+  );
+  const [project, setProject] = useState<{
+    bbProject: string;
+    repoPath: string;
+    name: string;
+  } | null>(null);
+  useEffect(() => {
+    let current = true;
+    if (projectId) {
+      void rpc
+        .call('getLaunchProject', { bbProject: projectId })
+        .then((value) => {
+          const result = value as EngineResult<NonNullable<typeof project>>;
+          if (current) setProject(result.ok ? result.data : null);
+        })
+        .catch(() => {
+          if (current) setProject(null);
+        });
+    }
+    return () => {
+      current = false;
+    };
+  }, [projectId, rpc]);
+  const launchProject = project?.bbProject === projectId ? project : null;
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="mx-auto box-border flex min-h-0 w-full max-w-3xl flex-1 flex-col px-4 pb-4 pt-3 md:px-5 md:pt-4">
         {showSettings ? (
           <SettingsView rpc={rpc} onBack={() => setShowSettings(false)} />
         ) : openRun ? (
-          <RunDetailView key={openRun} rpc={rpc} runId={openRun} onBack={() => setOpenRun(null)} />
+          <RunDetailView
+            key={openRun}
+            rpc={rpc}
+            runId={openRun}
+            onBack={() => setOpenRun(null)}
+            snapshot={snapshot}
+          />
         ) : (
           <>
             <div className="mb-3 flex items-center justify-between">
               <span className="text-sm font-semibold">Crew runs</span>
-              <IconControl label="Settings" icon="Settings" variant="ghost" onClick={() => setShowSettings(true)} />
+              <div className="flex items-center gap-2">
+                {launchProject ? (
+                  <NewCrewDrawer
+                    project={launchProject}
+                    loadSpecs={(scope) =>
+                      rpc.call('listProjectSpecs', scope) as Promise<EngineResult<ProjectSpecsPreview>>
+                    }
+                    start={(input) =>
+                      rpc.call('startCrewFromUi', input) as Promise<EngineResult<{ id: string }>>
+                    }
+                    onLaunched={setOpenRun}
+                  />
+                ) : null}
+                <IconControl
+                  label="Settings"
+                  icon="Settings"
+                  variant="ghost"
+                  onClick={() => setShowSettings(true)}
+                />
+              </div>
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto">
               <CleanupAction
-                preview={() => rpc.call("previewFinishedCrewThreads", null)}
-                audit={() => rpc.call("auditCrewThreadCoverage", null)}
+                preview={() => rpc.call('previewFinishedCrewThreads', null)}
+                audit={() => rpc.call('auditCrewThreadCoverage', null)}
               />
-              <RunList rpc={rpc} onOpen={setOpenRun} />
+              <RunList
+                rpc={rpc}
+                onOpen={setOpenRun}
+                snapshot={snapshot}
+                missionStatus={missionStatus}
+              />
             </div>
           </>
         )}

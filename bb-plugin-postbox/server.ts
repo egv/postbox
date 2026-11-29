@@ -1,5 +1,9 @@
 import { createOrdinaryConsultationRuntime } from './ordinary-consultation-runtime';
-import { validateConsultationConfig, preservingConfigOperation } from './vendor/plugin-contracts.mjs';
+import { httpStatusForCode, validateConsultationConfig, preservingConfigOperation } from './vendor/plugin-contracts.mjs';
+import type { CrewBoardResponse, CrewStatsResponse, MissionControlResponse } from '../src/contracts/mission-control';
+import type { Task } from '../src/domain/types';
+import type { UiScopedApprovalInput } from '../src/services/crew';
+import { listProjectSpecsFromRepo } from './lib/project-specs';
 import type { ConsultationConfig } from '../specs/031-advisor-council/schemas';
 import { createRequire } from 'node:module';
 import { registerConsultationTools, runConsultationCli } from './consultation-tools';
@@ -17,10 +21,10 @@ import { createStorageWorkspaceResolver, createStorageHostResolver } from "./sto
 // token, which it injects server-side. The token is never returned to the
 // client (SC-005). Every method returns a typed EngineResult so the panel can
 // render explicit connected / unreachable / unauthorized states (FR-013).
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { defineRpcContract, type BbPluginApi, type ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { registerCrewTools } from "./crew-tools";
 import { createNativeAdapter } from "./crew-organizer-sdk";
@@ -115,6 +119,9 @@ export interface RunSummary {
   title: string;
   state: string;
   createdAt: string;
+  updatedAt?: string;
+  ownerNeeded?: boolean;
+  acknowledged?: boolean;
   counts: { tasks: number; shipped: number; needsHuman: number; failed: number; blocked: number };
 }
 export interface CrewChangeRecord {
@@ -152,6 +159,7 @@ export interface RunDetail {
   revision?: number;
   changes?: CrewChangeRecord[];
   requests?: CrewChangeRecord[];
+  reviewRecoveries?: Array<{ reviewId: string; taskId: string; attempt: number; feedback: string; status: string }>;
   members: Array<{
     id: string;
     role: string;
@@ -168,6 +176,7 @@ export interface RunDetail {
     attempt: number;
     accepted?: boolean;
     awaitingReview?: boolean;
+    workerFailureProof?: string;
   }>;
 }
 export interface ActivityItem {
@@ -235,6 +244,15 @@ export interface ProjectConfigView {
 }
 
 const runIdInput = z.strictObject({ runId: z.string().min(1) });
+const projectIdInput = z.strictObject({ bbProject: z.string().min(1).max(200) });
+const launchProjectInput = projectIdInput.extend({ repoPath: z.string().min(1).max(4096) });
+const approvalInput = runIdInput.extend({
+  taskId: z.string().min(1).max(200),
+  expectedRevision: z.number().int().nonnegative(),
+  approvedScope: z.string().trim().min(1).max(2000),
+  key: z.string().min(1).max(200).regex(/\S/).optional(),
+});
+const missionControlProject = z.strictObject({ projectPath: z.string().min(1).max(4096).optional() });
 
 // Feature 006 (FR-006): the fields the GLOBAL settings pane may write. `kind` is
 // only honored for new custom roles; the engine rejects changing a built-in's
@@ -366,6 +384,23 @@ export const rpcContract = defineRpcContract({
   getGlobalMemberLimit: { input: z.null(), output: z.unknown() },
   getRuntimeIdentity: { input: identityInput, output: identityOutput },
   listRuns: { input: z.null(), output: z.unknown() },
+  getMissionControlNow: {
+    input: missionControlProject.extend({ recentHours: z.number().int().min(1).max(720).optional() }), output: z.unknown(),
+  },
+  getCrewStats: { input: missionControlProject, output: z.unknown() },
+  getRunBoard: { input: runIdInput, output: z.unknown() },
+  reopenReviewFromUi: { input: approvalInput.extend({ parkedAttempt: z.number().int().nonnegative() }), output: z.unknown() },
+  resolveWorkerDecisionFromUi: { input: approvalInput.extend({ failureEventId: z.string().min(1).max(200).regex(/\S/) }), output: z.unknown() },
+  getLaunchProject: { input: projectIdInput, output: z.unknown() },
+  listProjectSpecs: { input: launchProjectInput, output: z.unknown() },
+  startCrewFromUi: {
+    input: launchProjectInput.extend({
+      brief: z.string().trim().min(1),
+      isolation: z.enum(['shared', 'worktree']),
+      workerConcurrency: z.number().int().min(1).max(10).optional(),
+    }),
+    output: z.unknown(),
+  },
   getRun: { input: runIdInput, output: z.unknown() },
   getActivity: { input: runIdInput, output: z.unknown() },
   pauseRun: { input: runIdInput, output: z.unknown() },
@@ -378,6 +413,7 @@ export const rpcContract = defineRpcContract({
       description: z.string().min(1).regex(/\S/).optional(),
       key: z.string().min(1).regex(/\S/).optional(),
       expectedRevision: z.number().int().nonnegative().optional(),
+      autoResume: z.boolean().optional(),
     }).refine((value) => (value.key === undefined) === (value.expectedRevision === undefined), "key and expectedRevision must be supplied together"),
     output: z.unknown(),
   },
@@ -497,6 +533,67 @@ export default async function plugin(bb: BbPluginApi) {
   const startResultIsStale = (conn: NonNullable<ReturnType<typeof getConnection>>, result: EngineResult<unknown>) =>
     (result.ok || result.error.code !== 'engineNotReady') && !engineIsCurrent(conn);
 
+  function uiDenied(message: string): EngineResult<never> {
+    return { ok: false, error: { code: 'engineError', message, status: 403 } };
+  }
+
+  async function projectSource(bbProject: string, ctx: ExperimentalPluginRpcHandlerContext) {
+    if (ctx.experimental_caller.kind !== 'client') return null;
+    try {
+      const [project, system] = await Promise.all([
+        bb.sdk.projects.get({ projectId: bbProject, signal: ctx.experimental_signal }),
+        bb.sdk.system.config(),
+      ]);
+      ctx.experimental_signal.throwIfAborted();
+      if (project.id !== bbProject || !system.primaryHostId) return null;
+      const sources = project.sources.filter((source) =>
+        source.projectId === bbProject && source.hostId === system.primaryHostId &&
+        source.type === 'local_path' && isAbsolute(source.path));
+      const source = sources.find(({ isDefault }) => isDefault) ?? sources[0];
+      return source ? { bbProject, repoPath: resolve(source.path), name: project.name } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function uiApproval(input: UiScopedApprovalInput, ctx: ExperimentalPluginRpcHandlerContext): Promise<EngineResult<Task>> {
+    if (ctx.experimental_caller.kind !== 'client') return uiDenied('Scoped approval requires an operator session.');
+    const conn = getConnection(ctx.experimental_signal);
+    if (!conn) return notReady();
+    if (!conn.embedded) return uiDenied('Scoped approval requires the embedded engine.');
+    if (!engineIsCurrent(conn)) return notReady();
+    const uncertain = (): EngineResult<never> => ({ ok: false, error: { code: 'engineResponseUncertain', message: 'Approval outcome unavailable. Refresh the run before retrying.' } });
+    try {
+      const data = await conn.embedded.continueUiApproval({ tenantId: 'default', actorId: 'postbox-panel' }, input);
+      return engineIsCurrent(conn) ? { ok: true, data } : uncertain();
+    } catch (error) {
+      if (!engineIsCurrent(conn)) return uncertain();
+      if (error instanceof Error && 'code' in error && typeof error.code === 'string' && Object.hasOwn(httpStatusForCode, error.code)) {
+        const status = httpStatusForCode[error.code as keyof typeof httpStatusForCode];
+        if (status < 500) return { ok: false, error: { code: 'engineError', message: error.message, status } };
+      }
+      return uncertain();
+    }
+  }
+
+  async function startWithReceipt(conn: NonNullable<ReturnType<typeof getConnection>>, path: string, body: unknown) {
+    const response = await createEngineFetch(conn.baseUrl, conn.token, conn)<unknown>(path, {
+      method: 'POST', expectedStatus: 201, body,
+    });
+    if (startResultIsStale(conn, response)) return startUncertain();
+    if (response.ok) return isCrewStartReceipt(response.data, false) ? { ok: true as const, data: response.data } : startUncertain();
+    const { code, status } = response.error;
+    return code === 'engineResponseUncertain' || code === 'unreachable' || (status !== undefined && status >= 200 && status < 300)
+      ? startUncertain() : response;
+  }
+
+  function missionQuery(path: string, query: { projectPath?: string; recentHours?: number }) {
+    const params = new URLSearchParams();
+    if (query.projectPath) params.set('projectPath', query.projectPath);
+    if (query.recentHours !== undefined) params.set('recentHours', String(query.recentHours));
+    return params.size ? `${path}?${params}` : path;
+  }
+
   class EngineFailure extends Error {
     constructor(readonly failure: { code: ConnectionErrorCode; message: string; status?: number }) {
       super(failure.message);
@@ -576,6 +673,47 @@ export default async function plugin(bb: BbPluginApi) {
     },
     cleanupFinishedCrewThreads: (): EngineResult<OrganizationResult> => ({ ok: false, error: { code: 'engineError', message: 'Crew cleanup is owned by the Postbox organizer companion.' } }),
     listRuns: (_input, ctx) => engineFetch<RunSummary[]>("/crew/runs", { signal: ctx?.experimental_signal }),
+    getMissionControlNow: (query, ctx) => engineFetch<MissionControlResponse>(missionQuery('/crew/now', query), { signal: ctx.experimental_signal }),
+    getCrewStats: (query, ctx) => engineFetch<CrewStatsResponse>(missionQuery('/crew/stats', query), { signal: ctx.experimental_signal }),
+    getRunBoard: ({ runId }, ctx) => engineFetch<CrewBoardResponse>(`/crew/runs/${encodeURIComponent(runId)}/board`, { signal: ctx.experimental_signal }),
+    reopenReviewFromUi: uiApproval,
+    resolveWorkerDecisionFromUi: uiApproval,
+    getLaunchProject: async ({ bbProject }, ctx) => {
+      const project = await projectSource(bbProject, ctx);
+      return project ? { ok: true, data: project } : uiDenied('This BB project has no local repository source.');
+    },
+    listProjectSpecs: async ({ bbProject, repoPath }, ctx) => {
+      const conn = getConnection(ctx.experimental_signal);
+      if (!conn) return notReady();
+      const project = await projectSource(bbProject, ctx);
+      if (!engineIsCurrent(conn)) return notReady();
+      if (!project || project.repoPath !== repoPath) return uiDenied('The repository does not match the active BB project source.');
+      const fetch = createEngineFetch(conn.baseUrl, conn.token, conn);
+      const [specs, registry] = await Promise.all([
+        listProjectSpecsFromRepo(project.repoPath),
+        fetch<Array<{ id: string; title: string; territory: string[] }>>(`/crew/projects/registry?repoPath=${encodeURIComponent(project.repoPath)}`),
+      ]);
+      if (!engineIsCurrent(conn)) return notReady();
+      if (!registry.ok) return registry;
+      return {
+        ok: true,
+        data: { ...specs, territoryOverlaps: registry.data
+          .filter(({ territory }) => territory.length > 0)
+          .map(({ id, title, territory }) => ({ runId: id, title, paths: territory })) },
+      };
+    },
+    startCrewFromUi: async ({ bbProject, repoPath, brief, isolation, workerConcurrency }, ctx) => {
+      const conn = getConnection(ctx.experimental_signal);
+      if (!conn) return notReady();
+      const project = await projectSource(bbProject, ctx);
+      if (!engineIsCurrent(conn)) return notReady();
+      if (!project || project.repoPath !== repoPath) return uiDenied('The repository does not match the active BB project source.');
+      return startWithReceipt(conn, '/crew/runs', {
+        brief,
+        workingContext: { repoPath, bbProject, isolation },
+        ...(workerConcurrency === undefined ? {} : { config: { workerConcurrency } }),
+      });
+    },
     getRun: ({ runId }, ctx) => engineFetch<RunDetail>(`/crew/runs/${encodeURIComponent(runId)}`, { signal: ctx?.experimental_signal }),
     getActivity: ({ runId }, ctx) => engineFetch<ActivityItem[]>(`/crew/runs/${encodeURIComponent(runId)}/activity`, { signal: ctx?.experimental_signal }),
     pauseRun: ({ runId }, ctx) => engineFetch(`/crew/runs/${encodeURIComponent(runId)}/pause`, { method: "POST", signal: ctx?.experimental_signal }),
@@ -630,20 +768,12 @@ export default async function plugin(bb: BbPluginApi) {
     startCrewFromThread: async ({ threadId, brief, workers, isolation }, ctx) => {
       const conn = getConnection(ctx?.experimental_signal);
       if (!conn) return notReady();
-      const response = await createEngineFetch(conn.baseUrl, conn.token, conn)<{ id: string; state: string; createdAt: string }>("/crew/runs/from-thread", {
-        method: "POST", expectedStatus: 201,
-        body: {
-          threadId,
-          brief,
-          ...(workers ? { workers } : {}),
-          ...(isolation ? { isolation } : {}),
-        },
+      return startWithReceipt(conn, '/crew/runs/from-thread', {
+        threadId,
+        brief,
+        ...(workers ? { workers } : {}),
+        ...(isolation ? { isolation } : {}),
       });
-      if (startResultIsStale(conn, response)) return startUncertain();
-      if (response.ok) return isCrewStartReceipt(response.data, false) ? response : startUncertain();
-      const { code, status } = response.error;
-      return code === 'engineResponseUncertain' || code === 'unreachable' || (status !== undefined && status >= 200 && status < 300)
-        ? startUncertain() : response;
     },
   });
 

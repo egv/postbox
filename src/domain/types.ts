@@ -1,4 +1,5 @@
 import type { ConsultationConfig } from '../../specs/031-advisor-council/schemas';
+import type { ReviewFinding } from './wave1-types';
 /**
  * Entity types (the persisted domain model from data-model.md). Fields use
  * camelCase in code; the SQLite store maps them to snake_case columns.
@@ -160,6 +161,20 @@ export interface RolePatch {
   provider?: string;
 }
 
+export interface CrewGateConfig {
+  requireSpecSections?: string[];
+  requireCleanSharedCheckout?: boolean;
+  analystRole?: string;
+  strictIssueSections?: boolean;
+}
+
+export interface CrewQualityCheckConfig {
+  command: string[];
+  reportJsonPath?: string;
+  timeoutMs?: number;
+  allowRepoQualityCommands?: boolean;
+}
+
 /**
  * The parsed-and-validated shape of a repo's `.postbox/crew.yaml` (feature 010).
  * It is the single per-project source of truth: the engine reads it at crew
@@ -171,6 +186,10 @@ export interface CrewFileConfig {
   consultations?: ConsultationConfig;
   maxParallelWorkers?: number;
   roles?: Record<string, RolePatch>;
+  stacks?: string[];
+  gate?: CrewGateConfig;
+  qualityCheck?: CrewQualityCheckConfig;
+  allowRepoQualityCommands?: boolean;
 }
 
 /** The built-in role keys and their kinds; these roles cannot be deleted. */
@@ -192,6 +211,8 @@ export interface CrewRunConfig {
    * created before this field existed — callers fall back to the global roster.
    */
   roles?: RoleDefinition[];
+  qualityCheck?: CrewQualityCheckConfig;
+  allowRepoQualityCommands?: boolean;
 }
 
 export interface CrewWorkingContext {
@@ -247,6 +268,8 @@ export interface CrewChangeRecord {
     | 'review_recovery'
     | 'review_recovery_resolution'
     | 'review_recovery_dispatch'
+    | 'stepback'
+    | 'quality_report'
     | 'embedded_capacity';
   key: string;
   payload: Record<string, unknown>;
@@ -276,6 +299,7 @@ export interface Review {
   attempt: number;
   decision: 'SHIP' | 'NEEDS_WORK' | 'MAJOR_RETHINK';
   feedback: string;
+  findings?: ReviewFinding[];
   createdAt: string;
 }
 
@@ -289,6 +313,9 @@ export type CrewActivityKind =
   | 'task_failed'
   | 'task_reopened'
   | 'review'
+  | 'stepback'
+  | 'stepback_followup_created'
+  | 'quality_advisory'
   | 'guidance'
   | 'run_paused'
   | 'run_resumed'

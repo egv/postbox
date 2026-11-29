@@ -5,6 +5,13 @@ import { Type, type TSchema } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
 import { PostboxError } from '../../domain/errors';
 import {
+  CrewStatsQuerySchema,
+  MissionControlBoardToolSchema,
+  MissionControlQuerySchema,
+  type CrewStatsQuery,
+  type MissionControlQuery,
+} from '../../contracts/mission-control';
+import {
   PlanSubmissionSchema,
   OutcomeSchema,
   RetryTaskSchema,
@@ -14,6 +21,7 @@ import {
   AmendmentSchema,
   DecisionSchema,
   type BlockerInput,
+  type OutcomeInput,
   type ChangeRequestInput,
   type AmendmentInput,
   type DecisionInput,
@@ -21,7 +29,7 @@ import {
   StartCrewRunSchema,
 } from '../../contracts/crew';
 import { requireCaller } from '../../http/auth';
-import type { ReviewDecision } from '../../domain/review';
+import type { ReviewDecision, ReviewFindingInput } from '../../domain/review';
 import { crewRunView } from '../../services/crew';
 import type { StartCrewRunInput } from '../../contracts/crew';
 import type { ToolDef } from './registry';
@@ -46,7 +54,7 @@ const ReviewRecoveryToolSchema = Type.Object(
     taskId: Type.String({ minLength: 1 }),
     ...ReviewRecoverySchema.properties,
   },
-  { additionalProperties: false },
+  { additionalProperties: false, anyOf: ReviewRecoverySchema.anyOf },
 );
 const SteerSchema = Type.Object(
   { crewRunId: Type.String(), guidance: Type.String() },
@@ -83,8 +91,43 @@ interface PlanArgs {
   tasks: Array<{ id: string; description: string; dependsOn?: string[]; role?: string }>;
 }
 
+const nowTool: ToolDef = {
+  name: 'postbox_crew_now',
+  description: 'Read live crew stages, exact waits, and contributor progress for the tenant.',
+  inputSchema: MissionControlQuerySchema,
+  handler: (services, ctx, args) => {
+    validateTool(MissionControlQuerySchema, args);
+    return services.missionControl.getNow(requireCaller(ctx).tenantId, args as MissionControlQuery);
+  },
+};
+const statsTool: ToolDef = {
+  name: 'postbox_crew_stats',
+  description: 'Read aggregate delivery, review-round, and failure statistics for the tenant.',
+  inputSchema: CrewStatsQuerySchema,
+  handler: (services, ctx, args) => {
+    validateTool(CrewStatsQuerySchema, args);
+    return services.missionControl.getStats(requireCaller(ctx).tenantId, args as CrewStatsQuery);
+  },
+};
+
 /** Crew orchestration tools (US1), mirroring the HTTP operations. */
 export const crewTools: ToolDef[] = [
+  nowTool,
+  { ...nowTool, name: 'crew_now' },
+  statsTool,
+  { ...statsTool, name: 'crew_stats' },
+  {
+    name: 'postbox_crew_board',
+    description: 'Read the stage and dependency-wave board for one crew run.',
+    inputSchema: MissionControlBoardToolSchema,
+    handler: (services, ctx, args) => {
+      validateTool(MissionControlBoardToolSchema, args);
+      return services.missionControl.getBoard(
+        requireCaller(ctx).tenantId,
+        args.crewRunId as string,
+      );
+    },
+  },
   ...inputOperations.map((operation): ToolDef => {
     const contract = inputContract(operation);
     return {
@@ -132,8 +175,38 @@ export const crewTools: ToolDef[] = [
     name: 'postbox_crew_status',
     description: 'Get live crew-run state: task graph, members, reviews.',
     inputSchema: RunIdSchema,
-    handler: (services, ctx, args) =>
-      crewRunView(services.crew.getRunDetail(requireCaller(ctx), args.crewRunId as string)),
+    handler: (services, ctx, args) => {
+      const caller = requireCaller(ctx);
+      const id = args.crewRunId as string;
+      const view = crewRunView(services.crew.getRunDetail(caller, id));
+      const { stage, bucket, currentWave, totalWaves, ownerNeeded, waitReason, horizon, tasks } =
+        services.missionControl.getBoard(caller.tenantId, id);
+      const byId = new Map(tasks.map((task) => [task.taskId, task]));
+      return {
+        ...view,
+        stage,
+        bucket,
+        currentWave,
+        totalWaves,
+        ownerNeeded,
+        waitReason,
+        horizon,
+        tasks: view.tasks.map((task) => {
+          const card = byId.get(task.id);
+          return card
+            ? {
+                ...task,
+                stage: card.stage,
+                waveIndex: card.waveIndex,
+                ownerNeeded: card.ownerNeeded,
+                waitReason: card.waitReason,
+                findingsSummary: card.findingsSummary,
+                decisionsCount: card.decisionsCount,
+              }
+            : task;
+        }),
+      };
+    },
   },
   {
     name: 'postbox_crew_registry',
@@ -269,13 +342,14 @@ export const crewTools: ToolDef[] = [
         {
           key: args.key as string | undefined,
           expectedRevision: args.expectedRevision as number | undefined,
+          autoResume: args.autoResume as boolean | undefined,
         },
       );
     },
   },
   {
     name: 'postbox_crew_recover_review',
-    description: 'Live planner: diagnose a capped NEEDS_WORK review; retry once or escalate.',
+    description: 'Live coordinator: resolve a review Step-Back with simplify, split, or escalate.',
     inputSchema: ReviewRecoveryToolSchema,
     handler: (services, ctx, args) => {
       validateTool(ReviewRecoveryToolSchema, args);
@@ -312,6 +386,8 @@ export const crewTools: ToolDef[] = [
         args.expectedAttempt as number | undefined,
         ctx.memberProof,
         args.inputContinuationId as string | undefined,
+        args.decisions as OutcomeInput['decisions'],
+        services.threadResolver,
       );
       return { ok: true };
     },
@@ -362,7 +438,7 @@ export const crewTools: ToolDef[] = [
   {
     name: 'postbox_crew_submit_review',
     description:
-      'Reviewer role: SHIP / NEEDS_WORK / MAJOR_RETHINK with feedback and expectedAttempt from the inspected task.',
+      'Reviewer role: SHIP / NEEDS_WORK / MAJOR_RETHINK with calibrated findings and expectedAttempt. A Step-Back A-Round requires findings with inDiff.',
     inputSchema: ReviewToolSchema,
     handler: (services, ctx, args) => {
       if (ctx.supervisorProof !== undefined) throw new InputError('FORBIDDEN');
@@ -376,6 +452,7 @@ export const crewTools: ToolDef[] = [
         args.expectedAttempt as number | undefined,
         ctx.memberProof,
         args.inputContinuationId as string | undefined,
+        args.findings as ReviewFindingInput[] | undefined,
       );
     },
   },

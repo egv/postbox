@@ -202,7 +202,7 @@ it('renders a bounded accessible overview with full history and linked members',
   expect(html).toContain('dateTime="2026-01-01"');
 });
 
-it('shows terminal membership separately from idle or running native threads', async () => {
+it('collapses terminal membership separately from idle or running native threads', async () => {
   // @ts-expect-error React types are supplied by the plugin's TypeScript project.
   const React = await import('../../bb-plugin-postbox/node_modules/react');
   const { renderToStaticMarkup } =
@@ -232,11 +232,67 @@ it('shows terminal membership separately from idle or running native threads', a
       nav: { toThread: vi.fn() },
     }),
   );
+  expect(html).toContain('<details');
+  expect(html).not.toContain('<details open');
+  expect(html).toContain('+2 finished');
   expect(html).toContain('Membership ended');
   expect(html).toContain('Crew data may be out of date');
   expect(html).toContain('Membership finished');
   expect(html).toContain('>idle</span>');
   expect(html).toContain('>running</span>');
+});
+
+it('shows the online pool and flags a silent assignment before its lease expires', async () => {
+  // @ts-expect-error React types are supplied by the plugin's TypeScript project.
+  const React = await import('../../bb-plugin-postbox/node_modules/react');
+  const { renderToStaticMarkup } =
+    // @ts-expect-error React DOM types are supplied by the plugin's TypeScript project.
+    await import('../../bb-plugin-postbox/node_modules/react-dom/server');
+  // @ts-expect-error The plugin compiles JSX with its own tsconfig.
+  const { MemberOverview } = await import('../../bb-plugin-postbox/member-overview');
+  const pulse = {
+    phase: 'testing',
+    summary: 'Running npm test',
+    lastProgressAt: '2026-11-27T11:54:00Z',
+    silentSeconds: 360,
+    isSilent: true,
+    waitReason: 'none',
+  };
+  const poolNode = {
+    nodeId: 'one',
+    userId: 'tester',
+    githubLogin: 'lee',
+    hostLabel: 'test-host',
+    providers: ['codex'],
+    roles: ['dev'],
+    busySlots: 1,
+    maxSlots: 2,
+    state: 'online',
+    lastHeartbeatAt: '2026-11-27T12:00:00Z',
+    activeAssignments: [{ runId: 'run', role: 'dev', taskId: 'run:task', pulse }],
+    quotaStates: [],
+    ramAvailableMb: null,
+  };
+  const html = renderToStaticMarkup(
+    React.createElement(MemberOverview, {
+      members: [],
+      tasks: [],
+      events: [],
+      activityStatus: 'ok',
+      identities: createIdentityRegistry(),
+      runtime: new Map(),
+      nav: { toThread: vi.fn() },
+      nowMs: Date.parse('2026-11-27T12:00:00Z'),
+      contributorPool: [
+        poolNode,
+        { ...poolNode, nodeId: 'two', state: 'offline', hostLabel: 'offline-host' },
+      ],
+    }),
+  );
+  for (const label of ['@lee', 'test-host', 'codex', '1/2 busy', 'Running npm test', 'Silent 6m']) {
+    expect(html).toContain(label);
+  }
+  expect(html).not.toContain('offline-host');
 });
 
 it('maps runtime states with error and interaction precedence', async () => {

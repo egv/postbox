@@ -1,0 +1,993 @@
+import { resolve } from 'node:path';
+import type { Config } from '../config/config';
+import {
+  pipelineStages,
+  type CrewBoardResponse,
+  type CrewStatsQuery,
+  type CrewStatsResponse,
+  type MissionControlQuery,
+  type MissionControlResponse,
+  type WaitDiagnostic,
+} from '../contracts/mission-control';
+import type { Clock } from '../domain/clock';
+import { PostboxError } from '../domain/errors';
+import type { SharedAssignmentRecord, SharedRunRecord, SharedScopeRecord } from '../domain/shared';
+import { isCurrentAttemptShipped } from '../domain/taskgraph';
+import type { CrewActivityEvent, CrewMember, CrewRun, Review, Task } from '../domain/types';
+import type {
+  BoardTaskCardView,
+  ContributorPoolNodeView,
+  PipelineStage,
+  ProviderDriverId,
+  QuotaWindowState,
+  RunLifecycleBucket,
+  SlotProgressPulse,
+  StageDurationTelemetry,
+  WaitReason,
+} from '../domain/wave1-types';
+import type { Store } from '../store/store';
+import { deriveRunTitle } from './crew';
+import type { PresenceService } from './presence';
+import { assertLegacyAccess, isSharedTenant } from './shared-access';
+import type { SharedService } from './shared';
+
+type Card = CrewBoardResponse['tasks'][number];
+type RunState = CrewBoardResponse['state'];
+type Slot = ContributorPoolNodeView['activeAssignments'][number];
+type Wait = { waitReason: WaitReason; waitDiagnostic?: WaitDiagnostic };
+type Entry = { run: CrewRun; shared?: SharedRunRecord; scope?: SharedScopeRecord; project: string };
+type RunData = {
+  tasks: Task[];
+  reviews: Map<string, Review[]>;
+  shipped: Set<string>;
+  events: CrewActivityEvent[];
+};
+
+const HOUR_MS = 3_600_000;
+const SAMPLE_WINDOW_MS = 30 * 24 * HOUR_MS;
+const noWait: Wait = { waitReason: 'none' };
+const isWorking = (task: Task) => task.state === 'claimed' || task.state === 'in_progress';
+const isLive = (member: CrewMember) => member.state === 'active' || member.state === 'spawning';
+const activeAssignment = (assignment: SharedAssignmentRecord) =>
+  assignment.state === 'active' || assignment.state === 'suspect';
+const roleFor = (run: CrewRun, role: string) => run.config.roles?.find(({ key }) => key === role);
+
+function displayText(value: string, maxLength: number): string {
+  return value
+    .replace(/\b(?:Bearer|Basic)[ \t]+[^\s,;'"`]+/gi, '[redacted credential]')
+    .replace(/\b([A-Z][A-Z0-9_]{2,})\s*=\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/g, '$1=[redacted]')
+    .replace(
+      /\b([a-z][\w-]*(?:token|secret|api[_-]?key|password|credential)[\w-]*)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      '$1=[redacted]',
+    )
+    .replace(
+      /\b(?:token|secret|password|credential)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      '[redacted credential]',
+    )
+    .replace(
+      /\b(?:gh[pousr]_|github_pat_|sk-(?:proj-|ant-)?|xox[baprs]-)[a-z\d_-]+/gi,
+      '[redacted credential]',
+    )
+    .replace(/\b[a-z][a-z\d+.-]*:\/\/[^\s<>"'`]+/gi, '[redacted URL]')
+    .replace(/(^|[\s("'=`])(?:[a-z]:[\\/]|~\/|\/|\.\.[\\/])[^\s<>"'`]+/gim, '$1[redacted path]')
+    .slice(0, maxLength);
+}
+
+const diagnostic = (
+  waitReason: WaitReason,
+  detail: string,
+  code: WaitDiagnostic['code'] = waitReason,
+): Wait => ({ waitReason, waitDiagnostic: { code, detail } });
+
+function lifecycle(run: CrewRun, state: RunState, cutoff: number): RunLifecycleBucket {
+  if (state === 'paused') return 'needs_attention';
+  if (state === 'failed')
+    return run.summary?.acknowledged === true || typeof run.summary?.acknowledgedAt === 'string'
+      ? 'history'
+      : 'needs_attention';
+  if (state === 'done' || state === 'stopped')
+    return Date.parse(run.updatedAt) >= cutoff ? 'recent_completed' : 'history';
+  return 'active';
+}
+
+export function topologicalWaves(tasks: readonly Task[]): Map<string, number> {
+  const byId = new Map(tasks.map((task) => [task.id, task]));
+  const waves = new Map<string, number>();
+  const visiting = new Set<string>();
+  const waveFor = (id: string): number => {
+    const known = waves.get(id);
+    if (known !== undefined) return known;
+    if (visiting.has(id) || !byId.has(id)) return 0;
+    visiting.add(id);
+    const wave = 1 + Math.max(0, ...byId.get(id)!.dependsOn.map(waveFor));
+    visiting.delete(id);
+    waves.set(id, wave);
+    return wave;
+  };
+  for (const task of tasks) waveFor(task.id);
+  return waves;
+}
+
+function findings(reviews: readonly Review[]): BoardTaskCardView['findingsSummary'] {
+  const counts = { p1: 0, p2: 0, p3: 0 };
+  const latest = reviews.at(-1);
+  const text = latest?.feedback ?? '';
+  const add = (severity: unknown) => {
+    if (severity === 'P1') counts.p1++;
+    else if (severity === 'P2') counts.p2++;
+    else if (severity === 'P3') counts.p3++;
+  };
+  if (Array.isArray(latest?.findings)) {
+    for (const finding of latest.findings) add(finding.severity);
+    return counts;
+  }
+  if (text.trimStart().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(text) as { findings?: unknown } | null;
+      if (Array.isArray(parsed?.findings)) {
+        for (const finding of parsed.findings as unknown[])
+          if (finding && typeof finding === 'object' && 'severity' in finding)
+            add(finding.severity);
+        return counts;
+      }
+    } catch {
+      // Review feedback also accepts Markdown and ordinary free text.
+    }
+  }
+  for (const match of text.matchAll(
+    /^[ \t]*(?:[-*+]\s+|\d+\.\s+)?\[?\*{0,2}P([123])(?=[: \t\]–*-]|$)/gm,
+  ))
+    add(`P${match[1]}`);
+  return counts;
+}
+
+function pulseAt(
+  phase: SlotProgressPulse['phase'],
+  summary: string | null,
+  lastProgressAt: string | null,
+  now: number,
+): SlotProgressPulse {
+  const progress = lastProgressAt ? Date.parse(lastProgressAt) : NaN;
+  const silentSeconds = Number.isFinite(progress)
+    ? Math.max(0, Math.floor((now - progress) / 1000))
+    : 0;
+  const isSilent = silentSeconds >= 300;
+  return {
+    phase,
+    summary: summary ? displayText(summary, 120) : null,
+    lastProgressAt,
+    silentSeconds,
+    isSilent,
+    waitReason: isSilent ? 'silent_member' : 'none',
+  };
+}
+
+function providerId(value: string | undefined): ProviderDriverId[] {
+  return value === 'codex' || value === 'claude-code' || value === 'bb' ? [value] : [];
+}
+
+function gitSha(value: string | null | undefined): string | null {
+  return value && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(value) ? value : null;
+}
+
+function quotaPaused(quotas: readonly QuotaWindowState[], provider: string): boolean {
+  return quotas.some((quota) => quota.provider === provider && quota.state === 'paused_limit');
+}
+
+function quotaTimestamp(value: string | null): string | null {
+  const timestamp = value === null ? NaN : Date.parse(value);
+  return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : null;
+}
+
+export class MissionControlService {
+  constructor(
+    private readonly store: Store,
+    private readonly clock: Clock,
+    private readonly config: Config,
+    private readonly presence: PresenceService,
+    private readonly shared?: SharedService,
+  ) {}
+
+  getNow(
+    tenantId: string,
+    query: MissionControlQuery = {},
+    scopes?: ReadonlySet<string>,
+  ): MissionControlResponse {
+    const now = this.clock.now().getTime();
+    const cutoff = now - (query.recentHours ?? 24) * HOUR_MS;
+    const eligibleScopes = this.sharedScopes(tenantId, query.projectPath, scopes);
+    const entries = this.entries(tenantId, query.projectPath, eligibleScopes);
+    const buckets: MissionControlResponse['buckets'] = {
+      needsAttention: [],
+      active: [],
+      recentCompleted: [],
+      historyCount: 0,
+    };
+    const live: ContributorPoolNodeView[] = [];
+    const samples = new Map<string, StageDurationTelemetry[]>();
+    const globalLive = this.store.countLiveCrewWorkers(tenantId);
+    for (const entry of entries) {
+      const state = this.state(entry.run);
+      const bucket = lifecycle(entry.run, state, cutoff);
+      if (bucket === 'history') {
+        buckets.historyCount++;
+        continue;
+      }
+      const telemetry =
+        samples.get(entry.project) ??
+        this.stageTelemetry(
+          entries.filter((peer) => peer.project === entry.project),
+          now,
+        );
+      samples.set(entry.project, telemetry);
+      const result = this.project(entry, state, bucket, telemetry, now, globalLive);
+      live.push(...result.nodes);
+      if (bucket === 'needs_attention') buckets.needsAttention.push(result.board);
+      else if (bucket === 'active') buckets.active.push(result.board);
+      else buckets.recentCompleted.push(result.board);
+    }
+    buckets.needsAttention.sort(
+      (a, b) =>
+        Number(b.ownerNeeded) - Number(a.ownerNeeded) ||
+        b.updatedAt.localeCompare(a.updatedAt) ||
+        a.runId.localeCompare(b.runId),
+    );
+    live.push(
+      ...this.sharedNodes(
+        tenantId,
+        eligibleScopes,
+        entries.filter(({ run }) => !['done', 'stopped', 'failed'].includes(run.state)),
+        now,
+      ),
+    );
+    const needsAuthor = buckets.needsAttention.filter(({ ownerNeeded }) => ownerNeeded).length;
+    return {
+      generatedAt: new Date(now).toISOString(),
+      attentionCounts: {
+        needsAuthor,
+        needsTriage: buckets.needsAttention.length - needsAuthor,
+        silentSlots: live
+          .flatMap(({ activeAssignments }) => activeAssignments)
+          .filter(({ pulse }) => pulse.isSilent).length,
+        hibernatingSlots: live.filter(({ state }) => state === 'paused_limit').length,
+      },
+      buckets,
+      contributorPool: live,
+    };
+  }
+
+  getBoard(tenantId: string, runId: string, scopes?: ReadonlySet<string>): CrewBoardResponse {
+    const entries = this.entries(
+      tenantId,
+      undefined,
+      this.sharedScopes(tenantId, undefined, scopes),
+    );
+    const entry = entries.find(({ run }) => run.id === runId);
+    if (!entry) throw new PostboxError('NOT_FOUND', 'run not found');
+    const now = this.clock.now().getTime();
+    const state = this.state(entry.run);
+    const telemetry = this.stageTelemetry(
+      entries.filter((peer) => peer.project === entry.project),
+      now,
+    );
+    return this.project(
+      entry,
+      state,
+      lifecycle(entry.run, state, now - 24 * HOUR_MS),
+      telemetry,
+      now,
+      this.store.countLiveCrewWorkers(tenantId),
+    ).board;
+  }
+
+  private sharedScopes(
+    tenantId: string,
+    projectPath?: string,
+    authorized?: ReadonlySet<string>,
+  ): Map<string, SharedScopeRecord> {
+    const scopes = new Map<string, SharedScopeRecord>();
+    if (!isSharedTenant(tenantId)) {
+      assertLegacyAccess(this.store, tenantId);
+      return scopes;
+    }
+    if (!authorized || this.shared?.tenantId !== tenantId)
+      throw new PostboxError('FORBIDDEN', 'shared Mission Control requires scope authorization');
+    for (const scopeId of authorized) {
+      const scope = this.store.getSharedScope(tenantId, scopeId);
+      if (
+        scope?.enabled &&
+        (!projectPath ||
+          projectPath === `${scope.owner}/${scope.repository}` ||
+          projectPath === `shared:${scope.repositoryId}`)
+      )
+        scopes.set(scopeId, scope);
+    }
+    return scopes;
+  }
+
+  private entries(
+    tenantId: string,
+    projectPath?: string,
+    scopes = this.sharedScopes(tenantId, projectPath),
+  ): Entry[] {
+    const sharedTenant = isSharedTenant(tenantId);
+    return this.store.listCrewRuns(tenantId).flatMap((run): Entry[] => {
+      if (!sharedTenant) {
+        const project = resolve(run.workingContext.repoPath);
+        return !projectPath || resolve(projectPath) === project ? [{ run, project }] : [];
+      }
+      const shared = this.store.getSharedRun(tenantId, run.id);
+      const scope = shared && scopes.get(shared.scopeId);
+      if (!scope || !shared) return [];
+      const project = `${scope.owner}/${scope.repository}`;
+      return [{ run, shared, scope, project }];
+    });
+  }
+
+  private state(run: CrewRun): RunState {
+    return run.state === 'paused' &&
+      ['provider_quota_hold', 'quota_hibernating'].includes(String(run.summary?.reason))
+      ? 'paused_limit'
+      : run.state;
+  }
+
+  private data({ run, scope, shared }: Entry): RunData {
+    const tasks = this.store.listTasks(run.id).filter(({ tenantId }) => tenantId === run.tenantId);
+    const reviews = new Map(
+      tasks.map((task) => [
+        task.id,
+        this.store
+          .listReviewsForTask(task.id)
+          .filter((review) => review.tenantId === run.tenantId && review.crewRunId === run.id)
+          .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)),
+      ]),
+    );
+    const shipped = new Set(
+      tasks
+        .filter((task) =>
+          shared && scope
+            ? this.shared?.missionControlAccepted(shared, scope, task)
+            : isCurrentAttemptShipped(task, reviews.get(task.id) ?? []),
+        )
+        .map(({ id }) => id),
+    );
+    const events = this.store
+      .listCrewActivity(run.id)
+      .filter(({ tenantId }) => run.tenantId === tenantId);
+    return { tasks, reviews, shipped, events };
+  }
+
+  private stageTelemetry(entries: Entry[], now: number): StageDurationTelemetry[] {
+    const samples = new Map<PipelineStage, number[]>();
+    const add = (stage: PipelineStage, from: string | undefined, to: string | undefined) => {
+      if (!from || !to) return;
+      const finish = Date.parse(to);
+      const seconds = Math.round((finish - Date.parse(from)) / 1000);
+      if (!Number.isFinite(seconds) || seconds < 0 || finish < now - SAMPLE_WINDOW_MS) return;
+      const list = samples.get(stage) ?? [];
+      list.push(seconds);
+      samples.set(stage, list);
+    };
+    for (const entry of entries) {
+      if (Date.parse(entry.run.updatedAt) < now - SAMPLE_WINDOW_MS) continue;
+      const { tasks, shipped, reviews, events } = this.data(entry);
+      const plan = events.find(({ kind }) => kind === 'plan_submitted');
+      add('clarifying', entry.run.createdAt, plan?.createdAt ?? tasks[0]?.createdAt);
+      for (const task of tasks.filter(({ id }) => shipped.has(id))) {
+        const activity = events
+          .filter(({ taskId }) => task.id === taskId)
+          .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+        const claim = activity.filter(({ kind }) => kind === 'task_claimed').at(-1)?.createdAt;
+        const done = activity.filter(({ kind }) => kind === 'task_completed').at(-1)?.createdAt;
+        const assignments =
+          entry.shared?.coordination?.assignments.filter(
+            ({ taskId, attempt }) => taskId === task.id && attempt === task.attempt,
+          ) ?? [];
+        const work = assignments.find(
+          ({ kind, state }) => kind === 'work' && state === 'completed',
+        );
+        const shippedAt = reviews
+          .get(task.id)
+          ?.find(
+            ({ attempt, decision }) => attempt === task.attempt && decision === 'SHIP',
+          )?.createdAt;
+        add(
+          'queued',
+          task.attempt === 0 && task.dependsOn.length === 0 ? task.createdAt : undefined,
+          claim ?? work?.createdAt,
+        );
+        add('in_dev', claim ?? work?.createdAt, done ?? work?.updatedAt);
+        add('in_review', done ?? work?.updatedAt, shippedAt);
+      }
+    }
+    return pipelineStages.flatMap((stage) => {
+      const values = samples.get(stage)?.sort((a, b) => a - b);
+      if (!values?.length) return [];
+      const middle = Math.floor(values.length / 2);
+      return [
+        {
+          stage,
+          sampleCount: values.length,
+          medianSeconds: Math.round(
+            (values[middle]! + values[Math.floor((values.length - 1) / 2)]!) / 2,
+          ),
+          p90Seconds: values[Math.ceil(values.length * 0.9) - 1]!,
+        },
+      ];
+    });
+  }
+
+  private project(
+    entry: Entry,
+    state: RunState,
+    bucket: RunLifecycleBucket,
+    telemetry: StageDurationTelemetry[],
+    now: number,
+    globalLive: number,
+  ) {
+    const { run, shared, scope } = entry;
+    const data = this.data(entry);
+    const waves = topologicalWaves(data.tasks);
+    const members = this.store
+      .listCrewMembers(run.id)
+      .filter(({ tenantId }) => tenantId === run.tenantId);
+    const live = members.filter(isLive);
+    const byId = new Map(members.map((member) => [member.id, member]));
+    const local = shared ? [] : live.map((member) => this.localSlot(run, member, data, now, state));
+    const activity = new Map(
+      local.flatMap(({ activeAssignments }) =>
+        activeAssignments.map((slot) => [slot.taskId, slot] as const),
+      ),
+    );
+    const records = this.store.listCrewRecords(run.tenantId, run.id);
+    const decisionsByTask = new Map<string, number>();
+    for (const { taskId } of this.store.listTaskDecisions(run.tenantId, run.id)) {
+      if (taskId !== null) decisionsByTask.set(taskId, (decisionsByTask.get(taskId) ?? 0) + 1);
+    }
+    const currentAttempts = new Map(data.tasks.map(({ id, attempt }) => [id, attempt]));
+    const gitByTask = new Map(
+      this.store
+        .listTaskAttemptGit(run.tenantId, run.id)
+        .filter(({ taskId, attempt }) => currentAttempts.get(taskId) === attempt)
+        .map((evidence) => [evidence.taskId, evidence]),
+    );
+    const charterHash = this.store.getRunGitState(run.tenantId, run.id)?.charterSha256;
+    const questions = this.store
+      .listInput('question', { tenantId: run.tenantId, runId: run.id })
+      .map(({ value }) => value.question)
+      .filter(({ state, holdActive }) => state === 'waiting_owner' && holdActive);
+    const pending = records.filter(
+      ({ kind, result, payload }) =>
+        kind === 'request' &&
+        (result.status === 'needs_decision' ||
+          (payload.shared === true && result.state === 'pending')),
+    );
+    const ownerChanges = pending.filter(
+      ({ payload }) =>
+        !records.some(
+          (record) =>
+            record.kind === 'blocker' &&
+            record.key === payload.blockerId &&
+            record.payload.kind === 'execution_failure',
+        ),
+    );
+    const reason = String(run.summary?.reason ?? '');
+    const explicitOwner =
+      typeof run.summary?.ownerNeeded === 'boolean' ? run.summary.ownerNeeded : undefined;
+    const runNeedsOwner =
+      explicitOwner ??
+      (ownerChanges.length > 0 ||
+        questions.length > 0 ||
+        ['owner_decision', 'intake_gate'].includes(reason) ||
+        (reason === 'needs_decision' && pending.length === 0));
+    const cards: Card[] = data.tasks.map((task) => {
+      const reviews = data.reviews.get(task.id) ?? [];
+      const lease = shared?.coordination?.assignments.find(
+        (assignment) =>
+          activeAssignment(assignment) &&
+          assignment.taskId === task.id &&
+          assignment.attempt === task.attempt,
+      );
+      const assignee = byId.get(lease?.memberId ?? task.claimedBy ?? '');
+      const session = lease && this.store.getSharedSession(run.tenantId, lease.sessionId);
+      const stage: PipelineStage = data.shipped.has(task.id)
+        ? 'delivered'
+        : task.state === 'completed'
+          ? shared &&
+            reviews.some(({ decision, attempt }) => decision === 'SHIP' && attempt === task.attempt)
+            ? 'in_qa'
+            : 'in_review'
+          : isWorking(task)
+            ? 'in_dev'
+            : 'queued';
+      const taskOwner =
+        explicitOwner !== false &&
+        (questions.some(({ scope: input }) => 'taskId' in input && input.taskId === task.id) ||
+          ownerChanges.some(
+            ({ payload }) =>
+              Array.isArray(payload.affectedTaskIds) && payload.affectedTaskIds.includes(task.id),
+          ) ||
+          shared?.coordination?.outcomes.some(
+            ({ taskId, attempt, blocker }) =>
+              taskId === task.id &&
+              attempt === task.attempt &&
+              (blocker?.classification === 'owner_decision' ||
+                blocker?.classification === 'authority_decision'),
+          ) ||
+          (task.state === 'needs_human' &&
+            runNeedsOwner &&
+            !questions.length &&
+            !ownerChanges.length));
+      const title = shared?.taskLabels[task.id]?.title ?? deriveRunTitle(task.description, task.id);
+      const git = gitByTask.get(task.id);
+      return {
+        taskId: task.id,
+        title: displayText(title, 160),
+        description: displayText(task.description, 360),
+        stage,
+        state: task.state,
+        waveIndex: waves.get(task.id) ?? 1,
+        dependsOn: task.dependsOn,
+        role: task.role ?? 'worker',
+        attempt: task.attempt,
+        maxAttempts: run.config.reviewIterationCap,
+        ownerNeeded: Boolean(taskOwner),
+        ...this.taskWait(
+          entry,
+          task,
+          stage,
+          Boolean(taskOwner),
+          data,
+          live,
+          state,
+          globalLive,
+          now,
+        ),
+        assignee:
+          assignee && isLive(assignee)
+            ? {
+                actorId: assignee.id,
+                githubLogin: null,
+                provider: session
+                  ? displayText(session.provider, 60)
+                  : (roleFor(run, assignee.role)?.provider ?? 'bb'),
+                memberState: assignee.state,
+                pulse: lease
+                  ? this.sharedPulse(lease, now)
+                  : (activity.get(task.id)?.pulse ?? null),
+              }
+            : null,
+        findingsSummary: findings(reviews),
+        decisionsCount: decisionsByTask.get(task.id) ?? 0,
+        reviewedSha: gitSha(git?.reviewedSha),
+        integratedSha: gitSha(git?.integratedSha),
+        updatedAt: task.updatedAt,
+      };
+    });
+    const totalWaves = Math.max(0, ...waves.values());
+    const remaining = cards.filter(({ stage }) => stage !== 'delivered');
+    const currentWave = remaining.length
+      ? Math.min(...remaining.map(({ waveIndex }) => waveIndex))
+      : totalWaves;
+    const stage = cards.length
+      ? (remaining.find(({ waveIndex }) => waveIndex === currentWave)?.stage ?? 'delivered')
+      : state === 'done'
+        ? 'delivered'
+        : 'clarifying';
+    const horizon = this.horizon(remaining, telemetry, stage);
+    const ownerNeeded = runNeedsOwner || cards.some((card) => card.ownerNeeded);
+    const wait =
+      state === 'paused_limit'
+        ? diagnostic('quota_hibernating', 'Waiting for provider quota', 'provider_quota_hold')
+        : ownerNeeded
+          ? diagnostic(
+              'waiting_on_github_author',
+              'Waiting for owner input',
+              'awaiting_owner_input',
+            )
+          : bucket === 'needs_attention'
+            ? diagnostic('waiting_on_operator_triage', 'An operator needs to inspect the run')
+            : state === 'planning'
+              ? diagnostic('waiting_on_planner', 'Waiting for the plan')
+              : noWait;
+    const issueNumber = shared?.projection?.parentIssueNumber ?? null;
+    const board: CrewBoardResponse = {
+      runId: run.id,
+      sourceKind: shared ? 'shared_github' : 'local_crew',
+      title: displayText(deriveRunTitle(run.brief, run.id), 160),
+      brief: displayText(run.brief, 500),
+      state,
+      bucket,
+      stage,
+      ownerNeeded,
+      ...wait,
+      currentWave,
+      totalWaves,
+      horizon,
+      counts: {
+        totalTasks: cards.length,
+        shippedTasks: data.shipped.size,
+        activeTasks: cards.filter(
+          ({ stage }) => stage === 'in_dev' || stage === 'in_review' || stage === 'in_qa',
+        ).length,
+        blockedTasks: cards.filter(({ state }) => state === 'blocked' || state === 'needs_human')
+          .length,
+        needsAuthorTasks: cards.filter(({ ownerNeeded }) => ownerNeeded).length,
+        needsTriageTasks: cards.filter(
+          ({ ownerNeeded, state }) => !ownerNeeded && state === 'needs_human',
+        ).length,
+      },
+      github: scope
+        ? {
+            repo: entry.project,
+            issueNumber,
+            issueUrl: issueNumber
+              ? `https://github.com/${encodeURIComponent(scope.owner)}/${encodeURIComponent(scope.repository)}/issues/${issueNumber}`
+              : null,
+            prNumber: null,
+            prUrl: null,
+          }
+        : null,
+      tasks: cards,
+      activeMembersCount: live.length,
+      historicalMembersCount: members.length - live.length,
+      charterSha256: charterHash?.length === 64 ? gitSha(charterHash) : null,
+      createdAt: run.createdAt,
+      updatedAt: run.updatedAt,
+    };
+    return { board, nodes: local };
+  }
+
+  private taskWait(
+    { run, shared }: Entry,
+    task: Task,
+    stage: PipelineStage,
+    ownerNeeded: boolean,
+    data: RunData,
+    live: CrewMember[],
+    state: RunState,
+    globalLive: number,
+    now: number,
+  ): Wait {
+    if (stage === 'delivered' || isWorking(task)) return noWait;
+    if (ownerNeeded)
+      return diagnostic(
+        'waiting_on_github_author',
+        'Waiting for owner input',
+        'awaiting_owner_input',
+      );
+    if (task.state === 'needs_human' || state === 'paused')
+      return diagnostic('waiting_on_operator_triage', 'An operator needs to inspect the task');
+    const dependencyIds = task.dependsOn.filter((id) => !data.shipped.has(id));
+    if (dependencyIds.length)
+      return {
+        waitReason: 'waiting_on_dependencies',
+        waitDiagnostic: {
+          code: 'waiting_dependencies',
+          detail: `Waiting for ${dependencyIds.join(', ')}`,
+          dependencyIds,
+        },
+      };
+    if (stage === 'in_qa')
+      return diagnostic('waiting_on_qa_slot', 'Waiting for verified checks and integration');
+    if (stage === 'in_review')
+      return diagnostic('waiting_on_reviewer_slot', 'Waiting for a reviewer');
+    if (state === 'paused_limit')
+      return diagnostic('quota_hibernating', 'Waiting for provider quota', 'provider_quota_hold');
+    const summary = run.summary;
+    if (
+      typeof summary?.availableMemoryMb === 'number' &&
+      typeof summary.minimumMemoryMb === 'number' &&
+      summary.availableMemoryMb < summary.minimumMemoryMb
+    )
+      return diagnostic(
+        'memory_pressure',
+        `${summary.availableMemoryMb} MB < ${summary.minimumMemoryMb} MB`,
+        'low_host_memory',
+      );
+    const affinity: Task & { preferredActorId?: unknown; affinityUntil?: unknown } = task;
+    const preferred = affinity.preferredActorId;
+    const expiry =
+      typeof affinity.affinityUntil === 'string' ? Date.parse(affinity.affinityUntil) : NaN;
+    const busy = new Set(data.tasks.filter(isWorking).map(({ claimedBy }) => claimedBy));
+    if (
+      typeof preferred === 'string' &&
+      expiry > now &&
+      live.some(({ id }) => id === preferred) &&
+      !busy.has(preferred)
+    ) {
+      const remainingSeconds = Math.ceil((expiry - now) / 1000);
+      return {
+        waitReason: 'waiting_on_worker_slot',
+        waitDiagnostic: {
+          code: 'rework_affinity_hold',
+          detail: `Preferred worker ${preferred} has ${remainingSeconds}s to claim`,
+          preferredActorId: preferred,
+          remainingSeconds,
+        },
+      };
+    }
+    const workers = live.filter(
+      ({ role }) => role === 'worker' || roleFor(run, role)?.kind === 'worker',
+    );
+    const available = workers.some(
+      ({ id, role }) => role === (task.role ?? 'worker') && !busy.has(id),
+    );
+    const cap = run.config.workerConcurrency;
+    if (available || shared)
+      return diagnostic('waiting_on_worker_slot', 'Waiting for a worker to claim the task');
+    if (globalLive >= this.config.maxWorkers)
+      return diagnostic(
+        'waiting_on_worker_slot',
+        `${globalLive} of ${this.config.maxWorkers} global member slots in use`,
+        'global_member_cap',
+      );
+    if (workers.length >= cap)
+      return diagnostic(
+        'waiting_on_worker_slot',
+        `${workers.length} of ${cap} project worker slots in use`,
+        'run_parallel_cap',
+      );
+    return diagnostic('waiting_on_worker_slot', 'Waiting for a worker with the required role');
+  }
+
+  private horizon(remaining: Card[], telemetry: StageDurationTelemetry[], stage: PipelineStage) {
+    if (stage === 'delivered')
+      return { calibrating: false, estimatedRemainingSeconds: 0, stageTelemetry: telemetry };
+    const medians = new Map(
+      telemetry
+        .filter(({ sampleCount }) => sampleCount >= 3)
+        .map(({ stage, medianSeconds }) => [stage, medianSeconds]),
+    );
+    const paths = new Map<string, number>();
+    let calibrating = !remaining.length;
+    for (const task of [...remaining].sort((a, b) => a.waveIndex - b.waveIndex)) {
+      const stages = pipelineStages
+        .slice(pipelineStages.indexOf(task.stage), pipelineStages.indexOf('delivered'))
+        .filter((candidate) => candidate !== 'in_qa' || task.stage === 'in_qa');
+      const elapsed = stages.map((candidate) => medians.get(candidate));
+      if (elapsed.some((seconds) => seconds == null)) calibrating = true;
+      const seconds = elapsed.reduce<number>((sum, duration) => sum + (duration ?? 0), 0);
+      const prerequisites = task.dependsOn.map((id) => paths.get(id) ?? 0);
+      paths.set(task.taskId, seconds + Math.max(0, ...prerequisites));
+    }
+    return {
+      calibrating,
+      estimatedRemainingSeconds: calibrating ? null : Math.max(0, ...paths.values()),
+      stageTelemetry: telemetry,
+    };
+  }
+
+  private localSlot(
+    run: CrewRun,
+    member: CrewMember,
+    data: RunData,
+    now: number,
+    state: RunState,
+  ): ContributorPoolNodeView {
+    const report = this.presence.getPulse(run.tenantId, member.id, now);
+    const latest = data.events
+      .filter(({ actorId }) => actorId === member.id)
+      .map(({ createdAt }) => createdAt)
+      .sort()
+      .at(-1);
+    const lastProgressAt =
+      [report.lastProgressAt, latest]
+        .filter((at): at is string => Boolean(at))
+        .sort()
+        .at(-1) ?? null;
+    const pulse = pulseAt(
+      report.phase,
+      report.summary ?? member.currentActivity,
+      lastProgressAt,
+      now,
+    );
+    const task = data.tasks.find((item) => item.claimedBy === member.id && isWorking(item));
+    const model =
+      roleFor(run, member.role)?.model ??
+      run.config.models[member.role as keyof CrewRun['config']['models']];
+    const assignment =
+      task !== undefined ||
+      (member.role === 'planner' && state === 'planning') ||
+      report.phase === 'reviewing';
+    const provider = roleFor(run, member.role)?.provider ?? 'bb';
+    const quotaStates = this.quotaStates(run.tenantId, member.id);
+    return {
+      nodeId: member.id,
+      userId: member.id,
+      githubLogin: null,
+      hostLabel: 'BB',
+      providers: providerId(provider),
+      roles: [member.role],
+      busySlots: assignment ? 1 : 0,
+      maxSlots: 1,
+      ramAvailableMb: null,
+      state:
+        state === 'paused_limit' || quotaPaused(quotaStates, provider) ? 'paused_limit' : 'online',
+      quotaStates,
+      activeAssignments: assignment
+        ? [
+            {
+              runId: run.id,
+              taskId: task?.id ?? null,
+              role: member.role,
+              pulse,
+              ...(model ? { model: displayText(model, 100) } : {}),
+            },
+          ]
+        : [],
+      lastHeartbeatAt: member.lastHeartbeatAt ?? member.createdAt,
+    };
+  }
+
+  private quotaStates(tenantId: string, nodeId: string): QuotaWindowState[] {
+    return this.store.listSlotQuotaStates(tenantId, nodeId).flatMap((quota) => {
+      const updatedAt = quotaTimestamp(quota.updatedAt);
+      if (!updatedAt) return [];
+      return [
+        {
+          provider: quota.provider,
+          state: quota.state,
+          utilizationPct: Number.isFinite(quota.utilizationPct) ? quota.utilizationPct : null,
+          resetsAt: quotaTimestamp(quota.resetsAt),
+          reason: quota.reason ? displayText(quota.reason, 120) : null,
+          updatedAt,
+        },
+      ];
+    });
+  }
+
+  private sharedPulse(assignment: SharedAssignmentRecord, now: number): SlotProgressPulse {
+    const deadline = Date.parse(assignment.noProgressDeadlineAt);
+    const window = this.config.shared?.leasePolicy?.noProgressMs ?? 900_000;
+    const progressAt = Number.isFinite(deadline)
+      ? new Date(deadline - window).toISOString()
+      : assignment.createdAt;
+    const progress = assignment.progress;
+    return pulseAt(
+      progress?.phase ?? 'idle',
+      progress?.summary ?? null,
+      progress?.lastProgressAt ?? progressAt,
+      now,
+    );
+  }
+
+  private sharedNodes(
+    tenantId: string,
+    scopes: ReadonlyMap<string, SharedScopeRecord>,
+    entries: Entry[],
+    now: number,
+  ): ContributorPoolNodeView[] {
+    if (!scopes.size) return [];
+    const assignments = new Map<string, Slot[]>();
+    for (const { shared } of entries) {
+      for (const assignment of shared?.coordination?.assignments ?? []) {
+        if (!activeAssignment(assignment)) continue;
+        const session = this.store.getSharedSession(tenantId, assignment.sessionId);
+        if (!session || session.scopeId !== shared?.scopeId) continue;
+        const list = assignments.get(session.sessionId) ?? [];
+        list.push({
+          runId: assignment.runId,
+          taskId: assignment.taskId ?? null,
+          role:
+            assignment.kind === 'review'
+              ? 'reviewer'
+              : assignment.kind === 'planning'
+                ? 'planner'
+                : 'worker',
+          pulse: this.sharedPulse(assignment, now),
+        });
+        assignments.set(session.sessionId, list);
+      }
+    }
+    const sessions = [...scopes.keys()].flatMap((scopeId) =>
+      this.store.listSharedSessions(tenantId, scopeId),
+    );
+    return sessions.flatMap((session): ContributorPoolNodeView[] => {
+      if (session.status === 'fenced') return [];
+      const activeAssignments = assignments.get(session.sessionId) ?? [];
+      const expired = Date.parse(session.expiresAt) <= now;
+      if (expired && !activeAssignments.length) return [];
+      const quotaStates = this.quotaStates(tenantId, session.sessionId);
+      return [
+        {
+          nodeId: session.sessionId,
+          userId: displayText(session.userId, 80),
+          githubLogin: null,
+          hostLabel: displayText(session.hostId, 80),
+          providers: providerId(session.provider),
+          roles: session.roles,
+          busySlots: activeAssignments.length,
+          maxSlots: session.maxConcurrent,
+          ramAvailableMb: null,
+          state:
+            session.status === 'suspect' || expired
+              ? 'suspect'
+              : quotaPaused(quotaStates, session.provider)
+                ? 'paused_limit'
+                : 'online',
+          quotaStates,
+          activeAssignments,
+          lastHeartbeatAt: session.updatedAt,
+        },
+      ];
+    });
+  }
+
+  getStats(tenantId: string, { projectPath }: CrewStatsQuery = {}): CrewStatsResponse {
+    const entries = this.entries(tenantId, projectPath);
+    let shippedTasks = 0;
+    let reviewRounds = 0;
+    let stepBackCount = 0;
+    let allRounds = 0;
+    const reasons = new Map<string, number>();
+    const pairs = new Map<
+      string,
+      {
+        workerRole: string;
+        workerModel: string | null;
+        reviewerRole: string;
+        reviewerModel: string | null;
+        shippedTasks: number;
+        reviewRounds: number;
+      }
+    >();
+    for (const entry of entries) {
+      const { run } = entry;
+      if (run.state === 'paused' || run.state === 'failed') {
+        const reason =
+          typeof run.summary?.reason === 'string'
+            ? displayText(run.summary.reason.split(':')[0]!, 80)
+            : run.state;
+        reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
+      }
+      const { tasks, reviews, shipped, events } = this.data(entry);
+      const members = this.store.listCrewMembers(run.id);
+      for (const task of tasks) {
+        const rounds = reviews.get(task.id) ?? [];
+        allRounds += rounds.length;
+        stepBackCount += rounds.filter(({ decision }) => decision === 'MAJOR_RETHINK').length;
+        if (!shipped.has(task.id)) continue;
+        shippedTasks++;
+        reviewRounds += rounds.length;
+        const review = events
+          .filter(({ taskId, kind }) => taskId === task.id && kind === 'review')
+          .at(-1);
+        const workerRole = task.role ?? 'worker';
+        const reviewerRole = members.find(({ id }) => id === review?.actorId)?.role ?? 'reviewer';
+        const modelFor = (role: string, fallback?: string) => {
+          const model = roleFor(run, role)?.model ?? fallback;
+          return model ? displayText(model, 100) : null;
+        };
+        const workerModel = modelFor(workerRole, run.config.models.worker);
+        const reviewerModel = modelFor(reviewerRole, run.config.models.reviewer);
+        const key = JSON.stringify([workerRole, workerModel, reviewerRole, reviewerModel]);
+        const pair = pairs.get(key) ?? {
+          workerRole,
+          workerModel,
+          reviewerRole,
+          reviewerModel,
+          shippedTasks: 0,
+          reviewRounds: 0,
+        };
+        pair.shippedTasks++;
+        pair.reviewRounds += rounds.length;
+        pairs.set(key, pair);
+      }
+    }
+    return {
+      totalRuns: entries.length,
+      shippedTasks,
+      meanReviewRoundsPerShippedTask: shippedTasks ? reviewRounds / shippedTasks : 0,
+      stepBackCount,
+      stepBackRate: allRounds ? stepBackCount / allRounds : 0,
+      reviewRoundsByModelPair: [...pairs.values()].map(({ reviewRounds: rounds, ...pair }) => ({
+        ...pair,
+        meanReviewRounds: rounds / pair.shippedTasks,
+      })),
+      reasons: [...reasons.entries()]
+        .map(([reason, count]) => ({ reason, count }))
+        .sort((a, b) => b.count - a.count || a.reason.localeCompare(b.reason)),
+    };
+  }
+}

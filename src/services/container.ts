@@ -2,6 +2,7 @@ import { ConsultationsService } from './consultations';
 import type { OrdinaryConsultationRuntime } from '../domain/ordinary-consultation';
 import { validateSharedConfiguration } from '../contracts/shared';
 import { SharedService } from './shared';
+import { MissionControlService } from './mission-control';
 import type { Clock } from '../domain/clock';
 import { systemClock } from '../domain/clock';
 import type { Config } from '../config/config';
@@ -19,6 +20,7 @@ import { CrewService } from './crew';
 import { CrewRolesService } from './crew-roles';
 import { CrewProjectsService } from './crew-projects';
 import { ProjectConfigService } from './project-config';
+import { PreflightService } from './preflight';
 import { BbCliSpawner, type Spawner } from './spawner';
 import { BbCliProjectResolver, type ProjectResolver } from './project-resolver';
 import { BbCliThreadResolver, type ThreadResolver } from './thread-resolver';
@@ -33,6 +35,7 @@ export interface Services {
   generatedStorage: GeneratedStorageService;
   config: Config;
   shared?: SharedService;
+  missionControl: MissionControlService;
   store: Store;
   clock: Clock;
   wakeup: WakeupRegistry;
@@ -49,6 +52,7 @@ export interface Services {
   crewRoles: CrewRolesService;
   crewProjects: CrewProjectsService;
   projectConfig: ProjectConfigService;
+  preflight: PreflightService;
   threadResolver: ThreadResolver;
 }
 
@@ -104,13 +108,24 @@ export function buildServices(
   );
   // A reaped actor's claimed crew task is re-queued so work is never stuck (FR-025).
   reaper.onActorDead((actorId, tenantId) => crew.handleActorDead(actorId, tenantId));
+  const shared = config.shared
+    ? new SharedService(
+        store,
+        clock,
+        config.shared,
+        actors,
+        presence,
+        bus,
+        wakeup,
+        config.missionControlUrl,
+      )
+    : undefined;
   return {
     consultations: new ConsultationsService(store, clock, projectConfig, ordinaryRuntime),
     generatedStorage: new GeneratedStorageService(store, clock, config, storageOptions),
     config,
-    ...(config.shared
-      ? { shared: new SharedService(store, clock, config.shared, actors, presence, bus, wakeup) }
-      : {}),
+    ...(shared ? { shared } : {}),
+    missionControl: new MissionControlService(store, clock, config, presence, shared),
     store,
     clock,
     wakeup,
@@ -127,6 +142,7 @@ export function buildServices(
     crewRoles,
     crewProjects,
     projectConfig,
+    preflight: new PreflightService({ config, store, projectConfig, projectResolver, crew }),
     threadResolver,
   };
 }

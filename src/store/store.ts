@@ -20,6 +20,14 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { PostboxError } from '../domain/errors';
 import type { GeneratedStorageRegistry } from '../storage/types';
 import type {
+  ProviderDriverId,
+  QuotaWindowState,
+  RunGitState,
+  TaskAttemptGitRecord,
+  TaskDecisionEntry,
+  TaskDecisionRecord,
+} from '../domain/wave1-types';
+import type {
   Actor,
   Credential,
   CrewMember,
@@ -45,6 +53,13 @@ export interface InboxEntry {
   delivery: Delivery;
   message: Message;
 }
+
+export type StoredRunGitState = RunGitState & { charterSha256: string | null };
+export type StoredSlotQuota = QuotaWindowState & {
+  tenantId: string;
+  nodeId: string;
+  provider: ProviderDriverId;
+};
 
 /**
  * Persistence boundary. The only caller is the services layer. v1 has a SQLite
@@ -220,6 +235,29 @@ export interface Store {
     key: string,
   ): CrewChangeRecord | undefined;
   listCrewRecords(tenantId: string, runId: string): CrewChangeRecord[];
+
+  // Mission Control observability & Wave 2 Decision Ledger (036, 043, 045)
+  insertTaskDecision(record: TaskDecisionRecord): void;
+  appendTaskDecisions(entries: readonly TaskDecisionEntry[]): void;
+  appendTaskDecisions(tenantId: string, entries: readonly TaskDecisionEntry[]): void;
+  listTaskDecisions(
+    tenantId: string,
+    crewRunId: string,
+    taskId?: string | null,
+  ): TaskDecisionRecord[];
+  /** Omit the charter hash to preserve an existing pin, or pass null to clear it. */
+  upsertRunGitState(state: RunGitState & { charterSha256?: string | null }): void;
+  getRunGitState(tenantId: string, crewRunId: string): StoredRunGitState | undefined;
+  upsertTaskAttemptGit(record: TaskAttemptGitRecord): void;
+  getTaskAttemptGit(
+    tenantId: string,
+    crewRunId: string,
+    taskId: string,
+    attempt: number,
+  ): TaskAttemptGitRecord | undefined;
+  listTaskAttemptGit(tenantId: string, crewRunId: string): TaskAttemptGitRecord[];
+  upsertSlotQuotaState(tenantId: string, nodeId: string, quota: QuotaWindowState): void;
+  listSlotQuotaStates(tenantId: string, nodeId?: string): StoredSlotQuota[];
 
   hasSupervisionThread(tenantId: string, threadId: string): boolean;
   appendSupervisionRecord(record: SupervisionRecord): void;

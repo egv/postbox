@@ -2,7 +2,16 @@ import { FormatRegistry, Type, type TSchema } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
 import catalog from '../../specs/026-github-crosshost-crews/contracts/mcp.schema.json';
 import { PostboxError } from '../domain/errors';
-import type { SharedInputs, SharedOperation } from '../domain/shared';
+import type { SharedInputs, SharedOperation, SharedTacticalDecisionInput } from '../domain/shared';
+import {
+  sharedCatalog,
+  sharedOperationDefinitions,
+  sharedOperations,
+  sharedSchemaDefinitions,
+} from './shared-schema';
+import { conforms } from './validation';
+
+export { sharedCatalog, sharedOperations, sharedSchemaDefinitions };
 
 /** Resolve the reviewed catalog into self-contained schemas for HTTP and MCP. */
 function resolveSchema(value: unknown): unknown {
@@ -11,7 +20,7 @@ function resolveSchema(value: unknown): unknown {
   const object = value as Record<string, unknown>;
   if (typeof object.$ref === 'string') {
     const name = object.$ref.replace('#/$defs/', '');
-    const definition = (catalog.$defs as Record<string, unknown>)[name];
+    const definition = sharedSchemaDefinitions[name];
     if (!definition) throw new Error('unknown shared contract reference');
     return resolveSchema(definition);
   }
@@ -19,30 +28,6 @@ function resolveSchema(value: unknown): unknown {
     Object.entries(object).map(([key, item]) => [key, resolveSchema(item)]),
   );
 }
-const definitions = {
-  admit: 'AdmitInput',
-  plan: 'PlanInput',
-  reconcile: 'ReconcileInput',
-  scope_put: 'ScopePutInput',
-  grant_put: 'GrantPutInput',
-  host_register: 'HostRegisterInput',
-  heartbeat: 'HeartbeatInput',
-  status: 'StatusInput',
-  claim: 'ClaimInput',
-  lease_renew: 'LeaseRenewInput',
-  outcome: 'OutcomeInput',
-  review: 'ReviewInput',
-  recover: 'RecoverInput',
-  inbox: 'InboxInput',
-  inbox_ack: 'InboxAckInput',
-  change_request: 'ChangeRequestInput',
-  change_decide: 'ChangeDecideInput',
-  change_amend: 'ChangeAmendInput',
-} as const;
-export const sharedOperations = Object.keys(definitions) as SharedOperation[];
-export const sharedCatalog = catalog.tools.filter((tool) =>
-  sharedOperations.some((op) => tool.name === `postbox_shared_${op}`),
-);
 FormatRegistry.Set('uri', (value) => {
   try {
     return Boolean(new URL(value).protocol);
@@ -81,7 +66,10 @@ function toTypeBox(value: unknown, inherited: Record<string, unknown> = {}): TSc
     );
     base = Type.Object(fields, { additionalProperties: schema.additionalProperties !== false });
   } else if (type === 'array')
-    base = Type.Array(toTypeBox(schema.items ?? inherited.items), schema);
+    base = Type.Array(toTypeBox(schema.items ?? inherited.items), {
+      ...schema,
+      ...(schema.contains ? { contains: toTypeBox(schema.contains) } : {}),
+    });
   else if (type === 'integer') base = Type.Integer({ ...inherited, ...schema });
   else if (type === 'number' || schema.minimum !== undefined || schema.maximum !== undefined)
     base = Type.Number({ ...inherited, ...schema });
@@ -120,15 +108,20 @@ function toTypeBox(value: unknown, inherited: Record<string, unknown> = {}): TSc
     ? base
     : Type.Intersect(constraints, type === 'object' ? { type: 'object' } : {});
 }
+const resolvedDefinitions = new Map<string, TSchema>();
 export function sharedDefinition(name: string): TSchema {
-  const definition = (catalog.$defs as Record<string, unknown>)[name];
+  const resolved = resolvedDefinitions.get(name);
+  if (resolved) return resolved;
+  const definition = sharedSchemaDefinitions[name];
   if (!definition) throw new Error('unknown shared definition');
-  return toTypeBox(resolveSchema(definition));
+  const schema = toTypeBox(resolveSchema(definition));
+  resolvedDefinitions.set(name, schema);
+  return schema;
 }
 const schemas = Object.fromEntries(
   sharedOperations.map((operation) => [
     operation,
-    toTypeBox(resolveSchema((catalog.$defs as Record<string, unknown>)[definitions[operation]])),
+    sharedDefinition(sharedOperationDefinitions[operation]),
   ]),
 ) as Record<SharedOperation, TSchema>;
 export function sharedSchema(operation: SharedOperation): TSchema {
@@ -138,8 +131,35 @@ export function parseSharedInput<K extends SharedOperation>(
   operation: K,
   input: unknown,
 ): SharedInputs[K] {
-  if (!Value.Check(sharedSchema(operation), input))
-    throw new PostboxError('BAD_REQUEST', 'invalid shared request');
+  if (
+    operation === 'outcome' &&
+    input &&
+    typeof input === 'object' &&
+    !Array.isArray(input) &&
+    'decisions' in input
+  ) {
+    const { decisions, ...outcome } = input;
+    if (
+      !Value.Check(sharedSchema(operation), outcome) ||
+      !conforms(sharedDefinition('TacticalDecisions'), decisions)
+    )
+      throw new PostboxError('BAD_REQUEST', 'invalid shared request');
+    return {
+      ...outcome,
+      decisions: (decisions as SharedTacticalDecisionInput[]).map(({ what, why, alternative }) => ({
+        what: what.trim(),
+        why: why.trim(),
+        alternative: alternative.trim(),
+      })),
+    } as SharedInputs[K];
+  }
+  if (!Value.Check(sharedSchema(operation), input)) {
+    const message =
+      operation === 'question_ask'
+        ? 'Invalid GitHub question. Provide a Class C reason and impacted boundary. Record tactical choices as Class B decisions.'
+        : 'invalid shared request';
+    throw new PostboxError('BAD_REQUEST', message);
+  }
   return input as SharedInputs[K];
 }
 
@@ -174,7 +194,7 @@ const credentialSchema = Type.Object(
       { maxItems: 6, uniqueItems: true },
     ),
     repositories: Type.Array(repositorySchema, { maxItems: 32, uniqueItems: true }),
-    roles: Type.Array(toTypeBox(catalog.$defs.Role), { maxItems: 3, uniqueItems: true }),
+    roles: Type.Array(sharedDefinition('Role'), { maxItems: 4, uniqueItems: true }),
     capabilities: Type.Array(idSchema, { maxItems: 32, uniqueItems: true }),
     workspaces: Type.Array(workspaceSchema, { maxItems: 32, uniqueItems: true }),
     maxConcurrent: Type.Integer({ minimum: 1, maximum: 32 }),
@@ -202,6 +222,11 @@ export function validateSharedConfiguration(
     !config.credentials.every(
       (credential) =>
         Value.Check(credentialSchema, credential) &&
+        (credential.roles.length > 0 ||
+          credential.capabilities.includes('qa') ||
+          !credential.permissions.some(
+            (permission) => permission === 'contribute' || permission === 'plan',
+          )) &&
         Number.isFinite(Date.parse(credential.expiresAt)) &&
         (credential.revokedAt === null || Number.isFinite(Date.parse(credential.revokedAt))),
     )

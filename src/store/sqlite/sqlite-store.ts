@@ -43,6 +43,13 @@ import type {
 } from '../../domain/types';
 import { DEFAULT_TENANT } from '../../domain/types';
 import { PostboxError } from '../../domain/errors';
+import type {
+  QuotaWindowState,
+  ReviewFinding,
+  RunGitState,
+  TaskAttemptGitRecord,
+  TaskDecisionRecord,
+} from '../../domain/wave1-types';
 import {
   assertCrewMutationAllowed,
   assertSynchronousCrewCallback,
@@ -50,6 +57,8 @@ import {
   canonicalCrewPayload,
   type InboxEntry,
   type Store,
+  type StoredRunGitState,
+  type StoredSlotQuota,
 } from '../store';
 import { SCHEMA_SQL } from './schema';
 import { BUILTIN_ROLE_PRESETS } from '../../services/role-presets';
@@ -287,11 +296,12 @@ interface ReviewRow {
   attempt: number;
   decision: string;
   feedback: string;
+  findings_json?: string | null;
   created_at: string;
 }
 
 function toReview(r: ReviewRow): Review {
-  return {
+  const review: Review = {
     id: r.id,
     tenantId: r.tenant_id,
     crewRunId: r.crew_run_id,
@@ -301,6 +311,10 @@ function toReview(r: ReviewRow): Review {
     feedback: r.feedback,
     createdAt: r.created_at,
   };
+  if (r.findings_json !== undefined && r.findings_json !== null) {
+    review.findings = JSON.parse(r.findings_json) as ReviewFinding[];
+  }
+  return review;
 }
 
 interface CrewActivityRow {
@@ -330,6 +344,15 @@ function toCrewActivity(r: CrewActivityRow): CrewActivityEvent {
     createdAt: r.created_at,
   };
 }
+
+type TaskDecisionRow = Omit<TaskDecisionRecord, 'alternativesRejected'> & {
+  alternativesRejected: string;
+};
+const TASK_ATTEMPT_GIT_COLUMNS = `
+  tenant_id AS tenantId, crew_run_id AS crewRunId, task_id AS taskId, attempt,
+  base_sha AS baseSha, reviewed_sha AS reviewedSha, integrated_sha AS integratedSha,
+  rescue_ref AS rescueRef, updated_at AS updatedAt
+`;
 
 /** Durable SQLite-backed Store (better-sqlite3, synchronous). */
 export type OpenSqliteDatabase = (path: string) => DB;
@@ -620,6 +643,11 @@ export class SqliteStore implements Store {
     }
     if (!taskColumns.includes('worker_failure_proof'))
       this.db.exec('ALTER TABLE task ADD COLUMN worker_failure_proof TEXT');
+    const reviewColumns = (
+      this.db.prepare('PRAGMA table_info(review)').all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    if (!reviewColumns.includes('findings_json'))
+      this.db.exec('ALTER TABLE review ADD COLUMN findings_json TEXT');
     const roleColumns = (
       this.db.prepare('PRAGMA table_info(crew_role)').all() as Array<{ name: string }>
     ).map((c) => c.name);
@@ -1426,6 +1454,178 @@ export class SqliteStore implements Store {
     });
   }
 
+  insertTaskDecision(record: TaskDecisionRecord): void {
+    assertCrewMutationAllowed();
+    const result = this.db
+      .prepare(
+        `INSERT INTO task_decision (
+          id, tenant_id, crew_run_id, task_id, decision_class, question, choice, rationale,
+          alternatives_rejected, decided_by, created_at
+        ) VALUES (
+          @id, @tenantId, @crewRunId, @taskId, @decisionClass, @question, @choice, @rationale,
+          @alternativesRejected, @decidedBy, @createdAt
+        ) ON CONFLICT(id) DO NOTHING`,
+      )
+      .run({ ...record, alternativesRejected: JSON.stringify(record.alternativesRejected) });
+    if (!result.changes) throw new PostboxError('CONFLICT', 'duplicate task decision');
+  }
+
+  appendTaskDecisions(
+    first: string | readonly TaskDecisionRecord[],
+    second?: readonly TaskDecisionRecord[],
+  ): void {
+    assertCrewMutationAllowed();
+    const tenantId = typeof first === 'string' ? first : undefined;
+    const entries = typeof first === 'string' ? (second ?? []) : first;
+    if (entries.length === 0) return;
+    const tx = this.db.transaction(() => {
+      for (const entry of entries) {
+        if (tenantId !== undefined && entry.tenantId !== tenantId) {
+          throw new PostboxError('INVALID_BODY', 'task decision tenant mismatch');
+        }
+        this.insertTaskDecision(entry);
+      }
+    });
+    tx();
+  }
+
+  listTaskDecisions(
+    tenantId: string,
+    crewRunId: string,
+    taskId?: string | null,
+  ): TaskDecisionRecord[] {
+    const rows = (
+      taskId !== undefined && taskId !== null
+        ? this.db
+            .prepare(
+              `SELECT id, tenant_id AS tenantId, crew_run_id AS crewRunId, task_id AS taskId,
+                decision_class AS decisionClass, question, choice, rationale,
+                alternatives_rejected AS alternativesRejected, decided_by AS decidedBy,
+                created_at AS createdAt
+              FROM task_decision WHERE tenant_id = ? AND crew_run_id = ? AND task_id = ?
+              ORDER BY created_at, id`,
+            )
+            .all(tenantId, crewRunId, taskId)
+        : this.db
+            .prepare(
+              `SELECT id, tenant_id AS tenantId, crew_run_id AS crewRunId, task_id AS taskId,
+                decision_class AS decisionClass, question, choice, rationale,
+                alternatives_rejected AS alternativesRejected, decided_by AS decidedBy,
+                created_at AS createdAt
+              FROM task_decision WHERE tenant_id = ? AND crew_run_id = ?
+              ORDER BY created_at, id`,
+            )
+            .all(tenantId, crewRunId)
+    ) as TaskDecisionRow[];
+    return rows.map((row) => ({
+      ...row,
+      alternativesRejected: JSON.parse(row.alternativesRejected) as string[],
+    }));
+  }
+
+  upsertRunGitState(state: RunGitState & { charterSha256?: string | null }): void {
+    assertCrewMutationAllowed();
+    this.db
+      .prepare(
+        `INSERT INTO run_git_state (
+          tenant_id, crew_run_id, base_branch, base_sha, integration_branch,
+          integration_sha, charter_sha256, updated_at
+        ) VALUES (
+          @tenantId, @crewRunId, @baseBranch, @baseSha, @integrationBranch,
+          @integrationSha, @charterSha256, @updatedAt
+        ) ON CONFLICT(tenant_id, crew_run_id) DO UPDATE SET
+          base_branch = excluded.base_branch, base_sha = excluded.base_sha,
+          integration_branch = excluded.integration_branch, integration_sha = excluded.integration_sha,
+          charter_sha256 = CASE WHEN @writeCharter THEN excluded.charter_sha256
+            ELSE run_git_state.charter_sha256 END,
+          updated_at = excluded.updated_at`,
+      )
+      .run({
+        ...state,
+        charterSha256: state.charterSha256 ?? null,
+        writeCharter: state.charterSha256 === undefined ? 0 : 1,
+      });
+  }
+
+  getRunGitState(tenantId: string, crewRunId: string): StoredRunGitState | undefined {
+    return this.db
+      .prepare(
+        `SELECT tenant_id AS tenantId, crew_run_id AS crewRunId, base_branch AS baseBranch,
+          base_sha AS baseSha, integration_branch AS integrationBranch,
+          integration_sha AS integrationSha, charter_sha256 AS charterSha256, updated_at AS updatedAt
+        FROM run_git_state WHERE tenant_id = ? AND crew_run_id = ?`,
+      )
+      .get(tenantId, crewRunId) as StoredRunGitState | undefined;
+  }
+
+  upsertTaskAttemptGit(record: TaskAttemptGitRecord): void {
+    assertCrewMutationAllowed();
+    this.db
+      .prepare(
+        `INSERT INTO task_attempt_git (
+          tenant_id, crew_run_id, task_id, attempt, base_sha, reviewed_sha,
+          integrated_sha, rescue_ref, updated_at
+        ) VALUES (
+          @tenantId, @crewRunId, @taskId, @attempt, @baseSha, @reviewedSha,
+          @integratedSha, @rescueRef, @updatedAt
+        ) ON CONFLICT(tenant_id, crew_run_id, task_id, attempt) DO UPDATE SET
+          base_sha = excluded.base_sha, reviewed_sha = excluded.reviewed_sha,
+          integrated_sha = excluded.integrated_sha, rescue_ref = excluded.rescue_ref,
+          updated_at = excluded.updated_at`,
+      )
+      .run(record);
+  }
+
+  getTaskAttemptGit(
+    tenantId: string,
+    crewRunId: string,
+    taskId: string,
+    attempt: number,
+  ): TaskAttemptGitRecord | undefined {
+    return this.db
+      .prepare(
+        `SELECT ${TASK_ATTEMPT_GIT_COLUMNS} FROM task_attempt_git
+        WHERE tenant_id = ? AND crew_run_id = ? AND task_id = ? AND attempt = ?`,
+      )
+      .get(tenantId, crewRunId, taskId, attempt) as TaskAttemptGitRecord | undefined;
+  }
+
+  listTaskAttemptGit(tenantId: string, crewRunId: string): TaskAttemptGitRecord[] {
+    return this.db
+      .prepare(
+        `SELECT ${TASK_ATTEMPT_GIT_COLUMNS} FROM task_attempt_git
+        WHERE tenant_id = ? AND crew_run_id = ? ORDER BY task_id, attempt`,
+      )
+      .all(tenantId, crewRunId) as TaskAttemptGitRecord[];
+  }
+
+  upsertSlotQuotaState(tenantId: string, nodeId: string, quota: QuotaWindowState): void {
+    assertCrewMutationAllowed();
+    this.db
+      .prepare(
+        `INSERT INTO slot_quota_state (
+          tenant_id, node_id, provider, state, utilization_pct, resets_at, reason, updated_at
+        ) VALUES (
+          @tenantId, @nodeId, @provider, @state, @utilizationPct, @resetsAt, @reason, @updatedAt
+        ) ON CONFLICT(tenant_id, node_id, provider) DO UPDATE SET
+          state = excluded.state, utilization_pct = excluded.utilization_pct,
+          resets_at = excluded.resets_at, reason = excluded.reason, updated_at = excluded.updated_at`,
+      )
+      .run({ ...quota, tenantId, nodeId });
+  }
+
+  listSlotQuotaStates(tenantId: string, nodeId?: string): StoredSlotQuota[] {
+    const filter = nodeId === undefined ? '' : ' AND node_id = ?';
+    const args = nodeId === undefined ? [tenantId] : [tenantId, nodeId];
+    return this.db
+      .prepare(
+        `SELECT tenant_id AS tenantId, node_id AS nodeId, provider, state,
+          utilization_pct AS utilizationPct, resets_at AS resetsAt, reason, updated_at AS updatedAt
+        FROM slot_quota_state WHERE tenant_id = ?${filter} ORDER BY node_id, provider`,
+      )
+      .all(...args) as StoredSlotQuota[];
+  }
+
   hasSupervisionThread(tenantId: string, threadId: string): boolean {
     return !!this.db
       .prepare(
@@ -1636,8 +1836,8 @@ export class SqliteStore implements Store {
         throw new PostboxError('CONFLICT', 'review already recorded for attempt');
       this.db
         .prepare(
-          `INSERT INTO review (id, tenant_id, crew_run_id, task_id, attempt, decision, feedback, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO review (id, tenant_id, crew_run_id, task_id, attempt, decision, feedback, findings_json, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           r.id,
@@ -1647,6 +1847,7 @@ export class SqliteStore implements Store {
           r.attempt,
           r.decision,
           r.feedback,
+          r.findings === undefined ? null : JSON.stringify(r.findings),
           r.createdAt,
         );
     });

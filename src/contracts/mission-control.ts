@@ -1,0 +1,240 @@
+import { Type, type Static, type TSchema } from '@sinclair/typebox';
+import type { PipelineStage, WaitReason } from '../domain/wave1-types';
+
+export const pipelineStages = [
+  'clarifying',
+  'queued',
+  'in_dev',
+  'in_review',
+  'in_qa',
+  'delivered',
+] as const satisfies readonly PipelineStage[];
+
+function literals<const T extends string>(values: readonly T[]) {
+  return Type.Union(values.map((value) => Type.Literal(value)));
+}
+const nullable = <T extends TSchema>(schema: T) => Type.Union([schema, Type.Null()]);
+const count = Type.Integer({ minimum: 0 });
+const stage = literals(pipelineStages);
+const waitReasons = [
+  'none',
+  'waiting_on_planner',
+  'waiting_on_github_author',
+  'waiting_on_operator_triage',
+  'waiting_on_dependencies',
+  'waiting_on_worker_slot',
+  'waiting_on_reviewer_slot',
+  'waiting_on_qa_slot',
+  'quota_hibernating',
+  'memory_pressure',
+  'integration_conflict',
+  'silent_member',
+] as const satisfies readonly WaitReason[];
+const waitReason = literals(waitReasons);
+const memberState = literals(['spawning', 'active', 'dead', 'finished']);
+const provider = literals(['claude-code', 'codex', 'bb']);
+const waitCode = literals([
+  ...waitReasons,
+  'waiting_dependencies',
+  'rework_affinity_hold',
+  'run_parallel_cap',
+  'global_member_cap',
+  'low_host_memory',
+  'provider_quota_hold',
+  'awaiting_owner_input',
+]);
+const waitDiagnostic = Type.Object({
+  code: waitCode,
+  detail: Type.String(),
+  dependencyIds: Type.Optional(Type.Array(Type.String())),
+  preferredActorId: Type.Optional(Type.String()),
+  remainingSeconds: Type.Optional(count),
+});
+export type WaitDiagnostic = Static<typeof waitDiagnostic>;
+
+const slotPulse = Type.Object({
+  phase: literals(['idle', 'reading', 'editing', 'testing', 'reviewing', 'pushing']),
+  summary: nullable(Type.String()),
+  lastProgressAt: nullable(Type.String()),
+  silentSeconds: count,
+  isSilent: Type.Boolean(),
+  waitReason,
+});
+const stageDuration = Type.Object({
+  stage,
+  sampleCount: count,
+  medianSeconds: nullable(count),
+  p90Seconds: nullable(count),
+});
+const boardTaskCard = Type.Object({
+  taskId: Type.String(),
+  title: Type.String(),
+  description: Type.String(),
+  stage,
+  state: Type.String(),
+  waveIndex: count,
+  dependsOn: Type.Array(Type.String()),
+  role: nullable(Type.String()),
+  attempt: count,
+  maxAttempts: count,
+  ownerNeeded: Type.Boolean(),
+  waitReason,
+  waitDiagnostic: Type.Optional(waitDiagnostic),
+  assignee: nullable(
+    Type.Object({
+      actorId: Type.String(),
+      githubLogin: nullable(Type.String()),
+      provider: nullable(Type.String()),
+      memberState,
+      pulse: nullable(slotPulse),
+    }),
+  ),
+  findingsSummary: Type.Object({ p1: count, p2: count, p3: count }),
+  decisionsCount: count,
+  reviewedSha: nullable(Type.String()),
+  integratedSha: nullable(Type.String()),
+  updatedAt: Type.String(),
+});
+
+export const RunBoardProjectionSchema = Type.Object({
+  runId: Type.String(),
+  sourceKind: literals(['local_crew', 'shared_github']),
+  title: Type.String(),
+  brief: Type.String(),
+  state: literals([
+    'planning',
+    'executing',
+    'reviewing',
+    'paused',
+    'paused_limit',
+    'done',
+    'stopped',
+    'failed',
+  ]),
+  bucket: literals(['needs_attention', 'active', 'recent_completed', 'history']),
+  stage,
+  ownerNeeded: Type.Boolean(),
+  waitReason,
+  waitDiagnostic: Type.Optional(waitDiagnostic),
+  currentWave: count,
+  totalWaves: count,
+  horizon: Type.Object({
+    calibrating: Type.Boolean(),
+    estimatedRemainingSeconds: nullable(count),
+    stageTelemetry: Type.Array(stageDuration),
+  }),
+  counts: Type.Object({
+    totalTasks: count,
+    shippedTasks: count,
+    activeTasks: count,
+    blockedTasks: count,
+    needsAuthorTasks: count,
+    needsTriageTasks: count,
+  }),
+  github: nullable(
+    Type.Object({
+      repo: nullable(Type.String()),
+      issueNumber: nullable(count),
+      issueUrl: nullable(Type.String()),
+      prNumber: nullable(count),
+      prUrl: nullable(Type.String()),
+    }),
+  ),
+  tasks: Type.Array(boardTaskCard),
+  activeMembersCount: count,
+  historicalMembersCount: count,
+  charterSha256: nullable(Type.String()),
+  createdAt: Type.String(),
+  updatedAt: Type.String(),
+});
+export type CrewBoardResponse = Static<typeof RunBoardProjectionSchema>;
+
+const contributor = Type.Object({
+  nodeId: Type.String(),
+  userId: Type.String(),
+  githubLogin: nullable(Type.String()),
+  hostLabel: Type.String(),
+  providers: Type.Array(provider),
+  roles: Type.Array(Type.String()),
+  busySlots: count,
+  maxSlots: count,
+  ramAvailableMb: nullable(count),
+  state: literals(['online', 'paused_limit', 'memory_throttled', 'suspect', 'draining', 'offline']),
+  quotaStates: Type.Array(
+    Type.Object({
+      provider,
+      state: literals(['ok', 'soft_throttle', 'paused_limit']),
+      utilizationPct: nullable(Type.Number()),
+      resetsAt: nullable(Type.String()),
+      reason: nullable(Type.String()),
+      updatedAt: Type.String(),
+    }),
+  ),
+  activeAssignments: Type.Array(
+    Type.Object({
+      runId: Type.String(),
+      taskId: nullable(Type.String()),
+      role: Type.String(),
+      model: Type.Optional(Type.String()),
+      pulse: slotPulse,
+    }),
+  ),
+  lastHeartbeatAt: Type.String(),
+});
+
+export const MissionControlSnapshotSchema = Type.Object({
+  generatedAt: Type.String(),
+  attentionCounts: Type.Object({
+    needsAuthor: count,
+    needsTriage: count,
+    silentSlots: count,
+    hibernatingSlots: count,
+  }),
+  buckets: Type.Object({
+    needsAttention: Type.Array(RunBoardProjectionSchema),
+    active: Type.Array(RunBoardProjectionSchema),
+    recentCompleted: Type.Array(RunBoardProjectionSchema),
+    historyCount: count,
+  }),
+  contributorPool: Type.Array(contributor),
+});
+export type MissionControlResponse = Static<typeof MissionControlSnapshotSchema>;
+
+export const CrewStatsResponseSchema = Type.Object({
+  totalRuns: count,
+  shippedTasks: count,
+  meanReviewRoundsPerShippedTask: Type.Number({ minimum: 0 }),
+  stepBackCount: count,
+  stepBackRate: Type.Number({ minimum: 0 }),
+  reviewRoundsByModelPair: Type.Array(
+    Type.Object({
+      workerRole: Type.String(),
+      workerModel: nullable(Type.String()),
+      reviewerRole: Type.String(),
+      reviewerModel: nullable(Type.String()),
+      shippedTasks: count,
+      meanReviewRounds: Type.Number({ minimum: 0 }),
+    }),
+  ),
+  reasons: Type.Array(Type.Object({ reason: Type.String(), count })),
+});
+export type CrewStatsResponse = Static<typeof CrewStatsResponseSchema>;
+
+const projectPath = Type.Optional(Type.String({ minLength: 1, maxLength: 4096 }));
+export const MissionControlQuerySchema = Type.Object(
+  {
+    projectPath,
+    recentHours: Type.Optional(Type.Integer({ minimum: 1, maximum: 720 })),
+  },
+  { additionalProperties: false },
+);
+export type MissionControlQuery = Static<typeof MissionControlQuerySchema>;
+export const CrewStatsQuerySchema = Type.Object({ projectPath }, { additionalProperties: false });
+export type CrewStatsQuery = Static<typeof CrewStatsQuerySchema>;
+export const MissionControlBoardParams = Type.Object({ id: Type.String({ minLength: 1 }) });
+export const MissionControlBoardToolSchema = Type.Object(
+  {
+    crewRunId: MissionControlBoardParams.properties.id,
+  },
+  { additionalProperties: false },
+);

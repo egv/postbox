@@ -21,6 +21,7 @@ import type {
   NoticeRecord,
   QuestionRecord,
 } from '../domain/crew-input';
+import { recordOwnerDecision } from '../domain/decisions';
 import { newId } from '../domain/ids';
 import { supervisorOriginKey, type SupervisorOrigin } from '../domain/supervision';
 import {
@@ -593,7 +594,25 @@ export class CrewInputService {
         delete question.ackId;
         delete question.deferredUntil;
         question.state = 'reply_pending_ack';
-        question.reply = { replyId: newId(), disposition, text, evidence, createdAt: now };
+        const replyId = newId();
+        question.reply = { replyId, disposition, text, evidence, createdAt: now };
+        if (disposition === 'guidance') {
+          const scope = question.scope.phase === 'planning' ? undefined : question.scope;
+          this.store.appendTaskDecisions(run.tenantId, [
+            recordOwnerDecision(
+              {
+                id: replyId,
+                tenantId: run.tenantId,
+                crewRunId: run.id,
+                taskId: scope?.taskId ?? null,
+                attempt: scope?.attempt,
+                decidedBy: actor,
+                createdAt: now,
+              },
+              { question: question.question, choice: text, rationale: evidence.join('\n') },
+            ),
+          ]);
+        }
         this.saveQuestion(run, record);
         record.duties.answer = this.delivery.create(
           run,
