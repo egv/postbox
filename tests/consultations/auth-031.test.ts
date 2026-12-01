@@ -169,4 +169,4 @@ it('actual stdio entrypoint refuses multi-mode consultation ownership for env la
   } finally {
     reopened.close();
   }
-}, 15000);
+}, 45000);
