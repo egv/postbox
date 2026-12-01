@@ -220,6 +220,11 @@ function TaskCard({
       )}
       <div className="flex flex-wrap items-center gap-1.5 text-xs">
         <TaskAttempt task={task} />
+        {task.host && (
+          <span className="rounded border border-border px-1.5 py-0.5 font-mono">
+            {task.host}
+          </span>
+        )}
         {task.ownerNeeded && <WaitBadge reason="waiting_on_github_author" />}
         {(!task.ownerNeeded || task.waitReason !== 'waiting_on_github_author' || detail) && (
           <WaitBadge reason={task.waitReason} detail={detail} />
@@ -259,6 +264,7 @@ function TaskCard({
             {task.assignee.githubLogin ? `@${task.assignee.githubLogin}` : task.assignee.actorId}
           </span>
           {task.assignee.provider && <span>{task.assignee.provider}</span>}
+          {task.assignee.host && <span className="font-mono">{task.assignee.host}</span>}
           {task.assignee.pulse && <ProgressPulse pulse={task.assignee.pulse} />}
         </div>
       )}

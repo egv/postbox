@@ -82,6 +82,11 @@ function renderNativeMemberCard({
           <span className="font-medium">{identities.label(member.id)} (thread unavailable)</span>
         )}
         <span className="rounded bg-muted px-1.5 py-0.5 text-xs font-medium">{status}</span>
+        {member.host && (
+          <span className="rounded border border-border px-1.5 py-0.5 font-mono text-xs">
+            {member.host}
+          </span>
+        )}
         {ended && (
           <span className="rounded border border-border px-1.5 py-0.5 text-xs">
             {member.state === 'dead' ? 'Membership ended' : 'Membership finished'}
@@ -159,7 +164,11 @@ function ContributorCard({ node, nowMs }: { node: ContributorPoolNodeView; nowMs
           .filter(Boolean)
           .join(' · ')}
       </p>
-      {node.roles.length > 0 && <p className="break-words text-xs">{node.roles.join(', ')}</p>}
+      {node.roles.length > 0 && (
+        <p className="break-words text-xs">
+          {[...node.roles, ...(node.capabilities ?? []).filter((c) => c !== 'qa')].join(', ')}
+        </p>
+      )}
       {node.activeAssignments.length > 0 && (
         <ul aria-label="Contributor assignments" className="space-y-1">
           {node.activeAssignments.map((slot, index) => (

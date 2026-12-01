@@ -8,6 +8,7 @@ export interface RoleFields {
   tags: string[];
   provider: string;
   reasoningLevel: string;
+  host: string;
 }
 
 /** One role in the project editor: its effective values, the global baseline (if
@@ -28,6 +29,7 @@ export function fieldsOf(role: RoleDef): RoleFields {
     tags: role.tags,
     provider: role.provider ?? '',
     reasoningLevel: role.reasoningLevel ?? '',
+    host: role.host ?? '',
   };
 }
 
@@ -47,7 +49,7 @@ export function rowToPatch(row: RoleRow, original?: RolePatch): RolePatch | null
   const pins: RolePatch = {};
   const model = f.model.trim() || null;
   const retainModel = original && Object.hasOwn(original, 'model') && model === (original.model ?? null);
-  for (const field of ['provider', 'reasoningLevel'] as const) {
+  for (const field of ['provider', 'reasoningLevel', 'host'] as const) {
     const value = f[field].trim();
     const retainExplicit =
       original && Object.hasOwn(original, field) && value === (original[field] ?? '');

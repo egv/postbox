@@ -198,6 +198,8 @@ interface CrewMemberRow {
   crew_run_id: string;
   role: string;
   bb_thread_id: string | null;
+  host?: string | null;
+  environment_id?: string | null;
   state: string;
   last_heartbeat_at: string | null;
   current_activity: string | null;
@@ -205,7 +207,7 @@ interface CrewMemberRow {
 }
 
 function toCrewMember(r: CrewMemberRow): CrewMember {
-  return {
+  const member: CrewMember = {
     id: r.id,
     tenantId: r.tenant_id,
     crewRunId: r.crew_run_id,
@@ -216,6 +218,11 @@ function toCrewMember(r: CrewMemberRow): CrewMember {
     currentActivity: r.current_activity,
     createdAt: r.created_at,
   };
+  if (r.host !== null && r.host !== undefined) member.host = r.host;
+  if (r.environment_id !== null && r.environment_id !== undefined) {
+    member.environmentId = r.environment_id;
+  }
+  return member;
 }
 
 interface TaskRow {
@@ -225,6 +232,9 @@ interface TaskRow {
   description: string;
   depends_on: string;
   role: string | null;
+  host?: string | null;
+  worker_host?: string | null;
+  worker_environment_id?: string | null;
   state: string;
   claimed_by: string | null;
   attempt: number;
@@ -246,6 +256,11 @@ function toTask(r: TaskRow): Task {
     updatedAt: r.updated_at,
   };
   if (r.role !== null) task.role = r.role;
+  if (r.host !== null && r.host !== undefined) task.host = r.host;
+  if (r.worker_host !== null && r.worker_host !== undefined) task.workerHost = r.worker_host;
+  if (r.worker_environment_id !== null && r.worker_environment_id !== undefined) {
+    task.workerEnvironmentId = r.worker_environment_id;
+  }
   return task;
 }
 
@@ -258,10 +273,11 @@ interface CrewRoleRow {
   prompt: string;
   model: string | null;
   tags: string;
+  host?: string | null;
 }
 
 function toRoleDefinition(r: CrewRoleRow): RoleDefinition {
-  return {
+  const def: RoleDefinition = {
     key: r.key,
     label: r.label,
     kind: r.kind as RoleDefinition['kind'],
@@ -270,6 +286,8 @@ function toRoleDefinition(r: CrewRoleRow): RoleDefinition {
     model: r.model,
     tags: JSON.parse(r.tags) as string[],
   };
+  if (r.host !== null && r.host !== undefined && r.host !== '') def.host = r.host;
+  return def;
 }
 
 interface CrewProjectRow {
@@ -643,6 +661,29 @@ export class SqliteStore implements Store {
     }
     if (!taskColumns.includes('worker_failure_proof'))
       this.db.exec('ALTER TABLE task ADD COLUMN worker_failure_proof TEXT');
+    let addedTaskHostColumns = false;
+    if (!taskColumns.includes('host')) {
+      this.db.exec('ALTER TABLE task ADD COLUMN host TEXT');
+      addedTaskHostColumns = true;
+    }
+    if (!taskColumns.includes('worker_host')) {
+      this.db.exec('ALTER TABLE task ADD COLUMN worker_host TEXT');
+      addedTaskHostColumns = true;
+    }
+    if (!taskColumns.includes('worker_environment_id')) {
+      this.db.exec('ALTER TABLE task ADD COLUMN worker_environment_id TEXT');
+      addedTaskHostColumns = true;
+    }
+    if (addedTaskHostColumns) {
+      this.db.exec(
+        `DROP TRIGGER IF EXISTS task_revision_update;
+         CREATE TRIGGER task_revision_update
+         AFTER UPDATE OF description, depends_on, role, host, worker_host, worker_environment_id, state, claimed_by, attempt, updated_at ON task BEGIN
+           INSERT INTO crew_revision (tenant_id, run_id, revision) VALUES (NEW.tenant_id, NEW.crew_run_id, 1)
+           ON CONFLICT(tenant_id, run_id) DO UPDATE SET revision = revision + 1;
+         END;`,
+      );
+    }
     const reviewColumns = (
       this.db.prepare('PRAGMA table_info(review)').all() as Array<{ name: string }>
     ).map((c) => c.name);
@@ -657,7 +698,22 @@ export class SqliteStore implements Store {
     if (!roleColumns.includes('project_path')) {
       this.addCrewRoleProjectPath();
     }
+    const updatedRoleColumns = (
+      this.db.prepare('PRAGMA table_info(crew_role)').all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    if (!updatedRoleColumns.includes('host')) {
+      this.db.exec('ALTER TABLE crew_role ADD COLUMN host TEXT');
+    }
     this.dropCrewMemberRoleCheck();
+    const memberColumns = (
+      this.db.prepare('PRAGMA table_info(crew_member)').all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    if (!memberColumns.includes('host')) {
+      this.db.exec('ALTER TABLE crew_member ADD COLUMN host TEXT');
+    }
+    if (!memberColumns.includes('environment_id')) {
+      this.db.exec('ALTER TABLE crew_member ADD COLUMN environment_id TEXT');
+    }
     this.rescopeHeldReservationIndex();
   }
 
@@ -1323,8 +1379,8 @@ export class SqliteStore implements Store {
     assertCrewMutationAllowed();
     this.db
       .prepare(
-        `INSERT INTO crew_member (id, tenant_id, crew_run_id, role, bb_thread_id, state, last_heartbeat_at, current_activity, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO crew_member (id, tenant_id, crew_run_id, role, bb_thread_id, host, environment_id, state, last_heartbeat_at, current_activity, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         m.id,
@@ -1332,6 +1388,8 @@ export class SqliteStore implements Store {
         m.crewRunId,
         m.role,
         m.bbThreadId,
+        m.host ?? null,
+        m.environmentId ?? null,
         m.state,
         m.lastHeartbeatAt,
         m.currentActivity,
@@ -1367,9 +1425,18 @@ export class SqliteStore implements Store {
     assertCrewMutationAllowed();
     this.db
       .prepare(
-        `UPDATE crew_member SET role = ?, bb_thread_id = ?, state = ?, last_heartbeat_at = ?, current_activity = ? WHERE id = ?`,
+        `UPDATE crew_member SET role = ?, bb_thread_id = ?, host = ?, environment_id = ?, state = ?, last_heartbeat_at = ?, current_activity = ? WHERE id = ?`,
       )
-      .run(m.role, m.bbThreadId, m.state, m.lastHeartbeatAt, m.currentActivity, m.id);
+      .run(
+        m.role,
+        m.bbThreadId,
+        m.host ?? null,
+        m.environmentId ?? null,
+        m.state,
+        m.lastHeartbeatAt,
+        m.currentActivity,
+        m.id,
+      );
   }
 
   getCrewRevision(tenantId: string, runId: string): number {
@@ -1741,8 +1808,8 @@ export class SqliteStore implements Store {
     assertCrewMutationAllowed();
     this.db
       .prepare(
-        `INSERT INTO task (id, tenant_id, crew_run_id, description, depends_on, role, state, claimed_by, attempt, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO task (id, tenant_id, crew_run_id, description, depends_on, role, host, worker_host, worker_environment_id, state, claimed_by, attempt, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         t.id,
@@ -1751,6 +1818,9 @@ export class SqliteStore implements Store {
         t.description,
         JSON.stringify(t.dependsOn),
         t.role ?? null,
+        t.host ?? null,
+        t.workerHost ?? null,
+        t.workerEnvironmentId ?? null,
         t.state,
         t.claimedBy,
         t.attempt,
@@ -1786,12 +1856,15 @@ export class SqliteStore implements Store {
     assertCrewMutationAllowed();
     this.db
       .prepare(
-        `UPDATE task SET description = ?, depends_on = ?, role = ?, state = ?, claimed_by = ?, attempt = ?, updated_at = ?, worker_failure_proof = '' WHERE id = ?`,
+        `UPDATE task SET description = ?, depends_on = ?, role = ?, host = ?, worker_host = ?, worker_environment_id = ?, state = ?, claimed_by = ?, attempt = ?, updated_at = ?, worker_failure_proof = '' WHERE id = ?`,
       )
       .run(
         t.description,
         JSON.stringify(t.dependsOn),
         t.role ?? null,
+        t.host ?? null,
+        t.workerHost ?? null,
+        t.workerEnvironmentId ?? null,
         t.state,
         t.claimedBy,
         t.attempt,
@@ -1805,26 +1878,44 @@ export class SqliteStore implements Store {
     roleKey: string,
     now: string,
     excluded: string[] = [],
+    memberHost?: string | null,
+    memberEnvironmentId?: string | null,
   ): Task | undefined {
     assertCrewMutationAllowed();
+    const targetHost = memberHost ?? '';
+    const targetEnv = memberEnvironmentId ?? '';
     const claim = this.db.transaction((): Task | undefined => {
       // A task with no role is a plain `worker` task; a tagged task is claimable
-      // only by a member whose role key matches (feature 006 FR-005).
+      // only by a member whose role key matches (feature 006 FR-005) and whose
+      // host + sticky rework environment match (feature 046).
       const row = this.db
         .prepare(
           `SELECT * FROM task WHERE crew_run_id = ? AND state = 'ready'
              AND ((role IS NULL AND ? = 'worker') OR role = ?)
+             AND COALESCE(host, '') = ?
+             AND (worker_environment_id IS NULL OR worker_environment_id = ?)
              AND id NOT IN (SELECT value FROM json_each(?))
            ORDER BY id ASC LIMIT 1`,
         )
-        .get(crewRunId, roleKey, roleKey, JSON.stringify(excluded)) as TaskRow | undefined;
+        .get(crewRunId, roleKey, roleKey, targetHost, targetEnv, JSON.stringify(excluded)) as
+        TaskRow | undefined;
       if (!row) return undefined;
+      const nextWorkerHost = memberHost ? memberHost : (row.worker_host ?? null);
+      const nextWorkerEnv =
+        row.worker_environment_id ?? (memberEnvironmentId ? memberEnvironmentId : null);
       this.db
         .prepare(
-          "UPDATE task SET state = 'claimed', claimed_by = ?, updated_at = ?, worker_failure_proof = '' WHERE id = ?",
+          "UPDATE task SET state = 'claimed', claimed_by = ?, worker_host = ?, worker_environment_id = ?, updated_at = ?, worker_failure_proof = '' WHERE id = ?",
         )
-        .run(workerActorId, now, row.id);
-      return toTask({ ...row, state: 'claimed', claimed_by: workerActorId, updated_at: now });
+        .run(workerActorId, nextWorkerHost, nextWorkerEnv, now, row.id);
+      return toTask({
+        ...row,
+        state: 'claimed',
+        claimed_by: workerActorId,
+        worker_host: nextWorkerHost,
+        worker_environment_id: nextWorkerEnv,
+        updated_at: now,
+      });
     });
     return claim();
   }
@@ -1876,11 +1967,12 @@ export class SqliteStore implements Store {
     assertCrewMutationAllowed();
     this.db
       .prepare(
-        `INSERT INTO crew_role (tenant_id, project_path, key, label, kind, description, prompt, model, tags)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO crew_role (tenant_id, project_path, key, label, kind, description, prompt, model, tags, host)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(tenant_id, project_path, key) DO UPDATE SET
            label = excluded.label, kind = excluded.kind, description = excluded.description,
            prompt = excluded.prompt, model = excluded.model, tags = excluded.tags,
+           host = excluded.host,
            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')`,
       )
       .run(
@@ -1893,6 +1985,7 @@ export class SqliteStore implements Store {
         def.prompt,
         def.model,
         JSON.stringify(def.tags),
+        def.host ?? null,
       );
   }
   deleteRoleDefinition(tenantId: string, key: string, projectPath = ''): void {

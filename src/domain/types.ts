@@ -126,6 +126,13 @@ export interface RoleDefinition {
    * per role via `.postbox/crew.yaml`. Undefined uses bb's remembered provider.
    */
   provider?: string;
+  /**
+   * BB execution host id or machine name (e.g. `host_ajja5ehcxs`,
+   * `Gennady’s MacBook Pro`) passed to `bb thread spawn --host`. Optional; set
+   * per role globally or via `.postbox/crew.yaml`. Undefined runs on the run's
+   * default host.
+   */
+  host?: string;
 }
 
 /**
@@ -159,6 +166,7 @@ export interface RolePatch {
   tags?: string[];
   reasoningLevel?: string;
   provider?: string;
+  host?: string;
 }
 
 export interface CrewGateConfig {
@@ -215,6 +223,14 @@ export interface CrewRunConfig {
   allowRepoQualityCommands?: boolean;
 }
 
+/** A BB project repository source registered on a specific execution host. */
+export interface ProjectHostSource {
+  hostId: string;
+  hostName?: string;
+  repoPath: string;
+  isDefault?: boolean;
+}
+
 export interface CrewWorkingContext {
   repoPath: string;
   baseBranch?: string;
@@ -222,6 +238,10 @@ export interface CrewWorkingContext {
   /** bb project id for the spawn (`bb thread spawn --project`). Resolved at start
    *  from the calling thread or the repo path; `bb thread spawn` requires it. */
   bbProject?: string;
+  /** Default BB host id when the project has no local checkout on the engine host. */
+  defaultHost?: string;
+  /** Registered BB host sources on `bbProject`, used to validate & route `host`. */
+  projectHosts?: ProjectHostSource[];
 }
 
 export interface CrewRun {
@@ -249,6 +269,10 @@ export interface CrewMember {
    */
   role: string;
   bbThreadId: string | null;
+  /** Target BB host id/name this member was placed on, when host-scoped. */
+  host?: string | null;
+  /** BB environment id this member runs in (captured from `bb thread spawn --json`). */
+  environmentId?: string | null;
   state: CrewMemberState;
   lastHeartbeatAt: string | null;
   currentActivity: string | null;
@@ -284,6 +308,12 @@ export interface Task {
   dependsOn: string[];
   /** The role key this task is tagged for; null/undefined = plain worker. */
   role?: string;
+  /** Target BB host id for this task (from task.host or role.host); undefined = default host. */
+  host?: string;
+  /** BB host where the active/completed worker attempt executed. */
+  workerHost?: string;
+  /** BB worktree environment id created/used by the worker attempt, shared with its reviewer. */
+  workerEnvironmentId?: string;
   state: 'blocked' | 'ready' | 'claimed' | 'in_progress' | 'completed' | 'failed' | 'needs_human';
   claimedBy: string | null;
   attempt: number;

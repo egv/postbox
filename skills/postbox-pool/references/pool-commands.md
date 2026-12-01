@@ -3,7 +3,7 @@
 ## Join and check in
 
 ```sh
-postbox join "$coordinator_url" --invite "$invite_code"
+postbox join "$coordinator_url" --invite "$invite_code" # optional: --capabilities macos,xcode
 postbox up
 postbox status
 ```

@@ -26,6 +26,7 @@ export const StartCrewRunSchema = Type.Object(
       baseBranch: Type.Optional(Type.String()),
       isolation: Type.Optional(Type.Union([Type.Literal('shared'), Type.Literal('worktree')])),
       bbProject: Type.Optional(Type.String()),
+      defaultHost: Type.Optional(Type.String()),
     }),
     config: Type.Optional(
       Type.Object({
@@ -87,6 +88,8 @@ export const PlanSubmissionSchema = Type.Object(
         // The role key to tag this task for (feature 006 FR-005); omit for the
         // default built-in worker.
         role: Type.Optional(Type.String()),
+        // Optional BB execution host id or machine name (must belong to the BB project).
+        host: Type.Optional(Type.String()),
       }),
       { minItems: 1 },
     ),
@@ -150,6 +153,7 @@ export const AmendmentSchema = Type.Object(
           description: NonEmpty,
           dependsOn: Type.Optional(Type.Array(NonEmpty)),
           role: Type.Optional(NonEmpty),
+          host: Type.Optional(NonEmpty),
         },
         { additionalProperties: false },
       ),
@@ -406,6 +410,7 @@ export const RoleDefinitionSchema = Type.Object(
     tags: Type.Array(Type.String()),
     reasoningLevel: Type.Optional(Type.String()),
     provider: Type.Optional(Type.String()),
+    host: Type.Optional(Type.String()),
   },
   { $id: 'RoleDefinition', additionalProperties: false },
 );
@@ -431,6 +436,7 @@ export const RoleUpsertSchema = Type.Object(
     prompt: Type.String(),
     model: Type.Union([Type.String(), Type.Null()]),
     tags: Type.Array(Type.String()),
+    host: Type.Optional(Type.Union([Type.String(), Type.Null()])),
   },
   { $id: 'RoleUpsert', additionalProperties: false },
 );
@@ -452,6 +458,7 @@ export const RolePatchSchema = Type.Object(
     tags: Type.Optional(Type.Array(Type.String())),
     reasoningLevel: Type.Optional(Type.String()),
     provider: Type.Optional(Type.String()),
+    host: Type.Optional(Type.String()),
   },
   { additionalProperties: false },
 );

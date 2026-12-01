@@ -3,7 +3,7 @@ import { PostboxError } from '../domain/errors';
 import { BUILTIN_ROLE_KEYS, type RoleDefinition, type RoleKind } from '../domain/types';
 import type { Store } from '../store/store';
 import { BUILTIN_ROLE_PRESETS } from './role-presets';
-import { safeModel, safeToken } from './spawner';
+import { safeHost, safeModel, safeToken } from './spawner';
 
 const VALID_KINDS: RoleKind[] = ['coordinator', 'worker', 'reviewer'];
 
@@ -94,6 +94,11 @@ export class CrewRolesService {
       throw new PostboxError('INVALID_BODY', 'role label is required');
     }
     const tags = normalizeTags(def.tags);
+    const rawHost = def.host;
+    const host =
+      rawHost === undefined || rawHost === null || rawHost === ''
+        ? undefined
+        : safeHost(rawHost, 'host');
 
     const builtinKind = BUILTIN_ROLE_KEYS[def.key];
     if (builtinKind !== undefined) {
@@ -104,7 +109,19 @@ export class CrewRolesService {
       throw new PostboxError('INVALID_BODY', 'custom roles must be worker- or reviewer-kind');
     }
 
-    this.store.upsertRoleDefinition(tenantId, { ...def, model, tags }, projectPath);
+    const normalized: RoleDefinition = {
+      key: def.key,
+      label: def.label,
+      kind: def.kind,
+      description: def.description,
+      prompt: def.prompt,
+      model,
+      tags,
+      ...(def.reasoningLevel !== undefined ? { reasoningLevel: def.reasoningLevel } : {}),
+      ...(def.provider !== undefined ? { provider: def.provider } : {}),
+      ...(host !== undefined ? { host } : {}),
+    };
+    this.store.upsertRoleDefinition(tenantId, normalized, projectPath);
     return this.get(tenantId, def.key, projectPath);
   }
 

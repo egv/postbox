@@ -1066,22 +1066,38 @@ export class MemoryStore implements Store {
     roleKey: string,
     now: string,
     excluded: string[] = [],
+    memberHost?: string | null,
+    memberEnvironmentId?: string | null,
   ): Task | undefined {
     assertCrewMutationAllowed();
+    const targetHost = memberHost ?? '';
+    const targetEnv = memberEnvironmentId ?? '';
     // A task with no role is a plain `worker` task; a tagged task is claimable
-    // only by a member whose role key matches (feature 006 FR-005).
+    // only by a member whose role key matches (feature 006 FR-005) and whose
+    // host + sticky rework environment match (feature 046).
     const ready = [...this.tasks.values()]
       .filter(
         (t) =>
           t.crewRunId === crewRunId &&
           t.state === 'ready' &&
           !excluded.includes(t.id) &&
-          (t.role ? t.role === roleKey : roleKey === 'worker'),
+          (t.role ? t.role === roleKey : roleKey === 'worker') &&
+          (t.host ?? '') === targetHost &&
+          (!t.workerEnvironmentId || t.workerEnvironmentId === targetEnv),
       )
       .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     const task = ready[0];
     if (!task) return undefined;
-    const claimed: Task = { ...task, state: 'claimed', claimedBy: workerActorId, updatedAt: now };
+    const claimed: Task = {
+      ...task,
+      state: 'claimed',
+      claimedBy: workerActorId,
+      updatedAt: now,
+      ...(memberHost ? { workerHost: memberHost } : {}),
+      ...(!task.workerEnvironmentId && memberEnvironmentId
+        ? { workerEnvironmentId: memberEnvironmentId }
+        : {}),
+    };
     this.tasks.set(task.id, claimed);
     this.taskFailureProofs.set(task.id, '');
     this.bumpCrewRevision(crewRunId);

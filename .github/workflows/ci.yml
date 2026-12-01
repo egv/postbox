@@ -68,6 +68,9 @@ jobs:
           node-version: '22'
           cache: npm
 
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
       - name: Install root dependencies
         run: npm ci
 
@@ -75,8 +78,12 @@ jobs:
         working-directory: bb-plugin-postbox
         run: npm ci
 
-      - name: Build plugin engine & contracts
-        run: npm run build:plugin-engine
+      - name: Build plugin engine, contracts & standalone client binary
+        run: |
+          npm run build:plugin-engine
+          node scripts/build-client-binary.mjs --compile --target bun-linux-x64
 
       - name: Run test shard ${{ matrix.shard }}/4
+        env:
+          POSTBOX_TEST_CLIENT_BINARY: ./dist/postbox-linux-x64
         run: npx vitest run --shard=${{ matrix.shard }}/4 --minWorkers=1 --maxWorkers=2

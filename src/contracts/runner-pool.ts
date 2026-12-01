@@ -6,6 +6,12 @@ import type { ContributorPoolNodeView, PoolInvite, ProviderDriverId } from '../d
 
 const closed = { additionalProperties: false };
 const id = Type.String({ minLength: 1, maxLength: 128 });
+const capabilityTag = Type.String({
+  minLength: 1,
+  maxLength: 64,
+  pattern: '^[A-Za-z0-9._:/-]+$',
+});
+const capabilityList = Type.Array(capabilityTag, { maxItems: 31, uniqueItems: true });
 const slots = Type.Integer({ minimum: 1, maximum: 32 });
 const requestFields = {
   contractVersion: Type.Optional(Type.Literal('1.0')),
@@ -33,6 +39,7 @@ export const createPoolInviteSchema = Type.Object(
     ...requestFields,
     repoScope,
     allowedRoles,
+    allowedCapabilities: Type.Optional(capabilityList),
     maxSlotsCeiling: Type.Optional(slots),
     expiresInSeconds: Type.Optional(Type.Integer({ minimum: 1, maximum: 604_800 })),
     maxUses: Type.Optional(Type.Integer({ minimum: 1, maximum: 32 })),
@@ -54,6 +61,7 @@ export const joinPoolSchema = Type.Object(
     providers: availableProviders,
     maxSlots: slots,
     ramAvailableMb: slotsAvailableMb,
+    capabilities: Type.Optional(capabilityList),
   },
   closed,
 );
@@ -330,6 +338,7 @@ const inviteCreatedSchema = Type.Object(
         tenantId: id,
         repoScope,
         allowedRoles,
+        allowedCapabilities: Type.Optional(capabilityList),
         maxSlotsCeiling: slots,
         maxUses: slots,
         usedCount: Type.Literal(0),
@@ -415,6 +424,7 @@ const joinedSchema = Type.Object(
         userId: id,
         githubLogin,
         roles: allowedRoles,
+        capabilities: Type.Optional(Type.Array(id)),
         busySlots: Type.Literal(0),
         state: Type.Literal('offline'),
         lastHeartbeatAt: Type.String(),

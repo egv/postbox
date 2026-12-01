@@ -861,6 +861,7 @@ function RoleEditor({ rpc, role, onChanged }: { rpc: Rpc; role: RoleDef; onChang
   const [description, setDescription] = useState(role.description);
   const [prompt, setPrompt] = useState(role.prompt);
   const [model, setModel] = useState(role.model ?? "");
+  const [host, setHost] = useState(role.host ?? "");
   const [tags, setTags] = useState<string[]>(role.tags);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -892,6 +893,7 @@ function RoleEditor({ rpc, role, onChanged }: { rpc: Rpc; role: RoleDef; onChang
           description,
           prompt,
           model: model.trim() === "" ? null : model.trim(),
+          host: host.trim() === "" ? null : host.trim(),
           tags,
         }),
       () => {
@@ -928,6 +930,9 @@ function RoleEditor({ rpc, role, onChanged }: { rpc: Rpc; role: RoleDef; onChang
       <Field label="Model">
         <ModelInput value={model} onChange={setModel} />
       </Field>
+      <Field label="Host (optional BB host ID or machine name)">
+        <Input value={host} onChange={(e) => setHost(e.target.value)} placeholder="Default project host" className="h-9" />
+      </Field>
       <TagsField tags={tags} onChange={setTags} />
       {error ? (
         <p role="alert" className="text-sm text-destructive">
@@ -958,6 +963,7 @@ function AddRoleForm({ rpc, onAdded }: { rpc: Rpc; onAdded: () => void }) {
   const [description, setDescription] = useState("");
   const [prompt, setPrompt] = useState("");
   const [model, setModel] = useState("");
+  const [host, setHost] = useState("");
   const [tags, setTags] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -969,6 +975,7 @@ function AddRoleForm({ rpc, onAdded }: { rpc: Rpc; onAdded: () => void }) {
     setDescription("");
     setPrompt("");
     setModel("");
+    setHost("");
     setTags([]);
     setError(null);
   };
@@ -984,6 +991,7 @@ function AddRoleForm({ rpc, onAdded }: { rpc: Rpc; onAdded: () => void }) {
         description,
         prompt,
         model: model.trim() === "" ? null : model.trim(),
+        ...(host.trim() ? { host: host.trim() } : {}),
         tags,
       })) as EngineResult<unknown>;
       if (res.ok) {
@@ -1034,6 +1042,9 @@ function AddRoleForm({ rpc, onAdded }: { rpc: Rpc; onAdded: () => void }) {
       </Field>
       <Field label="Model">
         <ModelInput value={model} onChange={setModel} />
+      </Field>
+      <Field label="Host (optional BB host ID or machine name)">
+        <Input value={host} onChange={(e) => setHost(e.target.value)} placeholder="Default project host" className="h-9" />
       </Field>
       <TagsField tags={tags} onChange={setTags} />
       {error ? (
@@ -1176,6 +1187,14 @@ function ProjectRoleFields({
       </Field>
       <Field label="Model">
         <ModelInput value={f.model} onChange={(model) => onChange({ ...f, model })} />
+      </Field>
+      <Field label="Host (optional BB host ID or machine name)">
+        <Input
+          value={f.host}
+          onChange={(e) => onChange({ ...f, host: e.target.value })}
+          placeholder="Default project host"
+          className="h-9"
+        />
       </Field>
       <TagsField tags={f.tags} onChange={(tags) => onChange({ ...f, tags })} />
     </div>
@@ -1329,7 +1348,7 @@ export function ProjectConfigEditor({ rpc, repoPath }: { rpc: Rpc; repoPath: str
         key,
         kind,
         global: undefined,
-        fields: { label: key, description: "", prompt: "", model: "", tags: [], provider: "", reasoningLevel: "" },
+        fields: { label: key, description: "", prompt: "", model: "", tags: [], provider: "", reasoningLevel: "", host: "" },
       },
     ]);
     return null;

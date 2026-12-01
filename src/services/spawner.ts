@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { delimiter, isAbsolute, resolve, sep } from 'node:path';
 import type { CrewWorkingContext } from '../domain/types';
 import { PostboxError } from '../domain/errors';
@@ -25,10 +25,21 @@ export interface SpawnRequest {
   /** bb provider id (e.g. `codex`, `claude-code`), passed to
    *  `bb thread spawn --provider`. Undefined uses bb's remembered provider. */
   provider?: string | undefined;
+  /** Optional BB host id or machine name passed to `bb thread spawn --host`. */
+  host?: string | undefined;
+  /** Optional existing BB environment id passed to `bb thread spawn --environment`
+   *  (e.g. pairing a reviewer or rework worker onto an existing worktree). */
+  environmentId?: string | undefined;
+  /** Optional host-specific checkout path when `isolation === "shared"` on a remote host. */
+  hostRepoPath?: string | undefined;
+  /** True when `repoPath` may live only on a remote BB host. */
+  allowRemoteRepoPath?: boolean | undefined;
 }
 
 export interface SpawnResult {
   bbThreadId: string | null;
+  environmentId?: string | null;
+  host?: string | null;
 }
 
 /** A rejected launch is ambiguous unless the adapter proves no child was started. */
@@ -92,20 +103,29 @@ export class BbCliSpawner implements Spawner {
     // a fresh git worktree environment off the base branch (research D9).
     // baseBranch/model are caller-influenced, so validate them as safe,
     // non-flag tokens before they reach the argv (no CLI option injection).
-    const managedWorktree = request.workingContext.isolation === 'worktree';
-    const envArgs = managedWorktree
-      ? [
-          '--new-environment',
-          'worktree',
-          '--base-branch',
-          safeRef(request.workingContext.baseBranch ?? 'main', 'baseBranch'),
-        ]
-      : ['--environment', repoPath];
-    // BB starts managed sessions in their own checkout, not in the CLI cwd.
+    const explicitEnvironmentId = request.environmentId
+      ? safeToken(request.environmentId, 'environmentId')
+      : undefined;
+    const sharedEnvironmentPath = request.hostRepoPath
+      ? validateRemoteRepoPath(request.hostRepoPath)
+      : repoPath;
+    const managedWorktree =
+      !explicitEnvironmentId && request.workingContext.isolation === 'worktree';
+    const envArgs = explicitEnvironmentId
+      ? ['--environment', explicitEnvironmentId]
+      : managedWorktree
+        ? [
+            '--new-environment',
+            'worktree',
+            '--base-branch',
+            safeRef(request.workingContext.baseBranch ?? 'main', 'baseBranch'),
+          ]
+        : ['--environment', sharedEnvironmentPath];
+    // BB starts managed/explicit-environment sessions in their own checkout, not in the CLI cwd.
     const goal = buildRoleBrief({
       prompt: request.promptTemplate,
       crewRunId: request.crewRunId,
-      workingContextPath: managedWorktree ? '.' : repoPath,
+      workingContextPath: explicitEnvironmentId || managedWorktree ? '.' : sharedEnvironmentPath,
       brief: request.brief,
       roleRoster: request.roleRoster,
     });
@@ -129,6 +149,8 @@ export class BbCliSpawner implements Spawner {
     // so visibly (the close handler rejects), rather than hanging in "spawning".
     const project = request.workingContext.bbProject ?? this.bbProject;
     const projectArgs = project ? ['--project', safeToken(project, 'bbProject')] : [];
+    const safeHostArg = request.host ? safeHost(request.host, 'host') : undefined;
+    const hostArgs = safeHostArg ? ['--host', safeHostArg] : [];
     const args = [
       'thread',
       'spawn',
@@ -137,6 +159,7 @@ export class BbCliSpawner implements Spawner {
       'hidden',
       ...parentArgs,
       ...projectArgs,
+      ...hostArgs,
       '--title',
       `postbox ${request.role} ${request.crewRunId}`,
       '--prompt-file',
@@ -146,9 +169,13 @@ export class BbCliSpawner implements Spawner {
       ...modelArgs,
       ...reasoningArgs,
     ];
+    const spawnCwd =
+      (request.allowRemoteRepoPath || safeHostArg) && !existsSync(repoPath)
+        ? process.cwd()
+        : repoPath;
     return new Promise<SpawnResult>((resolvePromise, reject) => {
       const child = spawn(this.bbBin, args, {
-        cwd: repoPath,
+        cwd: spawnCwd,
         env: {
           ...process.env,
           POSTBOX_URL: this.postboxUrl,
@@ -199,11 +226,22 @@ export class BbCliSpawner implements Spawner {
           );
           return;
         }
+        const environmentId = parseEnvironmentId(out) ?? explicitEnvironmentId;
         logger.info(
-          { role: request.role, memberActorId: request.memberActorId, bbThreadId },
+          {
+            role: request.role,
+            memberActorId: request.memberActorId,
+            bbThreadId,
+            ...(safeHostArg ? { host: safeHostArg } : {}),
+            ...(environmentId ? { environmentId } : {}),
+          },
           'spawned crew member',
         );
-        resolvePromise({ bbThreadId });
+        resolvePromise({
+          bbThreadId,
+          ...(environmentId ? { environmentId } : {}),
+          ...(safeHostArg ? { host: safeHostArg } : {}),
+        });
       });
     });
   }
@@ -220,6 +258,21 @@ function parseThreadId(out: string): string | null {
     };
     const id = parsed.id ?? parsed.threadId ?? parsed.thread?.id;
     return typeof id === 'string' && /^[A-Za-z0-9_:]{1,100}$/.test(id) ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Extract `environmentId` from `bb thread spawn --json` output when present. */
+function parseEnvironmentId(out: string): string | null {
+  try {
+    const parsed = JSON.parse(out) as {
+      environmentId?: string;
+      thread?: { environmentId?: string };
+      environment?: { id?: string };
+    };
+    const id = parsed.environmentId ?? parsed.thread?.environmentId ?? parsed.environment?.id;
+    return typeof id === 'string' && /^[A-Za-z0-9_.:/-]{1,100}$/.test(id) ? id : null;
   } catch {
     return null;
   }
@@ -305,14 +358,55 @@ export function safeModel(value: string, field: string): string {
   return value;
 }
 
+/**
+ * A BB host id or machine name (e.g. `host_ajja5ehcxs`, `Gennady’s MacBook Pro`):
+ * passed as a single argv element with `shell: false`, so spaces and Unicode
+ * punctuation are safe, while leading `-` (CLI flag injection), control chars,
+ * and empty/oversize strings are rejected.
+ */
+export function safeHost(value: string, field = 'host'): string {
+  const trimmed = value.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > 128 ||
+    trimmed.startsWith('-') ||
+    /[\u0000-\u001f\u007f]/.test(trimmed)
+  ) {
+    throw new PostboxError('INVALID_BODY', `invalid ${field}`);
+  }
+  return trimmed;
+}
+
+/** Validate an absolute POSIX path targeting a remote BB host checkout. */
+export function validateRemoteRepoPath(repoPath: string): string {
+  if (repoPath.includes('\0') || /[\u0000-\u001f\u007f]/.test(repoPath)) {
+    throw new PostboxError('INVALID_BODY', 'repoPath contains invalid characters');
+  }
+  if (!repoPath.startsWith('/') || repoPath.startsWith('-')) {
+    throw new PostboxError('INVALID_BODY', 'repoPath must be an absolute path');
+  }
+  return repoPath;
+}
+
 /** Records spawn requests and never launches a process (tests drive the agents). */
 export class FakeSpawner implements Spawner {
   readonly requests: SpawnRequest[] = [];
   private counter = 0;
 
+  constructor(private readonly options: { assignEnvironmentIds?: boolean } = {}) {}
+
   spawn(request: SpawnRequest): Promise<SpawnResult> {
     this.requests.push(request);
     this.counter += 1;
-    return Promise.resolve({ bbThreadId: `fake-thread-${this.counter}` });
+    const environmentId =
+      request.environmentId ??
+      (this.options.assignEnvironmentIds && request.workingContext.isolation === 'worktree'
+        ? `fake-env-${this.counter}`
+        : undefined);
+    return Promise.resolve({
+      bbThreadId: `fake-thread-${this.counter}`,
+      ...(environmentId ? { environmentId } : {}),
+      ...(request.host ? { host: request.host } : {}),
+    });
   }
 }

@@ -360,7 +360,10 @@ function memoryInviteStorage(): InviteStorage {
   };
 }
 
-type InviteRow = Omit<StoredInvite, 'allowedRoles'> & { allowedRoles: string };
+type InviteRow = Omit<StoredInvite, 'allowedRoles' | 'allowedCapabilities'> & {
+  allowedRoles: string;
+  allowedCapabilities?: string | null;
+};
 
 function sqliteInviteStorage(database: Database.Database): InviteStorage {
   // Onboarded credentials persist by hash alongside the existing shared grants.
@@ -369,7 +372,8 @@ function sqliteInviteStorage(database: Database.Database): InviteStorage {
     invite_id TEXT PRIMARY KEY REFERENCES pool_invite(invite_id) ON DELETE CASCADE,
     scope_id TEXT NOT NULL,
     installation_id TEXT NOT NULL,
-    repository_id TEXT NOT NULL
+    repository_id TEXT NOT NULL,
+    allowed_capabilities TEXT
   );
   CREATE TABLE IF NOT EXISTS pool_runner_credential (
     tenant_id TEXT NOT NULL,
@@ -378,8 +382,14 @@ function sqliteInviteStorage(database: Database.Database): InviteStorage {
     payload TEXT NOT NULL,
     PRIMARY KEY (tenant_id, credential_id)
   )`);
+  const scopeCols = (
+    database.prepare('PRAGMA table_info(pool_invite_scope)').all() as Array<{ name: string }>
+  ).map((c) => c.name);
+  if (!scopeCols.includes('allowed_capabilities')) {
+    database.exec('ALTER TABLE pool_invite_scope ADD COLUMN allowed_capabilities TEXT');
+  }
   const pin = database.prepare(`INSERT INTO pool_invite_scope
-    (invite_id, scope_id, installation_id, repository_id) VALUES (?, ?, ?, ?)`);
+    (invite_id, scope_id, installation_id, repository_id, allowed_capabilities) VALUES (?, ?, ?, ?, ?)`);
   const insert = database.prepare(`INSERT INTO pool_invite (
     invite_id, tenant_id, code_hash, repo_scope, allowed_roles, max_slots_ceiling,
     expires_at, max_uses, used_count, created_by_actor_id, created_at, revoked_at
@@ -392,7 +402,8 @@ function sqliteInviteStorage(database: Database.Database): InviteStorage {
     allowed_roles AS allowedRoles, max_slots_ceiling AS maxSlotsCeiling, expires_at AS expiresAt,
     max_uses AS maxUses, used_count AS usedCount, created_by_actor_id AS createdByActorId,
     created_at AS createdAt, revoked_at AS revokedAt, scope_id AS scopeId,
-    installation_id AS installationId, repository_id AS repositoryId
+    installation_id AS installationId, repository_id AS repositoryId,
+    allowed_capabilities AS allowedCapabilities
     FROM pool_invite AS invite JOIN pool_invite_scope AS pinned USING (invite_id)
     WHERE tenant_id = ? AND code_hash = ?`);
   const consume = database.prepare(`UPDATE pool_invite SET used_count = used_count + 1
@@ -406,13 +417,27 @@ function sqliteInviteStorage(database: Database.Database): InviteStorage {
   return {
     insert(invite) {
       insert.run({ ...invite, allowedRoles: JSON.stringify(invite.allowedRoles) });
-      pin.run(invite.inviteId, invite.scopeId, invite.installationId, invite.repositoryId);
+      pin.run(
+        invite.inviteId,
+        invite.scopeId,
+        invite.installationId,
+        invite.repositoryId,
+        invite.allowedCapabilities !== undefined
+          ? JSON.stringify(invite.allowedCapabilities)
+          : null,
+      );
     },
     find(tenantId, hash) {
       const row = query.get(tenantId, hash);
-      return (
-        row && { ...row, allowedRoles: JSON.parse(row.allowedRoles) as PoolInvite['allowedRoles'] }
-      );
+      if (!row) return undefined;
+      const { allowedCapabilities, ...rest } = row;
+      return {
+        ...rest,
+        allowedRoles: JSON.parse(row.allowedRoles) as PoolInvite['allowedRoles'],
+        ...(allowedCapabilities !== null && allowedCapabilities !== undefined
+          ? { allowedCapabilities: JSON.parse(allowedCapabilities) as string[] }
+          : {}),
+      };
     },
     consume(invite, at) {
       if (consume.run(invite.tenantId, invite.inviteId, at).changes !== 1) throw exhausted();
@@ -552,6 +577,12 @@ export class PoolInvitesService {
   create(bearer: string | undefined, raw: unknown): PoolInviteCreated {
     const operator = this.operator(bearer);
     const input = parsePoolInviteInput(poolInviteContract.create.inputSchema, raw);
+    if (input.allowedCapabilities?.includes('qa')) {
+      throw new PostboxError(
+        'INVALID_BODY',
+        'qa capability is controlled by allowedRoles, not allowedCapabilities',
+      );
+    }
     return this.options.store.transaction(() => {
       const scope = this.scope(input.repoScope);
       if (
@@ -571,6 +602,9 @@ export class PoolInvitesService {
         tenantId: this.tenantId,
         repoScope,
         allowedRoles: input.allowedRoles,
+        ...(input.allowedCapabilities !== undefined
+          ? { allowedCapabilities: input.allowedCapabilities }
+          : {}),
         maxSlotsCeiling: Math.min(input.maxSlotsCeiling ?? 1, scope.maxConcurrent),
         maxUses: input.maxUses ?? 1,
         usedCount: 0,
@@ -662,9 +696,26 @@ export class PoolInvitesService {
         repositoryId,
         isolation: 'isolated' as const,
       }));
-      const capabilities = invite.allowedRoles.flatMap(
+      const roleCapabilities = invite.allowedRoles.flatMap(
         (role) => sharedRoles[role].capabilities ?? [],
       );
+      if (input.capabilities?.includes('qa') && !invite.allowedRoles.includes('qa')) {
+        throw new PostboxError('FORBIDDEN', 'qa capability is not permitted by invite');
+      }
+      if (input.capabilities !== undefined && invite.allowedCapabilities !== undefined) {
+        for (const tag of input.capabilities) {
+          if (tag === 'qa') continue;
+          if (!invite.allowedCapabilities.includes(tag)) {
+            throw new PostboxError(
+              'FORBIDDEN',
+              `requested capability "${tag}" is not permitted by invite`,
+            );
+          }
+        }
+      }
+      const extraCapabilities =
+        input.capabilities !== undefined ? input.capabilities : (invite.allowedCapabilities ?? []);
+      const capabilities = [...new Set([...roleCapabilities, ...extraCapabilities])];
       const grant: SharedGrantRecord = {
         tenantId: this.tenantId,
         scopeId: scope.scopeId,
@@ -738,6 +789,7 @@ export class PoolInvitesService {
         baseBranch: this.options.publicationBaseBranch,
       };
       const quotaStates: QuotaWindowState[] = [];
+      const customCapabilities = capabilities.filter((c) => c !== 'qa');
       const contributor: ContributorPoolNodeView = {
         nodeId: poolId,
         userId,
@@ -745,6 +797,7 @@ export class PoolInvitesService {
         hostLabel: input.hostLabel,
         providers: input.providers,
         roles: invite.allowedRoles,
+        ...(customCapabilities.length > 0 ? { capabilities } : {}),
         maxSlots,
         busySlots: 0,
         ramAvailableMb: input.ramAvailableMb,

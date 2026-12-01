@@ -51,6 +51,7 @@ import type {
   ReviewRecoveryInput,
 } from '../contracts/crew';
 import { withCrewRun } from '../obs/logger';
+import { existsSync } from 'node:fs';
 import type {
   Actor,
   Caller,
@@ -62,6 +63,7 @@ import type {
   CrewRole,
   CrewRun,
   CrewRunConfig,
+  ProjectHostSource,
   Task,
   Review,
 } from '../domain/types';
@@ -79,7 +81,13 @@ import {
 } from './project-config';
 import type { PresenceService } from './presence';
 import type { RoleDefinition } from '../domain/types';
-import { SpawnFailure, type Spawner, type SpawnResult, type SpawnRequest } from './spawner';
+import {
+  safeHost,
+  SpawnFailure,
+  type Spawner,
+  type SpawnResult,
+  type SpawnRequest,
+} from './spawner';
 import { type ProjectResolver, BbCliProjectResolver } from './project-resolver';
 import type { Waker } from './waker';
 import type { BusService } from './bus';
@@ -160,6 +168,7 @@ export interface StartCrewInput {
     baseBranch?: string;
     isolation?: 'shared' | 'worktree';
     bbProject?: string;
+    defaultHost?: string;
   };
   config?: Partial<CrewRunConfig>;
 }
@@ -170,6 +179,8 @@ export interface PlanTaskInput {
   dependsOn?: string[];
   /** The role key to tag this task for (FR-005); omit for the default worker. */
   role?: string;
+  /** Optional BB host id or machine name registered on the BB project. */
+  host?: string;
 }
 
 export interface CrewRunView extends RunDecisionContext {
@@ -188,6 +199,8 @@ export interface CrewRunView extends RunDecisionContext {
     role: string;
     state: string;
     bbThreadId: string | null;
+    host?: string | null;
+    environmentId?: string | null;
     currentActivity: string | null;
   }>;
   tasks: Array<
@@ -196,6 +209,10 @@ export interface CrewRunView extends RunDecisionContext {
         id: string;
         description: string;
         dependsOn: string[];
+        role?: string;
+        host?: string;
+        workerHost?: string;
+        workerEnvironmentId?: string;
         state: string;
         claimedBy: string | null;
         attempt: number;
@@ -216,6 +233,46 @@ const QUALITY_COMMAND_REVOKE = 'quality-command-revoke';
 
 function projectQualityTrustKey(repoPath: string): string {
   return `project-quality-command:${repoPath}`;
+}
+
+interface PlacementSpec {
+  role: string;
+  host?: string | undefined;
+  environmentId?: string | undefined;
+}
+
+function encodePlacementKey(
+  role: string,
+  host?: string | null,
+  environmentId?: string | null,
+): string {
+  if (!host && !environmentId) return role;
+  return JSON.stringify({
+    role,
+    ...(host ? { host } : {}),
+    ...(environmentId ? { environmentId } : {}),
+  });
+}
+
+function decodePlacementKey(placementKey: string): PlacementSpec {
+  if (!placementKey.startsWith('{')) return { role: placementKey };
+  try {
+    const parsed = JSON.parse(placementKey) as {
+      role?: string;
+      host?: string;
+      environmentId?: string;
+    };
+    if (typeof parsed.role === 'string') {
+      return {
+        role: parsed.role,
+        ...(parsed.host ? { host: parsed.host } : {}),
+        ...(parsed.environmentId ? { environmentId: parsed.environmentId } : {}),
+      };
+    }
+  } catch {
+    /* ignore */
+  }
+  return { role: placementKey };
 }
 
 const PENDING_CHANGE_WAKE =
@@ -269,12 +326,18 @@ export function crewRunView(
       role: m.role,
       state: m.state,
       bbThreadId: m.bbThreadId,
+      ...(m.host ? { host: m.host } : {}),
+      ...(m.environmentId ? { environmentId: m.environmentId } : {}),
       currentActivity: m.currentActivity,
     })),
     tasks: detail.tasks.map((t) => ({
       id: t.id,
       description: t.description,
       dependsOn: t.dependsOn,
+      ...(t.role ? { role: t.role } : {}),
+      ...(t.host ? { host: t.host } : {}),
+      ...(t.workerHost ? { workerHost: t.workerHost } : {}),
+      ...(t.workerEnvironmentId ? { workerEnvironmentId: t.workerEnvironmentId } : {}),
       state: t.state,
       claimedBy: t.claimedBy,
       attempt: t.attempt,
@@ -352,16 +415,22 @@ export class CrewService {
       capacity: (run, role) => this.inputCapacity(run, role),
     });
     this.nativeLaunches = new NativeLaunches(store, clock, spawner, this.input, {
-      capacity: (run, role, reserved) => this.inputCapacity(run, role, reserved),
-      slots: (run, role) =>
-        role === 'planner'
+      capacity: (run, placementKey, reserved) =>
+        this.inputCapacity(run, decodePlacementKey(placementKey).role, reserved),
+      slots: (run, placementKey) => {
+        const { role } = decodePlacementKey(placementKey);
+        return role === 'planner'
           ? 2
           : this.slotForRoleKey(run.tenantId, role, run) === 'worker'
             ? this.maxParallelWorkers(run)
-            : 1,
-      allows: (run, role, token) => this.launchAllowed(run, role, token),
-      tokenCurrent: (run, role, token) => this.launchTokenCurrent(run, role, token),
-      reserve: (run, role) => this.reserveMember(run, role),
+            : 1;
+      },
+      allows: (run, placementKey, token) => this.launchAllowed(run, placementKey, token),
+      tokenCurrent: (run, placementKey, token) => this.launchTokenCurrent(run, placementKey, token),
+      reserve: (run, placementKey) => {
+        const spec = decodePlacementKey(placementKey);
+        return this.reserveMember(run, spec.role, spec.host, spec.environmentId);
+      },
       request: (run, member, token) => this.nativeLaunchRequest(run, member, token),
       settled: (run, member) => {
         this.recordActivity(run, {
@@ -397,18 +466,27 @@ export class CrewService {
     );
   }
 
-  private tasksForInputRole(run: CrewRun, role: string): Task[] {
-    const reviewer = this.rolesForRun(run).find((entry) => entry.key === role)?.kind === 'reviewer';
-    return this.store
-      .listTasks(run.id)
-      .filter(
-        (task) =>
-          (reviewer
-            ? this.awaitingReview(task)
-            : task.state === 'ready' && (task.role ?? 'worker') === role) &&
-          !this.input.held(run, task) &&
-          !this.inputCoordination(run, task),
+  private tasksForInputRole(run: CrewRun, placementKey: string): Task[] {
+    const { role, host, environmentId } = decodePlacementKey(placementKey);
+    const roleDef = this.rolesForRun(run).find((entry) => entry.key === role);
+    const reviewer = roleDef?.kind === 'reviewer';
+    return this.store.listTasks(run.id).filter((task) => {
+      if (this.input.held(run, task) || this.inputCoordination(run, task)) return false;
+      if (reviewer) {
+        if (!this.awaitingReview(task)) return false;
+        const taskHost =
+          task.workerHost ?? task.host ?? roleDef?.host ?? run.workingContext.defaultHost;
+        if ((taskHost ?? undefined) !== (host ?? undefined)) return false;
+        if (environmentId && task.workerEnvironmentId !== environmentId) return false;
+        return true;
+      }
+      return (
+        task.state === 'ready' &&
+        (task.role ?? 'worker') === role &&
+        (task.host ?? undefined) === (host ?? undefined) &&
+        (environmentId ? task.workerEnvironmentId === environmentId : !task.workerEnvironmentId)
       );
+    });
   }
 
   private inputCapacity(run: CrewRun, role: string, reserved?: CrewMember) {
@@ -436,7 +514,8 @@ export class CrewService {
     );
   }
 
-  private launchTokenCurrent(run: CrewRun, role: string, token: string) {
+  private launchTokenCurrent(run: CrewRun, placementKey: string, token: string) {
+    const { role, host, environmentId } = decodePlacementKey(placementKey);
     if (terminalInputRun(run)) return false;
     if (token === FIRST_PLAN)
       return run.state === 'planning' && this.store.listTasks(run.id).length === 0;
@@ -458,11 +537,16 @@ export class CrewService {
         (task) =>
           taskAdmission(task.id, task.attempt) === token &&
           (task.role ?? 'worker') === role &&
+          (task.host ?? undefined) === (host ?? undefined) &&
+          (environmentId
+            ? task.workerEnvironmentId === environmentId
+            : !task.workerEnvironmentId) &&
           !['claimed', 'completed', 'needs_human', 'failed'].includes(task.state),
       );
   }
 
-  private launchAllowed(run: CrewRun, role: string, token: string) {
+  private launchAllowed(run: CrewRun, placementKey: string, token: string) {
+    const { role } = decodePlacementKey(placementKey);
     if (
       this.recoveryClosed ||
       !this.nativeRoleDefinition(run, role) ||
@@ -470,13 +554,13 @@ export class CrewService {
       run.state === 'paused' ||
       this.unknownRecoveryDispatch(run) ||
       this.writerUncertain(run) ||
-      !this.launchTokenCurrent(run, role, token)
+      !this.launchTokenCurrent(run, placementKey, token)
     )
       return false;
     if (token === FIRST_PLAN) return !this.input.held(run);
     if (token.startsWith('review:')) {
       const reviewWork = this.store.listTasks(run.id).filter((task) => this.awaitingReview(task));
-      return !reviewWork.length || this.tasksForInputRole(run, role).length > 0;
+      return !reviewWork.length || this.tasksForInputRole(run, placementKey).length > 0;
     }
     if (token.startsWith('cap:'))
       return (
@@ -488,7 +572,7 @@ export class CrewService {
     if (role === 'planner') return run.state === 'executing';
     return (
       run.state === 'executing' &&
-      this.tasksForInputRole(run, role).some(
+      this.tasksForInputRole(run, placementKey).some(
         (task) => taskAdmission(task.id, task.attempt) === token,
       )
     );
@@ -526,6 +610,8 @@ export class CrewService {
       'If continuation is vetoed, end the turn. When permitted, continue the same phase and include the exact inputContinuationId on plan, outcome, or review.',
       'Inspect committed state on an uncertain output response. A reply or acknowledgement alone never grants execution or review authority.',
     ].join(' ');
+    const targetHost = member.host ?? role.host ?? run.workingContext.defaultHost;
+    const hostRepoPath = this.hostRepoPathFor(run, targetHost);
     return {
       crewRunId: run.id,
       tenantId: run.tenantId,
@@ -538,6 +624,10 @@ export class CrewService {
       model: model ?? role.model ?? undefined,
       reasoningLevel: role.reasoningLevel,
       provider: role.provider,
+      ...(targetHost ? { host: targetHost } : {}),
+      ...(member.environmentId ? { environmentId: member.environmentId } : {}),
+      ...(hostRepoPath ? { hostRepoPath } : {}),
+      ...(targetHost ? { allowRemoteRepoPath: true } : {}),
     };
   }
 
@@ -706,6 +796,8 @@ export class CrewService {
     role: CrewRole | 'architect',
     reason: string,
     memberId?: string,
+    targetHost?: string | null,
+    targetEnvironmentId?: string | null,
   ): void {
     if (this.recoveryClosed) return;
     const current = this.store.getCrewRun(run.tenantId, run.id);
@@ -720,6 +812,13 @@ export class CrewService {
       return;
     for (const member of this.store.listCrewMembers(run.id)) {
       if (this.recoveryClosed) return;
+      if (targetHost !== undefined && (member.host ?? null) !== (targetHost ?? null)) continue;
+      if (
+        targetEnvironmentId !== undefined &&
+        targetEnvironmentId !== null &&
+        member.environmentId !== targetEnvironmentId
+      )
+        continue;
       if (
         (memberId === undefined || member.id === memberId) &&
         (role === 'architect'
@@ -765,7 +864,7 @@ export class CrewService {
     this.assertStartAdmission();
     const origin = this.input.verify(caller, proof, 'owner', 'start');
     if (origin.threadId !== threadId) throw new InputError('FORBIDDEN');
-    const { repoPath, projectId } = await resolver.resolve(
+    const { repoPath, projectId, defaultHost } = await resolver.resolve(
       threadId,
       this.input.startSignal(caller, proof),
     );
@@ -777,7 +876,12 @@ export class CrewService {
       {
         brief: input.brief,
         supervision: input.supervision,
-        workingContext: { repoPath, bbProject: projectId, isolation: input.isolation },
+        workingContext: {
+          repoPath,
+          bbProject: projectId,
+          isolation: input.isolation,
+          ...(defaultHost ? { defaultHost } : {}),
+        },
         ...(input.workers ? { config: { workerConcurrency: input.workers } } : {}),
       },
       proof,
@@ -816,9 +920,18 @@ export class CrewService {
       startingOrigin?.projectId ??
       input.workingContext.bbProject ??
       (await this.projectResolver.resolve(repoPath));
+    const projectHosts = await this.projectResolver.resolveProjectHosts?.({
+      bbProject,
+      repoPath,
+    });
     // The client can disconnect while the resolver is outstanding. A
     // detached old handler must not touch its closed store when it returns.
     this.assertStartAdmission();
+    const rawDefaultHost = input.workingContext.defaultHost;
+    const defaultHost =
+      rawDefaultHost !== undefined && rawDefaultHost.trim() !== ''
+        ? this.resolveAllowedHost(rawDefaultHost, projectHosts, undefined, 'INVALID_BODY')
+        : undefined;
     // Feature 010 FR-001/FR-005: the per-project config lives in the repo, at
     // `<repo>/.postbox/crew.yaml`. Resolve the run's roles (global ← file, merged
     // by key, patch semantics) and worker cap from that file — the DB per-project
@@ -830,11 +943,33 @@ export class CrewService {
     let configWarning: string | null = null;
     let qualityCheck: CrewQualityCheckConfig | undefined;
     try {
-      const file = this.projectConfig.read(repoPath);
-      merged = mergeCrewConfig(globalRoles, file);
+      const file = existsSync(repoPath) || !defaultHost ? this.projectConfig.read(repoPath) : {};
+      const candidate = mergeCrewConfig(globalRoles, file);
+      merged = {
+        ...candidate,
+        roles: candidate.roles.map((r) =>
+          r.host
+            ? {
+                ...r,
+                host: this.resolveAllowedHost(r.host, projectHosts, r.key, 'INVALID_BODY'),
+              }
+            : r,
+        ),
+      };
       qualityCheck = file.qualityCheck;
     } catch (err) {
       configWarning = err instanceof Error ? err.message : String(err);
+      merged = {
+        roles: globalRoles.map((r) =>
+          r.host
+            ? {
+                ...r,
+                host: this.resolveAllowedHost(r.host, projectHosts, r.key, 'INVALID_BODY'),
+              }
+            : r,
+        ),
+        maxParallelWorkers: null,
+      };
     }
     if (qualityCheckOverride !== undefined)
       qualityCheck = validateCrewFileConfig({
@@ -868,6 +1003,8 @@ export class CrewService {
         ...(input.workingContext.baseBranch ? { baseBranch: input.workingContext.baseBranch } : {}),
         isolation: input.workingContext.isolation ?? 'shared',
         ...(bbProject ? { bbProject } : {}),
+        ...(defaultHost ? { defaultHost } : {}),
+        ...(projectHosts && projectHosts.length > 0 ? { projectHosts } : {}),
       },
       config: runConfig,
       state: 'planning',
@@ -1151,6 +1288,7 @@ export class CrewService {
       )
         throw new InputError('INVALID_BODY', 'task_identity_unsupported');
       this.validateTaskRoles(tasks, roleDefs);
+      const resolvedTaskHosts = this.resolvePlanTaskHosts(tasks, roleDefs, current);
       try {
         validatePlan(planTasks);
       } catch (error) {
@@ -1162,6 +1300,7 @@ export class CrewService {
       const now = this.clock.now().toISOString();
       for (const t of tasks) {
         const role = t.role === 'worker' ? undefined : t.role;
+        const taskHost = resolvedTaskHosts.get(t.id);
         const task: Task = {
           id: `${run.id}:${t.id}`,
           tenantId: run.tenantId,
@@ -1169,6 +1308,7 @@ export class CrewService {
           description: t.description,
           dependsOn: (t.dependsOn ?? []).map((d) => `${run.id}:${d}`),
           ...(role ? { role } : {}),
+          ...(taskHost ? { host: taskHost } : {}),
           state: (t.dependsOn ?? []).length === 0 ? 'ready' : 'blocked',
           claimedBy: null,
           attempt: 0,
@@ -1196,21 +1336,44 @@ export class CrewService {
     if (invalid) throw invalid.error;
     this.touch(caller);
 
-    // Reviewer-kind roles are spawned once each, as before — the global worker
-    // cap governs only the elastic worker fan-out (FR-005/FR-007). The built-in
-    // reviewer honors the run's per-role model override; custom roles use their
-    // own pinned model.
-    for (const def of roleDefs.filter((r) => r.kind === 'reviewer')) {
-      if (this.input.binding(run)?.native) {
-        await this.nativeLaunches.fill(run, def.key, [reviewAdmission(def.key)]).catch(() => {});
-        continue;
+    // Reviewer-kind roles are spawned eagerly on single-host runs (and shared
+    // host-scoped runs per target host). On multi-host worktree runs, reviewers
+    // are spawned on-demand by healRoster into the worker's exact worktree
+    // (`--host <workerHost> --environment <workerEnvironmentId>`).
+    const committedTasks = this.store.listTasks(run.id);
+    const hasHostScopedWork =
+      Boolean(run.workingContext.defaultHost) ||
+      committedTasks.some((t) => Boolean(t.host)) ||
+      roleDefs.some((r) => Boolean(r.host));
+    if (!(hasHostScopedWork && run.workingContext.isolation === 'worktree')) {
+      for (const def of roleDefs.filter((r) => r.kind === 'reviewer')) {
+        const targetHosts: Array<string | undefined> = hasHostScopedWork
+          ? def.host
+            ? [def.host]
+            : [...new Set(committedTasks.map((t) => t.host ?? run.workingContext.defaultHost))]
+          : [undefined];
+        for (const targetHost of targetHosts) {
+          const placementKey = encodePlacementKey(def.key, targetHost, undefined);
+          if (this.input.binding(run)?.native) {
+            await this.nativeLaunches
+              .fill(run, placementKey, [reviewAdmission(placementKey)])
+              .catch(() => {});
+            continue;
+          }
+          const override = def.key === 'reviewer' ? run.config.models.reviewer : undefined;
+          await this.spawnMember(
+            run,
+            def.key,
+            override,
+            undefined,
+            undefined,
+            false,
+            true,
+            undefined,
+            targetHost,
+          ).catch(() => undefined);
+        }
       }
-      const override = def.key === 'reviewer' ? run.config.models.reviewer : undefined;
-      // A reviewer that fails to spawn is recorded (member_dead + timeline) by
-      // spawnMember; swallow here so one failure doesn't abort the whole flow.
-      await this.spawnMember(run, def.key, override, undefined, undefined, false, true).catch(
-        () => undefined,
-      );
     }
     // Heal the roster (feature 011): spawn the initial worker fan-out now, and on
     // every later transition re-spawn any reviewer/worker that was idle-reaped.
@@ -1232,6 +1395,75 @@ export class CrewService {
   }
 
   /**
+   * Validate a BB host token and, when `projectHosts` is populated on the run,
+   * enforce that the host is registered on the BB project and canonicalize machine
+   * names (e.g. `Gennady’s MacBook Pro`) to their BB `hostId` (`host_ajja5ehcxs`).
+   */
+  private resolveAllowedHost(
+    rawHost: string,
+    projectHosts?: ProjectHostSource[],
+    subjectId?: string,
+    errorCode: 'INVALID_PLAN' | 'INVALID_BODY' = 'INVALID_PLAN',
+  ): string {
+    const cleaned = safeHost(rawHost, 'host');
+    if (!projectHosts || projectHosts.length === 0) return cleaned;
+    const lower = cleaned.toLowerCase();
+    const matched = projectHosts.find(
+      (h) =>
+        h.hostId === cleaned || (h.hostName !== undefined && h.hostName.toLowerCase() === lower),
+    );
+    if (!matched) {
+      const allowed = projectHosts
+        .map((h) => (h.hostName ? `${h.hostId} (${h.hostName})` : h.hostId))
+        .join(', ');
+      const prefix = subjectId ? `task/role ${subjectId}` : 'host';
+      throw new PostboxError(
+        errorCode,
+        `UNKNOWN_TASK_HOST: ${prefix} targets host "${cleaned}", which is not registered on this BB project. Registered hosts: ${allowed}`,
+      );
+    }
+    return matched.hostId;
+  }
+
+  private resolvePlanTaskHosts(
+    tasks: Array<{ id: string; role?: string | undefined; host?: string | undefined }>,
+    roles: RoleDefinition[],
+    run: CrewRun,
+  ): Map<string, string | undefined> {
+    const out = new Map<string, string | undefined>();
+    for (const task of tasks) {
+      const roleKey = task.role ?? 'worker';
+      const roleDef = roles.find((r) => r.key === roleKey);
+      const rawHost =
+        task.host !== undefined && task.host.trim() !== ''
+          ? task.host
+          : (roleDef?.host ?? run.workingContext.defaultHost);
+      out.set(
+        task.id,
+        rawHost !== undefined
+          ? this.resolveAllowedHost(rawHost, run.workingContext.projectHosts, task.id)
+          : undefined,
+      );
+    }
+    return out;
+  }
+
+  private hostRepoPathFor(run: CrewRun, host?: string | null): string | undefined {
+    if (!host) return undefined;
+    const lower = host.toLowerCase();
+    return run.workingContext.projectHosts?.find(
+      (h) => h.hostId === host || (h.hostName !== undefined && h.hostName.toLowerCase() === lower),
+    )?.repoPath;
+  }
+
+  private isRemoteOnlyHost(run: CrewRun, host?: string | null): boolean {
+    if (!host) return false;
+    const hostPath = this.hostRepoPathFor(run, host);
+    if (hostPath) return !existsSync(hostPath);
+    return !existsSync(run.workingContext.repoPath);
+  }
+
+  /**
    * Fill ready work with available role-matching workers. Busy members already
    * occupy a task; active/spawning members without a current claim provide ready
    * capacity. Each new slot is reserved atomically with fresh demand and cap
@@ -1242,23 +1474,44 @@ export class CrewService {
   private async scaleWorkers(run: CrewRun, guard: () => boolean = () => true): Promise<void> {
     if (this.recoveryClosed || !guard()) return;
     if (this.input.binding(run)?.native) {
-      for (const role of this.rolesForRun(run).filter((entry) => entry.kind === 'worker')) {
+      const workerRoles = new Set(
+        this.rolesForRun(run)
+          .filter((entry) => entry.kind === 'worker')
+          .map((entry) => entry.key),
+      );
+      const placements = new Set<string>(workerRoles);
+      for (const task of this.store.listTasks(run.id)) {
+        const roleKey = task.role ?? 'worker';
+        if (workerRoles.has(roleKey)) {
+          placements.add(encodePlacementKey(roleKey, task.host, task.workerEnvironmentId));
+        }
+      }
+      for (const { value } of this.nativeLaunches.rows(run)) {
+        if (workerRoles.has(decodePlacementKey(value.role).role)) placements.add(value.role);
+      }
+      for (const placementKey of placements) {
         if (this.recoveryClosed || !guard()) return;
-        const tokens = this.tasksForInputRole(run, role.key)
+        const tokens = this.tasksForInputRole(run, placementKey)
           .map((task) => taskAdmission(task.id, task.attempt))
           .sort();
-        await this.nativeLaunches.fill(run, role.key, tokens);
+        await this.nativeLaunches.fill(run, placementKey, tokens);
       }
       return;
     }
-    const readyByRole = new Map<string, number>();
+    const readyByPlacement = new Map<string, number>();
     for (const task of this.store.listTasks(run.id)) {
       if (task.state !== 'ready' || this.input.held(run, task) || this.inputCoordination(run, task))
         continue;
       const roleKey = task.role ?? 'worker';
-      readyByRole.set(roleKey, (readyByRole.get(roleKey) ?? 0) + 1);
+      const placementKey = encodePlacementKey(roleKey, task.host, task.workerEnvironmentId);
+      readyByPlacement.set(placementKey, (readyByPlacement.get(placementKey) ?? 0) + 1);
     }
-    for (const [roleKey, initialReady] of readyByRole) {
+    for (const [placementKey, initialReady] of readyByPlacement) {
+      const {
+        role: roleKey,
+        host: targetHost,
+        environmentId: targetEnv,
+      } = decodePlacementKey(placementKey);
       const attempts = Math.min(initialReady, this.maxParallelWorkers(run));
       for (let attempt = 0; attempt < attempts; attempt++) {
         if (this.recoveryClosed || !guard()) return;
@@ -1290,9 +1543,17 @@ export class CrewService {
                 !this.input.held(current, t) &&
                 !this.inputCoordination(current, t) &&
                 (t.role ?? 'worker') === roleKey &&
+                (t.host ?? undefined) === targetHost &&
+                (targetEnv ? t.workerEnvironmentId === targetEnv : !t.workerEnvironmentId) &&
                 (!pending || !pending.has(t.id)),
             ).length;
-            const available = live.filter((m) => m.role === roleKey && !busy.has(m.id)).length;
+            const available = live.filter(
+              (m) =>
+                m.role === roleKey &&
+                (m.host ?? undefined) === targetHost &&
+                (!targetEnv || m.environmentId === targetEnv) &&
+                !busy.has(m.id),
+            ).length;
             if (ready <= available) return;
             const definitions = this.rolesForRun(current);
             const workerCount = live.filter((m) => {
@@ -1314,8 +1575,15 @@ export class CrewService {
               throw new PostboxError('INVALID_BODY', 'ready task has no usable worker role');
             if (!this.hasMemberCapacity(current)) {
               if (this.config.embeddedAdmission) {
-                const key = `role:${roleKey}`;
-                const noPrevious = members.every((m) => m.role !== roleKey);
+                const key = `role:${placementKey}`;
+                const noPrevious = members.every(
+                  (m) =>
+                    !(
+                      m.role === roleKey &&
+                      (m.host ?? undefined) === targetHost &&
+                      (!targetEnv || m.environmentId === targetEnv)
+                    ),
+                );
                 if (
                   noPrevious &&
                   !this.capacityRecorded(current, 'covered', key) &&
@@ -1337,7 +1605,7 @@ export class CrewService {
             const captured = structuredClone({ ...definition, prompt });
             return {
               run: current,
-              member: this.reserveMember(current, roleKey),
+              member: this.reserveMember(current, roleKey, targetHost, targetEnv),
               definition: captured,
             };
           });
@@ -1356,6 +1624,8 @@ export class CrewService {
           false,
           false,
           admission.definition,
+          targetHost,
+          targetEnv,
         ).catch(() => undefined);
       }
     }
@@ -1373,34 +1643,59 @@ export class CrewService {
   private async healRoster(run: CrewRun, guard: () => boolean = () => true): Promise<void> {
     if (this.recoveryClosed || !guard()) return;
     if (run.config.mode === 'autonomous') {
-      const hasReviewWork = this.store
+      const reviewableTasks = this.store
         .listTasks(run.id)
-        .some(
+        .filter(
           (t) =>
             t.state === 'completed' &&
             !this.isShipped(t) &&
             !this.input.held(run, t) &&
             !this.inputCoordination(run, t),
         );
-      if (hasReviewWork) {
-        const members = this.store.listCrewMembers(run.id);
+      if (reviewableTasks.length > 0) {
         for (const def of this.rolesForRun(run).filter((r) => r.kind === 'reviewer')) {
           if (this.recoveryClosed || !guard()) return;
-          const live = members.some(
-            (m) => m.role === def.key && (m.state === 'spawning' || m.state === 'active'),
-          );
-          if (live) continue;
-          // Reviewers count against the global cap too (009 FR-007).
-          if (this.input.binding(run)?.native) {
-            if (!this.hasMemberCapacity(run)) break;
-            await this.nativeLaunches.fill(run, def.key, [reviewAdmission(def.key)]);
-            continue;
+          const targetPlacements = new Set<string>();
+          for (const t of reviewableTasks) {
+            const tHost = t.workerHost ?? t.host ?? def.host ?? run.workingContext.defaultHost;
+            const tEnv =
+              tHost && run.workingContext.isolation === 'worktree'
+                ? t.workerEnvironmentId
+                : undefined;
+            targetPlacements.add(encodePlacementKey(def.key, tHost, tEnv));
           }
-          if (!this.config.embeddedAdmission && !this.hasMemberCapacity(run)) break;
-          const override = def.key === 'reviewer' ? run.config.models.reviewer : undefined;
-          // A reviewer that fails to spawn is recorded (member_dead + timeline) by
-          // spawnMember; swallow here so one failure doesn't abort the whole flow.
-          await this.spawnMember(run, def.key, override).catch(() => undefined);
+          for (const placementKey of targetPlacements) {
+            if (this.recoveryClosed || !guard()) return;
+            const { host: tHost, environmentId: tEnv } = decodePlacementKey(placementKey);
+            const members = this.store.listCrewMembers(run.id);
+            const live = members.some(
+              (m) =>
+                m.role === def.key &&
+                (m.host ?? undefined) === tHost &&
+                (!tEnv || m.environmentId === tEnv) &&
+                (m.state === 'spawning' || m.state === 'active'),
+            );
+            if (live) continue;
+            if (this.input.binding(run)?.native) {
+              if (!this.hasMemberCapacity(run)) break;
+              await this.nativeLaunches.fill(run, placementKey, [reviewAdmission(placementKey)]);
+              continue;
+            }
+            if (!this.config.embeddedAdmission && !this.hasMemberCapacity(run)) break;
+            const override = def.key === 'reviewer' ? run.config.models.reviewer : undefined;
+            await this.spawnMember(
+              run,
+              def.key,
+              override,
+              undefined,
+              undefined,
+              false,
+              false,
+              undefined,
+              tHost,
+              tEnv,
+            ).catch(() => undefined);
+          }
         }
       }
     }
@@ -1879,7 +2174,9 @@ export class CrewService {
         throw new PostboxError('FORBIDDEN', 'affected task has an unresolved decision');
       if (affected.some((id) => !input.edges.some((edge) => edge.taskId === id)))
         throw new PostboxError('INVALID_PLAN', 'every affected task requires a prerequisite edge');
-      this.validateTaskRoles(input.tasks, this.rolesForRun(run));
+      const roleDefs = this.rolesForRun(run);
+      this.validateTaskRoles(input.tasks, roleDefs);
+      const resolvedTaskHosts = this.resolvePlanTaskHosts(input.tasks, roleDefs, run);
       const existing = this.store.listTasks(run.id);
       const touched = [
         ...input.tasks.flatMap((task) => [task.id, ...(task.dependsOn ?? [])]),
@@ -1901,6 +2198,7 @@ export class CrewService {
       });
       const now = this.clock.now().toISOString();
       for (const definition of input.tasks) {
+        const taskHost = resolvedTaskHosts.get(definition.id);
         this.store.insertTask({
           id: definition.id,
           tenantId: run.tenantId,
@@ -1908,6 +2206,7 @@ export class CrewService {
           description: definition.description,
           dependsOn: graph.find((t) => t.id === definition.id)!.dependsOn,
           ...(definition.role ? { role: definition.role } : {}),
+          ...(taskHost ? { host: taskHost } : {}),
           state: 'blocked',
           claimedBy: null,
           attempt: 0,
@@ -2838,6 +3137,8 @@ export class CrewService {
           .listTasks(run.id)
           .filter((item) => this.input.held(run, item) || this.inputCoordination(run, item))
           .map((item) => item.id),
+        member.host,
+        member.environmentId,
       );
       if (task)
         this.recordActivity(run, {
@@ -2963,14 +3264,18 @@ export class CrewService {
     member: CrewMember,
     resolver?: ThreadResolver,
   ): Promise<string | undefined> {
-    const repo = run.workingContext.repoPath;
-    if (run.workingContext.isolation === 'shared') return repo;
+    if (this.isRemoteOnlyHost(run, member.host)) return undefined;
+    const repo = this.hostRepoPathFor(run, member.host) ?? run.workingContext.repoPath;
+    if (run.workingContext.isolation === 'shared') {
+      return member.host && !existsSync(repo) ? undefined : repo;
+    }
     if (!resolver || !member.bbThreadId) return undefined;
     try {
-      const { repoPath, projectId } = await resolver.resolve(
+      const { repoPath, projectId, defaultHost } = await resolver.resolve(
         member.bbThreadId,
         AbortSignal.timeout(2000),
       );
+      if (defaultHost && !existsSync(repoPath)) return undefined;
       if (projectId && run.workingContext.bbProject && projectId !== run.workingContext.bbProject)
         return undefined;
       if (this.projectIdentity(repo) === this.projectIdentity(repoPath)) return repoPath;
@@ -3015,6 +3320,9 @@ export class CrewService {
               !this.recoveryClosed &&
               this.projectQualityTrusted(run.tenantId, run.workingContext.repoPath),
           });
+        if (this.isRemoteOnlyHost(run, member.host ?? task.workerHost ?? task.host)) {
+          return { ...scope, scannerStatus: 'ok', advisories: [], redFlags: [] };
+        }
         const summary = 'Could not verify the worker checkout for the quality scan.';
         const file = '.postbox/crew.yaml';
         return {
@@ -3126,9 +3434,12 @@ export class CrewService {
       if (this.recoveryClosed)
         throw new PostboxError('CONFLICT', 'crew outcome admission is closed');
     }
+    let completedHost: string | undefined;
+    let completedEnv: string | undefined;
     const run = this.store.withCrewTransaction(caller.tenantId, runId, null, () => {
       const {
         run: current,
+        member,
         task,
         inputRecord,
       } = this.requireOutcomeClaim(caller, runId, taskId, expectedAttempt, proof, continuationId);
@@ -3169,8 +3480,17 @@ export class CrewService {
           });
       }
       const technical = blocker?.kind === 'technical_dependency' && !this.coordinatorRetried(task);
+      const workerHost = member.host ?? task.workerHost ?? task.host;
+      const workerEnvironmentId = member.environmentId ?? task.workerEnvironmentId;
+      completedHost = workerHost;
+      completedEnv =
+        workerHost && current.workingContext.isolation === 'worktree'
+          ? workerEnvironmentId
+          : undefined;
       this.store.updateTask({
         ...task,
+        ...(workerHost ? { workerHost } : {}),
+        ...(workerEnvironmentId ? { workerEnvironmentId } : {}),
         state: outcome === 'completed' ? 'completed' : technical ? 'blocked' : 'needs_human',
         claimedBy: outcome === 'completed' ? task.claimedBy : null,
         updatedAt: now,
@@ -3263,6 +3583,9 @@ export class CrewService {
           current,
           'reviewer',
           'A task is completed and awaiting your review. Call crew_status, inspect the change, then crew_submit_review.',
+          undefined,
+          completedHost ?? null,
+          completedEnv ?? null,
         );
       }
     }
@@ -3303,6 +3626,26 @@ export class CrewService {
         task.claimedBy === caller.actorId
       )
         throw new PostboxError('FORBIDDEN', 'reviewer is not independent and live');
+      const roleDef = this.rolesForRun(run).find((r) => r.key === member.role);
+      const requiredHost =
+        task.workerHost ?? task.host ?? roleDef?.host ?? run.workingContext.defaultHost;
+      if ((member.host ?? undefined) !== (requiredHost ?? undefined)) {
+        throw new PostboxError(
+          'FORBIDDEN',
+          `reviewer host (${member.host ?? 'default'}) does not match task host (${requiredHost ?? 'default'})`,
+        );
+      }
+      if (
+        requiredHost &&
+        run.workingContext.isolation === 'worktree' &&
+        task.workerEnvironmentId &&
+        member.environmentId !== task.workerEnvironmentId
+      ) {
+        throw new PostboxError(
+          'FORBIDDEN',
+          `reviewer environment (${member.environmentId ?? 'none'}) does not match worker worktree (${task.workerEnvironmentId})`,
+        );
+      }
       const { view: stepback, legacyRetry } = this.stepbackContext(task);
       // Legacy retry callers can still submit an unstructured verdict.
       const evaluation =
@@ -4774,22 +5117,43 @@ export class CrewService {
    * it append cleanly after the planner prompt's `{roleRoster}` placeholder.
    */
   private buildRoleRoster(run: CrewRun): string {
-    // Only list CUSTOM worker/reviewer roles: with just the built-ins (the
-    // default), the roster is empty and the planner's brief stays byte-equal to
-    // pre-006 — the orchestration is fully dormant until a custom role is added.
+    // Only list CUSTOM worker/reviewer roles (plus multi-host BB project targets
+    // when >1 host is registered): with just the built-ins on a single-host run,
+    // the roster is empty and the planner's brief stays byte-equal to pre-006.
     const roles = this.rolesForRun(run).filter(
       (r) => (r.kind === 'worker' || r.kind === 'reviewer') && !(r.key in BUILTIN_ROLE_KEYS),
     );
-    if (roles.length === 0) return '';
-    const lines = roles
-      .map((r) => `- ${r.key} (${r.kind}) — tags: [${r.tags.join(', ')}] — ${r.description}`)
-      .join('\n');
-    return (
-      `\n\nAvailable roles you can assign tasks to (set crew_submit_plan task.role; omit for ` +
-      `the default worker). For each task, pick the best-fit role by your own judgment, ` +
-      `reasoning over each role's tags and description against what the task needs — there is ` +
-      `no automatic matching. Reviewer-kind roles review any completed task:\n${lines}`
-    );
+    const projectHosts = run.workingContext.projectHosts ?? [];
+    const hasMultiHost = projectHosts.length > 1;
+    if (roles.length === 0 && !hasMultiHost) return '';
+    const sections: string[] = [];
+    if (roles.length > 0) {
+      const lines = roles
+        .map(
+          (r) =>
+            `- ${r.key} (${r.kind})${r.host ? ` [host: ${r.host}]` : ''} — tags: [${r.tags.join(', ')}] — ${r.description}`,
+        )
+        .join('\n');
+      sections.push(
+        `Available roles you can assign tasks to (set crew_submit_plan task.role; omit for ` +
+          `the default worker). For each task, pick the best-fit role by your own judgment, ` +
+          `reasoning over each role's tags and description against what the task needs — there is ` +
+          `no automatic matching. Reviewer-kind roles review any completed task:\n${lines}`,
+      );
+    }
+    if (hasMultiHost) {
+      const hostLines = projectHosts
+        .map(
+          (h) =>
+            `- ${h.hostId}${h.hostName ? ` (${h.hostName})` : ''}${h.isDefault ? ' [default]' : ''}`,
+        )
+        .join('\n');
+      sections.push(
+        `Available BB hosts on this project (optional: set crew_submit_plan task.host to a host id ` +
+          `or machine name below to place a task on a specific machine; omit for the role/project default):\n${hostLines}`,
+      );
+    }
+    return `\n\n${sections.join('\n\n')}`;
   }
 
   private transitionRun(
@@ -4959,6 +5323,8 @@ export class CrewService {
     role: string,
     slot: CrewRole,
     deferredOnly = false,
+    targetHost?: string,
+    targetEnv?: string,
   ): boolean {
     if (
       this.recoveryClosed ||
@@ -4973,13 +5339,32 @@ export class CrewService {
     const available = (task: Task) =>
       !pending.has(task.id) &&
       (!deferredOnly || !this.supervision.hasUnsettledContinuation(run, task.id));
-    if (slot === 'reviewer')
-      return tasks.some((t) => t.state === 'completed' && !this.isShipped(t) && available(t));
+    if (slot === 'reviewer') {
+      const roleDef = this.rolesForRun(run).find((r) => r.key === role);
+      return tasks.some((t) => {
+        if (t.state !== 'completed' || this.isShipped(t) || !available(t)) return false;
+        const tHost = t.workerHost ?? t.host ?? roleDef?.host ?? run.workingContext.defaultHost;
+        if ((tHost ?? undefined) !== targetHost) return false;
+        if (targetEnv && t.workerEnvironmentId !== targetEnv) return false;
+        return true;
+      });
+    }
     const live = this.store
       .listCrewMembers(run.id)
-      .filter((m) => m.role === role && ['active', 'spawning'].includes(m.state)).length;
+      .filter(
+        (m) =>
+          m.role === role &&
+          (m.host ?? undefined) === targetHost &&
+          (!targetEnv || m.environmentId === targetEnv) &&
+          ['active', 'spawning'].includes(m.state),
+      ).length;
     const ready = tasks.filter(
-      (t) => t.state === 'ready' && (t.role ?? 'worker') === role && available(t),
+      (t) =>
+        t.state === 'ready' &&
+        (t.role ?? 'worker') === role &&
+        (t.host ?? undefined) === targetHost &&
+        (targetEnv ? t.workerEnvironmentId === targetEnv : !t.workerEnvironmentId) &&
+        available(t),
     ).length;
     return live < Math.min(ready, this.maxParallelWorkers(run));
   }
@@ -5059,11 +5444,23 @@ export class CrewService {
     return this.capacityPass;
   }
 
-  private reserveMember(run: CrewRun, role: string): CrewMember {
+  private reserveMember(
+    run: CrewRun,
+    role: string,
+    explicitHost?: string,
+    explicitEnvironmentId?: string,
+  ): CrewMember {
     if (this.config.embeddedAdmission && (this.recoveryClosed || !this.hasMemberCapacity(run)))
       throw new PostboxError('CONFLICT', 'No embedded member capacity is available');
     const now = this.clock.now().toISOString();
     const memberActorId = newId();
+    const roleDef = this.rolesForRun(run).find((r) => r.key === role);
+    const effectiveHost =
+      explicitHost ??
+      (roleDef?.kind === 'coordinator' || role === 'planner'
+        ? (roleDef?.host ?? run.workingContext.defaultHost)
+        : undefined);
+    const placementKey = encodePlacementKey(role, effectiveHost, explicitEnvironmentId);
     const actor: Actor = {
       id: memberActorId,
       tenantId: run.tenantId,
@@ -5078,6 +5475,8 @@ export class CrewService {
       crewRunId: run.id,
       role,
       bbThreadId: null,
+      ...(effectiveHost ? { host: effectiveHost } : {}),
+      ...(explicitEnvironmentId ? { environmentId: explicitEnvironmentId } : {}),
       state: 'spawning',
       lastHeartbeatAt: null,
       currentActivity: null,
@@ -5089,7 +5488,7 @@ export class CrewService {
         for (const request of this.pendingRequests(run.id))
           if (request.result.status === 'pending')
             this.recordCapacity(run, 'covered', `request:${request.key}`);
-      } else this.recordCapacity(run, 'covered', `role:${role}`);
+      } else this.recordCapacity(run, 'covered', `role:${placementKey}`);
     }
     return member;
   }
@@ -5103,6 +5502,8 @@ export class CrewService {
     deferredOnly = false,
     eagerReviewer = false,
     definition?: RoleDefinition,
+    explicitHost?: string,
+    explicitEnvironmentId?: string,
   ): Promise<CrewMember> {
     if (this.recoveryClosed) throw new SpawnFailure('not_started', 'engine is shutting down');
     const currentRun = this.store.getCrewRun(run.tenantId, run.id);
@@ -5128,14 +5529,29 @@ export class CrewService {
       definition ??
       this.rolesForRun(run).find((r) => r.key === role) ??
       this.crewRoles.get(run.tenantId, role);
+    const targetHost =
+      explicitHost ??
+      reserved?.host ??
+      (roleDef.kind === 'coordinator' || role === 'planner'
+        ? (roleDef.host ?? run.workingContext.defaultHost)
+        : undefined);
+    const targetEnv = explicitEnvironmentId ?? reserved?.environmentId ?? undefined;
+    const placementKey = encodePlacementKey(role, targetHost, targetEnv);
     const member =
       reserved ??
       (!this.config.embeddedAdmission
-        ? this.reserveMember(run, role)
+        ? this.reserveMember(run, role, targetHost, targetEnv)
         : this.store.withCrewTransaction(run.tenantId, run.id, null, () => {
             const slot = roleDef.kind === 'coordinator' ? 'planner' : roleDef.kind;
-            const key = `role:${role}`;
-            const members = this.store.listCrewMembers(run.id).filter((m) => m.role === role);
+            const key = `role:${placementKey}`;
+            const members = this.store
+              .listCrewMembers(run.id)
+              .filter(
+                (m) =>
+                  m.role === role &&
+                  (m.host ?? undefined) === targetHost &&
+                  (!targetEnv || m.environmentId === targetEnv),
+              );
             const noPrevious = members.length === 0;
             if (
               slot === 'reviewer' &&
@@ -5153,7 +5569,14 @@ export class CrewService {
               return null;
             if (
               slot !== 'planner' &&
-              !this.embeddedRosterWork(currentRun, role, slot, deferredOnly) &&
+              !this.embeddedRosterWork(
+                currentRun,
+                role,
+                slot,
+                deferredOnly,
+                targetHost,
+                targetEnv,
+              ) &&
               !(
                 eagerReviewer &&
                 slot === 'reviewer' &&
@@ -5173,7 +5596,7 @@ export class CrewService {
                 this.recordCapacity(currentRun, 'deferred', key);
               return null;
             }
-            return this.reserveMember(currentRun, role);
+            return this.reserveMember(currentRun, role, targetHost, targetEnv);
           }));
     if (!member) throw new SpawnFailure('not_started', 'no eligible member placement');
     const memberActorId = member.id;
@@ -5182,6 +5605,9 @@ export class CrewService {
       this.store.withCrewTransaction(run.tenantId, run.id, null, () =>
         this.input.markIdentity(run, member),
       );
+    const effectiveSpawnHost = member.host ?? targetHost;
+    const effectiveSpawnEnv = member.environmentId ?? targetEnv;
+    const hostRepoPath = this.hostRepoPathFor(run, effectiveSpawnHost);
     try {
       result = await this.spawnRecoveryMember(run, member, {
         crewRunId: run.id,
@@ -5195,6 +5621,10 @@ export class CrewService {
         model: model ?? roleDef.model ?? undefined,
         reasoningLevel: roleDef.reasoningLevel,
         provider: roleDef.provider,
+        ...(effectiveSpawnHost ? { host: effectiveSpawnHost } : {}),
+        ...(effectiveSpawnEnv ? { environmentId: effectiveSpawnEnv } : {}),
+        ...(hostRepoPath ? { hostRepoPath } : {}),
+        ...(effectiveSpawnHost ? { allowRemoteRepoPath: true } : {}),
       });
     } catch (err) {
       if (this.recoveryClosed) throw err;
@@ -5232,11 +5662,19 @@ export class CrewService {
       const current = this.store.getCrewMember(run.tenantId, memberActorId);
       const currentRun = this.store.getCrewRun(run.tenantId, run.id);
       if (!current || !currentRun) throw new PostboxError('NOT_FOUND', 'spawned member not found');
-      const withThread = this.input.native
+      let withThread = this.input.native
         ? result.bbThreadId && this.input.settleIdentity(currentRun, current, result.bbThreadId)
         : { ...current, bbThreadId: result.bbThreadId };
       if (this.input.native && !result.bbThreadId) this.input.unresolved(currentRun, current);
       if (!withThread) return { ...current, state: 'dead' as const };
+      if (result.host || result.environmentId) {
+        withThread = {
+          ...withThread,
+          ...(result.host ? { host: result.host } : {}),
+          ...(result.environmentId ? { environmentId: result.environmentId } : {}),
+        };
+        if (this.input.native) this.store.updateCrewMember(withThread);
+      }
       if (!this.input.native) this.store.updateCrewMember(withThread);
       if (
         current.state !== 'finished' &&
