@@ -529,6 +529,7 @@ export class MissionControlService {
         waveIndex: waves.get(task.id) ?? 1,
         dependsOn: task.dependsOn,
         role: task.role ?? 'worker',
+        ...(task.workerHost || task.host ? { host: task.workerHost ?? task.host ?? null } : {}),
         attempt: task.attempt,
         maxAttempts: run.config.reviewIterationCap,
         ownerNeeded: Boolean(taskOwner),
@@ -551,6 +552,7 @@ export class MissionControlService {
                 provider: session
                   ? displayText(session.provider, 60)
                   : (roleFor(run, assignee.role)?.provider ?? 'bb'),
+                ...(assignee.host ? { host: assignee.host } : {}),
                 memberState: assignee.state,
                 pulse: lease
                   ? this.sharedPulse(lease, now)

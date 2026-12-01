@@ -161,6 +161,8 @@ export interface PoolInvite {
   codeHash: string;
   repoScope: string;
   allowedRoles: Array<'pm' | 'dev' | 'reviewer' | 'qa'>;
+  /** Optional host/platform capability ceiling (e.g. `macos`, `xcode`, `linux`); undefined allows any non-reserved capability tag. */
+  allowedCapabilities?: string[];
   maxSlotsCeiling: number;
   expiresAt: string;
   maxUses: number;
@@ -177,6 +179,7 @@ export interface ContributorPoolNodeView {
   hostLabel: string;
   providers: ProviderDriverId[];
   roles: string[];
+  capabilities?: string[];
   busySlots: number;
   maxSlots: number;
   ramAvailableMb: number | null;
@@ -248,6 +251,7 @@ export interface BoardTaskCardView {
   waveIndex: number;
   dependsOn: string[];
   role: string | null;
+  host?: string | null;
   attempt: number;
   maxAttempts: number;
   ownerNeeded: boolean;
@@ -256,6 +260,7 @@ export interface BoardTaskCardView {
     actorId: string;
     githubLogin: string | null;
     provider: string | null;
+    host?: string | null;
     memberState: CrewMemberState;
     pulse: SlotProgressPulse | null;
   } | null;

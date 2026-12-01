@@ -49,8 +49,8 @@ const factories = {
 };
 const providerIds = Object.keys(factories) as ProviderDriverId[];
 const USAGE = `Usage
-  postbox invite create --repo org/repo [--roles dev,reviewer,qa] [--max-slots N] [--coordinator URL]
-  postbox join URL --invite CODE [--yes] [--slots N]
+  postbox invite create --repo org/repo [--roles dev,reviewer,qa] [--capabilities tag1,tag2] [--max-slots N] [--coordinator URL]
+  postbox join URL --invite CODE [--yes] [--slots N] [--capabilities tag1,tag2]
   postbox up
   postbox status [--json]
   postbox pause
@@ -145,6 +145,7 @@ async function inviteCreate(context: Context, args: string[]) {
     options: {
       repo: { type: 'string' },
       roles: { type: 'string' },
+      capabilities: { type: 'string' },
       'max-slots': { type: 'string' },
       coordinator: { type: 'string' },
     },
@@ -154,9 +155,21 @@ async function inviteCreate(context: Context, args: string[]) {
       context.env.POSTBOX_COORDINATOR_URL ??
       (await config(context, true))?.coordinatorUrl,
   );
+  const allowedCapabilities =
+    values.capabilities !== undefined
+      ? [
+          ...new Set(
+            values.capabilities
+              .split(',')
+              .map((c) => c.trim())
+              .filter(Boolean),
+          ),
+        ]
+      : undefined;
   const request = {
     repoScope: values.repo,
     allowedRoles: (values.roles ?? 'dev,reviewer,qa').split(','),
+    ...(allowedCapabilities !== undefined ? { allowedCapabilities } : {}),
     maxSlotsCeiling: slots(values['max-slots'], 1),
   };
   if (!Value.Check(poolInviteContract.create.inputSchema, request))
@@ -191,10 +204,28 @@ async function joinPool(context: Context, args: string[], signal: AbortSignal) {
   const { values, positionals } = parseArgs({
     args: joinArgs,
     allowPositionals: true,
-    options: { invite: { type: 'string' }, yes: { type: 'boolean' }, slots: { type: 'string' } },
+    options: {
+      invite: { type: 'string' },
+      yes: { type: 'boolean' },
+      slots: { type: 'string' },
+      capabilities: { type: 'string' },
+    },
   });
   if (positionals.length !== 1 || !Value.Check(inviteCodeSchema, values.invite))
-    throw new Error('Usage: postbox join URL --invite CODE [--yes] [--slots N]');
+    throw new Error(
+      'Usage: postbox join URL --invite CODE [--yes] [--slots N] [--capabilities tag1,tag2]',
+    );
+  const requestedCapabilities =
+    values.capabilities !== undefined
+      ? [
+          ...new Set(
+            values.capabilities
+              .split(',')
+              .map((c) => c.trim())
+              .filter(Boolean),
+          ),
+        ]
+      : undefined;
   const coordinator = origin(positionals[0]);
   const [providers, ramAvailableMb, git] = await Promise.all([
     detectProviders(),
@@ -242,6 +273,7 @@ async function joinPool(context: Context, args: string[], signal: AbortSignal) {
       providers: providers.map(({ id }) => id),
       maxSlots,
       ramAvailableMb,
+      ...(requestedCapabilities !== undefined ? { capabilities: requestedCapabilities } : {}),
     },
     undefined,
     signal,

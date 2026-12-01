@@ -27,7 +27,7 @@ import {
 } from '../domain/types';
 import { getStackCharter } from './charter-presets';
 import { isQualityWorkspacePath, MAX_QUALITY_TIMEOUT_MS } from './quality-runner';
-import { canonicalizeRepoPath, parseRepoRoots, safeModel, safeToken } from './spawner';
+import { canonicalizeRepoPath, parseRepoRoots, safeHost, safeModel, safeToken } from './spawner';
 
 /** The namespaced dir and file the per-project crew config lives in. */
 const CONFIG_DIR = '.postbox';
@@ -97,6 +97,15 @@ function validateProvider(key: string, provider: unknown): string | undefined {
   return provider;
 }
 
+/** An empty/omitted host clears any global host pin; else a safe BB host id/name. */
+function validateRoleHost(key: string, host: unknown): string | undefined {
+  if (host === null || host === '') return undefined;
+  if (typeof host !== 'string') {
+    throw new PostboxError('INVALID_BODY', `role ${key}: host must be a string`);
+  }
+  return safeHost(host, 'host');
+}
+
 /** Each tag must be a safe token; duplicates are dropped, first-seen order kept. */
 function validateTags(key: string, tags: unknown): string[] {
   if (!Array.isArray(tags)) {
@@ -144,6 +153,9 @@ function validatePatch(key: string, value: unknown): RolePatch {
   }
   if (obj.provider !== undefined) {
     patch.provider = validateProvider(key, obj.provider);
+  }
+  if (obj.host !== undefined) {
+    patch.host = validateRoleHost(key, obj.host);
   }
   return patch;
 }
@@ -298,7 +310,7 @@ export function validateCrewFileConfig(parsed: unknown): CrewFileConfig {
 export function configForSerialization(input: CrewFileConfig): CrewFileConfig {
   const config = structuredClone(input);
   for (const patch of Object.values(config.roles ?? {})) {
-    for (const field of ['provider', 'reasoningLevel'] as const) {
+    for (const field of ['provider', 'reasoningLevel', 'host'] as const) {
       if (Object.hasOwn(patch, field) && patch[field] === undefined) patch[field] = '';
     }
   }
@@ -307,6 +319,7 @@ export function configForSerialization(input: CrewFileConfig): CrewFileConfig {
 
 /** Apply a patch over an existing global role; only set fields override. */
 function applyPatch(base: RoleDefinition, patch: RolePatch): RoleDefinition {
+  const nextHost = 'host' in patch ? patch.host : base.host;
   return {
     key: base.key,
     label: patch.label ?? base.label,
@@ -317,6 +330,7 @@ function applyPatch(base: RoleDefinition, patch: RolePatch): RoleDefinition {
     tags: patch.tags ?? base.tags,
     reasoningLevel: 'reasoningLevel' in patch ? patch.reasoningLevel : base.reasoningLevel,
     provider: 'provider' in patch ? patch.provider : base.provider,
+    ...(nextHost !== undefined ? { host: nextHost } : {}),
   };
 }
 
@@ -338,6 +352,7 @@ function roleFromPatch(key: string, patch: RolePatch): RoleDefinition {
     tags: patch.tags ?? [],
     reasoningLevel: patch.reasoningLevel,
     provider: patch.provider,
+    ...(patch.host !== undefined ? { host: patch.host } : {}),
   };
 }
 

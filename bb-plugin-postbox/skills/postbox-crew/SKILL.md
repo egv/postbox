@@ -73,6 +73,7 @@ A mapping with two optional top-level keys:
     `high`, `xhigh`, `max`); omit to use the model's default. Passed through to
     `bb thread spawn --reasoning-level`.
   - `tags: [..]` — capability tags used to route tasks to roles (feature 007).
+  - `host` — optional BB machine/host name or id (from `bb machine list`, must be a registered source on the BB project). Routes members of this role to that host via `bb thread spawn --host`. Planners can also set per-task `host` in `crew_submit_plan` / `crew_amend_graph`, and reviewers automatically share the worker's host and worktree environment.
 
 ### Example
 

@@ -293,6 +293,8 @@ export interface Store {
     roleKey: string,
     now: string,
     excluded?: string[],
+    memberHost?: string | null,
+    memberEnvironmentId?: string | null,
   ): Task | undefined;
 
   // Crew role definitions (feature 006; editable per-tenant role config).

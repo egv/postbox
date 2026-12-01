@@ -125,6 +125,7 @@ END;
 CREATE TABLE IF NOT EXISTS crew_member (
   id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, crew_run_id TEXT NOT NULL,
   role TEXT NOT NULL, bb_thread_id TEXT,
+  host TEXT, environment_id TEXT,
   state TEXT NOT NULL CHECK (state IN ('spawning','active','dead','finished')),
   last_heartbeat_at TEXT, current_activity TEXT, created_at TEXT NOT NULL
 );
@@ -132,6 +133,7 @@ CREATE TABLE IF NOT EXISTS task (
   id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, crew_run_id TEXT NOT NULL,
   description TEXT NOT NULL, depends_on TEXT NOT NULL DEFAULT '[]',
   role TEXT,
+  host TEXT, worker_host TEXT, worker_environment_id TEXT,
   state TEXT NOT NULL CHECK (state IN ('blocked','ready','claimed','in_progress','completed','failed','needs_human')),
   claimed_by TEXT, attempt INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
   worker_failure_proof TEXT
@@ -148,7 +150,7 @@ CREATE TABLE IF NOT EXISTS crew_role (
   tenant_id TEXT NOT NULL, project_path TEXT NOT NULL DEFAULT '', key TEXT NOT NULL, label TEXT NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN ('coordinator','worker','reviewer')),
   description TEXT NOT NULL, prompt TEXT NOT NULL, model TEXT,
-  tags TEXT NOT NULL DEFAULT '[]',
+  tags TEXT NOT NULL DEFAULT '[]', host TEXT,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   PRIMARY KEY (tenant_id, project_path, key)
@@ -174,7 +176,7 @@ CREATE TRIGGER IF NOT EXISTS task_revision_insert AFTER INSERT ON task BEGIN
   ON CONFLICT(tenant_id, run_id) DO UPDATE SET revision = revision + 1;
 END;
 CREATE TRIGGER IF NOT EXISTS task_revision_update
-AFTER UPDATE OF description, depends_on, role, state, claimed_by, attempt, updated_at ON task BEGIN
+AFTER UPDATE OF description, depends_on, role, host, worker_host, worker_environment_id, state, claimed_by, attempt, updated_at ON task BEGIN
   INSERT INTO crew_revision (tenant_id, run_id, revision) VALUES (NEW.tenant_id, NEW.crew_run_id, 1)
   ON CONFLICT(tenant_id, run_id) DO UPDATE SET revision = revision + 1;
 END;

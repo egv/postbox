@@ -165,12 +165,18 @@ export interface RunDetail {
     role: string;
     state: string;
     bbThreadId: string | null;
+    host?: string | null;
+    environmentId?: string | null;
     currentActivity: string | null;
   }>;
   tasks: Array<{
     id: string;
     description: string;
     dependsOn: string[];
+    role?: string;
+    host?: string;
+    workerHost?: string;
+    workerEnvironmentId?: string;
     state: string;
     claimedBy: string | null;
     attempt: number;
@@ -197,6 +203,7 @@ export type RoleKind = "coordinator" | "worker" | "reviewer";
 export interface RoleDef {
   provider?: string;
   reasoningLevel?: string;
+  host?: string;
   key: string;
   label: string;
   kind: RoleKind;
@@ -213,6 +220,7 @@ export interface RoleDef {
 export interface RolePatch {
   provider?: string;
   reasoningLevel?: string;
+  host?: string;
   label?: string;
   kind?: RoleKind;
   description?: string;
@@ -270,6 +278,7 @@ const roleUpsertInput = z.object({
   // unchanged to the engine, which validates/dedupes them. Defaults to [] so a
   // caller that omits tags still sends the array the engine requires.
   tags: z.array(z.string()).default([]),
+  host: z.union([z.string(), z.null()]).optional(),
 });
 
 // Feature 010 (FR-003): the per-project crew config written to the repo's
@@ -279,6 +288,7 @@ const roleUpsertInput = z.object({
 const rolePatchInput = z.strictObject({
   provider: z.string().optional(),
   reasoningLevel: z.string().optional(),
+  host: z.string().optional(),
   label: z.string().optional(),
   kind: z.enum(["coordinator", "worker", "reviewer"]).optional(),
   description: z.string().optional(),
@@ -545,12 +555,32 @@ export default async function plugin(bb: BbPluginApi) {
         bb.sdk.system.config(),
       ]);
       ctx.experimental_signal.throwIfAborted();
-      if (project.id !== bbProject || !system.primaryHostId) return null;
-      const sources = project.sources.filter((source) =>
-        source.projectId === bbProject && source.hostId === system.primaryHostId &&
-        source.type === 'local_path' && isAbsolute(source.path));
-      const source = sources.find(({ isDefault }) => isDefault) ?? sources[0];
-      return source ? { bbProject, repoPath: resolve(source.path), name: project.name } : null;
+      if (project.id !== bbProject) return null;
+      const localSources = project.sources.filter(
+        (source) =>
+          source.projectId === bbProject &&
+          source.type === 'local_path' &&
+          isAbsolute(source.path),
+      );
+      const primarySources = system.primaryHostId
+        ? localSources.filter((source) => source.hostId === system.primaryHostId)
+        : [];
+      const source =
+        primarySources.find(({ isDefault }) => isDefault) ??
+        primarySources[0] ??
+        localSources.find(({ isDefault }) => isDefault) ??
+        localSources[0];
+      if (!source) return null;
+      const defaultHost =
+        source.hostId && system.primaryHostId && source.hostId !== system.primaryHostId
+          ? source.hostId
+          : undefined;
+      return {
+        bbProject,
+        repoPath: resolve(source.path),
+        name: project.name,
+        ...(defaultHost ? { defaultHost } : {}),
+      };
     } catch {
       return null;
     }
@@ -710,7 +740,12 @@ export default async function plugin(bb: BbPluginApi) {
       if (!project || project.repoPath !== repoPath) return uiDenied('The repository does not match the active BB project source.');
       return startWithReceipt(conn, '/crew/runs', {
         brief,
-        workingContext: { repoPath, bbProject, isolation },
+        workingContext: {
+          repoPath,
+          bbProject,
+          isolation,
+          ...(project.defaultHost ? { defaultHost: project.defaultHost } : {}),
+        },
         ...(workerConcurrency === undefined ? {} : { config: { workerConcurrency } }),
       });
     },

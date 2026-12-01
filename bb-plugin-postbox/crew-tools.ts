@@ -275,6 +275,7 @@ export function registerCrewTools(
               description: { type: "string" },
               dependsOn: { type: "array", items: { type: "string" } },
               role: { type: "string" },
+              host: { type: "string", description: "Optional BB host ID or machine name registered on this project." },
             },
             required: ["id", "description"],
           },
@@ -389,7 +390,7 @@ export function registerCrewTools(
   bb.agents.registerTool({
     name: "crew_amend_graph",
     description: "PLANNER: apply an additive, revision-checked graph amendment.",
-    parameters: { type: "object", properties: { key: { type: "string" }, requestId: { type: "string" }, expectedRevision: { type: "integer" }, assessment, tasks: { type: "array", items: { type: "object", properties: { id: { type: "string" }, description: { type: "string" }, dependsOn: stringArray, role: { type: "string" } }, required: ["id", "description"], additionalProperties: false } }, edges: { type: "array", items: { type: "object", properties: { taskId: { type: "string" }, dependsOn: { type: "string" } }, required: ["taskId", "dependsOn"], additionalProperties: false } } }, required: ["key", "requestId", "expectedRevision", "assessment", "tasks", "edges"], additionalProperties: false },
+    parameters: { type: "object", properties: { key: { type: "string" }, requestId: { type: "string" }, expectedRevision: { type: "integer" }, assessment, tasks: { type: "array", items: { type: "object", properties: { id: { type: "string" }, description: { type: "string" }, dependsOn: stringArray, role: { type: "string" }, host: { type: "string" } }, required: ["id", "description"], additionalProperties: false } }, edges: { type: "array", items: { type: "object", properties: { taskId: { type: "string" }, dependsOn: { type: "string" } }, required: ["taskId", "dependsOn"], additionalProperties: false } } }, required: ["key", "requestId", "expectedRevision", "assessment", "tasks", "edges"], additionalProperties: false },
     execute: (params: unknown, ctx: { threadId: string }) => withMember(ctx, async (m) => {
       const r = await m.call(`/crew/runs/${encodeURIComponent(m.crewRunId)}/amendments`, { method: "POST", body: params, actorId: m.id });
       return r.status >= 400 ? err(ok(r.data)) : ok(r.data);

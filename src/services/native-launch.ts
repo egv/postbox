@@ -367,7 +367,20 @@ export class NativeLaunches {
           failedAt: this.clock.now().getTime(),
         });
       } else if (threadId && isInputId(threadId)) {
-        const settled = this.input.settleIdentity(current, member, threadId);
+        let settled = this.input.settleIdentity(current, member, threadId);
+        if (result?.host || result?.environmentId) {
+          const patch = {
+            ...(result.host ? { host: result.host } : {}),
+            ...(result.environmentId ? { environmentId: result.environmentId } : {}),
+          };
+          if (settled) {
+            settled = { ...settled, ...patch };
+            this.store.updateCrewMember(settled);
+          } else {
+            const base = this.store.getCrewMember(run.tenantId, member.id) ?? member;
+            this.store.updateCrewMember({ ...base, ...patch });
+          }
+        }
         const observed = this.store.input(
           'identity',
           current.tenantId,
