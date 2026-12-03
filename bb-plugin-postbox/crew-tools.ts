@@ -15,7 +15,9 @@ import {
   inputContract,
   inputOperations,
   httpStatusForCode,
+  isPostboxCrewThreadMarker,
 } from './vendor/plugin-contracts.mjs';
+import { reconcileEmbeddedHostLineage } from './lib/host-lineage';
 import { isCrewStartReceipt, START_RESPONSE_UNCERTAIN } from "./lib/crew-start-receipt";
 
 import type { InputAudience, NativeOperation } from "../src/domain/crew-input";
@@ -63,6 +65,8 @@ export function registerCrewTools(
     baseUrl: string; token: string; onMutation?: () => void;
     registerNativeInput?: EmbeddedEngine["registerNativeInput"];
     resolveConventionalOutput?: EmbeddedEngine["resolveConventionalOutput"];
+    needsHostLineageReconciliation?: EmbeddedEngine["needsHostLineageReconciliation"];
+    reconcileHostLineage?: (signal?: AbortSignal) => Promise<void>;
     /** Old registration seam for v1 fixture and standalone capability only. */
     issueSupervisorProof?: (context: PluginAgentToolContext) => string;
   },
@@ -71,19 +75,31 @@ export function registerCrewTools(
     baseUrl: string; token: string; onMutation?: () => void;
     registerNativeInput?: EmbeddedEngine['registerNativeInput'];
     resolveConventionalOutput?: EmbeddedEngine['resolveConventionalOutput'];
+    needsHostLineageReconciliation?: EmbeddedEngine['needsHostLineageReconciliation'];
+    reconcileHostLineage?: (signal?: AbortSignal) => Promise<void>;
     issueSupervisorProof?: EmbeddedEngine['issueSupervisorProof'];
     guard?: EngineConnection;
   };
   function connection(signal?: AbortSignal): Connection | undefined {
     if (typeof source !== 'function') return source;
     const guard = source(signal);
+    const embedded = guard?.embedded;
     return guard && {
       baseUrl: guard.baseUrl,
       token: guard.token,
       guard,
-      registerNativeInput: guard.embedded?.registerNativeInput,
-      resolveConventionalOutput: guard.embedded?.resolveConventionalOutput,
-      issueSupervisorProof: guard.embedded?.issueSupervisorProof,
+      registerNativeInput: embedded?.registerNativeInput,
+      resolveConventionalOutput: embedded?.resolveConventionalOutput,
+      needsHostLineageReconciliation: embedded?.needsHostLineageReconciliation,
+      reconcileHostLineage: embedded?.reconcileHostThreads
+        ? (callSignal) =>
+            reconcileEmbeddedHostLineage(
+              bb.sdk,
+              embedded,
+              callSignal ? AbortSignal.any([guard.signal, callSignal]) : guard.signal,
+            )
+        : undefined,
+      issueSupervisorProof: embedded?.issueSupervisorProof,
     };
   }
   const missing = () => err(JSON.stringify({ code: 'ENGINE_NOT_READY', message: ENGINE_NOT_READY }));
@@ -157,15 +173,25 @@ export function registerCrewTools(
   const privateDenied = (cfg: Connection) => err(JSON.stringify({
     code: "FORBIDDEN", message: cfg.token ? "A shared bearer credential cannot authorize native input." : "Current native authority is required",
   }));
-  async function attestContext(ctx: PluginAgentToolContext) {
+  async function attestContext(ctx: PluginAgentToolContext, audience?: InputAudience) {
     ctx.signal.throwIfAborted();
     const thread = await bb.sdk.threads.get({ threadId: ctx.threadId, signal: ctx.signal });
     ctx.signal.throwIfAborted();
     if (!ctx.projectId || thread.id !== ctx.threadId || thread.projectId !== ctx.projectId ||
-      thread.archivedAt !== null || thread.deletedAt !== null) throw new Error("Native thread is unavailable");
+      thread.archivedAt !== null || thread.deletedAt !== null ||
+      (audience === "owner" && isPostboxCrewThreadMarker(thread))) throw new Error("Native thread is unavailable");
   }
-  async function attest(register: RegisterNativeInput, ctx: PluginAgentToolContext, audience: InputAudience, operation: NativeOperation) {
-    await attestContext(ctx);
+  async function attest(cfg: Connection, register: RegisterNativeInput, ctx: PluginAgentToolContext, audience: InputAudience, operation: NativeOperation) {
+    if (
+      audience === "owner" &&
+      operation !== "query" &&
+      operation !== "supervision-query" &&
+      cfg.reconcileHostLineage &&
+      cfg.needsHostLineageReconciliation?.()
+    ) {
+      await cfg.reconcileHostLineage(ctx.signal);
+    }
+    await attestContext(ctx, audience);
     return register(ctx, audience, operation);
   }
 
@@ -178,7 +204,7 @@ export function registerCrewTools(
     const native = nativeOf(cfg);
     if (!native) return privateDenied(cfg);
     let registered: NativeRegistration;
-    try { registered = await attest(native, ctx, audience, operation); }
+    try { registered = await attest(cfg, native, ctx, audience, operation); }
     catch { return engineIsCurrent(cfg.guard) ? privateDenied(cfg) : missing(); }
     try {
       const result = await fn(cfg, registered);
@@ -636,7 +662,7 @@ export function registerCrewTools(
       let registered: NativeRegistration | undefined;
       if (native) {
         try {
-          registered = await attest(native, ctx, "owner", "start");
+          registered = await attest(cfg, native, ctx, "owner", "start");
           actorId = registered.actorId;
           proof = registered.proof;
         } catch { return engineIsCurrent(cfg.guard) ? privateDenied(cfg) : missing(); }

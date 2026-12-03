@@ -16,6 +16,10 @@ export interface EmbeddedEngine {
   issueSupervisorProof?: (context: { threadId: string; projectId: string; signal: AbortSignal }) => string;
   resolveConventionalOutput?: import('../../src/services/input-authority').ResolveConventionalOutput;
   registerNativeInput?: import('../../src/services/input-authority').RegisterNativeInput;
+  needsHostLineageReconciliation?: () => boolean;
+  reconcileHostThreads?: (
+    threads: ReadonlyArray<import('../../src/services/input-authority').HostThreadSnapshot>,
+  ) => void;
   activate(memberLimit: number): void;
   getGlobalMemberLimit(): number;
   setGlobalMemberLimit(value: number): Promise<void>;

@@ -8,6 +8,7 @@ import type { ConsultationConfig } from '../specs/031-advisor-council/schemas';
 import { createRequire } from 'node:module';
 import { registerConsultationTools, runConsultationCli } from './consultation-tools';
 import { createEngineService, engineIsCurrent, ENGINE_NOT_READY, readUntilAbort, type EngineSettings } from './lib/engine-service';
+import { reconcileEmbeddedHostLineage } from './lib/host-lineage';
 import { consultationSdkReads } from './consultation-sdk-reads';
 import { identityInput, identityOutput, identityResult } from './lib/runtime-identity';
 import { decisionUsage, workerDecisionRequest } from './lib/worker-decision';
@@ -84,7 +85,7 @@ async function bootEmbeddedEngine(bb: BbPluginApi, settings: EngineSettings, sig
   const sqliteRoot = dirname(manifestPath);
   const Database: typeof import('better-sqlite3') = requireFromPlugin(join(sqliteRoot, 'lib/index.js'));
   const nativeBinding = join(sqliteRoot, 'build/Release/better_sqlite3.node');
-  return startEmbeddedEngine(dbPath, async (threadId, text) => {
+  const engine = await startEmbeddedEngine(dbPath, async (threadId, text) => {
     signal.throwIfAborted();
     await bb.sdk.threads.send({ threadId, mode: "auto", input: [{ type: "text", text, mentions: [] }] });
   }, host && process.env.POSTBOX_SPAWNER !== "none" ? createOrdinaryConsultationRuntime(bb, host, signal) : undefined,
@@ -96,6 +97,18 @@ async function bootEmbeddedEngine(bb: BbPluginApi, settings: EngineSettings, sig
       protectedRoots: [dirname(bb.storage.database().name)],
     },
   });
+  if (engine.needsHostLineageReconciliation?.()) {
+    try {
+      await reconcileEmbeddedHostLineage(bb.sdk, engine, signal);
+    } catch (error) {
+      if (signal.aborted) {
+        await engine.dispose();
+        throw error;
+      }
+      bb.log.warn(`postbox deferred host lineage reconciliation: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  return engine;
 }
 
 /** Result envelope: the raw engine payload, or a typed connection error. */

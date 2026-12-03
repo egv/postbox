@@ -5,7 +5,7 @@ import type { EmbeddedEngine } from '../vendor/engine.mjs';
 
 // Release artifact input. Independently paired with the engine ID and the
 // artifact hash; never read from a replaceable runtime manifest.
-const SERVER_BUILD_ID = 'postbox-server-0.2.0-r11-c46-b4e19a72';
+const SERVER_BUILD_ID = 'postbox-server-0.2.0-r12-c47-d2f84b10';
 export const identityInput = z.strictObject({ nonce: z.string().regex(/^[A-Za-z0-9_-]{16,64}$/) });
 const buildId = z.string().regex(/^[A-Za-z0-9._-]{1,96}$/);
 const snapshotSchema = z.strictObject({

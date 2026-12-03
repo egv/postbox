@@ -17,6 +17,7 @@ import type { onRequestHookHandler } from 'fastify';
 import { SqliteStore, type OpenSqliteDatabase } from './store/sqlite/sqlite-store';
 import {
   createInputAuthority,
+  type HostThreadSnapshot,
   type RegisterNativeInput,
   type ResolveConventionalOutput,
 } from './services/input-authority';
@@ -34,6 +35,8 @@ export interface EmbeddedEngine {
   onActivity: (listener: () => void) => () => void;
   registerNativeInput?: RegisterNativeInput;
   resolveConventionalOutput?: ResolveConventionalOutput;
+  needsHostLineageReconciliation?: () => boolean;
+  reconcileHostThreads?: (threads: ReadonlyArray<HostThreadSnapshot>) => void;
   activate(memberLimit: number): void;
   getGlobalMemberLimit(): number;
   setGlobalMemberLimit(value: number): Promise<void>;
@@ -183,7 +186,7 @@ export async function startEmbeddedEngine(
     return {
       baseUrl: addr.replace(/\/+$/, ''),
       identity: dataPath
-        ? Object.freeze({ engineBuildId: 'postbox-engine-0.2.0-r11-c46-8f6d4fdc', dataPath })
+        ? Object.freeze({ engineBuildId: 'postbox-engine-0.2.0-r12-c47-7a3e91c4', dataPath })
         : undefined,
       dispose,
       activate,
@@ -206,6 +209,8 @@ export async function startEmbeddedEngine(
       onActivity: (listener) => services.crew.onActivity(listener),
       registerNativeInput: authority?.register,
       resolveConventionalOutput: authority ? services.crew.conventionalNativeOutput : undefined,
+      needsHostLineageReconciliation: authority?.needsHostReconciliation,
+      reconcileHostThreads: authority?.reconcileHostThreads,
     };
   } catch (error) {
     await dispose();

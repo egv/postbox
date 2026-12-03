@@ -106,6 +106,10 @@ function compareText(a: string, b: string): number {
 /** In-memory Store for fast tests. Not durable. */
 export class MemoryStore implements Store {
   readonly attributableCrewIdentity = true;
+
+  blessCrewIdentityLineage(): void {
+    assertCrewMutationAllowed();
+  }
   private inputRows = new Map<string, InputRecord<InputKind>>();
   private inputSequence = 0;
   private generatedStorageRegistry: GeneratedStorageRegistry | undefined;

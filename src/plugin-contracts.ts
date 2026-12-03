@@ -11,3 +11,4 @@ export { supervisionOperations } from '../specs/029-owned-followthrough/schemas'
 export { validInputHttp, validInputReceipt } from './contracts/crew-input';
 export { inputContract, inputOperations } from './contracts/crew-input-schemas';
 export { httpStatusForCode } from './domain/errors';
+export { isPostboxCrewThreadMarker } from './services/input-authority';
