@@ -377,7 +377,13 @@ export type OpenSqliteDatabase = (path: string) => DB;
 
 export class SqliteStore implements Store {
   private db: DB;
-  readonly attributableCrewIdentity: boolean;
+  attributableCrewIdentity: boolean;
+
+  blessCrewIdentityLineage(): void {
+    assertCrewMutationAllowed();
+    this.db.exec('INSERT OR IGNORE INTO crew_input_lineage VALUES (1)');
+    this.attributableCrewIdentity = true;
+  }
 
   saveInput<K extends InputKind>(record: InputWrite<K>): void {
     assertCrewMutationAllowed();

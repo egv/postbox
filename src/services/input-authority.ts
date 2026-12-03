@@ -30,6 +30,29 @@ export type ResolveConventionalOutput = (
 ) => { actorId: string; runId: string } | undefined;
 export type InputPrincipal = SupervisorOrigin & { audience: InputAudience; restricted: boolean };
 
+export type HostThreadSnapshot = {
+  id: string;
+  title?: string | null;
+  titleFallback?: string | null;
+  crewManaged?: boolean;
+};
+
+/**
+ * Identify BB threads spawned for Postbox crew members across initial spawn
+ * titles, built-in role prompt fallbacks, and organizer-managed metadata.
+ */
+export function isPostboxCrewThreadMarker(thread: {
+  title?: string | null;
+  titleFallback?: string | null;
+  crewManaged?: boolean;
+}): boolean {
+  if (thread.crewManaged) return true;
+  const title = (thread.title ?? '').trim();
+  if (/^postbox\s+[A-Za-z0-9_.:-]+\s+[A-Za-z0-9_.:-]+$/i.test(title)) return true;
+  const fallback = (thread.titleFallback ?? '').trimStart();
+  return /^You are part of (?:a )?Postbox crew\b/.test(fallback);
+}
+
 export interface NativeInputBridge extends SupervisorBridge {
   nativeInput: true;
   authorize(
@@ -165,6 +188,85 @@ export function createInputAuthority(
       throw deny();
   }
 
+  function needsHostReconciliation(): boolean {
+    if (closed) return false;
+    if (!store.attributableCrewIdentity) return true;
+    return store
+      .listInput('identity', { tenantId: DEFAULT_TENANT, index: 'unresolved' })
+      .some(
+        (entry) =>
+          entry.value.state === 'ambiguous' &&
+          store.getCrewMember(DEFAULT_TENANT, entry.key)?.state !== 'spawning',
+      );
+  }
+
+  /**
+   * Reconcile an inherited database or settled ambiguous spawn against the
+   * complete host thread inventory. Active in-flight (`pending`) spawns are
+   * never cleared here so a live child spawn window remains fail-closed.
+   */
+  function reconcileHostThreads(threads: ReadonlyArray<HostThreadSnapshot>): void {
+    if (closed) return;
+    store.transaction(() => {
+      const tenantId = DEFAULT_TENANT;
+      const knownMemberThreads = new Set<string>();
+      for (const run of store.listCrewRuns(tenantId)) {
+        for (const member of store.listCrewMembers(run.id)) {
+          if (member.bbThreadId) knownMemberThreads.add(member.bbThreadId);
+        }
+      }
+      const quarantineUnmapped = (threadId: string, memberId?: string) => {
+        if (
+          !isInputId(threadId) ||
+          knownMemberThreads.has(threadId) ||
+          store.hasSupervisionThread(tenantId, threadId)
+        )
+          return;
+        const existing = store.input('thread', tenantId, '', threadId)?.value;
+        if (existing?.owner) return;
+        store.saveInput({
+          kind: 'thread',
+          tenantId,
+          runId: '',
+          key: threadId,
+          value: {
+            ...existing,
+            quarantined: true,
+            ...(memberId && !existing?.memberId ? { memberId } : {}),
+          },
+        });
+      };
+
+      for (const thread of threads) {
+        if (isPostboxCrewThreadMarker(thread)) {
+          quarantineUnmapped(thread.id);
+        }
+      }
+
+      for (const entry of store.listInput('identity', { tenantId, index: 'unresolved' })) {
+        if (entry.value.state !== 'ambiguous') continue;
+        if (store.getCrewMember(tenantId, entry.key)?.state === 'spawning') continue;
+        if (entry.value.threadId) {
+          quarantineUnmapped(entry.value.threadId, entry.key);
+        }
+        store.saveInput({
+          kind: 'identity',
+          tenantId: entry.tenantId,
+          runId: entry.runId,
+          key: entry.key,
+          value: {
+            ...entry.value,
+            state: entry.value.threadId ? 'quarantined' : 'no-child',
+          },
+        });
+      }
+
+      if (!pendingIdentity(store)) {
+        store.blessCrewIdentityLineage();
+      }
+    });
+  }
+
   const register: RegisterNativeInput = (context, audience, operation) => {
     const origin = identity(context, audience);
     allowOperation(audience, operation);
@@ -228,6 +330,8 @@ export function createInputAuthority(
   return {
     register,
     bridge,
+    needsHostReconciliation,
+    reconcileHostThreads,
     close() {
       closed = true;
       for (const registration of registrations.values()) registration.close();

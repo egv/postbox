@@ -50,7 +50,7 @@ jobs:
       - name: Typecheck engine & BB plugin
         run: |
           npm run typecheck
-          npx --prefix bb-plugin-postbox tsc --noEmit
+          ./bb-plugin-postbox/node_modules/.bin/tsc -p bb-plugin-postbox/tsconfig.json --noEmit
 
   test:
     runs-on: ubuntu-latest

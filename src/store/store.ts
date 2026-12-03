@@ -103,8 +103,10 @@ export interface Store {
     value: GeneratedStorageRegistry,
   ): GeneratedStorageRegistry;
 
-  /** True only for a database created under the native identity-marker protocol. */
+  /** True only for a database created or host-reconciled under the native identity-marker protocol. */
   readonly attributableCrewIdentity: boolean;
+  /** Persist verified host lineage cutover once all ambiguous historical spawns are reconciled. */
+  blessCrewIdentityLineage(): void;
   saveInput<K extends InputKind>(record: InputWrite<K>): void;
   input<K extends InputKind>(
     kind: K,
