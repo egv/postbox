@@ -1,8 +1,8 @@
-# Postbox & Crew Unified Roadmap & Backlog (`033`–`045`)
+# Postbox & Crew Unified Roadmap & Backlog (`033`–`050`)
 
-**Updated**: 2026-11-27  
-**Baseline**: `origin/main` (`032-advisor-rollout`, commit `63c778e`, including `026-github-crosshost-crews`)  
-**North Star**: Two-part agent-agnostic team engineering workflow — humans create & clarify tasks asynchronously via GitHub Issues (assisted by portable skills); a multi-contributor, multi-provider (`claude-code`, `codex`, `bb`) Crew executes `PM/Intake -> Dev -> Code Review -> QA -> PR Delivery` with full real-time Mission Control observability.
+**Updated**: 2026-12-07  
+**Baseline**: `origin/main` (`21808e9`, including `033`–`046` & host-lineage reconciliation)  
+**North Star**: Two-part agent-agnostic team engineering workflow — humans create & clarify tasks asynchronously via GitHub Issues (assisted by portable skills); a multi-contributor, multi-provider (`claude-code`, `codex`, `bb`) Crew executes `PM/Intake -> Dev -> Code Review -> QA -> PR Delivery` with full real-time Mission Control observability, deterministic `doctor`/`drain` operations, three-layer secret defense, and resilient quota failover.
 
 ---
 
@@ -33,22 +33,22 @@
 
 ---
 
-## 2. Phased Roadmap & Parallel Crew Topology
+## 2. Phased Roadmap & Parallel Crew Topology (Waves 1–3, Shipped)
 
 ```mermaid
 flowchart LR
   S0["Step 0: Thin Contract Spine\n(openapi.yaml + additive SQLite types)"]
-  subgraph W1["WAVE 1 — START NOW (3 Parallel Crews)"]
+  subgraph W1["WAVE 1 — SHIPPED (3 Parallel Crews)"]
     CA["Crew A: Mission Control UI & Now Pulse\n(043 + 041-P1 + 042 + 038-UI)"]
     CB["Crew B: Zero-Node Binary, join/up & Worktrees\n(044 + 033 + 035 + 040)"]
     CC["Crew C: Skills, Charter, Preflight & Red-Flags\n(045-Skills + 039 + 038-Core + 037-P1)"]
   end
-  subgraph W2["WAVE 2 — NEXT (2 Parallel Crews)"]
+  subgraph W2["WAVE 2 — SHIPPED (2 Parallel Crews)"]
     CD["Crew D: GitHub 2-Way Q&A + PM/Dev/Review/QA/PR\n(045-Engine + 036)"]
     CE["Crew E: P1/P2/P3 Verdicts & Architect Step-Back\n(034 + 037-Wire)"]
   end
-  subgraph W3["WAVE 3 — LATER (Optional Plug-Ins)"]
-    CF["External Coverage/CRAP Hooks (037-P2)\nManifest Boundary Guard & Map (041-P2/P3)\nCouncil Step-Back (031/032)"]
+  subgraph W3["WAVE 3 — SHIPPED"]
+    CF["Multi-Host Capability Placement (046)\nHost Lineage & Settled Identity Recovery"]
   end
 
   S0 --> CA
@@ -64,31 +64,31 @@ flowchart LR
   CE --> CF
 ```
 
-### Step 0 — Shared Contract & Schema Lock (1 fast lead pass before fanning out)
-Lock the additive types in `src/contracts/openapi.yaml`, MCP tool schemas, and `src/store/sqlite/schema.ts` (`now` pulse, `stage`, `ownerNeeded`, `findings[]`, `task_decision`, `paused_limit`, `/v1/shared/invites` + `/v1/shared/join`) so the 3 parallel Wave 1 crews never collide on shared schema files.
+---
 
-### Wave 1 — Start Now (3 Parallel Crews, Disjoint File Territories)
+## 3. Wave 4 (`047`–`050`): Operational Diagnostics, Secret Guard & Sandboxing, Native Step Telemetry & Quota Failover (`devctrl` Learnings)
 
-1. **Crew A — Mission Control Observability & Operator Console** (`043` + `041` P1 + `042` + `038` UI)
-   - **Owned Territory**: `bb-plugin-postbox/**`, `src/http/routes/crew.ts` (`/v1/crew/now`, `/v1/crew/stats`, `/mission-control`), read projections.
-   - **Delivers**: Non-vanishing run list, Stage/Wave Kanban + critical-path horizon, Live Contributor Pool with micro-status & `>=5m` silence alerts, 1-click approvals, auto-resume on retry, and shared Web Mission Control.
-2. **Crew B — Zero-Node `postbox` Binary, `join`/`up` & Worktree/Quota Runner** (`044` + `033` + `035` + `040`)
-   - **Owned Territory**: `src/cli/**`, `src/adapters/**`, `src/services/shared-access.ts`, binary build script.
-   - **Delivers**: Single-file native `postbox` binary (`curl .../join/<invite> | sh` + GitHub Device Flow), `claude-code` & `codex` CLI drivers, isolated `~/.postbox/worktrees/` + deterministic Git/commit/`Closes #N` guards (`033`), sticky-coder/fresh-reviewer sessions (`035`), and `paused_limit` + `MemAvailable` backpressure (`040`).
-3. **Crew C — Portable Skills, Charter Compiler, Preflight & Diff Red-Flags** (`045` Skills + `039` + `038` P1 + `037` P1)
-   - **Owned Territory**: `skills/{postbox-issue,postbox-inbox,postbox-pool}/SKILL.md`, `src/services/charter.ts`, `.postbox/charter/**`, `src/domain/preflight.ts`, `src/domain/red-flags.ts`.
-   - **Delivers**: Ready-to-use skills for Claude Code / Codex / BB (`postbox-issue`, `postbox-inbox`, `postbox-pool`), layered `.postbox/charter/` compiler with 32 KiB cap (`charterSha256`), zero-LLM spec preflight validator, and deterministic diff anti-tamper scanner.
+| Priority | Spec | Title | Core Capability |
+| :--- | :--- | :--- | :--- |
+| **P1 — Doctor & Drain** | [`047-doctor-drain-lifecycle`](047-doctor-drain-lifecycle/spec.md) | **Deterministic `postbox doctor`, Revision-Bound Repairs & Drain-Safe Lifecycle** | Zero-LLM `postbox doctor` (`sqlite` / `repo` / `host` / `pool` checks, exit codes `0`/`1`/`2`/`3`), revision-fenced `POST /v1/doctor/repair`, and `postbox drain` / `/v1/crew/drain` upgrade admission fencing. |
+| **P2 — Security & Sandbox** | [`048-secret-guard-runner-sandbox`](048-secret-guard-runner-sandbox/spec.md) | **Three-Layer Secret Guard & Opt-In Container/Bubblewrap Runner Sandbox** | High-precision `SecretGuard` pre-push worktree veto (`SECRET_LEAK_DETECTED`), outbound GitHub Q&A/PR redaction with zero raw secret logging, default env scrubbing, and opt-in `--sandbox none\|bwrap\|docker` + `--egress-allow`. |
+| **P3 — Visibility & Telemetry** | [`049-native-hook-telemetry-task-graph`](049-native-hook-telemetry-task-graph/spec.md) | **Sanitized Native Step Telemetry, Token/Cost Accounting & Hybrid Task Graph** | Passive `StepRingBuffer` (max 12 sanitized micro-steps stripping CLI args/env/URLs), active subagent counts, and cumulative token/API-equivalent USD burn across drivers + Web & BB Mission Control. |
+| **P4 — Failover & Overnight** | [`050-policy-model-failover-overnight-pool`](050-policy-model-failover-overnight-pool/spec.md) | **Policy-Driven Provider/Model Failover & Overnight Ephemeral Burst Runner Lifecycle** | Ordered `roles.<key>.fallbacks` in `.postbox/crew.yaml` failing over strictly on deterministic `paused_limit` (`Uncertain -> retain current model`), plus `--overnight` idle-drain with AES-256-GCM encrypted summary archives. |
 
-### Wave 2 — Continue Next (2 Parallel Crews, Observed Live via Wave 1 Mission Control!)
+### Wave 4 Parallel Crew Topology (4 Concurrent Crews, Zero Overlapping Files)
 
-4. **Crew D — Two-Way GitHub Issue Q&A & Multi-Team Pipeline (`PM -> Dev -> Review -> QA -> PR`)** (`045` Engine + `036`)
-   - **Owned Territory**: `src/services/shared.ts`, `src/services/shared-github.ts`, `src/services/shared-reconcile.ts`.
-   - **Delivers**: `needs-author` GitHub comment Q&A loop (filtered by `036` Class A/B/C taxonomy), dedicated `QA/Testing` stage (`REVIEWER_MODIFIED_TREE` guarded), and automated `PR Delivery` with `## Decisions`.
-5. **Crew E — Calibrated `P1/P2/P3` Review Loop & Scoped Architect Step-Back** (`034` + `037` integration)
-   - **Owned Territory**: `src/domain/review.ts`, `src/services/crew.ts` review/step-back state machine.
-   - **Delivers**: Structured `P1/P2/P3` enforcement, anti-bloat `P2` prompt/schema rules, `RED FLAG` injection into review prompts, immediate `MAJOR_RETHINK` escalation, and `ABase..HEAD` Step-Back auto-creating follow-up GitHub Issues for out-of-diff `P2`s.
+```mermaid
+flowchart LR
+  W4S0["Wave 4 Step 0\n(Specs 047-050 + wave1-types.ts + contracts/crew.ts)"]
+  subgraph W4["WAVE 4 — 4 PARALLEL CREWS (DISJOINT TERRITORIES)"]
+    C047["Crew 1 (P1 — Doctor): 047-doctor-drain-lifecycle\nsrc/{domain,contracts,services,http/routes,mcp/tools}/doctor.ts\nsrc/cli/{postbox,postbox-doctor}.ts, app.ts, container.ts, openapi.ts"]
+    C048["Crew 2 (P2 — Security): 048-secret-guard-runner-sandbox\nsrc/domain/{secret-guard,red-flags}.ts, src/adapters/{runner-sandbox,git-guards,worktree-slots}.ts\nsrc/services/{shared-github,shared-qa-pr}.ts, src/cli/shared-runner.ts"]
+    C049["Crew 3 (P3 — Visibility): 049-native-hook-telemetry-task-graph\nsrc/domain/step-telemetry.ts, src/adapters/providers/**\nsrc/{contracts,services}/mission-control.ts, mission-control-web.ts, mission-control-board.tsx"]
+    C050["Crew 4 (P4 — Failover & Overnight): 050-policy-model-failover-overnight-pool\nsrc/domain/{model-failover,types}.ts, src/services/project-config.ts\nsrc/adapters/{overnight-lifecycle,quota-ram-guard,shared-runner}.ts, src/cli/pool-coordinator.ts"]
+  end
 
-### Wave 3 — Later (1–2 Crews, Optional Plug-Ins, Zero Refactoring)
-- External project `qualityCheck` coverage/CRAP commands (`037` P2).
-- `postbox-manifest` YAML boundary drift guards & visual Architecture Map (`041` P2/P3).
-- Council-assisted cross-model Step-Back (`031`/`032` integration) & Visual/Browser QA hooks.
+  W4S0 --> C047
+  W4S0 --> C048
+  W4S0 --> C049
+  W4S0 --> C050
+```

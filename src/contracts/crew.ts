@@ -273,6 +273,7 @@ const CanonicalFindingFields = {
       Type.Literal('EMPTY_CATCH_OR_SWALLOWED_ERROR'),
       Type.Literal('NEW_SOURCE_WITHOUT_TESTS'),
       Type.Literal('SUSPECTED_SECRET_LITERAL'),
+      Type.Literal('SECRET_LEAK_DETECTED'),
       Type.Literal('UNSAFE_CLOSURE_KEYWORD'),
       Type.Literal('CUSTOM_QUALITY_CHECK_WARNING'),
       Type.Null(),
@@ -398,7 +399,17 @@ const RoleKindSchema = Type.Union([
   Type.Literal('reviewer'),
 ]);
 
-/** A role definition as returned by GET /crew/roles (feature 006 FR-002). */
+/** Ordered provider/model quota failover candidate in `.postbox/crew.yaml` (feature 050). */
+export const RoleModelCandidateSchema = Type.Object(
+  {
+    provider: Type.Optional(Type.String()),
+    model: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+    reasoningLevel: Type.Optional(Type.String()),
+  },
+  { additionalProperties: false },
+);
+
+/** A role definition as returned by GET /crew/roles (feature 006 FR-002, 050 FR-002). */
 export const RoleDefinitionSchema = Type.Object(
   {
     key: Type.String(),
@@ -411,6 +422,7 @@ export const RoleDefinitionSchema = Type.Object(
     reasoningLevel: Type.Optional(Type.String()),
     provider: Type.Optional(Type.String()),
     host: Type.Optional(Type.String()),
+    fallbacks: Type.Optional(Type.Array(RoleModelCandidateSchema, { maxItems: 4 })),
   },
   { $id: 'RoleDefinition', additionalProperties: false },
 );
@@ -443,7 +455,7 @@ export const RoleUpsertSchema = Type.Object(
 export type RoleUpsertInput = Static<typeof RoleUpsertSchema>;
 
 /**
- * A single role override from a repo's `.postbox/crew.yaml` (feature 010): every
+ * A single role override from a repo's `.postbox/crew.yaml` (feature 010, 050): every
  * field is optional (a patch, not a replace). The service enforces the same
  * invariants as the DB roles (safe-token model/key/tags, kind rules), so the
  * schema itself stays permissive.
@@ -459,6 +471,7 @@ export const RolePatchSchema = Type.Object(
     reasoningLevel: Type.Optional(Type.String()),
     provider: Type.Optional(Type.String()),
     host: Type.Optional(Type.String()),
+    fallbacks: Type.Optional(Type.Array(RoleModelCandidateSchema, { maxItems: 4 })),
   },
   { additionalProperties: false },
 );

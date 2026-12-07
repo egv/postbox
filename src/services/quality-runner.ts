@@ -236,6 +236,7 @@ const builtInRules: Record<RedFlagCode, string> = {
   EMPTY_CATCH_OR_SWALLOWED_ERROR: 'tamper/swallowed-error',
   NEW_SOURCE_WITHOUT_TESTS: 'tamper/no-tests-touched',
   SUSPECTED_SECRET_LITERAL: 'secret/suspected-literal',
+  SECRET_LEAK_DETECTED: 'secret/leak-detected',
   UNSAFE_CLOSURE_KEYWORD: 'git/unsafe-closure-keyword',
   CUSTOM_QUALITY_CHECK_WARNING: 'quality/custom',
 };

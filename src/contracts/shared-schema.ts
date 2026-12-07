@@ -87,6 +87,7 @@ const reviewFinding = object(
           'EMPTY_CATCH_OR_SWALLOWED_ERROR',
           'NEW_SOURCE_WITHOUT_TESTS',
           'SUSPECTED_SECRET_LITERAL',
+          'SECRET_LEAK_DETECTED',
           'UNSAFE_CLOSURE_KEYWORD',
           'CUSTOM_QUALITY_CHECK_WARNING',
         ),

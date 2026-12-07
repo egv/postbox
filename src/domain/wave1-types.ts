@@ -1,14 +1,14 @@
 /**
- * Canonical shared domain contracts for Wave 1 & Wave 2 (specs 033–045).
+ * Canonical shared domain contracts for Wave 1–4 (specs 033–050).
  *
- * Step 0 & Wave 2 Spine: freezes cross-track wire & store interfaces so parallel
+ * Step 0 & Wave 2–4 Spine: freezes cross-track wire & store interfaces so parallel
  * crews import identical types without colliding on shared files.
  */
 
 import type { CrewMemberState, CrewRunState } from './types';
 
 // ---------------------------------------------------------------------------
-// Pipeline Stages, Lifecycles & Attention Routing (038, 041, 043, 045)
+// Pipeline Stages, Lifecycles & Attention Routing (038, 041, 043, 045, 049)
 // ---------------------------------------------------------------------------
 
 /** Normalized team pipeline stages across local BB and shared GitHub runs. */
@@ -37,7 +37,29 @@ export type WaitReason =
 export type SlotProgressPhase =
   'idle' | 'reading' | 'editing' | 'testing' | 'reviewing' | 'pushing';
 
-/** Live progress + silence telemetry attached to an active slot or member (041, 043). */
+/** Normalized, secret-free step categories emitted by native provider telemetry (049). */
+export type SanitizedStepCategory =
+  'reading' | 'searching' | 'editing' | 'testing' | 'git' | 'subagent' | 'reviewing' | 'thinking';
+
+/** Sanitized micro-step entry retained in a bounded per-turn ring buffer (049 FR-001). */
+export interface SanitizedStepEvent {
+  index: number;
+  category: SanitizedStepCategory;
+  label: string;
+  startedAt: string;
+  durationMs: number | null;
+}
+
+/** Cumulative token and API-equivalent cost burn extracted from provider streams (049 FR-002). */
+export interface TurnTokenUsage {
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number | null;
+}
+
+/** Live progress + silence telemetry attached to an active slot or member (041, 043, 049). */
 export interface SlotProgressPulse {
   phase: SlotProgressPhase;
   summary: string | null;
@@ -45,10 +67,14 @@ export interface SlotProgressPulse {
   silentSeconds: number;
   isSilent: boolean;
   waitReason: WaitReason;
+  recentSteps?: SanitizedStepEvent[];
+  stepCount?: number;
+  activeSubagents?: number;
+  tokenUsage?: TurnTokenUsage | null;
 }
 
 // ---------------------------------------------------------------------------
-// Calibrated Verdicts, Diff Red-Flags & Decision Ledger (034, 036, 037)
+// Calibrated Verdicts, Diff Red-Flags & Decision Ledger (034, 036, 037, 048)
 // ---------------------------------------------------------------------------
 
 /** Calibrated finding severities (034): P1 blocks, in-diff lean P2 blocks, P3 advisory. */
@@ -72,7 +98,7 @@ export interface ReviewFinding {
   disposition?: ReviewFindingDisposition;
   /** Required by anti-bloat rule when a P2 proposes adding code/abstractions (034). */
   deleteOrSimplifyTarget?: string | null;
-  /** Populated when promoted or carried from a deterministic 037 RED FLAG check. */
+  /** Populated when promoted or carried from a deterministic 037/048 RED FLAG check. */
   sourceRedFlagCode?: RedFlagCode | null;
 }
 
@@ -82,6 +108,7 @@ export type RedFlagCode =
   | 'EMPTY_CATCH_OR_SWALLOWED_ERROR'
   | 'NEW_SOURCE_WITHOUT_TESTS'
   | 'SUSPECTED_SECRET_LITERAL'
+  | 'SECRET_LEAK_DETECTED'
   | 'UNSAFE_CLOSURE_KEYWORD'
   | 'CUSTOM_QUALITY_CHECK_WARNING';
 
@@ -232,7 +259,7 @@ export interface PreflightGateResult {
 }
 
 // ---------------------------------------------------------------------------
-// Unified Mission Control Read Projections (041, 043)
+// Unified Mission Control Read Projections (041, 043, 049)
 // ---------------------------------------------------------------------------
 
 export interface StageDurationTelemetry {
@@ -307,6 +334,7 @@ export interface RunBoardProjection {
   activeMembersCount: number;
   historicalMembersCount: number;
   charterSha256: string | null;
+  tokenUsage?: TurnTokenUsage | null;
   createdAt: string;
   updatedAt: string;
 }

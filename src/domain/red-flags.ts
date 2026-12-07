@@ -170,6 +170,8 @@ const explanations: Record<RedFlagCode, string> = {
     'Added production source without any added or modified test lines in the diff.',
   SUSPECTED_SECRET_LITERAL:
     'Added a value that matches a credential pattern or is assigned to a sensitive environment variable.',
+  SECRET_LEAK_DETECTED:
+    'Detected a confirmed credential or secret token in added lines (redacted by SecretGuard).',
   UNSAFE_CLOSURE_KEYWORD:
     'Added a GitHub issue closure keyword. Use an ordinary reference until final delivery.',
   CUSTOM_QUALITY_CHECK_WARNING: 'Custom quality check warning.',
@@ -419,7 +421,11 @@ export function redFlagsToReviewFindings(advisories: readonly RedFlagAdvisory[])
       ? explanations[code]
       : explanation;
     const excerpt =
-      code === 'SUSPECTED_SECRET_LITERAL' || containsSecret(filePath, snippet) ? redacted : snippet;
+      code === 'SUSPECTED_SECRET_LITERAL' ||
+      code === 'SECRET_LEAK_DETECTED' ||
+      containsSecret(filePath, snippet)
+        ? redacted
+        : snippet;
     findings.set(key, {
       id,
       severity: advisorySeverity,
