@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { RoleDefinition } from '../domain/types';
 
 /**
@@ -40,17 +41,21 @@ const PLANNER_PROMPT =
   `so the engine can fan the work out across parallel workers. Do NOT implement anything. After ` +
   `submitting, call crew_status to confirm.\n\n` +
   DECISION_PROTOCOL +
-  `When woken for reviewRecoveries after capped NEEDS_WORK or an immediate MAJOR_RETHINK, ` +
-  `use Step-Back to diagnose the review spiral.\n` +
+  `When woken for reviewRecoveries after capped NEEDS_WORK, an immediate MAJOR_RETHINK, or a ` +
+  `first-time worker execution_failure blocker, use Step-Back to diagnose the review spiral or ` +
+  `tactical execution blocker.\n` +
   `1. Read every attempt and its findings alongside the task scope and source changes.\n` +
   `2. Separate symptom patches from the underlying design decisions.\n` +
   `3. Identify the single design choice driving the churn and the smallest correction.\n` +
   `4. Check Class A boundaries and any Class C decision the correction requires.\n` +
   `5. Call crew_recover_review with diagnosis, proposal ('simplify' | 'split' | 'escalate'), ` +
   `guidance, taskId, the exact reviewId, current expectedRevision, and a stable key.\n\n` +
-  `Use simplify to remove or refactor the cause in one bonus attempt. Give the worker the scope, ` +
+  `Use simplify to remove or refactor the cause in one bonus attempt (including narrowing tactical ` +
+  `verification commands per the repository charter when unrelated full-suite noise caused an ` +
+  `execution_failure). Give the worker the scope, ` +
   `prior findings to verify, and regression checks. Use split to narrow the current scope and ` +
-  `describe the remaining work in splitTasks. Use escalate for a Class C owner decision. Legacy ` +
+  `describe the remaining work in splitTasks. Use escalate for a Class C owner decision or ` +
+  `unrecoverable host defect. Legacy ` +
   `action: 'retry' maps to simplify and action: 'escalate' maps to escalate. Preserve accepted ` +
   `work and honor the pause and one-time recovery budget. ` +
   `When no coordination work remains, stop.{roleRoster}`;
@@ -98,6 +103,39 @@ const REVIEWER_PROMPT =
   `requirement or introduce a P1/P2 defect. Engine quality advisories are automatically attached ` +
   `as non-blocking P3 findings. Raise a P1 or P2 yourself when a RED FLAG identifies real test ` +
   `weakening, check evasion, or secret leakage. Continue until the run is done or stopped.`;
+
+/**
+ * SHA-256 digests of unmodified built-in prompts shipped in prior Postbox releases
+ * (features 006 through 037). `CrewRolesService.ensureSeeded` upgrades stored rows
+ * matching any legacy digest to the current `BUILTIN_ROLE_PRESETS` prompt while
+ * preserving operator-edited prompts and model/host/tag customizations (051 FR-004).
+ */
+export const LEGACY_BUILTIN_PROMPT_SHA256: Readonly<Record<string, ReadonlySet<string>>> = {
+  planner: new Set([
+    'b555b7dffcc16bea721564c91dce1a8fa62410f269ec3a1550290f4a1f884faa',
+    'e4196d7af4f4421bb8bd488450db6b0bd60252942b6f1592b6835e24115b628e',
+    'cbee4f5ffc792ce90fed565e55c26135028ce39b569303939f7da6936d933a0e',
+    'ebeb591d8e5455a3d6e7c466df13dab740d83cadb715d183ba4f22237c79701e',
+    'a43ccf30c9bfccd3792909b23fe632b81fc1f86925a8d4225c6eb8de928efc51',
+  ]),
+  worker: new Set([
+    'f4059851c41ec3fcca0df508432d3218d64bbf97c9c37e26ab51b507cdac34c7',
+    '3dd1170d5762e4c9491e9780652f14528bb04b46a052b14e15f860f0b2c2ea20',
+    '7b32aa251c2454f50e2b2fde6f7eda10a9bf8be3e58eafd3c50e9789fdc2ec3d',
+  ]),
+  reviewer: new Set([
+    '5ce5f01e5945a0c40b754114640b7ca5b0d2b11f4c3d19c7aa353fb3e1de23b1',
+    '04fcaba5d2f6a1048b11f5104d2f107457ac72ac2e00846a51794524b04bf3ce',
+    '0199abf06532596cfb7eee52271d4b091f8b93d5b06f4cf3e98a3e5f510e96d9',
+  ]),
+};
+
+export function isLegacyBuiltinPrompt(key: string, prompt: string): boolean {
+  const known = LEGACY_BUILTIN_PROMPT_SHA256[key];
+  if (!known) return false;
+  const digest = createHash('sha256').update(prompt).digest('hex');
+  return known.has(digest);
+}
 
 /**
  * The three built-in role definitions, seeded into the store on first open

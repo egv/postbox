@@ -1726,9 +1726,14 @@ export class CrewService {
         const decision = records
           .filter((r) => r.kind === 'decision' && r.payload.requestId === request.key)
           .at(-1);
-        const applied = records.some(
-          (r) => r.kind === 'amendment' && r.payload.requestId === request.key,
-        );
+        const applied =
+          records.some((r) => r.kind === 'amendment' && r.payload.requestId === request.key) ||
+          records.some(
+            (r) =>
+              r.kind === 'review_recovery_resolution' &&
+              r.payload.reviewId === request.key &&
+              r.payload.action === 'retry',
+          );
         const status = applied
           ? 'applied'
           : decision
@@ -2617,20 +2622,37 @@ export class CrewService {
         const live = this.store
           .listCrewMembers(run.id)
           .some((m) => m.role === coordinatorKey && ['active', 'spawning'].includes(m.state));
-        const review = this.store.listReviewsForTask(taskId).find((item) => item.id === r.key);
+        const isExecutionFailure = r.payload.source === 'execution_failure';
+        const review = isExecutionFailure
+          ? undefined
+          : this.store.listReviewsForTask(taskId).find((item) => item.id === r.key);
+        const feedbackText = typeof r.payload.feedback === 'string' ? r.payload.feedback : '';
+        const requestStillPending = isExecutionFailure
+          ? this.pendingRequests(run.id).some((req) => req.key === r.key)
+          : true;
+        const blockedByOtherRequest = isExecutionFailure
+          ? this.pendingAffected(run.id, r.key).has(taskId)
+          : affected.has(taskId);
         let status: ReviewRecoveryView['status'] = 'pending';
         if (resolution) status = resolution.payload.action === 'retry' ? 'retried' : 'escalated';
-        else if (!task || task.state !== 'needs_human' || task.attempt !== attempt)
+        else if (
+          !task ||
+          task.state !== 'needs_human' ||
+          task.attempt !== attempt ||
+          !requestStillPending
+        )
           status = 'superseded';
         else if (
           run.config.mode !== 'autonomous' ||
-          !review ||
-          review.decision === 'SHIP' ||
-          (review.decision === 'MAJOR_RETHINK' && attempt >= run.config.reviewIterationCap) ||
-          !review.feedback.trim() ||
-          review.attempt + 1 !== attempt ||
+          (isExecutionFailure
+            ? Boolean(this.input.binding(run)) || !feedbackText.trim()
+            : !review ||
+              review.decision === 'SHIP' ||
+              (review.decision === 'MAJOR_RETHINK' && attempt >= run.config.reviewIterationCap) ||
+              !review.feedback.trim() ||
+              review.attempt + 1 !== attempt) ||
           this.coordinatorRetried(task) ||
-          affected.has(taskId) ||
+          blockedByOtherRequest ||
           unknown ||
           (!live &&
             (dispatches.length >= 3 ||
@@ -3062,11 +3084,19 @@ export class CrewService {
         summary: this.recoveryGuidanceSummary(action),
         detail: input.guidance,
       });
+      const recoveryRecord = this.store.getCrewRecord(
+        run.tenantId,
+        run.id,
+        'review_recovery',
+        recovery.reviewId,
+      );
+      const isExecutionFailure = recoveryRecord?.payload.source === 'execution_failure';
       const diagnosis = input.diagnosis?.trim() ?? input.guidance.trim();
-      const stepbackBaseSha = proposal === 'simplify' ? this.stepbackBaseSha(run, task) : null;
+      const stepbackBaseSha =
+        proposal === 'simplify' && !isExecutionFailure ? this.stepbackBaseSha(run, task) : null;
       const keepFindings = input.keepFindings ?? [];
       const context: StepbackTaskContext = {
-        isStepbackRound: proposal === 'simplify',
+        isStepbackRound: proposal === 'simplify' && !isExecutionFailure,
         stepbackBaseSha,
         diagnosis,
         keepFindings,
@@ -3436,6 +3466,7 @@ export class CrewService {
     }
     let completedHost: string | undefined;
     let completedEnv: string | undefined;
+    let needsExecutionRecoveryReconcile = false;
     const run = this.store.withCrewTransaction(caller.tenantId, runId, null, () => {
       const {
         run: current,
@@ -3480,6 +3511,14 @@ export class CrewService {
           });
       }
       const technical = blocker?.kind === 'technical_dependency' && !this.coordinatorRetried(task);
+      const executionTriage =
+        outcome === 'failed' &&
+        blocker?.kind === 'execution_failure' &&
+        blocker.escalationClass !== 'C' &&
+        current.config.mode === 'autonomous' &&
+        !this.input.binding(current) &&
+        !this.coordinatorRetried(task);
+      if (executionTriage) needsExecutionRecoveryReconcile = true;
       const workerHost = member.host ?? task.workerHost ?? task.host;
       const workerEnvironmentId = member.environmentId ?? task.workerEnvironmentId;
       completedHost = workerHost;
@@ -3530,6 +3569,28 @@ export class CrewService {
           },
           result: { id: key, status },
         });
+        if (executionTriage) {
+          const feedbackLines = [
+            `Execution failure on ${this.shortTask(taskId)} (attempt ${task.attempt}): ${blocker.reason}`,
+            ...(blocker.references.length ? [`References: ${blocker.references.join(', ')}`] : []),
+            ...(blocker.evidence.length ? [`Evidence: ${blocker.evidence.join(' | ')}`] : []),
+          ];
+          this.store.putCrewRecord({
+            tenantId: current.tenantId,
+            crewRunId: runId,
+            kind: 'review_recovery',
+            key,
+            payload: {
+              taskId,
+              attempt: task.attempt,
+              reviewer: caller.actorId,
+              source: 'execution_failure',
+              feedback: feedbackLines.join('\n'),
+              noticeNonce: newId(),
+            },
+            result: {},
+          });
+        }
       }
       const activityId = this.recordActivity(current, {
         kind: outcome === 'completed' ? 'task_completed' : 'task_failed',
@@ -3575,6 +3636,7 @@ export class CrewService {
       this.pendingRequests(run.id).some((r) => r.result.status === 'pending')
     )
       await this.ensurePlanner(run.id, run.tenantId).catch(() => {});
+    if (needsExecutionRecoveryReconcile) await this.reconcileReviewRecoveries().catch(() => {});
     if (outcome === 'completed') {
       const current = this.requireRun(caller, runId);
       if (current.state === 'executing') {

@@ -2,10 +2,14 @@ import { assertLegacyAccess } from './shared-access';
 import { PostboxError } from '../domain/errors';
 import { BUILTIN_ROLE_KEYS, type RoleDefinition, type RoleKind } from '../domain/types';
 import type { Store } from '../store/store';
-import { BUILTIN_ROLE_PRESETS } from './role-presets';
+import { BUILTIN_ROLE_PRESETS, isLegacyBuiltinPrompt } from './role-presets';
 import { safeHost, safeModel, safeToken } from './spawner';
 
 const VALID_KINDS: RoleKind[] = ['coordinator', 'worker', 'reviewer'];
+
+const LEGACY_BUILTIN_DESCRIPTIONS = new Set([
+  'Claims ready tasks, implements them against the spec, and runs npm test.',
+]);
 
 /**
  * Validate and canonicalize a role's capability tags (feature 007 FR-001): each
@@ -149,11 +153,26 @@ export class CrewRolesService {
     this.store.deleteRoleDefinition(tenantId, key, projectPath);
   }
 
-  /** Insert any built-in preset the tenant is missing, leaving edits intact. */
+  /**
+   * Insert any built-in preset the tenant is missing, and transparently upgrade
+   * unmodified legacy built-in prompts from prior releases while leaving custom
+   * operator edits and model/host/tag settings intact (051 FR-004).
+   */
   private ensureSeeded(tenantId: string): void {
     for (const preset of BUILTIN_ROLE_PRESETS) {
-      if (!this.store.getRoleDefinition(tenantId, preset.key)) {
+      const existing = this.store.getRoleDefinition(tenantId, preset.key);
+      if (!existing) {
         this.store.upsertRoleDefinition(tenantId, { ...preset });
+        continue;
+      }
+      const upgradePrompt = isLegacyBuiltinPrompt(preset.key, existing.prompt);
+      const upgradeDescription = LEGACY_BUILTIN_DESCRIPTIONS.has(existing.description);
+      if (upgradePrompt || upgradeDescription) {
+        this.store.upsertRoleDefinition(tenantId, {
+          ...existing,
+          ...(upgradePrompt ? { prompt: preset.prompt } : {}),
+          ...(upgradeDescription ? { description: preset.description } : {}),
+        });
       }
     }
   }
