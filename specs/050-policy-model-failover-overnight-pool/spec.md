@@ -30,7 +30,7 @@ To guarantee zero merge conflicts with parallel crews `047`, `048`, and `049`, a
   - `src/services/project-config.ts` (validate & merge `roles.<key>.fallbacks` in `.postbox/crew.yaml`)
   - `src/adapters/quota-ram-guard.ts` (select next healthy candidate from ordered primary + `fallbacks` given active `QuotaWindowState`s)
   - `src/adapters/shared-runner.ts` (apply deterministic quota failover across configured drivers and support `overnight` lifecycle options)
-  - `src/cli/pool-coordinator.ts` (expose `--overnight`, `--idle-grace-ms`, `--archive-path`, `--archive-key-env` flags on `postbox up` / pool runner CLI)
+  - `src/cli/pool-coordinator.ts` (export `parseOvernightUpArgs(args, env?)` parsing `--overnight`, `--idle-grace-ms`, `--archive-path`, `--archive-key-env`; direct `src/cli/postbox.ts` hookup is deferred to post-047 merge integration)
 
 Do **NOT** modify `src/http/app.ts`, `src/services/container.ts`, `src/cli/postbox.ts`, `src/cli/shared-runner.ts`, `src/domain/red-flags.ts`, `src/adapters/providers/**`, `src/services/mission-control.ts`, or `bb-plugin-postbox/**`.
 
@@ -82,3 +82,9 @@ An operator launching a temporary cloud runner with `--overnight` (and optional 
 - **RoleModelCandidate**: `{ provider?: string, model?: string | null, reasoningLevel?: string }`.
 - **ModelSelectionDecision**: `{ selected: RoleModelCandidate | null, isFallback: boolean, fallbackIndex: number, reason: string, earliestResetAt: string | null }`.
 - **OvernightArchiveEnvelope**: `{ version: 1, algorithm: 'aes-256-gcm', ivBase64: string, authTagBase64: string, ciphertextBase64: string, plaintextSha256: string, createdAt: string }`.
+
+## Class C Owner Ruling (Territory & Seam Boundaries)
+
+To stay 100% conflict-free with parallel branches `047` (`src/cli/postbox.ts`) and `049` (`src/adapters/providers/types.ts`):
+1. **CLI Seam (`FR-004`)**: Do NOT modify `src/cli/postbox.ts`. Instead, export and test `parseOvernightUpArgs(args: readonly string[], env?: NodeJS.ProcessEnv): OvernightLifecycleOptions | undefined` in `src/cli/pool-coordinator.ts` (supporting `--overnight`, `--idle-grace-ms`, `--archive-path`, `--archive-key-env`) and support `overnight?: OvernightLifecycleOptions` on `SharedRunner` options (plus optional `POSTBOX_OVERNIGHT` env fallback).
+2. **Provider & Coordinator Lease Seam (`FR-003`)**: Do NOT modify `src/adapters/providers/types.ts`, `src/services/pool-invites.ts`, `src/services/shared.ts`, or `src/contracts/runner-pool.ts`. Accept optional fallback `ProviderDriver` map/candidates on `TurnkeyRunnerOptions` in `src/adapters/shared-runner.ts`; track per-provider `paused_limit(resetsAt)` windows locally in `QuotaRamGuard`, switch to the selected healthy fallback `ProviderDriver`, emit `provider_failover` (`fromProvider`, `toProvider`, `resetsAt`) and record it in `overnight` `failoverEvents`, while keeping coordinator `quota_release` transport payloads bound to the session's registered profile provider (`job.profile.provider`) so single-provider lease identity stays valid.
