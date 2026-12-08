@@ -3717,7 +3717,7 @@ export class SharedService {
   ) {
     const { metadata, scope, run } = context;
     if (
-      ['done', 'failed', 'stopped'].includes(run.state) ||
+      ['done', 'failed', 'stopped', 'paused'].includes(run.state) ||
       metadata.reconciliation?.blocked ||
       this.questionBlocks(metadata)
     )

@@ -72,7 +72,14 @@ const DAY_MS = 86_400_000;
 const MAX_AUDIT_EVENTS = 256;
 const MAX_BEARER_LENGTH = 4_096;
 const TERMINAL_RUN_STATES: ReadonlySet<string> = new Set(['done', 'stopped', 'failed']);
-const PROVIDER_DRIVERS: readonly string[] = ['claude-code', 'codex', 'bb'];
+const PROVIDER_DRIVERS: readonly string[] = [
+  'claude-code',
+  'codex',
+  'bb',
+  'claudexor',
+  'glm',
+  'kimi',
+];
 const REDACTED = '[redacted credential]';
 
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');

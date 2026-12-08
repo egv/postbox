@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { lstatSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import Database from 'better-sqlite3';
 import type { FastifyInstance } from 'fastify';
@@ -12,12 +12,18 @@ import {
   type OvernightLifecycleOptions,
 } from '../adapters/overnight-lifecycle';
 import { loadConfig } from '../config/config';
-import { getSharedPortalConfig, loadSharedFile } from '../config/shared-file';
+import {
+  getSharedCredentialPlaneConfig,
+  getSharedPortalConfig,
+  loadSharedFile,
+} from '../config/shared-file';
 import type { SharedConfiguration, SharedRepositoryIdentity } from '../domain/shared';
-import { buildApp } from '../http/app';
+import { buildApp, configuredCredentialPlane, type CredentialPlaneOptions } from '../http/app';
 import { registerPoolJoinRoutes } from '../http/routes/pool-join';
 import { logger } from '../obs/logger';
+import { ClaudexorManager } from '../services/claudexor-manager';
 import { buildServices } from '../services/container';
+import type { KeyVaultService } from '../services/key-vault';
 import { PoolInvitesService } from '../services/pool-invites';
 import { PortalAuthService } from '../services/portal-auth';
 import { SqliteStore } from '../store/sqlite/sqlite-store';
@@ -144,6 +150,22 @@ function configStamp(path: string): string | undefined {
   return stat.isFile() ? `${stat.ino}:${stat.size}:${stat.mtimeMs}` : undefined;
 }
 
+/** Resolve the vault master key path: explicit env, explicit config field, or sibling `vault.key`. */
+function resolveVaultKeyPath(
+  env: NodeJS.ProcessEnv,
+  configuredPath: string | undefined,
+): string | undefined {
+  const explicit = env.POSTBOX_VAULT_KEY_FILE?.trim() || configuredPath;
+  if (explicit) return explicit;
+  if (!env.SHARED_CONFIG_FILE) return undefined;
+  const sibling = join(dirname(env.SHARED_CONFIG_FILE), 'vault.key');
+  try {
+    return lstatSync(sibling).isFile() ? sibling : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Merge a reloaded registry section into the live array IN PLACE: the shared services read
  * `shared.credentials` / `acceptedDesigns` by reference on every authenticate/authorize pass, so
@@ -257,7 +279,11 @@ export interface PoolCoordinatorHandle {
   invites: PoolInvitesService;
   /** Factory Web Portal identity service; absent when the private config has no `portal` block. */
   portalAuth: PortalAuthService | undefined;
-  /** Idempotent: closes the HTTP app (stopping the config watcher) and the store. */
+  /** Spec 055 encrypted API key vault; present whenever `vault.key` is provisioned. */
+  keyVault: KeyVaultService | undefined;
+  /** Spec 055 managed Claudexor OAuth account pool; present when a daemon URL is configured. */
+  claudexor: ClaudexorManager | undefined;
+  /** Idempotent: closes the HTTP app (stopping the config watcher and Claudexor) and the store. */
   close(): Promise<void>;
 }
 
@@ -290,6 +316,7 @@ export async function startPoolCoordinator(
   const store = new SqliteStore(config.dbPath, () => database);
   let app: ReturnType<typeof buildApp> | undefined;
   let stopWatching: (() => void) | undefined;
+  let claudexor: ClaudexorManager | undefined;
   try {
     const services = buildServices(config, store);
     const invites = new PoolInvitesService({
@@ -312,7 +339,51 @@ export async function startPoolCoordinator(
     const portalAuth = portal
       ? new PortalAuthService({ store, shared, coordinatorUrl, portal, database })
       : undefined;
-    app = buildApp(services, { portalAuth, coordinatorUrl });
+    // Central Credential Plane (Spec 055): encrypted key vault + optional Claudexor account pool.
+    const credentialConfig = getSharedCredentialPlaneConfig(shared);
+    const vaultKeyPath = resolveVaultKeyPath(env, credentialConfig?.vaultKeyFile);
+    const claudexorDaemonUrl = env.POSTBOX_CLAUDEXOR_DAEMON_URL?.trim();
+    if (claudexorDaemonUrl) {
+      claudexor = new ClaudexorManager({
+        hosts: [
+          {
+            hostId: env.POSTBOX_CLAUDEXOR_HOST_ID?.trim() || 'coordinator',
+            mode: 'attach',
+            baseUrl: claudexorDaemonUrl,
+          },
+        ],
+        database,
+        warn: (event, message) => logger.warn(event, message),
+      });
+    }
+    const credentialPlane: CredentialPlaneOptions | undefined = vaultKeyPath
+      ? configuredCredentialPlane({
+          database,
+          vaultKeyPath,
+          ...(credentialConfig?.llmUpstreams
+            ? { coordinatorConfig: { llmUpstreams: credentialConfig.llmUpstreams } }
+            : {}),
+          ...(claudexor ? { claudexor } : {}),
+          ...(env.POSTBOX_VAULT_ALLOW_LOOPBACK_HTTP === '1' ? { allowLoopbackHttp: true } : {}),
+        })
+      : claudexor
+        ? { claudexor }
+        : undefined;
+    const keyVault = credentialPlane?.keyVault;
+    // Factory Operator Console (Spec 057): shares the live invite authority and credential pool.
+    app = buildApp(services, {
+      portalAuth,
+      coordinatorUrl,
+      ...(credentialPlane ? { credentialPlane } : {}),
+      factoryOperator: {
+        poolInvites: invites,
+        coordinatorUrl,
+      },
+    });
+    if (claudexor) {
+      const managedClaudexor = claudexor;
+      app.addHook('onClose', async () => managedClaudexor.stop());
+    }
     registerPoolJoinRoutes(app, invites);
     // Live registry sync from the private configuration file, if the registry came from one.
     if (env.SHARED_CONFIG_FILE) {
@@ -326,12 +397,24 @@ export async function startPoolCoordinator(
       closing ??= app!.close().finally(() => store.close());
       return closing;
     };
-    return { app, address, shared, database, store, invites, portalAuth, close };
+    return {
+      app,
+      address,
+      shared,
+      database,
+      store,
+      invites,
+      portalAuth,
+      keyVault,
+      claudexor,
+      close,
+    };
   } catch (error) {
     stopWatching?.();
     try {
       await app?.close();
     } finally {
+      await claudexor?.stop().catch(() => undefined);
       store.close();
     }
     throw error;

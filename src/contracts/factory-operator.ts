@@ -44,7 +44,7 @@ const remoteId = Type.String({ pattern: '^[1-9][0-9]{0,29}$' });
 const githubLogin = Type.String({ pattern: '^[A-Za-z0-9-]{1,39}$' });
 const poolRole = literals(['pm', 'dev', 'reviewer', 'qa']);
 const sharedRole = literals(['planner', 'worker', 'reviewer', 'qa', 'pm', 'dev']);
-const provider = literals(['claude-code', 'codex', 'bb']);
+const provider = literals(['claude-code', 'codex', 'bb', 'claudexor', 'glm', 'kimi']);
 const allowedRoles = Type.Array(poolRole, { minItems: 1, maxItems: 4, uniqueItems: true });
 const empty = { correlationId };
 
@@ -203,7 +203,7 @@ export const FactoryRunnerSchema = Type.Object(
     hostId: id,
     hostLabel: Type.String({ minLength: 1, maxLength: 128 }),
     githubLogin: nullable(githubLogin),
-    providers: Type.Array(provider, { minItems: 1, maxItems: 3, uniqueItems: true }),
+    providers: Type.Array(provider, { minItems: 1, maxItems: 6, uniqueItems: true }),
     roles: Type.Array(sharedRole, { minItems: 1, maxItems: 6, uniqueItems: true }),
     capabilities: Type.Optional(runnerCapabilityList),
     busySlots: Type.Integer({ minimum: 0, maximum: 32 }),
@@ -218,7 +218,7 @@ export const FactoryRunnerSchema = Type.Object(
       'offline',
     ]),
     draining: Type.Boolean(),
-    quotaStates: Type.Array(quotaStateSchema, { maxItems: 3 }),
+    quotaStates: Type.Array(quotaStateSchema, { maxItems: 6 }),
     activeAssignments: Type.Array(
       Type.Object(
         { runId: id, taskId: nullable(id), role: Type.String({ minLength: 1, maxLength: 64 }) },
@@ -333,7 +333,7 @@ export const FactoryKeySchema = Type.Object(
     provider: Type.String({ minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._:/-]+$' }),
     label: Type.String({ minLength: 1, maxLength: 128 }),
     fingerprint: Type.String({ minLength: 4, maxLength: 128, pattern: '^\\S+$' }),
-    status: literals(['active', 'disabled', 'revoked', 'cooldown']),
+    status: literals(['active', 'disabled', 'revoked', 'cooldown', 'budget_exhausted', 'invalid']),
     spentTodayUsd: Type.Number({ minimum: 0 }),
     cooldownUntil: nullable(timestamp),
   },

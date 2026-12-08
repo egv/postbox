@@ -211,7 +211,14 @@ function pulseAt(
 }
 
 function providerId(value: string | undefined): ProviderDriverId[] {
-  return value === 'codex' || value === 'claude-code' || value === 'bb' ? [value] : [];
+  return value === 'codex' ||
+    value === 'claude-code' ||
+    value === 'bb' ||
+    value === 'claudexor' ||
+    value === 'glm' ||
+    value === 'kimi'
+    ? [value]
+    : [];
 }
 
 function gitSha(value: string | null | undefined): string | null {

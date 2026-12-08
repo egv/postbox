@@ -1,7 +1,7 @@
 import { registerConsultationRoutes } from './routes/consultations';
 import { sharedCorrelationId } from '../contracts/shared';
 import { registerSharedRoutes } from './routes/shared';
-import Fastify, { type FastifyInstance } from 'fastify';
+import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
 import { inputError } from '../contracts/crew-input';
 import { protectedHttp } from './input-auth';
 import { newCorrelationId } from '../domain/ids';
@@ -17,33 +17,127 @@ import { registerModelsRoutes } from './routes/models';
 import { registerTopicRoutes } from './routes/topics';
 import { registerRequestReplyRoutes } from './routes/requestreply';
 import { registerStorageRoutes } from './routes/storage';
-import type {
-  PortalSessionGuard,
-  RunnerTokenAuthenticator,
-  VaultUpstreamOverrides,
+import {
+  isPortalMutation,
+  type ManagedOAuthAccountRecord,
+  type PortalSessionGuard,
+  type RunnerTokenAuthenticator,
+  type VaultApiKeyRecord,
+  type VaultUpstreamOverrides,
 } from '../domain/credential-plane';
 import { registerCredentialPortalRoutes } from './routes/credential-portal';
 import { registerLlmGatewayRoutes } from './routes/llm-gateway';
 import type Database from 'better-sqlite3';
 import { vaultUpstreamOverridesSchema } from '../contracts/credential-plane';
+import type {
+  FactoryAccountStatus,
+  FactoryCredentialPoolAdapter,
+  FactoryKeyStatus,
+} from '../contracts/factory-operator';
 import { conforms } from '../contracts/validation';
 import type { ClaudexorManager } from '../services/claudexor-manager';
 import { KeyVaultService } from '../services/key-vault';
 import { registerMissionControlRoutes } from './routes/mission-control';
 import { registerMissionControlWebRoutes } from './routes/mission-control-web';
-import { registerFactoryPortalRoutes } from './routes/factory-portal';
+import { createPortalSessionGuard, registerFactoryPortalRoutes } from './routes/factory-portal';
 import { getSharedPortalConfig } from '../config/shared-file';
 import { PortalAuthService } from '../services/portal-auth';
 import { registerFactoryOperatorRoutes } from './routes/factory-operator';
-import type {
+import {
   FactoryOperatorService,
-  FactoryOperatorServiceOptions,
+  type FactoryOperatorServiceOptions,
 } from '../services/factory-operator';
 
 declare module 'fastify' {
   interface FastifyRequest {
     correlationId: string;
   }
+}
+
+/**
+ * Bridge 054's `PortalAuthService` session + CSRF guard into 055's framework-agnostic
+ * `PortalSessionGuard`, so Portal credential mutations fail closed on Origin/CSRF before
+ * touching the vault or Claudexor manager.
+ */
+export function portalAuthSessionGuard(portalAuth: PortalAuthService): PortalSessionGuard {
+  const guard = createPortalSessionGuard(portalAuth);
+  return {
+    async authenticate(request) {
+      const fastifyLike = { headers: request.headers } as FastifyRequest;
+      const auth = isPortalMutation(request.method)
+        ? await guard.requireMutation(fastifyLike)
+        : await guard.requireSession(fastifyLike);
+      return {
+        sessionId: auth.session.sessionId,
+        githubUserId: auth.session.githubUserId,
+        githubLogin: auth.session.githubLogin,
+        role: auth.session.role,
+        csrfToken: auth.csrfToken,
+      };
+    },
+  };
+}
+
+function toFactoryKeyStatus(record: VaultApiKeyRecord): FactoryKeyStatus {
+  return {
+    keyId: record.keyId,
+    provider: record.provider,
+    label: record.label,
+    fingerprint: record.fingerprint,
+    status: record.status,
+    spentTodayUsd: record.spentTodayUsd,
+    cooldownUntil: record.cooldownUntil,
+  };
+}
+
+function toFactoryAccountStatus(record: ManagedOAuthAccountRecord): FactoryAccountStatus {
+  return {
+    accountId: record.accountId,
+    hostId: record.hostId,
+    harness: record.harness,
+    profileId: record.profileId,
+    enabled: record.enabled,
+    quotaState: record.quotaState,
+    resetsAt: record.resetsAt,
+  };
+}
+
+/**
+ * Bridge 055's `KeyVaultService` and `ClaudexorManager` into 057's operator-facing
+ * `FactoryCredentialPoolAdapter`. Strictly metadata-only: no raw secrets or ciphertexts
+ * ever cross this boundary.
+ */
+export function factoryCredentialPoolAdapter(options: {
+  keyVault?: KeyVaultService;
+  claudexor?: ClaudexorManager;
+}): FactoryCredentialPoolAdapter {
+  const { keyVault, claudexor } = options;
+  const requireVault = (): KeyVaultService => {
+    if (!keyVault) throw new PostboxError('UNSUPPORTED_CAPABILITY', 'key vault is not configured');
+    return keyVault;
+  };
+  const requireClaudexor = (): ClaudexorManager => {
+    if (!claudexor)
+      throw new PostboxError('UNSUPPORTED_CAPABILITY', 'claudexor account pool is not configured');
+    return claudexor;
+  };
+  return {
+    keys: () => (keyVault ? keyVault.list().map(toFactoryKeyStatus) : []),
+    accounts: () => (claudexor ? claudexor.listAccounts().map(toFactoryAccountStatus) : []),
+    setKeyStatus: (keyId, status) => toFactoryKeyStatus(requireVault().setStatus(keyId, status)),
+    revokeKey: (keyId) => {
+      const vault = requireVault();
+      const existing = vault.getMetadata(keyId);
+      vault.revoke(keyId);
+      return {
+        ...toFactoryKeyStatus(existing),
+        status: 'revoked',
+        cooldownUntil: null,
+      };
+    },
+    setAccountEnabled: async (accountId, enabled) =>
+      toFactoryAccountStatus(await requireClaudexor().setAccountEnabled(accountId, enabled)),
+  };
 }
 
 /**
@@ -230,7 +324,19 @@ export function buildApp(services: Services, options: BuildAppOptions = {}): Fas
       await services.shared?.webhooks.stop();
     });
     registerSharedRoutes(app, services);
-    registerFactoryOperatorRoutes(app, services, factoryOperator);
+    const { keyVault, claudexor, sessionGuard, authenticateRunner } = credentialPlane ?? {};
+    const effectiveFactoryOperator =
+      factoryOperator instanceof FactoryOperatorService
+        ? factoryOperator
+        : keyVault || claudexor
+          ? {
+              ...factoryOperator,
+              credentialPool:
+                factoryOperator?.credentialPool ??
+                factoryCredentialPoolAdapter({ keyVault, claudexor }),
+            }
+          : factoryOperator;
+    registerFactoryOperatorRoutes(app, services, effectiveFactoryOperator);
     registerMissionControlRoutes(app, services, '/v1');
     // Factory Web Portal (Spec 054 FR-004/FR-005): shared profile only, never under `legacy`.
     const portal = services.config.shared
@@ -253,15 +359,16 @@ export function buildApp(services: Services, options: BuildAppOptions = {}): Fas
     registerFactoryPortalRoutes(app, { portalAuth, coordinatorUrl: origin });
     // Central credential plane (055): the rotating LLM gateway and the Portal
     // credential routes live only on the shared coordinator profile.
-    const { keyVault, claudexor, sessionGuard, authenticateRunner } = credentialPlane ?? {};
+    const effectiveSessionGuard =
+      sessionGuard ?? (portalAuth ? portalAuthSessionGuard(portalAuth) : undefined);
     if (keyVault)
       registerLlmGatewayRoutes(app, services, {
         keyVault,
         ...(authenticateRunner ? { authenticator: authenticateRunner } : {}),
       });
-    if (sessionGuard && (keyVault || claudexor))
+    if (effectiveSessionGuard && (keyVault || claudexor))
       registerCredentialPortalRoutes(app, {
-        sessionGuard,
+        sessionGuard: effectiveSessionGuard,
         ...(keyVault ? { keyVault } : {}),
         ...(claudexor ? { claudexor } : {}),
       });

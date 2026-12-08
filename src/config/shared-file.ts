@@ -9,7 +9,10 @@ import {
 } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { GitHubClient, PipelineGitHubClient } from '../adapters/github';
+import { vaultUpstreamOverridesSchema } from '../contracts/credential-plane';
 import { validateSharedConfiguration } from '../contracts/shared';
+import { conforms } from '../contracts/validation';
+import type { VaultUpstreamOverrides } from '../domain/credential-plane';
 import type { SharedConfiguration } from '../domain/shared';
 
 /** Owner-only, bounded, non-symlink private provisioning; called before Store.
@@ -39,7 +42,7 @@ function portalPrivateBytes(path: unknown, maxBytes: number): Buffer {
   const stat = lstatSync(path);
   if (!stat.isFile() || realpathSync(path) !== path)
     throw new Error('canonical private file required');
-  return privateBytes(path, maxBytes, 0o600);
+  return privateBytes(path, maxBytes, 0o0600);
 }
 /** Never caches or exposes the secret; runtime rotation/revocation is checked each pass. */
 export function readAutomationCredential(path: string): string {
@@ -79,15 +82,31 @@ export interface SharedPortalConfiguration {
   sessionTtlMs?: number;
   standingVerifyTtlMs?: number;
 }
+/** Optional Credential Plane settings carried in `coordinator.json` (Spec 055). */
+export interface SharedCredentialPlaneConfiguration {
+  vaultKeyFile?: string;
+  llmUpstreams?: VaultUpstreamOverrides;
+}
 export type LoadedSharedConfiguration = SharedConfiguration & {
   portal?: SharedPortalConfiguration;
+  credentialPlane?: SharedCredentialPlaneConfiguration;
 };
 const portalConfigurations = new WeakMap<SharedConfiguration, SharedPortalConfiguration>();
+const credentialPlaneConfigurations = new WeakMap<
+  SharedConfiguration,
+  SharedCredentialPlaneConfiguration
+>();
 /** Portal settings of a loaded registry; undefined when the private file has no `portal` block. */
 export function getSharedPortalConfig(
   shared: SharedConfiguration,
 ): SharedPortalConfiguration | undefined {
   return portalConfigurations.get(shared);
+}
+/** Credential-plane settings of a loaded registry; undefined when absent in `coordinator.json`. */
+export function getSharedCredentialPlaneConfig(
+  shared: SharedConfiguration,
+): SharedCredentialPlaneConfiguration | undefined {
+  return credentialPlaneConfigurations.get(shared);
 }
 
 /** GitHub login: alphanumeric groups joined by single hyphens; never a leading/trailing hyphen. */
@@ -222,6 +241,8 @@ export function loadSharedFile(path: string): LoadedSharedConfiguration {
       'webhookSecretFile',
       'automationCredentialFile',
       'portal',
+      'vaultKeyFile',
+      'llmUpstreams',
     ]);
     if (value.leasePolicy !== undefined)
       record(value.leasePolicy, ['noProgressMs', 'continuousMs']);
@@ -293,6 +314,21 @@ export function loadSharedFile(path: string): LoadedSharedConfiguration {
         configuration.replayKey,
       );
       portalConfigurations.set(configuration, configuration.portal);
+    }
+    if (value.vaultKeyFile !== undefined || value.llmUpstreams !== undefined) {
+      const credentialPlane: SharedCredentialPlaneConfiguration = {};
+      if (value.vaultKeyFile !== undefined) {
+        if (typeof value.vaultKeyFile !== 'string' || !isAbsolute(value.vaultKeyFile))
+          throw new Error('invalid private vault key path');
+        credentialPlane.vaultKeyFile = value.vaultKeyFile;
+      }
+      if (value.llmUpstreams !== undefined) {
+        if (!conforms(vaultUpstreamOverridesSchema, value.llmUpstreams))
+          throw new Error('invalid private llmUpstreams configuration');
+        credentialPlane.llmUpstreams = value.llmUpstreams as VaultUpstreamOverrides;
+      }
+      configuration.credentialPlane = credentialPlane;
+      credentialPlaneConfigurations.set(configuration, credentialPlane);
     }
     return configuration;
   } catch {
