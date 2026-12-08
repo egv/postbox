@@ -51,6 +51,17 @@ import {
   RoleListSchema,
   RoleUpsertSchema,
 } from './crew';
+import {
+  ContextToolStatusSchema,
+  CrewDrainRequestSchema,
+  DoctorFindingSchema,
+  DoctorQuerySchema,
+  DoctorRepairRequestSchema,
+  DoctorRepairResultSchema,
+  DoctorReportSchema,
+  DrainStatusSchema,
+  ProcessMemorySummarySchema,
+} from './doctor';
 import { ModelsResponseSchema } from './models';
 import {
   PREFLIGHT_DESCRIPTION,
@@ -327,6 +338,59 @@ export function buildOpenApiDocument(): Record<string, unknown> {
           },
         ]),
       ),
+      '/doctor': {
+        get: {
+          operationId: 'postbox_doctor',
+          description: 'Inspect Postbox health and upgrade readiness.',
+          parameters: Object.entries(DoctorQuerySchema.properties).map(([name, schema]) => ({
+            name,
+            in: 'query',
+            schema,
+          })),
+          responses: {
+            '200': { description: 'Doctor report', content: json(DoctorReportSchema) },
+            '400': errorResponse,
+            '401': errorResponse,
+            '403': errorResponse,
+          },
+        },
+      },
+      '/doctor/repair': {
+        post: {
+          operationId: 'postbox_doctor_repair',
+          description: 'Apply a repair against the report revision.',
+          requestBody: { required: true, content: json(DoctorRepairRequestSchema) },
+          responses: {
+            '200': { description: 'Repair result', content: json(DoctorRepairResultSchema) },
+            '400': errorResponse,
+            '401': errorResponse,
+            '403': errorResponse,
+            '409': errorResponse,
+          },
+        },
+      },
+      '/crew/drain': {
+        get: {
+          operationId: 'getCrewDrainStatus',
+          description: 'Inspect maintenance drain and upgrade readiness.',
+          responses: {
+            '200': { description: 'Drain status', content: json(DrainStatusSchema) },
+            '401': errorResponse,
+            '403': errorResponse,
+          },
+        },
+        post: {
+          operationId: 'postbox_crew_drain',
+          description: 'Arm, resume, or inspect maintenance drain.',
+          requestBody: { content: json(CrewDrainRequestSchema) },
+          responses: {
+            '200': { description: 'Drain status', content: json(DrainStatusSchema) },
+            '400': errorResponse,
+            '401': errorResponse,
+            '403': errorResponse,
+          },
+        },
+      },
       [PREFLIGHT_PATH]: {
         post: {
           operationId: 'crew_preflight',
@@ -554,6 +618,15 @@ export function buildOpenApiDocument(): Record<string, unknown> {
         ConsultationPreparation: PreparationSchema,
         OrdinaryConsultationExecution: OrdinaryExecutionSchema,
         ProjectConfigUpsert: ProjectConfigUpsertSchema,
+        ContextToolStatus: ContextToolStatusSchema,
+        CrewDrainRequest: CrewDrainRequestSchema,
+        DoctorFinding: DoctorFindingSchema,
+        DoctorQuery: DoctorQuerySchema,
+        DoctorRepairRequest: DoctorRepairRequestSchema,
+        DoctorRepairResult: DoctorRepairResultSchema,
+        DoctorReport: DoctorReportSchema,
+        DrainStatus: DrainStatusSchema,
+        ProcessMemorySummary: ProcessMemorySummarySchema,
         PreflightRequest: PreflightRequestSchema,
         PreflightReport: PreflightReportSchema,
         CrewProjectConfig: CrewProjectConfigSchema,

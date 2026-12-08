@@ -11,11 +11,12 @@ import {
   type Tool,
 } from '@modelcontextprotocol/sdk/types.js';
 import { PostboxError } from '../domain/errors';
-import type { AuthContext } from '../http/auth';
+import { requireCaller, type AuthContext } from '../http/auth';
 import type { Services } from '../services/container';
 import { messagingTools } from './tools/messaging';
 import { coordinationTools } from './tools/coordination';
 import { crewTools } from './tools/crew';
+import { doctorTools } from './tools/doctor';
 import { preflightTools } from './tools/preflight';
 import { topicTools } from './tools/topics';
 import { requestReplyTools } from './tools/requestreply';
@@ -29,6 +30,7 @@ export const allTools: ToolDef[] = [
   ...messagingTools,
   ...coordinationTools,
   ...crewTools,
+  ...doctorTools,
   ...preflightTools,
   ...topicTools,
   ...requestReplyTools,
@@ -106,7 +108,11 @@ export function createMcpServer(
           'inputContinuationId' in args));
     try {
       if (!isShared) assertLegacyAccess(services.store, ctx.tenantId, ctx.actorId ?? undefined);
-      const result = await tool.handler(services, ctx, request.params.arguments ?? {});
+      if (tool.name === 'postbox_crew_start') {
+        requireCaller(ctx);
+        services.doctor.assertRunAdmissionAllowed();
+      }
+      const result = await tool.handler(services, ctx, args);
       return { content: [{ type: 'text' as const, text: JSON.stringify(result ?? null) }] };
     } catch (error) {
       if (protect)

@@ -30,6 +30,12 @@ import {
 import type { ProviderDriverId } from '../domain/wave1-types';
 import { githubLogin, gitToken } from './postbox-auth';
 import {
+  doctorCliUsageError,
+  runDoctorCli,
+  runDrainCli,
+  type DoctorCliExitCode,
+} from './postbox-doctor';
+import {
   installSkills,
   lockHome,
   processAlive,
@@ -56,6 +62,9 @@ const USAGE = `Usage
   postbox pause
   postbox resume
   postbox preflight
+  postbox doctor [--scope sqlite|repo|host|pool] [--repo PATH] [--url URL] [--json]
+  postbox doctor repair <reportId> <findingId> --revision N [--repo PATH] [--url URL] [--json]
+  postbox drain [--arm | --resume | --status] [--reason TEXT] [--wait [--timeout-ms N]] [--url URL] [--json]
 `;
 
 type Context = { home: string; systemHome: string; env: NodeJS.ProcessEnv };
@@ -485,7 +494,10 @@ async function preflight(context: Context, signal: AbortSignal) {
   );
 }
 
-export async function runPostbox(args: string[], env = process.env): Promise<void> {
+export async function runPostbox(
+  args: string[],
+  env = process.env,
+): Promise<void | DoctorCliExitCode> {
   const [command, ...rest] = args;
   if (!command || ['help', '--help', '-h'].includes(command)) {
     process.stdout.write(USAGE);
@@ -499,8 +511,11 @@ export async function runPostbox(args: string[], env = process.env): Promise<voi
     home === resolve(systemHome) ||
     home === resolve('/') ||
     protectedDirectories.some((path) => home === path || home.startsWith(path + sep))
-  )
-    throw new Error('Use a dedicated Postbox home directory');
+  ) {
+    const message = 'Use a dedicated Postbox home directory';
+    if (command === 'doctor' || command === 'drain') return doctorCliUsageError(message);
+    throw new Error(message);
+  }
   const context = { home, systemHome, env };
   const controller = new AbortController();
   const abort = () => controller.abort();
@@ -521,6 +536,8 @@ export async function runPostbox(args: string[], env = process.env): Promise<voi
       (rest.length === 0 || (rest.length === 1 && rest[0] === '--json'))
     )
       await status(context, rest[0] === '--json');
+    else if (command === 'doctor') return await runDoctorCli(rest, context, controller.signal);
+    else if (command === 'drain') return await runDrainCli(rest, context, controller.signal);
     else if (rest.length) throw new Error(USAGE);
     else if (command === 'preflight') await preflight(context, controller.signal);
     else if (command === 'pause' || command === 'resume') {
@@ -540,11 +557,15 @@ if (
   (import.meta as ImportMeta & { main?: boolean }).main ||
   (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
 ) {
-  void runPostbox(process.argv.slice(2)).catch((error: unknown) => {
-    const message = error instanceof Error ? error.message : 'Postbox failed';
-    process.stderr.write(
-      `postbox: ${message.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '')}\n`,
-    );
-    process.exitCode = 1;
-  });
+  void runPostbox(process.argv.slice(2))
+    .then((code) => {
+      if (code !== undefined) process.exitCode = code;
+    })
+    .catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : 'Postbox failed';
+      process.stderr.write(
+        `postbox: ${message.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '')}\n`,
+      );
+      process.exitCode = 1;
+    });
 }
