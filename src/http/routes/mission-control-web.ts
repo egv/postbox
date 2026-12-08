@@ -12,8 +12,13 @@ import {
 } from '../../contracts/mission-control';
 import { PostboxError } from '../../domain/errors';
 import { newCorrelationId } from '../../domain/ids';
+import { MAX_RECENT_STEPS } from '../../domain/step-telemetry';
 import { DEFAULT_TENANT, type CrewRun } from '../../domain/types';
-import type { ContributorPoolNodeView, SlotProgressPulse } from '../../domain/wave1-types';
+import type {
+  ContributorPoolNodeView,
+  SanitizedStepCategory,
+  SlotProgressPulse,
+} from '../../domain/wave1-types';
 import type { Services } from '../../services/container';
 import { deriveRunTitle } from '../../services/crew';
 import { resolveAuth } from '../auth';
@@ -146,6 +151,16 @@ const phases = {
   reviewing: 'Reviewing work',
   pushing: 'Publishing changes',
 } satisfies Record<SlotProgressPulse['phase'], string>;
+const stepLabels: Record<SanitizedStepCategory, readonly [string, ...string[]]> = {
+  reading: ['Reading files', 'Running a command'],
+  searching: ['Searching files', 'Searching the web'],
+  editing: ['Editing files'],
+  testing: ['Running checks', 'Running vitest', 'Running pytest', 'Running Jest'],
+  git: ['Running git', 'Inspecting git diff', 'Pushing changes'],
+  subagent: ['Subagent active', 'Subagent finished'],
+  reviewing: ['Reviewing changes'],
+  thinking: ['Working'],
+};
 
 function timestamp(value: string | null): string | null {
   const time = value === null ? NaN : Date.parse(value);
@@ -160,6 +175,22 @@ function publicPulse(pulse: SlotProgressPulse, label?: DisplayLabel): SlotProgre
           pulse.summary ?? '',
         )?.[1]
       : undefined;
+  const recentSteps = pulse.recentSteps
+    ?.slice(-MAX_RECENT_STEPS)
+    .flatMap(({ index, category, label, startedAt, durationMs }) => {
+      const start = timestamp(startedAt);
+      if (!start || !Object.hasOwn(stepLabels, category)) return [];
+      const labels = stepLabels[category];
+      return [
+        {
+          index,
+          category,
+          label: labels.includes(label) ? label : labels[0],
+          startedAt: start,
+          durationMs,
+        },
+      ];
+    });
   return {
     phase: pulse.phase,
     summary:
@@ -169,6 +200,10 @@ function publicPulse(pulse: SlotProgressPulse, label?: DisplayLabel): SlotProgre
     silentSeconds: pulse.silentSeconds,
     isSilent: pulse.isSilent,
     waitReason: pulse.waitReason,
+    ...(recentSteps && { recentSteps }),
+    ...(pulse.stepCount !== undefined && { stepCount: pulse.stepCount }),
+    ...(pulse.activeSubagents !== undefined && { activeSubagents: pulse.activeSubagents }),
+    ...(pulse.tokenUsage !== undefined && { tokenUsage: pulse.tokenUsage }),
   };
 }
 
@@ -297,6 +332,7 @@ function publicBoard(
     })),
     activeMembersCount: board.activeMembersCount,
     historicalMembersCount: board.historicalMembersCount,
+    ...(board.tokenUsage !== undefined && { tokenUsage: board.tokenUsage }),
     charterSha256: null,
     createdAt: timestamp(board.createdAt) ?? '',
     updatedAt: timestamp(board.updatedAt) ?? '',
@@ -449,6 +485,12 @@ nav h2, nav summary { font-size: .9rem; padding: 4px; }
 .card { padding: 7px; margin-bottom: 6px; }
 .card p { margin-top: 4px; overflow-wrap: anywhere; }
 .pills { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 6px; }
+.step-timeline { margin-top: 4px; color: var(--muted); font-size: .8rem; }
+.step-timeline summary { overflow-wrap: anywhere; }
+.step-timeline ol { list-style: none; margin: 3px 0 0; padding: 0 0 0 8px; border-left: 1px solid var(--border); }
+.step-timeline li { display: flex; flex-wrap: wrap; gap: 2px 6px; padding: 2px 0; overflow-wrap: anywhere; }
+.step-timeline .step-category { text-transform: capitalize; }
+.step-timeline .step-label { color: #ecf1f8; }
 @media (max-width: 680px) { body { padding: 14px; } .layout { grid-template-columns: minmax(0, 1fr); } .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } nav { max-height: 45vh; overflow: auto; } }
 `;
 
@@ -469,10 +511,14 @@ let defaultSelected = false;
 let busy = false;
 let queued = false;
 let timer;
+let poolTimelines = new Map();
+let boardTimelines = new Map();
 const historyPanel = byId('history');
 const keyFor = (value) => String(value).replaceAll('_', ' ');
 const tag = (value, warning) => el('span', value, warning ? 'tag amber' : 'tag');
 const silence = (pulse) => 'Silent ' + Math.floor(pulse.silentSeconds / 60) + 'm';
+const tokens = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 });
+const cost = new Intl.NumberFormat('en-US', { maximumFractionDigits: 6, useGrouping: false });
 const link = (label, url) => {
   const a = el('a', label);
   a.href = url;
@@ -480,6 +526,45 @@ const link = (label, url) => {
   a.rel = 'noopener noreferrer';
   return a;
 };
+
+function addUsagePills(target, usage) {
+  if (!usage) return;
+  target.append(tag(tokens.format(usage.totalTokens) + ' tokens'));
+  if (usage.estimatedCostUsd !== null) target.append(tag('≈$' + cost.format(usage.estimatedCostUsd)));
+}
+
+function addPulsePills(target, pulse) {
+  const active = pulse.activeSubagents;
+  if (active > 0) target.append(tag(active + (active === 1 ? ' subagent' : ' subagents')));
+  if (!pulse.recentSteps?.length && pulse.stepCount > 0) {
+    target.append(tag(pulse.stepCount + (pulse.stepCount === 1 ? ' step' : ' steps')));
+  }
+  addUsagePills(target, pulse.tokenUsage);
+}
+
+function stepDuration(ms) {
+  if (ms === null) return 'In progress';
+  if (ms < 1000) return ms + ' ms';
+  if (ms < 60000) return Math.round(ms / 100) / 10 + 's';
+  return Math.floor(ms / 60000) + 'm ' + Math.floor(ms / 1000 % 60) + 's';
+}
+
+function addStepTimeline(target, pulse, key, previous, current) {
+  const steps = pulse.recentSteps;
+  if (!steps?.length) return;
+  const count = pulse.stepCount > steps.length ? steps.length + ' of ' + pulse.stepCount : steps.length;
+  const details = el('details', undefined, 'step-timeline');
+  details.open = previous.get(key)?.open ?? false;
+  const list = el('ol');
+  for (const step of steps) {
+    const item = el('li');
+    item.append(el('span', step.category, 'step-category'), el('span', step.label, 'step-label'), el('span', stepDuration(step.durationMs)));
+    list.append(item);
+  }
+  details.append(el('summary', 'Live step timeline · ' + count + (count === 1 ? ' step' : ' steps')), list);
+  current.set(key, details);
+  target.append(details);
+}
 
 function selectRun(id) {
   if (id === selected) return;
@@ -510,26 +595,35 @@ function paintRuns(id, runs, attention) {
 
 function paintPool(nodes) {
   const pool = byId('pool');
+  const timelines = new Map();
   pool.replaceChildren();
   if (!nodes.length) pool.append(el('p', 'No active contributors', 'muted'));
   for (const node of nodes) {
     const row = el('article', undefined, 'contributor');
     row.append(el('h3', '@' + (node.githubLogin || node.userId)), el('p', [node.hostLabel, node.providers.join(', ') || 'Provider unavailable', node.busySlots + '/' + node.maxSlots + ' busy'].join(' · '), 'muted'));
     if (node.state === 'paused_limit') row.append(tag('Hibernating', true));
-    for (const slot of node.activeAssignments) {
+    for (const [index, slot] of node.activeAssignments.entries()) {
       const pulse = slot.pulse;
       const activity = el('p', [slot.taskId?.replace('task-', 'Task '), pulse.summary || keyFor(pulse.phase)].filter(Boolean).join(' · '));
       if (pulse.isSilent) activity.append(' ', tag(silence(pulse), true));
       row.append(activity);
+      const pills = el('div', undefined, 'pills');
+      addPulsePills(pills, pulse);
+      if (pills.childElementCount) row.append(pills);
+      const key = JSON.stringify([node.nodeId, slot.runId, slot.taskId, slot.role, index]);
+      addStepTimeline(row, pulse, key, poolTimelines, timelines);
     }
     pool.append(row);
   }
+  poolTimelines = timelines;
 }
 
 function paintBoard(board) {
   const target = byId('board');
+  const timelines = new Map();
   const heading = el('header', undefined, 'board-title');
   heading.append(el('h2', board.title), tag(keyFor(board.state), board.bucket === 'needs_attention'));
+  addUsagePills(heading, board.tokenUsage);
   if (board.github?.issueUrl) heading.append(link('GitHub issue #' + board.github.issueNumber, board.github.issueUrl));
   if (board.github?.prUrl) heading.append(link('PR #' + board.github.prNumber, board.github.prUrl));
   const waveLabel = board.totalWaves ? 'Wave ' + board.currentWave + ' of ' + board.totalWaves : 'Awaiting plan';
@@ -570,14 +664,21 @@ function paintBoard(board) {
           if (count) pills.append(tag(severity.toUpperCase() + ' ' + count, severity === 'p1'));
         }
         if (task.decisionsCount) pills.append(tag(task.decisionsCount + (task.decisionsCount === 1 ? ' decision' : ' decisions')));
-        if (task.assignee?.pulse?.isSilent) pills.append(tag(silence(task.assignee.pulse), true));
+        const pulse = task.assignee?.pulse;
+        if (pulse?.isSilent) pills.append(tag(silence(pulse), true));
+        if (pulse) addPulsePills(pills, pulse);
         if (pills.childElementCount) card.append(pills);
+        if (pulse) {
+          const key = JSON.stringify([board.runId, task.taskId, task.attempt, task.assignee.actorId]);
+          addStepTimeline(card, pulse, key, boardTimelines, timelines);
+        }
         stage.append(card);
       }
       columns.append(stage);
     }
     target.append(waveSection);
   }
+  boardTimelines = timelines;
 }
 
 async function load(path, query) {
