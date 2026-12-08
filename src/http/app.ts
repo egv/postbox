@@ -1,7 +1,8 @@
 import { registerConsultationRoutes } from './routes/consultations';
 import { sharedCorrelationId } from '../contracts/shared';
 import { registerSharedRoutes } from './routes/shared';
-import Fastify, { type FastifyInstance } from 'fastify';
+import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
+import { requireCaller, resolveAuth } from './auth';
 import { inputError } from '../contracts/crew-input';
 import { protectedHttp } from './input-auth';
 import { newCorrelationId } from '../domain/ids';
@@ -12,6 +13,7 @@ import { registerActorRoutes } from './routes/actors';
 import { registerMessagingRoutes } from './routes/messaging';
 import { registerCoordinationRoutes } from './routes/coordination';
 import { registerCrewRoutes } from './routes/crew';
+import { registerDoctorRoutes } from './routes/doctor';
 import { registerPreflightRoutes } from './routes/preflight';
 import { registerModelsRoutes } from './routes/models';
 import { registerTopicRoutes } from './routes/topics';
@@ -24,6 +26,13 @@ declare module 'fastify' {
   interface FastifyRequest {
     correlationId: string;
   }
+}
+
+function isCrewStart(request: FastifyRequest): boolean {
+  const path = request.routeOptions.url;
+  return (
+    request.method === 'POST' && (path === '/v1/crew/runs' || path === '/v1/crew/runs/from-thread')
+  );
 }
 
 export function buildApp(
@@ -50,7 +59,14 @@ export function buildApp(
   app.setErrorHandler(
     (error: Error & { validation?: unknown; statusCode?: number }, request, reply) => {
       if (protectedHttp(services, request)) {
-        const body = inputError(error, request.routeOptions.url?.endsWith('/:id/plan'));
+        // Native starts keep their protected error shape when drain holds admission.
+        const body =
+          isCrewStart(request) &&
+          error instanceof PostboxError &&
+          error.code === 'CONFLICT' &&
+          error.message === 'engine is draining for maintenance'
+            ? { code: error.code, message: error.message, detail: 'coordination_hold' }
+            : inputError(error, request.routeOptions.url?.endsWith('/:id/plan'));
         void reply.status(httpStatusForCode[body.code]).send(body);
         return;
       }
@@ -118,10 +134,16 @@ export function buildApp(
 
   app.register(
     async (v1) => {
+      v1.addHook('preHandler', async (request) => {
+        if (!isCrewStart(request)) return;
+        requireCaller(resolveAuth(services, request));
+        services.doctor.assertRunAdmissionAllowed();
+      });
       registerActorRoutes(v1, services);
       registerMessagingRoutes(v1, services);
       registerCoordinationRoutes(v1, services);
       registerCrewRoutes(v1, services);
+      registerDoctorRoutes(v1, services);
       registerPreflightRoutes(v1, services);
       registerMissionControlRoutes(v1, services);
       registerConsultationRoutes(v1, services);

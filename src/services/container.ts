@@ -3,6 +3,7 @@ import type { OrdinaryConsultationRuntime } from '../domain/ordinary-consultatio
 import { validateSharedConfiguration } from '../contracts/shared';
 import { SharedService } from './shared';
 import { MissionControlService } from './mission-control';
+import { DoctorService } from './doctor';
 import type { Clock } from '../domain/clock';
 import { systemClock } from '../domain/clock';
 import type { Config } from '../config/config';
@@ -36,6 +37,7 @@ export interface Services {
   config: Config;
   shared?: SharedService;
   missionControl: MissionControlService;
+  doctor: DoctorService;
   store: Store;
   clock: Clock;
   wakeup: WakeupRegistry;
@@ -89,8 +91,25 @@ export function buildServices(
   const crewRoles = new CrewRolesService(store);
   const crewProjects = new CrewProjectsService(store, config);
   const projectConfig = new ProjectConfigService(config);
+  const doctor = new DoctorService(store, clock, config);
+  // Start may await project resolution before inserting the run. Fence at the
+  // insert as well so a concurrent drain cannot admit that run afterward.
+  const admissionStore = new Proxy(store, {
+    get(target, key): unknown {
+      if (key === 'insertCrewRun') {
+        const insertCrewRun: Store['insertCrewRun'] = (run) => {
+          doctor.assertRunAdmissionAllowed();
+          target.insertCrewRun(run);
+          doctor.trackRunTenant(run.tenantId);
+        };
+        return insertCrewRun;
+      }
+      const value: unknown = Reflect.get(target, key);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
   const crew = new CrewService(
-    store,
+    admissionStore,
     clock,
     spawner,
     config,
@@ -126,6 +145,7 @@ export function buildServices(
     config,
     ...(shared ? { shared } : {}),
     missionControl: new MissionControlService(store, clock, config, presence, shared),
+    doctor,
     store,
     clock,
     wakeup,
