@@ -1,7 +1,10 @@
 import { resolve } from 'node:path';
+import { Value } from '@sinclair/typebox/value';
 import type { Config } from '../config/config';
 import {
   pipelineStages,
+  SanitizedStepEventSchema,
+  TurnTokenUsageSchema,
   type CrewBoardResponse,
   type CrewStatsQuery,
   type CrewStatsResponse,
@@ -12,6 +15,7 @@ import {
 import type { Clock } from '../domain/clock';
 import { PostboxError } from '../domain/errors';
 import type { SharedAssignmentRecord, SharedRunRecord, SharedScopeRecord } from '../domain/shared';
+import { MAX_RECENT_STEPS, sumTokenUsage } from '../domain/step-telemetry';
 import { isCurrentAttemptShipped } from '../domain/taskgraph';
 import type { CrewActivityEvent, CrewMember, CrewRun, Review, Task } from '../domain/types';
 import type {
@@ -23,6 +27,7 @@ import type {
   RunLifecycleBucket,
   SlotProgressPulse,
   StageDurationTelemetry,
+  TurnTokenUsage,
   WaitReason,
 } from '../domain/wave1-types';
 import type { Store } from '../store/store';
@@ -34,6 +39,10 @@ import type { SharedService } from './shared';
 type Card = CrewBoardResponse['tasks'][number];
 type RunState = CrewBoardResponse['state'];
 type Slot = ContributorPoolNodeView['activeAssignments'][number];
+type SlotTelemetry = Pick<
+  SlotProgressPulse,
+  'recentSteps' | 'stepCount' | 'activeSubagents' | 'tokenUsage'
+>;
 type Wait = { waitReason: WaitReason; waitDiagnostic?: WaitDiagnostic };
 type Entry = { run: CrewRun; shared?: SharedRunRecord; scope?: SharedScopeRecord; project: string };
 type RunData = {
@@ -141,11 +150,46 @@ function findings(reviews: readonly Review[]): BoardTaskCardView['findingsSummar
   return counts;
 }
 
+function progressCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function readTokenUsage(value: unknown): TurnTokenUsage | undefined {
+  if (!Value.Check(TurnTokenUsageSchema, value)) return undefined;
+  const { inputTokens, cachedInputTokens, outputTokens, totalTokens, estimatedCostUsd } = value;
+  return { inputTokens, cachedInputTokens, outputTokens, totalTokens, estimatedCostUsd };
+}
+
+function pulseTelemetry(report: unknown): SlotTelemetry {
+  if (!report || typeof report !== 'object') return {};
+  const telemetry: SlotTelemetry = {};
+  if ('recentSteps' in report && Array.isArray(report.recentSteps)) {
+    telemetry.recentSteps = report.recentSteps.slice(-MAX_RECENT_STEPS).flatMap((step: unknown) => {
+      if (!Value.Check(SanitizedStepEventSchema, step)) return [];
+      const { index, category, label, durationMs } = step;
+      const startedAt = isoTimestamp(step.startedAt);
+      return startedAt
+        ? [{ index, category, label: displayText(label, 120), startedAt, durationMs }]
+        : [];
+    });
+  }
+  if ('stepCount' in report && progressCount(report.stepCount))
+    telemetry.stepCount = report.stepCount;
+  if ('activeSubagents' in report && progressCount(report.activeSubagents))
+    telemetry.activeSubagents = report.activeSubagents;
+  if ('tokenUsage' in report) {
+    const usage = report.tokenUsage === null ? null : readTokenUsage(report.tokenUsage);
+    if (usage !== undefined) telemetry.tokenUsage = usage;
+  }
+  return telemetry;
+}
+
 function pulseAt(
   phase: SlotProgressPulse['phase'],
   summary: string | null,
   lastProgressAt: string | null,
   now: number,
+  report: unknown,
 ): SlotProgressPulse {
   const progress = lastProgressAt ? Date.parse(lastProgressAt) : NaN;
   const silentSeconds = Number.isFinite(progress)
@@ -159,6 +203,7 @@ function pulseAt(
     silentSeconds,
     isSilent,
     waitReason: isSilent ? 'silent_member' : 'none',
+    ...pulseTelemetry(report),
   };
 }
 
@@ -174,7 +219,7 @@ function quotaPaused(quotas: readonly QuotaWindowState[], provider: string): boo
   return quotas.some((quota) => quota.provider === provider && quota.state === 'paused_limit');
 }
 
-function quotaTimestamp(value: string | null): string | null {
+function isoTimestamp(value: string | null): string | null {
   const timestamp = value === null ? NaN : Date.parse(value);
   return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : null;
 }
@@ -434,6 +479,10 @@ export class MissionControlService {
     const live = members.filter(isLive);
     const byId = new Map(members.map((member) => [member.id, member]));
     const local = shared ? [] : live.map((member) => this.localSlot(run, member, data, now, state));
+    const assignments = shared?.coordination?.assignments.filter(activeAssignment) ?? [];
+    const sharedPulses = new Map(
+      assignments.map((assignment) => [assignment.assignmentId, this.sharedPulse(assignment, now)]),
+    );
     const activity = new Map(
       local.flatMap(({ activeAssignments }) =>
         activeAssignments.map((slot) => [slot.taskId, slot] as const),
@@ -482,11 +531,8 @@ export class MissionControlService {
         (reason === 'needs_decision' && pending.length === 0));
     const cards: Card[] = data.tasks.map((task) => {
       const reviews = data.reviews.get(task.id) ?? [];
-      const lease = shared?.coordination?.assignments.find(
-        (assignment) =>
-          activeAssignment(assignment) &&
-          assignment.taskId === task.id &&
-          assignment.attempt === task.attempt,
+      const lease = assignments.find(
+        (assignment) => assignment.taskId === task.id && assignment.attempt === task.attempt,
       );
       const assignee = byId.get(lease?.memberId ?? task.claimedBy ?? '');
       const session = lease && this.store.getSharedSession(run.tenantId, lease.sessionId);
@@ -555,7 +601,7 @@ export class MissionControlService {
                 ...(assignee.host ? { host: assignee.host } : {}),
                 memberState: assignee.state,
                 pulse: lease
-                  ? this.sharedPulse(lease, now)
+                  ? (sharedPulses.get(lease.assignmentId) ?? null)
                   : (activity.get(task.id)?.pulse ?? null),
               }
             : null,
@@ -593,6 +639,13 @@ export class MissionControlService {
               ? diagnostic('waiting_on_planner', 'Waiting for the plan')
               : noWait;
     const issueNumber = shared?.projection?.parentIssueNumber ?? null;
+    const activePulses = shared
+      ? [...sharedPulses.values()]
+      : local.flatMap(({ activeAssignments }) => activeAssignments.map(({ pulse }) => pulse));
+    const tokenUsage = sumTokenUsage([
+      readTokenUsage(run.summary?.tokenUsage),
+      ...activePulses.map((pulse) => pulse.tokenUsage),
+    ]);
     const board: CrewBoardResponse = {
       runId: run.id,
       sourceKind: shared ? 'shared_github' : 'local_crew',
@@ -633,6 +686,7 @@ export class MissionControlService {
       tasks: cards,
       activeMembersCount: live.length,
       historicalMembersCount: members.length - live.length,
+      ...(tokenUsage && { tokenUsage }),
       charterSha256: charterHash?.length === 64 ? gitSha(charterHash) : null,
       createdAt: run.createdAt,
       updatedAt: run.updatedAt,
@@ -783,6 +837,7 @@ export class MissionControlService {
       report.summary ?? member.currentActivity,
       lastProgressAt,
       now,
+      report,
     );
     const task = data.tasks.find((item) => item.claimedBy === member.id && isWorking(item));
     const model =
@@ -824,14 +879,14 @@ export class MissionControlService {
 
   private quotaStates(tenantId: string, nodeId: string): QuotaWindowState[] {
     return this.store.listSlotQuotaStates(tenantId, nodeId).flatMap((quota) => {
-      const updatedAt = quotaTimestamp(quota.updatedAt);
+      const updatedAt = isoTimestamp(quota.updatedAt);
       if (!updatedAt) return [];
       return [
         {
           provider: quota.provider,
           state: quota.state,
           utilizationPct: Number.isFinite(quota.utilizationPct) ? quota.utilizationPct : null,
-          resetsAt: quotaTimestamp(quota.resetsAt),
+          resetsAt: isoTimestamp(quota.resetsAt),
           reason: quota.reason ? displayText(quota.reason, 120) : null,
           updatedAt,
         },
@@ -851,6 +906,7 @@ export class MissionControlService {
       progress?.summary ?? null,
       progress?.lastProgressAt ?? progressAt,
       now,
+      progress,
     );
   }
 

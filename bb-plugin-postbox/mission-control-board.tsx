@@ -1,8 +1,15 @@
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import type { CrewBoardResponse, MissionControlResponse } from '../src/contracts/mission-control';
-import type { PipelineStage, SlotProgressPulse, WaitReason } from '../src/domain/wave1-types';
+import type {
+  PipelineStage,
+  SlotProgressPulse,
+  TurnTokenUsage,
+  WaitReason,
+} from '../src/domain/wave1-types';
 
 type TaskCardData = CrewBoardResponse['tasks'][number];
+
+const ULID_RE = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
 
 const stages: Array<{ key: PipelineStage; label: string }> = [
   { key: 'clarifying', label: 'Clarifying' },
@@ -12,6 +19,15 @@ const stages: Array<{ key: PipelineStage; label: string }> = [
   { key: 'in_qa', label: 'QA' },
   { key: 'delivered', label: 'Delivered' },
 ];
+
+const stageLabels: Record<PipelineStage, string> = {
+  clarifying: 'Clarifying',
+  queued: 'Queued',
+  in_dev: 'In Dev',
+  in_review: 'Code Review',
+  in_qa: 'QA',
+  delivered: 'Delivered',
+};
 
 const waitLabels: Record<WaitReason, string> = {
   none: '',
@@ -32,6 +48,44 @@ export function shortTaskId(id: string, runId: string): string {
   return id.startsWith(`${runId}:`) ? id.slice(runId.length + 1) : id;
 }
 
+export function formatActorLabel(actorId: string, role?: string | null): string {
+  if (ULID_RE.test(actorId)) {
+    return `${role ? `${role} ` : ''}#${actorId.slice(-6)}`;
+  }
+  return actorId;
+}
+
+export function formatSlotRunLabel(runId: string, runTitle?: string): string {
+  if (!ULID_RE.test(runId)) return runId;
+  const trimmed = runTitle?.trim();
+  if (!trimmed) return `#${runId.slice(-6)}`;
+  const shortTitle = trimmed.length > 34 ? `${trimmed.slice(0, 31).trimEnd()}…` : trimmed;
+  return `${shortTitle} (#${runId.slice(-6)})`;
+}
+
+export function distinctSubtitle(title: string, description?: string | null): string | null {
+  const cleanDesc = description?.trim();
+  if (!cleanDesc) return null;
+  const cleanTitle = title.trim();
+  if (!cleanTitle || cleanDesc === cleanTitle) return null;
+  const stem = cleanTitle.replace(/(?:…|\.{3})\s*$/, '').trim();
+  if (stem.length >= 20) {
+    const prefix = stem.slice(0, Math.max(20, stem.length - 4));
+    if (cleanDesc.startsWith(prefix)) return null;
+  }
+  return cleanDesc;
+}
+
+function defaultInspectTask(tasks: ReadonlyArray<TaskCardData>): TaskCardData | undefined {
+  return (
+    tasks.find((task) => task.state === 'needs_human' || task.ownerNeeded) ??
+    tasks.find((task) => task.stage === 'in_dev') ??
+    tasks.find((task) => task.stage === 'in_review' || task.stage === 'in_qa') ??
+    tasks.find((task) => task.stage !== 'delivered') ??
+    tasks[0]
+  );
+}
+
 function duration(seconds: number): string {
   const value = Math.max(0, Math.floor(seconds));
   if (value < 60) return `${value}s`;
@@ -47,12 +101,19 @@ function age(timestamp: string | null, nowMs: number): string | null {
 
 function WaitBadge({ reason, detail }: { reason: WaitReason; detail?: string }) {
   const label = detail || waitLabels[reason];
-  return label ? <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{label}</span> : null;
+  if (!label) return null;
+  const tone =
+    reason === 'waiting_on_github_author' ||
+    reason === 'waiting_on_operator_triage' ||
+    reason === 'integration_conflict'
+      ? 'bg-amber-500/15 font-medium text-amber-700 dark:text-amber-400'
+      : 'bg-muted text-muted-foreground';
+  return <span className={`rounded px-1.5 py-0.5 text-xs ${tone}`}>{label}</span>;
 }
 
 function TaskAttempt({ task }: { task: TaskCardData }) {
   return task.maxAttempts > 0 ? (
-    <span>
+    <span className="tabular-nums text-muted-foreground">
       Attempt {task.attempt + 1}/{task.maxAttempts}
     </span>
   ) : null;
@@ -63,6 +124,65 @@ function blockingDependencies(task: TaskCardData, tasksById?: ReadonlyMap<string
   return (
     task.waitDiagnostic?.dependencyIds ??
     task.dependsOn.filter((id) => tasksById?.get(id)?.stage !== 'delivered')
+  );
+}
+
+const tokenFormat = new Intl.NumberFormat('en-US', {
+  notation: 'compact',
+  maximumFractionDigits: 1,
+});
+const costFormat = new Intl.NumberFormat('en-US', {
+  maximumFractionDigits: 6,
+  useGrouping: false,
+});
+const telemetryPill = 'rounded bg-muted px-1.5 py-0.5 text-xs tabular-nums';
+
+function TokenUsagePills({ usage }: { usage: TurnTokenUsage }) {
+  return (
+    <>
+      <span className={telemetryPill}>{tokenFormat.format(usage.totalTokens)} tokens</span>
+      {usage.estimatedCostUsd !== null && (
+        <span className={telemetryPill}>≈${costFormat.format(usage.estimatedCostUsd)}</span>
+      )}
+    </>
+  );
+}
+
+function stepDuration(ms: number | null): string {
+  if (ms === null) return 'In progress';
+  if (ms < 1000) return `${ms} ms`;
+  if (ms < 60_000) return `${Math.round(ms / 100) / 10}s`;
+  return duration(ms / 1000);
+}
+
+function StepTimeline({
+  recentSteps,
+  stepCount = 0,
+}: Pick<SlotProgressPulse, 'recentSteps' | 'stepCount'>) {
+  if (!recentSteps?.length) {
+    return stepCount > 0 ? (
+      <span className={telemetryPill}>
+        {stepCount} {stepCount === 1 ? 'step' : 'steps'}
+      </span>
+    ) : null;
+  }
+  const count =
+    stepCount > recentSteps.length ? `${recentSteps.length} of ${stepCount}` : recentSteps.length;
+  return (
+    <details className="basis-full">
+      <summary className="cursor-pointer break-words">
+        Live step timeline · {count} {count === 1 ? 'step' : 'steps'}
+      </summary>
+      <ol className="mt-1 space-y-0.5 border-l border-border pl-2">
+        {recentSteps.map((step) => (
+          <li key={step.index} className="flex flex-wrap gap-x-1.5 break-words">
+            <span className="capitalize">{step.category}</span>
+            <span className="text-foreground">{step.label}</span>
+            <span className="tabular-nums">{stepDuration(step.durationMs)}</span>
+          </li>
+        ))}
+      </ol>
+    </details>
   );
 }
 
@@ -79,8 +199,9 @@ export function ProgressPulse({
   const elapsed = nowMs === undefined || !startedAt ? null : age(startedAt, nowMs);
   const progressAge = nowMs === undefined ? null : age(pulse.lastProgressAt, nowMs);
   const silentMinutes = Math.floor(pulse.silentSeconds / 60);
+  const subagents = pulse.activeSubagents ?? 0;
   return (
-    <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+    <div className="inline-flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
       <span className="break-words capitalize">{pulse.phase}</span>
       {pulse.summary && <span className="break-words">{pulse.summary}</span>}
       {elapsed ? (
@@ -97,12 +218,20 @@ export function ProgressPulse({
         </span>
       )}
       <WaitBadge reason={pulse.waitReason} />
-    </span>
+      {subagents > 0 && (
+        <span className={telemetryPill}>
+          {subagents} {subagents === 1 ? 'subagent' : 'subagents'}
+        </span>
+      )}
+      {pulse.tokenUsage && <TokenUsagePills usage={pulse.tokenUsage} />}
+      <StepTimeline recentSteps={pulse.recentSteps} stepCount={pulse.stepCount} />
+    </div>
   );
 }
 
 export function NowPulseStrip({ snapshot }: { snapshot: MissionControlResponse }) {
   const runs = [...snapshot.buckets.needsAttention, ...snapshot.buckets.active];
+  const runsById = new Map(runs.map((run) => [run.runId, run]));
   const nodes = snapshot.contributorPool.filter((node) => node.state !== 'offline');
   const waiting = runs.flatMap((run) =>
     run.tasks
@@ -121,6 +250,7 @@ export function NowPulseStrip({ snapshot }: { snapshot: MissionControlResponse }
     runs.map((run) => [run.runId, new Map(run.tasks.map((task) => [task.taskId, task]))]),
   );
   const { needsAuthor, needsTriage } = snapshot.attentionCounts;
+  const activeSlotCount = nodes.reduce((sum, node) => sum + node.activeAssignments.length, 0);
   return (
     <section
       aria-label="Now Pulse"
@@ -128,25 +258,35 @@ export function NowPulseStrip({ snapshot }: { snapshot: MissionControlResponse }
     >
       <div className="flex flex-wrap items-center gap-2 text-xs">
         <h3 className="mr-auto text-sm font-semibold">Now</h3>
+        {activeSlotCount > 0 && (
+          <span className="rounded bg-blue-500/15 px-1.5 py-0.5 font-medium text-blue-700 dark:text-blue-400">
+            {activeSlotCount} active
+          </span>
+        )}
         {needsAuthor > 0 && (
-          <span className="rounded bg-amber-500/15 px-1.5 py-0.5">Needs Author {needsAuthor}</span>
+          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-medium text-amber-700 dark:text-amber-400">
+            Needs Author {needsAuthor}
+          </span>
         )}
         {needsTriage > 0 && (
-          <span className="rounded bg-muted px-1.5 py-0.5">Needs Triage {needsTriage}</span>
+          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-medium text-amber-700 dark:text-amber-400">
+            Needs Triage {needsTriage}
+          </span>
         )}
       </div>
-      <ul aria-label="Active slots" className="max-h-28 space-y-1 overflow-y-auto text-xs">
+      <ul aria-label="Active slots" className="max-h-32 space-y-1.5 overflow-y-auto text-xs">
         {nodes.flatMap((node) =>
           node.activeAssignments.map((slot, index) => {
+            const runBoard = runsById.get(slot.runId);
             const task = slot.taskId ? tasksByRun.get(slot.runId)?.get(slot.taskId) : undefined;
             return (
               <li
                 key={`${node.nodeId}:${slot.runId}:${slot.taskId ?? slot.role}:${index}`}
-                className="flex flex-wrap items-center gap-x-2 gap-y-1"
+                className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded border border-border/60 bg-muted/20 px-2 py-1"
               >
                 <span className="break-words font-medium">
                   {[
-                    slot.runId,
+                    formatSlotRunLabel(slot.runId, runBoard?.title),
                     slot.taskId && shortTaskId(slot.taskId, slot.runId),
                     slot.role,
                     node.providers.join(', '),
@@ -191,15 +331,49 @@ export function NowPulseStrip({ snapshot }: { snapshot: MissionControlResponse }
   );
 }
 
+function FindingBadges({ task }: { task: TaskCardData }) {
+  const { p1, p2, p3 } = task.findingsSummary;
+  const hasFindings = p1 > 0 || p2 > 0 || p3 > 0;
+  return (
+    <>
+      {task.stage === 'delivered' && p1 === 0 && p2 === 0 && (
+        <span className="rounded bg-green-500/15 px-1.5 py-0.5 font-medium text-green-700 dark:text-green-400">
+          SHIP
+        </span>
+      )}
+      {hasFindings &&
+        (['p1', 'p2', 'p3'] as const)
+          .filter((severity) => task.findingsSummary[severity] > 0)
+          .map((severity) => {
+            const tone =
+              severity === 'p1'
+                ? 'bg-destructive/15 font-medium text-destructive'
+                : severity === 'p2'
+                  ? 'bg-amber-500/15 font-medium text-amber-700 dark:text-amber-400'
+                  : 'bg-muted text-muted-foreground';
+            return (
+              <span key={severity} className={`rounded px-1.5 py-0.5 ${tone}`}>
+                {severity.toUpperCase()} {task.findingsSummary[severity]}
+              </span>
+            );
+          })}
+    </>
+  );
+}
+
 function TaskCard({
   task,
   runId,
   tasksById,
+  selected,
+  onSelect,
   children,
 }: {
   task: TaskCardData;
   runId: string;
   tasksById: ReadonlyMap<string, TaskCardData>;
+  selected: boolean;
+  onSelect: () => void;
   children?: ReactNode;
 }) {
   const blockers = blockingDependencies(task, tasksById);
@@ -207,35 +381,43 @@ function TaskCard({
     task.waitReason === 'waiting_on_dependencies' && blockers.length
       ? undefined
       : task.waitDiagnostic?.detail;
+  const titleText = task.title || shortTaskId(task.taskId, runId);
+  const subtitle = distinctSubtitle(titleText, task.description);
+  const shortKey = shortTaskId(task.taskId, runId);
   return (
-    <li className="min-w-0 space-y-1 rounded border border-border bg-card p-2 text-sm">
-      <p className="break-words font-medium">{task.title || shortTaskId(task.taskId, runId)}</p>
-      {task.description && task.description !== task.title && (
-        <p
-          className="line-clamp-2 break-words text-xs text-muted-foreground"
-          title={task.description}
-        >
-          {task.description}
+    <li
+      onClick={onSelect}
+      className={`min-w-0 cursor-pointer space-y-1.5 rounded-md border p-2.5 text-sm transition-colors ${
+        selected
+          ? 'border-blue-500/60 bg-blue-500/5'
+          : 'border-border bg-card hover:border-border/90 hover:bg-muted/20'
+      }`}
+    >
+      <div className="flex items-start justify-between gap-2">
+        <p className="line-clamp-2 min-w-0 flex-1 break-words font-medium leading-snug">
+          {titleText}
+        </p>
+        <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+          {shortKey}
+        </span>
+      </div>
+      {subtitle && (
+        <p className="line-clamp-2 break-words text-xs text-muted-foreground" title={subtitle}>
+          {subtitle}
         </p>
       )}
       <div className="flex flex-wrap items-center gap-1.5 text-xs">
         <TaskAttempt task={task} />
         {task.host && (
-          <span className="rounded border border-border px-1.5 py-0.5 font-mono">
-            {task.host}
-          </span>
+          <span className="rounded border border-border px-1.5 py-0.5 font-mono">{task.host}</span>
         )}
         {task.ownerNeeded && <WaitBadge reason="waiting_on_github_author" />}
         {(!task.ownerNeeded || task.waitReason !== 'waiting_on_github_author' || detail) && (
           <WaitBadge reason={task.waitReason} detail={detail} />
         )}
-        {(['p1', 'p2', 'p3'] as const).map((severity) => (
-          <span key={severity} className="rounded bg-muted px-1.5 py-0.5">
-            {severity.toUpperCase()} {task.findingsSummary[severity]}
-          </span>
-        ))}
+        <FindingBadges task={task} />
         {task.decisionsCount > 0 && (
-          <span>
+          <span className="text-muted-foreground">
             {task.decisionsCount} {task.decisionsCount === 1 ? 'decision' : 'decisions'}
           </span>
         )}
@@ -259,17 +441,119 @@ function TaskCard({
         </ul>
       )}
       {task.assignee && (
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
-          <span className="break-words">
-            {task.assignee.githubLogin ? `@${task.assignee.githubLogin}` : task.assignee.actorId}
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-border/50 pt-1.5 text-xs">
+          <span className="break-words font-mono text-[11px] text-foreground/90">
+            {task.assignee.githubLogin
+              ? `@${task.assignee.githubLogin}`
+              : formatActorLabel(task.assignee.actorId, task.role)}
           </span>
-          {task.assignee.provider && <span>{task.assignee.provider}</span>}
+          {task.assignee.provider && (
+            <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
+              {task.assignee.provider}
+            </span>
+          )}
           {task.assignee.host && <span className="font-mono">{task.assignee.host}</span>}
           {task.assignee.pulse && <ProgressPulse pulse={task.assignee.pulse} />}
         </div>
       )}
-      {children}
+      {children && (
+        <div
+          onClick={(event) => {
+            event.stopPropagation();
+          }}
+        >
+          {children}
+        </div>
+      )}
     </li>
+  );
+}
+
+function TaskXRayInspector({
+  task,
+  runId,
+  tasksById,
+}: {
+  task: TaskCardData;
+  runId: string;
+  tasksById: ReadonlyMap<string, TaskCardData>;
+}) {
+  const shortKey = shortTaskId(task.taskId, runId);
+  const pulse = task.assignee?.pulse;
+  const steps = pulse?.recentSteps ?? [];
+  const blockers = blockingDependencies(task, tasksById);
+  const fullBrief = task.description?.trim() || task.title || shortKey;
+  return (
+    <aside
+      aria-label="Task X-Ray"
+      className="space-y-2 rounded-md border border-border bg-muted/20 p-3 text-xs"
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="rounded bg-blue-500/15 px-1.5 py-0.5 font-mono text-[11px] font-semibold uppercase tracking-wide text-blue-700 dark:text-blue-400">
+          Task X-Ray
+        </span>
+        <span className="font-mono font-medium text-foreground">{shortKey}</span>
+        <span className="rounded border border-border bg-card px-1.5 py-0.5">
+          {stageLabels[task.stage]}
+        </span>
+        <span className="text-muted-foreground">Wave {task.waveIndex}</span>
+        {task.maxAttempts > 0 && (
+          <span className="tabular-nums text-muted-foreground">
+            Cycle {task.attempt + 1} of {task.maxAttempts}
+          </span>
+        )}
+        {task.reviewedSha && (
+          <span className="rounded bg-card px-1.5 py-0.5 font-mono">
+            reviewed {task.reviewedSha.slice(0, 8)}
+          </span>
+        )}
+        {task.integratedSha && (
+          <span className="rounded bg-green-500/15 px-1.5 py-0.5 font-mono text-green-700 dark:text-green-400">
+            integrated {task.integratedSha.slice(0, 8)}
+          </span>
+        )}
+        {pulse?.tokenUsage && <TokenUsagePills usage={pulse.tokenUsage} />}
+      </div>
+      <p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-foreground/90">
+        {fullBrief}
+      </p>
+      {blockers.length > 0 && (
+        <p className="text-amber-700 dark:text-amber-400">
+          Blocked by: {blockers.map((id) => shortTaskId(id, runId)).join(', ')}
+        </p>
+      )}
+      {steps.length > 0 && (
+        <div className="space-y-1 border-t border-border/60 pt-2">
+          <div className="flex items-center justify-between text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+            <span>Step Stream</span>
+            <span>
+              {pulse?.stepCount && pulse.stepCount > steps.length
+                ? `${steps.length} of ${pulse.stepCount}`
+                : steps.length}{' '}
+              recorded
+            </span>
+          </div>
+          <ol className="space-y-1 font-mono text-[11px]">
+            {steps.map((step) => (
+              <li
+                key={step.index}
+                className="flex flex-wrap items-center justify-between gap-2 rounded bg-card/80 px-2 py-1"
+              >
+                <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <span className="rounded bg-muted px-1 py-0.5 uppercase text-muted-foreground">
+                    {step.category}
+                  </span>
+                  <span className="break-words text-foreground">{step.label}</span>
+                </span>
+                <span className="shrink-0 tabular-nums text-muted-foreground">
+                  {stepDuration(step.durationMs)}
+                </span>
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
+    </aside>
   );
 }
 
@@ -280,6 +564,8 @@ export function PipelineBoard({
   board: CrewBoardResponse;
   renderTaskActions?: (task: TaskCardData) => ReactNode;
 }) {
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [waveFilter, setWaveFilter] = useState<number | 'all'>('all');
   const { currentWave, totalWaves, horizon } = board;
   const tasksById = new Map(board.tasks.map((task) => [task.taskId, task]));
   const waves = new Map<number, TaskCardData[]>();
@@ -288,10 +574,28 @@ export function PipelineBoard({
     wave.push(task);
     waves.set(task.waveIndex, wave);
   }
+  const sortedWaves = [...waves].sort(([a], [b]) => a - b);
+  const visibleWaves =
+    waveFilter === 'all' || !waves.has(waveFilter)
+      ? sortedWaves
+      : sortedWaves.filter(([wave]) => wave === waveFilter);
+  const inspectedTask =
+    (selectedTaskId ? tasksById.get(selectedTaskId) : undefined) ?? defaultInspectTask(board.tasks);
+
   return (
     <section aria-label="Task pipeline" className="space-y-3 rounded-lg border border-border p-3">
-      <header className="flex flex-wrap items-baseline justify-between gap-2">
-        <h3 className="text-sm font-semibold">Task pipeline</h3>
+      <header className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 className="text-sm font-semibold">Task pipeline</h3>
+          <span className="rounded bg-muted px-1.5 py-0.5 text-xs tabular-nums text-muted-foreground">
+            {board.counts.shippedTasks}/{board.counts.totalTasks} shipped
+          </span>
+        </div>
+        {board.tokenUsage && (
+          <div className="flex flex-wrap items-baseline gap-1">
+            <TokenUsagePills usage={board.tokenUsage} />
+          </div>
+        )}
         {totalWaves > 0 && (
           <p className="text-xs text-muted-foreground">
             Wave {currentWave} of {totalWaves}
@@ -302,63 +606,125 @@ export function PipelineBoard({
           </p>
         )}
       </header>
-      <ol aria-label="Pipeline stages" className="flex flex-wrap gap-1 text-xs">
-        {stages.map(({ key, label }) => {
-          const timing = horizon.stageTelemetry.find((entry) => entry.stage === key);
-          return (
-            <li
-              key={key}
-              aria-current={board.stage === key ? 'step' : undefined}
-              className={`rounded border border-border px-1.5 py-0.5 ${board.stage === key ? 'bg-muted font-medium' : ''}`}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <ol aria-label="Pipeline stages" className="flex flex-wrap gap-1 text-xs">
+          {stages.map(({ key, label }) => {
+            const timing = horizon.stageTelemetry.find((entry) => entry.stage === key);
+            return (
+              <li
+                key={key}
+                aria-current={board.stage === key ? 'step' : undefined}
+                className={`rounded border border-border px-1.5 py-0.5 ${board.stage === key ? 'bg-muted font-medium' : ''}`}
+              >
+                {label}
+                {timing && timing.sampleCount >= 3 && timing.medianSeconds !== null && (
+                  <span className="ml-1 font-normal text-muted-foreground">
+                    Median {duration(timing.medianSeconds)}
+                  </span>
+                )}
+              </li>
+            );
+          })}
+        </ol>
+        {sortedWaves.length > 1 && (
+          <div aria-label="Wave filter" className="flex flex-wrap items-center gap-1 text-xs">
+            <button
+              type="button"
+              onClick={() => setWaveFilter('all')}
+              className={`rounded border px-2 py-0.5 ${
+                waveFilter === 'all'
+                  ? 'border-blue-500/60 bg-blue-500/10 font-medium text-foreground'
+                  : 'border-border text-muted-foreground hover:bg-muted/40'
+              }`}
             >
-              {label}
-              {timing && timing.sampleCount >= 3 && timing.medianSeconds !== null && (
-                <span className="ml-1 font-normal text-muted-foreground">
-                  Median {duration(timing.medianSeconds)}
-                </span>
-              )}
-            </li>
-          );
-        })}
-      </ol>
+              All waves
+            </button>
+            {sortedWaves.map(([wave]) => (
+              <button
+                key={wave}
+                type="button"
+                onClick={() => setWaveFilter(wave)}
+                className={`rounded border px-2 py-0.5 ${
+                  waveFilter === wave
+                    ? 'border-blue-500/60 bg-blue-500/10 font-medium text-foreground'
+                    : 'border-border text-muted-foreground hover:bg-muted/40'
+                }`}
+              >
+                W{wave}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
       {waves.size === 0 && (
         <p className="text-sm text-muted-foreground">No tasks in the pipeline yet.</p>
       )}
-      {[...waves]
-        .sort(([a], [b]) => a - b)
-        .map(([wave, tasks]) => (
+      {visibleWaves.map(([wave, tasks]) => {
+        const activeStages = stages
+          .map(({ key, label }) => ({
+            key,
+            label,
+            cards: tasks.filter((task) => task.stage === key),
+          }))
+          .filter((entry) => entry.cards.length > 0);
+        const deliveredInWave = tasks.filter((task) => task.stage === 'delivered').length;
+        return (
           <section
             key={wave}
             aria-label={`Wave ${wave} of ${totalWaves}`}
-            className="space-y-2 border-t border-border pt-2"
+            className="space-y-2 border-t border-border pt-2.5"
           >
-            <h4 className="text-xs font-semibold">
-              Wave {wave} of {totalWaves}
-            </h4>
-            {stages.map(({ key, label }) => {
-              const cards = tasks.filter((task) => task.stage === key);
-              return (
-                cards.length > 0 && (
-                  <section key={key} aria-label={label} className="space-y-1">
-                    <h5 className="text-xs text-muted-foreground">{label}</h5>
-                    <ul className="space-y-1">
-                      {cards.map((task) => (
-                        <TaskCard
-                          key={task.taskId}
-                          task={task}
-                          runId={board.runId}
-                          tasksById={tasksById}
-                        >
-                          {renderTaskActions?.(task)}
-                        </TaskCard>
-                      ))}
-                    </ul>
-                  </section>
-                )
-              );
-            })}
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-xs font-semibold">
+                Wave {wave} of {totalWaves}
+              </h4>
+              <span className="text-[11px] tabular-nums text-muted-foreground">
+                {deliveredInWave}/{tasks.length} delivered
+              </span>
+            </div>
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(215px, 1fr))',
+                gap: '0.625rem',
+                alignItems: 'start',
+              }}
+            >
+              {activeStages.map(({ key, label, cards }) => (
+                <section
+                  key={key}
+                  aria-label={label}
+                  className="min-w-0 space-y-1.5 rounded-md border border-border/80 bg-muted/20 p-2"
+                >
+                  <div className="flex items-center justify-between gap-1.5">
+                    <h5 className="text-xs font-medium text-muted-foreground">{label}</h5>
+                    <span className="rounded bg-card px-1.5 py-0.5 text-[11px] tabular-nums text-muted-foreground">
+                      {cards.length}
+                    </span>
+                  </div>
+                  <ul className="space-y-1.5">
+                    {cards.map((task) => (
+                      <TaskCard
+                        key={task.taskId}
+                        task={task}
+                        runId={board.runId}
+                        tasksById={tasksById}
+                        selected={inspectedTask?.taskId === task.taskId}
+                        onSelect={() => setSelectedTaskId(task.taskId)}
+                      >
+                        {renderTaskActions?.(task)}
+                      </TaskCard>
+                    ))}
+                  </ul>
+                </section>
+              ))}
+            </div>
           </section>
-        ))}
+        );
+      })}
+      {inspectedTask && (
+        <TaskXRayInspector task={inspectedTask} runId={board.runId} tasksById={tasksById} />
+      )}
     </section>
   );
 }

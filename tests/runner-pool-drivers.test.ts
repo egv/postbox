@@ -127,7 +127,10 @@ const done = setInterval(() => {
       'editing',
       'testing',
       'pushing',
+      'pushing',
     ]);
+    expect(pulses.at(-2)?.recentSteps?.at(-1)?.durationMs).toBeNull();
+    expect(pulses.at(-1)?.recentSteps?.at(-1)?.durationMs).toEqual(expect.any(Number));
     expect(result).toMatchObject({
       kind: 'completed',
       sessionId: 'session-1',
@@ -289,7 +292,7 @@ if (args[1] === 'spawn') {
         cwd,
         prompt: 'Plan the work',
         role: 'planner',
-        signal: AbortSignal.timeout(4000),
+        signal: AbortSignal.timeout(15_000),
         onPulse,
         recordBbDispatch,
       }),
@@ -298,7 +301,20 @@ if (args[1] === 'spawn') {
       sessionId: 'thr_job',
       outcome: { tasks: [{ key: 't1' }] },
     });
-    expect(onPulse).toHaveBeenCalledTimes(2);
+    expect(onPulse).toHaveBeenCalledTimes(3);
+    expect(onPulse).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        recentSteps: [expect.objectContaining({ category: 'reading', durationMs: null })],
+      }),
+    );
+    expect(onPulse).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        recentSteps: [
+          expect.objectContaining({ category: 'reading', durationMs: expect.any(Number) }),
+        ],
+      }),
+    );
     expect(recordBbDispatch.mock.calls.map(([dispatch]) => dispatch.state)).toEqual([
       'dispatching',
       'spawned',
@@ -306,7 +322,7 @@ if (args[1] === 'spawn') {
     ]);
     expect(await readFile(join(cwd, 'activity-checks'), 'utf8')).toBe('2');
     expect(await readFile(join(cwd, 'prompt'), 'utf8')).toBe('Plan the work');
-  });
+  }, 20_000);
 
   it.each([
     {

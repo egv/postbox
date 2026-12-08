@@ -152,12 +152,24 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
-function RunRow({ run, onOpen }: { run: RunSummary; onOpen: (id: string) => void }) {
+function RunRow({
+  run,
+  onOpen,
+  selected = false,
+}: {
+  run: RunSummary;
+  onOpen: (id: string) => void;
+  selected?: boolean;
+}) {
   const attention = runAttention(run);
   return (
     <li>
       <button
-        className="flex w-full items-center gap-3 px-4 py-3 text-left text-sm hover:bg-muted/50"
+        aria-current={selected ? 'true' : undefined}
+        className={cn(
+          "flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left text-sm transition-colors hover:bg-muted/50",
+          selected && "bg-blue-500/10 font-medium",
+        )}
         onClick={() => onOpen(run.id)}
       >
         <StatusDot state={run.state} />
@@ -217,10 +229,12 @@ export function CrewRunSections({
   runs,
   snapshot,
   onOpen,
+  activeRunId,
 }: {
   runs: RunSummary[];
   snapshot: MissionControlResponse | null;
   onOpen: (id: string) => void;
+  activeRunId?: string | null;
 }) {
   const [showHistory, setShowHistory] = useState(false);
   const groups = groupRuns(mergeRunSummaries(runs, snapshot), showHistory, {
@@ -232,7 +246,7 @@ export function CrewRunSections({
   const rows = (items: RunSummary[]) => (
     <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
       {items.map((run) => (
-        <RunRow key={run.id} run={run} onOpen={onOpen} />
+        <RunRow key={run.id} run={run} onOpen={onOpen} selected={activeRunId === run.id} />
       ))}
     </ul>
   );
@@ -273,11 +287,13 @@ function RunList({
   onOpen,
   snapshot,
   missionStatus,
+  activeRunId,
 }: {
   rpc: Rpc;
   onOpen: (id: string) => void;
   snapshot: MissionControlResponse | null;
   missionStatus: PollStatus;
+  activeRunId?: string | null;
 }) {
   const { data, status } = usePoll<RunSummary[]>(() => rpc.call('listRuns', null), []);
   if (!snapshot && !data) {
@@ -292,7 +308,12 @@ function RunList({
           Mission Control refresh failed. Showing the last view.
         </p>
       ) : null}
-      <CrewRunSections runs={data ?? []} snapshot={snapshot} onOpen={onOpen} />
+      <CrewRunSections
+        runs={data ?? []}
+        snapshot={snapshot}
+        onOpen={onOpen}
+        activeRunId={activeRunId}
+      />
     </div>
   );
 }
@@ -381,20 +402,27 @@ function Composer({
   );
 }
 
+type DetailSectionTab = 'all' | 'board' | 'pool' | 'decisions';
+
 export function RunDetailView({
   rpc,
   runId,
   onBack,
   snapshot,
+  splitOpen,
+  onToggleSplit,
 }: {
   rpc: Rpc;
   runId: string;
   onBack: () => void;
   snapshot?: MissionControlResponse | null;
+  splitOpen?: boolean;
+  onToggleSplit?: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
+  const [sectionTab, setSectionTab] = useState<DetailSectionTab>('all');
   const nav = useBbNavigate();
   const sdk = useSdk();
   const identities = useRef(createIdentityRegistry()).current;
@@ -547,6 +575,15 @@ export function RunDetailView({
     <div className="flex h-full min-h-0 flex-col gap-3">
       <div className="flex shrink-0 items-center gap-2">
         <IconControl label="Back to runs" icon="ChevronLeft" variant="ghost" onClick={onBack} />
+        {onToggleSplit ? (
+          <IconControl
+            label={splitOpen ? 'Hide run rail' : 'Show split console'}
+            icon="PanelLeft"
+            variant="ghost"
+            pressed={splitOpen}
+            onClick={onToggleSplit}
+          />
+        ) : null}
         {runState ? <StateChip state={runState} /> : null}
         <span className="min-w-0 flex-1 truncate text-sm font-medium" title={runTitle ?? runId}>
           {runTitle ?? 'Loading…'}
@@ -593,70 +630,101 @@ export function RunDetailView({
         )
       ) : (
         <>
-          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto">
+          <div
+            aria-label="Console view tabs"
+            className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border pb-2 text-xs"
+          >
+            {(
+              [
+                ['all', 'All panes'],
+                ['board', 'Kanban & X-Ray'],
+                ['pool', 'Contributor Pool'],
+                ['decisions', 'Decisions & Log'],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={sectionTab === key}
+                onClick={() => setSectionTab(key)}
+                className={cn(
+                  'rounded-md border px-2.5 py-1 transition-colors',
+                  sectionTab === key
+                    ? 'border-blue-500/60 bg-blue-500/10 font-medium text-foreground'
+                    : 'border-border text-muted-foreground hover:bg-muted/40',
+                )}
+              >
+                {label}
+              </button>
+            ))}
             {board?.github?.issueUrl ? (
               <a
                 href={board.github.issueUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="text-sm underline"
+                className="ml-auto text-xs underline"
               >
                 GitHub issue
               </a>
             ) : null}
-            {board ? (
-              <PipelineBoard
-                board={board}
-                renderTaskActions={(card) => {
-                  const task = tasksById.get(card.taskId);
-                  return task ? taskActions(task, card.findingsSummary) : null;
-                }}
+          </div>
+          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto">
+            {(sectionTab === 'all' || sectionTab === 'board') &&
+              (board ? (
+                <PipelineBoard
+                  board={board}
+                  renderTaskActions={(card) => {
+                    const task = tasksById.get(card.taskId);
+                    return task ? taskActions(task, card.findingsSummary) : null;
+                  }}
+                />
+              ) : data ? (
+                <Section title="Tasks">
+                  {data.tasks.length === 0 ? (
+                    <Empty>No tasks yet.</Empty>
+                  ) : (
+                    <ul className="divide-y divide-border rounded-lg border border-border bg-card">
+                      {data.tasks.map((task) => (
+                        <li key={task.id}>
+                          <div className="flex flex-wrap items-center gap-3 px-3 py-2 text-sm">
+                            <TaskStateLabel task={task} detail={data} />
+                            <span className="min-w-0 flex-1">{task.description || task.id}</span>
+                            {task.claimedBy ? (
+                              <span className="text-xs text-muted-foreground">
+                                {identities.actorLabel(task.claimedBy, null)}
+                              </span>
+                            ) : null}
+                            {task.state === 'completed' &&
+                            task.awaitingReview !== true &&
+                            task.accepted === undefined &&
+                            taskReviewLabel(task) ? (
+                              <span className="text-xs text-muted-foreground">
+                                {taskReviewLabel(task)}
+                              </span>
+                            ) : null}
+                          </div>
+                          {taskActions(task)}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </Section>
+              ) : null)}
+            {(sectionTab === 'all' || sectionTab === 'pool') && (
+              <MemberOverview
+                runStale={data ? status !== 'ok' && status !== 'loading' : boardStatus !== 'ok'}
+                members={data?.members ?? []}
+                tasks={data?.tasks ?? []}
+                events={events}
+                activityStatus={activityState}
+                identities={identities}
+                runtime={runtime}
+                nav={nav}
+                contributorPool={runNodes}
+                nowMs={snapshot ? Date.parse(snapshot.generatedAt) : Date.now()}
               />
-            ) : data ? (
-              <Section title="Tasks">
-                {data.tasks.length === 0 ? (
-                  <Empty>No tasks yet.</Empty>
-                ) : (
-                  <ul className="divide-y divide-border rounded-lg border border-border bg-card">
-                    {data.tasks.map((task) => (
-                      <li key={task.id}>
-                        <div className="flex flex-wrap items-center gap-3 px-3 py-2 text-sm">
-                          <TaskStateLabel task={task} detail={data} />
-                          <span className="min-w-0 flex-1">{task.description || task.id}</span>
-                          {task.claimedBy ? (
-                            <span className="text-xs text-muted-foreground">
-                              {identities.actorLabel(task.claimedBy, null)}
-                            </span>
-                          ) : null}
-                          {task.state === 'completed' &&
-                          task.awaitingReview !== true &&
-                          task.accepted === undefined &&
-                          taskReviewLabel(task) ? (
-                            <span className="text-xs text-muted-foreground">
-                              {taskReviewLabel(task)}
-                            </span>
-                          ) : null}
-                        </div>
-                        {taskActions(task)}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </Section>
-            ) : null}
-            <MemberOverview
-              runStale={data ? status !== 'ok' && status !== 'loading' : boardStatus !== 'ok'}
-              members={data?.members ?? []}
-              tasks={data?.tasks ?? []}
-              events={events}
-              activityStatus={activityState}
-              identities={identities}
-              runtime={runtime}
-              nav={nav}
-              contributorPool={runNodes}
-              nowMs={snapshot ? Date.parse(snapshot.generatedAt) : Date.now()}
-            />
-            {data ? (
+            )}
+            {(sectionTab === 'all' || sectionTab === 'decisions') && data ? (
               <CoordinationPanel
                 compact
                 key={runId}
@@ -670,7 +738,7 @@ export function RunDetailView({
                 onChanged={refresh}
               />
             ) : null}
-            {data ? (
+            {(sectionTab === 'all' || sectionTab === 'decisions') && data ? (
               <MilestoneTimeline
                 events={events}
                 status={activityState}
@@ -1518,6 +1586,9 @@ function PostboxPage() {
   const { projectId } = useBbContext();
   const [openRun, setOpenRun] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [splitConsole, setSplitConsole] = useState(
+    () => typeof window !== 'undefined' && window.innerWidth >= 960,
+  );
   const { data: snapshot, status: missionStatus } = usePoll<MissionControlResponse>(
     () => rpc.call('getMissionControlNow', {}),
     [],
@@ -1546,11 +1617,75 @@ function PostboxPage() {
     };
   }, [projectId, rpc]);
   const launchProject = project?.bbProject === projectId ? project : null;
+  const runRailHeader = (
+    <div className="mb-3 flex items-center justify-between gap-2">
+      <span className="text-sm font-semibold">Crew runs</span>
+      <div className="flex items-center gap-1.5">
+        {launchProject ? (
+          <NewCrewDrawer
+            project={launchProject}
+            loadSpecs={(scope) =>
+              rpc.call('listProjectSpecs', scope) as Promise<EngineResult<ProjectSpecsPreview>>
+            }
+            start={(input) =>
+              rpc.call('startCrewFromUi', input) as Promise<EngineResult<{ id: string }>>
+            }
+            onLaunched={setOpenRun}
+          />
+        ) : null}
+        <IconControl
+          label="Settings"
+          icon="Settings"
+          variant="ghost"
+          onClick={() => setShowSettings(true)}
+        />
+      </div>
+    </div>
+  );
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="mx-auto box-border flex min-h-0 w-full max-w-3xl flex-1 flex-col px-4 pb-4 pt-3 md:px-5 md:pt-4">
+      <div
+        className={cn(
+          'mx-auto box-border flex min-h-0 w-full flex-1 flex-col px-4 pb-4 pt-3 md:px-5 md:pt-4',
+          openRun ? 'max-w-7xl' : 'max-w-4xl',
+        )}
+      >
         {showSettings ? (
           <SettingsView rpc={rpc} onBack={() => setShowSettings(false)} />
+        ) : openRun && splitConsole ? (
+          <div
+            className="min-h-0 flex-1"
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'minmax(240px, 290px) minmax(0, 1fr)',
+              gap: '1rem',
+            }}
+          >
+            <aside
+              aria-label="Crew runs rail"
+              className="flex min-h-0 flex-col border-r border-border pr-3"
+            >
+              {runRailHeader}
+              <div className="min-h-0 flex-1 overflow-y-auto">
+                <RunList
+                  rpc={rpc}
+                  onOpen={setOpenRun}
+                  snapshot={snapshot}
+                  missionStatus={missionStatus}
+                  activeRunId={openRun}
+                />
+              </div>
+            </aside>
+            <RunDetailView
+              key={openRun}
+              rpc={rpc}
+              runId={openRun}
+              onBack={() => setOpenRun(null)}
+              snapshot={snapshot}
+              splitOpen={splitConsole}
+              onToggleSplit={() => setSplitConsole((value) => !value)}
+            />
+          </div>
         ) : openRun ? (
           <RunDetailView
             key={openRun}
@@ -1558,32 +1693,12 @@ function PostboxPage() {
             runId={openRun}
             onBack={() => setOpenRun(null)}
             snapshot={snapshot}
+            splitOpen={splitConsole}
+            onToggleSplit={() => setSplitConsole((value) => !value)}
           />
         ) : (
           <>
-            <div className="mb-3 flex items-center justify-between">
-              <span className="text-sm font-semibold">Crew runs</span>
-              <div className="flex items-center gap-2">
-                {launchProject ? (
-                  <NewCrewDrawer
-                    project={launchProject}
-                    loadSpecs={(scope) =>
-                      rpc.call('listProjectSpecs', scope) as Promise<EngineResult<ProjectSpecsPreview>>
-                    }
-                    start={(input) =>
-                      rpc.call('startCrewFromUi', input) as Promise<EngineResult<{ id: string }>>
-                    }
-                    onLaunched={setOpenRun}
-                  />
-                ) : null}
-                <IconControl
-                  label="Settings"
-                  icon="Settings"
-                  variant="ghost"
-                  onClick={() => setShowSettings(true)}
-                />
-              </div>
-            </div>
+            {runRailHeader}
             <div className="min-h-0 flex-1 overflow-y-auto">
               <CleanupAction
                 preview={() => rpc.call('previewFinishedCrewThreads', null)}
