@@ -1,12 +1,17 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { delimiter, isAbsolute, join } from 'node:path';
+import type { Readable } from 'node:stream';
+import { findAddedDiffSecret } from '../domain/red-flags';
+import { scanTextForSecrets } from '../domain/secret-guard';
+import type { SecretGuardOptions } from '../domain/secret-guard';
 
 type GitGuardCode =
   | 'DIRTY_WORKTREE'
   | 'NO_COMMITS_PRODUCED'
   | 'NO_REWORK_COMMIT'
   | 'REVIEWER_MODIFIED_TREE'
+  | 'SECRET_LEAK_DETECTED'
   | 'NO_FREE_WORKTREE_SLOT'
   | 'STALE_WORKTREE_SLOT';
 
@@ -41,13 +46,50 @@ export interface GitAuthentication {
   token(): Promise<string>;
 }
 
+const windows = process.platform === 'win32';
+const gitNullFile = windows ? 'NUL' : '/dev/null';
+const gitTimeoutMs = 15_000;
+
+function gitArgs(args: string[]): string[] {
+  return [
+    '-c',
+    `core.hooksPath=${gitNullFile}`,
+    '-c',
+    'core.fsmonitor=false',
+    '-c',
+    'core.untrackedCache=false',
+    '-c',
+    'commit.gpgSign=false',
+    '-c',
+    'protocol.ext.allow=never',
+    '-c',
+    'user.name=Postbox',
+    '-c',
+    'user.email=postbox@localhost',
+    ...args,
+  ];
+}
+
+function gitEnvironment(indexFile?: string): NodeJS.ProcessEnv {
+  return {
+    PATH: (process.env.PATH ?? (windows ? '' : '/usr/bin:/bin'))
+      .split(delimiter)
+      .filter(isAbsolute)
+      .join(delimiter),
+    SystemRoot: process.env.SystemRoot,
+    HOME: process.env.HOME,
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: gitNullFile,
+    GIT_OPTIONAL_LOCKS: '0',
+    GIT_NO_REPLACE_OBJECTS: '1',
+    GIT_LITERAL_PATHSPECS: '1',
+    GIT_INDEX_FILE: indexFile,
+    LC_ALL: 'C',
+  };
+}
+
 export async function runGit(cwd: string, args: string[], options: GitOptions = {}) {
-  const windows = process.platform === 'win32';
-  const path = (process.env.PATH ?? (windows ? '' : '/usr/bin:/bin'))
-    .split(delimiter)
-    .filter(isAbsolute)
-    .join(delimiter);
-  const nullFile = windows ? 'NUL' : '/dev/null';
   const auth = options.authentication;
   let authenticationEnvironment: NodeJS.ProcessEnv = {};
   if (auth) {
@@ -67,40 +109,15 @@ export async function runGit(cwd: string, args: string[], options: GitOptions = 
   return new Promise<{ stdout: string; code: number }>((resolve, reject) => {
     const child = execFile(
       'git',
-      [
-        '-c',
-        `core.hooksPath=${nullFile}`,
-        '-c',
-        'core.fsmonitor=false',
-        '-c',
-        'core.untrackedCache=false',
-        '-c',
-        'commit.gpgSign=false',
-        '-c',
-        'protocol.ext.allow=never',
-        '-c',
-        'user.name=Postbox',
-        '-c',
-        'user.email=postbox@localhost',
-        ...args,
-      ],
+      gitArgs(args),
       {
         cwd,
         shell: false,
-        timeout: options.timeoutMs ?? 15_000,
+        timeout: options.timeoutMs ?? gitTimeoutMs,
         killSignal: 'SIGKILL',
         maxBuffer: 8 * 1024 * 1024,
         env: {
-          PATH: path,
-          SystemRoot: process.env.SystemRoot,
-          HOME: process.env.HOME,
-          GIT_TERMINAL_PROMPT: '0',
-          GIT_CONFIG_NOSYSTEM: '1',
-          GIT_CONFIG_GLOBAL: nullFile,
-          GIT_OPTIONAL_LOCKS: '0',
-          GIT_LITERAL_PATHSPECS: '1',
-          GIT_INDEX_FILE: options.indexFile,
-          LC_ALL: 'C',
+          ...gitEnvironment(options.indexFile),
           ...authenticationEnvironment,
         },
       },
@@ -169,9 +186,119 @@ async function dirty(cwd: string): Promise<boolean> {
   return stdout.length > 0;
 }
 
+async function newCommits(cwd: string, base: string, head: string): Promise<string[]> {
+  if (!validSha(base) || !validSha(head)) throw new Error('Invalid Git commit SHA');
+  return (await runGit(cwd, ['rev-list', '--reverse', '--topo-order', `${base}..${head}`])).stdout
+    .trim()
+    .split('\n')
+    .filter(Boolean);
+}
+
+async function readCommit(cwd: string, sha: string) {
+  const { stdout } = await runGit(cwd, ['cat-file', 'commit', sha]);
+  const separator = stdout.indexOf('\n\n');
+  if (separator < 0) throw new Error('Invalid Git commit object');
+  return { headers: stdout.slice(0, separator), message: stdout.slice(separator + 2) };
+}
+
+async function* gitOutputLines(stdout: Readable): AsyncGenerator<string> {
+  // Git terminates patch lines with LF. Preserve any CR inside a tracked line.
+  const pending: string[] = [];
+  for await (const chunk of stdout.setEncoding('utf8')) {
+    const text = String(chunk);
+    let start = 0;
+    for (let end = text.indexOf('\n'); end !== -1; end = text.indexOf('\n', start)) {
+      const line = text.slice(start, end);
+      if (pending.length) {
+        pending.push(line);
+        yield pending.join('');
+        pending.length = 0;
+      } else {
+        yield line;
+      }
+      start = end + 1;
+    }
+    if (start < text.length) pending.push(text.slice(start));
+  }
+  if (pending.length) yield pending.join('');
+}
+
+async function findCommitDiffSecret(cwd: string, sha: string, options?: SecretGuardOptions) {
+  const child = spawn(
+    'git',
+    gitArgs([
+      'show',
+      '--format=',
+      '--no-notes',
+      '--no-show-signature',
+      '--first-parent',
+      '--diff-merges=first-parent',
+      '--root',
+      '--unified=0',
+      '--no-ext-diff',
+      '--no-textconv',
+      '--text',
+      '--no-color',
+      '--src-prefix=a/',
+      '--dst-prefix=b/',
+      sha,
+      '--',
+    ]),
+    {
+      cwd,
+      shell: false,
+      env: gitEnvironment(),
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: gitTimeoutMs,
+      killSignal: 'SIGKILL',
+    },
+  );
+  const closed = new Promise<number | string | null>((resolve) => {
+    let spawnError: string | undefined;
+    child.once('error', (error: NodeJS.ErrnoException) => {
+      spawnError = error.code ?? 'spawn error';
+    });
+    child.once('close', (code, signal) => resolve(spawnError ?? code ?? signal));
+  });
+  try {
+    const detection = await findAddedDiffSecret(gitOutputLines(child.stdout), options);
+    if (detection) return detection;
+    const status = await closed;
+    if (status !== 0) throw new GitCommandError('show', status);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await closed;
+  }
+}
+
+export async function verifyNoSecretLeaks(
+  cwd: string,
+  base: string,
+  head: string,
+  options?: SecretGuardOptions,
+): Promise<void> {
+  for (const sha of await newCommits(cwd, base, head)) {
+    const { message } = await readCommit(cwd, sha);
+    const [messageSecret] = scanTextForSecrets(message, options);
+    if (messageSecret)
+      throw new GitGuardError(
+        'SECRET_LEAK_DETECTED',
+        `Secret detected in commit message ${sha}:${messageSecret.line} (${messageSecret.ruleId}, ${messageSecret.maskedPreview})`,
+      );
+
+    // Scan each newly reachable commit so a later deletion does not hide a leak in history.
+    const diffSecret = await findCommitDiffSecret(cwd, sha, options);
+    if (diffSecret)
+      throw new GitGuardError(
+        'SECRET_LEAK_DETECTED',
+        `Secret detected at ${diffSecret.filePath}:${diffSecret.line} in commit ${sha} (${diffSecret.ruleId}, ${diffSecret.maskedPreview})`,
+      );
+  }
+}
+
 export async function verifyWorkerTree(
   cwd: string,
-  input: { baseSha: string; previousReviewedSha?: string | null },
+  input: SecretGuardOptions & { baseSha: string; previousReviewedSha?: string | null },
 ): Promise<string> {
   if (await dirty(cwd))
     throw new GitGuardError('DIRTY_WORKTREE', 'Worker worktree has uncommitted changes');
@@ -186,6 +313,7 @@ export async function verifyWorkerTree(
       'NO_COMMITS_PRODUCED',
       'Worker must commit new changes on the attempt base',
     );
+  await verifyNoSecretLeaks(cwd, input.baseSha, head, input);
   return head;
 }
 
@@ -211,23 +339,12 @@ export async function sanitizeWorkerCommits(
   base: string,
   head: string,
 ): Promise<string> {
-  if (!validSha(base) || !validSha(head)) throw new Error('Invalid Git commit SHA');
-  const commits = (
-    await runGit(cwd, ['rev-list', '--reverse', '--topo-order', `${base}..${head}`])
-  ).stdout
-    .trim()
-    .split('\n')
-    .filter(Boolean);
   const rewritten = new Map<string, string>();
-  for (const sha of commits) {
-    const { stdout } = await runGit(cwd, ['cat-file', 'commit', sha]);
-    const separator = stdout.indexOf('\n\n');
-    if (separator < 0) throw new Error('Invalid Git commit object');
-    const headers = stdout.slice(0, separator);
+  for (const sha of await newCommits(cwd, base, head)) {
+    const { headers, message } = await readCommit(cwd, sha);
     const nextHeaders = headers.replace(/^parent ([0-9a-f]+)$/gm, (line, parent: string) =>
       rewritten.has(parent) ? `parent ${rewritten.get(parent)}` : line,
     );
-    const message = stdout.slice(separator + 2);
     const nextMessage = sanitizeSubtaskMessage(message);
     if (nextHeaders === headers && nextMessage === message) continue;
     const unsigned = nextHeaders.replace(/\ngpgsig(?:-sha256)? [^\n]*(?:\n [^\n]*){0,}/g, '');

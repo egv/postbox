@@ -1,7 +1,9 @@
+import { createHash } from 'node:crypto';
 import { GitHubFailure, type GitHubClient, type GitHubIssue } from '../adapters/github';
 import { GitGuardError, sanitizeSubtaskMessage } from '../adapters/git-guards';
 import type { Clock } from '../domain/clock';
 import { PostboxError } from '../domain/errors';
+import type { SecretGuardOptions } from '../domain/secret-guard';
 import type {
   DeliveryPullRequest,
   FollowUpIssueRecord,
@@ -15,7 +17,7 @@ import type {
 } from '../domain/shared';
 import type { ReviewFinding, TaskDecisionRecord } from '../domain/wave1-types';
 import type { Store } from '../store/store';
-import { escapeMarkdown } from './shared-github';
+import { escapeRedactedMarkdown, redactGitHubText } from './shared-github';
 
 type QaSubmission = QaVerificationReport &
   Pick<SharedQaSubmitInput, 'headSha' | 'observedTreeSha' | 'worktreeDirty'>;
@@ -121,20 +123,25 @@ export function buildSharedDecisionsDigest(
   );
 }
 
-const markdown = (text: string) =>
-  escapeMarkdown(sanitizeSubtaskMessage(text).trim().replace(/\s+/g, ' '));
+const deliveryText = (text: string, options?: SecretGuardOptions) =>
+  sanitizeSubtaskMessage(redactGitHubText(text, options)).trim().replace(/\s+/g, ' ');
+
+const markdown = (text: string, options?: SecretGuardOptions) =>
+  escapeRedactedMarkdown(deliveryText(text, options));
 
 export function renderDecisionsAndAssumptionsMarkdown(
   decisions: readonly TaskDecisionRecord[],
+  options?: SecretGuardOptions,
 ): string {
+  const field = (value: string) => markdown(value, options);
   const lines = decisions.map(
     ({ taskId, decisionClass, choice, rationale, alternativesRejected, decidedBy }) => {
-      const label = `[${markdown(taskId ?? 'Run')} · ${decisionClass}]`;
+      const label = `[${field(taskId ?? 'Run')} · ${decisionClass}]`;
       const alternatives = alternativesRejected.length
-        ? ` (alt: ${alternativesRejected.map(markdown).join(', ')})`
+        ? ` (alt: ${alternativesRejected.map(field).join(', ')})`
         : '';
-      const actor = decisionClass === 'C' ? ` — ${markdown(decidedBy)}` : '';
-      return `- ${label} ${markdown(choice)} — ${markdown(rationale)}${alternatives}${actor}`;
+      const actor = decisionClass === 'C' ? ` — ${field(decidedBy)}` : '';
+      return `- ${label} ${field(choice)} — ${field(rationale)}${alternatives}${actor}`;
     },
   );
   return [
@@ -160,7 +167,7 @@ export function sanitizeSubtaskClosureKeywords(
   );
 }
 
-interface DeliveryBodyInput {
+interface DeliveryBodyInput extends SecretGuardOptions {
   summary: string;
   parentIssueNumber: number;
   qaReport?: QaVerificationReport;
@@ -169,24 +176,28 @@ interface DeliveryBodyInput {
   followUpIssues: readonly FollowUpIssueRecord[];
 }
 
-export function renderDeliveryPrBody(input: DeliveryBodyInput): string {
+export function renderDeliveryPrBody(
+  input: DeliveryBodyInput,
+  options: SecretGuardOptions = input,
+): string {
   const { qaReport, decisions, followUpIssues } = input;
+  const field = (value: string) => markdown(value, options);
   const recordedEvidence = (evidence: string | undefined) =>
-    evidence ? ` — ${markdown(evidence)}` : '';
+    evidence ? ` — ${field(evidence)}` : '';
   const verification = (input.checks ?? []).map(
-    ({ name, status }) => `- ${markdown(name)} — ${status}`,
+    ({ name, status }) => `- ${field(name)} — ${status}`,
   );
   if (qaReport) {
     verification.push(
-      `${qaReport.verdict} on ${markdown(qaReport.reviewedIntegrationSha)} (attempt ${qaReport.attempt})`,
+      `${qaReport.verdict} on ${field(qaReport.reviewedIntegrationSha)} (attempt ${qaReport.attempt})`,
       '',
       ...qaReport.criteriaChecks.map(
         ({ criterion, passed, evidence }) =>
-          `- ${markdown(criterion)} — ${passed ? 'passed' : 'failed'}${recordedEvidence(evidence)}`,
+          `- ${field(criterion)} — ${passed ? 'passed' : 'failed'}${recordedEvidence(evidence)}`,
       ),
       ...qaReport.commandEvidence.map(
         ({ command, exitCode, evidence }) =>
-          `- ${markdown(command)} — exit ${exitCode}${recordedEvidence(evidence)}`,
+          `- ${field(command)} — exit ${exitCode}${recordedEvidence(evidence)}`,
       ),
     );
   } else {
@@ -195,13 +206,13 @@ export function renderDeliveryPrBody(input: DeliveryBodyInput): string {
   return [
     '## Summary',
     '',
-    markdown(input.summary),
+    field(input.summary),
     '',
     '## Verification & QA',
     '',
     ...verification,
     '',
-    renderDecisionsAndAssumptionsMarkdown(decisions),
+    renderDecisionsAndAssumptionsMarkdown(decisions, options),
     '',
     '## Follow-Up Issues',
     '',
@@ -294,32 +305,43 @@ async function deliverFollowUps(
   authorize();
   const result: FollowUpIssueRecord[] = [];
   for (const [findingId, finding] of findings) {
-    const markerFindingId = markerId.test(findingId)
+    const originalMarkerId = markerId.test(findingId)
       ? findingId
       : `%${Buffer.from(findingId, 'utf16le').toString('base64url')}`;
+    const containsSecret = redactGitHubText(findingId, input) !== findingId;
+    const safeFindingId = containsSecret
+      ? 'redacted-' + createHash('sha256').update(findingId, 'utf16le').digest('hex')
+      : findingId;
+    const markerFindingId = containsSecret ? '%' + safeFindingId : originalMarkerId;
     const marker = `<!-- postbox-followup:${runId}:${markerFindingId} -->`;
+    const previousMarker = `<!-- postbox-followup:${runId}:${originalMarkerId} -->`;
     const matchesMarker = (issue: GitHubIssue) =>
       issue.appCreator &&
       !issue.pullRequest &&
       issue.number !== parentIssueNumber &&
-      issue.body.split(/\r?\n/, 1)[0] === marker;
+      [marker, previousMarker].includes(issue.body.split(/\r?\n/, 1)[0]!);
     const matches = issues.filter(matchesMarker);
     if (matches.length > 1) throw new PostboxError('CONFLICT', 'multiple App follow-up markers');
     let issue = matches[0];
     if (!issue) {
       const location = finding.filePath
-        ? `Location ${markdown(finding.filePath)}${finding.line ? `, line ${finding.line}` : ''}`
+        ? `Location ${markdown(finding.filePath, input)}${finding.line ? `, line ${finding.line}` : ''}`
         : '';
       const body = [
         marker,
         '',
-        markdown(finding.detail),
+        markdown(finding.detail, input),
         '',
         ...(location ? [location, ''] : []),
         `Refs #${parentIssueNumber}`,
       ].join('\n');
       issue = await createOnce(input, marker, (authorizeWrite) =>
-        github.createIssue(scope, sanitizeSubtaskMessage(finding.title), body, authorizeWrite),
+        github.createIssue(
+          scope,
+          sanitizeSubtaskMessage(redactGitHubText(finding.title, input)),
+          body,
+          authorizeWrite,
+        ),
       );
       authorize();
     } else {
@@ -328,7 +350,7 @@ async function deliverFollowUps(
     if (!matchesMarker(issue) || !issueNumber(issue.number))
       throw new PostboxError('UNCERTAIN', 'follow-up issue identity could not be verified');
     result.push({
-      findingId,
+      findingId: safeFindingId,
       issueId: issue.id,
       issueNumber: issue.number,
       issueUrl: `https://github.com/${encodeURIComponent(scope.owner)}/${encodeURIComponent(scope.repository)}/issues/${issue.number}`,
@@ -380,7 +402,7 @@ export async function deliverVerifiedPullRequest(
   const followUpIssues = await deliverFollowUps(github, input);
   authorize();
   const pullRequest = {
-    title: sanitizeSubtaskMessage(input.title.trim().replace(/\s+/g, ' ')),
+    title: deliveryText(input.title, input),
     body: renderDeliveryPrBody({ ...input, followUpIssues }),
     headBranch,
     headSha,

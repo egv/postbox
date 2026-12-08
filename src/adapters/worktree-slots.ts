@@ -14,6 +14,7 @@ import {
 import { link, lstat, mkdir, open, readdir, realpath, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
+import type { SecretGuardOptions } from '../domain/secret-guard';
 import type { RunGitState, TaskAttemptGitRecord } from '../domain/wave1-types';
 import {
   GitGuardError,
@@ -26,6 +27,7 @@ import {
   runGit,
   sanitizeWorkerCommits,
   validSha,
+  verifyNoSecretLeaks,
   verifyReviewerTree,
   verifyWorkerTree,
 } from './git-guards';
@@ -629,12 +631,13 @@ export class WorktreeSlotPool {
   private readonly store: WorktreeStateStore;
   private readonly detectBbExecutable: () => Promise<string | null>;
   private readonly authentication?: GitAuthentication;
+  private readonly secretGuardOptions: SecretGuardOptions;
   private readonly runs = new Map<string, BoundRun>();
   private readonly slots = new Map<string, OccupiedSlot>();
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(
-    options: {
+    options: SecretGuardOptions & {
       postboxHome?: string;
       maxSlots?: number;
       store?: WorktreeStateStore;
@@ -651,6 +654,7 @@ export class WorktreeSlotPool {
     this.store = options.store ?? new FileWorktreeStateStore(this.home);
     this.detectBbExecutable = options.detectBbExecutable ?? (() => findExecutable('bb'));
     this.authentication = options.authentication;
+    this.secretGuardOptions = { literalSecrets: options.literalSecrets?.slice() };
   }
 
   private serial<T>(action: () => Promise<T>): Promise<T> {
@@ -1072,6 +1076,7 @@ export class WorktreeSlotPool {
       const occupied = await this.held(input, 'worker');
       const { slot, previousReviewedSha } = occupied;
       const head = await verifyWorkerTree(slot.path, {
+        ...this.secretGuardOptions,
         baseSha: slot.baseSha,
         previousReviewedSha,
       });
@@ -1089,6 +1094,8 @@ export class WorktreeSlotPool {
           'NO_REWORK_COMMIT',
           'Rework must advance the previously reviewed commit',
         );
+      if (reviewedSha !== head)
+        await verifyNoSecretLeaks(slot.path, slot.baseSha, reviewedSha, this.secretGuardOptions);
       const record = { ...existing, reviewedSha, updatedAt: now() };
       await observe?.(record);
       this.store.saveAttempt(record);
@@ -1120,6 +1127,19 @@ export class WorktreeSlotPool {
         throw error;
       }
       const { state } = this.requireRun(slot);
+      if (decision === 'SHIP') {
+        // A rework attempt's base may still contain commits that have never been published.
+        const integrationTip = await resolveGitCommit(
+          slot.repositoryPath,
+          'refs/heads/' + state.integrationBranch,
+        );
+        await verifyNoSecretLeaks(
+          slot.repositoryPath,
+          integrationTip,
+          slot.reviewedSha,
+          this.secretGuardOptions,
+        );
+      }
       const integration =
         decision === 'SHIP'
           ? await (authorizePush
