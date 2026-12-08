@@ -35,6 +35,7 @@ To guarantee zero merge conflicts with parallel crews `047`, `048`, and `050`, a
   - `src/services/mission-control.ts`
   - `src/http/routes/mission-control-web.ts`
   - `bb-plugin-postbox/mission-control-board.tsx`
+  - `tests/runner-pool-drivers.test.ts` (Class C owner authorization: update fixed pulse-count expectations to reflect the finalized terminal step completion pulse)
 
 Do **NOT** modify `src/http/app.ts`, `src/services/container.ts`, `src/cli/**`, `src/domain/red-flags.ts`, `src/services/project-config.ts`, or `src/adapters/shared-runner.ts`. (`SanitizedStepEvent` and `TurnTokenUsage` are pre-declared on `SlotProgressPulse` in `src/domain/wave1-types.ts` by Step 0.)
 

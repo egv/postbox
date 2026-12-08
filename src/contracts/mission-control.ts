@@ -1,5 +1,6 @@
 import { Type, type Static, type TSchema } from '@sinclair/typebox';
-import type { PipelineStage, WaitReason } from '../domain/wave1-types';
+import type { PipelineStage, SanitizedStepCategory, WaitReason } from '../domain/wave1-types';
+import { MAX_RECENT_STEPS } from '../domain/step-telemetry';
 
 export const pipelineStages = [
   'clarifying',
@@ -52,6 +53,30 @@ const waitDiagnostic = Type.Object({
 });
 export type WaitDiagnostic = Static<typeof waitDiagnostic>;
 
+const sanitizedStepCategory = literals([
+  'reading',
+  'searching',
+  'editing',
+  'testing',
+  'git',
+  'subagent',
+  'reviewing',
+  'thinking',
+] as const satisfies readonly SanitizedStepCategory[]);
+export const SanitizedStepEventSchema = Type.Object({
+  index: count,
+  category: sanitizedStepCategory,
+  label: Type.String(),
+  startedAt: Type.String(),
+  durationMs: nullable(count),
+});
+export const TurnTokenUsageSchema = Type.Object({
+  inputTokens: count,
+  cachedInputTokens: count,
+  outputTokens: count,
+  totalTokens: count,
+  estimatedCostUsd: nullable(Type.Number({ minimum: 0 })),
+});
 const slotPulse = Type.Object({
   phase: literals(['idle', 'reading', 'editing', 'testing', 'reviewing', 'pushing']),
   summary: nullable(Type.String()),
@@ -59,6 +84,10 @@ const slotPulse = Type.Object({
   silentSeconds: count,
   isSilent: Type.Boolean(),
   waitReason,
+  recentSteps: Type.Optional(Type.Array(SanitizedStepEventSchema, { maxItems: MAX_RECENT_STEPS })),
+  stepCount: Type.Optional(count),
+  activeSubagents: Type.Optional(count),
+  tokenUsage: Type.Optional(nullable(TurnTokenUsageSchema)),
 });
 const stageDuration = Type.Object({
   stage,
@@ -145,6 +174,7 @@ export const RunBoardProjectionSchema = Type.Object({
   tasks: Type.Array(boardTaskCard),
   activeMembersCount: count,
   historicalMembersCount: count,
+  tokenUsage: Type.Optional(nullable(TurnTokenUsageSchema)),
   charterSha256: nullable(Type.String()),
   createdAt: Type.String(),
   updatedAt: Type.String(),

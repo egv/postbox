@@ -1,6 +1,11 @@
 import type { ReactNode } from 'react';
 import type { CrewBoardResponse, MissionControlResponse } from '../src/contracts/mission-control';
-import type { PipelineStage, SlotProgressPulse, WaitReason } from '../src/domain/wave1-types';
+import type {
+  PipelineStage,
+  SlotProgressPulse,
+  TurnTokenUsage,
+  WaitReason,
+} from '../src/domain/wave1-types';
 
 type TaskCardData = CrewBoardResponse['tasks'][number];
 
@@ -66,6 +71,67 @@ function blockingDependencies(task: TaskCardData, tasksById?: ReadonlyMap<string
   );
 }
 
+const tokenFormat = new Intl.NumberFormat('en-US', {
+  notation: 'compact',
+  maximumFractionDigits: 1,
+});
+const costFormat = new Intl.NumberFormat('en-US', {
+  maximumFractionDigits: 6,
+  useGrouping: false,
+});
+const telemetryPill = 'rounded bg-muted px-1.5 py-0.5 text-xs tabular-nums';
+
+function TokenUsagePills({ usage }: { usage: TurnTokenUsage }) {
+  return (
+    <>
+      <span className={telemetryPill}>{tokenFormat.format(usage.totalTokens)} tokens</span>
+      {usage.estimatedCostUsd !== null && (
+        <span className={telemetryPill}>≈${costFormat.format(usage.estimatedCostUsd)}</span>
+      )}
+    </>
+  );
+}
+
+function stepDuration(ms: number | null): string {
+  if (ms === null) return 'In progress';
+  if (ms < 1000) return `${ms} ms`;
+  if (ms < 60_000) return `${Math.round(ms / 100) / 10}s`;
+  return duration(ms / 1000);
+}
+
+function StepTimeline({
+  recentSteps,
+  stepCount = 0,
+}: Pick<SlotProgressPulse, 'recentSteps' | 'stepCount'>) {
+  if (!recentSteps?.length) {
+    return stepCount > 0 ? (
+      <span className={telemetryPill}>
+        {stepCount} {stepCount === 1 ? 'step' : 'steps'}
+      </span>
+    ) : null;
+  }
+  const count =
+    stepCount > recentSteps.length
+      ? `${recentSteps.length} of ${stepCount}`
+      : recentSteps.length;
+  return (
+    <details className="basis-full">
+      <summary className="cursor-pointer break-words">
+        Live step timeline · {count} {count === 1 ? 'step' : 'steps'}
+      </summary>
+      <ol className="mt-1 space-y-0.5 border-l border-border pl-2">
+        {recentSteps.map((step) => (
+          <li key={step.index} className="flex flex-wrap gap-x-1.5 break-words">
+            <span className="capitalize">{step.category}</span>
+            <span className="text-foreground">{step.label}</span>
+            <span className="tabular-nums">{stepDuration(step.durationMs)}</span>
+          </li>
+        ))}
+      </ol>
+    </details>
+  );
+}
+
 /** A progress update is distinct from the lease heartbeat. */
 export function ProgressPulse({
   pulse,
@@ -79,8 +145,9 @@ export function ProgressPulse({
   const elapsed = nowMs === undefined || !startedAt ? null : age(startedAt, nowMs);
   const progressAge = nowMs === undefined ? null : age(pulse.lastProgressAt, nowMs);
   const silentMinutes = Math.floor(pulse.silentSeconds / 60);
+  const subagents = pulse.activeSubagents ?? 0;
   return (
-    <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+    <div className="inline-flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
       <span className="break-words capitalize">{pulse.phase}</span>
       {pulse.summary && <span className="break-words">{pulse.summary}</span>}
       {elapsed ? (
@@ -97,7 +164,14 @@ export function ProgressPulse({
         </span>
       )}
       <WaitBadge reason={pulse.waitReason} />
-    </span>
+      {subagents > 0 && (
+        <span className={telemetryPill}>
+          {subagents} {subagents === 1 ? 'subagent' : 'subagents'}
+        </span>
+      )}
+      {pulse.tokenUsage && <TokenUsagePills usage={pulse.tokenUsage} />}
+      <StepTimeline recentSteps={pulse.recentSteps} stepCount={pulse.stepCount} />
+    </div>
   );
 }
 
@@ -292,6 +366,11 @@ export function PipelineBoard({
     <section aria-label="Task pipeline" className="space-y-3 rounded-lg border border-border p-3">
       <header className="flex flex-wrap items-baseline justify-between gap-2">
         <h3 className="text-sm font-semibold">Task pipeline</h3>
+        {board.tokenUsage && (
+          <div className="flex flex-wrap items-baseline gap-1">
+            <TokenUsagePills usage={board.tokenUsage} />
+          </div>
+        )}
         {totalWaves > 0 && (
           <p className="text-xs text-muted-foreground">
             Wave {currentWave} of {totalWaves}

@@ -2,6 +2,7 @@ import type {
   ProviderDriverId,
   QuotaWindowState,
   SlotProgressPulse,
+  TurnTokenUsage,
 } from '../../domain/wave1-types';
 
 export type ProviderTurnRole = 'planner' | 'worker' | 'reviewer' | 'qa';
@@ -28,9 +29,10 @@ export interface ProviderTurnRequest {
   onQuota?: (quota: QuotaWindowState) => void;
 }
 
-export type ProviderTurnResult =
+export type ProviderTurnResult = (
   | { kind: 'completed'; outcome: Record<string, unknown>; sessionId: string | null }
-  | { kind: 'quota'; quota: QuotaWindowState; sessionId: string | null };
+  | { kind: 'quota'; quota: QuotaWindowState; sessionId: string | null }
+) & { tokenUsage?: TurnTokenUsage | null };
 
 export interface ProviderDriver {
   readonly id: ProviderDriverId;
