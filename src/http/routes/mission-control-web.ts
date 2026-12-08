@@ -447,85 +447,707 @@ export function registerMissionControlWebRoutes(app: FastifyInstance, services: 
 }
 
 const css = `
-:root { color-scheme: dark; font: 15px/1.45 system-ui, sans-serif; background: #101419; color: #ecf1f8; --border: #2b3542; --surface: #171e28; --muted: #a9b6c5; --blue: #9dd0ff; --amber: #fac981; }
+:root {
+  color-scheme: dark;
+  --mono: ui-monospace, 'JetBrains Mono', SFMono-Regular, Menlo, Consolas, monospace;
+  --sans: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --bg: #0b0f15;
+  --console: #0d1117;
+  --chrome: #151b23;
+  --rail: #10151d;
+  --surface: #141b25;
+  --card: #171f2c;
+  --card-sel: #1c273a;
+  --border: #232c3b;
+  --border-strong: #324056;
+  --text: #e6edf3;
+  --text-2: #c6d1df;
+  --muted: #8b96a8;
+  --accent: #1f5eff;
+  --accent-soft: rgba(31, 94, 255, 0.18);
+  --accent-line: rgba(88, 138, 255, 0.52);
+  --blue: #8cb8ff;
+  --amber: #fbbf24;
+  --amber-soft: rgba(245, 158, 11, 0.14);
+  --amber-line: rgba(245, 158, 11, 0.45);
+  --green: #4ade80;
+  --green-soft: rgba(34, 197, 94, 0.15);
+  --green-line: rgba(34, 197, 94, 0.4);
+  --red: #f87171;
+  --red-soft: rgba(239, 68, 68, 0.14);
+}
+:root[data-theme='light'] {
+  color-scheme: light;
+  --bg: #f4f6fa;
+  --console: #ffffff;
+  --chrome: #f8f9fc;
+  --rail: #fbfcfe;
+  --surface: #f4f6fa;
+  --card: #ffffff;
+  --card-sel: #eef3ff;
+  --border: #e3e7ef;
+  --border-strong: #cbd3e1;
+  --text: #111827;
+  --text-2: #374151;
+  --muted: #6b7280;
+  --accent: #1f5eff;
+  --accent-soft: #eef3ff;
+  --accent-line: #b8cbff;
+  --blue: #1f5eff;
+  --amber: #b45309;
+  --amber-soft: #fffbeb;
+  --amber-line: #fcd34d;
+  --green: #15803d;
+  --green-soft: #e6f7ed;
+  --green-line: #86efac;
+  --red: #b91c1c;
+  --red-soft: #fef2f2;
+}
 * { box-sizing: border-box; }
-body { margin: 0 auto; padding: 24px; max-width: 1600px; }
+[hidden] { display: none !important; }
+body {
+  margin: 0;
+  font: 14px/1.45 var(--sans);
+  background: var(--bg);
+  color: var(--text);
+  min-height: 100vh;
+}
 h1, h2, h3, h4, p { margin: 0; }
-h1 { font-size: clamp(1.65rem, 3vw, 2.35rem); letter-spacing: -.04em; }
-h2 { font-size: 1.12rem; }
-h3 { font-size: .875rem; }
-h4 { font-size: .8rem; }
-a { color: var(--blue); }
+a { color: var(--blue); text-decoration: none; }
+a:hover { text-decoration: underline; }
+button, summary, input, textarea { font: inherit; color: inherit; }
 button, summary { cursor: pointer; }
-button:focus-visible, a:focus-visible, summary:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
-button { color: inherit; font: inherit; }
-.top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
-.muted, .status { color: var(--muted); font-size: .85rem; }
-.section { margin-top: 20px; }
-.metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 8px 0 0; }
-.metrics div, .contributor, .card { border: 1px solid var(--border); background: var(--surface); border-radius: 8px; padding: 10px 12px; }
-.metrics dt { color: var(--muted); font-size: .85rem; }
-.metrics dd { font-size: 1.25rem; font-variant-numeric: tabular-nums; margin: 0; }
-.pool { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
-.contributor { min-width: min(220px, 100%); }
-.contributor p + p { margin-top: 3px; }
-.layout { display: grid; grid-template-columns: minmax(170px, 230px) minmax(0, 1fr); gap: 16px; margin-top: 24px; }
-nav { border: 1px solid var(--border); border-radius: 10px; padding: 10px; align-self: start; }
-nav section + section, nav details { margin-top: 14px; }
-nav h2, nav summary { font-size: .9rem; padding: 4px; }
-.run { border: 1px solid transparent; text-align: left; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px; width: 100%; background: transparent; border-radius: 6px; padding: 6px; }
-.run:hover, .run[aria-current='true'] { background: var(--surface); border-color: var(--border); }
-.tag { font-size: .74rem; border-radius: 4px; padding: 2px 5px; background: #26384d; color: #cee6ff; }
-.amber { color: var(--amber); background: #3a2f23; }
-.board-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding-bottom: 4px; }
-.wave { margin-top: 15px; }
-.stages { display: grid; grid-template-columns: repeat(6, minmax(140px, 1fr)); gap: 7px; overflow-x: auto; margin-top: 6px; }
-.stage { border-top: 2px solid #54708f; padding: 6px 1px; min-height: 55px; }
-.stage h4 { padding-bottom: 6px; color: var(--muted); }
-.card { padding: 7px; margin-bottom: 6px; }
-.card p { margin-top: 4px; overflow-wrap: anywhere; }
-.pills { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 6px; }
-.step-timeline { margin-top: 4px; color: var(--muted); font-size: .8rem; }
-.step-timeline summary { overflow-wrap: anywhere; }
-.step-timeline ol { list-style: none; margin: 3px 0 0; padding: 0 0 0 8px; border-left: 1px solid var(--border); }
+button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visible, textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+}
+.shell {
+  max-width: 1760px;
+  margin: 0 auto;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--console);
+  border-left: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+}
+.mc-chrome {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 10px 16px;
+  background: var(--chrome);
+  border-bottom: 1px solid var(--border);
+}
+.chrome-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.mc-dots { display: inline-flex; gap: 6px; align-items: center; }
+.mc-dots i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+.mc-dots i:nth-child(1) { background: #ef4444; }
+.mc-dots i:nth-child(2) { background: #f59e0b; }
+.mc-dots i:nth-child(3) { background: #22c55e; }
+.chrome-brand h1 { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
+.mode-badge {
+  font: 600 10.5px var(--mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+  color: var(--blue);
+}
+.mode-badge[data-mode='operator'] {
+  background: var(--green-soft);
+  border-color: var(--green-line);
+  color: var(--green);
+}
+.status { font: 500 11.5px var(--mono); color: var(--muted); }
+.mc-views {
+  display: inline-flex;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--console);
+}
+.mc-views button {
+  border: 0;
+  border-left: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  padding: 6px 12px;
+  font: 500 11.5px var(--mono);
+}
+.mc-views button:first-child { border-left: 0; }
+.mc-views button:hover { color: var(--text); background: var(--surface); }
+.mc-views button[aria-selected='true'] {
+  background: var(--accent);
+  color: #ffffff;
+}
+.chrome-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.btn {
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 7px;
+  padding: 5px 10px;
+  font: 500 11.5px var(--mono);
+}
+.btn:hover:not(:disabled) { border-color: var(--accent); }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn-accent { background: var(--accent); border-color: var(--accent); color: #ffffff; }
+.btn-amber { background: var(--amber-soft); border-color: var(--amber-line); color: var(--amber); }
+.btn-danger { background: var(--red-soft); border-color: var(--red); color: var(--red); }
+.mc-progress { height: 2px; background: var(--border); overflow: hidden; }
+.mc-progress-bar {
+  height: 100%;
+  width: 28%;
+  background: linear-gradient(90deg, var(--accent), #5ea0ff);
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+.mc-progress[data-busy='true'] .mc-progress-bar { opacity: 1; }
+.pulse-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 8px 16px;
+  background: var(--rail);
+  border-bottom: 1px solid var(--border);
+}
+.pulse-label {
+  font: 600 10.5px var(--mono);
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+}
+.metric-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12px;
+}
+.metric-chip[data-alert='true'] {
+  border-color: var(--amber-line);
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+.metric-chip dt { color: var(--muted); font-size: 11.5px; }
+.metric-chip[data-alert='true'] dt { color: var(--amber); }
+.metric-chip dd { margin: 0; font: 700 12px var(--mono); font-variant-numeric: tabular-nums; }
+.auth-bar, .steer-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 16px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+.input {
+  flex: 1;
+  min-width: 180px;
+  border: 1px solid var(--border-strong);
+  background: var(--console);
+  color: var(--text);
+  border-radius: 7px;
+  padding: 6px 10px;
+  font-size: 12.5px;
+}
+.mc-body {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 270px minmax(0, 1fr) 340px;
+  min-height: calc(100vh - 102px);
+}
+.mc-rail {
+  border-right: 1px solid var(--border);
+  background: var(--rail);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+  max-height: calc(100vh - 102px);
+}
+.rail-filter {
+  flex: none; width: 100%; }
+.mc-rail section h2, .mc-rail summary {
+  font: 600 10.5px var(--mono);
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin-bottom: 6px;
+  padding: 2px 4px;
+}
+.run {
+  width: 100%;
+  text-align: left;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 8px;
+  padding: 8px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+.run:hover { background: var(--surface); border-color: var(--border); }
+.run[aria-current='true'] {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+.run-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+}
+.run-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.32;
+  overflow-wrap: anywhere;
+}
+.run-sub {
+  font: 500 10.5px var(--mono);
+  color: var(--muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 7px;
+}
+.tag {
+  font: 600 10px var(--mono);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  border-radius: 5px;
+  padding: 2px 6px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  color: var(--text-2);
+  flex: none;
+}
+.tag.amber {
+  background: var(--amber-soft);
+  border-color: var(--amber-line);
+  color: var(--amber);
+}
+.tag.green {
+  background: var(--green-soft);
+  border-color: var(--green-line);
+  color: var(--green);
+}
+.tag.blue {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--blue);
+}
+.mc-center {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+  max-height: calc(100vh - 102px);
+}
+.board-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.board-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+.board-title h2 { font-size: 16px; font-weight: 700; line-height: 1.3; }
+.board-sub {
+  margin-top: 4px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font: 500 11.5px var(--mono);
+  color: var(--muted);
+}
+.board-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.wave-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.wave-tab {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  border-radius: 6px;
+  padding: 4px 9px;
+  font: 500 11px var(--mono);
+}
+.wave-tab[aria-selected='true'] {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--blue);
+}
+.wave {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wave + .wave {
+  margin-top: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.wave-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font: 600 11px var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--blue);
+}
+.stages {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(154px, 1fr));
+  gap: 9px;
+  align-items: start;
+}
+.stage {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 9px;
+  min-height: 96px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.stage-done-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 8px;
+}
+.stage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+  font: 600 10.5px var(--mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.card {
+  width: 100%;
+  text-align: left;
+  border: 1px solid var(--border-strong);
+  background: var(--card);
+  border-radius: 8px;
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  cursor: pointer;
+  transition: border-color 0.14s ease;
+}
+.card:hover { border-color: var(--blue); }
+.card[aria-selected='true'] {
+  background: var(--card-sel);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.card[data-attention='true'] {
+  border-color: var(--amber-line);
+  background: var(--amber-soft);
+}
+.card h4 {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.36;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.card-meta {
+  font: 500 10.5px var(--mono);
+  color: var(--muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 7px;
+}
+.pills { display: flex; flex-wrap: wrap; gap: 4px; }
+.mc-inspector {
+  border-left: 1px solid var(--border);
+  background: var(--rail);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  overflow-y: auto;
+  max-height: calc(100vh - 102px);
+}
+.insp-kicker {
+  font: 600 10px var(--mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--blue);
+}
+.insp-title {
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.36;
+  overflow-wrap: anywhere;
+}
+.insp-box {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  border-radius: 8px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+}
+.insp-box[data-alert='true'] {
+  border-color: var(--amber-line);
+  background: var(--amber-soft);
+}
+.insp-desc {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-2);
+  font-size: 12px;
+  max-height: 190px;
+  overflow-y: auto;
+}
+.step-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.step-list li {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr) auto;
+  gap: 6px;
+  align-items: center;
+  font: 500 11px var(--mono);
+  padding: 5px 7px;
+  border-radius: 6px;
+  background: var(--card);
+  border: 1px solid var(--border);
+}
+.step-category {
+  color: var(--blue);
+  text-transform: uppercase;
+  font-size: 9.5px;
+}
+.step-label {
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.step-dur { color: var(--muted); font-size: 10px; }
+.step-timeline { margin-top: 4px; color: var(--muted); font-size: 11.5px; }
+.step-timeline ol { list-style: none; margin: 4px 0 0; padding: 0 0 0 8px; border-left: 1px solid var(--border); }
 .step-timeline li { display: flex; flex-wrap: wrap; gap: 2px 6px; padding: 2px 0; overflow-wrap: anywhere; }
-.step-timeline .step-category { text-transform: capitalize; }
-.step-timeline .step-label { color: #ecf1f8; }
-@media (max-width: 680px) { body { padding: 14px; } .layout { grid-template-columns: minmax(0, 1fr); } .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } nav { max-height: 45vh; overflow: auto; } }
+.alt-view {
+  flex: 1;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.alt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.pool {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(275px, 1fr));
+  gap: 12px;
+}
+.contributor {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  border-radius: 10px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.contributor[data-busy='true'] {
+  border-color: var(--accent-line);
+  background: var(--card);
+}
+.muted { color: var(--muted); font-size: 12px; }
+.toast {
+  font: 500 11.5px var(--mono);
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+}
+@media (max-width: 1180px) {
+  .mc-body { grid-template-columns: 240px minmax(0, 1fr); }
+  .mc-inspector {
+    grid-column: 1 / -1;
+    border-left: 0;
+    border-top: 1px solid var(--border);
+    max-height: none;
+  }
+}
+@media (max-width: 760px) {
+  .mc-body { grid-template-columns: minmax(0, 1fr); }
+  .mc-rail, .mc-center { max-height: none; border-right: 0; }
+  .mc-rail { border-bottom: 1px solid var(--border); }
+}
 `;
 
 const script = `
 'use strict';
+const hasWindow = typeof window !== 'undefined';
 const byId = (id) => document.getElementById(id);
-const el = (tag, value, className) => {
-  const node = document.createElement(tag);
+const el = (tagName, value, className) => {
+  const node = document.createElement(tagName);
   if (value !== undefined) node.textContent = value;
   if (className) node.className = className;
   return node;
 };
-const stages = [['clarifying', 'Clarifying'], ['queued', 'Queued'], ['in_dev', 'In Dev'], ['in_review', 'Code Review'], ['in_qa', 'QA'], ['delivered', 'Delivered']];
+const stages = [
+  ['clarifying', 'Clarifying'],
+  ['queued', 'Queued'],
+  ['in_dev', 'In Dev'],
+  ['in_review', 'Code Review'],
+  ['in_qa', 'QA'],
+  ['delivered', 'Delivered'],
+];
+const coreStageKeys = new Set(['queued', 'in_dev', 'in_review', 'delivered']);
+const ulidRe = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
+const secretRe = /\\b(?:Bearer\\s+[A-Za-z0-9._~+/=-]{12,}|tok_[\\w-]{8,}|github_pat_[\\w-]{12,}|gh[pousr]_[\\w-]{12,}|sk-[\\w-]{12,}|AKIA[0-9A-Z]{16})\\b|:\\/\\/[^\\s:@/]+:[^\\s@/]+@/gi;
+const scrub = (text) => String(text ?? '').replace(secretRe, (m) => (m.startsWith('://') ? '://[REDACTED]@' : '[REDACTED]'));
+
 const base = location.pathname.replace(/\\/$/, '');
 const params = new URLSearchParams(location.search);
 let selected = params.get('run');
+let selectedTaskId = params.get('task');
+let selectedWave = 'all';
+let activeView = 'kanban';
+let poolActiveOnly = true;
+let runFilterText = '';
 let defaultSelected = false;
 let busy = false;
 let queued = false;
 let timer;
+let operatorMode = false;
+let operatorChecked = false;
+let bearerToken = '';
+let lastBoard = null;
+let lastRunDetail = null;
+let lastSnapshot = null;
 let poolTimelines = new Map();
 let boardTimelines = new Map();
+
+if (hasWindow) {
+  try {
+    bearerToken = window.sessionStorage.getItem('postbox_mc_token') || '';
+    const savedTheme = window.localStorage.getItem('postbox_mc_theme');
+    if (savedTheme === 'light' || savedTheme === 'dark') {
+      document.documentElement.setAttribute('data-theme', savedTheme);
+    }
+  } catch {}
+}
+
 const historyPanel = byId('history');
-const keyFor = (value) => String(value).replaceAll('_', ' ');
-const tag = (value, warning) => el('span', value, warning ? 'tag amber' : 'tag');
+const keyFor = (value) => String(value ?? '').replaceAll('_', ' ');
+const tag = (value, kind) =>
+  el('span', value, kind === true || kind === 'amber' ? 'tag amber' : kind ? 'tag ' + kind : 'tag');
 const silence = (pulse) => 'Silent ' + Math.floor(pulse.silentSeconds / 60) + 'm';
 const tokens = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 });
 const cost = new Intl.NumberFormat('en-US', { maximumFractionDigits: 6, useGrouping: false });
 const link = (label, url) => {
-  const a = el('a', label);
+  const a = el('a', label, 'tag blue');
   a.href = url;
   a.target = '_blank';
   a.rel = 'noopener noreferrer';
   return a;
 };
+
+function shortActor(actorId, role, login) {
+  if (login) return '@' + scrub(login);
+  const id = String(actorId || '');
+  if (ulidRe.test(id)) return (role ? role + ' ' : '') + '#' + id.slice(-6);
+  return scrub(id);
+}
+
+function cleanTaskTitle(rawTitle, taskId, runId) {
+  let text = scrub(rawTitle || '').trim();
+  if (!text) return taskId.startsWith(runId + ':') ? taskId.slice(runId.length + 1) : taskId;
+  text = text.replace(/^Implement\\s+GitHub\\s+issue\\s+#(\\d+)\\s*(?:\\([^)]*\\))?\\s*:\\s*/i, '#$1 · ');
+  if (text.length > 108) text = text.slice(0, 105).trimEnd() + '…';
+  return text;
+}
+
+function cleanRunTitle(rawTitle, runId) {
+  let text = scrub(rawTitle || '').trim();
+  if (!text) return 'Run ' + String(runId).slice(-8);
+  text = text.replace(/\s+in\s+worktree\s+\x60[^\x60]*\x60(?:\s+on\s+branch\s+\x60[^\x60]*\x60.*)?/i, '');
+  text = text.replace(/\x60/g, '');
+  return text.length > 88 ? text.slice(0, 85).trimEnd() + '…' : text;
+}
+
+function operatorHeaders(extra) {
+  const headers = Object.assign({}, extra || {});
+  if (bearerToken) headers.authorization = 'Bearer ' + bearerToken;
+  else headers['x-postbox-actor'] = 'operator';
+  return headers;
+}
 
 function addUsagePills(target, usage) {
   if (!usage) return;
@@ -535,7 +1157,7 @@ function addUsagePills(target, usage) {
 
 function addPulsePills(target, pulse) {
   const active = pulse.activeSubagents;
-  if (active > 0) target.append(tag(active + (active === 1 ? ' subagent' : ' subagents')));
+  if (active > 0) target.append(tag(active + (active === 1 ? ' subagent' : ' subagents'), 'blue'));
   if (!pulse.recentSteps?.length && pulse.stepCount > 0) {
     target.append(tag(pulse.stepCount + (pulse.stepCount === 1 ? ' step' : ' steps')));
   }
@@ -543,10 +1165,10 @@ function addPulsePills(target, pulse) {
 }
 
 function stepDuration(ms) {
-  if (ms === null) return 'In progress';
+  if (ms === null || ms === undefined) return 'In progress';
   if (ms < 1000) return ms + ' ms';
   if (ms < 60000) return Math.round(ms / 100) / 10 + 's';
-  return Math.floor(ms / 60000) + 'm ' + Math.floor(ms / 1000 % 60) + 's';
+  return Math.floor(ms / 60000) + 'm ' + Math.floor((ms / 1000) % 60) + 's';
 }
 
 function addStepTimeline(target, pulse, key, previous, current) {
@@ -558,7 +1180,11 @@ function addStepTimeline(target, pulse, key, previous, current) {
   const list = el('ol');
   for (const step of steps) {
     const item = el('li');
-    item.append(el('span', step.category, 'step-category'), el('span', step.label, 'step-label'), el('span', stepDuration(step.durationMs)));
+    item.append(
+      el('span', step.category, 'step-category'),
+      el('span', scrub(step.label), 'step-label'),
+      el('span', stepDuration(step.durationMs), 'step-dur'),
+    );
     list.append(item);
   }
   details.append(el('summary', 'Live step timeline · ' + count + (count === 1 ? ' step' : ' steps')), list);
@@ -566,46 +1192,174 @@ function addStepTimeline(target, pulse, key, previous, current) {
   target.append(details);
 }
 
+function syncUrl() {
+  if (!hasWindow || !window.history?.replaceState) return;
+  const url = new URL(location.href);
+  if (selected) url.searchParams.set('run', selected);
+  if (selectedTaskId) url.searchParams.set('task', selectedTaskId);
+  else url.searchParams.delete('task');
+  window.history.replaceState(null, '', url);
+}
+
 function selectRun(id) {
   if (id === selected) return;
   selected = id;
-  const url = new URL(location.href);
-  url.searchParams.set('run', id);
-  window.history.replaceState(null, '', url);
+  selectedTaskId = null;
+  selectedWave = 'all';
+  lastRunDetail = null;
+  syncUrl();
+  if (activeView === 'pool') setView('kanban');
   byId('board').replaceChildren(el('p', 'Loading run…', 'status'));
   void refresh();
 }
 
+function selectTask(taskId) {
+  selectedTaskId = taskId;
+  syncUrl();
+  if (lastBoard) {
+    paintBoard(lastBoard);
+    paintInspector(lastBoard, lastRunDetail);
+  }
+}
+
+function setView(view) {
+  activeView = view;
+  const views = [
+    ['kanban', 'tab-kanban', 'view-kanban'],
+    ['pool', 'tab-pool', 'view-pool'],
+    ['decisions', 'tab-decisions', 'view-decisions'],
+  ];
+  for (const [name, tabId, panelId] of views) {
+    const tab = byId(tabId);
+    const panel = byId(panelId);
+    if (tab) tab.setAttribute('aria-selected', String(name === view));
+    if (panel) panel.hidden = name !== view;
+  }
+}
+
+function showNotice(msg, isErr) {
+  const box = byId('op-toast');
+  if (!box) return;
+  box.hidden = !msg;
+  box.textContent = msg || '';
+  box.className = isErr ? 'toast tag amber' : 'toast tag green';
+}
+
+async function operatorPost(path, body) {
+  const res = await fetch('/v1' + path, {
+    method: 'POST',
+    headers: operatorHeaders(body !== undefined ? { 'content-type': 'application/json' } : undefined),
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) {
+    let msg = 'HTTP ' + res.status;
+    try {
+      const err = await res.json();
+      if (err?.message) msg = err.message;
+    } catch {}
+    throw new Error(msg);
+  }
+  if (res.status === 204) return null;
+  try {
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
 function paintRuns(id, runs, attention) {
   const target = byId(id);
-  const focused = document.activeElement?.dataset.runId;
+  if (!target) return;
+  const focused = document.activeElement?.dataset?.runId;
   target.replaceChildren();
-  if (!runs.length) target.append(el('p', 'No runs', 'muted'));
-  for (const run of runs) {
+  const needle = runFilterText.trim().toLowerCase();
+  const filtered = needle
+    ? runs.filter((r) =>
+        String(r.title || '').toLowerCase().includes(needle) ||
+        String(r.runId || '').toLowerCase().includes(needle),
+      )
+    : runs;
+  if (!filtered.length) {
+    target.append(el('p', 'No runs', 'muted'));
+    return;
+  }
+  for (const run of filtered) {
     const button = el('button', undefined, 'run');
     button.type = 'button';
     button.dataset.runId = run.runId;
     if (run.runId === selected) button.setAttribute('aria-current', 'true');
     button.addEventListener('click', () => selectRun(run.runId));
-    button.append(el('span', run.title), tag(attention ? (run.ownerNeeded ? 'Needs Author' : 'Needs Triage') : keyFor(run.state), attention));
+    const top = el('span', undefined, 'run-top');
+    const name = el('span', cleanRunTitle(run.title, run.runId), 'run-name');
+    name.title = scrub(run.title || run.runId);
+    const badgeKind = attention ? 'amber' : run.state === 'done' ? 'green' : run.state === 'executing' ? 'blue' : '';
+    const badgeText = attention
+      ? run.ownerNeeded
+        ? 'Needs Author'
+        : 'Needs Triage'
+      : keyFor(run.state);
+    top.append(name, tag(badgeText, badgeKind));
+    button.append(top);
+    if (run.counts) {
+      const sub = el('span', undefined, 'run-sub');
+      if (run.totalWaves) sub.append(el('span', 'W' + run.currentWave + '/' + run.totalWaves));
+      sub.append(el('span', run.counts.shippedTasks + '/' + run.counts.totalTasks + ' SHIP'));
+      sub.append(el('span', '#' + String(run.runId).slice(-6)));
+      button.append(sub);
+    }
     target.append(button);
-    if (focused === run.runId) button.focus();
+    if (focused === run.runId && button.focus) button.focus();
   }
 }
 
-function paintPool(nodes) {
+function paintPool(nodes, runTitleMap) {
   const pool = byId('pool');
+  if (!pool) return;
   const timelines = new Map();
   pool.replaceChildren();
-  if (!nodes.length) pool.append(el('p', 'No active contributors', 'muted'));
-  for (const node of nodes) {
+  const busyNodes = nodes.filter((n) => n.busySlots > 0 || n.activeAssignments?.length > 0 || n.state === 'paused_limit');
+  const poolTab = byId('tab-pool');
+  if (poolTab) {
+    poolTab.textContent = 'Live Contributor Pool (' + busyNodes.length + '/' + nodes.length + ')';
+  }
+  const shown = hasWindow && poolActiveOnly && busyNodes.length > 0 ? busyNodes : nodes;
+  if (!shown.length) {
+    pool.append(el('p', 'No active contributors', 'muted'));
+    poolTimelines = timelines;
+    return;
+  }
+  for (const node of shown) {
     const row = el('article', undefined, 'contributor');
-    row.append(el('h3', '@' + (node.githubLogin || node.userId)), el('p', [node.hostLabel, node.providers.join(', ') || 'Provider unavailable', node.busySlots + '/' + node.maxSlots + ' busy'].join(' · '), 'muted'));
-    if (node.state === 'paused_limit') row.append(tag('Hibernating', true));
+    if (node.busySlots > 0) row.setAttribute('data-busy', 'true');
+    const title = node.githubLogin ? '@' + scrub(node.githubLogin) : shortActor(node.userId, '', null);
+    row.append(
+      el('h3', title),
+      el(
+        'p',
+        [
+          scrub(node.hostLabel || 'Host'),
+          node.providers.join(', ') || 'Provider unavailable',
+          node.busySlots + '/' + node.maxSlots + ' busy',
+        ].join(' · '),
+        'muted',
+      ),
+    );
+    if (node.state === 'paused_limit') row.append(tag('Hibernating', 'amber'));
     for (const [index, slot] of node.activeAssignments.entries()) {
       const pulse = slot.pulse;
-      const activity = el('p', [slot.taskId?.replace('task-', 'Task '), pulse.summary || keyFor(pulse.phase)].filter(Boolean).join(' · '));
-      if (pulse.isSilent) activity.append(' ', tag(silence(pulse), true));
+      const runName = runTitleMap?.get(slot.runId);
+      const shortTask = slot.taskId
+        ? slot.taskId.startsWith(slot.runId + ':')
+          ? slot.taskId.slice(slot.runId.length + 1)
+          : slot.taskId.replace('task-', 'Task ')
+        : slot.role;
+      const activity = el(
+        'p',
+        [runName ? cleanRunTitle(runName, slot.runId) : null, shortTask, scrub(pulse.summary || keyFor(pulse.phase))]
+          .filter(Boolean)
+          .join(' · '),
+      );
+      if (pulse.isSilent) activity.append(' ', tag(silence(pulse), 'amber'));
       row.append(activity);
       const pills = el('div', undefined, 'pills');
       addPulsePills(pills, pulse);
@@ -618,61 +1372,214 @@ function paintPool(nodes) {
   poolTimelines = timelines;
 }
 
+function chooseDefaultTask(board) {
+  if (!board?.tasks?.length) return null;
+  if (selectedTaskId && board.tasks.some((t) => t.taskId === selectedTaskId)) return selectedTaskId;
+  const priority =
+    board.tasks.find((t) => t.ownerNeeded || t.state === 'needs_human' || t.state === 'failed') ||
+    board.tasks.find((t) => t.stage === 'in_dev' || t.stage === 'in_review') ||
+    board.tasks[0];
+  return priority?.taskId ?? null;
+}
+
 function paintBoard(board) {
   const target = byId('board');
+  if (!target) return;
+  lastBoard = board;
+  selectedTaskId = chooseDefaultTask(board);
   const timelines = new Map();
+
+  const head = el('div', undefined, 'board-head');
+  const left = el('div');
   const heading = el('header', undefined, 'board-title');
-  heading.append(el('h2', board.title), tag(keyFor(board.state), board.bucket === 'needs_attention'));
+  heading.append(
+    el('h2', scrub(board.title)),
+    tag(keyFor(board.state), board.bucket === 'needs_attention' ? 'amber' : board.state === 'done' ? 'green' : 'blue'),
+  );
   addUsagePills(heading, board.tokenUsage);
   if (board.github?.issueUrl) heading.append(link('GitHub issue #' + board.github.issueNumber, board.github.issueUrl));
   if (board.github?.prUrl) heading.append(link('PR #' + board.github.prNumber, board.github.prUrl));
+  left.append(heading);
+
   const waveLabel = board.totalWaves ? 'Wave ' + board.currentWave + ' of ' + board.totalWaves : 'Awaiting plan';
-  const horizon = board.horizon.calibrating ? ' (calibrating)' : board.horizon.estimatedRemainingSeconds > 0 ? ' · about ' + Math.ceil(board.horizon.estimatedRemainingSeconds / 60) + ' min remaining' : '';
-  const progress = el('p', waveLabel + horizon, 'muted');
+  const horizon = board.horizon.calibrating
+    ? ' (calibrating)'
+    : board.horizon.estimatedRemainingSeconds > 0
+      ? ' · about ' + Math.ceil(board.horizon.estimatedRemainingSeconds / 60) + ' min remaining'
+      : '';
+  const progress = el('p', waveLabel + horizon, 'board-sub');
+  if (board.counts) {
+    progress.append(tag(board.counts.shippedTasks + '/' + board.counts.totalTasks + ' SHIP', board.counts.shippedTasks === board.counts.totalTasks && board.counts.totalTasks > 0 ? 'green' : ''));
+  }
+  if (board.activeMembersCount) progress.append(tag(board.activeMembersCount + ' active'));
   if (board.historicalMembersCount) progress.append(' ', tag('+' + board.historicalMembersCount + ' finished'));
-  target.replaceChildren(heading, progress);
-  const names = new Map(board.tasks.map((task) => [task.taskId, task.title]));
+  left.append(progress);
+  head.append(left);
+
+  if (operatorMode) {
+    const controls = el('div', undefined, 'board-controls');
+    const terminal = ['done', 'stopped', 'failed'].includes(board.state);
+    const pauseBtn = el('button', 'Pause', 'btn');
+    pauseBtn.type = 'button';
+    pauseBtn.disabled = terminal || board.state === 'paused';
+    pauseBtn.addEventListener('click', async () => {
+      try {
+        await operatorPost('/crew/runs/' + encodeURIComponent(board.runId) + '/pause');
+        showNotice('Crew paused', false);
+        void refresh();
+      } catch (e) {
+        showNotice(e.message, true);
+      }
+    });
+    const resumeBtn = el('button', 'Resume', board.state === 'paused' ? 'btn btn-accent' : 'btn');
+    resumeBtn.type = 'button';
+    resumeBtn.disabled = board.state !== 'paused';
+    resumeBtn.addEventListener('click', async () => {
+      try {
+        await operatorPost('/crew/runs/' + encodeURIComponent(board.runId) + '/resume');
+        showNotice('Crew resumed', false);
+        void refresh();
+      } catch (e) {
+        showNotice(e.message, true);
+      }
+    });
+    const steerToggle = el('button', 'Steer', 'btn');
+    steerToggle.type = 'button';
+    steerToggle.disabled = terminal;
+    steerToggle.addEventListener('click', () => {
+      const bar = byId('steer-bar');
+      if (bar) bar.hidden = !bar.hidden;
+    });
+    controls.append(pauseBtn, resumeBtn, steerToggle);
+    head.append(controls);
+  }
+
+  target.replaceChildren(head);
+
+  const names = new Map(board.tasks.map((task) => [task.taskId, cleanTaskTitle(task.title, task.taskId, board.runId)]));
   const delivered = new Set(board.tasks.filter((task) => task.stage === 'delivered').map((task) => task.taskId));
-  const medians = new Map(board.horizon.stageTelemetry.filter((stage) => stage.sampleCount >= 3).map((stage) => [stage.stage, stage.medianSeconds]));
+  const medians = new Map(
+    board.horizon.stageTelemetry
+      .filter((stage) => stage.sampleCount >= 3)
+      .map((stage) => [stage.stage, stage.medianSeconds]),
+  );
   const waves = new Map();
   for (const task of board.tasks) {
     if (!waves.has(task.waveIndex)) waves.set(task.waveIndex, []);
     waves.get(task.waveIndex).push(task);
   }
-  if (!waves.size) target.append(el('p', 'Waiting for the task plan.', 'muted'));
-  for (const [wave, tasks] of [...waves].sort((a, b) => a[0] - b[0])) {
+  if (!waves.size) {
+    target.append(el('p', 'Waiting for the task plan.', 'muted'));
+    boardTimelines = timelines;
+    return;
+  }
+
+  const sortedWaves = [...waves].sort((a, b) => a[0] - b[0]);
+  if (sortedWaves.length > 1) {
+    const waveBar = el('div', undefined, 'wave-tabs');
+    const addWaveBtn = (val, label) => {
+      const b = el('button', label, 'wave-tab');
+      b.type = 'button';
+      b.setAttribute('aria-selected', String(selectedWave === val));
+      b.addEventListener('click', () => {
+        selectedWave = val;
+        paintBoard(board);
+      });
+      waveBar.append(b);
+    };
+    addWaveBtn('all', 'All Waves (' + board.tasks.length + ')');
+    for (const [w, wTasks] of sortedWaves) {
+      addWaveBtn(String(w), 'Wave ' + w + ' (' + wTasks.length + ')');
+    }
+    target.append(waveBar);
+  }
+
+  for (const [wave, tasks] of sortedWaves) {
+    if (selectedWave !== 'all' && String(wave) !== selectedWave) continue;
     const waveSection = el('section', undefined, 'wave');
+    const waveHead = el('div', undefined, 'wave-head');
+    const waveShipped = tasks.filter((t) => t.stage === 'delivered').length;
+    waveHead.append(
+      el('h3', 'Wave ' + wave + ' of ' + board.totalWaves),
+      el('span', waveShipped + '/' + tasks.length + ' delivered'),
+    );
     const columns = el('div', undefined, 'stages');
-    waveSection.append(el('h3', 'Wave ' + wave + ' of ' + board.totalWaves), columns);
-    for (const [key, label] of stages) {
+    waveSection.append(waveHead, columns);
+
+    const waveComplete = tasks.length > 0 && waveShipped === tasks.length && board.totalWaves > 1 && selectedWave === 'all';
+    const visibleStages = stages.filter(([key]) =>
+      waveComplete
+        ? tasks.some((item) => item.stage === key)
+        : coreStageKeys.has(key) || tasks.some((item) => item.stage === key),
+    );
+    for (const [key, label] of visibleStages) {
+      const stageTasks = tasks.filter((item) => item.stage === key);
       const stage = el('section', undefined, 'stage');
-      stage.append(el('h4', label));
+      const stageHead = el('div', undefined, 'stage-head');
       const median = medians.get(key);
-      if (median != null) stage.append(el('p', (median < 60 ? median + 's' : Math.ceil(median / 60) + ' min') + ' median', 'muted'));
-      for (const task of tasks.filter((item) => item.stage === key)) {
+      const medTxt = median != null ? ' · ' + (median < 60 ? median + 's' : Math.ceil(median / 60) + 'm') : '';
+      stageHead.append(el('h4', label + medTxt), el('span', String(stageTasks.length)));
+      stage.append(stageHead);
+      const cardsWrap = waveComplete && stageTasks.length > 1 ? el('div', undefined, 'stage-done-grid') : stage;
+      if (cardsWrap !== stage) stage.append(cardsWrap);
+
+      for (const task of stageTasks) {
         const card = el('article', undefined, 'card');
-        card.append(el('h4', task.title), el('p', 'Attempt ' + (task.attempt + 1) + '/' + task.maxAttempts, 'muted'));
-        const dependencies = task.waitDiagnostic?.dependencyIds || task.dependsOn.filter((id) => !delivered.has(id));
-        if (dependencies?.length) {
-          card.append(el('p', 'Waiting for ' + dependencies.map((id) => names.get(id)).filter(Boolean).join(', '), 'muted'));
-        } else if (task.waitDiagnostic) {
-          card.append(el('p', task.waitDiagnostic.detail, 'muted'));
+        if (task.taskId === selectedTaskId) card.setAttribute('aria-selected', 'true');
+        if (task.ownerNeeded || task.state === 'needs_human' || task.state === 'failed') {
+          card.setAttribute('data-attention', 'true');
         }
+        card.addEventListener('click', () => selectTask(task.taskId));
+        const cardTitle = el('h4', cleanTaskTitle(task.title, task.taskId, board.runId));
+        cardTitle.title = scrub(task.title || task.taskId);
+        card.append(cardTitle);
+
+        const meta = el('p', undefined, 'card-meta');
+        meta.append(el('span', 'Attempt ' + (task.attempt + 1) + '/' + task.maxAttempts));
+        if (task.assignee) {
+          meta.append(
+            el('span', '·'),
+            el('span', shortActor(task.assignee.actorId, task.role, task.assignee.githubLogin)),
+          );
+          if (task.assignee.provider) meta.append(el('span', '· ' + scrub(task.assignee.provider)));
+          if (task.assignee.host) meta.append(el('span', '· ' + scrub(task.assignee.host)));
+        }
+        card.append(meta);
+
+        const dependencies =
+          task.waitDiagnostic?.dependencyIds || task.dependsOn.filter((id) => !delivered.has(id));
+        if (dependencies?.length) {
+          card.append(
+            el(
+              'p',
+              'Waiting for ' + dependencies.map((id) => names.get(id) || id).filter(Boolean).join(', '),
+              'muted',
+            ),
+          );
+        } else if (task.waitDiagnostic && task.stage !== 'delivered') {
+          card.append(el('p', scrub(task.waitDiagnostic.detail), 'muted'));
+        }
+
         const pills = el('div', undefined, 'pills');
+        if (task.stage === 'delivered' && !task.findingsSummary.p1 && !task.findingsSummary.p2) {
+          pills.append(tag('SHIP', 'green'));
+        }
         for (const severity of ['p1', 'p2', 'p3']) {
           const count = task.findingsSummary[severity];
-          if (count) pills.append(tag(severity.toUpperCase() + ' ' + count, severity === 'p1'));
+          if (count) pills.append(tag(severity.toUpperCase() + ' ' + count, severity === 'p1' ? 'amber' : ''));
         }
-        if (task.decisionsCount) pills.append(tag(task.decisionsCount + (task.decisionsCount === 1 ? ' decision' : ' decisions')));
+        if (task.decisionsCount) {
+          pills.append(tag(task.decisionsCount + (task.decisionsCount === 1 ? ' decision' : ' decisions')));
+        }
         const pulse = task.assignee?.pulse;
-        if (pulse?.isSilent) pills.append(tag(silence(pulse), true));
+        if (pulse?.isSilent) pills.append(tag(silence(pulse), 'amber'));
         if (pulse) addPulsePills(pills, pulse);
         if (pills.childElementCount) card.append(pills);
-        if (pulse) {
-          const key = JSON.stringify([board.runId, task.taskId, task.attempt, task.assignee.actorId]);
-          addStepTimeline(card, pulse, key, boardTimelines, timelines);
+        if (pulse && !hasWindow) {
+          const tKey = JSON.stringify([board.runId, task.taskId, task.attempt, task.assignee.actorId]);
+          addStepTimeline(card, pulse, tKey, boardTimelines, timelines);
         }
-        stage.append(card);
+        cardsWrap.append(card);
       }
       columns.append(stage);
     }
@@ -681,57 +1588,458 @@ function paintBoard(board) {
   boardTimelines = timelines;
 }
 
-async function load(path, query) {
-  const result = await fetch(base + path + '?' + query.toString(), { cache: 'no-store' });
+function paintInspector(board, detail) {
+  const insp = byId('inspector');
+  if (!insp) return;
+  insp.replaceChildren();
+  if (!board || !board.tasks?.length) {
+    insp.append(
+      el('div', 'X-Ray · Native Step Telemetry', 'insp-kicker'),
+      el('p', 'Select a crew run and task card to inspect live hook steps, decisions, and approvals.', 'muted'),
+    );
+    return;
+  }
+  const task = board.tasks.find((t) => t.taskId === selectedTaskId) || board.tasks[0];
+  if (!task) return;
+
+  const rawTask = detail?.tasks?.find((t) => t.id === task.taskId);
+  const pendingReqs = (detail?.requests || []).filter(
+    (r) =>
+      r.result?.status === 'needs_decision' &&
+      (!r.payload?.affectedTaskIds?.length || r.payload.affectedTaskIds.includes(task.taskId)),
+  );
+  const pendingRecovery = (detail?.reviewRecoveries || []).find(
+    (r) => r.taskId === task.taskId && (r.status === 'pending' || r.status === 'needs_operator'),
+  );
+
+  insp.append(
+    el('div', 'X-Ray · Native Step Telemetry', 'insp-kicker'),
+    el('h3', cleanTaskTitle(task.title, task.taskId, board.runId), 'insp-title'),
+  );
+
+  const pills = el('div', undefined, 'pills');
+  const stageName = stages.find(([k]) => k === task.stage)?.[1] || task.stage;
+  pills.append(
+    tag(stageName, task.stage === 'delivered' ? 'green' : 'blue'),
+    tag('Wave ' + task.waveIndex),
+    tag('Attempt ' + (task.attempt + 1) + '/' + task.maxAttempts),
+  );
+  if (task.assignee) {
+    pills.append(tag(shortActor(task.assignee.actorId, task.role, task.assignee.githubLogin)));
+    if (task.assignee.provider) pills.append(tag(scrub(task.assignee.provider)));
+    if (task.assignee.host) pills.append(tag(scrub(task.assignee.host)));
+  }
+  if (task.assignee?.pulse?.tokenUsage) addUsagePills(pills, task.assignee.pulse.tokenUsage);
+  if (task.reviewedSha) pills.append(tag('SHA ' + String(task.reviewedSha).slice(0, 7)));
+  insp.append(pills);
+
+  if (operatorMode && (pendingReqs.length > 0 || task.state === 'needs_human' || task.state === 'failed' || task.ownerNeeded)) {
+    const actionBox = el('div', undefined, 'insp-box');
+    actionBox.setAttribute('data-alert', 'true');
+    actionBox.append(
+      el('strong', task.ownerNeeded ? '● Needs Author · Operator Input' : '● Needs Triage · Operator Recovery'),
+    );
+    if (pendingReqs[0]) {
+      const req = pendingReqs[0];
+      actionBox.append(el('p', scrub(req.payload?.reason || req.payload?.scopeRationale || 'Change request awaiting decision.')));
+      const guideInput = el('input', undefined, 'input');
+      guideInput.placeholder = 'Guidance for worker…';
+      const btnRow = el('div', undefined, 'pills');
+      const approveBtn = el('button', 'Approve', 'btn btn-accent');
+      approveBtn.type = 'button';
+      approveBtn.addEventListener('click', async () => {
+        try {
+          await operatorPost(
+            '/crew/runs/' + encodeURIComponent(board.runId) + '/change-requests/' + encodeURIComponent(req.key) + '/decision',
+            {
+              key: 'mc-approve-' + req.key + '-' + Date.now(),
+              expectedRevision: detail.revision,
+              decision: 'approve',
+              guidance: guideInput.value || 'Approved from Mission Control.',
+              affectedTaskIds: req.payload?.affectedTaskIds || [task.taskId],
+            },
+          );
+          showNotice('Change request approved', false);
+          void refresh();
+        } catch (e) {
+          showNotice(e.message, true);
+        }
+      });
+      const declineBtn = el('button', 'Decline & Retry', 'btn');
+      declineBtn.type = 'button';
+      declineBtn.addEventListener('click', async () => {
+        try {
+          const g = guideInput.value || 'Keep current scope and complete verification.';
+          await operatorPost(
+            '/crew/runs/' + encodeURIComponent(board.runId) + '/change-requests/' + encodeURIComponent(req.key) + '/decision',
+            {
+              key: 'mc-decline-' + req.key + '-' + Date.now(),
+              expectedRevision: detail.revision,
+              decision: 'decline',
+              guidance: g,
+              affectedTaskIds: req.payload?.affectedTaskIds || [task.taskId],
+            },
+          );
+          await operatorPost(
+            '/crew/runs/' + encodeURIComponent(board.runId) + '/tasks/' + encodeURIComponent(task.taskId) + '/retry',
+            {
+              key: 'mc-retry-' + req.key + '-' + Date.now(),
+              expectedRevision: detail.revision + 1,
+              guidance: g,
+              autoResume: true,
+            },
+          );
+          showNotice('Declined & re-dispatched task', false);
+          void refresh();
+        } catch (e) {
+          showNotice(e.message, true);
+        }
+      });
+      btnRow.append(approveBtn, declineBtn);
+      actionBox.append(guideInput, btnRow);
+    } else if (detail && (task.state === 'needs_human' || task.state === 'failed')) {
+      if (pendingRecovery?.feedback) actionBox.append(el('p', scrub(pendingRecovery.feedback)));
+      const retryInput = el('input', undefined, 'input');
+      retryInput.placeholder = 'Retry guidance for next attempt…';
+      const retryBtn = el('button', 'Retry Task & Resume', 'btn btn-accent');
+      retryBtn.type = 'button';
+      retryBtn.addEventListener('click', async () => {
+        try {
+          await operatorPost(
+            '/crew/runs/' + encodeURIComponent(board.runId) + '/tasks/' + encodeURIComponent(task.taskId) + '/retry',
+            {
+              key: 'mc-retry-' + task.taskId + '-' + Date.now(),
+              expectedRevision: detail.revision,
+              guidance: retryInput.value || 'Retry authorized from Mission Control.',
+              autoResume: true,
+            },
+          );
+          showNotice('Task queued for retry', false);
+          void refresh();
+        } catch (e) {
+          showNotice(e.message, true);
+        }
+      });
+      actionBox.append(retryInput, retryBtn);
+    }
+    insp.append(actionBox);
+  }
+
+  const pulse = task.assignee?.pulse;
+  const stepBox = el('div', undefined, 'insp-box');
+  stepBox.append(el('div', 'Sanitized Hook Events', 'insp-kicker'));
+  if (pulse) {
+    const summaryText = [keyFor(pulse.phase), scrub(pulse.summary)].filter(Boolean).join(' · ');
+    const line = el('p', summaryText);
+    if (pulse.isSilent) line.append(' ', tag(silence(pulse), 'amber'));
+    stepBox.append(line);
+    if (pulse.recentSteps?.length) {
+      const ul = el('ul', undefined, 'step-list');
+      for (const s of [...pulse.recentSteps].reverse()) {
+        const li = el('li');
+        li.append(
+          el('span', s.category, 'step-category'),
+          el('span', scrub(s.label), 'step-label'),
+          el('span', stepDuration(s.durationMs), 'step-dur'),
+        );
+        ul.append(li);
+      }
+      stepBox.append(ul);
+    } else {
+      stepBox.append(el('p', 'No hook step events recorded for this attempt yet.', 'muted'));
+    }
+  } else {
+    stepBox.append(
+      el(
+        'p',
+        task.stage === 'delivered'
+          ? 'Task shipped and verified by independent reviewer.'
+          : task.waitDiagnostic?.detail
+            ? scrub(task.waitDiagnostic.detail)
+            : 'Waiting for an active worker assignment.',
+        'muted',
+      ),
+    );
+  }
+  insp.append(stepBox);
+
+  const fullDesc = scrub(rawTask?.description || task.description || task.title || '');
+  if (fullDesc) {
+    const briefBox = el('div', undefined, 'insp-box');
+    briefBox.append(el('div', 'Task Brief', 'insp-kicker'), el('div', fullDesc, 'insp-desc'));
+    insp.append(briefBox);
+  }
+
+  const decisions = rawTask?.taskDecisions || [];
+  if (decisions.length > 0) {
+    const decBox = el('div', undefined, 'insp-box');
+    decBox.append(el('div', 'Recorded Decisions (' + decisions.length + ')', 'insp-kicker'));
+    for (const d of decisions) {
+      decBox.append(
+        el('p', '[Class ' + d.decisionClass + '] ' + scrub(d.choice) + ' — ' + scrub(d.rationale), 'muted'),
+      );
+    }
+    insp.append(decBox);
+  }
+}
+
+function paintDecisionsView(board, detail) {
+  const target = byId('decisions-content');
+  if (!target) return;
+  target.replaceChildren();
+  if (!board) {
+    target.append(el('p', 'Select a crew run to inspect its decision ledger and member roster.', 'muted'));
+    return;
+  }
+  if (!detail) {
+    target.append(
+      el(
+        'p',
+        operatorMode
+          ? 'Loading run decision ledger…'
+          : 'Sign in with an Operator token (Auth button above) to inspect full Class B/C decision rationale and member threads.',
+        'muted',
+      ),
+    );
+    return;
+  }
+
+  const members = detail.members || [];
+  const memSec = el('div', undefined, 'insp-box');
+  memSec.append(el('div', 'Crew Member Roster (' + members.length + ')', 'insp-kicker'));
+  const memGrid = el('div', undefined, 'pool');
+  for (const m of members) {
+    const card = el('div', undefined, 'contributor');
+    if (m.state === 'active' || m.state === 'spawning') card.setAttribute('data-busy', 'true');
+    card.append(
+      el('h3', m.role + ' · #' + String(m.id).slice(-6)),
+      el('p', 'State: ' + m.state + (m.bbThreadId ? ' · Thread: ' + scrub(m.bbThreadId) : ''), 'muted'),
+    );
+    if (m.currentActivity) card.append(el('p', scrub(m.currentActivity)));
+    memGrid.append(card);
+  }
+  memSec.append(memGrid);
+  target.append(memSec);
+
+  const digest = detail.decisionsDigest || [];
+  const decSec = el('div', undefined, 'insp-box');
+  decSec.append(el('div', 'Engineering Decision Ledger (' + digest.length + ')', 'insp-kicker'));
+  if (!digest.length) {
+    decSec.append(el('p', 'No Class B or Class C decisions recorded on this run yet.', 'muted'));
+  } else {
+    for (const d of digest) {
+      const row = el('div', undefined, 'card');
+      row.append(
+        el('h4', '[Class ' + d.decisionClass + '] ' + scrub(d.choice)),
+        el('p', scrub(d.rationale), 'muted'),
+      );
+      decSec.append(row);
+    }
+  }
+  target.append(decSec);
+}
+
+async function loadPublic(path, query) {
+  const qs = query.toString();
+  const result = await fetch(base + path + (qs ? '?' + qs : ''), { cache: 'no-store' });
+  if (!result.ok) throw new Error(String(result.status));
+  return result.json();
+}
+
+async function loadOperator(path, query) {
+  const qs = query ? query.toString() : '';
+  const result = await fetch('/v1' + path + (qs ? '?' + qs : ''), {
+    cache: 'no-store',
+    headers: operatorHeaders(),
+  });
+  if (result.status === 401 || result.status === 403) return null;
   if (!result.ok) throw new Error(String(result.status));
   return result.json();
 }
 
 async function refresh() {
-  if (busy) { queued = true; return; }
+  if (busy) {
+    queued = true;
+    return;
+  }
   busy = true;
+  const prog = byId('mc-progress');
+  if (prog) prog.setAttribute('data-busy', 'true');
   clearTimeout(timer);
+
   const query = new URLSearchParams();
   if (params.has('projectPath')) query.set('projectPath', params.get('projectPath'));
   const dataQuery = new URLSearchParams(query);
-  if (historyPanel.open) dataQuery.set('history', 'true');
+  if (historyPanel?.open) dataQuery.set('history', 'true');
+
   try {
-    const snapshot = await load('/data', dataQuery);
+    let snapshot = null;
+    let historyItems = [];
+    if (hasWindow) {
+      const opNow = await loadOperator('/crew/now', query);
+      if (opNow) {
+        operatorMode = true;
+        operatorChecked = true;
+        snapshot = opNow;
+        if (historyPanel?.open) {
+          const pubHist = await loadPublic('/data', dataQuery);
+          historyItems = pubHist.history || [];
+        }
+      } else {
+        operatorMode = false;
+        operatorChecked = true;
+      }
+    }
+    if (!snapshot) {
+      const pub = await loadPublic('/data', dataQuery);
+      snapshot = pub;
+      historyItems = pub.history || [];
+    }
+
+    lastSnapshot = snapshot;
+    const modeEl = byId('mode-badge');
+    if (modeEl) {
+      modeEl.textContent = operatorMode ? '● Live Operator' : 'Observer';
+      modeEl.setAttribute('data-mode', operatorMode ? 'operator' : 'observer');
+    }
+
     const groups = snapshot.buckets;
     const visible = [...groups.needsAttention, ...groups.active, ...groups.recentCompleted];
+    const runTitleMap = new Map(visible.map((r) => [r.runId, r.title]));
     if (!selected && !defaultSelected && visible.length) {
       selected = visible[0].runId;
       defaultSelected = true;
     }
-    for (const [id, field] of [['author-count', 'needsAuthor'], ['triage-count', 'needsTriage'], ['silent-count', 'silentSlots'], ['quota-count', 'hibernatingSlots']]) {
-      byId(id).textContent = snapshot.attentionCounts[field];
+
+    for (const [id, chipId, field] of [
+      ['author-count', 'chip-author', 'needsAuthor'],
+      ['triage-count', 'chip-triage', 'needsTriage'],
+      ['silent-count', 'chip-silent', 'silentSlots'],
+      ['quota-count', 'chip-quota', 'hibernatingSlots'],
+    ]) {
+      const val = snapshot.attentionCounts[field];
+      const dd = byId(id);
+      if (dd) dd.textContent = val;
+      const chip = byId(chipId);
+      if (chip) chip.setAttribute('data-alert', String(val > 0));
     }
-    paintPool(snapshot.contributorPool);
+
+    paintPool(snapshot.contributorPool, runTitleMap);
     paintRuns('attention', groups.needsAttention, true);
-    paintRuns('running', groups.active);
-    paintRuns('finished', groups.recentCompleted);
-    byId('history-count').textContent = 'History (' + groups.historyCount + ')';
-    if (historyPanel.open && dataQuery.has('history')) paintRuns('archive', snapshot.history);
-    byId('status').textContent = 'Updated ' + new Date(snapshot.generatedAt).toLocaleTimeString();
+    paintRuns('running', groups.active, false);
+    paintRuns('finished', groups.recentCompleted, false);
+    if (byId('history-count')) byId('history-count').textContent = 'History (' + groups.historyCount + ')';
+    if (historyPanel?.open && dataQuery.has('history')) paintRuns('archive', historyItems, false);
+    if (byId('status')) byId('status').textContent = 'Updated ' + new Date(snapshot.generatedAt).toLocaleTimeString();
+
     const opened = selected;
     if (opened) {
       const listed = visible.find((item) => item.runId === opened);
-      const board = listed || await load('/runs/' + encodeURIComponent(opened) + '/board', query);
-      if (opened === selected) paintBoard(board);
+      const board =
+        listed ||
+        (operatorMode
+          ? await loadOperator('/crew/runs/' + encodeURIComponent(opened) + '/board', query)
+          : await loadPublic('/runs/' + encodeURIComponent(opened) + '/board', query));
+      let detail = null;
+      if (hasWindow && operatorMode) {
+        try {
+          detail = await loadOperator('/crew/runs/' + encodeURIComponent(opened));
+        } catch {}
+      }
+      if (opened === selected && board) {
+        lastRunDetail = detail;
+        paintBoard(board);
+        paintInspector(board, detail);
+        paintDecisionsView(board, detail);
+      }
     } else {
-      byId('board').replaceChildren(el('p', 'Select a run to inspect its pipeline.', 'status'));
+      byId('board')?.replaceChildren(el('p', 'Select a run to inspect its pipeline.', 'status'));
+      paintInspector(null, null);
+      paintDecisionsView(null, null);
     }
   } catch (error) {
-    if (error.message === '404') byId('board').replaceChildren(el('p', 'Run unavailable for this view.', 'status'));
-    else byId('status').textContent = 'Could not refresh Mission Control. Retrying…';
+    if (error.message === '404') {
+      byId('board')?.replaceChildren(el('p', 'Run unavailable for this view.', 'status'));
+    } else if (byId('status')) {
+      byId('status').textContent = 'Could not refresh Mission Control. Retrying…';
+    }
   } finally {
     busy = false;
+    if (prog) prog.setAttribute('data-busy', 'false');
     const delay = queued ? 0 : 3000;
     queued = false;
     timer = setTimeout(refresh, delay);
   }
 }
-historyPanel.addEventListener('toggle', () => { if (historyPanel.open) void refresh(); });
+
+if (historyPanel) {
+  historyPanel.addEventListener('toggle', () => {
+    if (historyPanel.open) void refresh();
+  });
+}
+
+if (hasWindow) {
+  byId('tab-kanban')?.addEventListener('click', () => setView('kanban'));
+  byId('tab-pool')?.addEventListener('click', () => setView('pool'));
+  byId('tab-decisions')?.addEventListener('click', () => setView('decisions'));
+  byId('btn-refresh')?.addEventListener('click', () => void refresh());
+  byId('btn-theme')?.addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', cur);
+    try {
+      window.localStorage.setItem('postbox_mc_theme', cur);
+    } catch {}
+  });
+  byId('btn-auth')?.addEventListener('click', () => {
+    const bar = byId('auth-bar');
+    if (bar) bar.hidden = !bar.hidden;
+  });
+  byId('btn-auth-save')?.addEventListener('click', () => {
+    const inp = byId('auth-input');
+    bearerToken = inp?.value?.trim() || '';
+    try {
+      if (bearerToken) window.sessionStorage.setItem('postbox_mc_token', bearerToken);
+      else window.sessionStorage.removeItem('postbox_mc_token');
+    } catch {}
+    const bar = byId('auth-bar');
+    if (bar) bar.hidden = true;
+    void refresh();
+  });
+  byId('btn-pool-filter')?.addEventListener('click', () => {
+    poolActiveOnly = !poolActiveOnly;
+    const btn = byId('btn-pool-filter');
+    if (btn) btn.textContent = poolActiveOnly ? 'Showing: Active Slots (Show All)' : 'Showing: All Nodes (Active Only)';
+    if (lastSnapshot) {
+      const g = lastSnapshot.buckets;
+      const map = new Map([...g.needsAttention, ...g.active, ...g.recentCompleted].map((r) => [r.runId, r.title]));
+      paintPool(lastSnapshot.contributorPool, map);
+    }
+  });
+  byId('run-filter')?.addEventListener('input', (ev) => {
+    runFilterText = ev.target?.value || '';
+    if (lastSnapshot) {
+      paintRuns('attention', lastSnapshot.buckets.needsAttention, true);
+      paintRuns('running', lastSnapshot.buckets.active, false);
+      paintRuns('finished', lastSnapshot.buckets.recentCompleted, false);
+    }
+  });
+  byId('btn-steer-send')?.addEventListener('click', async () => {
+    const inp = byId('steer-input');
+    const msg = inp?.value?.trim();
+    if (!msg || !selected) return;
+    try {
+      await operatorPost('/crew/runs/' + encodeURIComponent(selected) + '/guidance', { guidance: msg });
+      inp.value = '';
+      const bar = byId('steer-bar');
+      if (bar) bar.hidden = true;
+      showNotice('Guidance delivered to crew', false);
+      void refresh();
+    } catch (e) {
+      showNotice(e.message, true);
+    }
+  });
+}
+
 void refresh();
 `;
 
@@ -745,25 +2053,65 @@ const html = `<!doctype html>
 <style>${css}</style>
 </head>
 <body>
-<header class="top"><h1>Mission Control</h1><p id="status" class="status" role="status">Connecting…</p></header>
-<section class="section" aria-labelledby="now-heading">
-<h2 id="now-heading">Now Pulse</h2>
-<dl class="metrics">
-<div><dt>Needs Author</dt><dd id="author-count">—</dd></div>
-<div><dt>Needs Triage</dt><dd id="triage-count">—</dd></div>
-<div><dt>Silent Slots</dt><dd id="silent-count">—</dd></div>
-<div><dt>Hibernating Slots</dt><dd id="quota-count">—</dd></div>
-</dl>
-</section>
-<section class="section" aria-labelledby="pool-heading"><h2 id="pool-heading">Live Contributor Pool</h2><div id="pool" class="pool"></div></section>
-<div class="layout">
-<nav aria-label="Crew runs">
-<section><h2>Needs Attention</h2><div id="attention"></div></section>
-<section><h2>Running</h2><div id="running"></div></section>
-<section><h2>Recently Finished (24h)</h2><div id="finished"></div></section>
-<details id="history"><summary id="history-count">History</summary><div id="archive"></div></details>
-</nav>
-<main id="board" aria-label="Stage and wave pipeline"><p class="status">Loading runs…</p></main>
+<div class="shell">
+  <header class="mc-chrome">
+    <div class="chrome-brand">
+      <span class="mc-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+      <h1>Mission Control</h1>
+      <span id="mode-badge" class="mode-badge">Observer</span>
+      <p id="status" class="status" role="status">Connecting…</p>
+    </div>
+    <div class="mc-views" role="tablist" aria-label="Mission Control views">
+      <button id="tab-kanban" type="button" role="tab" aria-selected="true">Kanban &amp; Step X-Ray</button>
+      <button id="tab-pool" type="button" role="tab" aria-selected="false">Live Contributor Pool</button>
+      <button id="tab-decisions" type="button" role="tab" aria-selected="false">Decisions &amp; Roster</button>
+    </div>
+    <div class="chrome-actions">
+      <span id="op-toast" class="toast" hidden></span>
+      <button id="btn-refresh" type="button" class="btn">Refresh</button>
+      <button id="btn-auth" type="button" class="btn">Auth</button>
+      <button id="btn-theme" type="button" class="btn">Light / Dark</button>
+    </div>
+  </header>
+  <div id="mc-progress" class="mc-progress"><div class="mc-progress-bar"></div></div>
+  <div id="auth-bar" class="auth-bar" hidden>
+    <input id="auth-input" type="password" class="input" placeholder="Bearer token for multi-tenant engine (leave empty in local mode)">
+    <button id="btn-auth-save" type="button" class="btn btn-accent">Apply Token</button>
+  </div>
+  <div id="steer-bar" class="steer-bar" hidden>
+    <input id="steer-input" type="text" class="input" placeholder="Send live steering guidance to the selected crew…">
+    <button id="btn-steer-send" type="button" class="btn btn-accent">Send Guidance</button>
+  </div>
+  <section class="pulse-strip" aria-labelledby="now-heading">
+    <h2 id="now-heading" class="pulse-label">Now Pulse</h2>
+    <dl class="metrics">
+      <div id="chip-author" class="metric-chip"><dt>Needs Author</dt><dd id="author-count">—</dd></div>
+      <div id="chip-triage" class="metric-chip"><dt>Needs Triage</dt><dd id="triage-count">—</dd></div>
+      <div id="chip-silent" class="metric-chip"><dt>Silent Slots</dt><dd id="silent-count">—</dd></div>
+      <div id="chip-quota" class="metric-chip"><dt>Hibernating Slots</dt><dd id="quota-count">—</dd></div>
+    </dl>
+  </section>
+  <div id="view-kanban" class="mc-body">
+    <nav class="mc-rail" aria-label="Crew runs">
+      <input id="run-filter" type="search" class="input rail-filter" placeholder="Filter crews…">
+      <section><h2>Needs Attention</h2><div id="attention"></div></section>
+      <section><h2>Running</h2><div id="running"></div></section>
+      <section><h2>Recently Finished (24h)</h2><div id="finished"></div></section>
+      <details id="history"><summary id="history-count">History</summary><div id="archive"></div></details>
+    </nav>
+    <main id="board" class="mc-center" aria-label="Stage and wave pipeline"><p class="status">Loading runs…</p></main>
+    <aside id="inspector" class="mc-inspector" aria-label="Task X-Ray inspector"></aside>
+  </div>
+  <section id="view-pool" class="alt-view" aria-labelledby="pool-heading" hidden>
+    <div class="alt-head">
+      <h2 id="pool-heading">Live Contributor Pool</h2>
+      <button id="btn-pool-filter" type="button" class="btn">Showing: Active Slots (Show All)</button>
+    </div>
+    <div id="pool" class="pool"></div>
+  </section>
+  <section id="view-decisions" class="alt-view" aria-label="Decisions and crew roster" hidden>
+    <div id="decisions-content"></div>
+  </section>
 </div>
 <script>${script}</script>
 </body>
