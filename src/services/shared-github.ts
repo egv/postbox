@@ -1,8 +1,10 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { GitHubFailure, type GitHubClient } from '../adapters/github';
 import { PostboxError } from '../domain/errors';
 import { newId } from '../domain/ids';
 import type { Clock } from '../domain/clock';
+import { redactSecrets, type SecretGuardOptions } from '../domain/secret-guard';
 import {
   CANONICAL_STAGE_LABELS,
   type CanonicalGitHubStageLabel,
@@ -14,10 +16,35 @@ import {
   type SharedProjectionIntent,
 } from '../domain/shared';
 import type { PipelineStage } from '../domain/wave1-types';
+import { logger } from '../obs/logger';
 import { canonicalCrewPayload, type Store } from '../store/store';
 
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
-export const escapeMarkdown = (value: string) => value.replace(/[\\`*_{}[\]()#+.!|<>@]/g, '\\$&');
+const escapeMarkdownCharacters = (value: string) =>
+  value.replace(/[\\`*_{}[\]()#+.!|<>@]/g, '\\$&');
+export const escapeRedactedMarkdown = (value: string) =>
+  value
+    .split(/(\[REDACTED:[a-z_]+\])/g)
+    .map((part, index) => (index % 2 ? part : escapeMarkdownCharacters(part)))
+    .join('');
+// Dashboard renderers escape individual fields before returning the composed body.
+const dashboardRedaction = new AsyncLocalStorage<SecretGuardOptions>();
+
+export function redactGitHubText(value: string, options?: SecretGuardOptions): string {
+  const { redactedText, redactedCount, rulesTriggered } = redactSecrets(value, options);
+  if (redactedCount && redactedText !== value)
+    logger.warn(
+      { event: 'github_secret_redaction', redactedCount, rulesTriggered },
+      'Redacted credentials from GitHub payload',
+    );
+  return redactedText;
+}
+
+export function escapeMarkdown(value: string, options = dashboardRedaction.getStore()): string {
+  return options
+    ? escapeRedactedMarkdown(redactGitHubText(value, options))
+    : escapeMarkdownCharacters(value);
+}
 
 const questionIdPattern = /^[A-Za-z0-9_-]{1,128}$/;
 const questionMarkerPattern = /^<!-- postbox-question:([A-Za-z0-9_-]{1,128}) -->(?:\r?\n|$)/;
@@ -32,11 +59,14 @@ export function parseQuestionMarker(body: string): string | undefined {
   return questionMarkerPattern.exec(body)?.[1];
 }
 
-export function renderGitHubQuestionComment(question: GitHubQuestionThread): string {
+function renderQuestionComment(
+  question: GitHubQuestionThread,
+  format: (value: string) => string,
+): string {
   const questions = question.numberedQuestions?.length
     ? question.numberedQuestions
     : [question.question];
-  const text = (value: string) => escapeMarkdown(value.trim().replace(/\s+/g, ' '));
+  const text = (value: string) => format(value).trim().replace(/\s+/g, ' ');
   return [
     formatQuestionMarker(question.questionId),
     '### Questions for the issue author',
@@ -49,11 +79,19 @@ export function renderGitHubQuestionComment(question: GitHubQuestionThread): str
   ].join('\n');
 }
 
+export function renderGitHubQuestionComment(
+  question: GitHubQuestionThread,
+  options: SecretGuardOptions = {},
+): string {
+  return renderQuestionComment(question, (value) => escapeMarkdown(value, options));
+}
+
 export function createGitHubQuestionIntent(
   question: GitHubQuestionThread,
   desiredRevision: number,
+  options?: SecretGuardOptions,
 ): SharedProjectionIntent {
-  const body = renderGitHubQuestionComment(question);
+  const body = renderGitHubQuestionComment(question, options);
   return {
     key: 'question:' + question.questionId,
     kind: 'question',
@@ -158,6 +196,28 @@ function skipSingleTaskProjection(projection: NonNullable<SharedRunRecord['proje
   projection.intents = projection.intents.filter((intent) => !nativeIssueIntent(intent));
 }
 
+function redactIssueBody(body: string, marker: string, options: SecretGuardOptions): string {
+  if (!marker) return redactGitHubText(body, options);
+  const prefix = marker + '\n';
+  if (body.startsWith(prefix)) {
+    const description = body.slice(prefix.length);
+    // Task issue intents contain a single escaped description after the marker.
+    // Decode it before scanning so older intents cannot hide tokens behind escapes.
+    const plain = description.replace(/\\([\\`*_{}[\]()#+.!|<>@])/g, '$1');
+    if (
+      escapeRedactedMarkdown(plain) === description ||
+      escapeMarkdownCharacters(plain) === description
+    ) {
+      const redacted = redactGitHubText(plain, options);
+      return prefix + (redacted === plain ? description : escapeRedactedMarkdown(redacted));
+    }
+  }
+  return body
+    .split(marker)
+    .map((part) => redactGitHubText(part, options))
+    .join(marker);
+}
+
 /** Durable explicit P1 projection. It never starts another scheduler or treats
  * remote issue/comment state as task acceptance. All I/O is outside store txs. */
 export class SharedGitHubProjector {
@@ -166,12 +226,17 @@ export class SharedGitHubProjector {
     private readonly clock: Clock,
     private readonly github: GitHubClient & SharedGitHubExtendedApi,
     private readonly tenantId: string,
+    private readonly redactionOptions: SecretGuardOptions = {},
   ) {}
   async reconcile(
     runId: string,
     authorize: () => void,
     render: (metadata: SharedRunRecord, scope: SharedScopeRecord) => string,
   ) {
+    const renderDashboard = (metadata: SharedRunRecord, scope: SharedScopeRecord) =>
+      dashboardRedaction.run(this.redactionOptions, () =>
+        redactGitHubText(render(metadata, scope), this.redactionOptions),
+      );
     const load = () => {
       const metadata = this.store.getSharedRun(this.tenantId, runId);
       if (!metadata?.projection) throw new PostboxError('NOT_FOUND', 'projection not found');
@@ -192,7 +257,7 @@ export class SharedGitHubProjector {
       authorize();
       const { metadata, scope, projection } = load();
       skipSingleTaskProjection(projection);
-      const body = render(metadata, scope);
+      const body = renderDashboard(metadata, scope);
       let dashboard = projection.intents.find((i) => i.kind === 'dashboard');
       if (!dashboard) {
         dashboard = {
@@ -233,7 +298,7 @@ export class SharedGitHubProjector {
         const { metadata, scope, projection } = load();
         const intent = projection.intents.find((i) => i.key === key)!;
         if (intent.kind === 'dashboard') {
-          const body = render(metadata, scope);
+          const body = renderDashboard(metadata, scope);
           const hash = digest(canonicalCrewPayload({ body: intent.marker + '\n' + body }));
           if (
             intent.payloadHash !== hash &&
@@ -260,6 +325,19 @@ export class SharedGitHubProjector {
         const owner = replace ? newId() : (intent.owner ?? newId());
         intent.owner = owner;
         if (replace) {
+          if (
+            intent.kind === 'issue' &&
+            intent.title &&
+            intent.body &&
+            digest(canonicalCrewPayload({ title: intent.title, body: intent.body })) ===
+              intent.payloadHash
+          ) {
+            intent.title = redactGitHubText(intent.title, this.redactionOptions);
+            intent.body = redactIssueBody(intent.body, intent.marker, this.redactionOptions);
+            intent.payloadHash = digest(
+              canonicalCrewPayload({ title: intent.title, body: intent.body }),
+            );
+          }
           if (intent.generation > 0) intent.retries++;
           intent.generation++;
           intent.state = 'sending';
@@ -310,6 +388,7 @@ export class SharedGitHubProjector {
         const mapping = intent.taskId ? projection.tasks[intent.taskId] : undefined;
         let remoteId: string | undefined;
         let issueNumber: number | undefined;
+        let questionBody: string | undefined;
         if (intent.kind === 'issue') {
           if (mapping!.issueId) {
             remoteId = mapping!.issueId;
@@ -397,9 +476,18 @@ export class SharedGitHubProjector {
             intent.marker !== formatQuestionMarker(question.questionId)
           )
             throw new PostboxError('CONFLICT', 'question projection binding changed');
-          const body = renderGitHubQuestionComment(question);
-          if (intent.body !== body || digest(canonicalCrewPayload({ body })) !== intent.payloadHash)
+          const body = renderGitHubQuestionComment(question, this.redactionOptions);
+          if (
+            digest(canonicalCrewPayload({ body: intent.body })) !== intent.payloadHash ||
+            (intent.body !== body &&
+              intent.body !== renderQuestionComment(question, escapeMarkdownCharacters) &&
+              intent.body !==
+                renderQuestionComment(question, (value) =>
+                  escapeRedactedMarkdown(redactSecrets(value).redactedText),
+                ))
+          )
             throw new PostboxError('CONFLICT', 'question projection payload changed');
+          questionBody = body;
           const candidates = intent.remoteId
             ? [await this.github.getComment(scope, intent.remoteId)]
             : (await this.github.comments(scope, projection.parentIssueNumber)).filter(
@@ -409,9 +497,11 @@ export class SharedGitHubProjector {
           if (candidates.length > 1)
             throw new PostboxError('CONFLICT', 'multiple App question markers');
           let comment = candidates[0];
-          if (comment && (!comment.appCreator || comment.body !== body))
-            throw new PostboxError('CONFLICT', 'question comment ownership or body changed');
-          if (!comment) {
+          if (comment) {
+            // A previously sent App comment can still be read back after upgrading.
+            if (!comment.appCreator || (comment.body !== body && comment.body !== intent.body))
+              throw new PostboxError('CONFLICT', 'question comment ownership or body changed');
+          } else {
             if (wasUnknown)
               throw new PostboxError('UNCERTAIN', 'unknown question create awaiting readback');
             comment = await this.github.writeComment(
@@ -421,9 +511,9 @@ export class SharedGitHubProjector {
               undefined,
               authorizeWrite,
             );
+            if (!comment.appCreator || comment.body !== body)
+              throw new PostboxError('UNCERTAIN', 'unverified question response');
           }
-          if (!comment.appCreator || comment.body !== body)
-            throw new PostboxError('UNCERTAIN', 'unverified question response');
           remoteId = comment.id;
         } else {
           let comment;
@@ -459,6 +549,11 @@ export class SharedGitHubProjector {
               saved.owner = newId();
               saved.generation++;
               saved.state = 'sending';
+              saved.body = renderDashboard(current.metadata, current.scope);
+              saved.payloadHash = digest(
+                canonicalCrewPayload({ body: saved.marker + '\n' + saved.body }),
+              );
+              saved.desiredRevision = this.store.getCrewRevision(this.tenantId, runId);
               acquired.owner = saved.owner;
               Object.assign(intent, saved);
               this.store.putSharedRun(current.metadata);
@@ -514,6 +609,8 @@ export class SharedGitHubProjector {
           }
           if (intent.kind === 'dashboard') current.metadata.dashboardCommentId = remoteId;
           if (intent.kind === 'question') {
+            saved.body = questionBody!;
+            saved.payloadHash = digest(canonicalCrewPayload({ body: questionBody }));
             const question = current.metadata.questions?.find(
               (q) => q.questionId === intent.questionId,
             );
