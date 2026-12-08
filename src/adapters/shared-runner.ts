@@ -29,7 +29,8 @@ import type {
   SharedDesignAuthorization,
   SharedRole,
 } from '../domain/shared';
-import type { SlotProgressPulse, WaitReason } from '../domain/wave1-types';
+import type { ProviderDriverId, SlotProgressPulse, WaitReason } from '../domain/wave1-types';
+import { isDeterministicQuotaFailure, type RoleModelCandidate } from '../domain/model-failover';
 import {
   GitGuardError,
   runGit,
@@ -38,7 +39,14 @@ import {
   type GitAuthentication,
   type GitIntegrationResult,
 } from './git-guards';
-import type { ProviderDriver } from './providers/types';
+import type { ProviderDriver, ProviderTurnRequest, ProviderTurnResult } from './providers/types';
+import {
+  OvernightLifecycleController,
+  type OvernightFailoverEvent,
+  type OvernightLifecycleOptions,
+  type OvernightPoll,
+  type OvernightTurnOutcome,
+} from './overnight-lifecycle';
 import { QuotaRamGuard, type QuotaRamGuardOptions } from './quota-ram-guard';
 import { SessionPolicy, verifyCharterPin, type SessionPolicyOptions } from './session-policy';
 import { WorktreeSlotPool, validateWorktreeRemote, type WorktreeSlot } from './worktree-slots';
@@ -429,6 +437,9 @@ interface Job {
   outputDigest?: string;
   pulse?: SlotProgressPulse;
   guardRetry?: { code: GitGuardError['code']; slot?: WorktreeSlot };
+  admissionDeferred?: boolean;
+  commitSha?: string;
+  reviewedSha?: string;
 }
 
 type PendingPublication = Extract<
@@ -458,8 +469,23 @@ export interface TurnkeyPublication {
   files: ReadonlyMap<string, Buffer>;
 }
 
+export interface TurnkeyProviderDriver extends ProviderDriver {
+  executeTurn(
+    turn: ProviderTurnRequest & Pick<RoleModelCandidate, 'model' | 'reasoningLevel'>,
+  ): Promise<ProviderTurnResult>;
+}
+
 export interface TurnkeyRunnerOptions {
-  driver: ProviderDriver;
+  driver: TurnkeyProviderDriver;
+  fallbackDrivers?: Readonly<Partial<Record<ProviderDriverId, TurnkeyProviderDriver>>>;
+  roleModels?: Readonly<
+    Partial<
+      Record<
+        CanonicalSharedRole,
+        RoleModelCandidate & { fallbacks?: readonly RoleModelCandidate[] }
+      >
+    >
+  >;
   postboxHome: string;
   repoScope: string;
   remoteUrl: string;
@@ -483,6 +509,7 @@ export interface RunnerOptions {
   mcpClient?: Client;
   onEvent?: (event: Readonly<Record<string, unknown>>) => void;
   turnkey?: TurnkeyRunnerOptions;
+  overnight?: OvernightLifecycleOptions;
 }
 class CoordinatorError extends Error {
   constructor(readonly code: string) {
@@ -536,20 +563,32 @@ export class SharedRunner {
   private jobs = new Map<string, Job>();
   private claimRequests = new Map<
     string,
-    { body: Record<string, unknown>; profile: RunnerProfile }
+    { body: Record<string, unknown>; profile: RunnerProfile; unresolved?: boolean }
   >();
   private seen = new Set<string>();
   private now: () => number;
   private stepping?: Promise<void>;
   private readonly pool?: WorktreeSlotPool;
   private readonly quota?: QuotaRamGuard;
+  private readonly turnkeyDrivers = new Map<string, TurnkeyProviderDriver>();
   private readonly sessions?: SessionPolicy;
+  private readonly overnight?: OvernightLifecycleController;
+  private readonly overnightOutcomes: OvernightTurnOutcome[] = [];
+  private readonly overnightFailovers: OvernightFailoverEvent[] = [];
+  private overnightReady = false;
+  private overnightDrained = false;
+  private manuallyPaused = false;
   constructor(
     config: unknown,
     private options: RunnerOptions = {},
   ) {
     this.config = validateRunnerConfiguration(config, options.turnkey !== undefined);
     this.now = options.now ?? Date.now;
+    if (options.overnight?.enabled)
+      this.overnight = new OvernightLifecycleController({
+        clock: { now: () => new Date(this.now()) },
+        ...options.overnight,
+      });
     if (options.turnkey) {
       const { postboxHome, driver, publishArtifacts, repoScope, remoteUrl } = options.turnkey;
       ensure(
@@ -571,6 +610,15 @@ export class SharedRunner {
         'turnkey session must use one provider',
       );
       ensure(
+        Object.values(options.turnkey.roleModels ?? {}).every(
+          (role) => role?.provider === undefined || role.provider === driver.id,
+        ),
+        'turnkey role primary must match the session provider',
+      );
+      for (const [provider, fallback] of Object.entries(options.turnkey.fallbackDrivers ?? {})) {
+        ensure(!fallback || provider === fallback.id, 'fallback driver provider mismatch');
+      }
+      ensure(
         this.config.workspaces.every(({ isolation }) => isolation === 'isolated'),
         'turnkey workspaces must be isolated',
       );
@@ -583,10 +631,11 @@ export class SharedRunner {
         'credential cannot be inside the worktree pool',
       );
       const clock = { now: () => new Date(this.now()) };
+      const bbDriver = driver.id === 'bb' ? driver : options.turnkey.fallbackDrivers?.bb;
       this.pool = new WorktreeSlotPool({
         postboxHome,
         maxSlots: this.config.maxConcurrent,
-        detectBbExecutable: driver.id === 'bb' ? () => driver.detect() : undefined,
+        detectBbExecutable: bbDriver ? () => bbDriver.detect() : undefined,
         authentication: options.turnkey.gitAuthentication,
       });
       this.quota = new QuotaRamGuard({ ...options.turnkey.quota, clock });
@@ -597,7 +646,9 @@ export class SharedRunner {
     }
   }
   setPaused(paused: boolean): void {
+    this.manuallyPaused = paused;
     this.quota?.setManuallyPaused(paused);
+    if (paused) this.observeOvernight('unavailable');
   }
 
   contributorStatus() {
@@ -688,6 +739,10 @@ export class SharedRunner {
         return value;
       } catch (error) {
         if (this.stopped) throw new Error('runner stopped');
+        // A rejection after a lost response does not establish that the earlier
+        // claim failed. Overnight drain needs affirmative evidence of idle.
+        if (attempt > 0 && operation === 'claim' && this.overnight)
+          throw new Error('coordinator response unknown');
         if (error instanceof CoordinatorError || attempt === 1)
           throw error instanceof CoordinatorError
             ? error
@@ -728,8 +783,19 @@ export class SharedRunner {
     );
     this.bearer = (await readFile(this.config.credentialFile, 'utf8')).trim();
     ensure(this.bearer.length > 0 && !/\s/.test(this.bearer), 'invalid credential');
-    if (this.options.turnkey) {
-      ensure(await this.options.turnkey.driver.detect(), 'turnkey provider executable unavailable');
+    const turnkey = this.options.turnkey;
+    if (turnkey) {
+      ensure(await turnkey.driver.detect(), 'turnkey provider executable unavailable');
+      this.turnkeyDrivers.set(turnkey.driver.id, turnkey.driver);
+      await Promise.all(
+        Object.values(turnkey.fallbackDrivers ?? {}).map(async (driver) => {
+          if (!driver || driver.id === turnkey.driver.id) return;
+          const executable = await Promise.resolve()
+            .then(() => driver.detect())
+            .catch(() => null);
+          if (executable) this.turnkeyDrivers.set(driver.id, driver);
+        }),
+      );
       this.initialized = true;
       return;
     }
@@ -795,10 +861,12 @@ export class SharedRunner {
   /** One nonblocking supervisor turn. Provider work proceeds while host/job renewals remain independent. */
   async step(): Promise<void> {
     if (this.stepping) return this.stepping;
+    if (this.overnightDrained) return;
     this.stepping = this.turn();
     try {
       await this.stepping;
     } catch (error) {
+      this.observeOvernight('unavailable');
       if (
         !this.stopped &&
         error instanceof CoordinatorError &&
@@ -871,13 +939,13 @@ export class SharedRunner {
       else if ((job.done || job.waiting) && !job.acknowledged)
         await this.ack(job, [job.invitation.messageId]);
       if (
-        (job.live || job.waiting || job.guardRetry) &&
+        (job.live || job.waiting || job.guardRetry || job.admissionDeferred) &&
         !job.fenced &&
         this.now() >= Date.parse(job.assignment.renewBy) - 1000
       )
         await this.renew(job);
       if (
-        job.guardRetry &&
+        (job.guardRetry || job.admissionDeferred) &&
         !job.live &&
         !job.starting &&
         this.executionOpen(job) &&
@@ -888,25 +956,27 @@ export class SharedRunner {
           (other) =>
             other !== job && !other.done && !other.fenced && (other.live || other.starting),
         ).length;
-        const provider = this.options.turnkey.driver.id;
-        const gate = await this.quota.admit(provider, busySlots);
+        const gate = await this.admitTurnkey(job.profile.role, busySlots);
         if (!gate.allowed) {
           this.slotWaitReason = gate.waitReason;
           this.event('slot_waiting', {
             assignmentId: job.assignment.assignmentId,
-            provider,
             ...gate,
           });
         } else if (this.executionOpen(job)) this.startExecution(job);
       }
+      if (this.overnight) await this.reconcileInactiveLease(job);
     }
+    let publicationsSettled = true;
     if (
       this.pool &&
       session.roles.some((role) => role === 'worker' || role === 'reviewer') &&
       ![...this.jobs.values()].some((job) => !job.done && !job.fenced)
     )
-      await this.reconcilePublications();
+      publicationsSettled = await this.reconcilePublications();
     if (this.stopped) return;
+    let hasWork = false;
+    let needsDesign = false;
     for (const profile of this.config.profiles) {
       const response = await this.call('inbox', {
         contractVersion: '1.0',
@@ -926,6 +996,7 @@ export class SharedRunner {
           'invalid invitation scope',
         );
         if (invitation.kind === 'change_request' && profile.role === 'planner') {
+          hasWork ||= !this.seen.has(invitation.messageId);
           await this.prepareChange(invitation);
           continue;
         }
@@ -958,23 +1029,119 @@ export class SharedRunner {
         }
         if (this.seen.has(invitation.messageId)) continue;
         const active = [...this.jobs.values()].filter((job) => !job.done && !job.fenced);
-        if (active.length >= this.config.maxConcurrent) break;
+        if (active.length >= this.config.maxConcurrent) {
+          hasWork = true;
+          break;
+        }
         if (this.quota && this.options.turnkey) {
-          const admission = await this.quota.admit(this.options.turnkey.driver.id, active.length);
+          const admission = await this.admitTurnkey(profile.role, active.length);
           if (!admission.allowed) {
             this.slotWaitReason = admission.waitReason;
-            this.event('slot_waiting', { provider: this.options.turnkey.driver.id, ...admission });
+            this.event('slot_waiting', admission);
+            hasWork = true;
             break;
           }
           if (
             (profile.role === 'reviewer' || profile.role === 'qa') &&
             active.filter((job) => job.profile.role === 'reviewer' || job.profile.role === 'qa')
               .length >= this.sessions!.config.maxParallelReviewers
-          )
+          ) {
+            hasWork = true;
             break;
+          }
         }
-        await this.claim(invitation, profile);
+        const disposition = await this.claim(invitation, profile);
+        if (disposition === 'needs_human') needsDesign = true;
+        else hasWork = true;
       }
+    }
+    this.observeOvernight(
+      hasWork
+        ? 'claimable'
+        : !publicationsSettled
+          ? 'unavailable'
+          : needsDesign
+            ? 'needs_human'
+            : 'empty',
+    );
+  }
+
+  private async admitTurnkey(role: CanonicalSharedRole, busySlots: number) {
+    const selection = this.selectTurnkey(role);
+    if (!selection.allowed) return selection;
+    const provider = selection.driver.id;
+    const admission = await this.quota!.admit(provider, busySlots);
+    return admission.allowed ? selection : { ...admission, provider };
+  }
+
+  private selectTurnkey(role: CanonicalSharedRole) {
+    const options = this.options.turnkey!;
+    const primaryProvider = options.driver.id;
+    if (this.manuallyPaused)
+      return {
+        allowed: false as const,
+        waitReason: 'none' as const,
+        manuallyPaused: true,
+        provider: primaryProvider,
+      };
+    const { fallbacks, model, reasoningLevel } = options.roleModels?.[role] ?? {};
+    const quota = this.quota!;
+    const decision = quota.selectCandidate(
+      [{ provider: primaryProvider, model, reasoningLevel }, ...(fallbacks ?? [])],
+      this.turnkeyDrivers.keys(),
+    );
+    const provider = decision.selected?.provider ?? primaryProvider;
+    const driver = this.turnkeyDrivers.get(provider);
+    if (!decision.selected || !driver) {
+      return {
+        allowed: false as const,
+        waitReason: 'waitReason' in decision ? decision.waitReason : ('none' as const),
+        earliestResetAt: decision.earliestResetAt,
+        reason: decision.reason,
+        provider,
+      };
+    }
+    const hold = quota.admissionHold(driver.id);
+    if (hold) return { ...hold, provider };
+    return {
+      allowed: true as const,
+      driver,
+      candidate: decision.selected,
+      fallbackIndex: decision.fallbackIndex,
+      primaryResetsAt: 'primaryResetsAt' in decision ? decision.primaryResetsAt : undefined,
+    };
+  }
+
+  private observeOvernight(status: OvernightPoll['status']): void {
+    if (!this.overnight) return;
+    const activeLeases = [...this.jobs.values()].filter(
+      (job) => job.starting || job.live || (!job.fenced && (!job.done || !job.acknowledged)),
+    ).length;
+    const uncertain = [...this.claimRequests.values()].some((request) => request.unresolved);
+    this.overnightReady = this.overnight.observePoll({
+      activeLeases,
+      status: this.manuallyPaused || uncertain ? 'unavailable' : status,
+    });
+  }
+
+  /** Complete an idle drain for callers driving the supervisor one step at a time. */
+  async finishOvernight(): Promise<boolean> {
+    if (this.overnightDrained) return true;
+    if (!this.overnight || !this.overnightReady || this.stepping || this.stopped) return false;
+    this.stepping = this.overnight
+      .finish({ turnOutcomes: this.overnightOutcomes, failoverEvents: this.overnightFailovers }, [
+        this.bearer,
+        this.config.credentialFile,
+      ])
+      .then(() => {
+        this.overnightDrained = true;
+        this.event('overnight_drained');
+      });
+    try {
+      await this.stepping;
+      return true;
+    } finally {
+      this.stepping = undefined;
     }
   }
   private async prepareChange(invitation: Invitation) {
@@ -1026,11 +1193,15 @@ export class SharedRunner {
     this.seen.add(invitation.messageId);
     this.startExecution(job);
   }
-  private async planningReceipt(invitation: Invitation): Promise<string | undefined> {
+  private async planningReceipt(
+    invitation: Invitation,
+  ): Promise<{ receiptId?: string; humanBlocked?: true }> {
     const { acceptedDesignReceiptId } = this.config;
     const { turnkey } = this.options;
-    if (acceptedDesignReceiptId !== undefined || !turnkey) return acceptedDesignReceiptId;
-    if (turnkey.resolvePlanningReceipt) return turnkey.resolvePlanningReceipt(invitation.runId);
+    if (acceptedDesignReceiptId !== undefined || !turnkey)
+      return { receiptId: acceptedDesignReceiptId };
+    if (turnkey.resolvePlanningReceipt)
+      return { receiptId: await turnkey.resolvePlanningReceipt(invitation.runId) };
     const { sessionId, generation } = this.session!;
     const { scopeId } = this.config;
     const { runId, messageId, correlationId } = invitation;
@@ -1043,25 +1214,32 @@ export class SharedRunner {
         generation,
       });
       ensure(result.scopeId === scopeId && result.runId === runId, 'planning authority mismatch');
-      if (typeof result.acceptedDesignReceiptId === 'string') return result.acceptedDesignReceiptId;
+      if (result.acceptedDesignReceiptId === null) return { humanBlocked: true };
+      if (typeof result.acceptedDesignReceiptId === 'string')
+        return { receiptId: result.acceptedDesignReceiptId };
     } catch (error) {
       if (
         !(error instanceof CoordinatorError) ||
         !['DESIGN_NOT_ACCEPTED', 'FORBIDDEN', 'NOT_FOUND'].includes(error.code)
       )
         throw error;
+      if (error.code === 'DESIGN_NOT_ACCEPTED') return { humanBlocked: true };
     }
+    return {};
   }
-  private async claim(invitation: Invitation, profile: RunnerProfile) {
-    if (this.stopped) return;
+  private async claim(
+    invitation: Invitation,
+    profile: RunnerProfile,
+  ): Promise<'needs_human' | 'pending'> {
+    if (this.stopped) return 'pending';
     let request = this.claimRequests.get(invitation.messageId);
     if (!request) {
       const session = this.session!;
-      const receipt =
+      const design =
         profile.role === 'planner' ? await this.planningReceipt(invitation) : undefined;
-      if (profile.role === 'planner' && !receipt) {
+      if (profile.role === 'planner' && !design?.receiptId) {
         this.event('planning_authority_unavailable', { runId: invitation.runId });
-        return;
+        return design?.humanBlocked ? 'needs_human' : 'pending';
       }
       const body: Record<string, unknown> = {
         ...this.envelope('claim', invitation.messageId, invitation.correlationId),
@@ -1074,7 +1252,7 @@ export class SharedRunner {
           ? {
               kind: 'planning',
               expectedPlanningAttempt: invitation.planningAttempt,
-              designReviewReceiptId: receipt,
+              designReviewReceiptId: design?.receiptId,
             }
           : profile.role === 'qa'
             ? {
@@ -1094,9 +1272,11 @@ export class SharedRunner {
       request = { body, profile };
       this.claimRequests.set(invitation.messageId, request);
     }
+    const alreadyUnresolved = request.unresolved;
     try {
+      if (this.overnight) request.unresolved = true;
       const raw = await this.call('claim', request.body);
-      if (this.stopped) return;
+      if (this.stopped) return 'pending';
       const assignment = checked<Assignment>(
         profile.role === 'planner'
           ? 'PlanningAssignment'
@@ -1127,7 +1307,7 @@ export class SharedRunner {
       );
       ensure(workspace, 'assignment workspace not locally granted');
       if (!this.options.turnkey) await verifyWorkspace(workspace);
-      if (this.stopped) return;
+      if (this.stopped) return 'pending';
       if (assignment.kind === 'planning') {
         const authority = assignment.designAuthorization!;
         ensure(
@@ -1154,22 +1334,25 @@ export class SharedRunner {
       };
       this.jobs.set(invitation.messageId, job);
       this.seen.add(invitation.messageId);
+      request.unresolved = false;
       this.event('claimed', {
         assignmentId: assignment.assignmentId,
         kind: assignment.kind,
         processInstanceId: assignment.processInstanceId,
       });
       this.startExecution(job);
+      return 'pending';
     } catch (error) {
       if (this.stopped) {
         this.event('claim_cancelled', { processInstanceId: request.body.processInstanceId });
-        return;
+        return 'pending';
       }
+      const code = error instanceof CoordinatorError ? error.code : undefined;
       this.event('claim_rejected', {
-        code: error instanceof CoordinatorError ? error.code : 'INVALID_OR_UNKNOWN',
+        code: code ?? 'INVALID_OR_UNKNOWN',
       });
       if (
-        error instanceof CoordinatorError &&
+        code &&
         [
           'CONFLICT',
           'CAPACITY_EXCEEDED',
@@ -1178,9 +1361,20 @@ export class SharedRunner {
           'STALE_ASSIGNMENT',
           'DESIGN_NOT_ACCEPTED',
           'FORBIDDEN',
-        ].includes(error.code)
-      )
-        return;
+        ].includes(code)
+      ) {
+        if (!alreadyUnresolved) request.unresolved = false;
+        if (
+          this.overnight &&
+          code === 'DESIGN_NOT_ACCEPTED' &&
+          profile.role === 'planner' &&
+          !request.unresolved
+        ) {
+          this.claimRequests.delete(invitation.messageId);
+          return 'needs_human';
+        }
+        return 'pending';
+      }
       throw error;
     }
   }
@@ -1204,36 +1398,78 @@ export class SharedRunner {
         job.starting = false;
       });
   }
-  private async canStart(job: Job): Promise<boolean> {
-    if (!this.executionOpen(job)) return false;
-    const assignment = job.assignment;
-    try {
-      const status = await this.call('status', {
-        contractVersion: '1.0',
-        correlationId: job.invitation.correlationId,
-        runId: assignment.runId,
-        sessionId: assignment.sessionId,
-        generation: assignment.generation,
-      });
-      if (!this.executionOpen(job)) return false;
-      const lease = (status.leases as Array<Record<string, unknown>>).find(
-        (lease) => lease.assignmentId === assignment.assignmentId,
-      );
-      const task = (status.tasks as Array<Record<string, unknown>>).find(
-        (task) => task.taskId === assignment.taskId,
-      );
-      // Status observes lease expiry on the authority's clock; hosts may have clock skew.
-      const current =
-        status.runId === assignment.runId &&
-        status.scopeId === this.config.scopeId &&
-        ['planning', 'executing', 'reviewing'].includes(String(status.state)) &&
-        lease?.state === 'active' &&
+  private async readAssignmentStatus(job: Job) {
+    const { assignment, invitation } = job;
+    const status = await this.call('status', {
+      contractVersion: '1.0',
+      correlationId: invitation.correlationId,
+      runId: assignment.runId,
+      sessionId: assignment.sessionId,
+      generation: assignment.generation,
+    });
+    ensure(
+      status.runId === assignment.runId && status.scopeId === this.config.scopeId,
+      'assignment status identity mismatch',
+    );
+    const lease = (status.leases as Array<Record<string, unknown>>).find(
+      (lease) =>
+        lease.assignmentId === assignment.assignmentId &&
         lease.kind === assignment.kind &&
         lease.sessionId === assignment.sessionId &&
         lease.generation === assignment.generation &&
         lease.processInstanceId === assignment.processInstanceId &&
         lease.workspaceId === assignment.workspaceId &&
-        lease.memberId === assignment.memberId &&
+        lease.memberId === assignment.memberId,
+    );
+    return { status, lease };
+  }
+  private async reconcileInactiveLease(job: Job): Promise<void> {
+    if (
+      job.done ||
+      job.fenced ||
+      job.starting ||
+      job.live ||
+      job.waiting ||
+      job.pending ||
+      job.stagedReview ||
+      job.guardRetry ||
+      job.admissionDeferred ||
+      (job.child && job.child.exitCode === null && job.child.signalCode === null)
+    )
+      return;
+    try {
+      const { lease } = await this.readAssignmentStatus(job);
+      if (
+        !this.stopped &&
+        lease &&
+        ['suspect', 'fenced', 'completed', 'reviewed'].includes(String(lease.state))
+      ) {
+        // Close only our local record. Quarantine, capacity and recovery stay
+        // under coordinator authority.
+        job.fenced = true;
+        job.controller.abort();
+        this.event('overnight_lease_inactive', {
+          assignmentId: job.assignment.assignmentId,
+          state: lease.state,
+        });
+      }
+    } catch {
+      // Keep the unresolved lease in the drain count when status is uncertain.
+    }
+  }
+  private async canStart(job: Job): Promise<boolean> {
+    if (!this.executionOpen(job)) return false;
+    const assignment = job.assignment;
+    try {
+      const { status, lease } = await this.readAssignmentStatus(job);
+      if (!this.executionOpen(job)) return false;
+      const task = (status.tasks as Array<Record<string, unknown>>).find(
+        (task) => task.taskId === assignment.taskId,
+      );
+      // Status observes lease expiry on the authority's clock; hosts may have clock skew.
+      const current =
+        ['planning', 'executing', 'reviewing'].includes(String(status.state)) &&
+        lease?.state === 'active' &&
         (assignment.kind === 'planning'
           ? lease.planningAttempt === assignment.planningAttempt
           : assignment.kind === 'qa'
@@ -1333,6 +1569,7 @@ export class SharedRunner {
     const attempt = { ...target, tenantId: this.config.scopeId };
     const correction = job.guardRetry;
     job.guardRetry = undefined;
+    job.admissionDeferred = false;
     let slot = correction?.slot;
     let reviewId: string | undefined;
     job.live = true;
@@ -1400,6 +1637,18 @@ export class SharedRunner {
       }
       if (!(await this.canStart(job)) || !this.executionOpen(job)) return;
 
+      const selection = this.selectTurnkey(job.profile.role);
+      if (!selection.allowed) {
+        job.admissionDeferred = true;
+        if (correction) {
+          job.guardRetry = { ...correction, slot };
+          slot = undefined;
+        }
+        this.slotWaitReason = selection.waitReason;
+        this.event('slot_waiting', { assignmentId: assignment.assignmentId, ...selection });
+        return;
+      }
+      const { driver, candidate, fallbackIndex, primaryResetsAt } = selection;
       const created = Date.parse(invitation.createdAt ?? '');
       const resumeWindow = sessions.config.reworkAffinitySeconds * 1000;
       if (
@@ -1421,17 +1670,31 @@ export class SharedRunner {
       }
       const resume =
         assignment.kind === 'work'
-          ? sessions.workerSession(target, runnerId, options.driver.id).resumeSessionId
+          ? sessions.workerSession(target, runnerId, driver.id).resumeSessionId
           : undefined;
+      if (fallbackIndex > 0) {
+        const event: OvernightFailoverEvent = {
+          fromProvider: options.driver.id,
+          toProvider: driver.id,
+          resetsAt: primaryResetsAt ?? null,
+          fallbackIndex,
+          reason: 'primary_quota_hibernating',
+          at: new Date(this.now()).toISOString(),
+        };
+        this.event('provider_failover', { assignmentId: assignment.assignmentId, ...event });
+        if (this.overnight) this.overnightFailovers.push(event);
+      }
       this.event('provider_started', {
         assignmentId: assignment.assignmentId,
-        provider: options.driver.id,
+        provider: driver.id,
         cwd: slot.path,
       });
       const providerSlot = slot;
-      const result = await options.driver.executeTurn({
+      const result = await driver.executeTurn({
         cwd: slot.path,
         role: job.profile.role,
+        model: candidate.model,
+        reasoningLevel: candidate.reasoningLevel,
         prompt: this.turnkeyPrompt(
           job,
           slot,
@@ -1449,12 +1712,15 @@ export class SharedRunner {
           );
           this.event('slot_progress', { assignmentId: assignment.assignmentId, pulse });
         },
-        onQuota: (window) => quota.recordQuota(window),
+        onQuota: (window) => {
+          if (window.provider === driver.id && window.state === 'soft_throttle')
+            quota.recordQuota(window);
+        },
       });
       if (!this.executionOpen(job)) return;
 
-      if (result.kind === 'quota') {
-        ensure(result.quota.provider === options.driver.id, 'provider quota identity mismatch');
+      if (isDeterministicQuotaFailure(result)) {
+        ensure(result.quota.provider === driver.id, 'provider quota identity mismatch');
         quota.recordQuota(result.quota);
         await pool.release(slot, { interrupted: true });
         slot = undefined;
@@ -1479,7 +1745,9 @@ export class SharedRunner {
                 ...(assignment.kind === 'planning'
                   ? { planningAttempt: assignment.planningAttempt }
                   : { taskId: assignment.taskId ?? assignment.runId, attempt: assignment.attempt }),
-                provider,
+                // The coordinator validates the registered provider, while the
+                // execution driver's quota window is held locally.
+                provider: job.profile.provider,
                 resetsAt,
               },
             };
@@ -1489,6 +1757,7 @@ export class SharedRunner {
         return;
       }
 
+      ensure(result.kind === 'completed', 'invalid terminal provider quota diagnostic');
       if (!(await this.canStart(job))) return;
       let outcome: unknown = result.outcome;
       if (assignment.kind === 'work') {
@@ -1497,7 +1766,7 @@ export class SharedRunner {
           slot = undefined;
           outcome = completed;
           if (result.sessionId)
-            sessions.rememberWorkerSession(target, runnerId, options.driver.id, result.sessionId);
+            sessions.rememberWorkerSession(target, runnerId, driver.id, result.sessionId);
         } else {
           ensure(result.outcome.outcome === 'failed', 'invalid turnkey worker outcome');
           await pool.release(slot, { interrupted: true });
@@ -1511,6 +1780,7 @@ export class SharedRunner {
         }
       } else if (assignment.kind === 'review') {
         sessions.assertReviewTarget(reviewId!, target);
+        job.reviewedSha = review!.reviewedSha;
         const { decision, feedback, findings } = result.outcome;
         ensure(
           (decision === 'SHIP' || decision === 'NEEDS_WORK' || decision === 'MAJOR_RETHINK') &&
@@ -1778,6 +2048,7 @@ export class SharedRunner {
         reviewedSha,
         sourceDigest,
       });
+      job.commitSha = reviewedSha;
       outcome = {
         outcome: 'completed',
         sourceDigest,
@@ -2198,11 +2469,12 @@ export class SharedRunner {
         this.event('publication_discovery_failed', {
           code: error instanceof CoordinatorError ? error.code : 'UNKNOWN',
         });
-      return;
+      return false;
     }
     const pool = this.pool!;
+    let settled = true;
     for (const { artifacts, ...target } of publications) {
-      if (this.stopped) return;
+      if (this.stopped) return false;
       let slot: WorktreeSlot | undefined;
       try {
         const workspace = this.config.workspaces[0]!;
@@ -2238,6 +2510,7 @@ export class SharedRunner {
         ensure(integration, 'missing recovered integration result');
         await this.reportPublication(target, integration);
       } catch (error) {
+        settled = false;
         this.publicationDeferred(target, error);
       } finally {
         if (slot)
@@ -2246,6 +2519,7 @@ export class SharedRunner {
             .catch((error: unknown) => this.publicationDeferred(target, error));
       }
     }
+    return settled;
   }
   private async publishAcceptedReview(job: Job, body: Record<string, unknown>) {
     const staged = job.stagedReview!;
@@ -2354,6 +2628,7 @@ export class SharedRunner {
         job.pending = undefined;
         job.done = true;
         job.acknowledged = true;
+        this.recordOvernightOutcome(job, 'quota_released');
         this.event('quota_released', {
           assignmentId: assignment.assignmentId,
           attempt: assignment.attempt ?? assignment.planningAttempt,
@@ -2380,6 +2655,12 @@ export class SharedRunner {
               result.sourceDigest === pending.body.sourceDigest),
           'durable outcome identity/source mismatch',
         );
+      this.recordOvernightOutcome(
+        job,
+        pending.operation === 'plan' || pending.operation === 'change_amend'
+          ? 'completed'
+          : (pending.body.outcome ?? pending.body.decision ?? pending.body.verdict),
+      );
       if (
         pending.operation === 'outcome' &&
         pending.body.outcome === 'failed' &&
@@ -2438,6 +2719,32 @@ export class SharedRunner {
       }
     }
   }
+  private recordOvernightOutcome(job: Job, outcome: unknown): void {
+    if (!this.overnight) return;
+    switch (outcome) {
+      case 'completed':
+      case 'failed':
+      case 'SHIP':
+      case 'NEEDS_WORK':
+      case 'MAJOR_RETHINK':
+      case 'QA_PASS':
+      case 'QA_FAIL':
+      case 'quota_released': {
+        const { runId, assignmentId, taskId, attempt, planningAttempt, reviewedIntegrationSha } =
+          job.assignment;
+        this.overnightOutcomes.push({
+          outcome,
+          runId,
+          assignmentId,
+          taskId,
+          attempt: attempt ?? planningAttempt,
+          at: new Date(this.now()).toISOString(),
+          commitSha: job.commitSha,
+          reviewedSha: job.reviewedSha ?? reviewedIntegrationSha,
+        });
+      }
+    }
+  }
   private async ack(job: Job, messageIds: string[]) {
     const result = await this.call('inbox_ack', {
       ...this.envelope('ack', messageIds.join(','), job.invitation.correlationId),
@@ -2456,7 +2763,12 @@ export class SharedRunner {
     this.event('acknowledged', { assignmentId: job.assignment.assignmentId });
   }
   private async renew(job: Job) {
-    if (this.stopped || job.fenced || (!job.live && !job.waiting && !job.guardRetry)) return;
+    if (
+      this.stopped ||
+      job.fenced ||
+      (!job.live && !job.waiting && !job.guardRetry && !job.admissionDeferred)
+    )
+      return;
     const assignment = job.assignment;
     if (this.now() >= Date.parse(assignment.leaseExpiresAt)) {
       job.fenced = true;
@@ -2660,6 +2972,7 @@ export class SharedRunner {
         } catch {
           this.event('supervisor_error');
         }
+        if (!signal.aborted && (await this.finishOvernight())) break;
         await delay(pollIntervalMs, undefined, { signal }).catch(() => {});
       }
     } finally {
