@@ -1,4 +1,5 @@
 import type { ConsultationConfig } from '../../specs/031-advisor-council/schemas';
+import type { RoleModelCandidate } from './model-failover';
 import type { ReviewFinding } from './wave1-types';
 /**
  * Entity types (the persisted domain model from data-model.md). Fields use
@@ -126,6 +127,8 @@ export interface RoleDefinition {
    * per role via `.postbox/crew.yaml`. Undefined uses bb's remembered provider.
    */
   provider?: string;
+  /** Ordered alternatives to the primary provider/model during a quota pause. */
+  fallbacks?: RoleModelCandidate[];
   /**
    * BB execution host id or machine name (e.g. `host_ajja5ehcxs`,
    * `Gennady’s MacBook Pro`) passed to `bb thread spawn --host`. Optional; set
@@ -166,6 +169,8 @@ export interface RolePatch {
   tags?: string[];
   reasoningLevel?: string;
   provider?: string;
+  /** A supplied list replaces the global list. An empty list clears it. */
+  fallbacks?: RoleModelCandidate[];
   host?: string;
 }
 

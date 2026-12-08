@@ -1,8 +1,14 @@
 #!/usr/bin/env node
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
+import { parseArgs } from 'node:util';
 import Database from 'better-sqlite3';
 import { remoteId } from '../adapters/github';
+import {
+  DEFAULT_OVERNIGHT_ARCHIVE_KEY_ENV,
+  parseOvernightArchiveKey,
+  type OvernightLifecycleOptions,
+} from '../adapters/overnight-lifecycle';
 import { loadConfig } from '../config/config';
 import type { SharedRepositoryIdentity } from '../domain/shared';
 import { buildApp } from '../http/app';
@@ -12,6 +18,39 @@ import { buildServices } from '../services/container';
 import { PoolInvitesService } from '../services/pool-invites';
 import { SqliteStore } from '../store/sqlite/sqlite-store';
 import { poolHttpUrl, readPoolJson } from './pool-network';
+
+export function parseOvernightUpArgs(
+  args: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): OvernightLifecycleOptions | undefined {
+  const { values, tokens } = parseArgs({
+    args: [...args],
+    options: {
+      overnight: { type: 'boolean' },
+      'idle-grace-ms': { type: 'string' },
+      'archive-path': { type: 'string' },
+      'archive-key-env': { type: 'string' },
+    },
+    tokens: true,
+  });
+  if (!tokens.length) return undefined;
+  if (!values.overnight) throw new Error('Overnight options require --overnight');
+  if (new Set(tokens.map((token) => token.kind === 'option' && token.name)).size !== tokens.length)
+    throw new Error('Overnight options may only be specified once');
+
+  const rawGrace = values['idle-grace-ms'];
+  const idleGraceMs = rawGrace === undefined ? undefined : Number(rawGrace);
+  if (rawGrace !== undefined && (!/^\d+$/.test(rawGrace) || !Number.isSafeInteger(idleGraceMs)))
+    throw new Error('--idle-grace-ms must be a nonnegative integer');
+  const archivePath = values['archive-path'];
+  if (archivePath !== undefined && (!archivePath.trim() || archivePath.includes('\0')))
+    throw new Error('--archive-path must be a nonempty file path');
+  const archiveKeyEnv = values['archive-key-env'] ?? DEFAULT_OVERNIGHT_ARCHIVE_KEY_ENV;
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(archiveKeyEnv))
+    throw new Error('--archive-key-env must name an environment variable');
+  parseOvernightArchiveKey(env[archiveKeyEnv]);
+  return { enabled: true, idleGraceMs, archivePath, archiveKeyEnv, env };
+}
 
 const parseGitHubJson = JSON.parse as (
   text: string,

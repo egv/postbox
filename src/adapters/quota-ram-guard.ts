@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { freemem } from 'node:os';
 import { promisify } from 'node:util';
 import { systemClock, type Clock } from '../domain/clock';
+import { selectModelCandidate, type RoleModelCandidate } from '../domain/model-failover';
 import type { ProviderDriverId, QuotaWindowState, WaitReason } from '../domain/wave1-types';
 import { classifyProviderQuota } from './providers/quota';
 
@@ -180,6 +181,22 @@ export class QuotaRamGuard {
     return null;
   }
 
+  selectCandidate(candidates: readonly RoleModelCandidate[], available: Iterable<string>) {
+    const pauses = [...this.limits.values()].flatMap(({ paused_limit }) =>
+      paused_limit ? [paused_limit] : [],
+    );
+    const decision = selectModelCandidate(candidates, pauses, available, this.clock.now());
+    if (decision.reason === 'all_candidates_exhausted')
+      return { ...decision, waitReason: 'quota_hibernating' as const };
+    if (decision.reason === 'primary_quota_hibernating')
+      return {
+        ...decision,
+        primaryResetsAt: pauses.find(({ provider }) => provider === candidates[0]?.provider)
+          ?.resetsAt,
+      };
+    return decision;
+  }
+
   setManuallyPaused(paused: boolean): void {
     this.manuallyPaused = paused;
   }
@@ -206,13 +223,13 @@ export class QuotaRamGuard {
   }
 
   async admit(provider: ProviderDriverId, busySlots: number): Promise<Admission> {
-    const hold = this.providerHold(provider);
+    const hold = this.admissionHold(provider);
     if (hold) return hold;
     if (busySlots === 0) return { allowed: true };
     const measured = await Promise.resolve()
       .then(this.memoryProbe)
       .catch(() => 0);
-    const currentHold = this.providerHold(provider);
+    const currentHold = this.admissionHold(provider);
     if (currentHold) return currentHold;
     const available = validNumber(measured, 0, Number.MAX_SAFE_INTEGER) ? measured : 0;
     if (available < this.minFreeMemoryMb)
@@ -225,7 +242,8 @@ export class QuotaRamGuard {
     return { allowed: true };
   }
 
-  private providerHold(provider: ProviderDriverId): Exclude<Admission, { allowed: true }> | null {
+  /** Recheck known holds immediately before starting a process. */
+  admissionHold(provider: ProviderDriverId): Exclude<Admission, { allowed: true }> | null {
     if (this.manuallyPaused) return { allowed: false, waitReason: 'none', manuallyPaused: true };
     const quota = this.quota(provider);
     return quota ? { allowed: false, waitReason: 'quota_hibernating', quota } : null;
