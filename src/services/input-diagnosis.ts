@@ -277,4 +277,67 @@ export class InputDiagnosis {
     const { diagnostics, demand } = this.assess(run, false);
     return this.input.projection(run, diagnostics, demand);
   }
+
+  terminalProjection(run: CrewRun, counts?: { tasks: number; shipped: number }) {
+    const diagnostics: Diagnosis[] = [];
+    if (this.guards.unknown(run)) {
+      diagnostics.push({ cause: 'dispatch_unknown', nextAction: 'inspect_original_dispatch' });
+    }
+    if (
+      this.store.listInput('writer', { tenantId: run.tenantId, runId: run.id, limit: 1 }).length
+    ) {
+      diagnostics.push({ cause: 'writer_uncertain', nextAction: 'inspect_original_writer' });
+    }
+    if (run.state === 'stopped') {
+      diagnostics.push({ cause: 'terminal_stopped', nextAction: 'inspect_stop' });
+    }
+    if (run.state === 'failed') {
+      diagnostics.push({ cause: 'terminal_failed', nextAction: 'inspect_stop' });
+    }
+    const count = (n: number) => Math.min(n, 1000);
+    const roster = this.store
+      .listCrewMembers(run.id)
+      .filter((member) => member.state === 'spawning' || member.state === 'active');
+    const needTasks =
+      run.state !== 'done' && (!counts || (counts.tasks > 0 && counts.shipped < counts.tasks));
+    const tasks = needTasks ? this.store.listTasks(run.id) : [];
+    let workerRoster = 0;
+    let reviewerRoster = 0;
+    if (roster.length > 0) {
+      const roles = run.config.roles ?? [];
+      const roleKind = (role: string) => roles.find((entry) => entry.key === role)?.kind ?? role;
+      workerRoster = count(roster.filter((member) => roleKind(member.role) === 'worker').length);
+      reviewerRoster = count(
+        roster.filter((member) => roleKind(member.role) === 'reviewer').length,
+      );
+    }
+    const demand = {
+      readyWorkers: needTasks
+        ? count(
+            tasks.filter(
+              (task) =>
+                task.state === 'ready' &&
+                !this.input.held(run, task) &&
+                !this.guards.coordination(run, task),
+            ).length,
+          )
+        : 0,
+      claimedWorkers: needTasks
+        ? count(tasks.filter((task) => task.state === 'claimed').length)
+        : 0,
+      workerRoster,
+      awaitingReview: needTasks
+        ? count(
+            tasks.filter(
+              (task) =>
+                this.guards.awaitingReview(task) &&
+                !this.input.held(run, task) &&
+                !this.guards.coordination(run, task),
+            ).length,
+          )
+        : 0,
+      reviewerRoster,
+    };
+    return this.input.projection(run, diagnostics, demand);
+  }
 }

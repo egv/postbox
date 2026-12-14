@@ -473,10 +473,12 @@ function TaskXRayInspector({
   task,
   runId,
   tasksById,
+  actions,
 }: {
   task: TaskCardData;
   runId: string;
   tasksById: ReadonlyMap<string, TaskCardData>;
+  actions?: ReactNode;
 }) {
   const shortKey = shortTaskId(task.taskId, runId);
   const pulse = task.assignee?.pulse;
@@ -553,16 +555,77 @@ function TaskXRayInspector({
           </ol>
         </div>
       )}
+      {actions ? <div className="border-t border-border pt-2">{actions}</div> : null}
     </aside>
+  );
+}
+
+export function ContributorPoolView({
+  nodes,
+  filter,
+}: {
+  nodes: MissionControlResponse['contributorPool'];
+  filter: 'active' | 'all';
+}) {
+  const visible = nodes.filter((node) =>
+    filter === 'all'
+      ? true
+      : node.activeAssignments.length > 0 || node.state === 'paused_limit',
+  );
+  if (visible.length === 0) {
+    return (
+      <p className="rounded-md border border-dashed border-border p-4 text-xs text-muted-foreground">
+        No matching contributor nodes.
+      </p>
+    );
+  }
+  return (
+    <ul aria-label="Contributor pool nodes" className="space-y-2">
+      {visible.map((node) => (
+        <li
+          key={node.nodeId}
+          className="rounded-md border border-border bg-card p-3 text-xs space-y-1.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-mono font-medium text-foreground">{node.nodeId}</span>
+            <span className="rounded border border-border bg-muted/40 px-1.5 py-0.5 text-[11px]">
+              {node.state}
+            </span>
+          </div>
+          {node.activeAssignments.length === 0 ? (
+            <p className="text-muted-foreground">Idle — no active assignments</p>
+          ) : (
+            <ul className="space-y-1">
+              {node.activeAssignments.map((slot, idx) => (
+                <li
+                  key={`${node.nodeId}:${slot.runId}:${slot.taskId ?? idx}`}
+                  className="flex flex-wrap items-center gap-2 rounded bg-muted/30 px-2 py-1"
+                >
+                  <span className="font-mono">{slot.taskId ?? slot.runId}</span>
+                  <span className="text-muted-foreground">({slot.role})</span>
+                  {slot.pulse.isSilent ? (
+                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400">
+                      Silent
+                    </span>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+          )}
+        </li>
+      ))}
+    </ul>
   );
 }
 
 export function PipelineBoard({
   board,
   renderTaskActions,
+  splitInspector = false,
 }: {
   board: CrewBoardResponse;
   renderTaskActions?: (task: TaskCardData) => ReactNode;
+  splitInspector?: boolean;
 }) {
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [waveFilter, setWaveFilter] = useState<number | 'all'>('all');
@@ -656,75 +719,97 @@ export function PipelineBoard({
           </div>
         )}
       </div>
-      {waves.size === 0 && (
-        <p className="text-sm text-muted-foreground">No tasks in the pipeline yet.</p>
-      )}
-      {visibleWaves.map(([wave, tasks]) => {
-        const activeStages = stages
-          .map(({ key, label }) => ({
-            key,
-            label,
-            cards: tasks.filter((task) => task.stage === key),
-          }))
-          .filter((entry) => entry.cards.length > 0);
-        const deliveredInWave = tasks.filter((task) => task.stage === 'delivered').length;
-        return (
-          <section
-            key={wave}
-            aria-label={`Wave ${wave} of ${totalWaves}`}
-            className="space-y-2 border-t border-border pt-2.5"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <h4 className="text-xs font-semibold">
-                Wave {wave} of {totalWaves}
-              </h4>
-              <span className="text-[11px] tabular-nums text-muted-foreground">
-                {deliveredInWave}/{tasks.length} delivered
-              </span>
-            </div>
-            <div
-              style={{
+      <div
+        className="min-h-0"
+        style={
+          splitInspector && inspectedTask
+            ? {
                 display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(215px, 1fr))',
-                gap: '0.625rem',
+                gridTemplateColumns: 'minmax(0, 1fr) minmax(280px, 360px)',
+                gap: '0.75rem',
                 alignItems: 'start',
-              }}
-            >
-              {activeStages.map(({ key, label, cards }) => (
-                <section
-                  key={key}
-                  aria-label={label}
-                  className="min-w-0 space-y-1.5 rounded-md border border-border/80 bg-muted/20 p-2"
+              }
+            : { display: 'flex', flexDirection: 'column', gap: '0.75rem' }
+        }
+      >
+        <div className="min-w-0 space-y-3">
+          {waves.size === 0 && (
+            <p className="text-sm text-muted-foreground">No tasks in the pipeline yet.</p>
+          )}
+          {visibleWaves.map(([wave, tasks]) => {
+            const activeStages = stages
+              .map(({ key, label }) => ({
+                key,
+                label,
+                cards: tasks.filter((task) => task.stage === key),
+              }))
+              .filter((entry) => entry.cards.length > 0);
+            const deliveredInWave = tasks.filter((task) => task.stage === 'delivered').length;
+            return (
+              <section
+                key={wave}
+                aria-label={`Wave ${wave} of ${totalWaves}`}
+                className="space-y-2 border-t border-border pt-2.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className="text-xs font-semibold">
+                    Wave {wave} of {totalWaves}
+                  </h4>
+                  <span className="text-[11px] tabular-nums text-muted-foreground">
+                    {deliveredInWave}/{tasks.length} delivered
+                  </span>
+                </div>
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(215px, 1fr))',
+                    gap: '0.625rem',
+                    alignItems: 'start',
+                  }}
                 >
-                  <div className="flex items-center justify-between gap-1.5">
-                    <h5 className="text-xs font-medium text-muted-foreground">{label}</h5>
-                    <span className="rounded bg-card px-1.5 py-0.5 text-[11px] tabular-nums text-muted-foreground">
-                      {cards.length}
-                    </span>
-                  </div>
-                  <ul className="space-y-1.5">
-                    {cards.map((task) => (
-                      <TaskCard
-                        key={task.taskId}
-                        task={task}
-                        runId={board.runId}
-                        tasksById={tasksById}
-                        selected={inspectedTask?.taskId === task.taskId}
-                        onSelect={() => setSelectedTaskId(task.taskId)}
-                      >
-                        {renderTaskActions?.(task)}
-                      </TaskCard>
-                    ))}
-                  </ul>
-                </section>
-              ))}
-            </div>
-          </section>
-        );
-      })}
-      {inspectedTask && (
-        <TaskXRayInspector task={inspectedTask} runId={board.runId} tasksById={tasksById} />
-      )}
+                  {activeStages.map(({ key, label, cards }) => (
+                    <section
+                      key={key}
+                      aria-label={label}
+                      className="min-w-0 space-y-1.5 rounded-md border border-border/80 bg-muted/20 p-2"
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <h5 className="text-xs font-medium text-muted-foreground">{label}</h5>
+                        <span className="rounded bg-card px-1.5 py-0.5 text-[11px] tabular-nums text-muted-foreground">
+                          {cards.length}
+                        </span>
+                      </div>
+                      <ul className="space-y-1.5">
+                        {cards.map((task) => (
+                          <TaskCard
+                            key={task.taskId}
+                            task={task}
+                            runId={board.runId}
+                            tasksById={tasksById}
+                            selected={inspectedTask?.taskId === task.taskId}
+                            onSelect={() => setSelectedTaskId(task.taskId)}
+                          >
+                            {renderTaskActions?.(task)}
+                          </TaskCard>
+                        ))}
+                      </ul>
+                    </section>
+                  ))}
+                </div>
+              </section>
+            );
+          })}
+        </div>
+        {inspectedTask && (
+          <TaskXRayInspector
+            key={`${board.runId}:${inspectedTask.taskId}:${inspectedTask.attempt}`}
+            task={inspectedTask}
+            runId={board.runId}
+            tasksById={tasksById}
+            actions={renderTaskActions?.(inspectedTask)}
+          />
+        )}
+      </div>
     </section>
   );
 }

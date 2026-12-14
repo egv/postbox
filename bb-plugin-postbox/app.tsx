@@ -6,11 +6,16 @@ import { createIdentityRegistry } from "./member-model";
 import { readMemberRuntime, type RuntimeObservation } from "./member-runtime";
 import { MemberOverview } from "./member-overview";
 import { createPollController, taskReviewLabel } from "./member-poll";
-import { NowPulseStrip, PipelineBoard } from './mission-control-board';
+import { ContributorPoolView, NowPulseStrip, PipelineBoard } from './mission-control-board';
 import { MilestoneTimeline } from './milestone-timeline';
 import { ScopedApprovalModal, type ScopedApprovalTarget } from './scoped-approval-modal';
 import { NewCrewDrawer, type ProjectSpecsPreview } from './new-crew-drawer';
-import type { CrewBoardResponse, MissionControlResponse } from '../src/contracts/mission-control';
+import type {
+  CrewBoardResponse,
+  CrewHistoryResponse,
+  HistoryRunSummary,
+  MissionControlResponse,
+} from '../src/contracts/mission-control';
 // bb-plugin-postbox — frontend entry (the Postbox sidebar panel).
 //
 // Renders natively in bb desktop/web/mobile. Talks ONLY to the plugin server
@@ -50,6 +55,7 @@ function usePoll<T>(
   load: () => Promise<unknown>,
   deps: ReadonlyArray<unknown>,
   active = true,
+  repeat = true,
 ): { data: T | null; status: PollStatus } {
   const [data, setData] = useState<T | null>(null);
   const [status, setStatus] = useState<PollStatus>("loading");
@@ -76,14 +82,35 @@ function usePoll<T>(
       () => setStatus("error"),
     );
     void poll.tick();
+    if (!repeat) {
+      return () => {
+        poll.stop();
+      };
+    }
     const timer = setInterval(() => void poll.tick(), POLL_MS);
     return () => {
       poll.stop();
       clearInterval(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, ...deps]);
+  }, [active, repeat, ...deps]);
   return { data, status };
+}
+
+function findBoardInSnapshot(
+  snapshot: MissionControlResponse | null | undefined,
+  runId: string,
+): CrewBoardResponse | null {
+  if (!snapshot) return null;
+  for (const list of [
+    snapshot.buckets.needsAttention,
+    snapshot.buckets.active,
+    snapshot.buckets.recentCompleted,
+  ]) {
+    const found = list.find((board) => board.runId === runId);
+    if (found) return found;
+  }
+  return null;
 }
 
 function StatusNote({ status }: { status: PollStatus }) {
@@ -282,7 +309,7 @@ export function CrewRunSections({
   );
 }
 
-function RunList({
+function MissionControlRunRail({
   rpc,
   onOpen,
   snapshot,
@@ -295,25 +322,187 @@ function RunList({
   missionStatus: PollStatus;
   activeRunId?: string | null;
 }) {
-  const { data, status } = usePoll<RunSummary[]>(() => rpc.call('listRuns', null), []);
-  if (!snapshot && !data) {
-    if (status === 'loading' || missionStatus === 'loading')
-      return <Empty>Loading crew runs…</Empty>;
-    return <StatusNote status={status} />;
+  const [query, setQuery] = useState('');
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyRuns, setHistoryRuns] = useState<HistoryRunSummary[]>([]);
+  const [historyNextCursor, setHistoryNextCursor] = useState<string | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyLoaded, setHistoryLoaded] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+
+  const loadHistoryPage = useCallback(
+    async (cursor?: string | null) => {
+      setHistoryLoading(true);
+      setHistoryError(null);
+      try {
+        const res = (await rpc.call('listHistoryRuns', {
+          limit: 50,
+          ...(cursor ? { cursor } : {}),
+        })) as EngineResult<CrewHistoryResponse>;
+        if (!res.ok) {
+          setHistoryError(res.error.message);
+          return;
+        }
+        setHistoryRuns((prev) => (cursor ? [...prev, ...res.data.runs] : res.data.runs));
+        setHistoryNextCursor(res.data.nextCursor);
+        setHistoryLoaded(true);
+      } catch (err) {
+        setHistoryError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setHistoryLoading(false);
+      }
+    },
+    [rpc],
+  );
+
+  const toggleHistory = () => {
+    const next = !historyOpen;
+    setHistoryOpen(next);
+    if (next && !historyLoaded && !historyLoading) {
+      void loadHistoryPage(null);
+    }
+  };
+
+  if (!snapshot) {
+    if (missionStatus === 'loading') return <Empty>Loading crew runs…</Empty>;
+    return <StatusNote status={missionStatus} />;
   }
+
+  const needle = query.trim().toLowerCase();
+  const matchesBoard = (board: CrewBoardResponse) =>
+    !needle ||
+    board.title.toLowerCase().includes(needle) ||
+    board.runId.toLowerCase().includes(needle) ||
+    board.state.toLowerCase().includes(needle);
+  const matchesHistory = (run: HistoryRunSummary) =>
+    !needle ||
+    run.title.toLowerCase().includes(needle) ||
+    run.id.toLowerCase().includes(needle) ||
+    run.state.toLowerCase().includes(needle);
+
+  const filteredSnapshot: MissionControlResponse = needle
+    ? {
+        ...snapshot,
+        buckets: {
+          ...snapshot.buckets,
+          needsAttention: snapshot.buckets.needsAttention.filter(matchesBoard),
+          active: snapshot.buckets.active.filter(matchesBoard),
+          recentCompleted: snapshot.buckets.recentCompleted.filter(matchesBoard),
+        },
+      }
+    : snapshot;
+  const filteredHistory = historyRuns.filter(matchesHistory);
+  const summaryById = new Map(
+    mergeRunSummaries([], filteredSnapshot).map((summary) => [summary.id, summary]),
+  );
+  const directSections = [
+    { key: 'needs_attention', title: 'Needs Attention', boards: filteredSnapshot.buckets.needsAttention },
+    { key: 'running', title: 'Running', boards: filteredSnapshot.buckets.active },
+    { key: 'recent_completed', title: 'Recently Finished', boards: filteredSnapshot.buckets.recentCompleted },
+  ]
+    .map((section) => ({
+      ...section,
+      runs: section.boards
+        .map((board) => summaryById.get(board.runId))
+        .filter((run): run is RunSummary => Boolean(run)),
+    }))
+    .filter((section) => section.runs.length > 0);
+
   return (
     <div className="space-y-2">
-      {snapshot && missionStatus !== 'ok' ? (
+      <input
+        type="search"
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+        placeholder="Filter runs…"
+        aria-label="Filter runs"
+        className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-blue-500"
+      />
+      {missionStatus !== 'ok' ? (
         <p role="status" className="text-xs text-amber-700 dark:text-amber-400">
           Mission Control refresh failed. Showing the last view.
         </p>
       ) : null}
-      <CrewRunSections
-        runs={data ?? []}
-        snapshot={snapshot}
-        onOpen={onOpen}
-        activeRunId={activeRunId}
-      />
+      {directSections.length === 0 && snapshot.buckets.historyCount === 0 ? (
+        <Empty>No crew runs yet.</Empty>
+      ) : (
+        <div className="space-y-3">
+          {directSections.map((section) => (
+            <Section key={section.key} title={section.title}>
+              <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
+                {section.runs.map((run) => (
+                  <RunRow
+                    key={run.id}
+                    run={run}
+                    onOpen={onOpen}
+                    selected={activeRunId === run.id}
+                  />
+                ))}
+              </ul>
+            </Section>
+          ))}
+        </div>
+      )}
+      <div className="rounded-md border border-border bg-card/50">
+        <button
+          type="button"
+          aria-expanded={historyOpen}
+          onClick={toggleHistory}
+          className="flex w-full items-center justify-between px-2.5 py-2 text-left text-xs font-medium text-muted-foreground hover:text-foreground"
+        >
+          <span>History ({snapshot.buckets.historyCount})</span>
+          <span aria-hidden="true">{historyOpen ? '▾' : '▸'}</span>
+        </button>
+        {historyOpen ? (
+          <div className="border-t border-border px-2 py-2 space-y-1.5">
+            {historyError ? (
+              <p className="text-xs text-destructive">{historyError}</p>
+            ) : null}
+            {historyLoading && !historyLoaded ? (
+              <p className="text-xs text-muted-foreground">Loading history…</p>
+            ) : filteredHistory.length === 0 ? (
+              <p className="text-xs text-muted-foreground">No historical runs.</p>
+            ) : (
+              <ul className="space-y-1">
+                {filteredHistory.map((run) => (
+                  <li key={run.id}>
+                    <button
+                      type="button"
+                      onClick={() => onOpen(run.id)}
+                      className={cn(
+                        'w-full rounded-md border px-2 py-1.5 text-left text-xs transition-colors',
+                        activeRunId === run.id
+                          ? 'border-blue-500/60 bg-blue-500/10'
+                          : 'border-transparent hover:bg-muted/50',
+                      )}
+                    >
+                      <div className="truncate font-medium">{run.title}</div>
+                      <div className="mt-0.5 flex items-center justify-between text-[11px] text-muted-foreground">
+                        <span>{run.state}</span>
+                        <span>
+                          {run.counts.shipped}/{run.counts.tasks} shipped
+                        </span>
+                      </div>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {historyNextCursor ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="w-full text-xs"
+                disabled={historyLoading}
+                onClick={() => void loadHistoryPage(historyNextCursor)}
+              >
+                {historyLoading ? 'Loading…' : 'Load more'}
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
     </div>
   );
 }
@@ -411,6 +600,8 @@ export function RunDetailView({
   snapshot,
   splitOpen,
   onToggleSplit,
+  activeTab,
+  onTabChange,
 }: {
   rpc: Rpc;
   runId: string;
@@ -418,29 +609,56 @@ export function RunDetailView({
   snapshot?: MissionControlResponse | null;
   splitOpen?: boolean;
   onToggleSplit?: () => void;
+  activeTab?: 'board' | 'pool' | 'decisions';
+  onTabChange?: (tab: 'board' | 'pool' | 'decisions') => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
-  const [sectionTab, setSectionTab] = useState<DetailSectionTab>('all');
+  const [internalSectionTab, setInternalSectionTab] = useState<DetailSectionTab>('all');
+  const sectionTab: DetailSectionTab = activeTab ?? internalSectionTab;
+  const setSectionTab = (next: DetailSectionTab) => {
+    if (onTabChange && (next === 'board' || next === 'pool' || next === 'decisions')) {
+      onTabChange(next);
+    } else {
+      setInternalSectionTab(next);
+    }
+  };
   const nav = useBbNavigate();
   const sdk = useSdk();
   const identities = useRef(createIdentityRegistry()).current;
   const [runtime, setRuntime] = useState<ReadonlyMap<string, RuntimeObservation>>(new Map());
+  const snapshotBoard = findBoardInSnapshot(snapshot, runId);
+  const [runIsTerminal, setRunIsTerminal] = useState<boolean>(
+    () => (snapshotBoard ? TERMINAL.has(snapshotBoard.state) : false),
+  );
   const { data, status } = usePoll<RunDetail>(
     () => rpc.call('getRun', { runId }),
     [runId, refreshKey],
+    true,
+    !runIsTerminal,
   );
+  useEffect(() => {
+    const nextTerminal = data
+      ? TERMINAL.has(data.state)
+      : snapshotBoard
+        ? TERMINAL.has(snapshotBoard.state)
+        : false;
+    setRunIsTerminal(nextTerminal);
+  }, [data, snapshotBoard]);
   const { data: fetchedBoard, status: boardStatus } = usePoll<CrewBoardResponse>(
     () => rpc.call('getRunBoard', { runId }),
     [runId, refreshKey],
+    !snapshotBoard,
+    !runIsTerminal,
   );
-  const board = fetchedBoard?.runId === runId ? fetchedBoard : null;
+  const board = snapshotBoard ?? (fetchedBoard?.runId === runId ? fetchedBoard : null);
 
   const { data: events, status: activityStatus } = usePoll<ActivityItem[]>(
     () => rpc.call('getActivity', { runId }),
     [runId, refreshKey],
     !!data,
+    !runIsTerminal,
   );
   identities.update(data?.members ?? [], events ?? []);
   const threadIdsKey = JSON.stringify(
@@ -449,18 +667,24 @@ export function RunDetailView({
   useEffect(() => {
     const ids = JSON.parse(threadIdsKey) as string[];
     setRuntime(new Map());
+    if (ids.length === 0) return undefined;
     const poll = createPollController(
       () => readMemberRuntime(sdk.threads, ids),
       setRuntime,
       () => setRuntime(new Map()),
     );
     void poll.tick();
+    if (runIsTerminal) {
+      return () => {
+        poll.stop();
+      };
+    }
     const timer = setInterval(() => void poll.tick(), POLL_MS);
     return () => {
       poll.stop();
       clearInterval(timer);
     };
-  }, [sdk.threads, threadIdsKey, runId]);
+  }, [sdk.threads, threadIdsKey, runId, runIsTerminal]);
 
   // Resolve an activity author (actor id) to its bb thread, so chat entries and
   // member rows can open the agent's actual thread in bb.
@@ -574,20 +798,20 @@ export function RunDetailView({
   return (
     <div className="flex h-full min-h-0 flex-col gap-3">
       <div className="flex shrink-0 items-center gap-2">
-        <IconControl label="Back to runs" icon="ChevronLeft" variant="ghost" onClick={onBack} />
-        {onToggleSplit ? (
-          <IconControl
-            label={splitOpen ? 'Hide run rail' : 'Show split console'}
-            icon="PanelLeft"
-            variant="ghost"
-            pressed={splitOpen}
-            onClick={onToggleSplit}
-          />
-        ) : null}
         {runState ? <StateChip state={runState} /> : null}
         <span className="min-w-0 flex-1 truncate text-sm font-medium" title={runTitle ?? runId}>
           {runTitle ?? 'Loading…'}
         </span>
+        {board?.github?.issueUrl ? (
+          <a
+            href={board.github.issueUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="text-xs underline"
+          >
+            GitHub issue
+          </a>
+        ) : null}
         {data ? (
           <div className="flex items-center gap-1">
             <IconControl
@@ -630,49 +854,12 @@ export function RunDetailView({
         )
       ) : (
         <>
-          <div
-            aria-label="Console view tabs"
-            className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border pb-2 text-xs"
-          >
-            {(
-              [
-                ['all', 'All panes'],
-                ['board', 'Kanban & X-Ray'],
-                ['pool', 'Contributor Pool'],
-                ['decisions', 'Decisions & Log'],
-              ] as const
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                aria-pressed={sectionTab === key}
-                onClick={() => setSectionTab(key)}
-                className={cn(
-                  'rounded-md border px-2.5 py-1 transition-colors',
-                  sectionTab === key
-                    ? 'border-blue-500/60 bg-blue-500/10 font-medium text-foreground'
-                    : 'border-border text-muted-foreground hover:bg-muted/40',
-                )}
-              >
-                {label}
-              </button>
-            ))}
-            {board?.github?.issueUrl ? (
-              <a
-                href={board.github.issueUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="ml-auto text-xs underline"
-              >
-                GitHub issue
-              </a>
-            ) : null}
-          </div>
           <div className="min-h-0 flex-1 space-y-3 overflow-y-auto">
             {(sectionTab === 'all' || sectionTab === 'board') &&
               (board ? (
                 <PipelineBoard
                   board={board}
+                  splitInspector={splitOpen}
                   renderTaskActions={(card) => {
                     const task = tasksById.get(card.taskId);
                     return task ? taskActions(task, card.findingsSummary) : null;
@@ -1581,14 +1768,92 @@ function SettingsView({ rpc, onBack }: { rpc: Rpc; onBack: () => void }) {
   );
 }
 
-function PostboxPage() {
+type ConsoleViewTab = 'board' | 'pool' | 'decisions';
+
+function isConsoleTab(value: string | null | undefined): value is ConsoleViewTab {
+  return value === 'board' || value === 'pool' || value === 'decisions';
+}
+
+export function parsePanelLocation(
+  subPath?: string,
+  search?: string,
+): { runId: string | null; tab: ConsoleViewTab } {
+  let runId: string | null = null;
+  let tab: ConsoleViewTab = 'board';
+  const cleaned = (subPath ?? '').replace(/^\/+|\/+$/g, '');
+  if (cleaned) {
+    const parts = cleaned.split('/').map((part) => {
+      try {
+        return decodeURIComponent(part);
+      } catch {
+        return part;
+      }
+    });
+    if (parts[0] === 'runs' && parts[1]) {
+      runId = parts[1];
+      if (isConsoleTab(parts[2])) tab = parts[2];
+    } else if (parts[0] === 'tab' && isConsoleTab(parts[1])) {
+      tab = parts[1];
+    }
+  }
+  if (search) {
+    const params = new URLSearchParams(search.startsWith('?') ? search : `?${search}`);
+    const queryTab = params.get('tab');
+    if (isConsoleTab(queryTab)) tab = queryTab;
+  }
+  return { runId, tab };
+}
+
+export function PostboxPage(props?: {
+  subPath?: string;
+  experimental_search?: string;
+  search?: string;
+}) {
   const rpc = useRpc<typeof rpcContract>();
   const { projectId } = useBbContext();
-  const [openRun, setOpenRun] = useState<string | null>(null);
+  const nav = useBbNavigate();
+  const incomingSearch = props?.experimental_search ?? props?.search;
+  const initialLoc = parsePanelLocation(props?.subPath, incomingSearch);
+  const [openRun, setOpenRun] = useState<string | null>(initialLoc.runId);
+  const [activeTab, setActiveTab] = useState<ConsoleViewTab>(initialLoc.tab);
+  const [poolFilter, setPoolFilter] = useState<'active' | 'all'>('active');
   const [showSettings, setShowSettings] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const didAutoSelectRef = useRef<boolean>(initialLoc.runId !== null);
   const [splitConsole, setSplitConsole] = useState(
-    () => typeof window !== 'undefined' && window.innerWidth >= 960,
+    () => typeof window === 'undefined' || window.innerWidth >= 960,
   );
+
+  // React to incoming navPanel subPath / search changes (e.g. deep-links & back/forward)
+  useEffect(() => {
+    const parsed = parsePanelLocation(props?.subPath, incomingSearch);
+    if (parsed.runId !== null) {
+      didAutoSelectRef.current = true;
+      setOpenRun(parsed.runId);
+    }
+    setActiveTab(parsed.tab);
+  }, [props?.subPath, incomingSearch]);
+
+  // Dynamically update split layout on viewport/container resize
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const update = () => {
+      const width = containerRef.current?.clientWidth || window.innerWidth;
+      setSplitConsole(width >= 960);
+    };
+    update();
+    window.addEventListener('resize', update);
+    const observer =
+      typeof ResizeObserver !== 'undefined' && containerRef.current
+        ? new ResizeObserver(update)
+        : null;
+    if (observer && containerRef.current) observer.observe(containerRef.current);
+    return () => {
+      window.removeEventListener('resize', update);
+      observer?.disconnect();
+    };
+  }, []);
+
   const { data: snapshot, status: missionStatus } = usePoll<MissionControlResponse>(
     () => rpc.call('getMissionControlNow', {}),
     [],
@@ -1599,6 +1864,55 @@ function PostboxPage() {
     repoPath: string;
     name: string;
   } | null>(null);
+
+  const syncPanelLocation = useCallback(
+    (runId: string | null, tab: ConsoleViewTab, replace = true) => {
+      if (typeof nav?.toPluginPanel === 'function') {
+        const subPath = runId
+          ? tab !== 'board'
+            ? `runs/${encodeURIComponent(runId)}/${tab}`
+            : `runs/${encodeURIComponent(runId)}`
+          : tab !== 'board'
+            ? `tab/${tab}`
+            : undefined;
+        nav.toPluginPanel('postbox', { ...(subPath ? { subPath } : {}), replace });
+      }
+    },
+    [nav],
+  );
+
+  const selectRun = useCallback(
+    (runId: string | null) => {
+      didAutoSelectRef.current = true;
+      setOpenRun(runId);
+      syncPanelLocation(runId, activeTab, false);
+    },
+    [activeTab, syncPanelLocation],
+  );
+
+  const selectTab = useCallback(
+    (tab: ConsoleViewTab) => {
+      setActiveTab(tab);
+      syncPanelLocation(openRun, tab, false);
+    },
+    [openRun, syncPanelLocation],
+  );
+
+  // Auto-select first Needs-Attention, Running, or Recently Finished run ONCE on initial open
+  useEffect(() => {
+    if (didAutoSelectRef.current || openRun !== null || !snapshot) return;
+    const first =
+      snapshot.buckets.needsAttention[0]?.runId ??
+      snapshot.buckets.active[0]?.runId ??
+      snapshot.buckets.recentCompleted[0]?.runId ??
+      null;
+    if (first) {
+      didAutoSelectRef.current = true;
+      setOpenRun(first);
+      syncPanelLocation(first, activeTab, true);
+    }
+  }, [snapshot, openRun, activeTab, syncPanelLocation]);
+
   useEffect(() => {
     let current = true;
     if (projectId) {
@@ -1616,11 +1930,62 @@ function PostboxPage() {
       current = false;
     };
   }, [projectId, rpc]);
+
   const launchProject = project?.bbProject === projectId ? project : null;
-  const runRailHeader = (
-    <div className="mb-3 flex items-center justify-between gap-2">
-      <span className="text-sm font-semibold">Crew runs</span>
-      <div className="flex items-center gap-1.5">
+  const counts = snapshot?.attentionCounts ?? {
+    needsAuthor: 0,
+    needsTriage: 0,
+    silentSlots: 0,
+    hibernatingSlots: 0,
+  };
+
+  const topConsoleBar = (
+    <header
+      aria-label="Mission Control console bar"
+      className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-border pb-2.5"
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm font-semibold">Mission Control</span>
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+          <span className="rounded-full border border-border bg-card px-2 py-0.5">
+            Needs Author: <strong>{counts.needsAuthor}</strong>
+          </span>
+          <span className="rounded-full border border-border bg-card px-2 py-0.5">
+            Needs Triage: <strong>{counts.needsTriage}</strong>
+          </span>
+          <span className="rounded-full border border-border bg-card px-2 py-0.5">
+            Silent Slots: <strong>{counts.silentSlots}</strong>
+          </span>
+          <span className="rounded-full border border-border bg-card px-2 py-0.5">
+            Hibernating: <strong>{counts.hibernatingSlots}</strong>
+          </span>
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <nav aria-label="Console views" className="flex items-center gap-1 text-xs">
+          {(
+            [
+              ['board', 'Kanban & Step X-Ray'],
+              ['pool', 'Live Contributor Pool'],
+              ['decisions', 'Decisions & Activity'],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              aria-pressed={activeTab === key}
+              onClick={() => selectTab(key)}
+              className={cn(
+                'rounded-md border px-2.5 py-1 transition-colors',
+                activeTab === key
+                  ? 'border-blue-500/60 bg-blue-500/10 font-medium text-foreground'
+                  : 'border-border text-muted-foreground hover:bg-muted/40',
+              )}
+            >
+              {label}
+            </button>
+          ))}
+        </nav>
         {launchProject ? (
           <NewCrewDrawer
             project={launchProject}
@@ -1630,9 +1995,13 @@ function PostboxPage() {
             start={(input) =>
               rpc.call('startCrewFromUi', input) as Promise<EngineResult<{ id: string }>>
             }
-            onLaunched={setOpenRun}
+            onLaunched={(id) => selectRun(id)}
           />
         ) : null}
+        <CleanupAction
+          preview={() => rpc.call('previewFinishedCrewThreads', null)}
+          audit={() => rpc.call('auditCrewThreadCoverage', null)}
+        />
         <IconControl
           label="Settings"
           icon="Settings"
@@ -1640,76 +2009,121 @@ function PostboxPage() {
           onClick={() => setShowSettings(true)}
         />
       </div>
-    </div>
+    </header>
   );
+
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <div
-        className={cn(
-          'mx-auto box-border flex min-h-0 w-full flex-1 flex-col px-4 pb-4 pt-3 md:px-5 md:pt-4',
-          openRun ? 'max-w-7xl' : 'max-w-4xl',
-        )}
-      >
+    <div ref={containerRef} className="flex h-full min-h-0 flex-col">
+      <div className="mx-auto box-border flex min-h-0 w-full max-w-[1600px] flex-1 flex-col px-4 pb-4 pt-3 md:px-5 md:pt-4">
         {showSettings ? (
           <SettingsView rpc={rpc} onBack={() => setShowSettings(false)} />
-        ) : openRun && splitConsole ? (
-          <div
-            className="min-h-0 flex-1"
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'minmax(240px, 290px) minmax(0, 1fr)',
-              gap: '1rem',
-            }}
-          >
-            <aside
-              aria-label="Crew runs rail"
-              className="flex min-h-0 flex-col border-r border-border pr-3"
-            >
-              {runRailHeader}
-              <div className="min-h-0 flex-1 overflow-y-auto">
-                <RunList
-                  rpc={rpc}
-                  onOpen={setOpenRun}
-                  snapshot={snapshot}
-                  missionStatus={missionStatus}
-                  activeRunId={openRun}
-                />
-              </div>
-            </aside>
-            <RunDetailView
-              key={openRun}
-              rpc={rpc}
-              runId={openRun}
-              onBack={() => setOpenRun(null)}
-              snapshot={snapshot}
-              splitOpen={splitConsole}
-              onToggleSplit={() => setSplitConsole((value) => !value)}
-            />
-          </div>
-        ) : openRun ? (
-          <RunDetailView
-            key={openRun}
-            rpc={rpc}
-            runId={openRun}
-            onBack={() => setOpenRun(null)}
-            snapshot={snapshot}
-            splitOpen={splitConsole}
-            onToggleSplit={() => setSplitConsole((value) => !value)}
-          />
         ) : (
           <>
-            {runRailHeader}
-            <div className="min-h-0 flex-1 overflow-y-auto">
-              <CleanupAction
-                preview={() => rpc.call('previewFinishedCrewThreads', null)}
-                audit={() => rpc.call('auditCrewThreadCoverage', null)}
-              />
-              <RunList
-                rpc={rpc}
-                onOpen={setOpenRun}
-                snapshot={snapshot}
-                missionStatus={missionStatus}
-              />
+            {topConsoleBar}
+            <div
+              className="min-h-0 flex-1"
+              style={
+                splitConsole
+                  ? {
+                      display: 'grid',
+                      gridTemplateColumns: 'minmax(240px, 290px) minmax(0, 1fr)',
+                      gap: '1rem',
+                    }
+                  : { display: 'flex', flexDirection: 'column', gap: '0.75rem' }
+              }
+            >
+              <aside
+                aria-label="Crew runs rail"
+                className={cn(
+                  'flex min-h-0 flex-col',
+                  splitConsole
+                    ? 'border-r border-border pr-3'
+                    : 'max-h-[40vh] shrink-0 border-b border-border pb-2',
+                )}
+              >
+                <div className="min-h-0 flex-1 overflow-y-auto">
+                  <MissionControlRunRail
+                    rpc={rpc}
+                    onOpen={(id) => selectRun(id)}
+                    snapshot={snapshot}
+                    missionStatus={missionStatus}
+                    activeRunId={openRun}
+                  />
+                </div>
+              </aside>
+              <main
+                className={cn(
+                  'flex min-w-0 flex-1 flex-col overflow-hidden',
+                  splitConsole ? 'min-h-0' : 'min-h-[240px]',
+                )}
+              >
+                {activeTab === 'pool' ? (
+                  <div className="flex min-h-0 flex-1 flex-col space-y-3 overflow-y-auto">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold">Live Contributor Pool</span>
+                      <div className="flex items-center gap-1 text-xs">
+                        <button
+                          type="button"
+                          aria-pressed={poolFilter === 'active'}
+                          onClick={() => setPoolFilter('active')}
+                          className={cn(
+                            'rounded-md border px-2 py-0.5',
+                            poolFilter === 'active'
+                              ? 'border-blue-500/60 bg-blue-500/10 font-medium'
+                              : 'border-border text-muted-foreground',
+                          )}
+                        >
+                          Active only
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={poolFilter === 'all'}
+                          onClick={() => setPoolFilter('all')}
+                          className={cn(
+                            'rounded-md border px-2 py-0.5',
+                            poolFilter === 'all'
+                              ? 'border-blue-500/60 bg-blue-500/10 font-medium'
+                              : 'border-border text-muted-foreground',
+                          )}
+                        >
+                          All
+                        </button>
+                      </div>
+                    </div>
+                    <ContributorPoolView
+                      nodes={snapshot?.contributorPool ?? []}
+                      filter={poolFilter}
+                    />
+                    {openRun ? (
+                      <RunDetailView
+                        key={openRun}
+                        rpc={rpc}
+                        runId={openRun}
+                        onBack={() => selectRun(null)}
+                        snapshot={snapshot}
+                        splitOpen={splitConsole}
+                        onToggleSplit={() => setSplitConsole((value) => !value)}
+                        activeTab={activeTab}
+                        onTabChange={selectTab}
+                      />
+                    ) : null}
+                  </div>
+                ) : openRun ? (
+                  <RunDetailView
+                    key={openRun}
+                    rpc={rpc}
+                    runId={openRun}
+                    onBack={() => selectRun(null)}
+                    snapshot={snapshot}
+                    splitOpen={splitConsole}
+                    onToggleSplit={() => setSplitConsole((value) => !value)}
+                    activeTab={activeTab}
+                    onTabChange={selectTab}
+                  />
+                ) : (
+                  <Empty>Select a crew run from the left rail to inspect its Kanban board.</Empty>
+                )}
+              </main>
             </div>
           </>
         )}

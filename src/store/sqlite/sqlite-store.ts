@@ -20,7 +20,7 @@ import type {
 } from '../../domain/shared';
 import { TransactionEffects } from '../transaction-effects';
 import Database from 'better-sqlite3';
-import type { Database as DB } from 'better-sqlite3';
+import type { Database as DB, Statement } from 'better-sqlite3';
 import type {
   Actor,
   Credential,
@@ -55,7 +55,9 @@ import {
   assertSynchronousCrewCallback,
   runSynchronousCrewCallback,
   canonicalCrewPayload,
+  type HistoryCrewRunsPage,
   type InboxEntry,
+  type RunTaskCounts,
   type Store,
   type StoredRunGitState,
   type StoredSlotQuota,
@@ -377,7 +379,17 @@ export type OpenSqliteDatabase = (path: string) => DB;
 
 export class SqliteStore implements Store {
   private db: DB;
+  private readonly stmtCache = new Map<string, Statement>();
   attributableCrewIdentity: boolean;
+
+  private stmt(sql: string): Statement {
+    let cached = this.stmtCache.get(sql);
+    if (!cached) {
+      cached = this.db.prepare(sql);
+      this.stmtCache.set(sql, cached);
+    }
+    return cached;
+  }
 
   blessCrewIdentityLineage(): void {
     assertCrewMutationAllowed();
@@ -449,11 +461,9 @@ export class SqliteStore implements Store {
       );
       values.push(filter.dueBy, filter.dueBy);
     }
-    const rows = this.db
-      .prepare(
-        `SELECT sequence, record_json FROM crew_input_record WHERE ${terms.join(' AND ')} ORDER BY sequence LIMIT ?`,
-      )
-      .all(...values, filter.limit ?? -1) as Array<{ sequence: number; record_json: string }>;
+    const rows = this.stmt(
+      `SELECT sequence, record_json FROM crew_input_record WHERE ${terms.join(' AND ')} ORDER BY sequence LIMIT ?`,
+    ).all(...values, filter.limit ?? -1) as Array<{ sequence: number; record_json: string }>;
     return rows.map((row) => ({ ...JSON.parse(row.record_json), sequence: row.sequence }));
   }
 
@@ -791,7 +801,8 @@ export class SqliteStore implements Store {
          );
          INSERT INTO crew_member_new SELECT * FROM crew_member;
          DROP TABLE crew_member;
-         ALTER TABLE crew_member_new RENAME TO crew_member;`,
+         ALTER TABLE crew_member_new RENAME TO crew_member;
+         CREATE INDEX IF NOT EXISTS ix_crew_member_run ON crew_member(crew_run_id, state);`,
       );
     })();
   }
@@ -1317,9 +1328,10 @@ export class SqliteStore implements Store {
       );
   }
   getCrewRun(tenantId: string, id: string): CrewRun | undefined {
-    const r = this.db
-      .prepare('SELECT * FROM crew_run WHERE tenant_id = ? AND id = ?')
-      .get(tenantId, id) as CrewRunRow | undefined;
+    const r = this.stmt('SELECT * FROM crew_run WHERE tenant_id = ? AND id = ?').get(
+      tenantId,
+      id,
+    ) as CrewRunRow | undefined;
     return r ? toCrewRun(r) : undefined;
   }
   updateCrewRun(run: CrewRun): void {
@@ -1341,10 +1353,119 @@ export class SqliteStore implements Store {
       );
   }
   listCrewRuns(tenantId: string): CrewRun[] {
-    const rows = this.db
-      .prepare('SELECT * FROM crew_run WHERE tenant_id = ? ORDER BY id DESC')
-      .all(tenantId) as CrewRunRow[];
+    const rows = this.stmt('SELECT * FROM crew_run WHERE tenant_id = ? ORDER BY id DESC').all(
+      tenantId,
+    ) as CrewRunRow[];
     return rows.map(toCrewRun);
+  }
+
+  listActiveAndRecentCrewRuns(tenantId: string, cutoffIso: string): CrewRun[] {
+    const rows = this.stmt(
+      `SELECT * FROM crew_run
+       WHERE tenant_id = ?
+         AND (
+           state NOT IN ('done', 'stopped', 'failed')
+           OR updated_at >= ?
+           OR (
+             state = 'failed'
+             AND (
+               summary IS NULL
+               OR (
+                 coalesce(json_extract(summary, '$.acknowledged'), 0) != 1
+                 AND coalesce(json_type(summary, '$.acknowledgedAt'), '') != 'text'
+               )
+             )
+           )
+         )
+       ORDER BY updated_at DESC, id DESC`,
+    ).all(tenantId, cutoffIso) as CrewRunRow[];
+    return rows.map(toCrewRun);
+  }
+
+  countHistoryCrewRuns(tenantId: string, cutoffIso: string): number {
+    const row = this.stmt(
+      `SELECT COUNT(*) AS n FROM crew_run
+       WHERE tenant_id = ?
+         AND (
+           (state IN ('done', 'stopped') AND updated_at < ?)
+           OR (
+             state = 'failed'
+             AND summary IS NOT NULL
+             AND (
+               json_extract(summary, '$.acknowledged') = 1
+               OR json_type(summary, '$.acknowledgedAt') = 'text'
+             )
+           )
+         )`,
+    ).get(tenantId, cutoffIso) as { n: number };
+    return row.n;
+  }
+
+  listHistoryCrewRuns(
+    tenantId: string,
+    cutoffIso: string,
+    options: { limit: number; cursor?: string },
+  ): HistoryCrewRunsPage {
+    const limit = Math.max(1, Math.floor(options.limit));
+    const total = this.countHistoryCrewRuns(tenantId, cutoffIso);
+    let rows: CrewRunRow[];
+    const sep = options.cursor ? options.cursor.indexOf('|') : -1;
+    if (options.cursor && sep > 0) {
+      const cursorUpdatedAt = options.cursor.slice(0, sep);
+      const cursorId = options.cursor.slice(sep + 1);
+      rows = this.stmt(
+        `SELECT * FROM crew_run
+         WHERE tenant_id = ?
+           AND (
+             (state IN ('done', 'stopped') AND updated_at < ?)
+             OR (
+               state = 'failed'
+               AND summary IS NOT NULL
+               AND (
+                 json_extract(summary, '$.acknowledged') = 1
+                 OR json_type(summary, '$.acknowledgedAt') = 'text'
+               )
+             )
+           )
+           AND (updated_at < ? OR (updated_at = ? AND id < ?))
+         ORDER BY updated_at DESC, id DESC
+         LIMIT ?`,
+      ).all(
+        tenantId,
+        cutoffIso,
+        cursorUpdatedAt,
+        cursorUpdatedAt,
+        cursorId,
+        limit + 1,
+      ) as CrewRunRow[];
+    } else {
+      rows = this.stmt(
+        `SELECT * FROM crew_run
+         WHERE tenant_id = ?
+           AND (
+             (state IN ('done', 'stopped') AND updated_at < ?)
+             OR (
+               state = 'failed'
+               AND summary IS NOT NULL
+               AND (
+                 json_extract(summary, '$.acknowledged') = 1
+                 OR json_type(summary, '$.acknowledgedAt') = 'text'
+               )
+             )
+           )
+         ORDER BY updated_at DESC, id DESC
+         LIMIT ?`,
+      ).all(tenantId, cutoffIso, limit + 1) as CrewRunRow[];
+    }
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const runs = pageRows.map(toCrewRun);
+    const last = runs.at(-1);
+    return {
+      runs,
+      nextCursor: hasMore && last ? `${last.updatedAt}|${last.id}` : null,
+      total,
+    };
   }
 
   newestCrewRunId(tenantId: string): string | undefined {
@@ -1409,9 +1530,9 @@ export class SqliteStore implements Store {
     return r ? toCrewMember(r) : undefined;
   }
   listCrewMembers(crewRunId: string): CrewMember[] {
-    const rows = this.db
-      .prepare('SELECT * FROM crew_member WHERE crew_run_id = ?')
-      .all(crewRunId) as CrewMemberRow[];
+    const rows = this.stmt('SELECT * FROM crew_member WHERE crew_run_id = ? ORDER BY rowid').all(
+      crewRunId,
+    ) as CrewMemberRow[];
     return rows.map(toCrewMember);
   }
   getCrewMemberByThreadId(tenantId: string, bbThreadId: string): CrewMember | undefined {
@@ -1490,12 +1611,22 @@ export class SqliteStore implements Store {
       : undefined;
   }
   listCrewRecords(tenantId: string, runId: string): CrewChangeRecord[] {
-    const rows = this.db
-      .prepare(
-        'SELECT kind, key FROM crew_change_record WHERE tenant_id = ? AND run_id = ? ORDER BY rowid',
-      )
-      .all(tenantId, runId) as Array<{ kind: CrewChangeRecord['kind']; key: string }>;
-    return rows.map((r) => this.getCrewRecord(tenantId, runId, r.kind, r.key)!);
+    const rows = this.stmt(
+      'SELECT kind, key, payload, result FROM crew_change_record WHERE tenant_id = ? AND run_id = ? ORDER BY rowid',
+    ).all(tenantId, runId) as Array<{
+      kind: CrewChangeRecord['kind'];
+      key: string;
+      payload: string;
+      result: string;
+    }>;
+    return rows.map((row) => ({
+      tenantId,
+      crewRunId: runId,
+      kind: row.kind,
+      key: row.key,
+      payload: JSON.parse(row.payload) as Record<string, unknown>,
+      result: JSON.parse(row.result) as Record<string, unknown>,
+    }));
   }
   putCrewRecord(record: CrewChangeRecord): CrewChangeRecord {
     assertCrewMutationAllowed();
@@ -1853,10 +1984,45 @@ export class SqliteStore implements Store {
       .run(eventId, tenantId, id);
   }
   listTasks(crewRunId: string): Task[] {
-    const rows = this.db
-      .prepare('SELECT * FROM task WHERE crew_run_id = ? ORDER BY id ASC')
-      .all(crewRunId) as TaskRow[];
+    const rows = this.stmt('SELECT * FROM task WHERE crew_run_id = ? ORDER BY id ASC').all(
+      crewRunId,
+    ) as TaskRow[];
     return rows.map(toTask);
+  }
+  getTaskCountsByRun(tenantId: string): Map<string, RunTaskCounts> {
+    const rows = this.stmt(
+      `SELECT
+         t.crew_run_id AS crew_run_id,
+         COUNT(*) AS tasks,
+         SUM(CASE WHEN t.state = 'completed' AND EXISTS (
+           SELECT 1 FROM review r
+           WHERE r.task_id = t.id AND r.attempt = t.attempt AND r.decision = 'SHIP'
+         ) THEN 1 ELSE 0 END) AS shipped,
+         SUM(CASE WHEN t.state = 'needs_human' THEN 1 ELSE 0 END) AS needs_human,
+         SUM(CASE WHEN t.state = 'failed' THEN 1 ELSE 0 END) AS failed,
+         SUM(CASE WHEN t.state = 'blocked' THEN 1 ELSE 0 END) AS blocked
+       FROM task t
+       WHERE t.tenant_id = ?
+       GROUP BY t.crew_run_id`,
+    ).all(tenantId) as Array<{
+      crew_run_id: string;
+      tasks: number;
+      shipped: number;
+      needs_human: number;
+      failed: number;
+      blocked: number;
+    }>;
+    const map = new Map<string, RunTaskCounts>();
+    for (const row of rows) {
+      map.set(row.crew_run_id, {
+        tasks: row.tasks,
+        shipped: row.shipped,
+        needsHuman: row.needs_human,
+        failed: row.failed,
+        blocked: row.blocked,
+      });
+    }
+    return map;
   }
   updateTask(t: Task): void {
     assertCrewMutationAllowed();
@@ -1951,9 +2117,15 @@ export class SqliteStore implements Store {
     insert.immediate();
   }
   listReviewsForTask(taskId: string): Review[] {
-    const rows = this.db
-      .prepare('SELECT * FROM review WHERE task_id = ? ORDER BY created_at ASC')
-      .all(taskId) as ReviewRow[];
+    const rows = this.stmt(
+      'SELECT * FROM review WHERE task_id = ? ORDER BY created_at ASC, id ASC',
+    ).all(taskId) as ReviewRow[];
+    return rows.map(toReview);
+  }
+  listReviewsForRun(crewRunId: string): Review[] {
+    const rows = this.stmt(
+      'SELECT * FROM review WHERE crew_run_id = ? ORDER BY created_at ASC, id ASC',
+    ).all(crewRunId) as ReviewRow[];
     return rows.map(toReview);
   }
 
@@ -2026,11 +2198,9 @@ export class SqliteStore implements Store {
     return rows.map(toProjectSettings);
   }
   countLiveCrewWorkers(tenantId: string): number {
-    const r = this.db
-      .prepare(
-        "SELECT COUNT(*) AS n FROM crew_member WHERE tenant_id = ? AND state IN ('spawning','active')",
-      )
-      .get(tenantId) as { n: number };
+    const r = this.stmt(
+      "SELECT COUNT(*) AS n FROM crew_member WHERE tenant_id = ? AND state IN ('spawning','active')",
+    ).get(tenantId) as { n: number };
     return r.n;
   }
 
@@ -2056,9 +2226,9 @@ export class SqliteStore implements Store {
   }
   listCrewActivity(crewRunId: string): CrewActivityEvent[] {
     // id is a ULID, so ascending id order is chronological insertion order.
-    const rows = this.db
-      .prepare('SELECT * FROM crew_activity WHERE crew_run_id = ? ORDER BY id ASC')
-      .all(crewRunId) as CrewActivityRow[];
+    const rows = this.stmt('SELECT * FROM crew_activity WHERE crew_run_id = ? ORDER BY id ASC').all(
+      crewRunId,
+    ) as CrewActivityRow[];
     return rows.map(toCrewActivity);
   }
 
@@ -2113,6 +2283,7 @@ export class SqliteStore implements Store {
 
   close(): void {
     assertCrewMutationAllowed();
+    this.stmtCache.clear();
     this.db.close();
   }
 }

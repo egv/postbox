@@ -6,8 +6,11 @@ import {
   SanitizedStepEventSchema,
   TurnTokenUsageSchema,
   type CrewBoardResponse,
+  type CrewHistoryQuery,
+  type CrewHistoryResponse,
   type CrewStatsQuery,
   type CrewStatsResponse,
+  type HistoryRunSummary,
   type MissionControlQuery,
   type MissionControlResponse,
   type WaitDiagnostic,
@@ -224,7 +227,14 @@ function isoTimestamp(value: string | null): string | null {
   return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : null;
 }
 
+const STAGE_TELEMETRY_TTL_MS = 5 * 60_000;
+
 export class MissionControlService {
+  private readonly telemetryCache = new Map<
+    string,
+    { computedAt: number; data: StageDurationTelemetry[] }
+  >();
+
   constructor(
     private readonly store: Store,
     private readonly clock: Clock,
@@ -233,6 +243,40 @@ export class MissionControlService {
     private readonly shared?: SharedService,
   ) {}
 
+  invalidateStageTelemetry(tenantId?: string, project?: string): void {
+    if (!tenantId) {
+      this.telemetryCache.clear();
+      return;
+    }
+    const prefix = project ? `${tenantId}\0${project}` : `${tenantId}\0`;
+    for (const key of this.telemetryCache.keys()) {
+      if (project ? key === prefix : key.startsWith(prefix)) {
+        this.telemetryCache.delete(key);
+      }
+    }
+  }
+
+  private cachedStageTelemetry(
+    tenantId: string,
+    project: string,
+    now: number,
+    scopes: Map<string, SharedScopeRecord>,
+  ): StageDurationTelemetry[] {
+    const key = `${tenantId}\0${project}`;
+    const cached = this.telemetryCache.get(key);
+    if (cached && now >= cached.computedAt && now - cached.computedAt < STAGE_TELEMETRY_TTL_MS) {
+      return cached.data;
+    }
+    const windowCutoff = new Date(now - SAMPLE_WINDOW_MS).toISOString();
+    const recentRuns = this.store.listActiveAndRecentCrewRuns(tenantId, windowCutoff);
+    const projectEntries = this.toEntries(recentRuns, tenantId, undefined, scopes).filter(
+      (peer) => peer.project === project,
+    );
+    const data = this.stageTelemetry(projectEntries, now);
+    this.telemetryCache.set(key, { computedAt: now, data });
+    return data;
+  }
+
   getNow(
     tenantId: string,
     query: MissionControlQuery = {},
@@ -240,14 +284,29 @@ export class MissionControlService {
   ): MissionControlResponse {
     const now = this.clock.now().getTime();
     const cutoff = now - (query.recentHours ?? 24) * HOUR_MS;
+    const cutoffIso = new Date(cutoff).toISOString();
     const eligibleScopes = this.sharedScopes(tenantId, query.projectPath, scopes);
-    const entries = this.entries(tenantId, query.projectPath, eligibleScopes);
+    const activeRuns = this.store.listActiveAndRecentCrewRuns(tenantId, cutoffIso);
+    const entries = this.toEntries(activeRuns, tenantId, query.projectPath, eligibleScopes);
     const buckets: MissionControlResponse['buckets'] = {
       needsAttention: [],
       active: [],
       recentCompleted: [],
       historyCount: 0,
     };
+    if (!isSharedTenant(tenantId) && !query.projectPath) {
+      buckets.historyCount = this.store.countHistoryCrewRuns(tenantId, cutoffIso);
+    } else {
+      const historyPage = this.store.listHistoryCrewRuns(tenantId, cutoffIso, {
+        limit: Number.MAX_SAFE_INTEGER,
+      });
+      buckets.historyCount = this.toEntries(
+        historyPage.runs,
+        tenantId,
+        query.projectPath,
+        eligibleScopes,
+      ).length;
+    }
     const live: ContributorPoolNodeView[] = [];
     const samples = new Map<string, StageDurationTelemetry[]>();
     const globalLive = this.store.countLiveCrewWorkers(tenantId);
@@ -255,15 +314,11 @@ export class MissionControlService {
       const state = this.state(entry.run);
       const bucket = lifecycle(entry.run, state, cutoff);
       if (bucket === 'history') {
-        buckets.historyCount++;
         continue;
       }
       const telemetry =
         samples.get(entry.project) ??
-        this.stageTelemetry(
-          entries.filter((peer) => peer.project === entry.project),
-          now,
-        );
+        this.cachedStageTelemetry(tenantId, entry.project, now, eligibleScopes);
       samples.set(entry.project, telemetry);
       const result = this.project(entry, state, bucket, telemetry, now, globalLive);
       live.push(...result.nodes);
@@ -302,19 +357,13 @@ export class MissionControlService {
   }
 
   getBoard(tenantId: string, runId: string, scopes?: ReadonlySet<string>): CrewBoardResponse {
-    const entries = this.entries(
-      tenantId,
-      undefined,
-      this.sharedScopes(tenantId, undefined, scopes),
-    );
-    const entry = entries.find(({ run }) => run.id === runId);
+    const eligibleScopes = this.sharedScopes(tenantId, undefined, scopes);
+    const run = this.store.getCrewRun(tenantId, runId);
+    const entry = run ? this.toEntries([run], tenantId, undefined, eligibleScopes)[0] : undefined;
     if (!entry) throw new PostboxError('NOT_FOUND', 'run not found');
     const now = this.clock.now().getTime();
     const state = this.state(entry.run);
-    const telemetry = this.stageTelemetry(
-      entries.filter((peer) => peer.project === entry.project),
-      now,
-    );
+    const telemetry = this.cachedStageTelemetry(tenantId, entry.project, now, eligibleScopes);
     return this.project(
       entry,
       state,
@@ -323,6 +372,73 @@ export class MissionControlService {
       now,
       this.store.countLiveCrewWorkers(tenantId),
     ).board;
+  }
+
+  listHistoryRuns(
+    tenantId: string,
+    query: CrewHistoryQuery = {},
+    scopes?: ReadonlySet<string>,
+  ): CrewHistoryResponse {
+    const now = this.clock.now().getTime();
+    const cutoffIso = new Date(now - (query.recentHours ?? 24) * HOUR_MS).toISOString();
+    const limit = Math.min(200, Math.max(1, query.limit ?? 50));
+    const eligibleScopes = this.sharedScopes(tenantId, query.projectPath, scopes);
+    const countsByRun = this.store.getTaskCountsByRun(tenantId);
+
+    const toSummary = (run: CrewRun): HistoryRunSummary => ({
+      id: run.id,
+      title: displayText(deriveRunTitle(run.brief, run.id), 160),
+      state: run.state,
+      createdAt: run.createdAt,
+      updatedAt: run.updatedAt,
+      counts: countsByRun.get(run.id) ?? {
+        tasks: 0,
+        shipped: 0,
+        needsHuman: 0,
+        failed: 0,
+        blocked: 0,
+      },
+    });
+
+    if (!isSharedTenant(tenantId) && !query.projectPath) {
+      const page = this.store.listHistoryCrewRuns(tenantId, cutoffIso, {
+        limit,
+        cursor: query.cursor,
+      });
+      return {
+        runs: page.runs.map(toSummary),
+        nextCursor: page.nextCursor,
+        total: page.total,
+      };
+    }
+
+    const all = this.store.listHistoryCrewRuns(tenantId, cutoffIso, {
+      limit: Number.MAX_SAFE_INTEGER,
+    });
+    const matched = this.toEntries(all.runs, tenantId, query.projectPath, eligibleScopes).map(
+      (entry) => entry.run,
+    );
+    const total = matched.length;
+    let filtered = matched;
+    if (query.cursor) {
+      const sep = query.cursor.indexOf('|');
+      if (sep > 0) {
+        const cursorUpdatedAt = query.cursor.slice(0, sep);
+        const cursorId = query.cursor.slice(sep + 1);
+        filtered = matched.filter(
+          (r) =>
+            r.updatedAt < cursorUpdatedAt || (r.updatedAt === cursorUpdatedAt && r.id < cursorId),
+        );
+      }
+    }
+    const pageRuns = filtered.slice(0, limit);
+    const hasMore = filtered.length > limit;
+    const last = pageRuns.at(-1);
+    return {
+      runs: pageRuns.map(toSummary),
+      nextCursor: hasMore && last ? `${last.updatedAt}|${last.id}` : null,
+      total,
+    };
   }
 
   private sharedScopes(
@@ -350,13 +466,14 @@ export class MissionControlService {
     return scopes;
   }
 
-  private entries(
+  private toEntries(
+    runs: readonly CrewRun[],
     tenantId: string,
     projectPath?: string,
     scopes = this.sharedScopes(tenantId, projectPath),
   ): Entry[] {
     const sharedTenant = isSharedTenant(tenantId);
-    return this.store.listCrewRuns(tenantId).flatMap((run): Entry[] => {
+    return runs.flatMap((run): Entry[] => {
       if (!sharedTenant) {
         const project = resolve(run.workingContext.repoPath);
         return !projectPath || resolve(projectPath) === project ? [{ run, project }] : [];
@@ -369,6 +486,14 @@ export class MissionControlService {
     });
   }
 
+  private entries(
+    tenantId: string,
+    projectPath?: string,
+    scopes = this.sharedScopes(tenantId, projectPath),
+  ): Entry[] {
+    return this.toEntries(this.store.listCrewRuns(tenantId), tenantId, projectPath, scopes);
+  }
+
   private state(run: CrewRun): RunState {
     return run.state === 'paused' &&
       ['provider_quota_hold', 'quota_hibernating'].includes(String(run.summary?.reason))
@@ -378,20 +503,29 @@ export class MissionControlService {
 
   private data({ run, scope, shared }: Entry): RunData {
     const tasks = this.store.listTasks(run.id).filter(({ tenantId }) => tenantId === run.tenantId);
+    const reviewsByTask = new Map<string, Review[]>();
+    for (const review of this.store.listReviewsForRun(run.id)) {
+      if (review.tenantId !== run.tenantId || review.crewRunId !== run.id) continue;
+      let list = reviewsByTask.get(review.taskId);
+      if (!list) {
+        list = [];
+        reviewsByTask.set(review.taskId, list);
+      }
+      list.push(review);
+    }
     const reviews = new Map(
       tasks.map((task) => [
         task.id,
-        this.store
-          .listReviewsForTask(task.id)
-          .filter((review) => review.tenantId === run.tenantId && review.crewRunId === run.id)
-          .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)),
+        (reviewsByTask.get(task.id) ?? []).sort(
+          (a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id),
+        ),
       ]),
     );
     const shipped = new Set(
       tasks
         .filter((task) =>
           shared && scope
-            ? this.shared?.missionControlAccepted(shared, scope, task)
+            ? this.shared?.missionControlAccepted(shared, scope, task, reviews.get(task.id) ?? [])
             : isCurrentAttemptShipped(task, reviews.get(task.id) ?? []),
         )
         .map(({ id }) => id),

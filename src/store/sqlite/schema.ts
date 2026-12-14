@@ -104,6 +104,7 @@ CREATE TABLE IF NOT EXISTS crew_run (
   summary TEXT, territory TEXT NOT NULL DEFAULT '[]', territory_updated INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS ix_crew_run_tenant_updated ON crew_run(tenant_id, updated_at DESC);
 CREATE TABLE IF NOT EXISTS crew_revision (
   tenant_id TEXT NOT NULL, run_id TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (tenant_id, run_id)
@@ -129,6 +130,7 @@ CREATE TABLE IF NOT EXISTS crew_member (
   state TEXT NOT NULL CHECK (state IN ('spawning','active','dead','finished')),
   last_heartbeat_at TEXT, current_activity TEXT, created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS ix_crew_member_run ON crew_member(crew_run_id, state);
 CREATE TABLE IF NOT EXISTS task (
   id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, crew_run_id TEXT NOT NULL,
   description TEXT NOT NULL, depends_on TEXT NOT NULL DEFAULT '[]',
@@ -171,6 +173,8 @@ CREATE TABLE IF NOT EXISTS review (
   decision TEXT NOT NULL CHECK (decision IN ('SHIP','NEEDS_WORK','MAJOR_RETHINK')),
   feedback TEXT NOT NULL, findings_json TEXT, created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS ix_review_task ON review(task_id, attempt, created_at);
+CREATE INDEX IF NOT EXISTS ix_review_run ON review(crew_run_id, task_id);
 CREATE TRIGGER IF NOT EXISTS task_revision_insert AFTER INSERT ON task BEGIN
   INSERT INTO crew_revision (tenant_id, run_id, revision) VALUES (NEW.tenant_id, NEW.crew_run_id, 1)
   ON CONFLICT(tenant_id, run_id) DO UPDATE SET revision = revision + 1;

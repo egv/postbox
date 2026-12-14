@@ -1,14 +1,52 @@
 import type { PluginBbSdk } from '@get-bb/plugin-sdk';
 import { createCrewOrganizer, type NativeAdapter, type ThreadView, type RunSource, type CrewThreadVisibility } from './crew-organizer';
 
-export function createNativeAdapter(sdk: PluginBbSdk, fence?: { signal: AbortSignal; assertCurrent(): void }): NativeAdapter {
+export interface CachedNativeAdapter extends NativeAdapter {
+  withThreadListCache<T>(work: () => Promise<T>): Promise<T>;
+}
+
+export function createNativeAdapter(sdk: PluginBbSdk, fence?: { signal: AbortSignal; assertCurrent(): void }): CachedNativeAdapter {
   async function read<T>(call: (options: { signal?: AbortSignal }) => Promise<T>): Promise<T> {
     fence?.assertCurrent();
     const result = await call(fence ? { signal: fence.signal } : {});
     fence?.assertCurrent();
     return result;
   }
+  type ListedThread = Awaited<ReturnType<PluginBbSdk['threads']['list']>>[number];
+  let threadListCache: Promise<ListedThread[]> | null = null;
+  let cacheDepth = 0;
+
+  async function fetchAllThreads(): Promise<ListedThread[]> {
+    const all: ListedThread[] = [];
+    for (const archived of [false, true]) {
+      for (let offset = 0; ; offset += 100) {
+        const page = await read(options => sdk.threads.list({ archived, includeHidden: true, limit: 100, offset, ...options }));
+        all.push(...page);
+        if (page.length < 100) break;
+        if (offset >= 100000) throw new Error('Thread list too large');
+      }
+    }
+    return all;
+  }
+
+  function listAllThreads(): Promise<ListedThread[]> {
+    if (cacheDepth > 0) {
+      if (!threadListCache) threadListCache = fetchAllThreads();
+      return threadListCache;
+    }
+    return fetchAllThreads();
+  }
+
   return {
+    async withThreadListCache<T>(work: () => Promise<T>): Promise<T> {
+      cacheDepth++;
+      try {
+        return await work();
+      } finally {
+        cacheDepth--;
+        if (cacheDepth === 0) threadListCache = null;
+      }
+    },
     async get(id): Promise<ThreadView> {
       const t = await read(options => sdk.threads.get({ threadId: id, ...options }));
       return { visibility: t.visibility, id: t.id, title: t.title, parentThreadId: t.parentThreadId, archivedAt: t.archivedAt, deletedAt: t.deletedAt, pinnedAt: t.pinnedAt, status: t.status, runtimeStatus: t.runtime.displayStatus, background: t.activeBackgroundAgentCount, queued: t.queuedMessageCount, environmentId: t.environmentId };
@@ -58,15 +96,7 @@ export function createNativeAdapter(sdk: PluginBbSdk, fence?: { signal: AbortSig
       const row = descendants.threads.find(x => x.threadId === id);
       const cascadeRow = cascade.threads.find(x => x.threadId === id);
       if (!row || !cascadeRow) throw new Error('Incomplete cascade');
-      const all = [];
-      for (const archived of [false, true]) {
-        for (let offset = 0; ; offset += 100) {
-          const page = await read(options => sdk.threads.list({ archived, includeHidden: true, limit: 100, offset, ...options }));
-          all.push(...page);
-          if (page.length < 100) break;
-          if (offset >= 100000) throw new Error('Thread list too large');
-        }
-      }
+      const all = await listAllThreads();
       const closure = new Set([id, ...row.descendantIds, ...cascadeRow.cascadeThreadIds]);
       let changed = true;
       while (changed) {
@@ -135,7 +165,7 @@ export function registerCrewThreadOrganizer(deps: {
         const organized = await policy.reconcile();
         if (organized.errors) log(`Crew thread organization failed for ${organized.errors} thread(s)`);
         if (!disposed && automatic && token === epoch) {
-          const cleaned = await policy.cleanup();
+          const cleaned = await native.withThreadListCache(() => policy.cleanup());
           if (cleaned.errors) log(`Crew thread cleanup failed for ${cleaned.errors} thread(s)`);
         }
       }).catch(() => { if (!disposed) log('Crew thread reconciliation failed'); });
@@ -159,8 +189,8 @@ export function registerCrewThreadOrganizer(deps: {
     setAutomatic(value: boolean) { setPreferences({ automatic: value, desiredVisibility: visibility }); },
     setDesiredVisibility(value: CrewThreadVisibility | undefined) { setPreferences({ automatic, desiredVisibility: value }); },
     reconcile: () => serial(() => policy.reconcile()),
-    previewCleanup: () => serial(() => policy.previewCleanup()),
-    cleanup: () => serial(() => policy.cleanup()),
+    previewCleanup: () => serial(() => native.withThreadListCache(() => policy.previewCleanup())),
+    cleanup: () => serial(() => native.withThreadListCache(() => policy.cleanup())),
     dispose(): Promise<void> {
       if (drain) return drain;
       disposed = true;

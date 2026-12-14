@@ -270,3 +270,45 @@ export const MissionControlBoardToolSchema = Type.Object(
   },
   { additionalProperties: false },
 );
+
+export const CrewHistoryQuerySchema = Type.Object(
+  {
+    projectPath,
+    recentHours: Type.Optional(Type.Integer({ minimum: 1, maximum: 720 })),
+    limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200 })),
+    cursor: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+  },
+  { additionalProperties: false },
+);
+export type CrewHistoryQuery = Static<typeof CrewHistoryQuerySchema>;
+
+export const HistoryRunSummarySchema = Type.Object({
+  id: Type.String(),
+  title: Type.String(),
+  state: Type.Union([
+    Type.Literal('planning'),
+    Type.Literal('executing'),
+    Type.Literal('reviewing'),
+    Type.Literal('paused'),
+    Type.Literal('done'),
+    Type.Literal('stopped'),
+    Type.Literal('failed'),
+  ]),
+  createdAt: Type.String(),
+  updatedAt: Type.String(),
+  counts: Type.Object({
+    tasks: count,
+    shipped: count,
+    needsHuman: count,
+    failed: count,
+    blocked: count,
+  }),
+});
+export type HistoryRunSummary = Static<typeof HistoryRunSummarySchema>;
+
+export const CrewHistoryResponseSchema = Type.Object({
+  runs: Type.Array(HistoryRunSummarySchema),
+  nextCursor: nullable(Type.String()),
+  total: count,
+});
+export type CrewHistoryResponse = Static<typeof CrewHistoryResponseSchema>;

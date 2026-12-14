@@ -3151,6 +3151,7 @@ export class CrewService {
         });
       if (!task) return null;
       this.input.changed(run);
+      this.notifyTelemetryInvalidated(run.tenantId);
       const context = this.changeRequests(run.id)
         .filter((request) => {
           const decision = request.result.decision as { affectedTaskIds?: string[] } | undefined;
@@ -3567,6 +3568,7 @@ export class CrewService {
       this.input.outputCommitted(current, caller, inputRecord, proof);
       this.input.changed(current);
       this.maybeCompleteRun(current);
+      this.notifyTelemetryInvalidated(current.tenantId);
       return current;
     });
     this.touch(caller);
@@ -3733,6 +3735,7 @@ export class CrewService {
       await this.healRoster(current).catch(() => {});
       this.wakeRole(current, 'worker', 'A task is ready to claim. Call crew_claim_task.');
     }
+    this.notifyTelemetryInvalidated(caller.tenantId);
     return this.store.getTask(caller.tenantId, taskId) ?? updated;
   }
 
@@ -4903,26 +4906,30 @@ export class CrewService {
     return this.store.listCrewActivity(run.id);
   }
 
-  /** Read-only: list the tenant's crew runs as summaries (feature 002). */
+  /** Read-only: list the tenant's crew runs as summaries (feature 002, optimized in 053). */
   listRuns(
     caller: Caller,
   ): Array<CrewRunSummary & { inputSupervision: ReturnType<InputDiagnosis['projection']> }> {
     assertLegacyAccess(this.store, caller.tenantId, caller.actorId);
+    const countsByRun = this.store.getTaskCountsByRun(caller.tenantId);
     return this.store.listCrewRuns(caller.tenantId).map((run) => {
-      const tasks = this.store.listTasks(run.id);
+      const counts = countsByRun.get(run.id) ?? {
+        tasks: 0,
+        shipped: 0,
+        needsHuman: 0,
+        failed: 0,
+        blocked: 0,
+      };
+      const terminal = run.state === 'done' || run.state === 'stopped' || run.state === 'failed';
       return {
         id: run.id,
         title: deriveRunTitle(run.brief, run.id),
         state: run.state,
         createdAt: run.createdAt,
-        inputSupervision: this.inputDiagnosis.projection(run),
-        counts: {
-          tasks: tasks.length,
-          shipped: tasks.filter((t) => this.isShipped(t)).length,
-          needsHuman: tasks.filter((t) => t.state === 'needs_human').length,
-          failed: tasks.filter((t) => t.state === 'failed').length,
-          blocked: tasks.filter((t) => t.state === 'blocked').length,
-        },
+        inputSupervision: terminal
+          ? this.inputDiagnosis.terminalProjection(run, counts)
+          : this.inputDiagnosis.projection(run),
+        counts,
       };
     });
   }
@@ -5156,6 +5163,20 @@ export class CrewService {
     return `\n\n${sections.join('\n\n')}`;
   }
 
+  private readonly telemetryInvalidationListeners: Array<(tenantId: string) => void> = [];
+
+  onTelemetryInvalidated(listener: (tenantId: string) => void): void {
+    this.telemetryInvalidationListeners.push(listener);
+  }
+
+  private notifyTelemetryInvalidated(tenantId: string): void {
+    this.store.afterCommit(() => {
+      for (const listener of this.telemetryInvalidationListeners) {
+        listener(tenantId);
+      }
+    });
+  }
+
   private transitionRun(
     run: CrewRun,
     state: CrewRun['state'],
@@ -5168,6 +5189,7 @@ export class CrewService {
       updatedAt: this.clock.now().toISOString(),
     });
     this.input.changed(run);
+    this.notifyTelemetryInvalidated(run.tenantId);
   }
 
   private recomputeReady(runId: string, now: string, exceptRequestId?: string): void {

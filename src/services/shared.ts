@@ -24,7 +24,7 @@ import { GitGuardError } from '../adapters/git-guards';
 import { normalizeSharedRole } from '../domain/shared';
 import type * as Coordination from '../domain/shared';
 import type { PipelineStage, TaskDecisionRecord } from '../domain/wave1-types';
-import type { Task } from '../domain/types';
+import type { Review, Task } from '../domain/types';
 import type { BusService } from './bus';
 import { Value } from '@sinclair/typebox/value';
 import type { WakeupRegistry } from './wakeup';
@@ -133,6 +133,18 @@ export class SharedService {
     });
   }
 
+  private readonly telemetryInvalidationListeners = new Set<(tenantId: string) => void>();
+
+  onTelemetryInvalidated(listener: (tenantId: string) => void): void {
+    this.telemetryInvalidationListeners.add(listener);
+  }
+
+  private notifyTelemetryInvalidated(): void {
+    this.store.afterCommit(() => {
+      for (const listener of this.telemetryInvalidationListeners) listener(this.tenantId);
+    });
+  }
+
   missionControlAccess(bearer: string | undefined): {
     tenantId: string;
     scopes: ReadonlySet<string>;
@@ -161,8 +173,9 @@ export class SharedService {
     metadata: Coordination.SharedRunRecord,
     scope: SharedScopeRecord,
     task: Task,
+    reviews?: readonly Review[],
   ): boolean {
-    return this.accepted(metadata, scope, task);
+    return this.accepted(metadata, scope, task, reviews);
   }
 
   private missionControlDashboard(
@@ -2297,6 +2310,7 @@ export class SharedService {
     metadata: Coordination.SharedRunRecord,
     scope: SharedScopeRecord,
     task: Task,
+    reviews?: readonly Review[],
   ): boolean {
     if (task.state !== 'completed') return false;
     const outcome = this.outcomeFor(metadata, task);
@@ -2309,7 +2323,7 @@ export class SharedService {
     const coordination = metadata.coordination!;
     const producer = coordination.assignments.find((a) => a.assignmentId === outcome.assignmentId);
     if (!producer || producer.kind !== 'work' || producer.state !== 'completed') return false;
-    return this.store.listReviewsForTask(task.id).some(
+    return (reviews ?? this.store.listReviewsForTask(task.id)).some(
       (review) =>
         review.attempt === task.attempt &&
         review.decision === 'SHIP' &&
@@ -3783,6 +3797,7 @@ export class SharedService {
     const now = this.clock.now().toISOString();
     const { metadata, coordination, run } = context;
     this.store.updateCrewRun({ ...run, state: 'done', updatedAt: now });
+    this.notifyTelemetryInvalidated();
     if (metadata.deliveryPr) metadata.stage = 'delivered';
     else delete metadata.stage;
     metadata.planningState = 'complete';
@@ -4181,6 +4196,7 @@ export class SharedService {
         });
       }
       this.store.putSharedRun(context.metadata);
+      this.notifyTelemetryInvalidated();
       this.notify(context.scope.scopeId);
       return this.taskView(
         context.metadata,
@@ -4224,6 +4240,7 @@ export class SharedService {
         ...(input.findings?.length ? { findings: input.findings } : {}),
         createdAt: now,
       });
+      this.notifyTelemetryInvalidated();
       context.coordination.reviewBindings.push({
         reviewId,
         assignmentId: context.assignment.assignmentId,

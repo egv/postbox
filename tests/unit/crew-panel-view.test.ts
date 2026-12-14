@@ -197,16 +197,30 @@ it('renders decision evidence and awaiting-review status from the real engine pr
       .onClick as () => void
   )();
   await settle();
-  expect(all(nodes).some((node) => node.text.includes('Needs decision'))).toBe(true);
-  expect(all(nodes).some((node) => node.text.includes('Budget decision'))).toBe(true);
-  expect(all(nodes).some((node) => node.text.includes('estimate evidence'))).toBe(true);
-  expect(all(nodes).some((node) => node.props['aria-label'] === 'Crew members')).toBe(true);
-  expect(all(nodes).some((node) => node.props['aria-label'] === 'Current coordination waits')).toBe(
-    true,
-  );
+  const clickTab = async (label: string) => {
+    (
+      all(nodes).find((node) => node.type === 'button' && node.text.includes(label))!.props
+        .onClick as () => void
+    )();
+    await settle();
+  };
+  // Kanban & Step X-Ray (default)
   const taskPipeline = all(nodes).find((node) => node.props['aria-label'] === 'Task pipeline')!;
   expect(taskPipeline.text).toContain('Code Review');
   expect(taskPipeline.text).toContain('Review task');
+
+  // Live Contributor Pool
+  await clickTab('Live Contributor Pool');
+  expect(all(nodes).some((node) => node.props['aria-label'] === 'Crew members')).toBe(true);
+
+  // Decisions & Activity
+  await clickTab('Decisions & Activity');
+  expect(all(nodes).some((node) => node.text.includes('Needs decision'))).toBe(true);
+  expect(all(nodes).some((node) => node.text.includes('Budget decision'))).toBe(true);
+  expect(all(nodes).some((node) => node.text.includes('estimate evidence'))).toBe(true);
+  expect(all(nodes).some((node) => node.props['aria-label'] === 'Current coordination waits')).toBe(
+    true,
+  );
   expect(all(nodes).find((node) => node.props['aria-label'] === 'Crew activity')!.text).toContain(
     'Milestones',
   );

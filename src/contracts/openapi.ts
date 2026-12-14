@@ -11,6 +11,8 @@ import { ActorSchema, ErrorSchema, RegisterActorSchema } from './common';
 import { HeartbeatSchema } from './coordination';
 import { classCEscalationProperties } from './crew-input-schemas';
 import {
+  CrewHistoryQuerySchema,
+  CrewHistoryResponseSchema,
   CrewStatsQuerySchema,
   CrewStatsResponseSchema,
   MissionControlQuerySchema,
@@ -222,6 +224,29 @@ export function buildOpenApiDocument(): Record<string, unknown> {
             name: 'recentHours',
             in: 'query',
             schema: MissionControlQuerySchema.properties.recentHours,
+          },
+        ],
+      ),
+      '/crew/history': missionRead(
+        'postbox_crew_history',
+        'Paginated historical crew runs',
+        'CrewHistoryResponse',
+        [
+          missionProjectPath,
+          {
+            name: 'recentHours',
+            in: 'query',
+            schema: CrewHistoryQuerySchema.properties.recentHours,
+          },
+          {
+            name: 'limit',
+            in: 'query',
+            schema: CrewHistoryQuerySchema.properties.limit,
+          },
+          {
+            name: 'cursor',
+            in: 'query',
+            schema: CrewHistoryQuerySchema.properties.cursor,
           },
         ],
       ),
@@ -629,6 +654,7 @@ export function buildOpenApiDocument(): Record<string, unknown> {
         RetryTask: RetryTaskSchema,
         Heartbeat: HeartbeatSchema,
         MissionControlSnapshot: MissionControlSnapshotSchema,
+        CrewHistoryResponse: CrewHistoryResponseSchema,
         CrewStatsResponse: CrewStatsResponseSchema,
         RunBoardProjection: RunBoardProjectionSchema,
         TerritoryUpdate: TerritoryUpdateSchema,
