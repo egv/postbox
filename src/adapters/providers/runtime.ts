@@ -3,10 +3,13 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { constants } from 'node:fs';
 import { access, lstat, realpath, stat } from 'node:fs/promises';
 import { delimiter, extname, isAbsolute, join } from 'node:path';
+import { accumulateTokenUsage, StepRingBuffer } from '../../domain/step-telemetry';
+import type { NativeStepInput, TokenUsageSample } from '../../domain/step-telemetry';
 import type {
   ProviderDriverId,
   QuotaWindowState,
   SlotProgressPhase,
+  TurnTokenUsage,
 } from '../../domain/wave1-types';
 import { classifyProviderQuota } from './quota';
 import type {
@@ -253,22 +256,63 @@ export function toolProgress(name: string, command?: unknown): Progress | undefi
     return ['reading', 'Reading files'];
 }
 
-export function trackProgress(turn: ProviderTurnRequest, interval = 15_000) {
+export function readTokenUsage(value: unknown, cost?: unknown): TokenUsageSample | undefined {
+  const usage = record(value);
+  if (!usage && cost === undefined) return;
+  return {
+    inputTokens: usage?.input_tokens ?? usage?.inputTokens,
+    cachedInputTokens: usage?.cached_input_tokens ?? usage?.cachedInputTokens,
+    outputTokens: usage?.output_tokens ?? usage?.outputTokens,
+    totalTokens: usage?.total_tokens ?? usage?.totalTokens,
+    estimatedCostUsd: cost ?? usage?.total_cost_usd ?? usage?.estimatedCostUsd,
+  };
+}
+
+export function trackProgress(
+  turn: ProviderTurnRequest,
+  provider: ProviderDriverId,
+  interval = 15_000,
+) {
   const initial: Progress = isReview(turn)
     ? ['reviewing', 'Starting review']
     : ['reading', 'Starting turn'];
   let [phase, summary] = initial;
   let lastProgress = Date.now();
+  const steps = new StepRingBuffer();
+  const messageUsage = new Map<string, TurnTokenUsage>();
+  let tokenUsage: TurnTokenUsage | undefined;
+
+  function updateUsage({ sample, mode, messageId }: UsageUpdate) {
+    if (messageId) {
+      // Claude can repeat a message's running usage alongside separate content blocks.
+      const previous = messageUsage.get(messageId);
+      const current = accumulateTokenUsage(previous, provider, sample, 'cumulative');
+      if (!current) return;
+      messageUsage.set(messageId, current);
+      sample = {
+        inputTokens: current.inputTokens - (previous?.inputTokens ?? 0),
+        cachedInputTokens: current.cachedInputTokens - (previous?.cachedInputTokens ?? 0),
+        outputTokens: current.outputTokens - (previous?.outputTokens ?? 0),
+        totalTokens: current.totalTokens - (previous?.totalTokens ?? 0),
+      };
+    }
+    tokenUsage = accumulateTokenUsage(tokenUsage, provider, sample, mode);
+  }
+
   const send = () => {
+    if (!turn.onPulse) return;
     const silentSeconds = Math.max(0, Math.floor((Date.now() - lastProgress) / 1000));
     const isSilent = silentSeconds >= 300;
-    turn.onPulse?.({
+    const snapshot = steps.snapshot();
+    turn.onPulse({
       phase,
       summary,
       lastProgressAt: new Date(lastProgress).toISOString(),
       silentSeconds,
       isSilent,
       waitReason: isSilent ? 'silent_member' : 'none',
+      ...(snapshot.stepCount ? snapshot : {}),
+      ...(tokenUsage ? { tokenUsage: { ...tokenUsage } } : {}),
     });
   };
   send();
@@ -284,11 +328,42 @@ export function trackProgress(turn: ProviderTurnRequest, interval = 15_000) {
     }, interval);
   timer?.unref();
   return {
-    report(progress?: Progress) {
+    report(event: StreamEvent) {
       if (callbackError !== undefined) throw callbackError;
-      if (progress) [phase, summary] = progress;
-      lastProgress = Date.now();
+      const now = Date.now();
+      let next = event.progress === true ? undefined : event.progress;
+      let changed = Boolean(event.progress);
+      for (const step of event.steps ?? []) {
+        const at = step.at ?? now;
+        if (step.action === 'complete' && steps.complete(at, step.id)) {
+          changed = true;
+          continue;
+        }
+        if (!step.input) continue;
+        const classified = steps.start(step.input, at, step.id);
+        if (step.action === 'complete') steps.complete(at, step.id);
+        const { toolName, command } = step.input;
+        if (typeof toolName === 'string') next ??= toolProgress(toolName, command);
+        if (classified.phase) next ??= [classified.phase, classified.label];
+        changed = true;
+      }
+      if (event.usage) {
+        const previous = tokenUsage;
+        updateUsage(event.usage);
+        changed ||= tokenUsage !== previous;
+      }
+      if (event.terminal) {
+        const { activeSubagents, recentSteps } = steps.snapshot();
+        changed ||= activeSubagents > 0 || recentSteps.some((step) => step.durationMs === null);
+        steps.finish(now);
+      }
+      if (!changed) return;
+      if (next) [phase, summary] = next;
+      lastProgress = now;
       send();
+    },
+    get tokenUsage() {
+      return tokenUsage;
     },
     close() {
       if (timer) clearInterval(timer);
@@ -320,8 +395,20 @@ export function validatedOutcome(
   return outcome;
 }
 
+export type NativeStepUpdate = { id?: string; at?: number } & (
+  { action: 'start'; input: NativeStepInput } | { action: 'complete'; input?: NativeStepInput }
+);
+
+interface UsageUpdate {
+  sample: TokenUsageSample;
+  mode?: 'delta' | 'cumulative';
+  messageId?: string;
+}
+
 export interface StreamEvent {
   progress?: Progress | true;
+  steps?: NativeStepUpdate[];
+  usage?: UsageUpdate;
   sessionId?: unknown;
   output?: unknown;
   terminal?: 'success' | 'failure';
@@ -332,7 +419,7 @@ interface StreamProtocol {
   id: ProviderDriverId;
   command: string;
   args: (turn: ProviderTurnRequest, resume: string | null, cwd: string) => string[];
-  read: (event: Record<string, unknown>) => StreamEvent | undefined;
+  read: () => (event: Record<string, unknown>) => StreamEvent | undefined;
 }
 
 export class StreamingDriver implements ProviderDriver {
@@ -364,7 +451,8 @@ export class StreamingDriver implements ProviderDriver {
     const resume = workerResumeId(turn);
     const [binary, cwd] = await Promise.all([this.detect(), checkedCwd(turn.cwd)]);
     if (!binary) throw new Error(`${this.id} executable unavailable`);
-    const progress = trackProgress(turn, this.options.pulseIntervalMs);
+    const progress = trackProgress(turn, this.id, this.options.pulseIntervalMs);
+    const read = this.protocol.read();
     let outcome: unknown;
     let terminal: StreamEvent['terminal'];
     let session = resume;
@@ -383,10 +471,10 @@ export class StreamingDriver implements ProviderDriver {
           recordProcess: turn.recordProcess,
           onLine: (line) => {
             const raw = record(parseJson(line));
-            const event = raw && this.protocol.read(raw);
+            const event = raw && read(raw);
             if (!event) return;
-            if (event.progress)
-              progress.report(event.progress === true ? undefined : event.progress);
+            if (event.progress || event.steps?.length || event.usage || event.terminal)
+              progress.report(event);
             session = sessionId(event.sessionId) ?? session;
             if (event.output !== undefined) outcome = event.output;
             terminal = event.terminal ?? terminal;
@@ -408,10 +496,19 @@ export class StreamingDriver implements ProviderDriver {
           kind: 'completed',
           sessionId: session,
           outcome: validatedOutcome(this.id, turn.role, outcome),
+          ...(progress.tokenUsage ? { tokenUsage: progress.tokenUsage } : {}),
         };
       }
       const quota = this.classifyQuotaError([...diagnostics, exit.stderr]);
-      if (quota?.state === 'paused_limit') return { kind: 'quota', quota, sessionId: session };
+      if (quota?.state === 'paused_limit') {
+        progress.report({ terminal: 'failure' });
+        return {
+          kind: 'quota',
+          quota,
+          sessionId: session,
+          ...(progress.tokenUsage ? { tokenUsage: progress.tokenUsage } : {}),
+        };
+      }
       throw new Error(`${this.id} turn failed (exit ${exit.code ?? 'signal'})`);
     } finally {
       progress.close();

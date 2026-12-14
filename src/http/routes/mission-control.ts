@@ -1,11 +1,14 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import {
+  CrewHistoryQuerySchema,
+  CrewHistoryResponseSchema,
   CrewStatsQuerySchema,
   CrewStatsResponseSchema,
   MissionControlBoardParams,
   MissionControlQuerySchema,
   MissionControlSnapshotSchema,
   RunBoardProjectionSchema,
+  type CrewHistoryQuery,
   type CrewStatsQuery,
   type MissionControlQuery,
 } from '../../contracts/mission-control';
@@ -41,6 +44,21 @@ export function registerMissionControlRoutes(
       return reply
         .header('cache-control', 'no-store')
         .send(services.missionControl.getNow(tenantId, request.query, scopes));
+    },
+  );
+  app.get<{ Querystring: CrewHistoryQuery }>(
+    `${prefix}/crew/history`,
+    {
+      schema: {
+        querystring: CrewHistoryQuerySchema,
+        response: { 200: CrewHistoryResponseSchema },
+      },
+    },
+    (request, reply) => {
+      const { tenantId, scopes } = audience(request);
+      return reply
+        .header('cache-control', 'no-store')
+        .send(services.missionControl.listHistoryRuns(tenantId, request.query, scopes));
     },
   );
   app.get<{ Params: { id: string } }>(

@@ -66,6 +66,20 @@ export type StoredSlotQuota = QuotaWindowState & {
  * implementation (durable) and an in-memory implementation (tests). The
  * interface grows per user story; this slice covers Foundational + messaging.
  */
+export interface RunTaskCounts {
+  tasks: number;
+  shipped: number;
+  needsHuman: number;
+  failed: number;
+  blocked: number;
+}
+
+export interface HistoryCrewRunsPage {
+  runs: CrewRun[];
+  nextCursor: string | null;
+  total: number;
+}
+
 export interface Store {
   getConsultation(tenantId: string, actorId: string, id: string): ConsultationRecord | undefined;
   getOrdinary(id: string): OrdinaryRecord | undefined;
@@ -204,6 +218,16 @@ export interface Store {
   updateCrewRun(run: CrewRun): void;
   /** List a tenant's crew runs, newest-first (feature 002 read). */
   listCrewRuns(tenantId: string): CrewRun[];
+  /** List non-terminal, recent terminal, or unacknowledged failed runs (feature 053). */
+  listActiveAndRecentCrewRuns(tenantId: string, cutoffIso: string): CrewRun[];
+  /** Paginated historical terminal runs (feature 053). */
+  listHistoryCrewRuns(
+    tenantId: string,
+    cutoffIso: string,
+    options: { limit: number; cursor?: string },
+  ): HistoryCrewRunsPage;
+  /** Count of historical terminal runs (feature 053). */
+  countHistoryCrewRuns(tenantId: string, cutoffIso: string): number;
   newestCrewRunId(tenantId: string): string | undefined;
   listCrewRunsAfter(tenantId: string, after: string, through: string, limit: number): CrewRun[];
   /** Internal maintenance only; never expose cross-tenant results to a caller. */
@@ -283,6 +307,8 @@ export interface Store {
   getTaskFailureProof(tenantId: string, id: string): string | null;
   setTaskFailureProof(tenantId: string, id: string, eventId: string): void;
   listTasks(crewRunId: string): Task[];
+  /** Aggregate per-run task counts for a tenant, preserving current-attempt SHIP semantics (feature 053). */
+  getTaskCountsByRun(tenantId: string): Map<string, RunTaskCounts>;
   updateTask(task: Task): void;
   /**
    * Atomically claim the lowest-id ready task whose role matches the worker's
@@ -324,6 +350,7 @@ export interface Store {
   // Reviews
   insertReview(review: Review): void;
   listReviewsForTask(taskId: string): Review[];
+  listReviewsForRun(crewRunId: string): Review[];
 
   // Crew activity timeline (append-only, feature 004)
   insertCrewActivity(event: CrewActivityEvent): void;

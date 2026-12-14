@@ -1,15 +1,16 @@
-# .postbox/crew.yaml — Postbox Wave 1+ Crew Configuration
+# .postbox/crew.yaml — Postbox Feature 053 Crew Configuration
 maxParallelWorkers: 2
 
 roles:
   planner:
-    provider: acp-antigravity
-    model: gemini-4-carbon
+    provider: pi
+    model: google-ai-ultra/gemini-4-neon
+    reasoningLevel: medium
   worker:
-    provider: codex
-    model: gpt-6.2-sol
-    reasoningLevel: xhigh
+    provider: pi
+    model: zai/glm-5.4
+    reasoningLevel: high
   reviewer:
-    provider: codex
-    model: gpt-6.2-astra
-    reasoningLevel: xhigh
+    provider: pi
+    model: openai/gpt-6.3-astra
+    reasoningLevel: high

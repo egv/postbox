@@ -53,12 +53,15 @@ import type {
   TaskAttemptGitRecord,
   TaskDecisionRecord,
 } from '../domain/wave1-types';
+import { isCurrentAttemptShipped } from '../domain/taskgraph';
 import {
   assertCrewMutationAllowed,
   assertSynchronousCrewCallback,
   runSynchronousCrewCallback,
   canonicalCrewPayload,
+  type HistoryCrewRunsPage,
   type InboxEntry,
+  type RunTaskCounts,
   type Store,
   type StoredRunGitState,
   type StoredSlotQuota,
@@ -727,6 +730,75 @@ export class MemoryStore implements Store {
       .map((r) => structuredClone(r));
   }
 
+  private isActiveOrRecentCrewRun(run: CrewRun, cutoffIso: string): boolean {
+    if (run.state !== 'done' && run.state !== 'stopped' && run.state !== 'failed') return true;
+    if (run.updatedAt >= cutoffIso) return true;
+    if (run.state === 'failed') {
+      return run.summary?.acknowledged !== true && typeof run.summary?.acknowledgedAt !== 'string';
+    }
+    return false;
+  }
+
+  private isHistoryCrewRun(run: CrewRun, cutoffIso: string): boolean {
+    if (run.state === 'done' || run.state === 'stopped') return run.updatedAt < cutoffIso;
+    if (run.state === 'failed') {
+      return run.summary?.acknowledged === true || typeof run.summary?.acknowledgedAt === 'string';
+    }
+    return false;
+  }
+
+  private compareRunsByUpdatedDesc(a: CrewRun, b: CrewRun): number {
+    if (a.updatedAt !== b.updatedAt) return a.updatedAt < b.updatedAt ? 1 : -1;
+    return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
+  }
+
+  listActiveAndRecentCrewRuns(tenantId: string, cutoffIso: string): CrewRun[] {
+    return [...this.crewRuns.values()]
+      .filter((r) => r.tenantId === tenantId && this.isActiveOrRecentCrewRun(r, cutoffIso))
+      .sort((a, b) => this.compareRunsByUpdatedDesc(a, b))
+      .map((r) => structuredClone(r));
+  }
+
+  countHistoryCrewRuns(tenantId: string, cutoffIso: string): number {
+    let count = 0;
+    for (const run of this.crewRuns.values()) {
+      if (run.tenantId === tenantId && this.isHistoryCrewRun(run, cutoffIso)) count++;
+    }
+    return count;
+  }
+
+  listHistoryCrewRuns(
+    tenantId: string,
+    cutoffIso: string,
+    options: { limit: number; cursor?: string },
+  ): HistoryCrewRunsPage {
+    const limit = Math.max(1, Math.floor(options.limit));
+    const all = [...this.crewRuns.values()]
+      .filter((r) => r.tenantId === tenantId && this.isHistoryCrewRun(r, cutoffIso))
+      .sort((a, b) => this.compareRunsByUpdatedDesc(a, b));
+    const total = all.length;
+    let filtered = all;
+    if (options.cursor) {
+      const sep = options.cursor.indexOf('|');
+      if (sep > 0) {
+        const cursorUpdatedAt = options.cursor.slice(0, sep);
+        const cursorId = options.cursor.slice(sep + 1);
+        filtered = all.filter(
+          (r) =>
+            r.updatedAt < cursorUpdatedAt || (r.updatedAt === cursorUpdatedAt && r.id < cursorId),
+        );
+      }
+    }
+    const page = filtered.slice(0, limit).map((r) => structuredClone(r));
+    const hasMore = filtered.length > limit;
+    const last = page.at(-1);
+    return {
+      runs: page,
+      nextCursor: hasMore && last ? `${last.updatedAt}|${last.id}` : null,
+      total,
+    };
+  }
+
   newestCrewRunId(tenantId: string): string | undefined {
     let newest: string | undefined;
     for (const run of this.crewRuns.values()) {
@@ -1050,6 +1122,33 @@ export class MemoryStore implements Store {
       .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
       .map((t) => structuredClone(t));
   }
+  getTaskCountsByRun(tenantId: string): Map<string, RunTaskCounts> {
+    const reviewsByTask = new Map<string, Review[]>();
+    for (const review of this.reviews.values()) {
+      if (review.tenantId !== tenantId) continue;
+      let list = reviewsByTask.get(review.taskId);
+      if (!list) {
+        list = [];
+        reviewsByTask.set(review.taskId, list);
+      }
+      list.push(review);
+    }
+    const counts = new Map<string, RunTaskCounts>();
+    for (const task of this.tasks.values()) {
+      if (task.tenantId !== tenantId) continue;
+      let entry = counts.get(task.crewRunId);
+      if (!entry) {
+        entry = { tasks: 0, shipped: 0, needsHuman: 0, failed: 0, blocked: 0 };
+        counts.set(task.crewRunId, entry);
+      }
+      entry.tasks++;
+      if (isCurrentAttemptShipped(task, reviewsByTask.get(task.id) ?? [])) entry.shipped++;
+      if (task.state === 'needs_human') entry.needsHuman++;
+      if (task.state === 'failed') entry.failed++;
+      if (task.state === 'blocked') entry.blocked++;
+    }
+    return counts;
+  }
   getTaskFailureProof(tenantId: string, id: string): string | null {
     if (this.tasks.get(id)?.tenantId !== tenantId) return null;
     return this.taskFailureProofs.get(id) ?? null;
@@ -1118,6 +1217,33 @@ export class MemoryStore implements Store {
   listReviewsForTask(taskId: string): Review[] {
     return [...this.reviews.values()]
       .filter((r) => r.taskId === taskId)
+      .sort((a, b) =>
+        a.createdAt !== b.createdAt
+          ? a.createdAt < b.createdAt
+            ? -1
+            : 1
+          : a.id < b.id
+            ? -1
+            : a.id > b.id
+              ? 1
+              : 0,
+      )
+      .map((r) => structuredClone(r));
+  }
+  listReviewsForRun(crewRunId: string): Review[] {
+    return [...this.reviews.values()]
+      .filter((r) => r.crewRunId === crewRunId)
+      .sort((a, b) =>
+        a.createdAt !== b.createdAt
+          ? a.createdAt < b.createdAt
+            ? -1
+            : 1
+          : a.id < b.id
+            ? -1
+            : a.id > b.id
+              ? 1
+              : 0,
+      )
       .map((r) => structuredClone(r));
   }
 

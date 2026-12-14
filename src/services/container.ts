@@ -120,12 +120,15 @@ export function buildServices(
         config.missionControlUrl,
       )
     : undefined;
+  const missionControl = new MissionControlService(store, clock, config, presence, shared);
+  crew.onTelemetryInvalidated((tenantId) => missionControl.invalidateStageTelemetry(tenantId));
+  shared?.onTelemetryInvalidated((tenantId) => missionControl.invalidateStageTelemetry(tenantId));
   return {
     consultations: new ConsultationsService(store, clock, projectConfig, ordinaryRuntime),
     generatedStorage: new GeneratedStorageService(store, clock, config, storageOptions),
     config,
     ...(shared ? { shared } : {}),
-    missionControl: new MissionControlService(store, clock, config, presence, shared),
+    missionControl,
     store,
     clock,
     wakeup,

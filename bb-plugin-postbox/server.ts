@@ -1,6 +1,6 @@
 import { createOrdinaryConsultationRuntime } from './ordinary-consultation-runtime';
 import { httpStatusForCode, validateConsultationConfig, preservingConfigOperation } from './vendor/plugin-contracts.mjs';
-import type { CrewBoardResponse, CrewStatsResponse, MissionControlResponse } from '../src/contracts/mission-control';
+import type { CrewBoardResponse, CrewHistoryResponse, CrewStatsResponse, MissionControlResponse } from '../src/contracts/mission-control';
 import type { Task } from '../src/domain/types';
 import type { UiScopedApprovalInput } from '../src/services/crew';
 import { listProjectSpecsFromRepo } from './lib/project-specs';
@@ -410,6 +410,14 @@ export const rpcContract = defineRpcContract({
   getMissionControlNow: {
     input: missionControlProject.extend({ recentHours: z.number().int().min(1).max(720).optional() }), output: z.unknown(),
   },
+  listHistoryRuns: {
+    input: missionControlProject.extend({
+      recentHours: z.number().int().min(1).max(720).optional(),
+      limit: z.number().int().min(1).max(200).optional(),
+      cursor: z.string().min(1).max(256).optional(),
+    }),
+    output: z.unknown(),
+  },
   getCrewStats: { input: missionControlProject, output: z.unknown() },
   getRunBoard: { input: runIdInput, output: z.unknown() },
   reopenReviewFromUi: { input: approvalInput.extend({ parkedAttempt: z.number().int().nonnegative() }), output: z.unknown() },
@@ -630,10 +638,15 @@ export default async function plugin(bb: BbPluginApi) {
       ? startUncertain() : response;
   }
 
-  function missionQuery(path: string, query: { projectPath?: string; recentHours?: number }) {
+  function missionQuery(
+    path: string,
+    query: { projectPath?: string; recentHours?: number; limit?: number; cursor?: string },
+  ) {
     const params = new URLSearchParams();
     if (query.projectPath) params.set('projectPath', query.projectPath);
     if (query.recentHours !== undefined) params.set('recentHours', String(query.recentHours));
+    if (query.limit !== undefined) params.set('limit', String(query.limit));
+    if (query.cursor) params.set('cursor', query.cursor);
     return params.size ? `${path}?${params}` : path;
   }
 
@@ -709,7 +722,10 @@ export default async function plugin(bb: BbPluginApi) {
       const conn = getConnection(ctx?.experimental_signal);
       if (!conn) return notReady();
       return organizerRead(conn, async () => {
-        const preview = await createCrewOrganizer(history(conn), createNativeAdapter(bb.sdk, conn)).previewCleanup();
+        const native = createNativeAdapter(bb.sdk, conn);
+        const preview = await native.withThreadListCache(() =>
+          createCrewOrganizer(history(conn), native).previewCleanup(),
+        );
         conn.assertCurrent();
         return preview;
       }, 'Unable to preview finished crew threads');
@@ -717,6 +733,7 @@ export default async function plugin(bb: BbPluginApi) {
     cleanupFinishedCrewThreads: (): EngineResult<OrganizationResult> => ({ ok: false, error: { code: 'engineError', message: 'Crew cleanup is owned by the Postbox organizer companion.' } }),
     listRuns: (_input, ctx) => engineFetch<RunSummary[]>("/crew/runs", { signal: ctx?.experimental_signal }),
     getMissionControlNow: (query, ctx) => engineFetch<MissionControlResponse>(missionQuery('/crew/now', query), { signal: ctx.experimental_signal }),
+    listHistoryRuns: (query, ctx) => engineFetch<CrewHistoryResponse>(missionQuery('/crew/history', query), { signal: ctx.experimental_signal }),
     getCrewStats: (query, ctx) => engineFetch<CrewStatsResponse>(missionQuery('/crew/stats', query), { signal: ctx.experimental_signal }),
     getRunBoard: ({ runId }, ctx) => engineFetch<CrewBoardResponse>(`/crew/runs/${encodeURIComponent(runId)}/board`, { signal: ctx.experimental_signal }),
     reopenReviewFromUi: uiApproval,

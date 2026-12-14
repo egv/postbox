@@ -7,6 +7,7 @@ import {
   checkedCwd,
   findExecutable,
   parseJson,
+  readTokenUsage,
   record,
   runProviderProcess,
   sessionId,
@@ -15,6 +16,7 @@ import {
   validatedOutcome,
   workerResumeId,
 } from './runtime';
+import type { NativeStepUpdate, StreamEvent } from './runtime';
 import type {
   ProviderDriver,
   ProviderDriverOptions,
@@ -31,6 +33,81 @@ interface BbDriverOptions extends ProviderDriverOptions {
 interface BbSession {
   cwd: string;
   sequence: number;
+}
+
+const acpToolNames = new Map([
+  ['read', 'Read'],
+  ['edit', 'Edit'],
+  ['delete', 'Edit'],
+  ['move', 'Edit'],
+  ['search', 'Search'],
+  ['execute', 'Bash'],
+  ['fetch', 'WebSearch'],
+]);
+
+function bbLogProgress(
+  event: Record<string, unknown>,
+  data: Record<string, unknown> | undefined,
+): StreamEvent {
+  const update = record(data?.update) ?? data;
+  const type = update?.sessionUpdate ?? event.type;
+  const toolName = update?.name ?? update?.toolName;
+  const name = toolName ?? update?.title;
+  const timestamp = event.timestamp ?? event.createdAt ?? event.ts;
+  const timeMs = typeof timestamp === 'string' ? Date.parse(timestamp) : timestamp;
+  const at = typeof timeMs === 'number' && Math.abs(timeMs) <= 8.64e15 ? timeMs : undefined;
+  const typed = typeof type === 'string' ? type : '';
+  const rawInput = update?.rawInput ?? update?.input;
+  const command = update?.command ?? record(rawInput)?.command;
+  let step: NativeStepUpdate | undefined;
+
+  if (
+    /^(?:subagent|agent)[._-](?:start(?:ed)?|spawn(?:ed)?|end(?:ed)?|complet(?:e|ed)|failed|stopped)$/.test(
+      typed,
+    )
+  ) {
+    const id =
+      sessionId(update?.agentId ?? update?.agent_id ?? update?.subagentId ?? update?.id) ??
+      undefined;
+    const ends = /[._-](?:end(?:ed)?|complet(?:e|ed)|failed|stopped)$/.test(typed);
+    step = {
+      action: 'start',
+      id,
+      at,
+      input: { kind: ends ? 'subagent_end' : 'subagent_start' },
+    };
+  } else if (
+    /^tool(?:[._-]call)?(?:[._-](?:started|update|updated|completed|result))?$/.test(typed)
+  ) {
+    const id =
+      sessionId(update?.toolCallId ?? update?.toolUseId ?? update?.tool_use_id ?? update?.id) ??
+      undefined;
+    const kind = typeof update?.kind === 'string' ? acpToolNames.get(update.kind) : undefined;
+    const completes =
+      /(?:completed|[._-]result)$/.test(typed) ||
+      update?.status === 'completed' ||
+      update?.status === 'failed' ||
+      update?.status === 'cancelled';
+    const input =
+      typeof name === 'string' || kind
+        ? { toolName: toolName ?? kind ?? name, command }
+        : undefined;
+    if (completes) step = { action: 'complete', id, at, input };
+    else if (input) step = { action: 'start', id, at, input };
+  }
+
+  const sample = readTokenUsage(
+    update?.usage ?? (/^(?:usage|usage_update|token_usage)$/.test(typed) ? update : undefined),
+    update?.total_cost_usd,
+  );
+  return {
+    progress:
+      typeof name === 'string'
+        ? (toolProgress(name, command) ?? true)
+        : /assistant|tool|agent|turn/.test(typed) || undefined,
+    steps: step && [step],
+    usage: sample && { sample, mode: 'cumulative' },
+  };
 }
 
 class BbCommandError extends Error {
@@ -178,7 +255,7 @@ export class BbDriver implements ProviderDriver {
     const requested = workerResumeId(turn);
     const cached = requested ? this.sessions.get(requested) : undefined;
     const resume = cached?.cwd === cwd ? requested : null;
-    const progress = trackProgress(turn, this.options.pulseIntervalMs);
+    const progress = trackProgress(turn, this.id, this.options.pulseIntervalMs);
     let threadId = resume;
     let sequence = resume ? cached!.sequence : 0;
     let settled = false;
@@ -257,11 +334,7 @@ export class BbDriver implements ProviderDriver {
           if (!event || typeof seq !== 'number' || seq <= sequence) continue;
           sequence = seq;
           const data = record(event.data);
-          const update = record(data?.update) ?? data;
-          const name = update?.name ?? update?.toolName ?? update?.title;
-          if (typeof name === 'string') progress.report(toolProgress(name, update?.command));
-          else if (typeof event.type === 'string' && /assistant|tool|agent|turn/.test(event.type))
-            progress.report();
+          progress.report(bbLogProgress(event, data));
           if (
             typeof event.type === 'string' &&
             /(?:error|failure|quota|rate.limit)/.test(event.type)
@@ -283,11 +356,17 @@ export class BbDriver implements ProviderDriver {
           markSettled(id);
           const result = record(await invoke('output', [id]));
           const outcome = validatedOutcome(this.id, turn.role, result?.output);
+          progress.report({ terminal: 'success' });
           if (turn.role === 'worker') {
             this.sessions.set(id, { cwd, sequence });
             if (this.sessions.size > 128) this.sessions.delete(this.sessions.keys().next().value!);
           }
-          return { kind: 'completed', outcome, sessionId: id };
+          return {
+            kind: 'completed',
+            outcome,
+            sessionId: id,
+            ...(progress.tokenUsage ? { tokenUsage: progress.tokenUsage } : {}),
+          };
         }
         if (
           typeof state.status === 'string' &&
@@ -304,7 +383,15 @@ export class BbDriver implements ProviderDriver {
       turn.signal?.throwIfAborted();
       if (error instanceof BbCommandError) {
         const quota = this.classifyQuotaError([error.diagnostic, ...diagnostics]);
-        if (quota?.state === 'paused_limit') return { kind: 'quota', quota, sessionId: threadId };
+        if (quota?.state === 'paused_limit') {
+          progress.report({ terminal: 'failure' });
+          return {
+            kind: 'quota',
+            quota,
+            sessionId: threadId,
+            ...(progress.tokenUsage ? { tokenUsage: progress.tokenUsage } : {}),
+          };
+        }
       }
       throw error;
     } finally {
