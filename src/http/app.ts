@@ -34,6 +34,11 @@ import { registerMissionControlWebRoutes } from './routes/mission-control-web';
 import { registerFactoryPortalRoutes } from './routes/factory-portal';
 import { getSharedPortalConfig } from '../config/shared-file';
 import { PortalAuthService } from '../services/portal-auth';
+import { registerFactoryOperatorRoutes } from './routes/factory-operator';
+import type {
+  FactoryOperatorService,
+  FactoryOperatorServiceOptions,
+} from '../services/factory-operator';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -65,6 +70,11 @@ export interface BuildAppOptions {
   coordinatorUrl?: string;
   /** Spec 055 central credential plane (key vault, LLM gateway, Claudexor OAuth manager). */
   credentialPlane?: CredentialPlaneOptions;
+  /**
+   * Factory operator console (057, shared profile only): a built service, or its options
+   * (credential pool adapter, reconciler trigger) so hosts need not touch the container.
+   */
+  factoryOperator?: FactoryOperatorService | FactoryOperatorServiceOptions;
 }
 
 /**
@@ -133,11 +143,12 @@ export function configuredCredentialPlane(
 }
 
 export function buildApp(services: Services, options: BuildAppOptions = {}): FastifyInstance {
-  // Portal and credential plane options are wiring, not Fastify options, and must not reach the server constructor.
+  // Portal, credential plane, and factory operator options are wiring, not Fastify options.
   const {
     portalAuth: providedPortalAuth,
     coordinatorUrl,
     credentialPlane,
+    factoryOperator,
     ...serverOptions
   } = options;
   // Fastify's own request logging is disabled; lifecycle logging is done
@@ -219,6 +230,7 @@ export function buildApp(services: Services, options: BuildAppOptions = {}): Fas
       await services.shared?.webhooks.stop();
     });
     registerSharedRoutes(app, services);
+    registerFactoryOperatorRoutes(app, services, factoryOperator);
     registerMissionControlRoutes(app, services, '/v1');
     // Factory Web Portal (Spec 054 FR-004/FR-005): shared profile only, never under `legacy`.
     const portal = services.config.shared

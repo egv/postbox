@@ -58,6 +58,7 @@ import {
 } from './postbox-files';
 import { poolHttpUrl, readPoolJson } from './pool-network';
 import { ClaudexorManager, type ClaudexorRuntimeOptions } from '../services/claudexor-manager';
+import { runFactoryMcp } from './factory-mcp';
 
 declare const POSTBOX_EMBEDDED_SKILLS: Record<string, string> | undefined;
 /** The local provider CLIs; the credential-plane drivers are configured by `runnerDrivers`. */
@@ -76,6 +77,7 @@ const USAGE = `Usage
   postbox pause
   postbox resume
   postbox preflight
+  postbox factory-mcp --coordinator URL --credential-file PATH [--print-config]
 `;
 
 type Context = { home: string; systemHome: string; env: NodeJS.ProcessEnv };
@@ -939,6 +941,8 @@ export async function runPostbox(
     process.stdout.write(USAGE);
     return;
   }
+  // The operator bridge talks to a remote coordinator and needs no local runner home.
+  if (command === 'factory-mcp') return runFactoryMcp(rest);
   const systemHome = homedir();
   const home = resolve(env.POSTBOX_HOME ?? join(systemHome, '.postbox'));
   const protectedDirectories = [join(systemHome, '.ssh'), join(systemHome, '.aws')];
