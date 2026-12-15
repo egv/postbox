@@ -1,8 +1,8 @@
-# Postbox & Crew Unified Roadmap & Backlog (`033`–`056`)
+# Postbox & Crew Unified Roadmap & Backlog (`033`–`057`)
 
 **Updated**: 2026-12-15  
 **Baseline**: `origin/main` (`578dd42`, including `033`–`046`, `049`, `052`, `053` & host-lineage reconciliation)  
-**North Star**: Two-part agent-agnostic team engineering workflow — humans create & clarify tasks asynchronously via GitHub Issues (assisted by portable skills); an always-on server-first multi-user, multi-key Crew + capability-pinned specialist hosts (`macos`/`xcode` for iOS) executes `PM/Intake -> Dev -> Code Review -> QA -> PR Delivery` across `claude`, `codex`, `agy`, `glm`, and `kimi` with full real-time Mission Control observability, deterministic `doctor`/`drain` operations, three-layer secret defense, and resilient quota failover.
+**North Star**: Two-part agent-agnostic team engineering workflow — humans create & clarify tasks asynchronously via GitHub Issues (assisted by portable skills); an always-on server-first multi-user, multi-key Crew + capability-pinned specialist hosts (`macos`/`xcode` for iOS) executes `PM/Intake -> Dev -> Code Review -> QA -> PR Delivery` across `claude`, `codex`, `agy`, `glm`, and `kimi` with full real-time Mission Control observability, deterministic `doctor`/`drain` operations, three-layer secret defense, resilient quota failover, and an agent-usable Factory Operator MCP for remote master management.
 
 ---
 
@@ -95,7 +95,7 @@ flowchart LR
 
 ---
 
-## 4. Wave 5 (`054`–`056` + `050`): Server-First Multi-User Software Factory (`glm`, `kimi`, `agy`, `claude`, `codex` + Specialist Hosts)
+## 4. Wave 5 (`054`–`057` + `050`): Server-First Multi-User Software Factory (`glm`, `kimi`, `agy`, `claude`, `codex` + Specialist Hosts + Operator MCP)
 
 | Milestone | Spec | Title | Core Capability |
 | :--- | :--- | :--- | :--- |
@@ -103,6 +103,7 @@ flowchart LR
 | **M2 — Central Credential Plane** | [`055-central-credential-plane-claudexor-gateway`](055-central-credential-plane-claudexor-gateway/spec.md) | **Encrypted API Key Vault, Rotating `glm`/`kimi` LLM Gateway & Managed `ClaudexorDriver`** | Zero-laptop-dependency credential plane: AES-256-GCM team API key vault + Anthropic-compatible rotating gateway (`/v1/llm/:provider/*`) for `glm`/`kimi`, plus managed embedded `claudexord` (`ClaudexorDriver`) and Portal OAuth onboarding for `claude`/`codex`/`agy`. |
 | **M3 — Specialist Placement** | [`056-capability-placement-rules-specialist-daemons`](056-capability-placement-rules-specialist-daemons/spec.md) | **GitHub Label/Path Capability Placement Rules & Always-On Specialist Host Daemons** | Declarative `.postbox/crew.yaml` `placement.rules` (e.g. `ios` label / `ios/**` -> `macos,xcode`), missing-capability starvation diagnostics in Mission Control & GitHub Dashboard, and `postbox service install` (`launchd` / `systemd`). |
 | **M4 — Role Failover** | [`050-policy-model-failover-overnight-pool`](050-policy-model-failover-overnight-pool/spec.md) | **Policy-Driven Provider/Model Failover** | Ordered `roles.<role>.fallbacks` in `.postbox/crew.yaml` (`glm`/`kimi` <-> `claude`/`codex`/`agy`) firing strictly on deterministic `paused_limit`. |
+| **M5 — Operator MCP** | [`057-factory-operator-mcp`](057-factory-operator-mcp/spec.md) | **Factory Operator MCP Server (Remote Master Management)** | Operator-authenticated REST + stdio MCP bridge (`postbox factory-mcp`) letting any local agent inspect factory health, manage repo scopes, mint specialist invites, drain/revoke runners, control/retry runs, and audit/disable vaulted keys & accounts without SSH. |
 
 ### Wave 5 Dependency Flow
 
@@ -112,9 +113,12 @@ flowchart LR
   M2["M2 (055): Key Vault, glm/kimi Gateway & ClaudexorDriver\nkey-vault.ts, llm-gateway.ts, claudexor-manager.ts, claudexor.ts"]
   M3["M3 (056): Label/Path Placement Rules & Host Daemons\nplacement-rules.ts, runner-service.ts, shared.ts, project-config.ts"]
   M4["M4 (050): Role Policy & Quota Failover\nmodel-failover.ts, quota-ram-guard.ts, shared-runner.ts"]
+  M5["M5 (057): Factory Operator MCP\nfactory-operator.ts, factory-bridge.ts, factory-mcp.ts"]
 
   M1 --> M2
   M1 --> M3
   M2 --> M4
   M3 --> M4
+  M1 --> M5
+  M2 --> M5
 ```
