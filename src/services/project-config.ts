@@ -17,6 +17,7 @@ import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import type { Config } from '../config/config';
 import { PostboxError } from '../domain/errors';
 import type { RoleModelCandidate } from '../domain/model-failover';
+import { validatePlacementConfig } from '../domain/placement-rules';
 import {
   BUILTIN_ROLE_KEYS,
   type CrewFileConfig,
@@ -335,6 +336,7 @@ export function validateCrewFileConfig(parsed: unknown): CrewFileConfig {
   if (obj.qualityCheck !== undefined) config.qualityCheck = validateQualityCheck(obj.qualityCheck);
   if (obj.allowRepoQualityCommands !== undefined)
     config.allowRepoQualityCommands = validateQualityTrust(obj.allowRepoQualityCommands);
+  if (Object.hasOwn(obj, 'placement')) config.placement = validatePlacementConfig(obj.placement);
   const roles = obj.roles;
   if (roles !== undefined && roles !== null) {
     if (typeof roles !== 'object' || Array.isArray(roles)) {
@@ -523,7 +525,8 @@ export class ProjectConfigService {
       validated.stacks === undefined ||
       validated.gate === undefined ||
       validated.qualityCheck === undefined ||
-      validated.allowRepoQualityCommands === undefined
+      validated.allowRepoQualityCommands === undefined ||
+      validated.placement === undefined
     ) {
       const current = this.read(repoPath);
       if (validated.stacks === undefined && current.stacks !== undefined)
@@ -536,6 +539,8 @@ export class ProjectConfigService {
         current.allowRepoQualityCommands !== undefined
       )
         validated.allowRepoQualityCommands = current.allowRepoQualityCommands;
+      if (validated.placement === undefined && current.placement !== undefined)
+        validated.placement = current.placement;
       if (preserveConsultations) {
         delete validated.consultations;
         if (current.consultations) validated.consultations = current.consultations;

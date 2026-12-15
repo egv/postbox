@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { homedir, hostname } from 'node:os';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline/promises';
+import type { Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -59,6 +60,7 @@ import {
 import { poolHttpUrl, readPoolJson } from './pool-network';
 import { ClaudexorManager, type ClaudexorRuntimeOptions } from '../services/claudexor-manager';
 import { runFactoryMcp } from './factory-mcp';
+import { parseServiceArgs, runServiceCommand, type ServiceExecutor } from './runner-service';
 
 declare const POSTBOX_EMBEDDED_SKILLS: Record<string, string> | undefined;
 /** The local provider CLIs; the credential-plane drivers are configured by `runnerDrivers`. */
@@ -78,14 +80,30 @@ const USAGE = `Usage
   postbox resume
   postbox preflight
   postbox factory-mcp --coordinator URL --credential-file PATH [--print-config]
+  postbox service install|status|uninstall [--platform linux|darwin] [--output-dir DIR] [--home DIR] [--scope ID] [--dry-run] [--start] [--json]
 `;
 
-type Context = { home: string; systemHome: string; env: NodeJS.ProcessEnv };
-/** The streams a command reads and writes; the process ones unless a test injects them. */
-interface CliIo {
-  stdin: NodeJS.ReadStream;
-  stdout: NodeJS.WritableStream;
+/** The streams (and optional service executor) a command reads and writes; defaults to process stdio. */
+export interface PostboxIo {
+  stdin?: NodeJS.ReadStream;
+  stdout: Writable;
+  stderr?: Writable;
+  exec?: ServiceExecutor;
 }
+interface ResolvedIo {
+  stdin: NodeJS.ReadStream;
+  stdout: Writable;
+  stderr: Writable;
+  exec?: ServiceExecutor;
+}
+type BaseContext = { home: string; systemHome: string; env: NodeJS.ProcessEnv };
+type Context = BaseContext & { io: ResolvedIo };
+const resolveIo = (io?: PostboxIo): ResolvedIo => ({
+  stdin: io?.stdin ?? process.stdin,
+  stdout: io?.stdout ?? process.stdout,
+  stderr: io?.stderr ?? process.stderr,
+  ...(io?.exec ? { exec: io.exec } : {}),
+});
 const configPath = ({ home }: Context) => join(home, 'config.json');
 const statePath = ({ home }: Context) => join(home, 'daemon.json');
 const pausePath = ({ home }: Context) => join(home, 'pause.json');
@@ -244,7 +262,11 @@ function roleTargets(
  * contract and the closure verified against it right here, so an unverified or
  * mismatched runtime is refused loudly before anything is enrolled or advertised.
  */
-function managedManager(context: Context, pinText: string, runtimePath: string): ClaudexorManager {
+function managedManager(
+  context: BaseContext,
+  pinText: string,
+  runtimePath: string,
+): ClaudexorManager {
   let pin: unknown;
   try {
     pin = JSON.parse(pinText);
@@ -286,7 +308,7 @@ function managedManager(context: Context, pinText: string, runtimePath: string):
 }
 
 /** Resolve this host's Claudexor configuration; `undefined` when none is declared. */
-export function claudexorConfig(context: Context): ClaudexorRuntime | undefined {
+export function claudexorConfig(context: BaseContext): ClaudexorRuntime | undefined {
   const env = context.env;
   const harness = env.POSTBOX_CLAUDEXOR_HARNESS;
   if (harness !== undefined && !isClaudexorHarness(harness))
@@ -345,7 +367,7 @@ async function withClaudexor<T>(
  * ever read from the environment: keys stay inside the coordinator vault.
  */
 export function runnerDrivers(
-  context: Context,
+  context: BaseContext,
   gateway?: RunnerGateway,
   claudexor?: ClaudexorRuntime,
 ): DriverBuild {
@@ -438,7 +460,7 @@ async function inviteCreate(context: Context, args: string[]) {
     await bearer(operatorFile),
   );
   const inviteUrl = new URL(`/join/${created.inviteCode}`, coordinator);
-  process.stdout.write(
+  context.io.stdout.write(
     `curl -fsSL '${inviteUrl.href}' | sh\npostbox join '${coordinator.origin}' --invite '${created.inviteCode}'\n`,
   );
 }
@@ -498,11 +520,11 @@ async function joinPool(context: Context, args: string[], signal: AbortSignal) {
     );
   const recommendation = Math.max(1, Math.min(32, Math.floor(ramAvailableMb / 2048)));
   let maxSlots = slots(values.slots, recommendation);
-  process.stdout.write(
+  context.io.stdout.write(
     `Providers: ${providers.map(({ id }) => id).join(', ')}. Available RAM: ${ramAvailableMb} MB. Recommended slots: ${recommendation}.\n`,
   );
   if (!values.yes && values.slots === undefined && process.stdin.isTTY) {
-    const reader = createInterface({ input: process.stdin, output: process.stdout });
+    const reader = createInterface({ input: process.stdin, output: context.io.stdout });
     try {
       const choice = (await reader.question(`Slots [${recommendation}]: `, { signal })).trim();
       if (choice) maxSlots = slots(choice, recommendation);
@@ -558,7 +580,7 @@ async function joinPool(context: Context, args: string[], signal: AbortSignal) {
     ? await readSkills(resolve(skillSource))
     : (embedded ?? (await readShippedSkills(fileURLToPath(new URL('../../', import.meta.url)))));
   const copied = await installSkills(context.systemHome, skills);
-  process.stdout.write(
+  context.io.stdout.write(
     `Joined ${result.config.repoScope} as ${result.githubLogin} with ${result.config.maxSlots} slots. Installed ${copied} skill files. Run postbox up.\n`,
   );
 }
@@ -580,10 +602,11 @@ async function makeRunner(
   context: Context,
   settings: PoolJoinConfig,
   signal: AbortSignal,
+  turns?: HeldTurns,
 ): Promise<BuiltRunner> {
   const claudexor = claudexorConfig(context);
   try {
-    return await assembleRunner(context, settings, signal, claudexor);
+    return await assembleRunner(context, settings, signal, claudexor, turns);
   } catch (error) {
     await claudexor?.manager?.stopAll();
     throw error;
@@ -595,6 +618,7 @@ async function assembleRunner(
   settings: PoolJoinConfig,
   signal: AbortSignal,
   claudexor: ClaudexorRuntime | undefined,
+  turns?: HeldTurns,
 ): Promise<BuiltRunner> {
   const coordinator = origin(settings.coordinatorUrl);
   const credentialFile = scopeCredential(context, settings.scopeId);
@@ -670,8 +694,9 @@ async function assembleRunner(
     runner: new SharedRunner(runnerConfig, {
       turnkey,
       onEvent(event) {
+        turns?.note(event);
         if (event.event === 'charter_rejected')
-          process.stderr.write('Run charter could not be verified. Assignment did not start.\n');
+          context.io.stderr.write('Run charter could not be verified. Assignment did not start.\n');
       },
     }),
     gitAuthentication: turnkey.gitAuthentication,
@@ -686,7 +711,7 @@ async function isPaused(context: Context): Promise<boolean> {
   throw new Error('Invalid pause state');
 }
 
-function printStatus(state: Record<string, unknown>) {
+function printStatus(io: PostboxIo, state: Record<string, unknown>) {
   const phases = Array.isArray(state.slots)
     ? state.slots.map((slot: unknown) => {
         const value = record(slot);
@@ -694,9 +719,10 @@ function printStatus(state: Record<string, unknown>) {
       })
     : [];
   const quota = record(state.quota);
-  process.stdout.write(
+  io.stdout.write(
     [
       `Postbox ${state.online ? 'online' : 'offline'}`,
+      state.draining === true ? 'draining' : '',
       state.paused ? 'paused' : '',
       state.provider ?? '',
       state.maxSlots === undefined ? '' : `slots ${state.busySlots ?? 0}/${state.maxSlots}`,
@@ -720,64 +746,212 @@ async function status(context: Context, json: boolean) {
     paused: await isPaused(context),
     ramAvailableMb: await readAvailableMemoryMb(),
   };
-  if (json) process.stdout.write(JSON.stringify(state) + '\n');
-  else printStatus(state);
+  if (json) context.io.stdout.write(JSON.stringify(state) + '\n');
+  else printStatus(context.io, state);
 }
 
-async function up(context: Context, controller: AbortController) {
+/**
+ * Two-phase shutdown of `postbox up` under systemd / launchd. The first
+ * SIGTERM/SIGINT drains: intake closes while active turns keep their lease
+ * renewals, supervision and artifact publication. A second signal cancels.
+ */
+interface Shutdown {
+  /** Hard cancellation: aborts artifact publication and cancels every turn. */
+  readonly cancel: AbortSignal;
+  /** Drain requested by the first signal. */
+  readonly drain: AbortSignal;
+}
+
+/**
+ * How long a drain may wait for active turns. It ends well inside the 300 s
+ * service-manager grace (`TimeoutStopSec=` / `ExitTimeOut`) so the runner stops
+ * itself and reports offline before the manager escalates to SIGKILL.
+ */
+const DRAIN_GRACE_MS = 240_000;
+
+/**
+ * Guard rejections the runner retries by itself (`guardRetry`), so the turn is
+ * still live; every other rejected result can neither run nor publish again.
+ */
+const RETRIABLE_REJECTIONS = new Set([
+  'DIRTY_WORKTREE',
+  'NO_COMMITS_PRODUCED',
+  'NO_REWORK_COMMIT',
+  'REVIEWER_MODIFIED_TREE',
+]);
+
+/**
+ * Turns the runner still counts as busy although they can no longer progress: a
+ * charter that failed verification, or a result the guards rejected without a
+ * retriable code, leaves the assignment neither done nor fenced, so it would
+ * hold a SIGTERM drain open for the whole grace. Read from the runner's own
+ * events, by assignment, so the drain waits only for work that can still finish.
+ */
+function heldTurns() {
+  /** Claimed assignments believed neither done nor fenced, and whether they are inert. */
+  const assignments = new Map<string, { planning: boolean; inert: boolean }>();
+  return {
+    note(event: Readonly<Record<string, unknown>>) {
+      if (event.event === 'reconnecting') {
+        assignments.clear();
+        return;
+      }
+      const id = event.assignmentId;
+      if (typeof id !== 'string') return;
+      const name = typeof event.event === 'string' ? event.event : '';
+      if (name === 'claimed') {
+        assignments.set(id, { planning: event.kind === 'planning', inert: false });
+        return;
+      }
+      const turn = assignments.get(id);
+      if (!turn) return;
+      switch (name) {
+        case 'charter_rejected':
+          turn.inert = true;
+          return;
+        case 'provider_result_rejected':
+          turn.inert = !(typeof event.code === 'string' && RETRIABLE_REJECTIONS.has(event.code));
+          return;
+        // A reported planner waits for a change request; every other kind is done.
+        case 'reported':
+          if (turn.planning) turn.inert = false;
+          else assignments.delete(id);
+          return;
+        // An unknown report outcome leaves a publication to retry; a rejected one fences the job.
+        case 'report_unknown_or_rejected':
+          if (event.code === 'UNKNOWN') turn.inert = false;
+          else assignments.delete(id);
+          return;
+        case 'quota_released':
+        case 'lease_expired':
+        case 'execution_fenced_before_start':
+        case 'renewal_unknown_or_rejected':
+        case 'cancelled':
+          assignments.delete(id);
+          return;
+        default:
+          // Started, progressing, slot-waiting, renewed, resumed: live again.
+          turn.inert = false;
+      }
+    },
+    /**
+     * Busy turns that can still run or publish. Never more than the runner's own
+     * count, so an assignment fenced without an event (a rejected turn has no
+     * child to cancel) is never subtracted from a live sibling, and nothing is
+     * tracked once no turn is busy.
+     */
+    active(busySlots: number): number {
+      if (busySlots === 0) assignments.clear();
+      let live = 0;
+      for (const { inert } of assignments.values()) if (!inert) live++;
+      return Math.min(busySlots, live);
+    },
+  };
+}
+
+type HeldTurns = ReturnType<typeof heldTurns>;
+
+/**
+ * Bounded drain: once requested, the loop ends when no turn is active or when
+ * the grace elapses (the remaining turns are then cancelled by `stop()`).
+ */
+export function drainDeadline(now: () => number = Date.now, graceMs = DRAIN_GRACE_MS) {
+  let deadline: number | undefined;
+  return {
+    settled(busySlots: number, requested: boolean): boolean {
+      if (!requested) return false;
+      deadline ??= now() + graceMs;
+      return busySlots === 0 || now() >= deadline;
+    },
+  };
+}
+
+async function up(context: Context, shutdown: Shutdown) {
+  const { cancel, drain } = shutdown;
   let runner: SharedRunner | undefined;
   // A managed claudexord lives exactly as long as this runner.
   let claudexor: ClaudexorRuntime | undefined;
+  // Only a second signal cancels active turns; the first one starts a drain.
   const stop = () => void runner?.stop().catch(() => {});
-  controller.signal.addEventListener('abort', stop, { once: true });
+  // Intake closes the moment a drain is requested, inside the signal handler, so
+  // a step that is already polling inboxes admits no later invitation in it.
+  const closeIntake = () => runner?.setPaused(true);
+  cancel.addEventListener('abort', stop, { once: true });
+  drain.addEventListener('abort', closeIntake);
   try {
     const settings = await config(context);
-    ({ runner, claudexor } = await makeRunner(context, settings, controller.signal));
-    if (controller.signal.aborted) return;
+    const turns = heldTurns();
+    ({ runner, claudexor } = await makeRunner(context, settings, cancel, turns));
+    if (cancel.aborted) return;
     let displayed = '';
     let started = false;
-    while (!controller.signal.aborted) {
-      const paused = await isPaused(context);
+    let announced = false;
+    const deadline = drainDeadline();
+    // A drain requested during the poll interval is acted on at once.
+    const wake = AbortSignal.any([cancel, drain]);
+    while (!cancel.aborted) {
+      // Draining pauses intake; step() keeps renewing, supervising and
+      // publishing the turns that are already running. The pause file is read
+      // first so a drain requested meanwhile is not overwritten as unpaused.
+      const filePaused = await isPaused(context);
+      const draining = drain.aborted;
+      const paused = draining || filePaused;
       runner.setPaused(paused);
       try {
         await runner.step();
         started ||= runner.contributorStatus().registered;
       } catch (error) {
-        if (!started && !controller.signal.aborted) throw error;
+        if (!started && !cancel.aborted) throw error;
       }
-      if (controller.signal.aborted) break;
+      if (cancel.aborted) break;
       const summary = runner.contributorStatus();
+      // Turns that can no longer run or publish do not hold the drain open.
+      const activeTurns = turns.active(summary.busySlots);
       const current = {
         ...summary,
         online: summary.registered,
         pid: process.pid,
         paused,
+        draining,
         ramAvailableMb: await readAvailableMemoryMb(),
       };
       await writePrivate(statePath(context), JSON.stringify(current));
+      if (draining && !announced) {
+        announced = true;
+        if (activeTurns)
+          context.io.stderr.write(
+            `Postbox is draining: finishing ${activeTurns} active turn(s); a second signal cancels them.\n`,
+          );
+      }
       const key = JSON.stringify([
         current.online,
         paused,
+        draining,
         current.busySlots,
         current.quota,
         current.waitReason,
         current.slots.map(({ pulse, kind, waitReason }) => [pulse?.phase, kind, waitReason]),
       ]);
       if (key !== displayed) {
-        printStatus(current);
+        printStatus(context.io, current);
         displayed = key;
       }
-      await delay(1_000, undefined, { signal: controller.signal }).catch(() => {});
+      if (deadline.settled(activeTurns, draining)) break;
+      // A signal cuts the interval short only until the drain has begun: once
+      // draining, the loop keeps its one-second cadence and only a cancellation
+      // (second signal) interrupts it, instead of spinning on an aborted signal.
+      await delay(1_000, undefined, { signal: drain.aborted ? cancel : wake }).catch(() => {});
     }
   } finally {
-    controller.signal.removeEventListener('abort', stop);
+    cancel.removeEventListener('abort', stop);
+    drain.removeEventListener('abort', closeIntake);
     await runner?.stop();
     await claudexor?.manager?.stopAll();
     if (runner) await writePrivate(statePath(context), JSON.stringify({ online: false }));
   }
 }
 
-async function preflight(context: Context, signal: AbortSignal, io: CliIo) {
+async function preflight(context: Context, signal: AbortSignal) {
   const settings = await config(context);
   const { gitAuthentication, providers, claudexor } = await makeRunner(context, settings, signal);
   try {
@@ -788,7 +962,7 @@ async function preflight(context: Context, signal: AbortSignal, io: CliIo) {
     await claudexor?.manager?.stopAll();
   }
   // Report the drivers this host can actually run, gateway and daemon included.
-  io.stdout.write(
+  context.io.stdout.write(
     `Git ready. Configuration and credentials ready. Providers: ${providers.map(({ id }) => id).join(', ')}. Available RAM: ${await readAvailableMemoryMb()} MB.\n`,
   );
 }
@@ -801,7 +975,7 @@ async function preflight(context: Context, signal: AbortSignal, io: CliIo) {
  * the signed Portal session cookie and that session's CSRF token, read from the
  * private session file the Portal login leaves in the Postbox home.
  */
-async function keyAdd(context: Context, args: string[], io: CliIo) {
+async function keyAdd(context: Context, args: string[]) {
   const usage =
     'Usage: postbox key add --provider glm|kimi [--label ...] [--daily-budget-usd N] [--rpm-cap N] [--coordinator URL]';
   const { values } = parseArgs({
@@ -828,7 +1002,7 @@ async function keyAdd(context: Context, args: string[], io: CliIo) {
   );
   const request = {
     provider: values.provider,
-    apiKey: await readSecret(io, 'API key: '),
+    apiKey: await readSecret(context.io, 'API key: '),
     ...(values.label === undefined ? {} : { label: values.label }),
     ...(values['daily-budget-usd'] === undefined
       ? {}
@@ -845,7 +1019,7 @@ async function keyAdd(context: Context, args: string[], io: CliIo) {
     undefined,
     session,
   );
-  io.stdout.write(
+  context.io.stdout.write(
     `Added ${created.provider} key ${created.fingerprint} (${created.keyId}) for ${created.ownerGithubLogin}. Status: ${created.status}.\n`,
   );
 }
@@ -890,7 +1064,7 @@ async function portalSession(path: string, coordinator: URL): Promise<Record<str
  * terminal. It is never an argument (shell history, process list) and is never
  * echoed (terminal raw mode, no output of what was read).
  */
-async function readSecret(io: CliIo, prompt: string): Promise<string> {
+async function readSecret(io: ResolvedIo, prompt: string): Promise<string> {
   if (!io.stdin.isTTY) {
     io.stdin.setEncoding('utf8');
     let input = '';
@@ -931,20 +1105,13 @@ async function readSecret(io: CliIo, prompt: string): Promise<string> {
   });
 }
 
-export async function runPostbox(
-  args: string[],
-  env = process.env,
-  io: CliIo = { stdin: process.stdin, stdout: process.stdout },
-): Promise<void> {
-  const [command, ...rest] = args;
-  if (!command || ['help', '--help', '-h'].includes(command)) {
-    process.stdout.write(USAGE);
-    return;
-  }
-  // The operator bridge talks to a remote coordinator and needs no local runner home.
-  if (command === 'factory-mcp') return runFactoryMcp(rest);
-  const systemHome = homedir();
-  const home = resolve(env.POSTBOX_HOME ?? join(systemHome, '.postbox'));
+function failureMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : 'Postbox failed';
+  return message.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '');
+}
+
+function dedicatedHome(candidate: string, systemHome: string): string {
+  const home = resolve(candidate);
   const protectedDirectories = [join(systemHome, '.ssh'), join(systemHome, '.aws')];
   if (
     !isAbsolute(systemHome) ||
@@ -953,19 +1120,64 @@ export async function runPostbox(
     protectedDirectories.some((path) => home === path || home.startsWith(path + sep))
   )
     throw new Error('Use a dedicated Postbox home directory');
-  const context = { home, systemHome, env };
+  return home;
+}
+
+/** Returns the process exit code: 0 on success, 1 on a reported failure. */
+export async function runPostbox(
+  args: string[],
+  env = process.env,
+  rawIo?: PostboxIo,
+): Promise<number> {
+  const io = resolveIo(rawIo);
+  const [command, ...rest] = args;
+  if (!command || ['help', '--help', '-h'].includes(command)) {
+    io.stdout.write(USAGE);
+    return 0;
+  }
+  // The operator bridge talks to a remote coordinator and needs no local runner home.
+  if (command === 'factory-mcp') {
+    await runFactoryMcp(rest);
+    return 0;
+  }
+  // `up` drains on SIGTERM, the service managers' stop signal, and cancels on a
+  // second SIGTERM or any SIGINT, so interactive Ctrl-C still stops it at once.
+  // Every other command aborts on the first signal and keeps the default handling after that.
   const controller = new AbortController();
+  const draining = new AbortController();
   const abort = () => controller.abort();
-  process.once('SIGINT', abort);
-  process.once('SIGTERM', abort);
+  const request = () => (draining.signal.aborted ? abort() : draining.abort());
+  const signals: Array<[NodeJS.Signals, () => void, boolean]> =
+    command === 'up'
+      ? [
+          ['SIGINT', abort, true],
+          ['SIGTERM', request, false],
+        ]
+      : [
+          ['SIGINT', abort, true],
+          ['SIGTERM', abort, true],
+        ];
+  for (const [signal, handler, once] of signals) {
+    if (once) process.once(signal, handler);
+    else process.on(signal, handler);
+  }
+  const interrupted = () => controller.signal.aborted || draining.signal.aborted;
   try {
+    const systemHome = homedir();
+    const context: Context = {
+      home: dedicatedHome(env.POSTBOX_HOME ?? join(systemHome, '.postbox'), systemHome),
+      systemHome,
+      env,
+      io,
+    };
     if (command === 'invite' && rest[0] === 'create') await inviteCreate(context, rest.slice(1));
-    else if (command === 'key' && rest[0] === 'add') await keyAdd(context, rest.slice(1), io);
+    else if (command === 'key' && rest[0] === 'add') await keyAdd(context, rest.slice(1));
     else if (command === 'join' || (command === 'up' && !rest.length)) {
-      const release = await lockHome(home);
+      const release = await lockHome(context.home);
       try {
-        if (command === 'join') await joinPool(context, rest, controller.signal);
-        else await up(context, controller);
+        if (command === 'join')
+          await joinPool(context, rest, AbortSignal.any([controller.signal, draining.signal]));
+        else await up(context, { cancel: controller.signal, drain: draining.signal });
       } finally {
         await release();
       }
@@ -974,30 +1186,44 @@ export async function runPostbox(
       (rest.length === 0 || (rest.length === 1 && rest[0] === '--json'))
     )
       await status(context, rest[0] === '--json');
-    else if (rest.length) throw new Error(USAGE);
-    else if (command === 'preflight') await preflight(context, controller.signal, io);
+    else if (command === 'service') {
+      const service = parseServiceArgs(rest);
+      const target =
+        service.home === undefined
+          ? context
+          : { ...context, home: dedicatedHome(service.home, systemHome) };
+      await runServiceCommand(target, service, io);
+    } else if (rest.length) throw new Error(USAGE);
+    else if (command === 'preflight') await preflight(context, controller.signal);
     else if (command === 'pause' || command === 'resume') {
       await config(context);
       await writePrivate(pausePath(context), JSON.stringify(command === 'pause'));
-      process.stdout.write(command === 'pause' ? 'Postbox paused.\n' : 'Postbox resumed.\n');
+      io.stdout.write(command === 'pause' ? 'Postbox paused.\n' : 'Postbox resumed.\n');
     } else throw new Error(USAGE);
   } catch (error) {
-    if (!controller.signal.aborted) throw error;
+    if (!interrupted()) {
+      if (command === 'service') {
+        io.stderr.write(`postbox: ${failureMessage(error)}\n`);
+        return 1;
+      }
+      throw error;
+    }
   } finally {
-    process.removeListener('SIGINT', abort);
-    process.removeListener('SIGTERM', abort);
+    for (const [signal, handler] of signals) process.removeListener(signal, handler);
   }
+  return 0;
 }
 
 if (
   (import.meta as ImportMeta & { main?: boolean }).main ||
   (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
 ) {
-  void runPostbox(process.argv.slice(2)).catch((error: unknown) => {
-    const message = error instanceof Error ? error.message : 'Postbox failed';
-    process.stderr.write(
-      `postbox: ${message.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '')}\n`,
-    );
-    process.exitCode = 1;
-  });
+  void runPostbox(process.argv.slice(2))
+    .then((code) => {
+      if (code !== 0) process.exitCode = code;
+    })
+    .catch((error: unknown) => {
+      process.stderr.write(`postbox: ${failureMessage(error)}\n`);
+      process.exitCode = 1;
+    });
 }
