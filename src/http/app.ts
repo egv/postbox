@@ -19,6 +19,9 @@ import { registerRequestReplyRoutes } from './routes/requestreply';
 import { registerStorageRoutes } from './routes/storage';
 import { registerMissionControlRoutes } from './routes/mission-control';
 import { registerMissionControlWebRoutes } from './routes/mission-control-web';
+import { registerFactoryPortalRoutes } from './routes/factory-portal';
+import { getSharedPortalConfig } from '../config/shared-file';
+import { PortalAuthService } from '../services/portal-auth';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -26,14 +29,25 @@ declare module 'fastify' {
   }
 }
 
-export function buildApp(
-  services: Services,
-  options: { forceCloseConnections?: true } = {},
-): FastifyInstance {
+export interface BuildAppOptions {
+  forceCloseConnections?: true;
+  /** Factory Web Portal identity service (Spec 054); built from the private `portal` block when omitted. */
+  portalAuth?: PortalAuthService;
+  /** Public coordinator origin; the portal binds its OAuth redirect and browser Origin checks to it. */
+  coordinatorUrl?: string;
+}
+
+export function buildApp(services: Services, options: BuildAppOptions = {}): FastifyInstance {
+  // Portal options are wiring, not Fastify options, and must not reach the server constructor.
+  const { portalAuth: providedPortalAuth, coordinatorUrl, ...serverOptions } = options;
   // Fastify's own request logging is disabled; lifecycle logging is done
   // explicitly via the structured `logger` (Principle V), keeping the instance
   // type free of a specialized logger provider.
-  const app = Fastify({ logger: false, routerOptions: { maxParamLength: 200 }, ...options });
+  const app = Fastify({
+    logger: false,
+    routerOptions: { maxParamLength: 200 },
+    ...serverOptions,
+  });
 
   app.decorateRequest('correlationId', '');
   app.addHook('onRequest', (request, _reply, done) => {
@@ -106,6 +120,25 @@ export function buildApp(
     });
     registerSharedRoutes(app, services);
     registerMissionControlRoutes(app, services, '/v1');
+    // Factory Web Portal (Spec 054 FR-004/FR-005): shared profile only, never under `legacy`.
+    const portal = services.config.shared
+      ? getSharedPortalConfig(services.config.shared)
+      : undefined;
+    const origin = coordinatorUrl ?? process.env.POSTBOX_POOL_COORDINATOR_URL;
+    if (!providedPortalAuth && portal && !origin)
+      throw new Error(
+        'factory portal is configured but the coordinator origin is unknown; set POSTBOX_POOL_COORDINATOR_URL',
+      );
+    const portalAuth =
+      providedPortalAuth ??
+      (portal && services.config.shared && origin
+        ? new PortalAuthService({
+            store: services.store,
+            shared: services.config.shared,
+            coordinatorUrl: origin,
+          })
+        : undefined);
+    registerFactoryPortalRoutes(app, { portalAuth, coordinatorUrl: origin });
     app.setNotFoundHandler((request, reply) =>
       reply.status(404).send({
         code: 'NOT_FOUND',

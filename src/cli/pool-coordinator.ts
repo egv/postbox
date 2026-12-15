@@ -1,16 +1,21 @@
 #!/usr/bin/env node
+import { lstatSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 import Database from 'better-sqlite3';
+import type { FastifyInstance } from 'fastify';
 import { remoteId } from '../adapters/github';
 import { loadConfig } from '../config/config';
-import type { SharedRepositoryIdentity } from '../domain/shared';
+import { getSharedPortalConfig, loadSharedFile } from '../config/shared-file';
+import type { SharedConfiguration, SharedRepositoryIdentity } from '../domain/shared';
 import { buildApp } from '../http/app';
 import { registerPoolJoinRoutes } from '../http/routes/pool-join';
 import { logger } from '../obs/logger';
 import { buildServices } from '../services/container';
 import { PoolInvitesService } from '../services/pool-invites';
+import { PortalAuthService } from '../services/portal-auth';
 import { SqliteStore } from '../store/sqlite/sqlite-store';
+import { isCoordinatorInitCommand, runCoordinatorCli } from './coordinator-init';
 import { poolHttpUrl, readPoolJson } from './pool-network';
 
 const parseGitHubJson = JSON.parse as (
@@ -72,7 +77,155 @@ function verifier(base: URL) {
   };
 }
 
-export async function runPoolCoordinator(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+/** How often the private configuration is re-stamped for live changes (mtime/size/inode). */
+const SHARED_CONFIG_SYNC_INTERVAL_MS = 2_000;
+
+/** Registry keys that came from the private configuration file (not from SQLite or invites). */
+export interface RegistryBacking {
+  credentials: Set<string>;
+  designs: Set<string>;
+}
+/** Snapshot of the file-backed keys; taken right after `loadConfig`, before services hydrate. */
+export function registryBacking(shared: SharedConfiguration): RegistryBacking {
+  return {
+    credentials: new Set(shared.credentials.map((credential) => credential.id)),
+    designs: new Set((shared.acceptedDesigns ?? []).map((design) => design.receiptId)),
+  };
+}
+
+/** Identity of the configuration file as the filesystem currently presents it; undefined when it
+ * is missing or not a regular file (loadSharedFile enforces the full hygiene on reload). */
+function configStamp(path: string): string | undefined {
+  let stat;
+  try {
+    stat = lstatSync(path);
+  } catch {
+    return undefined;
+  }
+  return stat.isFile() ? `${stat.ino}:${stat.size}:${stat.mtimeMs}` : undefined;
+}
+
+/**
+ * Merge a reloaded registry section into the live array IN PLACE: the shared services read
+ * `shared.credentials` / `acceptedDesigns` by reference on every authenticate/authorize pass, so
+ * identity must be preserved. Same-key entries are updated on their existing object, new ones are
+ * appended, and entries that left the file are dropped — while runtime entries that never came
+ * from the file (pool-invite credentials) are kept untouched.
+ */
+function mergeRegistry<T>(
+  live: T[],
+  next: T[],
+  configBacked: Set<string>,
+  keyOf: (entry: T) => string,
+): void {
+  const incoming = new Map(next.map((entry) => [keyOf(entry), entry]));
+  for (let index = live.length - 1; index >= 0; index--) {
+    const key = keyOf(live[index]!);
+    if (configBacked.has(key) && !incoming.has(key)) live.splice(index, 1);
+  }
+  for (const entry of next) {
+    const current = live.find((candidate) => keyOf(candidate) === keyOf(entry));
+    if (current) Object.assign(current, entry);
+    else live.push(entry);
+  }
+  configBacked.clear();
+  for (const entry of next) configBacked.add(keyOf(entry));
+}
+
+/**
+ * Live hot-sync of `SHARED_CONFIG_FILE`: when the file changes (for example `postbox coordinator
+ * repo add` adding a scope to the automation and operator credentials), the reloaded registry is
+ * merged in place so the running coordinator starts polling the new repository without a restart
+ * and existing scopes keep working. A file that fails strict validation is never applied; the
+ * current registry stays and a warning is logged (paths and counts only, never contents).
+ * Returns the stop function; the timer is unref'd so it never keeps the process alive.
+ *
+ * `backing` must be captured with `registryBacking()` BEFORE any service hydrates runtime
+ * (pool-invite) credentials into the same arrays: only file-backed entries are ever replaced or
+ * dropped, so enrolled runners restored from SQLite survive every reload.
+ */
+export function watchSharedConfiguration(
+  shared: SharedConfiguration,
+  path: string,
+  backing: RegistryBacking = registryBacking(shared),
+): () => void {
+  const configBacked = backing.credentials;
+  const designBacked = backing.designs;
+  let stamp = configStamp(path);
+  let warned = stamp;
+  const sync = () => {
+    const next = configStamp(path);
+    if (next === undefined || next === stamp) return;
+    let reloaded: ReturnType<typeof loadSharedFile>;
+    try {
+      reloaded = loadSharedFile(path);
+    } catch {
+      if (warned !== next) {
+        warned = next;
+        logger.warn(
+          { path },
+          'shared configuration changed but failed validation; keeping the current registry',
+        );
+      }
+      return;
+    }
+    // Constitution II (tenant isolation): a valid file for ANOTHER collaboration must never be
+    // merged into this registry. Services keep the original tenant, database and replay key, so
+    // such a file is rejected before either array is touched; the last matching registry stays.
+    if (reloaded.collaborationId !== shared.collaborationId) {
+      if (warned !== next) {
+        warned = next;
+        logger.warn(
+          { path },
+          'shared configuration belongs to a different collaboration; keeping the current registry',
+        );
+      }
+      return;
+    }
+    stamp = next;
+    warned = next;
+    mergeRegistry(shared.credentials, reloaded.credentials, configBacked, (entry) => entry.id);
+    if (reloaded.acceptedDesigns || shared.acceptedDesigns) {
+      shared.acceptedDesigns ??= [];
+      mergeRegistry(
+        shared.acceptedDesigns,
+        reloaded.acceptedDesigns ?? [],
+        designBacked,
+        (entry) => entry.receiptId,
+      );
+    }
+    logger.info(
+      {
+        path,
+        credentials: shared.credentials.length,
+        designs: shared.acceptedDesigns?.length ?? 0,
+      },
+      'shared configuration reloaded',
+    );
+  };
+  const timer = setInterval(sync, SHARED_CONFIG_SYNC_INTERVAL_MS);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
+export interface PoolCoordinatorHandle {
+  app: FastifyInstance;
+  /** Address the HTTP listener bound to. */
+  address: string;
+  shared: SharedConfiguration;
+  database: Database.Database;
+  store: SqliteStore;
+  invites: PoolInvitesService;
+  /** Factory Web Portal identity service; absent when the private config has no `portal` block. */
+  portalAuth: PortalAuthService | undefined;
+  /** Idempotent: closes the HTTP app (stopping the config watcher) and the store. */
+  close(): Promise<void>;
+}
+
+/** Boots the coordinator and returns its handle without installing signal handlers. */
+export async function startPoolCoordinator(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<PoolCoordinatorHandle> {
   const config = loadConfig(env);
   const { shared } = config;
   const coordinatorUrl = env.POSTBOX_POOL_COORDINATOR_URL;
@@ -88,12 +241,16 @@ export async function runPoolCoordinator(env: NodeJS.ProcessEnv = process.env): 
   shared.artifactOrigins = [
     ...new Set([...(shared.artifactOrigins ?? []), poolHttpUrl(coordinatorUrl).origin]),
   ];
+  // File-backed registry keys, captured before PoolInvitesService restores SQLite-backed runner
+  // credentials into the same arrays; the hot-sync then never drops an enrolled runner.
+  const fileBacked = registryBacking(shared);
   const verifyGitHubIdentity = verifier(
     poolHttpUrl(env.POSTBOX_POOL_GITHUB_API_URL ?? 'https://api.github.com'),
   );
   const database = new Database(config.dbPath);
   const store = new SqliteStore(config.dbPath, () => database);
   let app: ReturnType<typeof buildApp> | undefined;
+  let stopWatching: (() => void) | undefined;
   try {
     const services = buildServices(config, store);
     const invites = new PoolInvitesService({
@@ -111,21 +268,28 @@ export async function runPoolCoordinator(env: NodeJS.ProcessEnv = process.env): 
       bus: services.bus,
       wakeup: services.wakeup,
     });
-    app = buildApp(services);
+    // Factory Web Portal (Spec 054): durable sessions in the coordinator's own SQLite file.
+    const portal = getSharedPortalConfig(shared);
+    const portalAuth = portal
+      ? new PortalAuthService({ store, shared, coordinatorUrl, portal, database })
+      : undefined;
+    app = buildApp(services, { portalAuth, coordinatorUrl });
     registerPoolJoinRoutes(app, invites);
+    // Live registry sync from the private configuration file, if the registry came from one.
+    if (env.SHARED_CONFIG_FILE) {
+      stopWatching = watchSharedConfiguration(shared, env.SHARED_CONFIG_FILE, fileBacked);
+      const stop = stopWatching;
+      app.addHook('onClose', async () => stop());
+    }
     const address = await app.listen({ host: config.host, port: config.port });
     let closing: Promise<void> | undefined;
-    const shutdown = () => {
+    const close = () => {
       closing ??= app!.close().finally(() => store.close());
-      void closing.catch(() => {
-        logger.error('pool coordinator shutdown failed');
-        process.exitCode = 1;
-      });
+      return closing;
     };
-    process.once('SIGINT', shutdown);
-    process.once('SIGTERM', shutdown);
-    logger.info({ address }, 'postbox pool coordinator HTTP listening');
+    return { app, address, shared, database, store, invites, portalAuth, close };
   } catch (error) {
+    stopWatching?.();
     try {
       await app?.close();
     } finally {
@@ -135,10 +299,42 @@ export async function runPoolCoordinator(env: NodeJS.ProcessEnv = process.env): 
   }
 }
 
+export async function runPoolCoordinator(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  const handle = await startPoolCoordinator(env);
+  const shutdown = () => {
+    void handle.close().catch(() => {
+      logger.error('pool coordinator shutdown failed');
+      process.exitCode = 1;
+    });
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+  logger.info({ address: handle.address }, 'postbox pool coordinator HTTP listening');
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   process.umask(0o077);
-  void runPoolCoordinator().catch(() => {
-    logger.error('pool coordinator startup failed');
-    process.exitCode = 1;
-  });
+  const argv = process.argv.slice(2);
+  // `init` / `repo add|list` / `service install` are offline provisioning commands; `start` or no
+  // subcommand boots the coordinator. Help prints the coordinator CLI usage.
+  const help = argv[0] === 'help' || argv[0] === '--help' || argv[0] === '-h';
+  if (isCoordinatorInitCommand(argv) || help)
+    void runCoordinatorCli(help ? ['--help'] : argv).then(
+      (code) => {
+        process.exitCode = code;
+      },
+      () => {
+        logger.error('postbox coordinator command failed');
+        process.exitCode = 1;
+      },
+    );
+  else if (argv[0] === 'start' || argv.length === 0)
+    void runPoolCoordinator().catch(() => {
+      logger.error('pool coordinator startup failed');
+      process.exitCode = 1;
+    });
+  else {
+    process.stderr.write(`postbox coordinator: unknown subcommand "${argv[0]}"\n`);
+    process.exitCode = 2;
+  }
 }
