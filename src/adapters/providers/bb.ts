@@ -2,6 +2,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { ProviderDriverId } from '../../domain/wave1-types';
 import { ClaudeCodeDriver } from './claude-code';
 import { CodexDriver } from './codex';
+import { ClaudexorDriver, type ClaudexorDriverOptions } from './claudexor';
+import { GatewayClaudeDriver, type GatewayClaudeDriverOptions } from './gateway-claude';
 import { classifyProviderQuota } from './quota';
 import {
   checkedCwd,
@@ -413,8 +415,16 @@ type ProviderOptions = {
   'claude-code'?: ProviderDriverOptions;
   codex?: ProviderDriverOptions;
   bb?: BbDriverOptions;
+  claudexor?: ClaudexorDriverOptions;
+  glm?: Omit<GatewayClaudeDriverOptions, 'provider'>;
+  kimi?: Omit<GatewayClaudeDriverOptions, 'provider'>;
 };
 
+/**
+ * Every driver Postbox can run. `claudexor`, `glm`, and `kimi` are unconfigured
+ * unless given a daemon / gateway, so `detect()` reports null for them and they
+ * never advertise a slot by default (055 FR-004/FR-006/FR-008).
+ */
 export function createProviderDrivers(
   options: ProviderOptions = {},
 ): Record<ProviderDriverId, ProviderDriver> {
@@ -422,6 +432,9 @@ export function createProviderDrivers(
     'claude-code': new ClaudeCodeDriver(options['claude-code']),
     codex: new CodexDriver(options.codex),
     bb: new BbDriver(options.bb),
+    claudexor: new ClaudexorDriver(options.claudexor),
+    glm: new GatewayClaudeDriver({ ...options.glm, provider: 'glm' }),
+    kimi: new GatewayClaudeDriver({ ...options.kimi, provider: 'kimi' }),
   };
 }
 

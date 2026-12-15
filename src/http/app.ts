@@ -17,6 +17,18 @@ import { registerModelsRoutes } from './routes/models';
 import { registerTopicRoutes } from './routes/topics';
 import { registerRequestReplyRoutes } from './routes/requestreply';
 import { registerStorageRoutes } from './routes/storage';
+import type {
+  PortalSessionGuard,
+  RunnerTokenAuthenticator,
+  VaultUpstreamOverrides,
+} from '../domain/credential-plane';
+import { registerCredentialPortalRoutes } from './routes/credential-portal';
+import { registerLlmGatewayRoutes } from './routes/llm-gateway';
+import type Database from 'better-sqlite3';
+import { vaultUpstreamOverridesSchema } from '../contracts/credential-plane';
+import { conforms } from '../contracts/validation';
+import type { ClaudexorManager } from '../services/claudexor-manager';
+import { KeyVaultService } from '../services/key-vault';
 import { registerMissionControlRoutes } from './routes/mission-control';
 import { registerMissionControlWebRoutes } from './routes/mission-control-web';
 import { registerFactoryPortalRoutes } from './routes/factory-portal';
@@ -29,17 +41,105 @@ declare module 'fastify' {
   }
 }
 
+/**
+ * Spec 055 central credential plane, injected by the composition root. Every
+ * member is optional so existing `buildApp(services)` callers are unchanged;
+ * the routes mount only under the `shared` listener profile.
+ */
+export interface CredentialPlaneOptions {
+  /** Enables `POST /v1/llm/:provider/...` and the API key vault routes. */
+  keyVault?: KeyVaultService;
+  /** Enables the managed OAuth account and login job routes. */
+  claudexor?: ClaudexorManager;
+  /** Injected 054 boundary: Portal session + CSRF. Required for any portal route. */
+  sessionGuard?: PortalSessionGuard;
+  /** Runner bearer boundary for the gateway; defaults to the shared credential registry. */
+  authenticateRunner?: RunnerTokenAuthenticator;
+}
+
 export interface BuildAppOptions {
   forceCloseConnections?: true;
   /** Factory Web Portal identity service (Spec 054); built from the private `portal` block when omitted. */
   portalAuth?: PortalAuthService;
   /** Public coordinator origin; the portal binds its OAuth redirect and browser Origin checks to it. */
   coordinatorUrl?: string;
+  /** Spec 055 central credential plane (key vault, LLM gateway, Claudexor OAuth manager). */
+  credentialPlane?: CredentialPlaneOptions;
+}
+
+/**
+ * Inputs of the configured credential plane, as the shared coordinator's
+ * composition root holds them (055 FR-002, FR-003).
+ */
+export interface ConfiguredCredentialPlane {
+  /** The coordinator's SQLite connection: the same one its store writes to. */
+  database: Database.Database;
+  /** The 0600 32-byte master key `postbox coordinator init` wrote; a missing key is an error. */
+  vaultKeyPath: string;
+  /** Parsed `coordinator.json`; its optional `llmUpstreams` block overrides upstream base URLs. */
+  coordinatorConfig?: unknown;
+  /** Injected 054 boundary; without it the Portal routes stay unmounted. */
+  sessionGuard?: PortalSessionGuard;
+  claudexor?: ClaudexorManager;
+  authenticateRunner?: RunnerTokenAuthenticator;
+  /** Permit plain-HTTP loopback upstreams. Tests only. */
+  allowLoopbackHttp?: boolean;
+}
+
+/**
+ * The `llmUpstreams` block of `coordinator.json`: `{ glm, kimi, anthropic, openai }`
+ * base URLs, each SSRF-hardened by the vault when used. Absent means the presets.
+ */
+export function vaultUpstreamOverridesFrom(
+  coordinatorConfig: unknown,
+): VaultUpstreamOverrides | undefined {
+  if (typeof coordinatorConfig !== 'object' || coordinatorConfig === null) return undefined;
+  const block = (coordinatorConfig as Record<string, unknown>).llmUpstreams;
+  if (block === undefined) return undefined;
+  if (!conforms(vaultUpstreamOverridesSchema, block))
+    throw new PostboxError(
+      'BAD_REQUEST',
+      'coordinator.json llmUpstreams must map glm, kimi, anthropic, or openai to http(s) base URLs',
+    );
+  return block as VaultUpstreamOverrides;
+}
+
+/**
+ * The opt-in production credential plane: a persistent `KeyVaultService` on the
+ * coordinator's own SQLite connection, so keys, cooldowns and usage survive a
+ * restart, with upstream overrides from `coordinator.json`. The composition
+ * root passes the result to `buildApp(services, { credentialPlane })`; a bare
+ * `buildApp(services)` stays exactly as before (no routes, no vault).
+ */
+export function configuredCredentialPlane(
+  config: ConfiguredCredentialPlane,
+): CredentialPlaneOptions {
+  const upstreamOverrides = vaultUpstreamOverridesFrom(config.coordinatorConfig);
+  return {
+    keyVault: new KeyVaultService({
+      vaultKeyPath: config.vaultKeyPath,
+      database: config.database,
+      ...(upstreamOverrides === undefined ? {} : { upstreamOverrides }),
+      ...(config.allowLoopbackHttp === undefined
+        ? {}
+        : { allowLoopbackHttp: config.allowLoopbackHttp }),
+    }),
+    ...(config.sessionGuard === undefined ? {} : { sessionGuard: config.sessionGuard }),
+    ...(config.claudexor === undefined ? {} : { claudexor: config.claudexor }),
+    ...(config.authenticateRunner === undefined
+      ? {}
+      : { authenticateRunner: config.authenticateRunner }),
+  };
 }
 
 export function buildApp(services: Services, options: BuildAppOptions = {}): FastifyInstance {
-  // Portal options are wiring, not Fastify options, and must not reach the server constructor.
-  const { portalAuth: providedPortalAuth, coordinatorUrl, ...serverOptions } = options;
+  // Portal and credential plane options are wiring, not Fastify options, and must not reach the server constructor.
+  const {
+    portalAuth: providedPortalAuth,
+    coordinatorUrl,
+    credentialPlane,
+    ...serverOptions
+  } = options;
   // Fastify's own request logging is disabled; lifecycle logging is done
   // explicitly via the structured `logger` (Principle V), keeping the instance
   // type free of a specialized logger provider.
@@ -139,6 +239,20 @@ export function buildApp(services: Services, options: BuildAppOptions = {}): Fas
           })
         : undefined);
     registerFactoryPortalRoutes(app, { portalAuth, coordinatorUrl: origin });
+    // Central credential plane (055): the rotating LLM gateway and the Portal
+    // credential routes live only on the shared coordinator profile.
+    const { keyVault, claudexor, sessionGuard, authenticateRunner } = credentialPlane ?? {};
+    if (keyVault)
+      registerLlmGatewayRoutes(app, services, {
+        keyVault,
+        ...(authenticateRunner ? { authenticator: authenticateRunner } : {}),
+      });
+    if (sessionGuard && (keyVault || claudexor))
+      registerCredentialPortalRoutes(app, {
+        sessionGuard,
+        ...(keyVault ? { keyVault } : {}),
+        ...(claudexor ? { claudexor } : {}),
+      });
     app.setNotFoundHandler((request, reply) =>
       reply.status(404).send({
         code: 'NOT_FOUND',

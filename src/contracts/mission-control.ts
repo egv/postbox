@@ -33,7 +33,7 @@ const waitReasons = [
 ] as const satisfies readonly WaitReason[];
 const waitReason = literals(waitReasons);
 const memberState = literals(['spawning', 'active', 'dead', 'finished']);
-const provider = literals(['claude-code', 'codex', 'bb']);
+const provider = literals(['claude-code', 'codex', 'bb', 'claudexor', 'glm', 'kimi']);
 const waitCode = literals([
   ...waitReasons,
   'waiting_dependencies',

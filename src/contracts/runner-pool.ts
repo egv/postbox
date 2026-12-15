@@ -23,14 +23,21 @@ const poolRoleValues = [
   'reviewer',
   'qa',
 ] as const satisfies PoolInvite['allowedRoles'];
-const providers = ['claude-code', 'codex', 'bb'] as const satisfies readonly ProviderDriverId[];
+const providers = [
+  'claude-code',
+  'codex',
+  'bb',
+  'claudexor',
+  'glm',
+  'kimi',
+] as const satisfies readonly ProviderDriverId[];
 const poolRole = Type.Union(poolRoleValues.map((value) => Type.Literal(value)));
 const provider = Type.Union(providers.map((value) => Type.Literal(value)));
 const repoScope = Type.String({
   pattern: '^[A-Za-z0-9-]{1,39}/(?!\\.{1,2}$)[A-Za-z0-9_.-]{1,100}$',
 });
 const allowedRoles = Type.Array(poolRole, { minItems: 1, maxItems: 4, uniqueItems: true });
-const availableProviders = Type.Array(provider, { minItems: 1, maxItems: 3, uniqueItems: true });
+const availableProviders = Type.Array(provider, { minItems: 1, maxItems: 6, uniqueItems: true });
 const slotsAvailableMb = Type.Union([Type.Integer({ minimum: 0 }), Type.Null()]);
 export const inviteCodeSchema = Type.String({ pattern: '^[A-Za-z0-9_-]{43}$' });
 
