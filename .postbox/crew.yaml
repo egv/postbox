@@ -3,9 +3,8 @@ maxParallelWorkers: 2
 
 roles:
   planner:
-    provider: pi
-    model: google-ai-ultra/gemini-4-neon
-    reasoningLevel: medium
+    provider: acp-antigravity
+    model: gemini-4-neon
   worker:
     provider: pi
     model: zai/glm-5.4
