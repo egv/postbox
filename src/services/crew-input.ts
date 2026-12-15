@@ -38,6 +38,7 @@ import {
   type NativeInputBridge,
 } from './input-authority';
 import { InputDelivery, type Eligibility } from './input-delivery';
+import { MemberHealth } from './member-health';
 
 type Query = { runId?: string; itemId?: string; limit?: number; cursor?: string };
 type Command = { runId: string; key: string; expectedRevision: number };
@@ -92,6 +93,7 @@ const nextAction = {
 
 export class CrewInputService {
   readonly delivery: InputDelivery;
+  readonly health: MemberHealth;
   private readonly cursors: string;
 
   constructor(
@@ -124,6 +126,7 @@ export class CrewInputService {
       (run, duty) => this.dutyEligibility(run, duty),
       () => this.guards.maintenance(),
     );
+    this.health = new MemberHealth(store, clock, this.delivery, bridge, guards.publish);
   }
 
   get native() {
@@ -884,16 +887,19 @@ export class CrewInputService {
   outputCommitted(run: CrewRun, caller: Caller, record?: QuestionRecord, proof?: string) {
     if (record) this.invalidate(run, record, 'settled', false);
     if (proof !== undefined) this.closeJoin(run, caller.actorId);
+    this.health.recovered(run, caller.actorId);
   }
 
-  expectedWait(memberId: string, tenantId: string) {
+  expectedWait(memberId: string, tenantId: string, includeFailedTurn = true) {
     const member = this.store.getCrewMember(tenantId, memberId);
     const run = member && this.store.getCrewRun(tenantId, member.crewRunId);
     return (
       !!run &&
-      this.store
-        .listInput('question', { tenantId, runId: run.id, memberIndex: memberId })
-        .some(({ value }) => !closedQuestion(value) && !!this.recipient(run, value))
+      !terminalInputRun(run) &&
+      ((includeFailedTurn && !!member && this.health.blocked(member)) ||
+        this.store
+          .listInput('question', { tenantId, runId: run.id, memberIndex: memberId })
+          .some(({ value }) => !closedQuestion(value) && !!this.recipient(run, value)))
     );
   }
 
@@ -1022,6 +1028,19 @@ export class CrewInputService {
 
   private dutyEligibility(run: CrewRun, duty: Duty): Eligibility {
     if (duty.kind === 'notice' || duty.kind === 'followup') return 'eligible';
+    if (duty.kind === 'memberFailure') {
+      const health = duty.itemId ? this.get(run, 'memberHealth', duty.itemId) : undefined;
+      return health?.failure?.eventId === duty.eventId &&
+        this.health.lookup(health.threadId)?.owner.origin.threadId === duty.threadId
+        ? 'eligible'
+        : 'closed';
+    }
+    if (
+      duty.memberId &&
+      !terminalInputRun(run) &&
+      this.get(run, 'memberHealth', duty.memberId)?.failure
+    )
+      return 'blocked';
     if (duty.kind === 'join') {
       const member = duty.memberId && this.store.getCrewMember(run.tenantId, duty.memberId);
       return member && live(member) && member.bbThreadId === duty.threadId && !terminalInputRun(run)

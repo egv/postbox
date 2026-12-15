@@ -3119,7 +3119,8 @@ export class CrewService {
         run.state !== 'executing' ||
         this.input.manual(run) ||
         this.writerUncertain(run) ||
-        this.input.expectedWait(member.id, run.tenantId)
+        // A same-thread recovery may claim normally; only actual input holds forbid it.
+        this.input.expectedWait(member.id, run.tenantId, false)
       )
         return null;
       this.activateMember(caller);
@@ -3747,6 +3748,13 @@ export class CrewService {
    * eventually kills them.
    */
   private finishRunMembers(run: CrewRun, now: string): void {
+    for (const { key } of this.store.listInput('memberHealth', {
+      tenantId: run.tenantId,
+      runId: run.id,
+      index: 'blocked',
+    })) {
+      this.input.health.recovered(run, key);
+    }
     for (const member of this.store.listCrewMembers(run.id)) {
       this.store.releaseHeldReservationsByHolder(member.id, now);
       if (member.state !== 'finished' && member.state !== 'dead') {
@@ -4981,7 +4989,13 @@ export class CrewService {
     if (this.recoveryClosed) return;
     this.store.transaction(() => {
       const member = this.store.getCrewMember(tenantId, actorId);
-      if (!member || member.state === 'dead' || member.state === 'finished') return;
+      if (
+        !member ||
+        member.state === 'dead' ||
+        member.state === 'finished' ||
+        this.input.health.blocked(member)
+      )
+        return;
       const run = this.store.getCrewRun(tenantId, member.crewRunId);
       const now = this.clock.now().toISOString();
       this.store.updateCrewMember({ ...member, state: 'dead' });

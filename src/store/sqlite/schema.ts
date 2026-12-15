@@ -190,6 +190,8 @@ CREATE TRIGGER IF NOT EXISTS review_revision_insert AFTER INSERT ON review BEGIN
 END;
 CREATE INDEX IF NOT EXISTS ix_crew_input_run_page ON crew_run(tenant_id, id);
 CREATE INDEX IF NOT EXISTS ix_crew_input_member_thread ON crew_member(tenant_id, bb_thread_id);
+CREATE INDEX IF NOT EXISTS ix_live_member_thread ON crew_member(tenant_id, bb_thread_id)
+  WHERE state IN ('active', 'spawning');
 CREATE TABLE IF NOT EXISTS crew_input_lineage (id INTEGER PRIMARY KEY CHECK (id = 1));
 CREATE TABLE IF NOT EXISTS crew_input_record (
   sequence INTEGER PRIMARY KEY,

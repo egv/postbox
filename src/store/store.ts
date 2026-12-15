@@ -238,6 +238,7 @@ export interface Store {
   insertCrewMember(member: CrewMember): void;
   getCrewMember(tenantId: string, id: string): CrewMember | undefined;
   listCrewMembers(crewRunId: string): CrewMember[];
+  listLiveMemberThreads(tenantId: string, after: string, limit: number): string[];
   updateCrewMember(member: CrewMember): void;
   /** Resolve a crew member by its bb thread id (feature 003 identity). */
   getCrewMemberByThreadId(tenantId: string, bbThreadId: string): CrewMember | undefined;

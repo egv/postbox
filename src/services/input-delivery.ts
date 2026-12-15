@@ -13,11 +13,13 @@ const hintTypes = {
   answer: 'crew_input_answer',
   continuation: 'crew_input_continue',
   notice: 'crew_input_stall',
+  memberFailure: 'crew_member_failure',
 } as const;
 
 export type Eligibility = 'eligible' | 'blocked' | 'closed';
 
 export class InputDelivery {
+  beforeJoin?: (threadId: string) => Promise<void>;
   private closed = false;
   private timer?: NodeJS.Timeout;
   private queued = false;
@@ -176,13 +178,19 @@ export class InputDelivery {
     if (!this.bridge || this.closed || this.queued || duty.closed) return;
     this.store.afterCommit(() =>
       queueMicrotask(() => {
-        if (!this.closed) {
+        if (this.closed) return;
+        const send = () => {
           try {
             this.tryDelivery(run.tenantId, run.id, duty.eventId);
           } catch {
             /* Durable pending duty remains. */
           }
-        }
+        };
+        // A first turn may have failed before the host returned its spawn receipt.
+        // Read it before a join nudge could obscure the original failed turn.
+        if (duty.kind === 'join' && this.beforeJoin)
+          void this.beforeJoin(duty.threadId).then(send, send);
+        else send();
       }),
     );
   }
@@ -193,6 +201,7 @@ export class InputDelivery {
     const target = this.store.input('duty', tenantId, runId, eventId)?.value;
     if (!target || this.inFlight.has(target.threadId)) return;
     const now = this.clock.now().getTime();
+    let memberFailure = false;
     const eligible = this.store.transaction(() => {
       const slot = this.store.input('wakeSlot', tenantId, '', target.threadId)?.value;
       if (slot && now - slot.lastSent < 60_000) return false;
@@ -202,6 +211,12 @@ export class InputDelivery {
       const due = (candidate: CrewRun, input: Duty) => {
         const duty = this.refresh(candidate, input);
         if (!isDutyDue(duty, now)) return false;
+        // One durable send reservation per incident, including when coalesced with another duty.
+        if (duty.kind === 'memberFailure') {
+          memberFailure = true;
+          this.save(candidate, { ...duty, attempts: 1, closed: true });
+          return true;
+        }
         const attempt = duty.attempts % 5;
         const delay =
           offsets[attempt + 1] === undefined ? 0 : offsets[attempt + 1]! - offsets[attempt]!;
@@ -240,8 +255,9 @@ export class InputDelivery {
     timer.unref();
     const reservation = { controller, timer };
     this.inFlight.set(target.threadId, reservation);
-    const text =
-      target.kind === 'join'
+    const text = memberFailure
+      ? 'A Postbox crew member turn failed. Inspect blockedMembers in postbox_supervision (paginate all pages). Check the same thread and pending retries before recovery; do not replace the member or resubmit work.'
+      : target.kind === 'join'
         ? 'Postbox has recorded your crew membership. Retry your intended role action once.'
         : target.memberId
           ? 'Postbox has a crew input update. Query once with crew_input_query and follow the current phase instructions.'

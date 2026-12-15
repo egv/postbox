@@ -158,6 +158,25 @@ the consumer's current task, attempt and workspace. A wake or inbox
 acknowledgment leaves the duty open. If dispatch is UNKNOWN, inspect the
 original launch before trying a replacement.
 
+For **failed turns after confirmed dispatch**, paginate `postbox_supervision` through
+`cursor: null` and inspect `runs[].blockedMembers` even when a run is `executing`
+and `unknownDispatch` is false. Each entry identifies a member, thread, sanitized
+cause, last observed request (when available), queued work and up to 20 relevant
+current tasks/attempts. These are member incidents, not review verdicts or SHIP
+follow-ups. One incident gets one supervisor wake, not one per failed retry.
+
+Check the thread and current task before recovery. If work is queued or already
+running, inspect it instead of sending a second retry. For `throttled`, wait for
+backoff; for `quota_exhausted`, first restore capacity or obtain authorization
+for a compatible model override on that **same thread**. Editing repo defaults
+does not change a pinned run. Only with retry/spend authority, use BB's Retry
+on that thread or `bb thread retry <threadId> --turn <requestId>` for its current
+failed request. Never reopen the task or replace the reviewer for this. Resume
+with the original checkout, attempt, and any `crew_input_query` continuation.
+The incident clears on successful same-thread completion or accepted phase output;
+only a valid independent review counts as a verdict. Postbox does not schedule
+provider retries or cancel retries owned by BB.
+
 If you already have Git authority as the originating owner, perform the
 technical follow-through under that authority. Use `postbox_link_handoff` to
 pin the source SHIP duty, parked consumer, reviewed patch digest and base, and

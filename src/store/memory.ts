@@ -842,6 +842,13 @@ export class MemoryStore implements Store {
       .filter((m) => m.crewRunId === crewRunId)
       .map((m) => structuredClone(m));
   }
+  listLiveMemberThreads(tenantId: string, after: string, limit: number): string[] {
+    return [...this.crewMembers.values()]
+      .filter((m) => m.tenantId === tenantId && ['active', 'spawning'].includes(m.state))
+      .flatMap((m) => (m.bbThreadId && m.bbThreadId > after ? [m.bbThreadId] : []))
+      .sort()
+      .slice(0, limit);
+  }
   getCrewMemberByThreadId(tenantId: string, bbThreadId: string): CrewMember | undefined {
     for (const m of this.crewMembers.values()) {
       if (m.tenantId === tenantId && m.bbThreadId === bbThreadId) return structuredClone(m);

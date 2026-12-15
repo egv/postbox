@@ -1535,6 +1535,15 @@ export class SqliteStore implements Store {
     ) as CrewMemberRow[];
     return rows.map(toCrewMember);
   }
+  listLiveMemberThreads(tenantId: string, after: string, limit: number): string[] {
+    return this.stmt(
+      `SELECT bb_thread_id FROM crew_member
+      WHERE tenant_id = ? AND bb_thread_id > ? AND state IN ('active', 'spawning')
+      ORDER BY bb_thread_id LIMIT ?`,
+    )
+      .pluck()
+      .all(tenantId, after, limit) as string[];
+  }
   getCrewMemberByThreadId(tenantId: string, bbThreadId: string): CrewMember | undefined {
     const r = this.db
       .prepare('SELECT * FROM crew_member WHERE tenant_id = ? AND bb_thread_id = ?')
