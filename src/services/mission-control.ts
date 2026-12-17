@@ -22,7 +22,9 @@ import { MAX_RECENT_STEPS, sumTokenUsage } from '../domain/step-telemetry';
 import { isCurrentAttemptShipped } from '../domain/taskgraph';
 import type { CrewActivityEvent, CrewMember, CrewRun, Review, Task } from '../domain/types';
 import type {
+  BoardAttention,
   BoardTaskCardView,
+  BoardWaitReason,
   ContributorPoolNodeView,
   PipelineStage,
   ProviderDriverId,
@@ -31,8 +33,8 @@ import type {
   SlotProgressPulse,
   StageDurationTelemetry,
   TurnTokenUsage,
-  WaitReason,
 } from '../domain/wave1-types';
+import { projectAttention } from './mission-attention';
 import type { Store } from '../store/store';
 import { deriveRunTitle } from './crew';
 import type { PresenceService } from './presence';
@@ -46,7 +48,7 @@ type SlotTelemetry = Pick<
   SlotProgressPulse,
   'recentSteps' | 'stepCount' | 'activeSubagents' | 'tokenUsage'
 >;
-type Wait = { waitReason: WaitReason; waitDiagnostic?: WaitDiagnostic };
+type Wait = { waitReason: BoardWaitReason; waitDiagnostic?: WaitDiagnostic };
 type Entry = { run: CrewRun; shared?: SharedRunRecord; scope?: SharedScopeRecord; project: string };
 type RunData = {
   tasks: Task[];
@@ -86,10 +88,30 @@ function displayText(value: string, maxLength: number): string {
 }
 
 const diagnostic = (
-  waitReason: WaitReason,
+  waitReason: BoardWaitReason,
   detail: string,
   code: WaitDiagnostic['code'] = waitReason,
 ): Wait => ({ waitReason, waitDiagnostic: { code, detail } });
+
+function inputWait(item: BoardAttention): Wait {
+  switch (item.kind) {
+    case 'needsAuthor':
+      return diagnostic(
+        'waiting_on_github_author',
+        'Waiting for author input',
+        'awaiting_owner_input',
+      );
+    case 'needsSupervisor':
+      return diagnostic('waiting_on_supervisor', 'Waiting for technical coordination');
+    case 'deferred':
+      return diagnostic('input_deferred', 'Reminder deferred by supervisor');
+    case 'overdue':
+      return diagnostic('input_overdue', 'Reminder attempts exhausted');
+  }
+}
+function countAttention(items: { attention?: BoardAttention[] }[], kind: BoardAttention['kind']) {
+  return items.filter((item) => item.attention?.some((a) => a.kind === kind)).length;
+}
 
 function lifecycle(run: CrewRun, state: RunState, cutoff: number): RunLifecycleBucket {
   if (state === 'paused') return 'needs_attention';
@@ -340,12 +362,17 @@ export class MissionControlService {
         now,
       ),
     );
-    const needsAuthor = buckets.needsAttention.filter(({ ownerNeeded }) => ownerNeeded).length;
+    const visible = [...buckets.needsAttention, ...buckets.active];
     return {
       generatedAt: new Date(now).toISOString(),
       attentionCounts: {
-        needsAuthor,
-        needsTriage: buckets.needsAttention.length - needsAuthor,
+        needsAuthor: countAttention(visible, 'needsAuthor'),
+        needsSupervisor: countAttention(visible, 'needsSupervisor'),
+        overdue: countAttention(visible, 'overdue'),
+        deferred: countAttention(visible, 'deferred'),
+        needsTriage: buckets.needsAttention.filter(
+          (b) => b.waitReason === 'waiting_on_operator_triage' || !b.attention?.length,
+        ).length,
         silentSlots: live
           .flatMap(({ activeAssignments }) => activeAssignments)
           .filter(({ pulse }) => pulse.isSilent).length,
@@ -645,34 +672,15 @@ export class MissionControlService {
         .map((evidence) => [evidence.taskId, evidence]),
     );
     const charterHash = this.store.getRunGitState(run.tenantId, run.id)?.charterSha256;
-    const questions = this.store
-      .listInput('question', { tenantId: run.tenantId, runId: run.id })
-      .map(({ value }) => value.question)
-      .filter(({ state, holdActive }) => state === 'waiting_owner' && holdActive);
-    const pending = records.filter(
-      ({ kind, result, payload }) =>
-        kind === 'request' &&
-        (result.status === 'needs_decision' ||
-          (payload.shared === true && result.state === 'pending')),
+    const { indicators, byTask } = projectAttention(
+      this.store,
+      run,
+      shared,
+      data.tasks,
+      data.shipped,
+      records,
+      now,
     );
-    const ownerChanges = pending.filter(
-      ({ payload }) =>
-        !records.some(
-          (record) =>
-            record.kind === 'blocker' &&
-            record.key === payload.blockerId &&
-            record.payload.kind === 'execution_failure',
-        ),
-    );
-    const reason = String(run.summary?.reason ?? '');
-    const explicitOwner =
-      typeof run.summary?.ownerNeeded === 'boolean' ? run.summary.ownerNeeded : undefined;
-    const runNeedsOwner =
-      explicitOwner ??
-      (ownerChanges.length > 0 ||
-        questions.length > 0 ||
-        ['owner_decision', 'intake_gate'].includes(reason) ||
-        (reason === 'needs_decision' && pending.length === 0));
     const cards: Card[] = data.tasks.map((task) => {
       const reviews = data.reviews.get(task.id) ?? [];
       const lease = assignments.find(
@@ -690,24 +698,7 @@ export class MissionControlService {
           : isWorking(task)
             ? 'in_dev'
             : 'queued';
-      const taskOwner =
-        explicitOwner !== false &&
-        (questions.some(({ scope: input }) => 'taskId' in input && input.taskId === task.id) ||
-          ownerChanges.some(
-            ({ payload }) =>
-              Array.isArray(payload.affectedTaskIds) && payload.affectedTaskIds.includes(task.id),
-          ) ||
-          shared?.coordination?.outcomes.some(
-            ({ taskId, attempt, blocker }) =>
-              taskId === task.id &&
-              attempt === task.attempt &&
-              (blocker?.classification === 'owner_decision' ||
-                blocker?.classification === 'authority_decision'),
-          ) ||
-          (task.state === 'needs_human' &&
-            runNeedsOwner &&
-            !questions.length &&
-            !ownerChanges.length));
+      const attention = byTask.get(task.id) ?? [];
       const title = shared?.taskLabels[task.id]?.title ?? deriveRunTitle(task.description, task.id);
       const git = gitByTask.get(task.id);
       return {
@@ -722,18 +713,11 @@ export class MissionControlService {
         ...(task.workerHost || task.host ? { host: task.workerHost ?? task.host ?? null } : {}),
         attempt: task.attempt,
         maxAttempts: run.config.reviewIterationCap,
-        ownerNeeded: Boolean(taskOwner),
-        ...this.taskWait(
-          entry,
-          task,
-          stage,
-          Boolean(taskOwner),
-          data,
-          live,
-          state,
-          globalLive,
-          now,
-        ),
+        attention,
+        ownerNeeded: attention.some((a) => a.kind === 'needsAuthor'),
+        ...(attention[0]
+          ? inputWait(attention[0])
+          : this.taskWait(entry, task, stage, data, live, state, globalLive, now)),
         assignee:
           assignee && isLive(assignee)
             ? {
@@ -767,7 +751,7 @@ export class MissionControlService {
         ? 'delivered'
         : 'clarifying';
     const horizon = this.horizon(remaining, telemetry, stage);
-    const ownerNeeded = runNeedsOwner || cards.some((card) => card.ownerNeeded);
+    const ownerNeeded = indicators.some((a) => a.kind === 'needsAuthor');
     const wait = stalled
       ? diagnostic(
           'waiting_on_operator_triage',
@@ -775,12 +759,8 @@ export class MissionControlService {
         )
       : state === 'paused_limit'
         ? diagnostic('quota_hibernating', 'Waiting for provider quota', 'provider_quota_hold')
-        : ownerNeeded
-          ? diagnostic(
-              'waiting_on_github_author',
-              'Waiting for owner input',
-              'awaiting_owner_input',
-            )
+        : indicators[0]
+          ? inputWait(indicators[0])
           : bucket === 'needs_attention'
             ? diagnostic('waiting_on_operator_triage', 'An operator needs to inspect the run')
             : state === 'planning'
@@ -803,6 +783,7 @@ export class MissionControlService {
       bucket,
       stage,
       ownerNeeded,
+      attention: indicators,
       ...wait,
       currentWave,
       totalWaves,
@@ -815,9 +796,12 @@ export class MissionControlService {
         ).length,
         blockedTasks: cards.filter(({ state }) => state === 'blocked' || state === 'needs_human')
           .length,
-        needsAuthorTasks: cards.filter(({ ownerNeeded }) => ownerNeeded).length,
+        needsAuthorTasks: countAttention(cards, 'needsAuthor'),
+        needsSupervisorTasks: countAttention(cards, 'needsSupervisor'),
+        deferredTasks: countAttention(cards, 'deferred'),
+        overdueTasks: countAttention(cards, 'overdue'),
         needsTriageTasks: cards.filter(
-          ({ ownerNeeded, state }) => !ownerNeeded && state === 'needs_human',
+          ({ attention, state }) => !attention?.length && state === 'needs_human',
         ).length,
       },
       github: scope
@@ -846,7 +830,6 @@ export class MissionControlService {
     { run, shared }: Entry,
     task: Task,
     stage: PipelineStage,
-    ownerNeeded: boolean,
     data: RunData,
     live: CrewMember[],
     state: RunState,
@@ -854,12 +837,6 @@ export class MissionControlService {
     now: number,
   ): Wait {
     if (stage === 'delivered' || isWorking(task)) return noWait;
-    if (ownerNeeded)
-      return diagnostic(
-        'waiting_on_github_author',
-        'Waiting for owner input',
-        'awaiting_owner_input',
-      );
     if (task.state === 'needs_human' || state === 'paused')
       return diagnostic('waiting_on_operator_triage', 'An operator needs to inspect the task');
     const dependencyIds = task.dependsOn.filter((id) => !data.shipped.has(id));

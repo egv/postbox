@@ -179,8 +179,17 @@ export const crewTools: ToolDef[] = [
       const caller = requireCaller(ctx);
       const id = args.crewRunId as string;
       const view = crewRunView(services.crew.getRunDetail(caller, id));
-      const { stage, bucket, currentWave, totalWaves, ownerNeeded, waitReason, horizon, tasks } =
-        services.missionControl.getBoard(caller.tenantId, id);
+      const {
+        stage,
+        bucket,
+        currentWave,
+        totalWaves,
+        ownerNeeded,
+        attention,
+        waitReason,
+        horizon,
+        tasks,
+      } = services.missionControl.getBoard(caller.tenantId, id);
       const byId = new Map(tasks.map((task) => [task.taskId, task]));
       return {
         ...view,
@@ -189,6 +198,7 @@ export const crewTools: ToolDef[] = [
         currentWave,
         totalWaves,
         ownerNeeded,
+        attention,
         waitReason,
         horizon,
         tasks: view.tasks.map((task) => {
@@ -199,6 +209,7 @@ export const crewTools: ToolDef[] = [
                 stage: card.stage,
                 waveIndex: card.waveIndex,
                 ownerNeeded: card.ownerNeeded,
+                attention: card.attention,
                 waitReason: card.waitReason,
                 findingsSummary: card.findingsSummary,
                 decisionsCount: card.decisionsCount,

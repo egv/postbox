@@ -33,18 +33,23 @@ function failureAcknowledged(run: CrewListRun): boolean {
 }
 
 export function runAttention(run: CrewListRun): RunAttention | null {
-  if (run.state === 'failed' && failureAcknowledged(run)) return null;
+  if (run.state === 'done' || run.state === 'stopped') return null;
+  if (run.state === 'failed')
+    return failureAcknowledged(run) ? null : { ownerNeeded: false, attentionTier: 'needs_triage' };
   const reason = run.summary?.reason;
   const summaryOwnerNeeded = run.summary?.ownerNeeded;
+  // A legacy input count describes the inbox, not who must make a decision.
+  const unknownInput =
+    run.ownerNeeded === undefined &&
+    ((run.inputSupervision?.inputCounts?.waitingOwner ?? 0) > 0 ||
+      run.inputSupervision?.phase === 'planning_blocked');
   const ownerNeeded =
     run.ownerNeeded ??
     (typeof summaryOwnerNeeded === 'boolean' ? summaryOwnerNeeded : undefined) ??
-    ((run.inputSupervision?.inputCounts?.waitingOwner ?? 0) > 0 ||
-      run.inputSupervision?.phase === 'planning_blocked' ||
-      reason === 'needs_decision' ||
+    ((!unknownInput && reason === 'needs_decision') ||
       reason === 'owner_decision' ||
       reason === 'intake_gate');
-  if (!ownerNeeded && run.state !== 'paused' && run.state !== 'failed') return null;
+  if (!ownerNeeded && run.state !== 'paused' && !unknownInput) return null;
   return { ownerNeeded, attentionTier: ownerNeeded ? 'needs_owner' : 'needs_triage' };
 }
 

@@ -32,10 +32,26 @@ const waitReasons = [
   'silent_member',
 ] as const satisfies readonly WaitReason[];
 const waitReason = literals(waitReasons);
+const boardWaitReasons = [
+  ...waitReasons,
+  'waiting_on_supervisor',
+  'input_deferred',
+  'input_overdue',
+] as const;
+const boardWaitReason = literals(boardWaitReasons);
+const attention = Type.Optional(
+  Type.Array(
+    Type.Object({
+      kind: literals(['needsAuthor', 'needsSupervisor', 'deferred', 'overdue']),
+      reason: literals(['technical', 'owner_decision', 'approval']),
+      deferredUntil: Type.Optional(Type.String()),
+    }),
+  ),
+);
 const memberState = literals(['spawning', 'active', 'dead', 'finished']);
 const provider = literals(['claude-code', 'codex', 'bb']);
 const waitCode = literals([
-  ...waitReasons,
+  ...boardWaitReasons,
   'waiting_dependencies',
   'rework_affinity_hold',
   'run_parallel_cap',
@@ -108,7 +124,8 @@ const boardTaskCard = Type.Object({
   attempt: count,
   maxAttempts: count,
   ownerNeeded: Type.Boolean(),
-  waitReason,
+  attention,
+  waitReason: boardWaitReason,
   waitDiagnostic: Type.Optional(waitDiagnostic),
   assignee: nullable(
     Type.Object({
@@ -145,7 +162,8 @@ export const RunBoardProjectionSchema = Type.Object({
   bucket: literals(['needs_attention', 'active', 'recent_completed', 'history']),
   stage,
   ownerNeeded: Type.Boolean(),
-  waitReason,
+  attention,
+  waitReason: boardWaitReason,
   waitDiagnostic: Type.Optional(waitDiagnostic),
   currentWave: count,
   totalWaves: count,
@@ -160,6 +178,9 @@ export const RunBoardProjectionSchema = Type.Object({
     activeTasks: count,
     blockedTasks: count,
     needsAuthorTasks: count,
+    needsSupervisorTasks: Type.Optional(count),
+    deferredTasks: Type.Optional(count),
+    overdueTasks: Type.Optional(count),
     needsTriageTasks: count,
   }),
   github: nullable(
@@ -218,6 +239,9 @@ export const MissionControlSnapshotSchema = Type.Object({
   generatedAt: Type.String(),
   attentionCounts: Type.Object({
     needsAuthor: count,
+    needsSupervisor: Type.Optional(count),
+    overdue: Type.Optional(count),
+    deferred: Type.Optional(count),
     needsTriage: count,
     silentSlots: count,
     hibernatingSlots: count,

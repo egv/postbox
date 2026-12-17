@@ -142,12 +142,14 @@ export class MemoryStore implements Store {
   }
 
   listInput<K extends InputKind>(kind: K, filter: InputFilter): InputRecord<K>[] {
+    const keys = filter.keys && new Set(filter.keys);
     return structuredClone(
       [...this.inputRows.values()]
         .filter(
           (row) =>
             row.kind === kind &&
             row.tenantId === filter.tenantId &&
+            (!keys || keys.has(row.key)) &&
             (filter.runId === undefined || row.runId === filter.runId) &&
             (filter.index === undefined || row.index === filter.index) &&
             (filter.memberIndex === undefined ||

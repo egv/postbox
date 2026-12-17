@@ -1,5 +1,6 @@
 import { FIRST_PLAN, NativeLaunches, reviewAdmission, taskAdmission } from './native-launch';
 import type { LaunchRecord } from '../domain/crew-input';
+import { effectiveChangeRequests } from '../domain/change-requests';
 import { InputError, isInputId, neutralInputActor } from '../contracts/crew-input';
 import { CrewInputService, terminalInputRun } from './crew-input';
 import { InputDiagnosis } from './input-diagnosis';
@@ -1719,32 +1720,7 @@ export class CrewService {
     return tenant ? this.store.listCrewRecords(tenant, runId) : [];
   }
   private changeRequests(runId: string): CrewChangeRecord[] {
-    const records = this.changeRecords(runId);
-    return records
-      .filter((r) => r.kind === 'request')
-      .map((request) => {
-        const decision = records
-          .filter((r) => r.kind === 'decision' && r.payload.requestId === request.key)
-          .at(-1);
-        const applied = records.some(
-          (r) => r.kind === 'amendment' && r.payload.requestId === request.key,
-        );
-        const status = applied
-          ? 'applied'
-          : decision
-            ? decision.payload.decision === 'authorize'
-              ? 'pending'
-              : 'declined'
-            : request.result.status;
-        return {
-          ...request,
-          result: {
-            ...request.result,
-            status,
-            ...(decision ? { decision: decision.payload } : {}),
-          },
-        };
-      });
+    return effectiveChangeRequests(this.changeRecords(runId));
   }
   private pendingRequests(runId: string): CrewChangeRecord[] {
     return this.changeRequests(runId).filter(

@@ -390,6 +390,12 @@ describe('Feature 053 (FR-004): Unified Full-Width 3-Pane Mission Control Plugin
 
   it('mounts 3-pane console with positive getMissionControlNow, zero listRuns/redundant getRunBoard, single lazy History + Load more pagination, and pool Active/All toggle', async () => {
     const snapshot = makeSnapshot();
+    const active = snapshot.buckets.active[0]!;
+    active.attention = [{kind: 'deferred', reason: 'technical', deferredUntil: '2026-06-16T08:30:00Z'}];
+    active.tasks[0]!.attention = active.attention;
+    active.tasks[0]!.waitReason = 'input_deferred';
+    snapshot.attentionCounts.needsAuthor = 0;
+    snapshot.attentionCounts.deferred = 1;
     const page1: CrewHistoryResponse = {
       runs: [
         {
@@ -490,6 +496,12 @@ describe('Feature 053 (FR-004): Unified Full-Width 3-Pane Mission Control Plugin
 
     // Direct Now bucket label "Running" (not legacy "Active")
     expect(container.textContent).toContain('Running');
+    expect(container.textContent).toContain('Deferred: 1');
+    expect(container.textContent).toContain('Needs Author: 0');
+    const rail = findAll(container, n => n.tagName === 'BUTTON' && n.textContent.includes('Alpha Active Run'))[0]!;
+    expect(rail.textContent).toContain('Deferred');
+    expect(rail.textContent).not.toContain('Needs Author');
+    expect(container.textContent).toContain('Technical coordination until 2026-06-16 08:30 UTC');
 
     // Rail search input filters runs and preserves selected run across refreshed snapshots
     const searchInput = findAll(

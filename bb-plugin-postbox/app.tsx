@@ -6,7 +6,7 @@ import { createIdentityRegistry } from "./member-model";
 import { readMemberRuntime, type RuntimeObservation } from "./member-runtime";
 import { MemberOverview } from "./member-overview";
 import { createPollController, taskReviewLabel } from "./member-poll";
-import { ContributorPoolView, NowPulseStrip, PipelineBoard } from './mission-control-board';
+import { AttentionBadges, ContributorPoolView, NowPulseStrip, PipelineBoard } from './mission-control-board';
 import { MilestoneTimeline } from './milestone-timeline';
 import { ScopedApprovalModal, type ScopedApprovalTarget } from './scoped-approval-modal';
 import { NewCrewDrawer, type ProjectSpecsPreview } from './new-crew-drawer';
@@ -179,12 +179,14 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
+type RailRun = RunSummary & Pick<CrewBoardResponse, 'attention'> & { needsTriage?: boolean };
+
 function RunRow({
   run,
   onOpen,
   selected = false,
 }: {
-  run: RunSummary;
+  run: RailRun;
   onOpen: (id: string) => void;
   selected?: boolean;
 }) {
@@ -200,9 +202,12 @@ function RunRow({
         onClick={() => onOpen(run.id)}
       >
         <StatusDot state={run.state} />
-        <span className="min-w-0 flex-1 truncate">{run.title}</span>
-        {attention ? <span className="shrink-0 text-xs font-medium text-amber-700 dark:text-amber-400">
-          {attention.ownerNeeded ? 'Needs Author' : 'Needs Triage'}
+        <span className="min-w-0 flex-1">
+          <span className="block truncate">{run.title}</span>
+          {run.attention?.length ? <span className="mt-1 flex flex-wrap gap-1"><AttentionBadges items={run.attention} compact /></span> : null}
+        </span>
+        {run.needsTriage || (attention && !run.attention?.length) ? <span className="shrink-0 text-xs font-medium text-amber-700 dark:text-amber-400">
+          {!run.needsTriage && attention?.ownerNeeded ? 'Needs Author' : 'Needs Triage'}
         </span> : run.state === 'paused_limit' ? <span className="shrink-0 text-xs text-muted-foreground">Hibernating</span> : null}
         <span className="shrink-0 text-xs text-muted-foreground">
           {run.counts.shipped}/{run.counts.tasks}
@@ -216,12 +221,12 @@ function RunRow({
 function mergeRunSummaries(
   runs: RunSummary[],
   snapshot: MissionControlResponse | null,
-): RunSummary[] {
+): RailRun[] {
   if (!snapshot) return runs;
   const { needsAttention, active, recentCompleted } = snapshot.buckets;
   const boards = [...needsAttention, ...active, ...recentCompleted];
   const visible = new Set(boards.map(({ runId }) => runId));
-  const summaries = new Map(
+  const summaries = new Map<string, RailRun>(
     runs.map((run) => [
       run.id,
       {
@@ -240,6 +245,8 @@ function mergeRunSummaries(
       createdAt: board.createdAt,
       updatedAt: board.updatedAt,
       ownerNeeded: board.ownerNeeded,
+      attention: board.attention,
+      needsTriage: board.waitReason === 'waiting_on_operator_triage',
       counts: summary?.counts ?? {
         tasks: board.counts.totalTasks,
         shipped: board.counts.shippedTasks,
@@ -1949,6 +1956,15 @@ export function PostboxPage(props?: {
         <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
           <span className="rounded-full border border-border bg-card px-2 py-0.5">
             Needs Author: <strong>{counts.needsAuthor}</strong>
+          </span>
+          <span className="rounded-full border border-border bg-card px-2 py-0.5">
+            Needs Supervisor: <strong>{counts.needsSupervisor ?? 0}</strong>
+          </span>
+          <span className="rounded-full border border-border bg-card px-2 py-0.5">
+            Deferred: <strong>{counts.deferred ?? 0}</strong>
+          </span>
+          <span className="rounded-full border border-border bg-card px-2 py-0.5">
+            Overdue: <strong>{counts.overdue ?? 0}</strong>
           </span>
           <span className="rounded-full border border-border bg-card px-2 py-0.5">
             Needs Triage: <strong>{counts.needsTriage}</strong>
