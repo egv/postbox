@@ -446,7 +446,8 @@ export class SqliteStore implements Store {
       terms.push('index_key = ?');
       values.push(filter.index);
     }
-    if (filter.memberIndex !== undefined) {
+    if (filter.memberIndex === null) terms.push('member_index IS NULL');
+    else if (filter.memberIndex !== undefined) {
       terms.push('member_index = ?');
       values.push(filter.memberIndex);
     }

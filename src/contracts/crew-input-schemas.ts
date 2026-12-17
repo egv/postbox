@@ -62,7 +62,7 @@ const operations = {
   defer: {
     schema: 'InputDeferInputSchema',
     description:
-      'Defer reminders for a pending owner decision or deliberately rearm an exhausted duty.',
+      'Defer reminders, rearm an exhausted duty, or dismiss a diagnostic notice without resolving its underlying condition.',
   },
   adopt: {
     schema: 'InputAdoptInputSchema',

@@ -56,7 +56,7 @@ type Reply = ItemCommand & {
 };
 type Ack = ItemCommand & { replyId: string };
 type Continue = Ack & { ackId: string };
-type Defer = ItemCommand & { reason: string; action?: 'defer' | 'rearm' };
+type Defer = ItemCommand & { reason: string; action?: 'defer' | 'rearm' | 'dismiss' };
 export type InputProofs = { owner?: string; member?: string };
 
 interface CrewGuards {
@@ -348,7 +348,7 @@ export class CrewInputService {
         notice.closedAt && !notice.duty
           ? { state: 'closed', attempts: 0, rearmed: false, nextDue: null }
           : this.delivery.status(run, notice.duty),
-      ...(notice.duty?.deferredUntil
+      ...(!notice.closedAt && notice.duty?.deferredUntil
         ? { deferredUntil: new Date(notice.duty.deferredUntil).toISOString() }
         : {}),
     };
@@ -575,10 +575,21 @@ export class CrewInputService {
     if (notice) {
       if (notice.version !== input.expectedVersion) conflict('version_changed');
       if (notice.closedAt) conflict('scope_changed');
-      notice.duty = this.deferDuty(run, notice.duty, input as Defer);
+      const command = input as Defer;
+      const now = this.clock.now().toISOString();
+      if (command.action === 'dismiss') {
+        this.delivery.close(run, notice.duty);
+        notice.closedAt = now;
+        this.audit(run, actor, 'dismiss', notice.id);
+      } else {
+        if (this.silentDiagnostics(run)) conflict('scope_changed');
+        notice.duty = this.deferDuty(run, notice.duty, command);
+      }
       notice.version += 1;
-      notice.updatedAt = this.clock.now().toISOString();
-      this.save(run, 'notice', notice.id, notice, supervisorOriginKey(binding!.origin));
+      notice.updatedAt = now;
+      // 'open' tracks the observed predicate, not whether the owner dismissed
+      // its notification. Losing it here turns every snooze into a fresh wake.
+      this.save(run, 'notice', notice.id, notice, supervisorOriginKey(binding!.origin), 'open');
       return this.commit(run, actor, operation, input, () => this.publicNotice(run, notice));
     }
     if (!record) return missing();
@@ -665,7 +676,8 @@ export class CrewInputService {
               ? 'answer'
               : 'continuation';
         const command = input as Defer;
-        if (command.action !== 'rearm' && kind !== 'question') conflict('scope_changed');
+        if (command.action === 'dismiss' || (command.action !== 'rearm' && kind !== 'question'))
+          conflict('scope_changed');
         record.duties[kind] = this.deferDuty(run, record.duties[kind], command);
         if (command.action !== 'rearm')
           question.deferredUntil = new Date(record.duties[kind]!.deferredUntil!).toISOString();
@@ -686,6 +698,8 @@ export class CrewInputService {
       if (duty.rearmed || this.delivery.status(run, duty).state !== 'exhausted')
         conflict('delivery_not_rearmable');
       duty.rearmed = true;
+      duty.blocked = false;
+      delete duty.deferredUntil;
       duty.nextDue = this.clock.now().getTime();
     } else {
       duty.deferredUntil = this.clock.now().getTime() + 86_400_000;
@@ -1026,8 +1040,20 @@ export class CrewInputService {
     }
   }
 
+  private silentDiagnostics(run: CrewRun) {
+    return run.state === 'done' || run.state === 'stopped';
+  }
+
   private dutyEligibility(run: CrewRun, duty: Duty): Eligibility {
-    if (duty.kind === 'notice' || duty.kind === 'followup') return 'eligible';
+    if (duty.kind === 'followup') return 'eligible';
+    if (duty.kind === 'notice') {
+      if (this.silentDiagnostics(run)) return 'closed';
+      // A delivery page can precede this run's maintenance page on restart.
+      const row = duty.itemId && this.store.input('notice', run.tenantId, run.id, duty.itemId);
+      if (row && row.value.closedAt) return 'closed';
+      if (row && !row.memberIndex) return 'blocked';
+      return 'eligible';
+    }
     if (duty.kind === 'memberFailure') {
       const health = duty.itemId ? this.get(run, 'memberHealth', duty.itemId) : undefined;
       return health?.failure?.eventId === duty.eventId &&
@@ -1107,17 +1133,40 @@ export class CrewInputService {
     const originKey = owner && supervisorOriginKey(owner.origin);
     const now = this.clock.now().toISOString();
     let changed = false;
-    for (const row of this.store.listInput('notice', { ...filter, memberIndex: 'open' })) {
+    // Keep diagnostics visible in status, but only a silent stop record in the inbox.
+    if (this.silentDiagnostics(run)) {
+      for (const [key, episode] of episodes) {
+        if (episode.diagnosis.cause !== 'terminal_stopped') episodes.delete(key);
+      }
+    }
+    // Prefer the canonical episode; repair r14 deferred rows with a missing
+    // index, keeping the newest only when no canonical episode survived.
+    const tracked = this.store.listInput('notice', { ...filter, memberIndex: 'open' });
+    const detached = this.store.listInput('notice', { ...filter, memberIndex: null });
+    for (const row of [...tracked, ...detached.reverse()]) {
       const notice = row.value;
       const key = this.get(run, 'audit', notice.id)?.operation;
       if (!key || !episodes.delete(key)) {
         this.delivery.close(run, notice.duty);
-        notice.closedAt = now;
+        notice.closedAt ??= now;
         notice.updatedAt = now;
         notice.version += 1;
         this.save(run, 'notice', notice.id, notice, originKey, 'closed');
         changed = true;
-      } else if (owner && !notice.duty) {
+        continue;
+      }
+      if (
+        (notice.closedAt || this.silentDiagnostics(run)) &&
+        notice.duty &&
+        !this.delivery.current(run, notice.duty).closed
+      ) {
+        this.delivery.close(run, notice.duty);
+      }
+      if (!row.memberIndex) {
+        this.save(run, 'notice', notice.id, notice, originKey, 'open');
+        changed = true;
+      }
+      if (owner && !notice.closedAt && !notice.duty) {
         notice.duty = this.delivery.create(
           run,
           'notice',

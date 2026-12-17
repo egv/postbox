@@ -150,7 +150,8 @@ export class MemoryStore implements Store {
             row.tenantId === filter.tenantId &&
             (filter.runId === undefined || row.runId === filter.runId) &&
             (filter.index === undefined || row.index === filter.index) &&
-            (filter.memberIndex === undefined || row.memberIndex === filter.memberIndex) &&
+            (filter.memberIndex === undefined ||
+              (row.memberIndex ?? null) === filter.memberIndex) &&
             (filter.dueBy === undefined ||
               (row.kind === 'duty' && isDutyDue(row.value as Duty, filter.dueBy))) &&
             row.sequence > (filter.after ?? 0) &&

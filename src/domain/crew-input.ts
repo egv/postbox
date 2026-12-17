@@ -52,11 +52,15 @@ export type Duty = {
   blocked?: boolean;
   closed?: boolean;
 };
+export function exhausted(duty: Duty) {
+  return duty.attempts >= (duty.rearmed ? 10 : 5);
+}
+
 export function isDutyDue(duty: Duty, now: number) {
   return (
     !duty.closed &&
     !duty.blocked &&
-    duty.attempts < (duty.rearmed ? 10 : 5) &&
+    !exhausted(duty) &&
     Math.max(duty.nextDue, duty.deferredUntil ?? 0) <= now
   );
 }
@@ -177,7 +181,8 @@ export type InputFilter = {
   tenantId: string;
   runId?: string;
   index?: string;
-  memberIndex?: string;
+  /** null selects r14 notices whose episode index was lost on defer/rearm. */
+  memberIndex?: string | null;
   after?: number;
   through?: number;
   limit?: number;

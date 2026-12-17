@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { Clock } from '../domain/clock';
-import { isDutyDue, type Duty, type DutyKind } from '../domain/crew-input';
+import { exhausted, isDutyDue, type Duty, type DutyKind } from '../domain/crew-input';
 import { newId } from '../domain/ids';
 import { DEFAULT_TENANT, type CrewRun } from '../domain/types';
 import type { Store } from '../store/store';
@@ -75,7 +75,10 @@ export class InputDelivery {
       rearmed: false,
       nextDue: this.clock.now().getTime(),
     };
-    duty.blocked = this.eligibility(run, duty) === 'blocked';
+    const eligibility = this.eligibility(run, duty);
+    duty.blocked = eligibility === 'blocked';
+    // Terminal diagnostics retain a private inbox record but never wake a thread.
+    if (kind === 'notice' && eligibility === 'closed') duty.closed = true;
     this.save(run, duty);
     if (!duty.blocked || kind !== 'continuation') this.hint(run, duty, eventId);
     this.request(run, duty);
@@ -104,7 +107,7 @@ export class InputDelivery {
   }
 
   save(run: CrewRun, duty: Duty) {
-    const index = duty.closed ? 'closed' : 'pending';
+    const index = duty.closed ? 'closed' : exhausted(duty) ? 'exhausted' : 'pending';
     this.store.saveInput({
       kind: 'duty',
       tenantId: run.tenantId,
@@ -133,7 +136,7 @@ export class InputDelivery {
         ? 'closed'
         : eligibility === 'blocked' || this.inFlight.has(duty.threadId)
           ? 'blocked'
-          : duty.attempts >= (duty.rearmed ? 10 : 5)
+          : exhausted(duty)
             ? 'exhausted'
             : (duty.deferredUntil ?? 0) > this.clock.now().getTime()
               ? 'deferred'
@@ -315,12 +318,17 @@ export class InputDelivery {
       });
       for (const row of page) {
         try {
-          this.store.transaction(() => {
+          const due = this.store.transaction(() => {
             const run = this.store.getCrewRun(row.tenantId, row.runId);
             const duty = this.store.input('duty', row.tenantId, row.runId, row.key)?.value;
-            if (run && duty) this.refresh(run, duty);
+            if (!run || !duty) return false;
+            const current = this.refresh(run, duty);
+            // Lazily retire legacy exhausted rows in this bounded page, without
+            // clearing the stored attempts or the owner's one rearm allowance.
+            if (!current.closed && exhausted(current)) this.save(run, current);
+            return isDutyDue(current, this.clock.now().getTime());
           });
-          this.tryDelivery(row.tenantId, row.runId, row.key);
+          if (due) this.tryDelivery(row.tenantId, row.runId, row.key);
         } catch {
           /* Other recipients must still be considered. */
         }

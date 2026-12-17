@@ -144,6 +144,14 @@ for that decision, then end the turn. Reply through `postbox_input_reply`
 with guidance or a refusal under existing authority. A reply carries no graph
 edit, retry, acceptance or manual resume authority.
 
+For a diagnostic `kind: notice`, use `postbox_input_defer` with `action: dismiss`,
+a reason, a fresh key, the run and item IDs, and their current revision/version
+to silence this episode. Dismissal is not available for questions. It does not
+resume work, resolve a blocker, or acknowledge a SHIP. If the condition clears
+and later recurs, it gets a new notice. Done and stopped runs do not wake you
+for diagnostics; a stop can still appear in the inbox. Real follow-ups remain
+separate and require their own disposition.
+
 For protected planning, use `postbox_pause_crew` and `postbox_resume_crew`
 from this chat. Resume releases the manual pause. The asking member still
 acknowledges the exact answer, requests continuation, then commits its
