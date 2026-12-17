@@ -128,6 +128,7 @@
       },
       "x-transition-policy": {
         "defaultDeferHours": 24,
+        "dismissRequires": "open notice only; silence this episode without changing the underlying condition",
         "maximumRearmsPerDuty": 1,
         "rearmRequires": "current eligible exhausted duty, fresh key, revision and version"
       }
@@ -2019,7 +2020,7 @@
         },
         "action": {
           "type": "string",
-          "enum": ["defer", "rearm"],
+          "enum": ["defer", "rearm", "dismiss"],
           "default": "defer"
         }
       },

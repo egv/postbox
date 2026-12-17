@@ -322,7 +322,7 @@ export class MissionControlService {
       samples.set(entry.project, telemetry);
       const result = this.project(entry, state, bucket, telemetry, now, globalLive);
       live.push(...result.nodes);
-      if (bucket === 'needs_attention') buckets.needsAttention.push(result.board);
+      if (result.board.bucket === 'needs_attention') buckets.needsAttention.push(result.board);
       else if (bucket === 'active') buckets.active.push(result.board);
       else buckets.recentCompleted.push(result.board);
     }
@@ -605,6 +605,16 @@ export class MissionControlService {
     globalLive: number,
   ) {
     const { run, shared, scope } = entry;
+    const stalled =
+      !shared &&
+      !['done', 'failed', 'stopped'].includes(run.state) &&
+      this.store.listInput('memberHealth', {
+        tenantId: run.tenantId,
+        runId: run.id,
+        index: 'blocked',
+        limit: 1,
+      })[0]?.value.failure;
+    if (stalled) bucket = 'needs_attention';
     const data = this.data(entry);
     const waves = topologicalWaves(data.tasks);
     const members = this.store
@@ -758,8 +768,12 @@ export class MissionControlService {
         : 'clarifying';
     const horizon = this.horizon(remaining, telemetry, stage);
     const ownerNeeded = runNeedsOwner || cards.some((card) => card.ownerNeeded);
-    const wait =
-      state === 'paused_limit'
+    const wait = stalled
+      ? diagnostic(
+          'waiting_on_operator_triage',
+          `Member turn failed: ${stalled.cause}. Inspect Postbox supervision.`,
+        )
+      : state === 'paused_limit'
         ? diagnostic('quota_hibernating', 'Waiting for provider quota', 'provider_quota_hold')
         : ownerNeeded
           ? diagnostic(

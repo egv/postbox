@@ -31,7 +31,13 @@ export type Reply = {
   evidence: string[];
   createdAt: string;
 };
-export type DutyKind = 'question' | 'answer' | 'continuation' | 'notice' | 'join' | 'followup';
+export type DutyKind =
+  'question' | 'answer' | 'continuation' | 'notice' | 'join' | 'followup' | 'memberFailure';
+export type MemberFailureCause =
+  'quota_exhausted' | 'throttled' | 'provider_unavailable' | 'turn_failed';
+export type MemberObservation = { threadId: string; projectId: string; seq: number } & (
+  { cause: MemberFailureCause; requestId?: string; queued: boolean } | { cause?: undefined }
+);
 export type Duty = {
   kind: DutyKind;
   eventId: string;
@@ -46,11 +52,15 @@ export type Duty = {
   blocked?: boolean;
   closed?: boolean;
 };
+export function exhausted(duty: Duty) {
+  return duty.attempts >= (duty.rearmed ? 10 : 5);
+}
+
 export function isDutyDue(duty: Duty, now: number) {
   return (
     !duty.closed &&
     !duty.blocked &&
-    duty.attempts < (duty.rearmed ? 10 : 5) &&
+    !exhausted(duty) &&
     Math.max(duty.nextDue, duty.deferredUntil ?? 0) <= now
   );
 }
@@ -143,6 +153,17 @@ type InputRecords = {
   demand: { since: number; signature: string };
   launch: LaunchRecord;
   launchHistory: LaunchRecord;
+  memberHealth: {
+    seq: number;
+    threadId: string;
+    failure?: {
+      eventId: string;
+      cause: MemberFailureCause;
+      requestId?: string;
+      queued: boolean;
+      since: string;
+    };
+  };
 };
 export type InputKind = keyof InputRecords;
 export type InputRecord<K extends InputKind> = {
@@ -160,7 +181,8 @@ export type InputFilter = {
   tenantId: string;
   runId?: string;
   index?: string;
-  memberIndex?: string;
+  /** null selects r14 notices whose episode index was lost on defer/rearm. */
+  memberIndex?: string | null;
   after?: number;
   through?: number;
   limit?: number;

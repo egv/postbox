@@ -45,6 +45,7 @@ export interface EmbeddedEngine {
 }
 
 export interface EmbeddedEngineOptions {
+  watchMembers?: (health: import('./services/member-health').MemberMonitor) => () => void;
   /** Explicit plugin-local SQLite constructor; avoid BB's host module redirect. */
   openDatabase?: OpenSqliteDatabase;
   memberLimit?: number;
@@ -130,7 +131,10 @@ export async function startEmbeddedEngine(
   }
   let state: 'starting' | 'ready' | 'closed' = 'starting';
   let disposal: Promise<void> | undefined;
+  let stopWatching: (() => void) | undefined;
   const revoke = () => {
+    stopWatching?.();
+    stopWatching = undefined;
     services.wakeup.close();
     services.crew.revokeAdmission();
     services.consultations.revokeAdmission();
@@ -174,6 +178,7 @@ export async function startEmbeddedEngine(
     if (state !== 'starting') throw new Error('Postbox engine cannot activate twice');
     config.maxWorkers = memberLimit(value, baseline);
     state = 'ready';
+    if (authority) stopWatching = options.watchMembers?.(services.crew.input.health);
     services.reaper.start(config.heartbeatIntervalMs);
     services.retention.start(Math.max(config.retentionMs, 60_000));
     services.crew.startReviewRecoveryLoop(config.heartbeatIntervalMs);
@@ -186,7 +191,10 @@ export async function startEmbeddedEngine(
     return {
       baseUrl: addr.replace(/\/+$/, ''),
       identity: dataPath
-        ? Object.freeze({ engineBuildId: 'postbox-engine-0.2.0-r14-053-9c1f4a2e', dataPath })
+        ? Object.freeze({
+            engineBuildId: 'postbox-engine-0.2.0-r15-supervision-2f176e04df',
+            dataPath,
+          })
         : undefined,
       dispose,
       activate,

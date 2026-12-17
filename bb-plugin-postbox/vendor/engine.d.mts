@@ -28,6 +28,7 @@ export interface EmbeddedEngine {
 }
 
 export interface EmbeddedEngineOptions {
+  watchMembers?: (health: import('../../src/services/member-health').MemberMonitor) => () => void;
   openDatabase?: import('../../src/store/sqlite/sqlite-store').OpenSqliteDatabase;
   memberLimit?: number;
   deferActivation?: boolean;

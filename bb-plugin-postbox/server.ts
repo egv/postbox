@@ -9,6 +9,7 @@ import { createRequire } from 'node:module';
 import { registerConsultationTools, runConsultationCli } from './consultation-tools';
 import { createEngineService, engineIsCurrent, ENGINE_NOT_READY, readUntilAbort, type EngineSettings } from './lib/engine-service';
 import { reconcileEmbeddedHostLineage } from './lib/host-lineage';
+import { createMemberMonitor } from './lib/member-monitor';
 import { consultationSdkReads } from './consultation-sdk-reads';
 import { identityInput, identityOutput, identityResult } from './lib/runtime-identity';
 import { decisionUsage, workerDecisionRequest } from './lib/worker-decision';
@@ -72,7 +73,7 @@ function resolveEmbeddedDbPath(bb: BbPluginApi): string {
  * lifecycle. Returns the in-process base URL the panel RPCs and crew tools talk
  * to — so there is no external daemon in the normal path.
  */
-async function bootEmbeddedEngine(bb: BbPluginApi, settings: EngineSettings, signal: AbortSignal): Promise<EmbeddedEngine> {
+async function bootEmbeddedEngine(bb: BbPluginApi, settings: EngineSettings, signal: AbortSignal, monitor: ReturnType<typeof createMemberMonitor>): Promise<EmbeddedEngine> {
   const dbPath = resolveEmbeddedDbPath(bb);
   const host = settings.consultationHostId.trim();
   // BB's path installer preserves this source module URL, but redirects bare
@@ -90,6 +91,7 @@ async function bootEmbeddedEngine(bb: BbPluginApi, settings: EngineSettings, sig
     await bb.sdk.threads.send({ threadId, mode: "auto", input: [{ type: "text", text, mentions: [] }] });
   }, host && process.env.POSTBOX_SPAWNER !== "none" ? createOrdinaryConsultationRuntime(bb, host, signal) : undefined,
   { memberLimit: settings.globalMemberLimit, deferActivation: true, signal,
+    watchMembers: health => monitor(health, signal),
     openDatabase: path => new Database(path, { nativeBinding }),
     storageOptions: {
       resolveWorkspace: createStorageWorkspaceResolver(bb.sdk),
@@ -546,7 +548,8 @@ export default async function plugin(bb: BbPluginApi) {
       default: "",
     },
   });
-  const service = createEngineService(settings, (snapshot, signal) => bootEmbeddedEngine(bb, snapshot, signal),
+  const monitor = createMemberMonitor(bb);
+  const service = createEngineService(settings, (snapshot, signal) => bootEmbeddedEngine(bb, snapshot, signal, monitor),
     () => join(dirname(bb.storage.database().name), "crew-history.json"), message => bb.log.warn(message));
   bb.background.service('engine', { start: service.start });
   const { getConnection } = service;

@@ -220,6 +220,7 @@ export class SupervisionService {
       const originRuns = records.flatMap((record) => {
         if (record.kind !== 'origin') return [];
         const run = this.store.getCrewRun(caller.tenantId, record.runId);
+        const blockedMembers = run && this.input?.health.view(run);
         return run
           ? [
               {
@@ -228,6 +229,7 @@ export class SupervisionService {
                 revision: this.store.getCrewRevision(run.tenantId, run.id),
                 createdAt: run.createdAt,
                 unknownDispatch: this.crew.hasUnknownDispatch(run),
+                ...(blockedMembers?.length ? { blockedMembers } : {}),
               },
             ]
           : [];
