@@ -179,6 +179,8 @@ export type InputRecord<K extends InputKind> = {
 export type InputWrite<K extends InputKind> = Omit<InputRecord<K>, 'sequence'>;
 export type InputFilter = {
   tenantId: string;
+  /** Restrict a batch read to referenced records without loading the run's full history. */
+  keys?: readonly string[];
   runId?: string;
   index?: string;
   /** null selects r14 notices whose episode index was lost on defer/rearm. */

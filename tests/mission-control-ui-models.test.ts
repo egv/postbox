@@ -42,7 +42,7 @@ it('keeps paused and newly finished runs visible while retaining a collapsed his
   const options = { nowMs: Date.parse(now) };
   const groups = crewList.groupRuns(runs, false, options);
   expect(groups.map(({ bucket, runs: items }) => [bucket, items.map((item) => item.id)])).toEqual([
-    ['needs_attention', ['decision', 'input', 'failed', 'parked']],
+    ['needs_attention', ['decision', 'failed', 'input', 'parked']],
     ['active', ['hibernating', 'new-active-state', 'reviewing']],
     ['recent_completed', ['done', 'boundary']],
   ]);
@@ -54,9 +54,10 @@ it('keeps paused and newly finished runs visible while retaining a collapsed his
       ?.runs.map((r) => r.id),
   ).toEqual(['inactive', 'boundary', 'old']);
   expect(crewList.runAttention(runs[2]!)).toEqual({
-    ownerNeeded: true,
-    attentionTier: 'needs_owner',
+    ownerNeeded: false,
+    attentionTier: 'needs_triage',
   });
+  expect(crewList.runAttention({ state: 'done', createdAt: now, ownerNeeded: true })).toBeNull();
   expect(
     crewList.runAttention({
       state: 'paused',
@@ -70,7 +71,7 @@ it('keeps paused and newly finished runs visible while retaining a collapsed his
       createdAt: now,
       inputSupervision: { phase: 'planning_blocked' },
     })?.ownerNeeded,
-  ).toBe(true);
+  ).toBe(false);
 });
 
 it('preserves explicit triage classification when legacy signals suggest an owner decision', () => {
@@ -218,6 +219,34 @@ const snapshot: MissionControlSnapshot = {
   buckets: { needsAttention: [], active: [board], recentCompleted: [], historyCount: 0 },
   contributorPool: [node],
 };
+
+it('shows who can act on overdue and supervisor holds without implying an author summons', async () => {
+  const { createElement, renderToStaticMarkup } = await viewRenderer();
+  const path = '../bb-plugin-postbox/mission-control-board.tsx';
+  const { PipelineBoard } = await import(path);
+  const held = {
+    ...board,
+    tasks: [
+      {
+        ...task,
+        waitReason: 'input_overdue',
+        attention: [{ kind: 'overdue', reason: 'technical' }],
+      },
+      {
+        ...board.tasks[0],
+        waitReason: 'waiting_on_supervisor',
+        attention: [{ kind: 'needsSupervisor', reason: 'technical' }],
+      },
+    ],
+  };
+  const html = renderToStaticMarkup(
+    createElement(PipelineBoard, { board: held, splitInspector: true }),
+  );
+  expect(html).toContain('Needs Supervisor');
+  expect(html).toContain('Reminders exhausted');
+  expect(html.match(/<strong>Overdue<\/strong>/g)).toHaveLength(2);
+  expect(html).not.toContain('Needs Author');
+});
 
 it('renders dependency waves, exact blockers, findings and a timed or calibrating horizon', async () => {
   const { createElement, renderToStaticMarkup } = await viewRenderer();

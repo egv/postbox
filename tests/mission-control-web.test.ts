@@ -55,7 +55,37 @@ it('serves a self-contained dashboard and a deep-linked board with waves and liv
     { id: 'next', description: 'API_TOKEN=environment-secret', dependsOn: ['abc-secret'] },
   ]);
   const worker = callerFor('worker');
-  expect(crew.claimTask(worker, run.id)).not.toBeNull();
+  const claimed = crew.claimTask(worker, run.id)!;
+  const until = h.clock.now().getTime() + 3600000;
+  store.saveInput({
+    tenantId: 'default',
+    runId: run.id,
+    kind: 'question',
+    key: 'private-item',
+    value: {
+      threadId: 'private-origin',
+      memberAlias: 'private-alias',
+      duties: {},
+      question: {
+        kind: 'question',
+        runId: run.id,
+        itemId: 'private-item',
+        version: 2,
+        scope: { phase: 'worker', taskId: claimed.id, attempt: claimed.attempt },
+        category: 'technical',
+        askerActorId: worker.actorId,
+        roleKey: 'worker',
+        state: 'waiting_owner',
+        holdActive: true,
+        recipient: 'current',
+        question: 'private-body',
+        references: ['private-ref'],
+        createdAt: run.createdAt,
+        updatedAt: run.createdAt,
+        deferredUntil: new Date(until).toISOString(),
+      },
+    },
+  });
   h.services.presence.heartbeat(worker, undefined, { phase: 'testing', summary: 'tok_private' });
   h.clock.advanceMs(360_000);
   h.services.presence.heartbeat(worker);
@@ -89,6 +119,9 @@ it('serves a self-contained dashboard and a deep-linked board with waves and liv
   for (const text of [
     'Now Pulse',
     'Needs Author',
+    'Needs Supervisor',
+    'Deferred',
+    'Overdue',
     'Recently Finished (24h)',
     'History',
     'Live Contributor Pool',
@@ -113,7 +146,13 @@ it('serves a self-contained dashboard and a deep-linked board with waves and liv
   expect(snapshot.buckets.needsAttention).toMatchObject([{ runId: paused.id, ownerNeeded: true }]);
   expect(snapshot.buckets.historyCount).toBe(1);
   expect(snapshot.history).toMatchObject([{ runId: historical }]);
-  expect(snapshot.attentionCounts.silentSlots).toBe(1);
+  expect(snapshot.attentionCounts).toMatchObject({ silentSlots: 1, needsAuthor: 1, deferred: 1 });
+  expect(board.json().tasks[0]).toMatchObject({
+    ownerNeeded: false,
+    attention: [
+      { kind: 'deferred', reason: 'technical', deferredUntil: new Date(until).toISOString() },
+    ],
+  });
   expect(snapshot.contributorPool).toContainEqual(
     expect.objectContaining({
       providers: ['bb'],
@@ -156,6 +195,11 @@ it('serves a self-contained dashboard and a deep-linked board with waves and liv
       'unlabelled-secret',
       'environment-secret',
       'tok_private',
+      'private-item',
+      'private-body',
+      'private-ref',
+      'private-origin',
+      'private-alias',
       '/home/private',
       '/tmp/web-project',
       '<img src=x>',
@@ -195,6 +239,13 @@ it('serves a self-contained dashboard and a deep-linked board with waves and liv
   expect(fetched).toEqual(['/mission-control/data?projectPath=%2Ftmp%2Fweb-project']);
   expect(node('board').text).toContain('Wave 1 of 2 (calibrating)');
   expect(node('board').text).toContain('Waiting for Task 1');
+  expect(node('running').text).toContain('Deferred');
+  expect(node('board').text).toContain('Deferred');
+  expect(node('inspector').text).toContain(
+    'Technical coordination until ' +
+      new Date(until).toISOString().replace('T', ' ').slice(0, 16) +
+      ' UTC',
+  );
   expect(node('pool').text).toContain('Running tests');
   expect(node('pool').text).toContain('Silent 6m');
 });

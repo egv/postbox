@@ -269,6 +269,14 @@ export interface StageDurationTelemetry {
   p90Seconds: number | null;
 }
 
+export type BoardWaitReason =
+  WaitReason | 'waiting_on_supervisor' | 'input_deferred' | 'input_overdue';
+export interface BoardAttention {
+  kind: 'needsAuthor' | 'needsSupervisor' | 'deferred' | 'overdue';
+  reason: 'technical' | 'owner_decision' | 'approval';
+  deferredUntil?: string;
+}
+
 export interface BoardTaskCardView {
   taskId: string;
   title: string;
@@ -282,7 +290,8 @@ export interface BoardTaskCardView {
   attempt: number;
   maxAttempts: number;
   ownerNeeded: boolean;
-  waitReason: WaitReason;
+  attention?: BoardAttention[];
+  waitReason: BoardWaitReason;
   assignee: {
     actorId: string;
     githubLogin: string | null;
@@ -307,7 +316,8 @@ export interface RunBoardProjection {
   bucket: RunLifecycleBucket;
   stage: PipelineStage;
   ownerNeeded: boolean;
-  waitReason: WaitReason;
+  attention?: BoardAttention[];
+  waitReason: BoardWaitReason;
   currentWave: number;
   totalWaves: number;
   horizon: {
@@ -321,6 +331,9 @@ export interface RunBoardProjection {
     activeTasks: number;
     blockedTasks: number;
     needsAuthorTasks: number;
+    needsSupervisorTasks?: number;
+    deferredTasks?: number;
+    overdueTasks?: number;
     needsTriageTasks: number;
   };
   github: {
@@ -343,6 +356,9 @@ export interface MissionControlSnapshot {
   generatedAt: string;
   attentionCounts: {
     needsAuthor: number;
+    needsSupervisor?: number;
+    deferred?: number;
+    overdue?: number;
     needsTriage: number;
     silentSlots: number;
     hibernatingSlots: number;

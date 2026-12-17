@@ -4,7 +4,8 @@ import type {
   PipelineStage,
   SlotProgressPulse,
   TurnTokenUsage,
-  WaitReason,
+  BoardAttention,
+  BoardWaitReason,
 } from '../src/domain/wave1-types';
 
 type TaskCardData = CrewBoardResponse['tasks'][number];
@@ -29,7 +30,10 @@ const stageLabels: Record<PipelineStage, string> = {
   delivered: 'Delivered',
 };
 
-const waitLabels: Record<WaitReason, string> = {
+const waitLabels: Record<BoardWaitReason, string> = {
+  waiting_on_supervisor: 'Needs Supervisor',
+  input_deferred: 'Deferred',
+  input_overdue: 'Overdue',
   none: '',
   waiting_on_planner: 'Waiting for planner',
   waiting_on_github_author: 'Needs Author',
@@ -78,7 +82,10 @@ export function distinctSubtitle(title: string, description?: string | null): st
 
 function defaultInspectTask(tasks: ReadonlyArray<TaskCardData>): TaskCardData | undefined {
   return (
-    tasks.find((task) => task.state === 'needs_human' || task.ownerNeeded) ??
+    tasks.find((task) => task.ownerNeeded) ??
+    tasks.find(
+      (task) => task.state === 'needs_human' || task.attention?.some((a) => a.kind !== 'deferred'),
+    ) ??
     tasks.find((task) => task.stage === 'in_dev') ??
     tasks.find((task) => task.stage === 'in_review' || task.stage === 'in_qa') ??
     tasks.find((task) => task.stage !== 'delivered') ??
@@ -99,7 +106,48 @@ function age(timestamp: string | null, nowMs: number): string | null {
   return Number.isFinite(time) && Number.isFinite(nowMs) ? duration((nowMs - time) / 1000) : null;
 }
 
-function WaitBadge({ reason, detail }: { reason: WaitReason; detail?: string }) {
+const attentionNames = {
+  needsAuthor: 'Needs Author',
+  needsSupervisor: 'Needs Supervisor',
+  deferred: 'Deferred',
+  overdue: 'Overdue',
+};
+
+export function AttentionBadges({
+  items,
+  compact = false,
+}: {
+  items?: BoardAttention[];
+  compact?: boolean;
+}) {
+  return items?.map(({ kind, reason, deferredUntil }, index) => {
+    if (compact && items.findIndex((a) => a.kind === kind) !== index) return null;
+    const why =
+      reason === 'technical'
+        ? 'Technical coordination'
+        : reason === 'approval'
+          ? 'Approval required'
+          : 'Author decision';
+    const when = deferredUntil ? ` until ${deferredUntil.replace('T', ' ').slice(0, 16)} UTC` : '';
+    const detail = why + when + (kind === 'overdue' ? ' · Reminders exhausted' : '');
+    const tone =
+      kind === 'deferred'
+        ? 'bg-muted text-muted-foreground'
+        : 'bg-amber-500/15 text-amber-700 dark:text-amber-400';
+    return (
+      <span
+        key={`${kind}:${reason}`}
+        className={`rounded px-1.5 py-0.5 text-xs ${tone}`}
+        title={detail}
+      >
+        <strong>{attentionNames[kind]}</strong>
+        {!compact && ` · ${detail}`}
+      </span>
+    );
+  });
+}
+
+function WaitBadge({ reason, detail }: { reason: BoardWaitReason; detail?: string }) {
   const label = detail || waitLabels[reason];
   if (!label) return null;
   const tone =
@@ -237,6 +285,7 @@ export function NowPulseStrip({ snapshot }: { snapshot: MissionControlResponse }
     run.tasks
       .filter(
         (task) =>
+          task.attention?.length ||
           ['ready', 'blocked', 'needs_human', 'queued'].includes(task.state) ||
           task.stage === 'queued',
       )
@@ -267,6 +316,14 @@ export function NowPulseStrip({ snapshot }: { snapshot: MissionControlResponse }
           <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-medium text-amber-700 dark:text-amber-400">
             Needs Author {needsAuthor}
           </span>
+        )}
+        {(['needsSupervisor', 'deferred', 'overdue'] as const).map(
+          (kind) =>
+            (snapshot.attentionCounts[kind] ?? 0) > 0 && (
+              <span key={kind} className="rounded bg-muted px-1.5 py-0.5 font-medium">
+                {attentionNames[kind]} {snapshot.attentionCounts[kind]}
+              </span>
+            ),
         )}
         {needsTriage > 0 && (
           <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-medium text-amber-700 dark:text-amber-400">
@@ -313,10 +370,14 @@ export function NowPulseStrip({ snapshot }: { snapshot: MissionControlResponse }
                 <span className="break-words">
                   {run.title} · {shortTaskId(task.taskId, run.runId)}
                 </span>
-                <WaitBadge
-                  reason={task.waitReason}
-                  detail={blockers.length ? undefined : task.waitDiagnostic?.detail}
-                />
+                {task.attention?.length ? (
+                  <AttentionBadges items={task.attention} />
+                ) : (
+                  <WaitBadge
+                    reason={task.waitReason}
+                    detail={blockers.length ? undefined : task.waitDiagnostic?.detail}
+                  />
+                )}
                 {blockers.length > 0 && (
                   <span className="break-words text-muted-foreground">
                     {blockers.map((id) => shortTaskId(id, run.runId)).join(', ')}
@@ -411,9 +472,15 @@ function TaskCard({
         {task.host && (
           <span className="rounded border border-border px-1.5 py-0.5 font-mono">{task.host}</span>
         )}
-        {task.ownerNeeded && <WaitBadge reason="waiting_on_github_author" />}
-        {(!task.ownerNeeded || task.waitReason !== 'waiting_on_github_author' || detail) && (
-          <WaitBadge reason={task.waitReason} detail={detail} />
+        {task.attention?.length ? (
+          <AttentionBadges items={task.attention} />
+        ) : (
+          <>
+            {task.ownerNeeded && <WaitBadge reason="waiting_on_github_author" />}
+            {(!task.ownerNeeded || task.waitReason !== 'waiting_on_github_author' || detail) && (
+              <WaitBadge reason={task.waitReason} detail={detail} />
+            )}
+          </>
         )}
         <FindingBadges task={task} />
         {task.decisionsCount > 0 && (
@@ -490,10 +557,18 @@ function TaskXRayInspector({
       aria-label="Task X-Ray"
       className="space-y-2 rounded-md border border-border bg-muted/20 p-3 text-xs"
     >
+      {task.attention?.some((item) => item.reason !== 'approval') && (
+        <p className="text-muted-foreground">
+          {task.attention.some((item) => item.reason === 'owner_decision')
+            ? 'The supervisor can relay the decision from its private Postbox inbox.'
+            : 'The crew supervisor handles this technical hold. No author decision is required for it.'}
+        </p>
+      )}
       <div className="flex flex-wrap items-center gap-2">
         <span className="rounded bg-blue-500/15 px-1.5 py-0.5 font-mono text-[11px] font-semibold uppercase tracking-wide text-blue-700 dark:text-blue-400">
           Task X-Ray
         </span>
+        <AttentionBadges items={task.attention} />
         <span className="font-mono font-medium text-foreground">{shortKey}</span>
         <span className="rounded border border-border bg-card px-1.5 py-0.5">
           {stageLabels[task.stage]}
@@ -568,9 +643,7 @@ export function ContributorPoolView({
   filter: 'active' | 'all';
 }) {
   const visible = nodes.filter((node) =>
-    filter === 'all'
-      ? true
-      : node.activeAssignments.length > 0 || node.state === 'paused_limit',
+    filter === 'all' ? true : node.activeAssignments.length > 0 || node.state === 'paused_limit',
   );
   if (visible.length === 0) {
     return (
@@ -650,6 +723,7 @@ export function PipelineBoard({
       <header className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <h3 className="text-sm font-semibold">Task pipeline</h3>
+          <AttentionBadges items={board.attention} compact={board.tasks.length > 0} />
           <span className="rounded bg-muted px-1.5 py-0.5 text-xs tabular-nums text-muted-foreground">
             {board.counts.shippedTasks}/{board.counts.totalTasks} shipped
           </span>

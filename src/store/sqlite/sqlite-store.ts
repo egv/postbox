@@ -442,6 +442,10 @@ export class SqliteStore implements Store {
       terms.push('run_id = ?');
       values.push(filter.runId);
     }
+    if (filter.keys) {
+      terms.push('record_key IN (SELECT value FROM json_each(?))');
+      values.push(JSON.stringify(filter.keys));
+    }
     if (filter.index !== undefined) {
       terms.push('index_key = ?');
       values.push(filter.index);
