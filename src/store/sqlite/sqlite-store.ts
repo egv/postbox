@@ -442,11 +442,16 @@ export class SqliteStore implements Store {
       terms.push('run_id = ?');
       values.push(filter.runId);
     }
+    if (filter.keys) {
+      terms.push('record_key IN (SELECT value FROM json_each(?))');
+      values.push(JSON.stringify(filter.keys));
+    }
     if (filter.index !== undefined) {
       terms.push('index_key = ?');
       values.push(filter.index);
     }
-    if (filter.memberIndex !== undefined) {
+    if (filter.memberIndex === null) terms.push('member_index IS NULL');
+    else if (filter.memberIndex !== undefined) {
       terms.push('member_index = ?');
       values.push(filter.memberIndex);
     }
@@ -1534,6 +1539,15 @@ export class SqliteStore implements Store {
       crewRunId,
     ) as CrewMemberRow[];
     return rows.map(toCrewMember);
+  }
+  listLiveMemberThreads(tenantId: string, after: string, limit: number): string[] {
+    return this.stmt(
+      `SELECT bb_thread_id FROM crew_member
+      WHERE tenant_id = ? AND bb_thread_id > ? AND state IN ('active', 'spawning')
+      ORDER BY bb_thread_id LIMIT ?`,
+    )
+      .pluck()
+      .all(tenantId, after, limit) as string[];
   }
   getCrewMemberByThreadId(tenantId: string, bbThreadId: string): CrewMember | undefined {
     const r = this.db

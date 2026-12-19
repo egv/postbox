@@ -142,15 +142,18 @@ export class MemoryStore implements Store {
   }
 
   listInput<K extends InputKind>(kind: K, filter: InputFilter): InputRecord<K>[] {
+    const keys = filter.keys && new Set(filter.keys);
     return structuredClone(
       [...this.inputRows.values()]
         .filter(
           (row) =>
             row.kind === kind &&
             row.tenantId === filter.tenantId &&
+            (!keys || keys.has(row.key)) &&
             (filter.runId === undefined || row.runId === filter.runId) &&
             (filter.index === undefined || row.index === filter.index) &&
-            (filter.memberIndex === undefined || row.memberIndex === filter.memberIndex) &&
+            (filter.memberIndex === undefined ||
+              (row.memberIndex ?? null) === filter.memberIndex) &&
             (filter.dueBy === undefined ||
               (row.kind === 'duty' && isDutyDue(row.value as Duty, filter.dueBy))) &&
             row.sequence > (filter.after ?? 0) &&
@@ -841,6 +844,13 @@ export class MemoryStore implements Store {
     return [...this.crewMembers.values()]
       .filter((m) => m.crewRunId === crewRunId)
       .map((m) => structuredClone(m));
+  }
+  listLiveMemberThreads(tenantId: string, after: string, limit: number): string[] {
+    return [...this.crewMembers.values()]
+      .filter((m) => m.tenantId === tenantId && ['active', 'spawning'].includes(m.state))
+      .flatMap((m) => (m.bbThreadId && m.bbThreadId > after ? [m.bbThreadId] : []))
+      .sort()
+      .slice(0, limit);
   }
   getCrewMemberByThreadId(tenantId: string, bbThreadId: string): CrewMember | undefined {
     for (const m of this.crewMembers.values()) {

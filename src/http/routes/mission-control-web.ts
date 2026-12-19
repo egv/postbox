@@ -231,7 +231,10 @@ function githubLinks(github: CrewBoardResponse['github']): CrewBoardResponse['gi
 const waitLabels: Record<WaitDiagnostic['code'], string> = {
   none: 'Ready',
   waiting_on_planner: 'Waiting for the plan',
-  waiting_on_github_author: 'Waiting for owner input',
+  waiting_on_github_author: 'Waiting for author input',
+  waiting_on_supervisor: 'Waiting for technical coordination',
+  input_deferred: 'Reminder deferred by supervisor',
+  input_overdue: 'Reminder attempts exhausted',
   waiting_on_operator_triage: 'Waiting for triage',
   waiting_on_dependencies: 'Waiting for prerequisites',
   waiting_on_worker_slot: 'Waiting for a worker',
@@ -247,7 +250,7 @@ const waitLabels: Record<WaitDiagnostic['code'], string> = {
   global_member_cap: 'Global member slots are busy',
   low_host_memory: 'Waiting for host memory',
   provider_quota_hold: 'Waiting for provider quota',
-  awaiting_owner_input: 'Waiting for owner input',
+  awaiting_owner_input: 'Waiting for author input',
 };
 
 function publicWait(wait: WaitDiagnostic, labels: ReadonlyMap<string, string>): WaitDiagnostic {
@@ -284,6 +287,7 @@ function publicBoard(
     bucket: board.bucket,
     stage: board.stage,
     ownerNeeded: board.ownerNeeded,
+    attention: board.attention,
     waitReason: board.waitReason,
     ...(board.waitDiagnostic ? { waitDiagnostic: publicWait(board.waitDiagnostic, labels) } : {}),
     currentWave: board.currentWave,
@@ -313,6 +317,7 @@ function publicBoard(
       attempt: task.attempt,
       maxAttempts: task.maxAttempts,
       ownerNeeded: task.ownerNeeded,
+      attention: task.attention,
       waitReason: task.waitReason,
       ...(task.waitDiagnostic ? { waitDiagnostic: publicWait(task.waitDiagnostic, labels) } : {}),
       assignee: task.assignee
@@ -1108,6 +1113,21 @@ const historyPanel = byId('history');
 const keyFor = (value) => String(value ?? '').replaceAll('_', ' ');
 const tag = (value, kind) =>
   el('span', value, kind === true || kind === 'amber' ? 'tag amber' : kind ? 'tag ' + kind : 'tag');
+const attentionNames = { needsAuthor: 'Needs Author', needsSupervisor: 'Needs Supervisor', deferred: 'Deferred', overdue: 'Overdue' };
+function addAttention(target, item, compact = false) {
+  const shown = new Set();
+  for (const {kind, reason, deferredUntil} of item.attention || []) {
+    if (compact && shown.has(kind)) continue;
+    shown.add(kind);
+    const why = reason === 'technical' ? 'Technical coordination' : reason === 'approval' ? 'Approval required' : 'Author decision';
+    const when = deferredUntil ? ' until ' + deferredUntil.replace('T', ' ').slice(0, 16) + ' UTC' : '';
+    const detail = why + when + (kind === 'overdue' ? ' · Reminders exhausted' : '');
+    const badge = tag(attentionNames[kind], kind === 'deferred' ? '' : 'amber');
+    badge.title = detail;
+    target.append(badge);
+    if (!compact) target.append(el('span', detail, 'muted'));
+  }
+}
 const silence = (pulse) => 'Silent ' + Math.floor(pulse.silentSeconds / 60) + 'm';
 const tokens = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 });
 const cost = new Intl.NumberFormat('en-US', { maximumFractionDigits: 6, useGrouping: false });
@@ -1298,8 +1318,14 @@ function paintRuns(id, runs, attention) {
         ? 'Needs Author'
         : 'Needs Triage'
       : keyFor(run.state);
-    top.append(name, tag(badgeText, badgeKind));
+    top.append(name);
+    if (!run.attention?.length || run.waitReason === 'waiting_on_operator_triage') top.append(tag(run.waitReason === 'waiting_on_operator_triage' ? 'Needs Triage' : badgeText, badgeKind));
     button.append(top);
+    if (run.attention?.length) {
+      const badges = el('span', undefined, 'pills');
+      addAttention(badges, run, true);
+      button.append(badges);
+    }
     if (run.counts) {
       const sub = el('span', undefined, 'run-sub');
       if (run.totalWaves) sub.append(el('span', 'W' + run.currentWave + '/' + run.totalWaves));
@@ -1376,7 +1402,8 @@ function chooseDefaultTask(board) {
   if (!board?.tasks?.length) return null;
   if (selectedTaskId && board.tasks.some((t) => t.taskId === selectedTaskId)) return selectedTaskId;
   const priority =
-    board.tasks.find((t) => t.ownerNeeded || t.state === 'needs_human' || t.state === 'failed') ||
+    board.tasks.find((t) => t.ownerNeeded) ||
+    board.tasks.find((t) => t.attention?.some((a) => a.kind !== 'deferred') || t.state === 'needs_human' || t.state === 'failed') ||
     board.tasks.find((t) => t.stage === 'in_dev' || t.stage === 'in_review') ||
     board.tasks[0];
   return priority?.taskId ?? null;
@@ -1396,6 +1423,7 @@ function paintBoard(board) {
     el('h2', scrub(board.title)),
     tag(keyFor(board.state), board.bucket === 'needs_attention' ? 'amber' : board.state === 'done' ? 'green' : 'blue'),
   );
+  addAttention(heading, board, board.tasks.length > 0);
   addUsagePills(heading, board.tokenUsage);
   if (board.github?.issueUrl) heading.append(link('GitHub issue #' + board.github.issueNumber, board.github.issueUrl));
   if (board.github?.prUrl) heading.append(link('PR #' + board.github.prNumber, board.github.prUrl));
@@ -1526,7 +1554,7 @@ function paintBoard(board) {
       for (const task of stageTasks) {
         const card = el('article', undefined, 'card');
         if (task.taskId === selectedTaskId) card.setAttribute('aria-selected', 'true');
-        if (task.ownerNeeded || task.state === 'needs_human' || task.state === 'failed') {
+        if (task.ownerNeeded || task.attention?.some((a) => a.kind !== 'deferred') || task.state === 'needs_human' || task.state === 'failed') {
           card.setAttribute('data-attention', 'true');
         }
         card.addEventListener('click', () => selectTask(task.taskId));
@@ -1556,11 +1584,12 @@ function paintBoard(board) {
               'muted',
             ),
           );
-        } else if (task.waitDiagnostic && task.stage !== 'delivered') {
+        } else if (!task.attention?.length && task.waitDiagnostic && task.stage !== 'delivered') {
           card.append(el('p', scrub(task.waitDiagnostic.detail), 'muted'));
         }
 
         const pills = el('div', undefined, 'pills');
+        addAttention(pills, task);
         if (task.stage === 'delivered' && !task.findingsSummary.p1 && !task.findingsSummary.p2) {
           pills.append(tag('SHIP', 'green'));
         }
@@ -1629,11 +1658,18 @@ function paintInspector(board, detail) {
     if (task.assignee.provider) pills.append(tag(scrub(task.assignee.provider)));
     if (task.assignee.host) pills.append(tag(scrub(task.assignee.host)));
   }
+  addAttention(pills, task);
   if (task.assignee?.pulse?.tokenUsage) addUsagePills(pills, task.assignee.pulse.tokenUsage);
   if (task.reviewedSha) pills.append(tag('SHA ' + String(task.reviewedSha).slice(0, 7)));
   insp.append(pills);
 
-  if (operatorMode && (pendingReqs.length > 0 || task.state === 'needs_human' || task.state === 'failed' || task.ownerNeeded)) {
+  if (task.attention?.some((item) => item.reason !== 'approval')) {
+    const hint = task.attention.some((item) => item.reason === 'owner_decision')
+      ? 'The supervisor can relay the decision from its private Postbox inbox.'
+      : 'The crew supervisor handles this technical hold. No author decision is required for it.';
+    insp.append(el('p', hint, 'muted'));
+  }
+  if (operatorMode && (pendingReqs.length > 0 || task.state === 'needs_human' || task.state === 'failed' || (task.ownerNeeded && !task.attention?.length))) {
     const actionBox = el('div', undefined, 'insp-box');
     actionBox.setAttribute('data-alert', 'true');
     actionBox.append(
@@ -1913,15 +1949,18 @@ async function refresh() {
 
     for (const [id, chipId, field] of [
       ['author-count', 'chip-author', 'needsAuthor'],
+      ['supervisor-count', 'chip-supervisor', 'needsSupervisor'],
+      ['deferred-count', 'chip-deferred', 'deferred'],
+      ['overdue-count', 'chip-overdue', 'overdue'],
       ['triage-count', 'chip-triage', 'needsTriage'],
       ['silent-count', 'chip-silent', 'silentSlots'],
       ['quota-count', 'chip-quota', 'hibernatingSlots'],
     ]) {
-      const val = snapshot.attentionCounts[field];
+      const val = snapshot.attentionCounts[field] ?? 0;
       const dd = byId(id);
       if (dd) dd.textContent = val;
       const chip = byId(chipId);
-      if (chip) chip.setAttribute('data-alert', String(val > 0));
+      if (chip) chip.setAttribute('data-alert', String(field !== 'deferred' && val > 0));
     }
 
     paintPool(snapshot.contributorPool, runTitleMap);
@@ -2086,6 +2125,9 @@ const html = `<!doctype html>
     <h2 id="now-heading" class="pulse-label">Now Pulse</h2>
     <dl class="metrics">
       <div id="chip-author" class="metric-chip"><dt>Needs Author</dt><dd id="author-count">—</dd></div>
+      <div id="chip-supervisor" class="metric-chip"><dt>Needs Supervisor</dt><dd id="supervisor-count">—</dd></div>
+      <div id="chip-deferred" class="metric-chip"><dt>Deferred</dt><dd id="deferred-count">—</dd></div>
+      <div id="chip-overdue" class="metric-chip"><dt>Overdue</dt><dd id="overdue-count">—</dd></div>
       <div id="chip-triage" class="metric-chip"><dt>Needs Triage</dt><dd id="triage-count">—</dd></div>
       <div id="chip-silent" class="metric-chip"><dt>Silent Slots</dt><dd id="silent-count">—</dd></div>
       <div id="chip-quota" class="metric-chip"><dt>Hibernating Slots</dt><dd id="quota-count">—</dd></div>

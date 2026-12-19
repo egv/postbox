@@ -8,7 +8,12 @@ import type { PlanSubmissionInput } from '../../src/contracts/crew';
 import type { Store } from '../../src/store/store';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
+import {
+  createFakePluginHost,
+  makeThreadResponse,
+  makeTurnFailedEvent,
+} from '@get-bb/plugin-sdk/testing';
+import { createMemberMonitor } from '../lib/member-monitor';
 import { expect, it, vi } from 'vitest';
 import { loadConfig } from '../../src/config/config';
 import type { CrewMember, CrewRun, Task } from '../../src/domain/types';
@@ -559,6 +564,236 @@ for (const backend of ['memory', 'sqlite'] as const) {
       { native: true },
     ));
 
+  it(`${backend}: host failure is actionable despite healthy workers; reconcile lost events and fence delayed events`, () =>
+    fixture(
+      backend,
+      async (h) => {
+        const runId = await ownerStart(h);
+        await nativePlan(h, runId, [
+          { id: 'one', description: 'one' },
+          { id: 'two', description: 'two' },
+        ]);
+        const [writer, healthy] = h.services.store
+          .listCrewMembers(runId)
+          .filter((m) => m.role === 'worker');
+        const claim = json<Task>(await native(h, 'crew_claim_task', {}, writer!.bbThreadId!));
+        const threadId = writer!.bbThreadId!;
+        const health = h.services.crew.input.health;
+        const { bb, harness } = h.host;
+        const event = makeTurnFailedEvent({
+          threadId,
+          requestId: 'creq_failed',
+          turnId: 'turn_1',
+          inputAccepted: true,
+        });
+        let failed = true;
+        const thread = (id: string) =>
+          makeThreadResponse({
+            id,
+            projectId,
+            status: id === threadId && failed ? 'error' : 'idle',
+          });
+        harness.sdk.stub('threads.get', async ({ threadId }: { threadId: string }) =>
+          thread(threadId),
+        );
+        harness.sdk.stub('threads.list', async () => [
+          thread(threadId),
+          thread(healthy!.bbThreadId!),
+        ]);
+        harness.sdk.stub('threads.events.list', async () => [
+          {
+            threadId,
+            seq: failed ? 523 : 528,
+            scope: { kind: 'turn', turnId: failed ? 'turn_1' : 'turn_2' },
+            type: 'turn/completed',
+            data: { status: failed ? 'failed' : 'completed' },
+          },
+          {
+            threadId,
+            seq: 522,
+            scope: { kind: 'thread' },
+            type: 'provider/error',
+            data: {
+              message: '429 monthly Google AI Ultra third-party allowance exhausted PRIVATE_DETAIL',
+            },
+          },
+          { threadId, seq: 510, type: 'client/turn/requested', data: { requestId: 'creq_failed' } },
+        ]);
+        const monitor = createMemberMonitor(bb);
+        const signal = new AbortController().signal;
+        // Startup readback must recover even if the notification was lost while the engine was offline.
+        let stop = monitor(health, signal);
+        try {
+          await vi.waitFor(() => expect(health.blocked(writer!)).toBe(true));
+          stop();
+          stop = monitor(health, signal);
+          await harness.behavior.emitThreadEvent('turn.failed', event);
+          const other = json<Task>(await native(h, 'crew_claim_task', {}, healthy!.bbThreadId!));
+          expect(other.id).not.toBe(claim.id);
+          const result = await native(h, 'postbox_supervision', {});
+          expect(result).not.toContain('PRIVATE_DETAIL');
+          expect(json(result)).toMatchObject({
+            runs: [
+              {
+                state: 'executing',
+                blockedMembers: [
+                  {
+                    cause: 'quota_exhausted',
+                    threadId,
+                    requestId: 'creq_failed',
+                    tasks: [{ taskId: claim.id, attempt: claim.attempt }],
+                  },
+                ],
+              },
+            ],
+          });
+          expect(h.wakes.filter((w) => w.threadId === ownerContext.threadId)).toHaveLength(1);
+          failed = false;
+          await harness.behavior.emitThreadEvent('thread.idle', {
+            thread: thread(threadId),
+            lastAssistantText: null,
+          });
+          await vi.waitFor(() => expect(health.blocked(writer!)).toBe(false));
+          await harness.behavior.emitThreadEvent('turn.failed', event);
+          await new Promise(setImmediate);
+          expect(health.blocked(writer!)).toBe(false);
+          expect(h.services.store.getTask('default', claim.id)).toMatchObject({
+            state: 'claimed',
+            claimedBy: writer!.id,
+            attempt: claim.attempt,
+          });
+          // A new rejection before turn/started is a second incident, not another quota retry.
+          failed = true;
+          harness.sdk.stub('threads.events.list', async () => [
+            {
+              threadId,
+              seq: 535,
+              type: 'client/turn/rejected',
+              data: {
+                requestId: 'creq_rejected',
+                reason: 'rate-limit',
+                message: '429 retry in 30 seconds',
+              },
+            },
+          ]);
+          await harness.behavior.emitThreadEvent(
+            'turn.failed',
+            makeTurnFailedEvent({
+              threadId,
+              requestId: 'creq_rejected',
+              turnId: null,
+              inputAccepted: false,
+            }),
+          );
+          await vi.waitFor(() => expect(health.blocked(writer!)).toBe(true));
+          expect(json(await native(h, 'postbox_supervision', {}))).toMatchObject({
+            runs: [{ blockedMembers: [{ cause: 'throttled', requestId: 'creq_rejected' }] }],
+          });
+          expect(harness.inspection.sdk.callsTo('threads.retry')).toHaveLength(0);
+        } finally {
+          stop();
+        }
+      },
+      { native: true },
+    ));
+
+  it(`${backend}: first-turn quota rejection before the spawn receipt prevents even the join nudge`, () =>
+    fixture(
+      backend,
+      async (h) => {
+        const { bb, harness } = h.host;
+        const health = h.services.crew.input.health;
+        harness.sdk.stub('threads.get', async ({ threadId }: { threadId: string }) =>
+          makeThreadResponse({
+            id: threadId,
+            projectId,
+            status: threadId === ownerContext.threadId ? 'idle' : 'error',
+          }),
+        );
+        harness.sdk.stub('threads.events.list', async ({ threadId }: { threadId: string }) => [
+          {
+            threadId,
+            seq: 3,
+            type: 'client/turn/rejected',
+            data: {
+              requestId: 'creq_initial',
+              reason: 'rate-limit',
+              message: '429: exhausted monthly allowance',
+            },
+          },
+        ]);
+        const stop = createMemberMonitor(bb)(health, new AbortController().signal);
+        try {
+          const runId = await ownerStart(h);
+          const planner = member(h, runId, 'planner');
+          await vi.waitFor(() => expect(health.blocked(planner)).toBe(true));
+          expect(h.wakes.map((wake) => wake.threadId)).toEqual([ownerContext.threadId]);
+          expect(h.services.store.listCrewMembers(runId)).toHaveLength(1);
+        } finally {
+          stop();
+        }
+      },
+      { native: true },
+    ));
+
+  it(`${backend}: first-turn failure holds native membership and wakes the supervisor once`, () =>
+    fixture(
+      backend,
+      async (h) => {
+        const runId = await ownerStart(h);
+        const planner = member(h, runId, 'planner');
+        const health = h.services.crew.input.health;
+        const threadId = planner.bbThreadId!;
+        const failure = {
+          threadId,
+          projectId,
+          seq: 5,
+          requestId: 'creq_first',
+          queued: false,
+          cause: 'quota_exhausted',
+        } as const;
+        expect(health.page('', 5)).toContain(threadId);
+        health.observe({ ...failure, projectId: 'prj_foreign' });
+        expect(health.blocked(planner)).toBe(false);
+        const joins = h.wakes.filter((w) => w.threadId === threadId).length;
+        health.observe(failure);
+        health.observe(failure);
+        health.observe({ ...failure, seq: 8, requestId: 'creq_repeat' });
+        await maintenance(h, 3 * 60 * 60_000);
+        expect(h.services.crew.checkSpawnTimeouts(caller, runId).deadMembers).toEqual([]);
+        expect(h.services.reaper.sweep().deadActors).not.toContain(planner.id);
+        expect(h.wakes.filter((w) => w.threadId === threadId)).toHaveLength(joins);
+        expect(h.wakes.filter((w) => w.threadId === ownerContext.threadId)).toEqual([
+          expect.objectContaining({ text: expect.stringContaining('blockedMembers') }),
+        ]);
+        expect(json(await native(h, 'postbox_supervision', {}))).toMatchObject({
+          runs: [
+            {
+              state: 'planning',
+              unknownDispatch: false,
+              blockedMembers: [
+                {
+                  memberId: planner.id,
+                  threadId,
+                  role: 'planner',
+                  cause: 'quota_exhausted',
+                  requestId: 'creq_repeat',
+                },
+              ],
+            },
+          ],
+        });
+        health.observe({ threadId, projectId, seq: 7 });
+        expect(health.blocked(planner)).toBe(true);
+        health.observe({ threadId, projectId, seq: 10 });
+        health.observe(failure);
+        expect(health.blocked(planner)).toBe(false);
+        await nativePlan(h, runId, [{ id: 'one', description: 'continue original plan' }]);
+        expect(h.services.store.listTasks(runId)).toHaveLength(1);
+      },
+      { native: true },
+    ));
+
   it(`${backend}: protected worker and reviewer ask and commit the 200-character target through native HTTP`, () =>
     fixture(
       backend,
@@ -612,6 +847,36 @@ for (const backend of ['memory', 'sqlite'] as const) {
           ),
         ).toEqual(expect.stringContaining('reported completed'));
         const reviewReceipt = await continueRole('reviewer', reviewer.bbThreadId!);
+        const failure = {
+          threadId: reviewer.bbThreadId!,
+          projectId,
+          seq: 523,
+          requestId: 'creq_mid',
+          queued: false,
+          cause: 'throttled',
+        } as const;
+        const health = h.services.crew.input.health;
+        const artifact = h.services.store.getTask('default', task.id);
+        health.observe(failure);
+        expect(json(await native(h, 'postbox_supervision', {}))).toMatchObject({
+          runs: [
+            {
+              state: 'executing',
+              unknownDispatch: false,
+              blockedMembers: [
+                {
+                  memberId: reviewer.id,
+                  role: 'reviewer',
+                  cause: 'throttled',
+                  tasks: [{ taskId: task.id, attempt: task.attempt }],
+                },
+              ],
+            },
+          ],
+        });
+        expect(h.services.store.getTask('default', task.id)).toEqual(artifact);
+        expect(h.services.store.listReviewsForTask(task.id)).toHaveLength(0);
+        expect(h.services.missionControl.getBoard('default', runId).bucket).toBe('needs_attention');
         expect(
           json(
             await native(
@@ -628,6 +893,24 @@ for (const backend of ['memory', 'sqlite'] as const) {
             ),
           ),
         ).toEqual({ id: task.id, state: 'completed', attempt: task.attempt });
+        health.observe(failure);
+        denied(
+          await native(
+            h,
+            'crew_submit_review',
+            {
+              taskId: task.id,
+              expectedAttempt: task.attempt,
+              decision: 'SHIP',
+              feedback: 'delayed duplicate',
+              inputContinuationId: reviewReceipt,
+            },
+            reviewer.bbThreadId!,
+          ),
+          'FORBIDDEN',
+        );
+        expect(health.blocked(reviewer)).toBe(false);
+        expect(h.services.store.listReviewsForTask(task.id)).toHaveLength(1);
         expect(h.services.store.getCrewRun(caller.tenantId, runId)?.state).toBe('done');
       },
       { native: true },
@@ -856,6 +1139,55 @@ for (const backend of ['memory', 'sqlite'] as const) {
     );
   });
 }
+
+it('SQLite retains a failed turn, its reservation and single wake across restart and seven quota failures', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'postbox-member-reopen-'));
+  const options = { directory, clock: new FakeClock(), spawner: new FakeSpawner(), native: true };
+  let runId: string;
+  let reservation: string;
+  const failure = { projectId, cause: 'quota_exhausted', queued: false } as const;
+  try {
+    await fixture(
+      'sqlite',
+      async (h) => {
+        runId = await ownerStart(h);
+        const planner = member(h, runId, 'planner');
+        const actor = { ...caller, actorId: planner.id };
+        h.services.presence.heartbeat(actor);
+        reservation = h.services.reservations.reserve(actor, join(directory, 'owned'), runId).id;
+        h.services.crew.input.health.observe({
+          ...failure,
+          threadId: planner.bbThreadId!,
+          seq: 26,
+        });
+        await new Promise(setImmediate);
+        expect(h.wakes.filter((w) => w.threadId === ownerContext.threadId)).toHaveLength(1);
+      },
+      options,
+    );
+    options.clock.advanceMs(3 * 60 * 60_000);
+    await fixture(
+      'sqlite',
+      async (h) => {
+        const planner = member(h, runId, 'planner');
+        const threadId = planner.bbThreadId!;
+        expect(h.services.reaper.sweep().deadActors).not.toContain(planner.id);
+        expect(h.services.store.getReservation('default', reservation)?.state).toBe('held');
+        for (const seq of [26, 28, 30, 36, 42, 48, 56])
+          h.services.crew.input.health.observe({ ...failure, threadId, seq });
+        await maintenance(h);
+        expect(h.wakes).toHaveLength(0);
+        expect(h.spawner.requests).toHaveLength(1);
+        expect(h.services.crew.input.health.blocked(planner)).toBe(true);
+        await nativePlan(h, runId, [{ id: 'one', description: 'same planner recovered' }]);
+        expect(h.services.crew.input.health.blocked(planner)).toBe(false);
+      },
+      options,
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 it('SQLite reopens paused acknowledgement and restores the original expected wait before a sweep', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'postbox-030-reopen-'));
@@ -2457,8 +2789,7 @@ for (const backend of ['memory', 'sqlite'] as const) {
           h.services.crew.input.delivery.tick();
           await new Promise(setImmediate);
           expect.soft(h.wakes.map(({ threadId }) => threadId)).toContain('thread-109');
-          h.services.crew.input.delivery.tick();
-          await new Promise(setImmediate);
+          // Exhausted rows no longer consume page slots: both shared duties now fit on page two.
           expect
             .soft(h.wakes.filter(({ threadId }) => threadId === 'shared-thread'))
             .toHaveLength(1);
@@ -3391,6 +3722,201 @@ async function noticeOf(h: Fixture, runId: string, cause: string) {
 }
 
 for (const backend of ['memory', 'sqlite'] as const) {
+  it(`${backend}: defer, rearm and dismiss preserve one episode until the condition clears`, () =>
+    fixture(
+      backend,
+      async (h) => {
+        const runId = await ownerStart(h);
+        const notices = () =>
+          h.services.store.listInput('notice', runInput(runId)).map((row) => row.value);
+        const command = (key: string, action: string) => ({
+          runId,
+          key,
+          action,
+          reason: 'inspected pause',
+          itemId: notices()[0]!.id,
+          expectedVersion: notices()[0]!.version,
+          expectedRevision: revision(h, runId),
+        });
+        await native(h, 'postbox_pause_crew', { crewRunId: runId });
+        const original = notices()[0]!;
+        expect(original.diagnosis.cause).toBe('manual_pause');
+        json(await native(h, 'postbox_input_defer', command('snooze', 'defer')));
+        h.wakes.length = 0;
+        await maintenance(h, 600_000);
+        expect(notices()).toHaveLength(1);
+        expect(h.wakes.filter((w) => w.threadId === ownerContext.threadId)).toHaveLength(0);
+        for (let i = 0; i < 5; i++) await maintenance(h, 86_400_000);
+        expect(await noticeOf(h, runId, 'manual_pause')).toMatchObject({
+          delivery: { state: 'exhausted', attempts: 5 },
+        });
+        expect(
+          h.services.store.listInput('duty', {
+            ...runInput(runId),
+            index: 'pending',
+            memberIndex: ownerContext.threadId,
+          }),
+        ).toHaveLength(0);
+        json(await native(h, 'postbox_input_defer', command('rearm', 'rearm')));
+        await maintenance(h, 60_000);
+        expect(notices()).toHaveLength(1);
+        const dismiss = command('dismiss', 'dismiss');
+        const receipt = json(await native(h, 'postbox_input_defer', dismiss));
+        expect(receipt).toMatchObject({ item: { state: 'closed', delivery: { state: 'closed' } } });
+        expect(json(await native(h, 'postbox_input_defer', dismiss))).toEqual(receipt);
+        h.wakes.length = 0;
+        await maintenance(h, 2 * 86_400_000);
+        expect(notices()).toHaveLength(1);
+        expect(h.wakes.filter((w) => w.threadId === ownerContext.threadId)).toHaveLength(0);
+        expect(h.services.store.input('manual', 'default', runId, 'intent')?.value.paused).toBe(
+          true,
+        );
+        await native(h, 'postbox_resume_crew', { crewRunId: runId });
+        await native(h, 'postbox_pause_crew', { crewRunId: runId });
+        expect(
+          notices()
+            .filter((n) => !n.closedAt)
+            .map((n) => n.id),
+        ).toEqual([expect.any(String)]);
+        expect(notices().at(-1)?.id).not.toBe(original.id);
+      },
+      { native: true },
+    ));
+
+  it(`${backend}: restores a lone r14 defer and rejects dismissal of real questions`, () =>
+    fixture(
+      backend,
+      async (h) => {
+        const runId = await ownerStart(h);
+        const planner = member(h, runId, 'planner');
+        const asked = json<Receipt>(
+          await native(
+            h,
+            'crew_input_ask',
+            askPayload(runId, revision(h, runId), { phase: 'planning' }),
+            planner.bbThreadId!,
+          ),
+        );
+        denied(
+          await native(h, 'postbox_input_defer', {
+            ...pin(asked, 'not-a-notice', runId),
+            action: 'dismiss',
+            reason: 'invalid',
+          }),
+          'scope_changed',
+        );
+        expect(revision(h, runId)).toBe(asked.revision);
+        await native(h, 'postbox_pause_crew', { crewRunId: runId });
+        const { store } = h.services;
+        const notice = store.listInput('notice', runInput(runId))[0]!;
+        const run = store.getCrewRun('default', runId)!;
+        const duty = {
+          ...notice.value.duty!,
+          deferredUntil: h.clock.now().getTime() + 86_400_000,
+          attempts: 2,
+        };
+        h.services.crew.input.delivery.save(run, duty);
+        store.saveInput({
+          ...notice,
+          memberIndex: undefined,
+          value: { ...notice.value, duty, version: 2 },
+        });
+        await maintenance(h, 60_000);
+        expect(store.listInput('notice', runInput(runId))).toMatchObject([
+          { memberIndex: 'open', key: notice.key, value: { version: 2 } },
+        ]);
+        expect(await noticeOf(h, runId, 'manual_pause')).toMatchObject({
+          delivery: { state: 'deferred', attempts: 2 },
+        });
+        expect(
+          store.input('question', 'default', runId, asked.item.itemId)?.value.question.state,
+        ).toBe('waiting_owner');
+      },
+      { native: true },
+    ));
+
+  it(`${backend}: terminal notices retain evidence, repair r14 duplicates and never re-wake after reopen`, async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'postbox-terminal-'));
+    const options = {
+      directory,
+      store: backend === 'memory' ? new MemoryStore() : undefined,
+      clock: new FakeClock(),
+      native: true,
+    };
+    let runId!: string;
+    try {
+      await fixture(
+        backend,
+        async (h) => {
+          runId = await ownerStart(h);
+          h.wakes.length = 0;
+          h.services.crew.cancel(caller, runId);
+          await maintenance(h, 60_000);
+          expect(h.wakes.filter((w) => w.threadId === ownerContext.threadId)).toHaveLength(0);
+          const { store } = h.services;
+          const run = store.getCrewRun('default', runId)!;
+          expect(run.state).toBe('stopped');
+          const row = store.listInput('notice', runInput(runId))[0]!;
+          expect(row.value).toMatchObject({ diagnosis: { cause: 'terminal_stopped' } });
+          const audit = store.input('audit', 'default', runId, row.key)!;
+          // r14 left each snoozed notice without memberIndex and its own due duty.
+          for (const id of ['old-a', 'old-b']) {
+            const duty = {
+              ...row.value.duty!,
+              itemId: id,
+              eventId: `duty-${id}`,
+              closed: false,
+              attempts: 1,
+              deferredUntil: h.clock.now().getTime() + 86_400_000,
+            };
+            h.services.crew.input.delivery.save(run, duty);
+            store.saveInput({ ...audit, key: id });
+            store.saveInput({
+              ...row,
+              key: id,
+              memberIndex: undefined,
+              value: { ...row.value, id, duty, version: 2 },
+            });
+          }
+        },
+        options,
+      );
+      await fixture(
+        backend,
+        async (h) => {
+          for (let i = 0; i < 4; i++) await maintenance(h, 86_400_000);
+          expect(h.wakes).toHaveLength(0);
+          const rows = h.services.store.listInput('notice', runInput(runId));
+          expect(rows).toHaveLength(3);
+          expect(rows.filter((row) => !row.value.closedAt)).toHaveLength(1);
+          expect(
+            h.services.store.listInput('duty', { ...runInput(runId), index: 'pending' }),
+          ).toHaveLength(0);
+          expect(await noticeOf(h, runId, 'terminal_stopped')).toMatchObject({
+            delivery: { state: 'closed' },
+          });
+          const run = h.services.store.getCrewRun('default', runId)!;
+          expect(run.state).toBe('stopped');
+          // A real, unresolved supervision duty must not be silenced by the notice policy.
+          h.services.crew.input.delivery.create(
+            run,
+            'followup',
+            ownerContext.threadId,
+            '',
+            undefined,
+            undefined,
+            'legitimate-followup',
+          );
+          await new Promise(setImmediate);
+          expect(h.wakes.map((w) => w.threadId)).toEqual([ownerContext.threadId]);
+        },
+        options,
+      );
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   for (const action of ['cancel', 'pause'] as const) {
     it(`${backend}: IR1-01 maintenance preserves a concurrently committed ${action} after lost observation`, () =>
       fixture(

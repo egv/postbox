@@ -144,6 +144,14 @@ for that decision, then end the turn. Reply through `postbox_input_reply`
 with guidance or a refusal under existing authority. A reply carries no graph
 edit, retry, acceptance or manual resume authority.
 
+For a diagnostic `kind: notice`, use `postbox_input_defer` with `action: dismiss`,
+a reason, a fresh key, the run and item IDs, and their current revision/version
+to silence this episode. Dismissal is not available for questions. It does not
+resume work, resolve a blocker, or acknowledge a SHIP. If the condition clears
+and later recurs, it gets a new notice. Done and stopped runs do not wake you
+for diagnostics; a stop can still appear in the inbox. Real follow-ups remain
+separate and require their own disposition.
+
 For protected planning, use `postbox_pause_crew` and `postbox_resume_crew`
 from this chat. Resume releases the manual pause. The asking member still
 acknowledges the exact answer, requests continuation, then commits its
@@ -157,6 +165,25 @@ and act on its unresolved duties. Review the exact SHIP or blocker and inspect
 the consumer's current task, attempt and workspace. A wake or inbox
 acknowledgment leaves the duty open. If dispatch is UNKNOWN, inspect the
 original launch before trying a replacement.
+
+For **failed turns after confirmed dispatch**, paginate `postbox_supervision` through
+`cursor: null` and inspect `runs[].blockedMembers` even when a run is `executing`
+and `unknownDispatch` is false. Each entry identifies a member, thread, sanitized
+cause, last observed request (when available), queued work and up to 20 relevant
+current tasks/attempts. These are member incidents, not review verdicts or SHIP
+follow-ups. One incident gets one supervisor wake, not one per failed retry.
+
+Check the thread and current task before recovery. If work is queued or already
+running, inspect it instead of sending a second retry. For `throttled`, wait for
+backoff; for `quota_exhausted`, first restore capacity or obtain authorization
+for a compatible model override on that **same thread**. Editing repo defaults
+does not change a pinned run. Only with retry/spend authority, use BB's Retry
+on that thread or `bb thread retry <threadId> --turn <requestId>` for its current
+failed request. Never reopen the task or replace the reviewer for this. Resume
+with the original checkout, attempt, and any `crew_input_query` continuation.
+The incident clears on successful same-thread completion or accepted phase output;
+only a valid independent review counts as a verdict. Postbox does not schedule
+provider retries or cancel retries owned by BB.
 
 If you already have Git authority as the originating owner, perform the
 technical follow-through under that authority. Use `postbox_link_handoff` to

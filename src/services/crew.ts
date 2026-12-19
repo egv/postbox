@@ -1,5 +1,6 @@
 import { FIRST_PLAN, NativeLaunches, reviewAdmission, taskAdmission } from './native-launch';
 import type { LaunchRecord } from '../domain/crew-input';
+import { effectiveChangeRequests } from '../domain/change-requests';
 import { InputError, isInputId, neutralInputActor } from '../contracts/crew-input';
 import { CrewInputService, terminalInputRun } from './crew-input';
 import { InputDiagnosis } from './input-diagnosis';
@@ -1719,32 +1720,7 @@ export class CrewService {
     return tenant ? this.store.listCrewRecords(tenant, runId) : [];
   }
   private changeRequests(runId: string): CrewChangeRecord[] {
-    const records = this.changeRecords(runId);
-    return records
-      .filter((r) => r.kind === 'request')
-      .map((request) => {
-        const decision = records
-          .filter((r) => r.kind === 'decision' && r.payload.requestId === request.key)
-          .at(-1);
-        const applied = records.some(
-          (r) => r.kind === 'amendment' && r.payload.requestId === request.key,
-        );
-        const status = applied
-          ? 'applied'
-          : decision
-            ? decision.payload.decision === 'authorize'
-              ? 'pending'
-              : 'declined'
-            : request.result.status;
-        return {
-          ...request,
-          result: {
-            ...request.result,
-            status,
-            ...(decision ? { decision: decision.payload } : {}),
-          },
-        };
-      });
+    return effectiveChangeRequests(this.changeRecords(runId));
   }
   private pendingRequests(runId: string): CrewChangeRecord[] {
     return this.changeRequests(runId).filter(
@@ -3119,7 +3095,8 @@ export class CrewService {
         run.state !== 'executing' ||
         this.input.manual(run) ||
         this.writerUncertain(run) ||
-        this.input.expectedWait(member.id, run.tenantId)
+        // A same-thread recovery may claim normally; only actual input holds forbid it.
+        this.input.expectedWait(member.id, run.tenantId, false)
       )
         return null;
       this.activateMember(caller);
@@ -3747,6 +3724,13 @@ export class CrewService {
    * eventually kills them.
    */
   private finishRunMembers(run: CrewRun, now: string): void {
+    for (const { key } of this.store.listInput('memberHealth', {
+      tenantId: run.tenantId,
+      runId: run.id,
+      index: 'blocked',
+    })) {
+      this.input.health.recovered(run, key);
+    }
     for (const member of this.store.listCrewMembers(run.id)) {
       this.store.releaseHeldReservationsByHolder(member.id, now);
       if (member.state !== 'finished' && member.state !== 'dead') {
@@ -4981,7 +4965,13 @@ export class CrewService {
     if (this.recoveryClosed) return;
     this.store.transaction(() => {
       const member = this.store.getCrewMember(tenantId, actorId);
-      if (!member || member.state === 'dead' || member.state === 'finished') return;
+      if (
+        !member ||
+        member.state === 'dead' ||
+        member.state === 'finished' ||
+        this.input.health.blocked(member)
+      )
+        return;
       const run = this.store.getCrewRun(tenantId, member.crewRunId);
       const now = this.clock.now().toISOString();
       this.store.updateCrewMember({ ...member, state: 'dead' });

@@ -17,7 +17,7 @@ Upgrade Postbox's standalone web Mission Control (`/mission-control`) and embedd
 
 ### FR-002: 3-Pane Console Layout, View Tabs, and Dark/Light Theme (`/mission-control`)
 - **Top Console Bar & Compact Now Pulse**:
-  - Live connection pill (`Operator` / `Observer`), timestamp, refresh progress bar, Dark / Light FleetOS theme toggle, Operator Auth token popover, and compact horizontal `Now Pulse` badges (`Needs Author`, `Needs Triage`, `Silent Slots`, `Hibernating Slots`).
+  - Live connection pill (`Operator` / `Observer`), timestamp, refresh progress bar, Dark / Light FleetOS theme toggle, Operator Auth token popover, and compact horizontal `Now Pulse` badges (`Needs Author`, `Needs Supervisor`, `Deferred`, `Overdue`, `Needs Triage`, `Silent Slots`, `Hibernating Slots`; see [058](../058-mission-control-attention/spec.md) for counting and routing).
 - **View Switcher Tabs**:
   1. `Kanban & Step X-Ray` (default 3-pane console: Left Run Rail with search filter | Center horizontal multi-column Wave Kanban | Right Task X-Ray Inspector).
   2. `Live Contributor Pool` (dedicated host/runner view with `Active slots only` vs `All nodes` filter so idle nodes never displace the Kanban board).
