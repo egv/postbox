@@ -227,6 +227,11 @@ const costRates: Record<
   'claude-code': [3, 0.3, 15],
   codex: [1.25, 0.125, 10],
   bb: [1, 0.1, 5],
+  // OAuth subscription harnesses (claude/codex/agy) pooled by Claudexor; Claude-class reference.
+  claudexor: [3, 0.3, 15],
+  // Same reference rates as the vault upstream presets (055 FR-002).
+  glm: [0.6, 0.11, 2.2],
+  kimi: [0.6, 0.15, 2.5],
 };
 
 function nonnegative(value: unknown): number | undefined {

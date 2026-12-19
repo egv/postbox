@@ -14,6 +14,10 @@ import {
   type SharedProjectionIntent,
 } from '../domain/shared';
 import type { PipelineStage } from '../domain/wave1-types';
+import {
+  formatCapabilityStarvationDetail,
+  type CapabilityStarvationDiagnostic,
+} from '../domain/placement-rules';
 import { canonicalCrewPayload, type Store } from '../store/store';
 
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -115,6 +119,34 @@ export function fenceGitHubReplyAsData(login: string, commentId: string, rawBody
     data,
     fence,
   ].join('\n');
+}
+
+/** One waiting item and the capability tags no online specialist host advertises. */
+export interface CapabilityStarvationNotice {
+  /** What is waiting, e.g. a task title, `Planning` or `QA`; omitted for run-level waits. */
+  label?: string;
+  diagnostic: CapabilityStarvationDiagnostic;
+}
+
+/**
+ * Dashboard lines that name the missing specialist capabilities instead of a
+ * generic slot wait (056 FR-004). Empty when nothing is starved, so the notice
+ * disappears from the next reconciliation once a task is claimed or an eligible
+ * host comes online. The label (a planner-authored task title) and every tag
+ * (planner-supplied tags reach a task unfiltered) are escaped, since the lines
+ * are rendered into a public GitHub comment; the phrase itself is fixed.
+ */
+export function renderCapabilityStarvationNotice(
+  notices: readonly CapabilityStarvationNotice[],
+): string[] {
+  if (!notices.length) return [];
+  return notices.map(({ label, diagnostic }) => {
+    const detail = formatCapabilityStarvationDetail({
+      ...diagnostic,
+      missing: diagnostic.missing.map(escapeMarkdown),
+    });
+    return label ? `- ${escapeMarkdown(label)} — ${detail}` : `- ${detail}`;
+  });
 }
 
 const stageLabels: Record<PipelineStage, CanonicalGitHubStageLabel> = {

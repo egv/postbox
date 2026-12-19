@@ -6,6 +6,7 @@ import { isAbsolute, join } from 'node:path';
 import { Value } from '@sinclair/typebox/value';
 import type Database from 'better-sqlite3';
 import { gitIsAncestor, resolveGitCommit, runGit } from '../adapters/git-guards';
+import type { FactoryInvite } from '../contracts/factory-operator';
 import {
   maxRunCharterBytes,
   parsePoolInviteInput,
@@ -87,17 +88,34 @@ export interface PoolInvitesOptions {
 type StoredInvite = PoolInvite &
   Pick<SharedScopeRecord, 'scopeId' | 'installationId' | 'repositoryId'>;
 
+/**
+ * Redemption and operator management share one store: every read below observes a
+ * `revoke` immediately, so a revoked invite can no longer be consumed.
+ */
 interface InviteStorage {
   insert(invite: StoredInvite): void;
   find(tenantId: string, hash: string): StoredInvite | undefined;
   consume(invite: StoredInvite, at: string): void;
+  list(tenantId: string, filter?: { scopeId?: string; includeRevoked?: boolean }): StoredInvite[];
+  findById(tenantId: string, inviteId: string): StoredInvite | undefined;
+  /** Idempotent: an existing `revokedAt` is preserved; undefined when the invite is unknown. */
+  revoke(tenantId: string, inviteId: string, revokedAt: string): StoredInvite | undefined;
   saveCredential(tenantId: string, credential: SharedCredential): void;
+  /** Live, unrevoked credentials only. */
   loadCredentials(tenantId: string, at: string): SharedCredential[];
+  /** Persist the revocation; true when a stored credential with that id exists (now revoked). */
+  revokeCredential(tenantId: string, credentialId: string, revokedAt: string): boolean;
 }
 
 const exhausted = () => new PostboxError('CONFLICT', 'pool invite has no uses remaining');
 const staleAssignment = () =>
   new PostboxError('STALE_ASSIGNMENT', 'current matching assignment required');
+/** Operator-facing identifiers are opaque strings bounded like the 057 `id` schema. */
+function requireIdentifier(value: string, label: string): string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 128)
+    throw new PostboxError('BAD_REQUEST', `${label} must be a 1..128 character identifier`);
+  return value;
+}
 
 function validArtifactPath(path: string) {
   return (
@@ -346,17 +364,57 @@ function dependencyAccepted(
 
 function memoryInviteStorage(): InviteStorage {
   const invites = new Map<string, StoredInvite>();
+  const entry = (tenantId: string, inviteId: string) =>
+    [...invites.values()].find(
+      (invite) => invite.tenantId === tenantId && invite.inviteId === inviteId,
+    );
   return {
     insert: (invite) => void invites.set(invite.codeHash, structuredClone(invite)),
     find(tenantId, hash) {
       const invite = invites.get(hash);
       return invite?.tenantId === tenantId ? structuredClone(invite) : undefined;
     },
-    consume(invite) {
-      invites.set(invite.codeHash, { ...invite, usedCount: invite.usedCount + 1 });
+    consume(invite, at) {
+      // Same guard as the SQLite statement: the stored record, not the caller's
+      // snapshot, decides whether a use remains.
+      const current = invites.get(invite.codeHash);
+      if (
+        !current ||
+        current.revokedAt !== null ||
+        !(current.expiresAt > at) ||
+        current.usedCount >= current.maxUses
+      )
+        throw exhausted();
+      invites.set(invite.codeHash, { ...current, usedCount: current.usedCount + 1 });
     },
+    list(tenantId, filter) {
+      return [...invites.values()]
+        .filter(
+          (invite) =>
+            invite.tenantId === tenantId &&
+            (filter?.scopeId === undefined || invite.scopeId === filter.scopeId) &&
+            (filter?.includeRevoked === true || invite.revokedAt === null),
+        )
+        .sort(
+          (a, b) => b.createdAt.localeCompare(a.createdAt) || a.inviteId.localeCompare(b.inviteId),
+        )
+        .map((invite) => structuredClone(invite));
+    },
+    findById(tenantId, inviteId) {
+      const invite = entry(tenantId, inviteId);
+      return invite && structuredClone(invite);
+    },
+    revoke(tenantId, inviteId, revokedAt) {
+      const current = entry(tenantId, inviteId);
+      if (!current) return undefined;
+      const revoked = current.revokedAt === null ? { ...current, revokedAt } : current;
+      invites.set(revoked.codeHash, revoked);
+      return structuredClone(revoked);
+    },
+    // Memory storage never persists credentials; the registry is the only copy.
     saveCredential() {},
     loadCredentials: () => [],
+    revokeCredential: () => false,
   };
 }
 
@@ -397,23 +455,53 @@ function sqliteInviteStorage(database: Database.Database): InviteStorage {
     @inviteId, @tenantId, @codeHash, @repoScope, @allowedRoles, @maxSlotsCeiling,
     @expiresAt, @maxUses, @usedCount, @createdByActorId, @createdAt, @revokedAt
   )`);
-  const query = database.prepare<[string, string], InviteRow>(`SELECT
-    invite.invite_id AS inviteId, tenant_id AS tenantId, code_hash AS codeHash, repo_scope AS repoScope,
-    allowed_roles AS allowedRoles, max_slots_ceiling AS maxSlotsCeiling, expires_at AS expiresAt,
-    max_uses AS maxUses, used_count AS usedCount, created_by_actor_id AS createdByActorId,
-    created_at AS createdAt, revoked_at AS revokedAt, scope_id AS scopeId,
-    installation_id AS installationId, repository_id AS repositoryId,
+  const inviteColumns = `invite.invite_id AS inviteId, tenant_id AS tenantId, code_hash AS codeHash,
+    repo_scope AS repoScope, allowed_roles AS allowedRoles, max_slots_ceiling AS maxSlotsCeiling,
+    expires_at AS expiresAt, max_uses AS maxUses, used_count AS usedCount,
+    created_by_actor_id AS createdByActorId, created_at AS createdAt, revoked_at AS revokedAt,
+    scope_id AS scopeId, installation_id AS installationId, repository_id AS repositoryId,
     allowed_capabilities AS allowedCapabilities
-    FROM pool_invite AS invite JOIN pool_invite_scope AS pinned USING (invite_id)
-    WHERE tenant_id = ? AND code_hash = ?`);
+    FROM pool_invite AS invite JOIN pool_invite_scope AS pinned USING (invite_id)`;
+  const query = database.prepare<[string, string], InviteRow>(
+    `SELECT ${inviteColumns} WHERE tenant_id = ? AND code_hash = ?`,
+  );
+  const byId = database.prepare<[string, string], InviteRow>(
+    `SELECT ${inviteColumns} WHERE tenant_id = ? AND invite.invite_id = ?`,
+  );
+  // `revoked_at IS NULL OR ? = 1` includes revoked rows only on request; `? IS NULL
+  // OR scope_id = ?` makes the scope filter optional.
+  const listQuery = database.prepare<[string, number, string | null, string | null], InviteRow>(
+    `SELECT ${inviteColumns}
+    WHERE tenant_id = ? AND (revoked_at IS NULL OR ? = 1) AND (? IS NULL OR scope_id = ?)
+    ORDER BY created_at DESC, invite.invite_id`,
+  );
   const consume = database.prepare(`UPDATE pool_invite SET used_count = used_count + 1
     WHERE tenant_id = ? AND invite_id = ? AND revoked_at IS NULL AND expires_at > ?
       AND used_count < max_uses`);
+  // Idempotent at the statement level: a second revocation leaves the first timestamp.
+  const revoke = database.prepare(`UPDATE pool_invite SET revoked_at = ?
+    WHERE tenant_id = ? AND invite_id = ? AND revoked_at IS NULL`);
   const saveCredential = database.prepare(`INSERT INTO pool_runner_credential
     (tenant_id, credential_id, expires_at, payload) VALUES (?, ?, ?, ?)`);
   const loadCredentials = database.prepare<[string, string], { payload: string }>(
     'SELECT payload FROM pool_runner_credential WHERE tenant_id = ? AND expires_at > ?',
   );
+  const readCredential = database.prepare<[string, string], { payload: string }>(
+    'SELECT payload FROM pool_runner_credential WHERE tenant_id = ? AND credential_id = ?',
+  );
+  const writeCredential = database.prepare(
+    'UPDATE pool_runner_credential SET payload = ? WHERE tenant_id = ? AND credential_id = ?',
+  );
+  const toInvite = (row: InviteRow): StoredInvite => {
+    const { allowedCapabilities, ...rest } = row;
+    return {
+      ...rest,
+      allowedRoles: JSON.parse(row.allowedRoles) as PoolInvite['allowedRoles'],
+      ...(allowedCapabilities !== null && allowedCapabilities !== undefined
+        ? { allowedCapabilities: JSON.parse(allowedCapabilities) as string[] }
+        : {}),
+    };
+  };
   return {
     insert(invite) {
       insert.run({ ...invite, allowedRoles: JSON.stringify(invite.allowedRoles) });
@@ -429,15 +517,25 @@ function sqliteInviteStorage(database: Database.Database): InviteStorage {
     },
     find(tenantId, hash) {
       const row = query.get(tenantId, hash);
-      if (!row) return undefined;
-      const { allowedCapabilities, ...rest } = row;
-      return {
-        ...rest,
-        allowedRoles: JSON.parse(row.allowedRoles) as PoolInvite['allowedRoles'],
-        ...(allowedCapabilities !== null && allowedCapabilities !== undefined
-          ? { allowedCapabilities: JSON.parse(allowedCapabilities) as string[] }
-          : {}),
-      };
+      return row && toInvite(row);
+    },
+    list: (tenantId, filter) =>
+      listQuery
+        .all(
+          tenantId,
+          filter?.includeRevoked === true ? 1 : 0,
+          filter?.scopeId ?? null,
+          filter?.scopeId ?? null,
+        )
+        .map(toInvite),
+    findById(tenantId, inviteId) {
+      const row = byId.get(tenantId, inviteId);
+      return row && toInvite(row);
+    },
+    revoke(tenantId, inviteId, revokedAt) {
+      revoke.run(revokedAt, tenantId, inviteId);
+      const row = byId.get(tenantId, inviteId);
+      return row && toInvite(row);
     },
     consume(invite, at) {
       if (consume.run(invite.tenantId, invite.inviteId, at).changes !== 1) throw exhausted();
@@ -449,10 +547,22 @@ function sqliteInviteStorage(database: Database.Database): InviteStorage {
         credential.expiresAt,
         JSON.stringify(credential),
       ),
+    // A durably revoked credential never reloads after a restart.
     loadCredentials: (tenantId, at) =>
       loadCredentials
         .all(tenantId, at)
-        .map(({ payload }) => JSON.parse(payload) as SharedCredential),
+        .map(({ payload }) => JSON.parse(payload) as SharedCredential)
+        .filter((credential) => credential.revokedAt === null),
+    revokeCredential(tenantId, credentialId, revokedAt) {
+      const row = readCredential.get(tenantId, credentialId);
+      if (!row) return false;
+      const credential = JSON.parse(row.payload) as SharedCredential;
+      if (credential.revokedAt === null) {
+        credential.revokedAt = revokedAt;
+        writeCredential.run(JSON.stringify(credential), tenantId, credentialId);
+      }
+      return true;
+    },
   };
 }
 
@@ -585,15 +695,8 @@ export class PoolInvitesService {
     }
     return this.options.store.transaction(() => {
       const scope = this.scope(input.repoScope);
-      if (
-        !operator.scopeIds.includes(scope.scopeId) ||
-        !operator.repositories.some(
-          ({ installationId, repositoryId }) =>
-            installationId === scope.installationId && repositoryId === scope.repositoryId,
-        )
-      ) {
+      if (!this.operatorOwns(operator, scope))
         throw new PostboxError('FORBIDDEN', 'operator lacks authority for this repository scope');
-      }
       const inviteCode = randomBytes(32).toString('base64url');
       const repoScope = `${scope.owner}/${scope.repository}`.toLowerCase();
       const now = this.clock.now();
@@ -640,6 +743,96 @@ export class PoolInvitesService {
         invite,
         installCommand: `curl -fsSL ${shellQuote(inviteUrl)} | sh`,
       };
+    });
+  }
+
+  /**
+   * Operator view of invites over the same store that redeems them. Revoked
+   * invites are hidden unless requested; no code or code hash is ever returned.
+   */
+  list(
+    bearer: string | undefined,
+    filter?: { scopeId?: string; includeRevoked?: boolean },
+  ): FactoryInvite[] {
+    const operator = this.operator(bearer);
+    const covers = this.scopeAuthority(operator);
+    const wanted =
+      filter?.scopeId === undefined ? undefined : requireIdentifier(filter.scopeId, 'scopeId');
+    if (wanted !== undefined) {
+      if (!this.options.store.getSharedScope(this.tenantId, wanted))
+        throw new PostboxError('NOT_FOUND', 'scope not found');
+      if (!covers(wanted))
+        throw new PostboxError('FORBIDDEN', 'operator lacks authority for this repository scope');
+    }
+    const now = this.clock.now().getTime();
+    return this.storage
+      .list(this.tenantId, { scopeId: wanted, includeRevoked: filter?.includeRevoked === true })
+      .filter((invite) => covers(invite.scopeId))
+      .map((invite) => this.projectInvite(invite, now));
+  }
+
+  /** Idempotent revocation; the invite's scope authority is verified before any mutation. */
+  revoke(bearer: string | undefined, inviteId: string): FactoryInvite {
+    const operator = this.operator(bearer);
+    const id = requireIdentifier(inviteId, 'inviteId');
+    return this.options.store.transaction(() => {
+      const existing = this.storage.findById(this.tenantId, id);
+      if (!existing) throw new PostboxError('NOT_FOUND', 'invite not found');
+      this.requireOperatorScope(operator, existing.scopeId);
+      const now = this.clock.now();
+      const revoked = this.storage.revoke(this.tenantId, id, now.toISOString());
+      if (!revoked) throw new PostboxError('NOT_FOUND', 'invite not found');
+      this.options.store.afterCommit(() =>
+        logger.info(
+          {
+            inviteId: revoked.inviteId,
+            scopeId: revoked.scopeId,
+            repoScope: revoked.repoScope,
+            actorId: operator.userId,
+            alreadyRevoked: existing.revokedAt !== null,
+          },
+          'pool invite revoked',
+        ),
+      );
+      return this.projectInvite(revoked, now.getTime());
+    });
+  }
+
+  /**
+   * Durable revocation of an onboarded runner's credential. The registry entry
+   * SharedService authenticates against is marked in place, and the persisted copy
+   * is updated so a coordinator restart cannot resurrect it.
+   */
+  revokeRunnerCredential(
+    bearer: string | undefined,
+    credentialId: string,
+    revokedAt?: string,
+  ): void {
+    const operator = this.operator(bearer);
+    const id = requireIdentifier(credentialId, 'credentialId');
+    if (id === operator.id)
+      throw new PostboxError('FORBIDDEN', 'operator cannot revoke their own credential');
+    const covers = this.scopeAuthority(operator);
+    this.options.store.transaction(() => {
+      const at = revokedAt ?? this.clock.now().toISOString();
+      const credential = this.options.shared.credentials.find((entry) => entry.id === id);
+      // Covered only when every scope the credential grants is inside the operator's authority.
+      if (credential && !(credential.scopeIds.length > 0 && credential.scopeIds.every(covers)))
+        throw new PostboxError('FORBIDDEN', 'operator lacks authority for this runner credential');
+      // In place: SharedService reads this same registry object on every request.
+      if (credential && credential.revokedAt === null) credential.revokedAt = at;
+      this.storage.revokeCredential(this.tenantId, id, at);
+      this.options.store.afterCommit(() =>
+        logger.info(
+          {
+            credentialId: id,
+            poolId: credential?.poolId ?? null,
+            scopeIds: credential?.scopeIds ?? [],
+            actorId: operator.userId,
+          },
+          'pool runner credential revoked',
+        ),
+      );
     });
   }
 
@@ -2232,6 +2425,62 @@ else
   "$target" join "$coordinator" --invite "$invite"
 fi
 `;
+  }
+
+  /** Scope membership plus current repository identity: the boundary `create` enforces. */
+  private operatorOwns(operator: SharedCredential, scope: SharedScopeRecord): boolean {
+    return (
+      operator.scopeIds.includes(scope.scopeId) &&
+      operator.repositories.some(
+        ({ installationId, repositoryId }) =>
+          installationId === scope.installationId && repositoryId === scope.repositoryId,
+      )
+    );
+  }
+
+  /** Authority over a scope, resolved once per scope for the lifetime of one call. */
+  private scopeAuthority(operator: SharedCredential): (scopeId: string) => boolean {
+    const resolved = new Map<string, boolean>();
+    return (scopeId) => {
+      if (!resolved.has(scopeId)) {
+        const scope = this.options.store.getSharedScope(this.tenantId, scopeId);
+        resolved.set(scopeId, scope !== undefined && this.operatorOwns(operator, scope));
+      }
+      return resolved.get(scopeId) === true;
+    };
+  }
+
+  private requireOperatorScope(operator: SharedCredential, scopeId: string): void {
+    const scope = this.options.store.getSharedScope(this.tenantId, scopeId);
+    if (!scope || !this.operatorOwns(operator, scope))
+      throw new PostboxError('FORBIDDEN', 'operator lacks authority for this repository scope');
+  }
+
+  private inviteStatus(invite: StoredInvite, now: number): FactoryInvite['status'] {
+    if (invite.revokedAt !== null) return 'revoked';
+    if (invite.usedCount >= invite.maxUses) return 'exhausted';
+    return Date.parse(invite.expiresAt) <= now ? 'expired' : 'active';
+  }
+
+  /** Strict projection to the operator contract: no code hash, tenant or raw code. */
+  private projectInvite(invite: StoredInvite, now: number): FactoryInvite {
+    return {
+      inviteId: invite.inviteId,
+      scopeId: invite.scopeId,
+      repoScope: invite.repoScope,
+      allowedRoles: invite.allowedRoles,
+      ...(invite.allowedCapabilities === undefined
+        ? {}
+        : { allowedCapabilities: invite.allowedCapabilities }),
+      maxSlotsCeiling: invite.maxSlotsCeiling,
+      maxUses: invite.maxUses,
+      usedCount: invite.usedCount,
+      expiresAt: invite.expiresAt,
+      createdAt: invite.createdAt,
+      createdByActorId: invite.createdByActorId,
+      revokedAt: invite.revokedAt,
+      status: this.inviteStatus(invite, now),
+    };
   }
 
   private operator(bearer: string | undefined): SharedCredential {

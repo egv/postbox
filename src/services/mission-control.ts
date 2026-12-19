@@ -17,10 +17,32 @@ import {
 } from '../contracts/mission-control';
 import type { Clock } from '../domain/clock';
 import { PostboxError } from '../domain/errors';
-import type { SharedAssignmentRecord, SharedRunRecord, SharedScopeRecord } from '../domain/shared';
+import {
+  evaluateCapabilityStarvation,
+  formatCapabilityStarvationDetail,
+  type CapabilityStarvationDiagnostic,
+  type PlacementHostCandidate,
+  type PlacementRole,
+  type PlacementRunMetadata,
+} from '../domain/placement-rules';
+import {
+  normalizeSharedRole,
+  type SharedAssignmentKind,
+  type SharedAssignmentRecord,
+  type SharedRunRecord,
+  type SharedScopeRecord,
+  type SharedSessionRecord,
+} from '../domain/shared';
 import { MAX_RECENT_STEPS, sumTokenUsage } from '../domain/step-telemetry';
 import { isCurrentAttemptShipped } from '../domain/taskgraph';
-import type { CrewActivityEvent, CrewMember, CrewRun, Review, Task } from '../domain/types';
+import type {
+  CrewActivityEvent,
+  CrewChangeRecord,
+  CrewMember,
+  CrewRun,
+  Review,
+  Task,
+} from '../domain/types';
 import type {
   BoardAttention,
   BoardTaskCardView,
@@ -48,8 +70,53 @@ type SlotTelemetry = Pick<
   SlotProgressPulse,
   'recentSteps' | 'stepCount' | 'activeSubagents' | 'tokenUsage'
 >;
-type Wait = { waitReason: BoardWaitReason; waitDiagnostic?: WaitDiagnostic };
+/**
+ * A wait diagnostic extended (056 FR-004) with the exact capability tags no
+ * online, non-draining runner advertises. Structurally a `WaitDiagnostic`, so it
+ * passes the contract schema, which permits additional properties here.
+ */
+type MissionControlWaitDiagnostic = WaitDiagnostic & {
+  missingCapabilities?: string[];
+  capabilityStarvation?: CapabilityStarvationDiagnostic;
+};
+/** A task card / run board / snapshot whose wait diagnostics may carry starvation. */
+type MissionControlCard = Omit<Card, 'waitDiagnostic'> & {
+  waitDiagnostic?: MissionControlWaitDiagnostic;
+};
+type MissionControlBoard = Omit<CrewBoardResponse, 'tasks' | 'waitDiagnostic'> & {
+  waitDiagnostic?: MissionControlWaitDiagnostic;
+  tasks: MissionControlCard[];
+};
+type MissionControlSnapshot = Omit<MissionControlResponse, 'buckets'> & {
+  buckets: Omit<
+    MissionControlResponse['buckets'],
+    'needsAttention' | 'active' | 'recentCompleted'
+  > & {
+    needsAttention: MissionControlBoard[];
+    active: MissionControlBoard[];
+    recentCompleted: MissionControlBoard[];
+  };
+};
+type Wait = { waitReason: BoardWaitReason; waitDiagnostic?: MissionControlWaitDiagnostic };
 type Entry = { run: CrewRun; shared?: SharedRunRecord; scope?: SharedScopeRecord; project: string };
+/** A shared run carrying the rule-derived capabilities the 056 FR-003 wiring records on it. */
+type SharedRunWithPlacement = SharedRunRecord & PlacementRunMetadata;
+/**
+ * What the shared scheduler would hand out right now, mirroring
+ * `capabilityStarvation()` in `shared.ts`. Starvation is only reported for ready
+ * items, so claimed work clears the notice even once its host drains, and a
+ * terminal or quarantined run, a question- or change-held task, an integration
+ * task whose siblings are not accepted, or a leased review or QA stage never
+ * reports starvation however few hosts are online.
+ */
+type Readiness = {
+  planning: boolean;
+  qa: boolean;
+  work: (task: Task) => boolean;
+  review: (task: Task) => boolean;
+};
+/** Online, non-draining hosts permitted for a role, resolved once per projection. */
+type EligibleHosts = (role: PlacementRole) => PlacementHostCandidate[];
 type RunData = {
   tasks: Task[];
   reviews: Map<string, Review[]>;
@@ -65,6 +132,193 @@ const isLive = (member: CrewMember) => member.state === 'active' || member.state
 const activeAssignment = (assignment: SharedAssignmentRecord) =>
   assignment.state === 'active' || assignment.state === 'suspect';
 const roleFor = (run: CrewRun, role: string) => run.config.roles?.find(({ key }) => key === role);
+
+/** Capability tags from an untyped persisted field: strings only, trimmed, first-seen order. */
+function capabilityList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const tags: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== 'string') continue;
+    const tag = entry.trim();
+    if (tag !== '' && !tags.includes(tag)) tags.push(tag);
+  }
+  return tags;
+}
+
+/**
+ * The sessions that can take `role` right now (056 FR-004): active, unexpired,
+ * not draining, and role-granted. Role grants follow `shared.ts`: `pm`/`planner`
+ * plan, `dev`/`worker` work, and `qa` is also granted through the `qa` capability.
+ */
+export function onlineEligibleHostsForRole(
+  sessions: readonly SharedSessionRecord[],
+  role: PlacementRole,
+  nowMs: number,
+): PlacementHostCandidate[] {
+  const canonicalRole = normalizeSharedRole(role);
+  return sessions.flatMap((session) =>
+    session.status === 'active' &&
+    Date.parse(session.expiresAt) > nowMs &&
+    session.activity !== 'draining' &&
+    (session.roles.map(normalizeSharedRole).includes(canonicalRole) ||
+      (role === 'qa' && session.capabilities.includes('qa')))
+      ? [{ capabilities: session.capabilities }]
+      : [],
+  );
+}
+
+/** Fold every waiting item's starvation into one run-level summary (tags in first-seen order). */
+function mergeStarvation(
+  items: readonly (CapabilityStarvationDiagnostic | null)[],
+): CapabilityStarvationDiagnostic | null {
+  const present = items.filter((item): item is CapabilityStarvationDiagnostic => item !== null);
+  if (!present.length) return null;
+  return {
+    required: [...new Set(present.flatMap(({ required }) => required))],
+    missing: [...new Set(present.flatMap(({ missing }) => missing))],
+    onlineHostsChecked: Math.max(...present.map(({ onlineHostsChecked }) => onlineHostsChecked)),
+  };
+}
+
+/** A wait whose diagnostic names the missing capabilities instead of a generic slot wait. */
+function starvationWait(
+  waitReason: BoardWaitReason,
+  starvation: CapabilityStarvationDiagnostic,
+): Wait {
+  return {
+    waitReason,
+    waitDiagnostic: {
+      code: waitReason,
+      detail: formatCapabilityStarvationDetail(starvation),
+      missingCapabilities: starvation.missing,
+      capabilityStarvation: starvation,
+    },
+  };
+}
+
+/** Keep a more urgent wait's own detail while still surfacing what no host advertises. */
+function withStarvation(wait: Wait, starvation: CapabilityStarvationDiagnostic): Wait {
+  return wait.waitDiagnostic
+    ? {
+        ...wait,
+        waitDiagnostic: {
+          ...wait.waitDiagnostic,
+          missingCapabilities: starvation.missing,
+          capabilityStarvation: starvation,
+        },
+      }
+    : wait;
+}
+
+/** One starved waiting item: why it waits and what no online host advertises for it. */
+type StarvedItem = { waitReason: BoardWaitReason; diagnostic: CapabilityStarvationDiagnostic };
+
+/** The stage-specific reason when every starved item waits for the same stage, else the generic worker-slot wait. */
+function commonWaitReason(reasons: readonly BoardWaitReason[]): BoardWaitReason {
+  const distinct = new Set(reasons);
+  const only = distinct.size === 1 ? [...distinct][0] : undefined;
+  return only === 'waiting_on_qa_slot' || only === 'waiting_on_reviewer_slot'
+    ? only
+    : 'waiting_on_worker_slot';
+}
+
+/**
+ * The capability tags a waiting task requires: its shared task label (056
+ * FR-003 merges rule capabilities there) and its own untyped record.
+ */
+function taskRequirements(task: Task, entry: Entry, kind: 'work' | 'review'): string[] {
+  const placement: Task & { requiredCapabilities?: unknown; reviewCapabilities?: unknown } = task;
+  const label = entry.shared?.taskLabels[task.id];
+  return kind === 'review'
+    ? [
+        ...capabilityList(label?.reviewCapabilities),
+        ...capabilityList(placement.reviewCapabilities),
+      ]
+    : [...capabilityList(label?.capabilities), ...capabilityList(placement.requiredCapabilities)];
+}
+
+/** Mirrors `leaseExpired()` in `shared.ts`: any lease deadline reached. */
+const leaseExpired = (assignment: SharedAssignmentRecord, now: number) =>
+  [
+    assignment.leaseExpiresAt,
+    assignment.noProgressDeadlineAt,
+    assignment.continuousDeadlineAt,
+  ].some((time) => now >= Date.parse(time));
+
+/** Mirrors `held()` + `!leaseExpired()` in `shared.ts`: the assignment still owns its lease. */
+const ownsLease = (assignment: SharedAssignmentRecord, now: number) =>
+  activeAssignment(assignment) && !leaseExpired(assignment, now);
+
+/** Mirrors `questionBlocks()` in `shared.ts`: an open question parks the run or the task. */
+const questionBlocks = (metadata: SharedRunRecord, taskId?: string) =>
+  (metadata.questions ?? []).some(
+    (question) => question.status === 'open' && (!question.taskId || question.taskId === taskId),
+  );
+
+/** Mirrors `outcomeFor()` in `shared.ts`: the current attempt's completed outcome. */
+const completedOutcome = (metadata: SharedRunRecord, task: Task) =>
+  metadata.coordination?.outcomes.find(
+    (outcome) =>
+      outcome.taskId === task.id &&
+      outcome.attempt === task.attempt &&
+      outcome.outcome === 'completed',
+  );
+
+/** The task ids a shared change request parks, when its blocker is well-formed. */
+function affectedTaskIds(value: unknown): string[] {
+  if (!value || typeof value !== 'object' || !('affectedTaskIds' in value)) return [];
+  const ids = value.affectedTaskIds;
+  return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [];
+}
+
+/**
+ * Task ids parked by a shared change request that is neither applied nor
+ * declined, mirroring `changes()` in `shared.ts`.
+ */
+function changeHeldTaskIds(records: readonly CrewChangeRecord[]): Set<string> {
+  const held = new Set<string>();
+  for (const request of records) {
+    if (request.kind !== 'request' || request.payload.shared !== true) continue;
+    const linked = ({ kind, payload }: CrewChangeRecord) =>
+      kind !== 'request' && payload.changeRequestId === request.key;
+    const decision = records
+      .filter((record) => linked(record) && record.kind === 'decision')
+      .at(-1);
+    const state = records.some((record) => linked(record) && record.kind === 'amendment')
+      ? 'applied'
+      : decision
+        ? decision.payload.decision === 'approved'
+          ? 'approved'
+          : 'declined'
+        : 'pending';
+    if (state === 'applied' || state === 'declined') continue;
+    for (const id of affectedTaskIds(request.payload.blocker)) held.add(id);
+  }
+  return held;
+}
+
+const nothingReady: Readiness = {
+  planning: false,
+  qa: false,
+  work: () => false,
+  review: () => false,
+};
+/** Local crews have no shared leases or holds, so their wait logic is unchanged. */
+const localCrewReadiness: Readiness = {
+  planning: true,
+  qa: true,
+  work: () => true,
+  review: () => true,
+};
+
+/** Rule-derived capabilities recorded for a run stage, from the shared record or the run summary. */
+function stageRequirements(
+  entry: Entry,
+  field: 'planningCapabilities' | 'qaCapabilities',
+): string[] {
+  const runPlacement: Partial<SharedRunWithPlacement> = entry.shared ?? {};
+  return [...capabilityList(runPlacement[field]), ...capabilityList(entry.run.summary?.[field])];
+}
 
 function displayText(value: string, maxLength: number): string {
   return value
@@ -233,7 +487,14 @@ function pulseAt(
 }
 
 function providerId(value: string | undefined): ProviderDriverId[] {
-  return value === 'codex' || value === 'claude-code' || value === 'bb' ? [value] : [];
+  return value === 'codex' ||
+    value === 'claude-code' ||
+    value === 'bb' ||
+    value === 'claudexor' ||
+    value === 'glm' ||
+    value === 'kimi'
+    ? [value]
+    : [];
 }
 
 function gitSha(value: string | null | undefined): string | null {
@@ -303,14 +564,14 @@ export class MissionControlService {
     tenantId: string,
     query: MissionControlQuery = {},
     scopes?: ReadonlySet<string>,
-  ): MissionControlResponse {
+  ): MissionControlSnapshot {
     const now = this.clock.now().getTime();
     const cutoff = now - (query.recentHours ?? 24) * HOUR_MS;
     const cutoffIso = new Date(cutoff).toISOString();
     const eligibleScopes = this.sharedScopes(tenantId, query.projectPath, scopes);
     const activeRuns = this.store.listActiveAndRecentCrewRuns(tenantId, cutoffIso);
     const entries = this.toEntries(activeRuns, tenantId, query.projectPath, eligibleScopes);
-    const buckets: MissionControlResponse['buckets'] = {
+    const buckets: MissionControlSnapshot['buckets'] = {
       needsAttention: [],
       active: [],
       recentCompleted: [],
@@ -383,7 +644,7 @@ export class MissionControlService {
     };
   }
 
-  getBoard(tenantId: string, runId: string, scopes?: ReadonlySet<string>): CrewBoardResponse {
+  getBoard(tenantId: string, runId: string, scopes?: ReadonlySet<string>): MissionControlBoard {
     const eligibleScopes = this.sharedScopes(tenantId, undefined, scopes);
     const run = this.store.getCrewRun(tenantId, runId);
     const entry = run ? this.toEntries([run], tenantId, undefined, eligibleScopes)[0] : undefined;
@@ -681,7 +942,10 @@ export class MissionControlService {
       records,
       now,
     );
-    const cards: Card[] = data.tasks.map((task) => {
+    const eligible = this.capabilityHosts(entry, now);
+    const readiness = this.readiness(entry, data, records, now);
+    const starved: StarvedItem[] = [];
+    const cards: MissionControlCard[] = data.tasks.map((task) => {
       const reviews = data.reviews.get(task.id) ?? [];
       const lease = assignments.find(
         (assignment) => assignment.taskId === task.id && assignment.attempt === task.attempt,
@@ -701,6 +965,22 @@ export class MissionControlService {
       const attention = byTask.get(task.id) ?? [];
       const title = shared?.taskLabels[task.id]?.title ?? deriveRunTitle(task.description, task.id);
       const git = gitByTask.get(task.id);
+      const wait = attention[0]
+        ? inputWait(attention[0])
+        : this.taskWait(
+            entry,
+            task,
+            stage,
+            data,
+            live,
+            state,
+            globalLive,
+            now,
+            eligible,
+            readiness,
+          );
+      const found = wait.waitDiagnostic?.capabilityStarvation;
+      if (found) starved.push({ waitReason: wait.waitReason, diagnostic: found });
       return {
         taskId: task.id,
         title: displayText(title, 160),
@@ -715,9 +995,7 @@ export class MissionControlService {
         maxAttempts: run.config.reviewIterationCap,
         attention,
         ownerNeeded: attention.some((a) => a.kind === 'needsAuthor'),
-        ...(attention[0]
-          ? inputWait(attention[0])
-          : this.taskWait(entry, task, stage, data, live, state, globalLive, now)),
+        ...wait,
         assignee:
           assignee && isLive(assignee)
             ? {
@@ -752,7 +1030,7 @@ export class MissionControlService {
         : 'clarifying';
     const horizon = this.horizon(remaining, telemetry, stage);
     const ownerNeeded = indicators.some((a) => a.kind === 'needsAuthor');
-    const wait = stalled
+    const base: Wait = stalled
       ? diagnostic(
           'waiting_on_operator_triage',
           `Member turn failed: ${stalled.cause}. Inspect Postbox supervision.`,
@@ -766,6 +1044,48 @@ export class MissionControlService {
             : state === 'planning'
               ? diagnostic('waiting_on_planner', 'Waiting for the plan')
               : noWait;
+    // Stage-level starvation (planner / QA) on top of what the waiting tasks reported,
+    // only while the stage is queued and unclaimed.
+    const stageItem = (
+      waitReason: BoardWaitReason,
+      active: boolean,
+      field: 'planningCapabilities' | 'qaCapabilities',
+      role: PlacementRole,
+    ): StarvedItem | null => {
+      if (!active) return null;
+      const diagnostic = evaluateCapabilityStarvation(
+        stageRequirements(entry, field),
+        eligible(role),
+      );
+      return diagnostic ? { waitReason, diagnostic } : null;
+    };
+    const starvedItems = [
+      ...starved,
+      stageItem(
+        'waiting_on_planner',
+        state === 'planning' && readiness.planning,
+        'planningCapabilities',
+        'pm',
+      ),
+      stageItem('waiting_on_qa_slot', readiness.qa, 'qaCapabilities', 'qa'),
+    ].filter((item): item is StarvedItem => item !== null);
+    const starvation = mergeStarvation(starvedItems.map(({ diagnostic }) => diagnostic));
+    // A more urgent wait keeps its own detail but still names what no host advertises.
+    const attention =
+      Boolean(stalled) ||
+      state === 'paused_limit' ||
+      indicators.length > 0 ||
+      bucket === 'needs_attention';
+    const wait = !starvation
+      ? base
+      : attention
+        ? withStarvation(base, starvation)
+        : starvationWait(
+            state === 'planning'
+              ? 'waiting_on_planner'
+              : commonWaitReason(starvedItems.map(({ waitReason }) => waitReason)),
+            starvation,
+          );
     const issueNumber = shared?.projection?.parentIssueNumber ?? null;
     const activePulses = shared
       ? [...sharedPulses.values()]
@@ -774,7 +1094,7 @@ export class MissionControlService {
       readTokenUsage(run.summary?.tokenUsage),
       ...activePulses.map((pulse) => pulse.tokenUsage),
     ]);
-    const board: CrewBoardResponse = {
+    const board: MissionControlBoard = {
       runId: run.id,
       sourceKind: shared ? 'shared_github' : 'local_crew',
       title: displayText(deriveRunTitle(run.brief, run.id), 160),
@@ -826,8 +1146,95 @@ export class MissionControlService {
     return { board, nodes: local };
   }
 
+  /**
+   * Online, non-draining hosts permitted for a role, resolved once per run
+   * projection. Draining sessions stay visible in `sharedNodes()` but never
+   * count as capacity here.
+   */
+  private capabilityHosts(entry: Entry, now: number): EligibleHosts {
+    const sessions = entry.shared
+      ? this.store.listSharedSessions(entry.run.tenantId, entry.shared.scopeId)
+      : [];
+    const cache = new Map<PlacementRole, PlacementHostCandidate[]>();
+    return (role) => {
+      let hosts = cache.get(role);
+      if (!hosts) {
+        hosts = onlineEligibleHostsForRole(sessions, role, now);
+        cache.set(role, hosts);
+      }
+      return hosts;
+    };
+  }
+
+  /**
+   * Mirrors `capabilityStarvation()` in `shared.ts`, so Mission Control reports
+   * starvation exactly for the items the shared scheduler would hand out:
+   * planning only while `planningState` is `queued`; work only for a ready or
+   * blocked task held by no live work lease, no open question, no pending
+   * change request, and whose prerequisites (every sibling for the integration
+   * task) are accepted; review only for an unaccepted current attempt that
+   * published a source digest and holds no live review lease; QA only while
+   * `in_qa` with no live lease for the current attempt and integration SHA.
+   * Acceptance is the scheduler's own (`missionControlAccepted`).
+   */
+  private readiness(
+    entry: Entry,
+    data: RunData,
+    records: readonly CrewChangeRecord[],
+    now: number,
+  ): Readiness {
+    const { run, shared } = entry;
+    if (!shared) return localCrewReadiness;
+    if (['done', 'failed', 'stopped'].includes(run.state) || shared.reconciliation?.blocked)
+      return nothingReady;
+    const assignments = shared.coordination?.assignments ?? [];
+    const leased = (kind: SharedAssignmentKind, matches: (a: SharedAssignmentRecord) => boolean) =>
+      assignments.some((a) => a.kind === kind && matches(a) && ownsLease(a, now));
+    const changeHeld = changeHeldTaskIds(records);
+    return {
+      planning: shared.planningState === 'queued' && !questionBlocks(shared),
+      qa:
+        shared.qaState === 'in_qa' &&
+        !leased(
+          'qa',
+          (a) =>
+            a.attempt === shared.qaAttempt &&
+            a.reviewedIntegrationSha === shared.reviewedIntegrationSha,
+        ),
+      work: (task) =>
+        (task.state === 'ready' || task.state === 'blocked') &&
+        !leased('work', (a) => a.taskId === task.id && a.attempt === task.attempt) &&
+        !questionBlocks(shared, task.id) &&
+        !changeHeld.has(task.id) &&
+        (shared.taskLabels[task.id]?.integration
+          ? data.tasks.filter((other) => other.id !== task.id).map(({ id }) => id)
+          : task.dependsOn
+        ).every((id) => data.shipped.has(id)),
+      review: (task) =>
+        task.state === 'completed' &&
+        !data.shipped.has(task.id) &&
+        !questionBlocks(shared, task.id) &&
+        Boolean(completedOutcome(shared, task)?.sourceDigest) &&
+        !leased('review', (a) => a.taskId === task.id && a.attempt === task.attempt),
+    };
+  }
+
+  /**
+   * The specialist-host notice when no online eligible host advertises every tag
+   * a ready, unclaimed item requires, else undefined so the generic slot wait stands.
+   */
+  private starvation(
+    waitReason: BoardWaitReason,
+    required: string[],
+    role: PlacementRole,
+    eligible: EligibleHosts,
+  ): Wait | undefined {
+    const found = evaluateCapabilityStarvation(required, eligible(role));
+    return found ? starvationWait(waitReason, found) : undefined;
+  }
+
   private taskWait(
-    { run, shared }: Entry,
+    entry: Entry,
     task: Task,
     stage: PipelineStage,
     data: RunData,
@@ -835,7 +1242,10 @@ export class MissionControlService {
     state: RunState,
     globalLive: number,
     now: number,
+    eligible: EligibleHosts,
+    readiness: Readiness,
   ): Wait {
+    const { run, shared } = entry;
     if (stage === 'delivered' || isWorking(task)) return noWait;
     if (task.state === 'needs_human' || state === 'paused')
       return diagnostic('waiting_on_operator_triage', 'An operator needs to inspect the task');
@@ -849,10 +1259,32 @@ export class MissionControlService {
           dependencyIds,
         },
       };
-    if (stage === 'in_qa')
-      return diagnostic('waiting_on_qa_slot', 'Waiting for verified checks and integration');
-    if (stage === 'in_review')
-      return diagnostic('waiting_on_reviewer_slot', 'Waiting for a reviewer');
+    // Starvation is only reported while the stage is unclaimed; a claimed stage
+    // keeps its generic wait even if the claiming host goes on to drain.
+    if (stage === 'in_qa') {
+      const starved = readiness.qa
+        ? this.starvation(
+            'waiting_on_qa_slot',
+            stageRequirements(entry, 'qaCapabilities'),
+            'qa',
+            eligible,
+          )
+        : undefined;
+      return (
+        starved ?? diagnostic('waiting_on_qa_slot', 'Waiting for verified checks and integration')
+      );
+    }
+    if (stage === 'in_review') {
+      const starved = readiness.review(task)
+        ? this.starvation(
+            'waiting_on_reviewer_slot',
+            taskRequirements(task, entry, 'review'),
+            'reviewer',
+            eligible,
+          )
+        : undefined;
+      return starved ?? diagnostic('waiting_on_reviewer_slot', 'Waiting for a reviewer');
+    }
     if (state === 'paused_limit')
       return diagnostic('quota_hibernating', 'Waiting for provider quota', 'provider_quota_hold');
     const summary = run.summary;
@@ -888,6 +1320,16 @@ export class MissionControlService {
         },
       };
     }
+    // A specialist task nobody online can claim waits on the host, not a slot.
+    const starved = readiness.work(task)
+      ? this.starvation(
+          'waiting_on_worker_slot',
+          taskRequirements(task, entry, 'work'),
+          'dev',
+          eligible,
+        )
+      : undefined;
+    if (starved) return starved;
     const workers = live.filter(
       ({ role }) => role === 'worker' || roleFor(run, role)?.kind === 'worker',
     );
@@ -1086,9 +1528,11 @@ export class MissionControlService {
           state:
             session.status === 'suspect' || expired
               ? 'suspect'
-              : quotaPaused(quotaStates, session.provider)
-                ? 'paused_limit'
-                : 'online',
+              : session.activity === 'draining'
+                ? 'draining'
+                : quotaPaused(quotaStates, session.provider)
+                  ? 'paused_limit'
+                  : 'online',
           quotaStates,
           activeAssignments,
           lastHeartbeatAt: session.updatedAt,

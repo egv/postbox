@@ -144,7 +144,7 @@ export type TaskDecisionEntry = TaskDecisionRecord;
 // Worktree Git Guards, Asymmetric Sessions, Quota & Runner Pool (033, 035, 040, 044)
 // ---------------------------------------------------------------------------
 
-export type ProviderDriverId = 'claude-code' | 'codex' | 'bb';
+export type ProviderDriverId = 'claude-code' | 'codex' | 'bb' | 'claudexor' | 'glm' | 'kimi';
 
 export type SessionReusePolicy = 'sticky_rework' | 'fresh_per_attempt';
 

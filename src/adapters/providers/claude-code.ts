@@ -1,6 +1,16 @@
 import { isReview, readTokenUsage, record, sessionId, StreamingDriver } from './runtime';
-import type { NativeStepUpdate, StreamEvent } from './runtime';
+import type { NativeStepUpdate, StreamEvent, StreamProtocol } from './runtime';
+import type { ProviderDriverId } from '../../domain/wave1-types';
 import type { ProviderDriverOptions } from './types';
+
+export interface ClaudeCodeDriverOptions extends ProviderDriverOptions {
+  /** Reported provider id; lets gateway-backed variants reuse this driver under their own id. */
+  id?: ProviderDriverId;
+  /** Per-turn environment layered over the scrubbed base (never an upstream API key). */
+  envOverrides?: StreamProtocol['env'];
+  /** Pass `--model` to the CLI. */
+  model?: string;
+}
 
 function readClaudeUsage(value: unknown, cost?: unknown) {
   const sample = readTokenUsage(value, cost);
@@ -103,31 +113,35 @@ function readClaudeTurn() {
   };
 }
 
+/** The Claude Code `stream-json` protocol, parameterised for gateway-backed variants (055). */
+export function claudeCodeProtocol(options: ClaudeCodeDriverOptions = {}): StreamProtocol {
+  return {
+    id: options.id ?? 'claude-code',
+    command: 'claude',
+    args: (turn, resume) => [
+      '-p',
+      '--output-format',
+      'stream-json',
+      '--verbose',
+      '--include-partial-messages',
+      '--setting-sources',
+      'user',
+      '--strict-mcp-config',
+      '--permission-mode',
+      isReview(turn) ? 'plan' : 'auto',
+      '--permission-prompts',
+      'none',
+      ...(options.model ? ['--model', options.model] : []),
+      ...(resume ? ['--resume', resume] : []),
+      ...(turn.role === 'worker' ? [] : ['--no-session-persistence']),
+    ],
+    read: readClaudeTurn,
+    ...(options.envOverrides ? { env: options.envOverrides } : {}),
+  };
+}
+
 export class ClaudeCodeDriver extends StreamingDriver {
-  constructor(options: ProviderDriverOptions = {}) {
-    super(
-      {
-        id: 'claude-code',
-        command: 'claude',
-        args: (turn, resume) => [
-          '-p',
-          '--output-format',
-          'stream-json',
-          '--verbose',
-          '--include-partial-messages',
-          '--setting-sources',
-          'user',
-          '--strict-mcp-config',
-          '--permission-mode',
-          isReview(turn) ? 'plan' : 'auto',
-          '--permission-prompts',
-          'none',
-          ...(resume ? ['--resume', resume] : []),
-          ...(turn.role === 'worker' ? [] : ['--no-session-persistence']),
-        ],
-        read: readClaudeTurn,
-      },
-      options,
-    );
+  constructor(options: ClaudeCodeDriverOptions = {}) {
+    super(claudeCodeProtocol(options), options);
   }
 }

@@ -73,11 +73,32 @@ const environmentKeys = [
   'XDG_CACHE_HOME',
   'XDG_RUNTIME_DIR',
 ];
+/**
+ * Per-provider environment pass-through on top of the scrubbed base. Only
+ * non-secret configuration belongs here; credentials are never forwarded from
+ * the host environment (055: `glm`/`kimi` reach the gateway with a scoped runner
+ * token injected through `envOverrides`, never an upstream API key).
+ */
 const providerEnvironment: Record<ProviderDriverId, string[]> = {
   'claude-code': ['CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'],
   codex: ['CODEX_HOME', 'OPENAI_API_KEY', 'CODEX_API_KEY'],
   bb: ['BB_DATA_DIR'],
+  claudexor: ['CLAUDEXOR_CONFIG_DIR'],
+  glm: ['CLAUDE_CONFIG_DIR'],
+  kimi: ['CLAUDE_CONFIG_DIR'],
 };
+
+/** Upstream credentials that `envOverrides` must never carry into a child process. */
+const FORBIDDEN_OVERRIDES: ReadonlySet<string> = new Set([
+  'ANTHROPIC_API_KEY',
+  'CLAUDE_CODE_OAUTH_TOKEN',
+  'OPENAI_API_KEY',
+  'CODEX_API_KEY',
+  'GLM_API_KEY',
+  'KIMI_API_KEY',
+  'ZAI_API_KEY',
+  'MOONSHOT_API_KEY',
+]);
 
 function childEnv(provider: ProviderDriverId): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { PATH: searchPath().join(delimiter), GIT_TERMINAL_PROMPT: '0' };
@@ -129,6 +150,11 @@ interface ProcessOptions {
   killGraceMs?: number;
   onLine?: (line: string) => void;
   recordProcess?: ProviderTurnRequest['recordProcess'];
+  /**
+   * Extra environment for this child, applied after the scrubbed base. Never a
+   * host credential: upstream API keys are rejected outright.
+   */
+  envOverrides?: Record<string, string>;
 }
 
 interface ProcessResult {
@@ -143,15 +169,18 @@ export function runProviderProcess(
   args: string[],
   options: ProcessOptions,
 ): Promise<ProcessResult> {
-  const { cwd, input, signal, killGraceMs = 2000, onLine, recordProcess } = options;
+  const { cwd, input, signal, killGraceMs = 2000, onLine, recordProcess, envOverrides } = options;
   signal?.throwIfAborted();
+  for (const key of Object.keys(envOverrides ?? {}))
+    if (FORBIDDEN_OVERRIDES.has(key.toUpperCase()))
+      throw new Error(`${provider} child environment must not carry an upstream credential`);
   return new Promise((resolve, reject) => {
     recordProcess?.('starting');
     let child: ChildProcessWithoutNullStreams;
     try {
       child = spawn(executable, args, {
         cwd,
-        env: childEnv(provider),
+        env: { ...childEnv(provider), ...envOverrides },
         shell: false,
         detached: !windows,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -388,9 +417,16 @@ export function validatedOutcome(
       ? Array.isArray(outcome.tasks) && outcome.tasks.length > 0
       : role === 'worker'
         ? outcome.outcome === 'completed' || outcome.outcome === 'failed'
-        : outcome.decision === 'SHIP' ||
-          outcome.decision === 'NEEDS_WORK' ||
-          outcome.decision === 'MAJOR_RETHINK');
+        : // A QA turn reports a verdict on the integrated run (shared-runner's
+          // turnkey QA contract), never a review decision.
+          role === 'qa'
+          ? (outcome.verdict === 'QA_PASS' || outcome.verdict === 'QA_FAIL') &&
+            Array.isArray(outcome.criteriaChecks) &&
+            Array.isArray(outcome.commandEvidence) &&
+            (outcome.findings === undefined || Array.isArray(outcome.findings))
+          : outcome.decision === 'SHIP' ||
+            outcome.decision === 'NEEDS_WORK' ||
+            outcome.decision === 'MAJOR_RETHINK');
   if (!valid) throw new Error(`${provider} did not return a structured ${role} outcome`);
   return outcome;
 }
@@ -415,11 +451,20 @@ export interface StreamEvent {
   diagnostic?: unknown;
 }
 
-interface StreamProtocol {
+export interface StreamProtocol {
   id: ProviderDriverId;
   command: string;
   args: (turn: ProviderTurnRequest, resume: string | null, cwd: string) => string[];
   read: () => (event: Record<string, unknown>) => StreamEvent | undefined;
+  /**
+   * Per-turn environment layered over the scrubbed base (e.g. gateway base URL and
+   * a scoped runner token). May be async to read a rotating token.
+   */
+  env?: (
+    turn: ProviderTurnRequest,
+    resume: string | null,
+    cwd: string,
+  ) => Promise<Record<string, string>> | Record<string, string>;
 }
 
 export class StreamingDriver implements ProviderDriver {
@@ -459,6 +504,7 @@ export class StreamingDriver implements ProviderDriver {
     const diagnostics: unknown[] = [];
     let reportedSoft: QuotaWindowState | null = null;
     try {
+      const envOverrides = await this.protocol.env?.(turn, resume, cwd);
       const exit = await runProviderProcess(
         this.id,
         binary,
@@ -469,6 +515,7 @@ export class StreamingDriver implements ProviderDriver {
           signal: turn.signal,
           killGraceMs: this.options.killGraceMs,
           recordProcess: turn.recordProcess,
+          ...(envOverrides ? { envOverrides } : {}),
           onLine: (line) => {
             const raw = record(parseJson(line));
             const event = raw && read(raw);

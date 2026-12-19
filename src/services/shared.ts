@@ -13,6 +13,8 @@ import {
   fenceGitHubReplyAsData,
   isAuthorizedQuestionResponder,
   isGitHubLogin,
+  renderCapabilityStarvationNotice,
+  type CapabilityStarvationNotice,
 } from './shared-github';
 import {
   buildSharedDecisionsDigest,
@@ -64,6 +66,19 @@ import type { ActorService } from './actors';
 import type { PresenceService } from './presence';
 import { sharedServiceAccess } from './shared-access';
 import { topologicalWaves } from './mission-control';
+import {
+  MAX_CAPABILITY_TAGS,
+  evaluateCapabilityStarvation,
+  evaluatePlacementCapabilities,
+  extractPathsFromText,
+  mergeRequiredCapabilities,
+  validatePlacementConfig,
+  type PlacementRule,
+  type PlacementRunMetadata,
+} from '../domain/placement-rules';
+import { delimiter, isAbsolute } from 'node:path';
+import { loadConfig } from '../config/config';
+import { ProjectConfigService } from './project-config';
 
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
 const subset = <T>(values: T[], ceiling: T[]) => values.every((value) => ceiling.includes(value));
@@ -83,6 +98,67 @@ const assignmentRoles = {
 const gitSha = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
 const waitingOnAuthor = 'waiting_on_github_author';
 type SharedIssueGate = { strictIssueSections?: boolean };
+/** Run placement metadata (056 FR-003) rides on the shared record next to `taskLabels`. */
+type SharedRunWithPlacement = Coordination.SharedRunRecord & PlacementRunMetadata;
+/** Resolves a scope's declarative placement rules when none were set explicitly. */
+export type PlacementRulesResolver = (
+  scope: SharedScopeRecord,
+) => readonly PlacementRule[] | undefined;
+
+/**
+ * `POSTBOX_SHARED_REPO_PATHS` maps a shared scope's GitHub `owner/repository` to
+ * a local checkout of that repository, so the coordinator reads the repository's
+ * own `.postbox/crew.yaml` placement rules (056 FR-002/FR-003) exactly as a
+ * legacy crew would — e.g. `owner/repo=/srv/checkouts/repo:owner/other=/srv/other`
+ * (entries separated like `POSTBOX_REPO_ROOTS`, by the OS path-list delimiter).
+ * A scope without an entry has no placement rules; the mapping is the operator's
+ * statement of which checkout is authoritative for which repository, never the
+ * coordinator's working directory. Parsed once when the coordinator is built, so
+ * a malformed mapping fails at startup rather than at the first admission.
+ */
+export const SHARED_REPO_PATHS_ENV = 'POSTBOX_SHARED_REPO_PATHS';
+
+/**
+ * Parse {@link SHARED_REPO_PATHS_ENV} into `owner/repository` (lower-case, as
+ * GitHub compares names) -> checkout. A malformed entry or a relative path is an
+ * operator error that must never degrade into "no rules" for the scope it was
+ * meant to pin, so the whole mapping is rejected with a typed error naming the
+ * variable instead of skipping the entry; the first entry for a repository wins.
+ * Values are never echoed: they are configuration, and the message reaches API
+ * and webhook diagnostics.
+ */
+export function parseSharedRepoPaths(value: string | undefined): ReadonlyMap<string, string> {
+  const mapped = new Map<string, string>();
+  for (const entry of (value ?? '').split(delimiter)) {
+    if (entry.trim() === '') continue;
+    const separator = entry.indexOf('=');
+    const key = separator > 0 ? entry.slice(0, separator).trim().toLowerCase() : '';
+    const path = separator > 0 ? entry.slice(separator + 1).trim() : '';
+    const [owner, repository, ...rest] = key.split('/');
+    if (!owner || !repository || rest.length || !isAbsolute(path))
+      throw new PostboxError(
+        'INVALID_BODY',
+        `${SHARED_REPO_PATHS_ENV} entries must be owner/repository=absolute-path`,
+      );
+    if (!mapped.has(key)) mapped.set(key, path);
+  }
+  return mapped;
+}
+
+/** Rules attached to a scope record by an older settings client or the operator. */
+function attachedPlacementRules(scope: SharedScopeRecord): readonly PlacementRule[] {
+  const holders: unknown[] = [
+    (scope as { placement?: unknown }).placement,
+    (scope as { config?: unknown }).config,
+  ];
+  for (const holder of holders) {
+    if (!holder || typeof holder !== 'object') continue;
+    const placement = 'rules' in holder ? holder : (holder as { placement?: unknown }).placement;
+    if (placement && typeof placement === 'object' && 'rules' in placement)
+      return validatePlacementConfig(placement).rules;
+  }
+  return [];
+}
 const reject = (
   condition: unknown,
   message = 'shared authority does not permit this operation',
@@ -112,8 +188,10 @@ export class SharedService {
     private readonly bus: BusService,
     private readonly wakeup: WakeupRegistry,
     private readonly missionControlUrl?: string,
+    private readonly placementRulesResolver?: PlacementRulesResolver,
   ) {
     validateSharedConfiguration(config);
+    this.sharedRepoPaths = parseSharedRepoPaths(process.env[SHARED_REPO_PATHS_ENV]);
     this.tenantId = `shared:${config.collaborationId}`;
     this.webhooks = new SharedReconciler(store, clock, config, {
       observe: () => this.observeConnections(),
@@ -134,6 +212,213 @@ export class SharedService {
   }
 
   private readonly telemetryInvalidationListeners = new Set<(tenantId: string) => void>();
+  /** Explicit per-scope placement rules; they take precedence over any resolver. */
+  private readonly scopePlacementRules = new Map<string, readonly PlacementRule[]>();
+  /** Checkouts the operator mapped to repositories, keyed by lower-case `owner/repository`. */
+  private readonly sharedRepoPaths: ReadonlyMap<string, string>;
+  /** Built on first mapped use from the process configuration, like every other crew-file reader. */
+  private crewFileReader: ProjectConfigService | undefined;
+
+  /**
+   * Pins the declarative placement rules for one scope (056 FR-003). Rules are
+   * validated like `.postbox/crew.yaml`; invalid input names the offending rule.
+   */
+  setScopePlacementRules(scopeId: string, rules: readonly PlacementRule[]): void {
+    this.scopePlacementRules.set(scopeId, validatePlacementConfig({ rules }).rules);
+  }
+
+  /**
+   * Precedence: explicit rules -> resolver -> the mapped repository's own
+   * `.postbox/crew.yaml` -> rules attached to the scope -> none.
+   */
+  private placementRules(scope: SharedScopeRecord): readonly PlacementRule[] {
+    const explicit = this.scopePlacementRules.get(scope.scopeId);
+    if (explicit) return explicit;
+    const resolved = this.placementRulesResolver?.(scope);
+    if (resolved) return resolved;
+    return this.repositoryPlacementRules(scope) ?? attachedPlacementRules(scope);
+  }
+
+  /**
+   * Placement rules from the repository's own `.postbox/crew.yaml` (056
+   * FR-002/FR-003), read through the same confined reader a legacy crew uses —
+   * `lstat` + `O_NOFOLLOW`, the size bound, full validation, and the
+   * `POSTBOX_REPO_ROOTS` allowlist in multi-tenant mode — whenever the operator
+   * mapped this scope to a local checkout through {@link SHARED_REPO_PATHS_ENV}.
+   * A symlinked, oversized or malformed file therefore fails closed with its
+   * typed error instead of silently routing specialist work to any host. The
+   * file is read afresh at every admission, plan and amendment, so a coordinator
+   * restart or an edited rule needs no cache to expire. `undefined` when the
+   * operator mapped no checkout for the scope.
+   */
+  private repositoryPlacementRules(scope: SharedScopeRecord): readonly PlacementRule[] | undefined {
+    const repoPath = this.sharedRepoPaths.get(`${scope.owner}/${scope.repository}`.toLowerCase());
+    if (repoPath === undefined) return undefined;
+    // Honors the engine's crew-file byte limit; the reader takes the repo-root
+    // allowlist and auth mode from the environment itself, as every other
+    // ProjectConfigService does.
+    this.crewFileReader ??= new ProjectConfigService(loadConfig(process.env, this.config));
+    return this.crewFileReader.read(repoPath).placement?.rules ?? [];
+  }
+
+  /**
+   * Rule-derived tags first, then the planner's own, so a planner can only add
+   * requirements. A planner tag the merge rejects (not a registrable capability
+   * tag, e.g. `qa`) was honored by the plan contract before placement rules
+   * existed; it is kept, because a rule may only ever add a requirement. The
+   * result stays within the 31-tag ceiling every capability list shares.
+   */
+  private static unionCapabilities(derived: readonly string[], planner: readonly string[]) {
+    if (!derived.length) return [...planner];
+    const merged = mergeRequiredCapabilities(derived, planner);
+    for (const tag of planner)
+      if (!merged.includes(tag) && merged.length < MAX_CAPABILITY_TAGS) merged.push(tag);
+    return merged;
+  }
+
+  /**
+   * The capabilities a planned task requires: rule-derived tags for the task's
+   * own paths and the run's issue labels, unioned with the planner's own tags so
+   * a planner can only add requirements. Reviewer tags follow the same rule for
+   * the `reviewer` role (unrestricted unless a rule names it). When no rule
+   * matches, the planner's tags are kept exactly as submitted.
+   */
+  private placedTask(
+    metadata: Coordination.SharedRunRecord,
+    task: Coordination.SharedPlanTask,
+    rules: readonly PlacementRule[],
+  ): { capabilities: string[]; reviewCapabilities: string[]; paths: string[] } {
+    const paths = extractPathsFromText(`${task.title}\n${task.description}`);
+    const context = {
+      issueLabels: (metadata as SharedRunWithPlacement).issueLabels ?? [],
+      paths,
+    };
+    const union = (role: 'dev' | 'reviewer', planner: string[]) =>
+      SharedService.unionCapabilities(
+        evaluatePlacementCapabilities(rules, { ...context, role }),
+        planner,
+      );
+    return {
+      paths,
+      capabilities: union('dev', task.capabilities),
+      reviewCapabilities: union('reviewer', task.reviewCapabilities),
+    };
+  }
+
+  /** Rule-derived `pm` capabilities recorded at admission (056 FR-003); empty when no rule matched. */
+  private planningCapabilitiesOf(metadata: Coordination.SharedRunRecord): string[] {
+    return (metadata as SharedRunWithPlacement).planningCapabilities ?? [];
+  }
+
+  private qaCapabilitiesOf(metadata: Coordination.SharedRunRecord): string[] {
+    return (metadata as SharedRunWithPlacement).qaCapabilities ?? [];
+  }
+
+  /**
+   * 056 FR-004: every waiting item whose required capabilities no online,
+   * non-draining, role-granted host advertises. Evaluated live against current
+   * sessions, so a notice clears as soon as the item is claimed or an eligible
+   * host registers, without any stored state to expire.
+   */
+  capabilityStarvation(
+    metadata: Coordination.SharedRunRecord,
+    scope: SharedScopeRecord,
+  ): CapabilityStarvationNotice[] {
+    const run = this.store.getCrewRun(this.tenantId, metadata.runId);
+    if (!run || ['done', 'failed', 'stopped'].includes(run.state)) return [];
+    if (metadata.reconciliation?.blocked) return [];
+    const now = this.clock.now().getTime();
+    // Sessions are listed once per role: a dashboard with many waiting items must
+    // not clone the scope's session list for each of them.
+    const hostsByRole = new Map<Coordination.CanonicalSharedRole, { capabilities: string[] }[]>();
+    const hosts = (role: Coordination.CanonicalSharedRole) => {
+      let eligible = hostsByRole.get(role);
+      if (!eligible) {
+        eligible = this.store
+          .listSharedSessions(this.tenantId, scope.scopeId)
+          .flatMap((session) =>
+            session.status === 'active' &&
+            Date.parse(session.expiresAt) > now &&
+            session.activity !== 'draining' &&
+            hasRole(session, role)
+              ? [{ capabilities: session.capabilities }]
+              : [],
+          );
+        hostsByRole.set(role, eligible);
+      }
+      return eligible;
+    };
+    const live = (assignment: Coordination.SharedAssignmentRecord) =>
+      this.held(assignment) && !this.leaseExpired(assignment);
+    const assignments = metadata.coordination?.assignments ?? [];
+    const notices: CapabilityStarvationNotice[] = [];
+    const record = (
+      label: string,
+      required: string[],
+      candidates: readonly { capabilities?: readonly string[] }[],
+    ) => {
+      const diagnostic = evaluateCapabilityStarvation(required, candidates);
+      if (diagnostic) notices.push({ label, diagnostic });
+    };
+    if (metadata.planningState === 'queued' && !this.questionBlocks(metadata))
+      record('Planning', this.planningCapabilitiesOf(metadata), hosts('planner'));
+    // One task list serves every readiness check below (prerequisites would
+    // otherwise re-clone the whole run per task).
+    const tasks = this.store.listTasks(metadata.runId);
+    for (const task of tasks) {
+      const label = metadata.taskLabels[task.id];
+      if (!label) continue;
+      const claimed = (kind: Coordination.SharedAssignmentKind) =>
+        assignments.some(
+          (a) => a.kind === kind && a.taskId === task.id && a.attempt === task.attempt && live(a),
+        );
+      if (
+        (task.state === 'ready' || task.state === 'blocked') &&
+        this.prerequisites(metadata, scope, task, tasks) &&
+        !claimed('work')
+      )
+        record(label.title, label.capabilities, hosts('worker'));
+      else if (
+        task.state === 'completed' &&
+        !this.accepted(metadata, scope, task) &&
+        !this.questionBlocks(metadata, task.id) &&
+        this.outcomeFor(metadata, task)?.sourceDigest &&
+        !claimed('review')
+      )
+        record(`${label.title} (review)`, label.reviewCapabilities, hosts('reviewer'));
+    }
+    if (
+      metadata.qaState === 'in_qa' &&
+      !this.questionBlocks(metadata) &&
+      !assignments.some(
+        (a) =>
+          a.kind === 'qa' &&
+          a.attempt === metadata.qaAttempt &&
+          a.reviewedIntegrationSha === metadata.reviewedIntegrationSha &&
+          live(a),
+      )
+    )
+      record('QA', this.qaCapabilitiesOf(metadata), hosts('qa'));
+    return notices;
+  }
+
+  /**
+   * Run-level QA capabilities: issue labels plus every planned task's paths,
+   * unioned across amendments so rule-derived tags are never weakened.
+   */
+  private unionQaCapabilities(
+    metadata: Coordination.SharedRunRecord,
+    rules: readonly PlacementRule[],
+    paths: readonly string[],
+  ): void {
+    const derived = evaluatePlacementCapabilities(rules, {
+      issueLabels: (metadata as SharedRunWithPlacement).issueLabels ?? [],
+      paths,
+      role: 'qa',
+    });
+    const qaCapabilities = mergeRequiredCapabilities(this.qaCapabilitiesOf(metadata), derived);
+    if (qaCapabilities.length) (metadata as SharedRunWithPlacement).qaCapabilities = qaCapabilities;
+  }
 
   onTelemetryInvalidated(listener: (tenantId: string) => void): void {
     this.telemetryInvalidationListeners.add(listener);
@@ -712,6 +997,19 @@ export class SharedService {
           throw new AutomaticAdmissionConflict();
         const now = this.clock.now().toISOString();
         const runId = newId();
+        // 056 FR-003: decide placement once, at admission, from the issue's own
+        // labels and body. `pm` capabilities gate planning; `issueLabels` stay on
+        // the run so later tasks evaluate against the same admission context.
+        const placement = this.placementRules(scope);
+        const issueLabels = [
+          ...new Set(parent.labels.map((label) => label.trim().toLowerCase()).filter(Boolean)),
+        ];
+        const issuePaths = extractPathsFromText(`${parent.title}\n${parent.body}`);
+        const planningCapabilities = evaluatePlacementCapabilities(placement, {
+          issueLabels,
+          paths: issuePaths,
+          role: 'pm',
+        });
         this.store.insertCrewRun({
           id: runId,
           tenantId: this.tenantId,
@@ -734,11 +1032,13 @@ export class SharedService {
             kind: 'agent',
           }),
         );
-        const metadata: Coordination.SharedRunRecord = {
+        const metadata: SharedRunWithPlacement = {
           tenantId: this.tenantId,
           runId,
           scopeId: scope.scopeId,
           parentIssueId: parent.id,
+          ...(issueLabels.length ? { issueLabels } : {}),
+          ...(planningCapabilities.length ? { planningCapabilities } : {}),
           reconciliation: {
             parentHash: sha256(canonicalCrewPayload({ title: parent.title, body: parent.body })),
             parentState: parent.state,
@@ -930,6 +1230,13 @@ export class SharedService {
             throw new PostboxError('CONFLICT', 'initial graph already committed');
           if (!context.metadata.projection)
             throw new PostboxError('CONFLICT', 'admitted GitHub mapping required');
+          // 056 FR-003: every planned task gets the rule-derived capabilities for
+          // its own paths (plus the run's issue labels) before anything else
+          // reads them, so the planner can only ever add requirements.
+          const placement = this.placementRules(context.scope);
+          const placed = new Map(
+            tasks.map((task) => [task.key, this.placedTask(context.metadata, task, placement)]),
+          );
           const attached = new Set<string>();
           for (const task of tasks) {
             if (task.selectedMemberId) {
@@ -942,7 +1249,7 @@ export class SharedService {
                 session &&
                   session.status === 'active' &&
                   hasRole(session, 'worker') &&
-                  subset(task.capabilities, session.capabilities),
+                  subset(placed.get(task.key)!.capabilities, session.capabilities),
                 'selected member must be eligible',
               );
             }
@@ -993,8 +1300,8 @@ export class SharedService {
             context.metadata.taskLabels[id] = {
               key: task.key,
               title: task.title,
-              capabilities: task.capabilities,
-              reviewCapabilities: task.reviewCapabilities,
+              capabilities: placed.get(task.key)!.capabilities,
+              reviewCapabilities: placed.get(task.key)!.reviewCapabilities,
               integration: task.integration,
               ...(task.selectedMemberId ? { selectedMemberId: task.selectedMemberId } : {}),
             };
@@ -1020,6 +1327,11 @@ export class SharedService {
               });
             }
           }
+          this.unionQaCapabilities(
+            context.metadata,
+            placement,
+            [...placed.values()].flatMap(({ paths }) => paths),
+          );
           for (const task of tasks.filter((t) => t.substantial)) {
             const id = ids.get(task.key)!;
             intents.push({
@@ -1158,10 +1470,13 @@ export class SharedService {
         (i) => i.kind !== 'dashboard' && ['uncertain', 'blocked'].includes(i.state),
       )
       .map((i) => `- ${i.kind}: ${i.state} (${i.lastError ?? 'awaiting verification'})`);
+    const notices = this.capabilityStarvation(metadata, scope);
     return [
       `Shared crew ${metadata.runId}`,
       `State: ${run.state}; planning: ${metadata.planningState}; revision: ${this.store.getCrewRevision(this.tenantId, run.id)}`,
       `Stage: ${stage}`,
+      ...(notices.length ? ['Specialist host waits'] : []),
+      ...renderCapabilityStarvationNotice(notices),
       ...(metadata.waitReason === 'waiting_on_operator_triage' &&
       this.deliveryEnabled(metadata, scope)
         ? ['Delivery is waiting on GitHub integration verification or PR support.']
@@ -2351,10 +2666,12 @@ export class SharedService {
         }),
     );
   }
+  /** `tasks` may be supplied by a caller that already listed the run, avoiding a clone per task. */
   private prerequisites(
     metadata: Coordination.SharedRunRecord,
     scope: SharedScopeRecord,
     task: Task,
+    tasks: Task[] = this.store.listTasks(task.crewRunId),
   ): boolean {
     if (this.questionBlocks(metadata, task.id)) return false;
     if (
@@ -2366,7 +2683,6 @@ export class SharedService {
       )
     )
       return false;
-    const tasks = this.store.listTasks(task.crewRunId);
     const label = metadata.taskLabels[task.id];
     const dependencies = label?.integration
       ? tasks.filter((other) => other.id !== task.id).map((other) => other.id)
@@ -2468,13 +2784,18 @@ export class SharedService {
         this.workspaceKey(invitation.kind, invitation.taskId)
       ];
     if (pin && !session.workspaceIds.includes(pin)) return false;
-    if (invitation.kind === 'planning') return credential.permissions.includes('plan');
+    if (invitation.kind === 'planning')
+      return (
+        credential.permissions.includes('plan') &&
+        subset(this.planningCapabilitiesOf(metadata), session.capabilities)
+      );
     if (invitation.kind === 'qa')
       return (
         metadata.qaState === 'in_qa' &&
         invitation.attempt === metadata.qaAttempt &&
         invitation.reviewedIntegrationSha === metadata.reviewedIntegrationSha &&
-        this.independentQa(metadata, credential.userId)
+        this.independentQa(metadata, credential.userId) &&
+        subset(this.qaCapabilitiesOf(metadata), session.capabilities)
       );
     const task = invitation.taskId && this.store.getTask(this.tenantId, invitation.taskId);
     if (!task || task.crewRunId !== metadata.runId || task.attempt !== invitation.attempt)
@@ -3301,7 +3622,7 @@ export class SharedService {
                 kind: 'qa_available',
                 attempt: invitation.attempt,
                 reviewedIntegrationSha: invitation.reviewedIntegrationSha,
-                capabilities: [],
+                capabilities: this.qaCapabilitiesOf(metadata),
               });
             else
               result.push({
@@ -3690,7 +4011,11 @@ export class SharedService {
         ? {}
         : {
             capabilities:
-              kind === 'review' ? label!.reviewCapabilities : (label?.capabilities ?? []),
+              kind === 'qa'
+                ? this.qaCapabilitiesOf(context.metadata)
+                : kind === 'review'
+                  ? label!.reviewCapabilities
+                  : (label?.capabilities ?? []),
           }),
     };
     const sent = this.authorized(credential, context.scope.scopeId, operation, () =>
@@ -3717,7 +4042,7 @@ export class SharedService {
   ) {
     const { metadata, scope, run } = context;
     if (
-      ['done', 'failed', 'stopped'].includes(run.state) ||
+      ['done', 'failed', 'stopped', 'paused'].includes(run.state) ||
       metadata.reconciliation?.blocked ||
       this.questionBlocks(metadata)
     )
@@ -4700,6 +5025,15 @@ export class SharedService {
               throw new PostboxError('BAD_REQUEST', 'invalid additive prerequisite graph');
             throw error;
           }
+          // 056 FR-003: amended tasks get the same rule-derived capabilities as
+          // the initial plan, and the run's QA tags only ever grow.
+          const placement = this.placementRules(context.scope);
+          const placed = new Map(
+            input.newTasks.map((task) => [
+              task.key,
+              this.placedTask(context.metadata, task, placement),
+            ]),
+          );
           for (const definition of input.newTasks)
             if (definition.selectedMemberId) {
               const identity = context.metadata.memberIdentities.find(
@@ -4723,7 +5057,8 @@ export class SharedService {
                 session!.generation,
               );
               reject(
-                hasRole(current, 'worker') && subset(definition.capabilities, current.capabilities),
+                hasRole(current, 'worker') &&
+                  subset(placed.get(definition.key)!.capabilities, current.capabilities),
                 'selected member not eligible',
               );
             }
@@ -4767,8 +5102,8 @@ export class SharedService {
             context.metadata.taskLabels[id] = {
               key: definition.key,
               title: definition.title,
-              capabilities: definition.capabilities,
-              reviewCapabilities: definition.reviewCapabilities,
+              capabilities: placed.get(definition.key)!.capabilities,
+              reviewCapabilities: placed.get(definition.key)!.reviewCapabilities,
               integration: false,
               ...(definition.selectedMemberId
                 ? { selectedMemberId: definition.selectedMemberId }
@@ -4796,6 +5131,11 @@ export class SharedService {
               });
             }
           }
+          this.unionQaCapabilities(
+            context.metadata,
+            placement,
+            [...placed.values()].flatMap(({ paths }) => paths),
+          );
           for (const id of affected) {
             const task = tasks.find((t) => t.id === id)!;
             this.store.updateTask({
@@ -4998,12 +5338,19 @@ export class SharedService {
         const label = assignment.taskId
           ? context.metadata.taskLabels[assignment.taskId]
           : undefined;
+        // 056 FR-003: the replacement must be reachable by a host that satisfies
+        // the same capabilities `eligible()` enforces. Planning and QA carry
+        // theirs on the run, not on a task label; checking `[]` for them let an
+        // operator pin a replacement workspace whose grant has no capable host,
+        // leaving no possible claimant.
         const capabilities =
           assignment.kind === 'work'
             ? label!.capabilities
             : assignment.kind === 'review'
               ? label!.reviewCapabilities
-              : [];
+              : assignment.kind === 'qa'
+                ? this.qaCapabilitiesOf(context.metadata)
+                : this.planningCapabilitiesOf(context.metadata);
         const producer =
           assignment.kind === 'review'
             ? context.coordination.assignments.find(

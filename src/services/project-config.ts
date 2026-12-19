@@ -16,6 +16,8 @@ import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 
 import type { Config } from '../config/config';
 import { PostboxError } from '../domain/errors';
+import type { RoleModelCandidate } from '../domain/model-failover';
+import { validatePlacementConfig } from '../domain/placement-rules';
 import {
   BUILTIN_ROLE_KEYS,
   type CrewFileConfig,
@@ -122,6 +124,47 @@ function validateTags(key: string, tags: unknown): string[] {
   return deduped;
 }
 
+function validateFallbacks(key: string, value: unknown): RoleModelCandidate[] {
+  const path = `role ${key}: fallbacks`;
+  if (!Array.isArray(value) || value.length > 4) {
+    throw new PostboxError('INVALID_BODY', `${path} must be an array of up to 4 entries`);
+  }
+  const fields = ['provider', 'model', 'reasoningLevel'] as const;
+  const fallbacks: RoleModelCandidate[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new PostboxError('INVALID_BODY', `${path} entries must be mappings`);
+    }
+    const fallback: RoleModelCandidate = {};
+    for (const [field, setting] of Object.entries(entry as Record<string, unknown>)) {
+      if (field !== 'provider' && field !== 'model' && field !== 'reasoningLevel') {
+        throw new PostboxError('INVALID_BODY', `${path} contains an unknown candidate field`);
+      }
+      if (field === 'model' && setting === null) {
+        fallback.model = null;
+        continue;
+      }
+      if (typeof setting !== 'string') {
+        throw new PostboxError('INVALID_BODY', `${path}.${field} must be a string`);
+      }
+      fallback[field] =
+        field === 'model'
+          ? safeModel(setting, `${path}.${field}`)
+          : safeToken(setting, `${path}.${field}`);
+    }
+    if (Object.keys(fallback).length === 0) {
+      throw new PostboxError('INVALID_BODY', `${path} entries must not be empty`);
+    }
+    if (
+      fallbacks.some((previous) => fields.every((field) => previous[field] === fallback[field]))
+    ) {
+      throw new PostboxError('INVALID_BODY', `${path} contains a duplicate candidate`);
+    }
+    fallbacks.push(fallback);
+  }
+  return fallbacks;
+}
+
 /** Validate one `roles[key]` entry into a {@link RolePatch} (only set fields kept). */
 function validatePatch(key: string, value: unknown): RolePatch {
   safeToken(key, 'role key');
@@ -153,6 +196,9 @@ function validatePatch(key: string, value: unknown): RolePatch {
   }
   if (obj.provider !== undefined) {
     patch.provider = validateProvider(key, obj.provider);
+  }
+  if (obj.fallbacks !== undefined) {
+    patch.fallbacks = validateFallbacks(key, obj.fallbacks);
   }
   if (obj.host !== undefined) {
     patch.host = validateRoleHost(key, obj.host);
@@ -290,6 +336,7 @@ export function validateCrewFileConfig(parsed: unknown): CrewFileConfig {
   if (obj.qualityCheck !== undefined) config.qualityCheck = validateQualityCheck(obj.qualityCheck);
   if (obj.allowRepoQualityCommands !== undefined)
     config.allowRepoQualityCommands = validateQualityTrust(obj.allowRepoQualityCommands);
+  if (Object.hasOwn(obj, 'placement')) config.placement = validatePlacementConfig(obj.placement);
   const roles = obj.roles;
   if (roles !== undefined && roles !== null) {
     if (typeof roles !== 'object' || Array.isArray(roles)) {
@@ -320,6 +367,7 @@ export function configForSerialization(input: CrewFileConfig): CrewFileConfig {
 /** Apply a patch over an existing global role; only set fields override. */
 function applyPatch(base: RoleDefinition, patch: RolePatch): RoleDefinition {
   const nextHost = 'host' in patch ? patch.host : base.host;
+  const fallbacks = patch.fallbacks ?? base.fallbacks;
   return {
     key: base.key,
     label: patch.label ?? base.label,
@@ -330,6 +378,7 @@ function applyPatch(base: RoleDefinition, patch: RolePatch): RoleDefinition {
     tags: patch.tags ?? base.tags,
     reasoningLevel: 'reasoningLevel' in patch ? patch.reasoningLevel : base.reasoningLevel,
     provider: 'provider' in patch ? patch.provider : base.provider,
+    ...(fallbacks !== undefined ? { fallbacks } : {}),
     ...(nextHost !== undefined ? { host: nextHost } : {}),
   };
 }
@@ -352,6 +401,7 @@ function roleFromPatch(key: string, patch: RolePatch): RoleDefinition {
     tags: patch.tags ?? [],
     reasoningLevel: patch.reasoningLevel,
     provider: patch.provider,
+    ...(patch.fallbacks !== undefined ? { fallbacks: patch.fallbacks } : {}),
     ...(patch.host !== undefined ? { host: patch.host } : {}),
   };
 }
@@ -475,7 +525,8 @@ export class ProjectConfigService {
       validated.stacks === undefined ||
       validated.gate === undefined ||
       validated.qualityCheck === undefined ||
-      validated.allowRepoQualityCommands === undefined
+      validated.allowRepoQualityCommands === undefined ||
+      validated.placement === undefined
     ) {
       const current = this.read(repoPath);
       if (validated.stacks === undefined && current.stacks !== undefined)
@@ -488,6 +539,8 @@ export class ProjectConfigService {
         current.allowRepoQualityCommands !== undefined
       )
         validated.allowRepoQualityCommands = current.allowRepoQualityCommands;
+      if (validated.placement === undefined && current.placement !== undefined)
+        validated.placement = current.placement;
       if (preserveConsultations) {
         delete validated.consultations;
         if (current.consultations) validated.consultations = current.consultations;

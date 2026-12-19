@@ -49,7 +49,7 @@ const attention = Type.Optional(
   ),
 );
 const memberState = literals(['spawning', 'active', 'dead', 'finished']);
-const provider = literals(['claude-code', 'codex', 'bb']);
+const provider = literals(['claude-code', 'codex', 'bb', 'claudexor', 'glm', 'kimi']);
 const waitCode = literals([
   ...boardWaitReasons,
   'waiting_dependencies',

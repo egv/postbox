@@ -323,4 +323,65 @@ CREATE TABLE IF NOT EXISTS slot_quota_state (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (tenant_id, node_id, provider)
 );
+
+-- Spec 055 additive tables (central credential plane). Pre-declared here so
+-- parallel crews never collide on schema.ts. Only AES-256-GCM ciphertext,
+-- IV and auth tag are ever stored for a vault key; plaintext keys never touch
+-- SQLite. vault_key_usage is an independent ledger: key_id is an opaque
+-- reference with NO foreign key, so revoke hard-deletes only the ciphertext
+-- row while recorded token/cost history survives and in-flight requests that
+-- finish after revoke can still append their usage.
+CREATE TABLE IF NOT EXISTS vault_api_keys (
+  key_id TEXT PRIMARY KEY,
+  provider TEXT NOT NULL CHECK (provider IN ('glm','kimi','anthropic','openai')),
+  label TEXT NOT NULL,
+  owner_github_user_id TEXT NOT NULL,
+  owner_github_login TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('active','cooldown','disabled','budget_exhausted','invalid')),
+  daily_budget_usd REAL,
+  rpm_cap INTEGER CHECK (rpm_cap IS NULL OR rpm_cap >= 1),
+  spent_today_usd REAL NOT NULL DEFAULT 0,
+  spent_day_utc TEXT NOT NULL,
+  cooldown_until TEXT,
+  last_error_code TEXT,
+  iv TEXT NOT NULL,
+  auth_tag TEXT NOT NULL,
+  ciphertext TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_vault_api_keys_provider_status ON vault_api_keys(provider, status);
+CREATE INDEX IF NOT EXISTS ix_vault_api_keys_owner ON vault_api_keys(owner_github_user_id);
+
+CREATE TABLE IF NOT EXISTS vault_key_usage (
+  usage_id TEXT PRIMARY KEY,
+  key_id TEXT NOT NULL,
+  provider TEXT NOT NULL CHECK (provider IN ('glm','kimi','anthropic','openai')),
+  run_id TEXT,
+  tokens_in INTEGER NOT NULL DEFAULT 0,
+  tokens_out INTEGER NOT NULL DEFAULT 0,
+  cached_tokens INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_vault_key_usage_key_created ON vault_key_usage(key_id, created_at);
+
+CREATE TABLE IF NOT EXISTS managed_oauth_accounts (
+  account_id TEXT PRIMARY KEY,
+  host_id TEXT NOT NULL,
+  harness TEXT NOT NULL CHECK (harness IN ('claude','codex','agy')),
+  profile_id TEXT NOT NULL,
+  owner_github_user_id TEXT NOT NULL,
+  owner_github_login TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  quota_state TEXT NOT NULL DEFAULT 'unknown'
+    CHECK (quota_state IN ('ok','soft_throttle','paused_limit','unknown')),
+  resets_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (host_id, harness, profile_id)
+);
+CREATE INDEX IF NOT EXISTS ix_managed_oauth_accounts_harness_enabled
+  ON managed_oauth_accounts(harness, enabled);
 `;

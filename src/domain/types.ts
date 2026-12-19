@@ -1,10 +1,26 @@
 import type { ConsultationConfig } from '../../specs/031-advisor-council/schemas';
+import type { RoleModelCandidate } from './model-failover';
+import type {
+  CapabilityStarvationDiagnostic,
+  PlacementConfig,
+  PlacementMatch,
+  PlacementRole,
+  PlacementRule,
+} from './placement-rules';
 import type { ReviewFinding } from './wave1-types';
 /**
  * Entity types (the persisted domain model from data-model.md). Fields use
  * camelCase in code; the SQLite store maps them to snake_case columns.
  * Timestamps are ISO-8601 UTC strings.
  */
+
+export {
+  type CapabilityStarvationDiagnostic,
+  type PlacementConfig,
+  type PlacementMatch,
+  type PlacementRole,
+  type PlacementRule,
+};
 
 export const DEFAULT_TENANT = 'default';
 
@@ -126,6 +142,8 @@ export interface RoleDefinition {
    * per role via `.postbox/crew.yaml`. Undefined uses bb's remembered provider.
    */
   provider?: string;
+  /** Ordered alternatives to the primary provider/model during a quota pause. */
+  fallbacks?: RoleModelCandidate[];
   /**
    * BB execution host id or machine name (e.g. `host_ajja5ehcxs`,
    * `Gennady’s MacBook Pro`) passed to `bb thread spawn --host`. Optional; set
@@ -166,6 +184,8 @@ export interface RolePatch {
   tags?: string[];
   reasoningLevel?: string;
   provider?: string;
+  /** A supplied list replaces the global list. An empty list clears it. */
+  fallbacks?: RoleModelCandidate[];
   host?: string;
 }
 
@@ -198,6 +218,14 @@ export interface CrewFileConfig {
   gate?: CrewGateConfig;
   qualityCheck?: CrewQualityCheckConfig;
   allowRepoQualityCommands?: boolean;
+  /**
+   * Declarative label/path -> capability placement rules (feature 056 FR-002).
+   * When present, rule capabilities are unioned onto matching tasks' and the QA
+   * stage's `requiredCapabilities` at admission, plan submission, and QA
+   * scheduling, so only specialist runners advertising them can claim the work.
+   * Absent = no automatic placement (today's behavior).
+   */
+  placement?: PlacementConfig;
 }
 
 /** The built-in role keys and their kinds; these roles cannot be deleted. */
