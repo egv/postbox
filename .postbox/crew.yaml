@@ -6,9 +6,8 @@ roles:
     provider: acp-antigravity
     model: gemini-4-neon
   worker:
-    provider: pi
-    model: zai/glm-5.4
-    reasoningLevel: high
+    provider: acp-antigravity
+    model: gemini-helium
   reviewer:
     provider: pi
     model: openai/gpt-6.3-astra
