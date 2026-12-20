@@ -1,7 +1,12 @@
 import type { ConsultationRecord } from '../domain/consultation';
 import type { OrdinaryRecord } from '../domain/ordinary-consultation';
 import type { InputFilter, InputKind, InputRecord, InputWrite } from '../domain/crew-input';
-import type { CrossCrewPact, CrossCrewPactState } from '../domain/cross-crew';
+import type {
+  CrossCrewDependency,
+  CrossCrewDependencyState,
+  CrossCrewPact,
+  CrossCrewPactState,
+} from '../domain/cross-crew';
 import type {
   SupervisorOrigin,
   SupervisionCursor,
@@ -87,6 +92,13 @@ export interface CrossCrewPactFilter {
   runId?: string;
 }
 
+/** All supplied filters must match within the requested tenant and scope. */
+export interface CrossCrewDependencyFilter {
+  state?: CrossCrewDependencyState;
+  dependentRunId?: string;
+  upstreamRunId?: string;
+}
+
 export interface Store {
   getConsultation(tenantId: string, actorId: string, id: string): ConsultationRecord | undefined;
   getOrdinary(id: string): OrdinaryRecord | undefined;
@@ -164,6 +176,19 @@ export interface Store {
   ): CrossCrewPact[];
   /** Upsert a globally identified pact; its tenant, scope, and run pair cannot change. */
   putCrossCrewPact(record: CrossCrewPact): void;
+  getCrossCrewDependency(
+    tenantId: string,
+    scopeId: string,
+    depId: string,
+  ): CrossCrewDependency | undefined;
+  /** Complete scoped ledger, ordered by dependency ID; no state is excluded by default. */
+  listCrossCrewDependencies(
+    tenantId: string,
+    scopeId: string,
+    filter?: CrossCrewDependencyFilter,
+  ): CrossCrewDependency[];
+  /** Upsert by global ID; tenant, scope, and run/task endpoints cannot change. */
+  putCrossCrewDependency(record: CrossCrewDependency): void;
   listSharedGrants(tenantId: string, scopeId: string): SharedGrantRecord[];
   listSharedSessions(tenantId: string, scopeId?: string): SharedSessionRecord[];
 
@@ -413,6 +438,35 @@ export function validateCrossCrewPact(record: CrossCrewPact): void {
     (record.decidedBy !== undefined && typeof record.decidedBy !== 'string')
   ) {
     throw new PostboxError('INVALID_BODY', 'invalid cross-crew pact ledger record');
+  }
+}
+
+/** Validate ledger fields only; dependency scheduling and transitions are caller-owned. */
+export function validateCrossCrewDependency(record: CrossCrewDependency): void {
+  const textFields = [
+    'depId',
+    'tenantId',
+    'scopeId',
+    'dependentRunId',
+    'upstreamRunId',
+    'createdAt',
+    'updatedAt',
+  ] as const;
+  const optionalTextFields = [
+    'dependentTaskId',
+    'upstreamTaskId',
+    'satisfiedBranch',
+    'satisfiedSha',
+  ] as const;
+  if (
+    textFields.some((field) => typeof record[field] !== 'string') ||
+    optionalTextFields.some(
+      (field) => record[field] !== undefined && typeof record[field] !== 'string',
+    ) ||
+    !['wait_only', 'rebase_onto_peer'].includes(record.gitMode) ||
+    !['waiting', 'satisfied', 'upstream_failed', 'cancelled'].includes(record.state)
+  ) {
+    throw new PostboxError('INVALID_BODY', 'invalid cross-crew dependency ledger record');
   }
 }
 
