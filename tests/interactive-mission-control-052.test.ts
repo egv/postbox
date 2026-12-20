@@ -131,6 +131,7 @@ function mountBrowserConsole(
   }
 
   const documentElement = new DomNode('html');
+  if (html.includes('data-portal="true"')) documentElement.dataset.portal = 'true';
   documentElement.setAttribute('data-theme', 'dark');
 
   const storage = () => {
@@ -399,6 +400,50 @@ describe('052 interactive mission control console', () => {
       }
     } finally {
       vi.restoreAllMocks();
+      await h.app.close();
+    }
+  });
+
+  it('renders the portal view without probing operator APIs and clears the board on logout', async () => {
+    const h = await makeHarness();
+    try {
+      const run = await h.services.crew.start(
+        { tenantId: 'default', actorId: 'operator' },
+        {
+          brief: 'Private run',
+          workingContext: { repoPath: '/tmp/portal-view', isolation: 'worktree' },
+          config: { mode: 'autonomous', workerConcurrency: 1 },
+        },
+      );
+      const page = await h.app.inject('/mission-control');
+      const snapshot = (await h.app.inject('/mission-control/data')).json();
+      let signedIn = true;
+      const dom = mountBrowserConsole(
+        page.body.replace('<html lang="en">', '<html lang="en" data-portal="true">'),
+        '?run=' + run.id,
+        async ({ url }) => {
+          if (url !== '/mission-control/data') return { statusCode: 404, body: '{}' };
+          const body = signedIn
+            ? { ...snapshot, portalAccess: 'observer' }
+            : {
+                ...snapshot,
+                portalAccess: 'signed-out',
+                buckets: { active: [], needsAttention: [], recentCompleted: [], historyCount: 0 },
+              };
+          return { statusCode: 200, body: JSON.stringify(body) };
+        },
+      );
+      await flushMicrotasks();
+      expect(dom.byId('mode-badge').text).toBe('Factory · read only');
+      expect(dom.byId('board').text).toContain('Awaiting plan');
+      signedIn = false;
+      await dom.byId('btn-refresh').dispatch('click');
+      await flushMicrotasks();
+      expect(dom.byId('factory-link').hidden).toBe(false);
+      expect(dom.byId('board').text).toContain('Sign in via the Factory Portal');
+      expect(dom.byId('board').text).not.toContain('Awaiting plan');
+      expect(dom.calls.every((req) => req.url.startsWith('/mission-control/'))).toBe(true);
+    } finally {
       await h.app.close();
     }
   });

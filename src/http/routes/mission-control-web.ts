@@ -22,6 +22,7 @@ import type {
 import type { Services } from '../../services/container';
 import { deriveRunTitle } from '../../services/crew';
 import { resolveAuth } from '../auth';
+import type { PortalSessionGuard } from './factory-portal';
 
 const WEB_PATH = '/mission-control';
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -31,13 +32,24 @@ const dataQuery = Type.Object({
   ...projectQuery.properties,
   history: Type.Optional(Type.Boolean()),
 });
+const portalAccess = Type.Union([
+  Type.Literal('signed-out'),
+  Type.Literal('restricted'),
+  Type.Literal('observer'),
+]);
 const response = Type.Object({
   ...MissionControlSnapshotSchema.properties,
+  portalAccess: Type.Optional(portalAccess),
   history: Type.Array(Type.Pick(RunBoardProjectionSchema, ['runId', 'title', 'state'])),
 });
 
 type DisplayLabel = (value: string | null, maxLength: number) => string | undefined;
-type Audience = { tenantId: string; scopes?: ReadonlySet<string>; label?: DisplayLabel };
+type Audience = {
+  tenantId: string;
+  scopes?: ReadonlySet<string>;
+  label?: DisplayLabel;
+  portalAccess?: Static<typeof portalAccess>;
+};
 
 /** Use only bounded display labels from the authorized projection. */
 function scopedLabels(services: Services): DisplayLabel {
@@ -67,7 +79,11 @@ function scopedLabels(services: Services): DisplayLabel {
   };
 }
 
-function audience(services: Services, request: FastifyRequest): Audience {
+async function audience(
+  services: Services,
+  request: FastifyRequest,
+  portal?: PortalSessionGuard,
+): Promise<Audience> {
   const authorization = request.headers.authorization;
   if (services.config.listenerProfile === 'shared') {
     const { shared, store } = services;
@@ -80,7 +96,31 @@ function audience(services: Services, request: FastifyRequest): Audience {
         label: scopedLabels(services),
       };
     }
+    // A portal login grants only the sanitized web projection, never /v1 operator actions.
+    let access: Audience['portalAccess'] = portal ? 'signed-out' : undefined;
+    if (portal && request.headers.cookie) {
+      try {
+        const { session } = await portal.requireSession(request);
+        if (session.role === 'operator') {
+          return {
+            tenantId: shared.tenantId,
+            scopes: new Set(session.authorizedScopeIds),
+            label: scopedLabels(services),
+            portalAccess: 'observer',
+          };
+        }
+        access = 'restricted';
+      } catch (error) {
+        // Expired or revoked sessions retain only the anonymous projection.
+        if (
+          !(error instanceof PostboxError) ||
+          !['UNAUTHENTICATED', 'FORBIDDEN'].includes(error.code)
+        )
+          throw error;
+      }
+    }
     return {
+      ...(access ? { portalAccess: access } : {}),
       tenantId: shared.tenantId,
       scopes: new Set(
         (services.config.missionControlPublicScopes ?? []).filter(
@@ -379,7 +419,12 @@ function neverCache(reply: FastifyReply): FastifyReply {
   return reply.header('cache-control', 'no-store').header('x-content-type-options', 'nosniff');
 }
 
-export function registerMissionControlWebRoutes(app: FastifyInstance, services: Services): void {
+export function registerMissionControlWebRoutes(
+  app: FastifyInstance,
+  services: Services,
+  portal?: PortalSessionGuard,
+): void {
+  const page = html(Boolean(portal));
   const onRequest = (request: FastifyRequest, reply: FastifyReply, done: () => void) => {
     request.correlationId = newCorrelationId();
     neverCache(reply);
@@ -390,7 +435,7 @@ export function registerMissionControlWebRoutes(app: FastifyInstance, services: 
       .header('content-security-policy', csp)
       .header('referrer-policy', 'no-referrer')
       .type('text/html; charset=utf-8')
-      .send(html),
+      .send(page),
   );
 
   app.get<{ Querystring: Static<typeof dataQuery> }>(
@@ -399,8 +444,8 @@ export function registerMissionControlWebRoutes(app: FastifyInstance, services: 
       onRequest,
       schema: { querystring: dataQuery, response: { 200: response } },
     },
-    (request) => {
-      const viewer = audience(services, request);
+    async (request) => {
+      const viewer = await audience(services, request, portal);
       const { projectPath, history } = request.query;
       const { buckets, attentionCounts, generatedAt, contributorPool } =
         services.missionControl.getNow(viewer.tenantId, { projectPath }, viewer.scopes);
@@ -414,6 +459,7 @@ export function registerMissionControlWebRoutes(app: FastifyInstance, services: 
             return publicBoard(board, viewer.label, labels);
           });
       return {
+        ...(viewer.portalAccess ? { portalAccess: viewer.portalAccess } : {}),
         generatedAt,
         attentionCounts,
         buckets: {
@@ -438,8 +484,8 @@ export function registerMissionControlWebRoutes(app: FastifyInstance, services: 
         response: { 200: RunBoardProjectionSchema },
       },
     },
-    (request) => {
-      const viewer = audience(services, request);
+    async (request) => {
+      const viewer = await audience(services, request, portal);
       const run = services.store.getCrewRun(viewer.tenantId, request.params.id);
       if (!run || !visibleRun(services, viewer, run, request.query.projectPath))
         throw new PostboxError('NOT_FOUND', 'run not found');
@@ -1911,7 +1957,9 @@ async function refresh() {
   try {
     let snapshot = null;
     let historyItems = [];
-    if (hasWindow) {
+    const portalView = document.documentElement?.dataset?.portal === 'true' && !bearerToken;
+    if (portalView) operatorMode = false;
+    if (hasWindow && !portalView) {
       const opNow = await loadOperator('/crew/now', query);
       if (opNow) {
         operatorMode = true;
@@ -1933,9 +1981,17 @@ async function refresh() {
     }
 
     lastSnapshot = snapshot;
+    const portalLink = byId('factory-link');
+    if (portalLink) {
+      portalLink.hidden = !snapshot.portalAccess;
+      portalLink.textContent = snapshot.portalAccess === 'signed-out' ? 'Sign in via Factory' : 'Factory Portal';
+    }
     const modeEl = byId('mode-badge');
     if (modeEl) {
-      modeEl.textContent = operatorMode ? '● Live Operator' : 'Observer';
+      modeEl.textContent = operatorMode ? '● Live Operator'
+        : snapshot.portalAccess === 'observer' ? 'Factory · read only'
+        : snapshot.portalAccess === 'restricted' ? 'Operator access required'
+        : 'Observer';
       modeEl.setAttribute('data-mode', operatorMode ? 'operator' : 'observer');
     }
 
@@ -1969,6 +2025,7 @@ async function refresh() {
     paintRuns('finished', groups.recentCompleted, false);
     if (byId('history-count')) byId('history-count').textContent = 'History (' + groups.historyCount + ')';
     if (historyPanel?.open && dataQuery.has('history')) paintRuns('archive', historyItems, false);
+    else byId('archive')?.replaceChildren();
     if (byId('status')) byId('status').textContent = 'Updated ' + new Date(snapshot.generatedAt).toLocaleTimeString();
 
     const opened = selected;
@@ -1992,13 +2049,21 @@ async function refresh() {
         paintDecisionsView(board, detail);
       }
     } else {
-      byId('board')?.replaceChildren(el('p', 'Select a run to inspect its pipeline.', 'status'));
+      const message = snapshot.portalAccess === 'signed-out' && !visible.length
+        ? 'Sign in via the Factory Portal to view private runs.' : 'Select a run to inspect its pipeline.';
+      byId('board')?.replaceChildren(el('p', message, 'status'));
       paintInspector(null, null);
       paintDecisionsView(null, null);
     }
   } catch (error) {
     if (error.message === '404') {
-      byId('board')?.replaceChildren(el('p', 'Run unavailable for this view.', 'status'));
+      lastBoard = null;
+      lastRunDetail = null;
+      paintInspector(null, null);
+      paintDecisionsView(null, null);
+      const message = lastSnapshot?.portalAccess === 'signed-out'
+        ? 'Sign in via the Factory Portal to view private runs.' : 'Run unavailable for this view.';
+      byId('board')?.replaceChildren(el('p', message, 'status'));
     } else if (byId('status')) {
       byId('status').textContent = 'Could not refresh Mission Control. Retrying…';
     }
@@ -2084,8 +2149,8 @@ void refresh();
 
 const hash = (source: string) => createHash('sha256').update(source).digest('base64');
 const csp = `default-src 'none'; script-src 'sha256-${hash(script)}'; style-src 'sha256-${hash(css)}'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`;
-const html = `<!doctype html>
-<html lang="en">
+const html = (portal: boolean) => `<!doctype html>
+<html lang="en"${portal ? ' data-portal="true"' : ''}>
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Postbox Mission Control</title>
@@ -2107,6 +2172,7 @@ const html = `<!doctype html>
     </div>
     <div class="chrome-actions">
       <span id="op-toast" class="toast" hidden></span>
+      <a id="factory-link" class="btn btn-accent" href="/factory" hidden>Factory Portal</a>
       <button id="btn-refresh" type="button" class="btn">Refresh</button>
       <button id="btn-auth" type="button" class="btn">Auth</button>
       <button id="btn-theme" type="button" class="btn">Light / Dark</button>
