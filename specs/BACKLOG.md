@@ -1,8 +1,8 @@
-# Postbox & Crew Unified Roadmap & Backlog (`033`–`057`)
+# Postbox & Crew Unified Roadmap & Backlog (`033`–`059`)
 
-**Updated**: 2026-12-15  
-**Baseline**: `origin/main` (`578dd42`, including `033`–`046`, `049`, `052`, `053` & host-lineage reconciliation)  
-**North Star**: Two-part agent-agnostic team engineering workflow — humans create & clarify tasks asynchronously via GitHub Issues (assisted by portable skills); an always-on server-first multi-user, multi-key Crew + capability-pinned specialist hosts (`macos`/`xcode` for iOS) executes `PM/Intake -> Dev -> Code Review -> QA -> PR Delivery` across `claude`, `codex`, `agy`, `glm`, and `kimi` with full real-time Mission Control observability, deterministic `doctor`/`drain` operations, three-layer secret defense, resilient quota failover, and an agent-usable Factory Operator MCP for remote master management.
+**Updated**: 2026-12-20  
+**Baseline**: `origin/main` (`51f6f6a`, including `033`–`058` & Wave 5 Software Factory)  
+**North Star**: Two-part agent-agnostic team engineering workflow — humans create & clarify tasks asynchronously via GitHub Issues (assisted by portable skills); an always-on server-first multi-user, multi-key Crew + capability-pinned specialist hosts (`macos`/`xcode` for iOS) executes `PM/Intake -> Dev -> Code Review -> QA -> PR Delivery` across `claude`, `codex`, `agy`, `glm`, and `kimi` with full real-time Mission Control observability, deterministic `doctor`/`drain` operations, three-layer secret defense, resilient quota failover, an agent-usable Factory Operator MCP for remote master management, and autonomous cross-crew collaboration on shared repositories.
 
 ---
 
@@ -95,7 +95,7 @@ flowchart LR
 
 ---
 
-## 4. Wave 5 (`054`–`057` + `050`): Server-First Multi-User Software Factory (`glm`, `kimi`, `agy`, `claude`, `codex` + Specialist Hosts + Operator MCP)
+## 4. Wave 5 (`054`–`057` + `050`, Shipped): Server-First Multi-User Software Factory (`glm`, `kimi`, `agy`, `claude`, `codex` + Specialist Hosts + Operator MCP)
 
 | Milestone | Spec | Title | Core Capability |
 | :--- | :--- | :--- | :--- |
@@ -121,4 +121,30 @@ flowchart LR
   M3 --> M4
   M1 --> M5
   M2 --> M5
+```
+
+---
+
+## 5. Wave 6 (`059`, Dogfooded via GitHub Runner Crew): Cross-Crew Collaboration & Pluggable Coordination
+
+| Slice | Spec | Title | Core Capability |
+| :--- | :--- | :--- | :--- |
+| **Slice 1 (P1 — MVP)** | [`059-cross-crew-coordination`](059-cross-crew-coordination/spec.md) | **Project Blackboard, Pluggable `CrossCrewArbiter` & Unilateral Class B Coordination** | Per-scope `ProjectBlackboardSnapshot` injected into Planner prompts (`postbox_shared_blackboard`), additive `territory`/`contracts`/`peerRelations` on `postbox_shared_plan`, `CrossCrewArbiter` seam (`coordinationMode: 'hybrid' \| 'team_lead'`), `HybridPeerArbiter` unilateral Class B `sequence`/`deduplicate`, and pre-declared `shared_cross_crew_pact` / `shared_cross_crew_dep` tables. |
+| **Slice 2 (P1)** | [`059-cross-crew-coordination`](059-cross-crew-coordination/spec.md) | **Cross-Crew Dependencies, `postbox/run-<id>` Git Branch Chaining & Wait-for-Merge PR Gate** | `SharedService.prerequisites()` cross-crew gating (`waiting_on_peer_run`), `WorktreeSlotPool` fetching & integrating peer `origin/postbox/run-<upstream>` via `planReviewedIntegration()`, upstream failure recovery wake, and wait-for-upstream-merge PR delivery targeting `baseBranch`. |
+| **Slice 3 (P2)** | [`059-cross-crew-coordination`](059-cross-crew-coordination/spec.md) | **Bounded Peer Pact Negotiation, Milestone Bulletins & Early `git merge-tree` Conflict Probe** | Bus-native 2-round `coordination` pact negotiation (`pact_propose`/`pact_respond`) with deterministic older-wins Class B fallback + Class C `needs-author` escalation, coalesced milestone bulletins, worktree-free `git merge-tree` sibling conflict probe (`conflict_report`), and Mission Control + GitHub Dashboard visibility. |
+| **Slice 4 (Future Plug-in)** | *(Follow-up)* | **`TeamLeadArbiter` Dedicated Agent Role** | Drops into `CrossCrewArbiter` (`coordinationMode: 'team_lead'`) without modifying runner, worktree, pact, or dependency contracts. |
+
+### Wave 6 Dogfooding Slice Flow
+
+```mermaid
+flowchart LR
+  S1["Slice 1 (P1 — MVP): Blackboard + CrossCrewArbiter + Class B Unilateral\ncross-crew.ts, shared-schema.ts, schema.ts, shared.ts, shared-runner.ts"]
+  S2["Slice 2 (P1): Cross-Crew Deps + Git Chaining + Wait-for-Merge PR Gate\nshared.ts, pool-invites.ts, worktree-slots.ts, shared-qa-pr.ts"]
+  S3["Slice 3 (P2): Bounded Peer Pacts + Bulletins + merge-tree Probe + Observability\ncross-crew-pacts.ts, git-guards.ts, shared-github.ts, mission-control.ts"]
+  S4["Slice 4 (Future): TeamLeadArbiter Plug-in\ncoordinationMode: 'team_lead'"]
+
+  S1 --> S2
+  S1 --> S3
+  S2 --> S4
+  S3 --> S4
 ```
