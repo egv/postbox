@@ -697,6 +697,18 @@ async function assembleRunner(
         turns?.note(event);
         if (event.event === 'charter_rejected')
           context.io.stderr.write('Run charter could not be verified. Assignment did not start.\n');
+        else if (event.event === 'provider_result_rejected') {
+          const detail = [event.code, event.reason]
+            .filter((part): part is string => typeof part === 'string' && part.length > 0)
+            .join(': ');
+          context.io.stderr.write(
+            `Provider result rejected${typeof event.assignmentId === 'string' ? ` (${event.assignmentId})` : ''}${detail ? `: ${detail}` : ''}.\n`,
+          );
+        } else if (event.event === 'report_unknown_or_rejected') {
+          context.io.stderr.write(
+            `Coordinator rejected report${typeof event.assignmentId === 'string' ? ` (${event.assignmentId})` : ''}${typeof event.code === 'string' ? `: ${event.code}` : ''}.\n`,
+          );
+        }
       },
     }),
     gitAuthentication: turnkey.gitAuthentication,
