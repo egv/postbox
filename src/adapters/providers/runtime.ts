@@ -408,7 +408,18 @@ export function validatedOutcome(
   if (typeof value === 'string') {
     const text = value.trim();
     const fenced = /^```(?:json)?\s*\n([\s\S]+)\n```$/i.exec(text);
-    value = parseJson(fenced?.[1] ?? text);
+    let parsed = parseJson(fenced?.[1] ?? text);
+    if (parsed === undefined) {
+      const blocks = [...text.matchAll(/```(?:json)?\s*\n([\s\S]*?)\n```/gi)];
+      for (let i = blocks.length - 1; i >= 0; i--) {
+        const candidate = parseJson(blocks[i]![1]!.trim());
+        if (candidate !== undefined) {
+          parsed = candidate;
+          break;
+        }
+      }
+    }
+    value = parsed;
   }
   const outcome = record(value);
   const valid =

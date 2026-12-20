@@ -18,6 +18,7 @@ import {
 } from '../src/adapters/providers/bb';
 import { ClaudeCodeDriver } from '../src/adapters/providers/claude-code';
 import { CodexDriver } from '../src/adapters/providers/codex';
+import { validatedOutcome } from '../src/adapters/providers/runtime';
 import type { ProviderTurnRequest } from '../src/adapters/providers/types';
 import type { SlotProgressPulse } from '../src/domain/wave1-types';
 
@@ -642,5 +643,40 @@ describe('provider quota diagnostics', () => {
       state: 'paused_limit',
       resetsAt: '2026-12-01T14:00:00.000Z',
     });
+  });
+});
+
+describe('validatedOutcome JSON extraction', () => {
+  it('extracts fenced JSON wrapped in prose for planner outcomes', () => {
+    const wrapped = [
+      'Here is the task plan:',
+      '```json',
+      JSON.stringify({
+        tasks: [
+          {
+            key: 'slice-1',
+            title: 'Implement blackboard',
+            description: 'Add project blackboard',
+            dependsOn: [],
+            substantial: true,
+            integration: false,
+            role: 'worker',
+            capabilities: [],
+            reviewCapabilities: [],
+          },
+        ],
+      }),
+      '```',
+      'Let me know if you need adjustments.',
+    ].join('\n');
+    expect(validatedOutcome('codex', 'planner', wrapped)).toMatchObject({
+      tasks: [{ key: 'slice-1' }],
+    });
+  });
+
+  it('rejects prose without a valid structured outcome', () => {
+    expect(() => validatedOutcome('codex', 'planner', 'No JSON here')).toThrow(
+      /did not return a structured planner outcome/,
+    );
   });
 });

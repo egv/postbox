@@ -1389,9 +1389,14 @@ export class SharedRunner {
           this.event('provider_change_rejected', { changeRequestId: job.change.requestId });
           return;
         }
+        const reason =
+          error instanceof Error
+            ? error.message.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 240)
+            : undefined;
         this.event('provider_result_rejected', {
           assignmentId: job.assignment.assignmentId,
           ...(error instanceof GitGuardError ? { code: error.code } : {}),
+          ...(reason ? { reason } : {}),
         });
       })
       .finally(() => {
@@ -1888,12 +1893,12 @@ export class SharedRunner {
     const assignment = job.assignment;
     const instructions =
       assignment.kind === 'work'
-        ? 'Commit changes on the assigned branch and leave the worktree clean. Do not push. Return JSON with outcome and checks (each name and pass/fail status).'
+        ? 'Commit changes on the assigned branch and leave the worktree clean. Do not push. Return ONLY a single JSON object (no surrounding prose, no extra keys) matching {"outcome":"completed","checks":[{"name":"<required-check>","status":"pass"}]} or {"outcome":"failed","note":"..."}.'
         : assignment.kind === 'review'
-          ? `Review ${slot.baseSha}...${slot.reviewedSha} without changing files or Git state. Return JSON with decision and feedback.`
+          ? `Review ${slot.baseSha}...${slot.reviewedSha} without changing files or Git state. Return ONLY a single JSON object (no surrounding prose, no extra keys) matching {"decision":"SHIP"|"NEEDS_WORK"|"MAJOR_RETHINK","feedback":"...","findings":[]}. Each finding (if any) must include: id, severity ("P1"|"P2"|"P3"), filePath (string or null), line (integer >= 1 or null), inDiff (boolean), title, detail.`
           : assignment.kind === 'qa'
-            ? `Verify the integrated run at ${slot.reviewedSha} without changing tracked or untracked files or Git state. Return JSON with verdict ("QA_PASS" or "QA_FAIL"), criteriaChecks, commandEvidence, and findings.`
-            : 'Return the proposed tasks as JSON with a tasks array.';
+            ? `Verify the integrated run at ${slot.reviewedSha} without changing tracked or untracked files or Git state. Return ONLY a single JSON object (no surrounding prose, no extra keys) matching {"verdict":"QA_PASS"|"QA_FAIL","criteriaChecks":[{"criterion":"...","passed":true,"evidence":"..."}],"commandEvidence":[{"command":"...","exitCode":0,"evidence":"..."}],"findings":[]}.`
+            : 'Return ONLY a single JSON object (no surrounding prose, no extra keys) matching {"tasks":[{"key":"short-slug","title":"...","description":"...","dependsOn":[],"substantial":true,"integration":false,"role":"worker","capabilities":[],"reviewCapabilities":[]}]}. Every task MUST include all 9 fields (key, title, description, dependsOn, substantial, integration, role ("worker" or "dev"), capabilities, reviewCapabilities) with no additional properties.';
     return [
       instructions,
       `Required checks: ${(assignment.requiredChecks ?? []).join(', ')}`,
