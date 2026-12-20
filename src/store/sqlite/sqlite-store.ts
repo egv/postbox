@@ -2,7 +2,7 @@ import { isAbsolute } from 'node:path';
 import type { ConsultationRecord } from '../../domain/consultation';
 import { terminal, type OrdinaryRecord } from '../../domain/ordinary-consultation';
 import type { InputFilter, InputKind, InputRecord, InputWrite } from '../../domain/crew-input';
-import type { CrossCrewPact } from '../../domain/cross-crew';
+import type { CrossCrewDependency, CrossCrewPact } from '../../domain/cross-crew';
 import {
   supervisorOriginKey,
   type SupervisorOrigin,
@@ -56,7 +56,9 @@ import {
   assertSynchronousCrewCallback,
   runSynchronousCrewCallback,
   canonicalCrewPayload,
+  validateCrossCrewDependency,
   validateCrossCrewPact,
+  type CrossCrewDependencyFilter,
   type CrossCrewPactFilter,
   type HistoryCrewRunsPage,
   type InboxEntry,
@@ -406,6 +408,40 @@ function toCrossCrewPact(row: CrossCrewPactRow): CrossCrewPact {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   } as CrossCrewPact;
+}
+
+interface CrossCrewDependencyRow {
+  dep_id: string;
+  tenant_id: string;
+  scope_id: string;
+  dependent_run_id: string;
+  dependent_task_id: string | null;
+  upstream_run_id: string;
+  upstream_task_id: string | null;
+  git_mode: CrossCrewDependency['gitMode'];
+  state: CrossCrewDependency['state'];
+  satisfied_branch: string | null;
+  satisfied_sha: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+function toCrossCrewDependency(row: CrossCrewDependencyRow): CrossCrewDependency {
+  return {
+    depId: row.dep_id,
+    tenantId: row.tenant_id,
+    scopeId: row.scope_id,
+    dependentRunId: row.dependent_run_id,
+    ...(row.dependent_task_id === null ? {} : { dependentTaskId: row.dependent_task_id }),
+    upstreamRunId: row.upstream_run_id,
+    ...(row.upstream_task_id === null ? {} : { upstreamTaskId: row.upstream_task_id }),
+    gitMode: row.git_mode,
+    state: row.state,
+    ...(row.satisfied_branch === null ? {} : { satisfiedBranch: row.satisfied_branch }),
+    ...(row.satisfied_sha === null ? {} : { satisfiedSha: row.satisfied_sha }),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
 }
 
 const TASK_ATTEMPT_GIT_COLUMNS = `
@@ -1099,6 +1135,86 @@ export class SqliteStore implements Store {
         record.updatedAt,
       );
     if (!result.changes) throw new PostboxError('CONFLICT', 'cross-crew pact identity conflict');
+  }
+  getCrossCrewDependency(
+    tenantId: string,
+    scopeId: string,
+    depId: string,
+  ): CrossCrewDependency | undefined {
+    const row = this.db
+      .prepare(
+        'SELECT * FROM shared_cross_crew_dep WHERE tenant_id = ? AND scope_id = ? AND dep_id = ?',
+      )
+      .get(tenantId, scopeId, depId) as CrossCrewDependencyRow | undefined;
+    return row ? toCrossCrewDependency(row) : undefined;
+  }
+  listCrossCrewDependencies(
+    tenantId: string,
+    scopeId: string,
+    filter: CrossCrewDependencyFilter = {},
+  ): CrossCrewDependency[] {
+    const conditions = ['tenant_id = ?', 'scope_id = ?'];
+    const parameters = [tenantId, scopeId];
+    if (filter.state !== undefined) {
+      conditions.push('state = ?');
+      parameters.push(filter.state);
+    }
+    if (filter.dependentRunId !== undefined) {
+      conditions.push('dependent_run_id = ?');
+      parameters.push(filter.dependentRunId);
+    }
+    if (filter.upstreamRunId !== undefined) {
+      conditions.push('upstream_run_id = ?');
+      parameters.push(filter.upstreamRunId);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM shared_cross_crew_dep WHERE ${conditions.join(' AND ')} ORDER BY dep_id`,
+      )
+      .all(...parameters) as CrossCrewDependencyRow[];
+    return rows.map(toCrossCrewDependency);
+  }
+  putCrossCrewDependency(record: CrossCrewDependency): void {
+    assertCrewMutationAllowed();
+    validateCrossCrewDependency(record);
+    const result = this.db
+      .prepare(
+        `INSERT INTO shared_cross_crew_dep (
+          dep_id, tenant_id, scope_id, dependent_run_id, dependent_task_id,
+          upstream_run_id, upstream_task_id, git_mode, state,
+          satisfied_branch, satisfied_sha, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(dep_id) DO UPDATE SET
+          git_mode = excluded.git_mode,
+          state = excluded.state,
+          satisfied_branch = excluded.satisfied_branch,
+          satisfied_sha = excluded.satisfied_sha,
+          created_at = excluded.created_at,
+          updated_at = excluded.updated_at
+        WHERE shared_cross_crew_dep.tenant_id = excluded.tenant_id
+          AND shared_cross_crew_dep.scope_id = excluded.scope_id
+          AND shared_cross_crew_dep.dependent_run_id = excluded.dependent_run_id
+          AND shared_cross_crew_dep.dependent_task_id IS excluded.dependent_task_id
+          AND shared_cross_crew_dep.upstream_run_id = excluded.upstream_run_id
+          AND shared_cross_crew_dep.upstream_task_id IS excluded.upstream_task_id`,
+      )
+      .run(
+        record.depId,
+        record.tenantId,
+        record.scopeId,
+        record.dependentRunId,
+        record.dependentTaskId ?? null,
+        record.upstreamRunId,
+        record.upstreamTaskId ?? null,
+        record.gitMode,
+        record.state,
+        record.satisfiedBranch ?? null,
+        record.satisfiedSha ?? null,
+        record.createdAt,
+        record.updatedAt,
+      );
+    if (!result.changes)
+      throw new PostboxError('CONFLICT', 'cross-crew dependency identity conflict');
   }
   listSharedGrants(tenantId: string, scopeId: string): SharedGrantRecord[] {
     const rows = this.db
