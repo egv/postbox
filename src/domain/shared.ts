@@ -1,4 +1,5 @@
 import type { GitHubClient, GitHubIssue } from '../adapters/github';
+import type { CrossCrewDeclarations } from './cross-crew';
 import type { PipelineStage, ReviewFinding, SlotProgressPhase, WaitReason } from './wave1-types';
 /** Dedicated shared coordination identity and persisted foundation records. */
 export const SHARED_ROLES = ['planner', 'worker', 'reviewer', 'qa', 'pm', 'dev'] as const;
@@ -764,14 +765,18 @@ export interface SharedAdmitInput extends SharedEnvelope {
   parentIssueId: string;
   parentIssueNumber: number;
 }
-export interface SharedPlanTask extends SharedTaskDefinition {
+export interface SharedPlanTask extends SharedTaskDefinition, CrossCrewDeclarations {
   description: string;
   dependsOn: string[];
   substantial: boolean;
   role: 'worker' | 'dev';
   existingIssueId?: string;
 }
-export interface SharedPlanInput extends SharedEnvelope, SharedExecutionIdentity {
+export interface SharedPlannerProposal extends CrossCrewDeclarations {
+  tasks: SharedPlanTask[];
+}
+export interface SharedPlanInput
+  extends SharedEnvelope, SharedExecutionIdentity, SharedPlannerProposal {
   expectedRevision: number;
   designManifestDigest: string;
   designReviewReceiptId: string;
@@ -779,7 +784,6 @@ export interface SharedPlanInput extends SharedEnvelope, SharedExecutionIdentity
   planningAttempt: number;
   assignmentId: string;
   token: string;
-  tasks: SharedPlanTask[];
 }
 export interface SharedReconcileInput extends SharedEnvelope {
   runId: string;

@@ -1,4 +1,5 @@
 import catalog from '../../specs/026-github-crosshost-crews/contracts/mcp.schema.json';
+import { PEER_RELATION_KINDS } from '../domain/cross-crew';
 import { CLASS_C_REASON_CATEGORIES, SHARED_ROLES, type SharedOperation } from '../domain/shared';
 
 const legacy = catalog.$defs;
@@ -17,6 +18,13 @@ const object = (properties: Record<string, unknown>, required = Object.keys(prop
   properties,
   required,
 });
+const territory = { type: 'array', items: { type: 'string' } };
+const contracts = list(string(256), 32);
+const crossCrewDeclarations = {
+  territory,
+  contracts,
+  peerRelations: { type: 'array', items: ref('PeerRelationDeclaration') },
+};
 const roles = { ...legacy.GrantPutInput.properties.roles, minItems: 0, maxItems: 4 };
 const qaOnlyRoles = [
   {
@@ -197,6 +205,31 @@ const qaBusProperties = {
 };
 const extendedDefinitions: Record<string, unknown> = {
   Role: values(...SHARED_ROLES),
+  PeerRelationDeclaration: object(
+    {
+      kind: values(...PEER_RELATION_KINDS),
+      targetRunId: ref('Id'),
+      taskKeys: { ...list(ref('Id'), 100), uniqueItems: true },
+      upstreamTaskId: ref('Id'),
+      gitMode: values('wait_only', 'rebase_onto_peer'),
+      reason: string(2048),
+      territory,
+      contracts,
+    },
+    ['kind', 'targetRunId'],
+  ),
+  PlanInput: {
+    ...legacy.PlanInput,
+    properties: { ...legacy.PlanInput.properties, ...crossCrewDeclarations },
+  },
+  ChangeAmendInput: {
+    ...legacy.ChangeAmendInput,
+    properties: { ...legacy.ChangeAmendInput.properties, ...crossCrewDeclarations },
+  },
+  PlannerProposal: {
+    ...legacy.PlannerProposal,
+    properties: { ...legacy.PlannerProposal.properties, ...crossCrewDeclarations },
+  },
   RunnerConfiguration: {
     ...legacy.RunnerConfiguration,
     properties: {
@@ -209,7 +242,11 @@ const extendedDefinitions: Record<string, unknown> = {
   },
   TaskInput: {
     ...legacy.TaskInput,
-    properties: { ...legacy.TaskInput.properties, role: values('worker', 'dev') },
+    properties: {
+      ...legacy.TaskInput.properties,
+      role: values('worker', 'dev'),
+      ...crossCrewDeclarations,
+    },
   },
   ScopePutInput: {
     ...legacy.ScopePutInput,
