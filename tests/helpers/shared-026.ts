@@ -95,6 +95,7 @@ export const paths: Record<string, string> = {
   host_register: '/v1/shared/hosts/register',
   heartbeat: '/v1/shared/hosts/heartbeat',
   status: '/v1/shared/status',
+  blackboard: '/v1/shared/blackboard',
 };
 
 export async function sharedHarness(kind: 'memory' | 'sqlite' = 'memory') {

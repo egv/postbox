@@ -212,6 +212,83 @@ const qaBusProperties = {
 };
 const extendedDefinitions: Record<string, unknown> = {
   Role: values(...SHARED_ROLES),
+  BlackboardInput: {
+    ...object(
+      {
+        ...envelope,
+        scopeId: ref('Id'),
+        runId: ref('Id'),
+        sessionId: ref('Id'),
+        generation: count,
+      },
+      [...Object.keys(envelope), 'scopeId'],
+    ),
+    allOf: [
+      {
+        if: { required: ['sessionId'] },
+        then: { required: ['generation'] },
+        else: forbid('generation'),
+      },
+    ],
+  },
+  BlackboardTaskEntry: object(
+    {
+      taskId: ref('Id'),
+      key: ref('Id'),
+      title: { type: 'string', maxLength: 256 },
+      description: { type: 'string', maxLength: 768 },
+      state: values(
+        'blocked',
+        'ready',
+        'claimed',
+        'in_progress',
+        'completed',
+        'failed',
+        'needs_human',
+      ),
+      territory: list({ type: 'string', maxLength: 1024 }, 32),
+      contracts: list({ type: 'string', maxLength: 1024 }, 32),
+      dependsOn: list(ref('Id'), 32),
+    },
+    ['taskId', 'key', 'title', 'state', 'territory', 'contracts', 'dependsOn'],
+  ),
+  BlackboardDecisionEntry: object({
+    ...Object.fromEntries(Object.entries(decisionProperties).filter(([key]) => key !== 'attempt')),
+    decisionClass: values('B', 'C'),
+  }),
+  BlackboardRunEntry: object(
+    {
+      runId: ref('Id'),
+      title: { type: 'string', maxLength: 256 },
+      state: legacy.RunView.properties.state,
+      stage: statusView.properties.stage,
+      territory: list({ type: 'string', maxLength: 1024 }, 32),
+      contracts: list({ type: 'string', maxLength: 1024 }, 32),
+      tasks: list(ref('BlackboardTaskEntry'), 20),
+      decisions: list(ref('BlackboardDecisionEntry'), 20),
+      integrationBranch: string(1024),
+      integrationSha: gitSha,
+      deliveryPr: ref('DeliveryPullRequest'),
+      createdAt: ref('Time'),
+      updatedAt: ref('Time'),
+    },
+    [
+      'runId',
+      'title',
+      'state',
+      'territory',
+      'contracts',
+      'tasks',
+      'decisions',
+      'createdAt',
+      'updatedAt',
+    ],
+  ),
+  ProjectBlackboardSnapshot: object({
+    scopeId: ref('Id'),
+    generatedAt: ref('Time'),
+    entries: { type: 'array', items: ref('BlackboardRunEntry') },
+  }),
   PeerRelationDeclaration: object(
     {
       kind: values(...PEER_RELATION_KINDS),
@@ -469,6 +546,7 @@ export const sharedOperationDefinitions = {
   grant_put: 'GrantPutInput',
   host_register: 'HostRegisterInput',
   heartbeat: 'HeartbeatInput',
+  blackboard: 'BlackboardInput',
   status: 'StatusInput',
   claim: 'ClaimInput',
   lease_renew: 'LeaseRenewInput',
@@ -518,4 +596,12 @@ export const sharedCatalog = [
     outputSchema: ref(output),
     deliveryPhase: '045',
   })),
+  {
+    name: 'postbox_shared_blackboard',
+    description: 'Read active and recently delivered peer runs in an authorized scope.',
+    http: { method: 'POST', path: '/v1/shared/blackboard' },
+    inputSchema: ref(sharedOperationDefinitions.blackboard),
+    outputSchema: ref('ProjectBlackboardSnapshot'),
+    deliveryPhase: '059',
+  },
 ];

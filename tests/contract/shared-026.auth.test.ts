@@ -56,6 +56,7 @@ describe.each(['memory', 'sqlite'] as const)('%s shared auth and contracts', (ki
         'host_register',
         'heartbeat',
         'status',
+        'blackboard',
         'claim',
         'lease_renew',
         'outcome',
@@ -183,7 +184,7 @@ it('executes real loopback MCP protocol with HTTP parity and current credential 
   expect(result).toMatchObject({ isError: false, body: { scopeId: 'scope', revision: 1 } });
   expect((await h.request('scope_put', scopeInput())).body).toEqual(result.body);
   const catalog = await client.listTools();
-  expect(catalog.tools).toHaveLength(21);
+  expect(catalog.tools).toHaveLength(22);
   h.shared.credentials[0]!.revokedAt = h.clock.now().toISOString();
   expect(await mcpResult(client, 'scope_put', scopeInput())).toMatchObject({
     isError: true,

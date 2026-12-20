@@ -307,6 +307,12 @@ export interface SharedHeartbeatInput extends SharedEnvelope {
   generation: number;
   activity: string;
 }
+export interface SharedBlackboardInput extends SharedEnvelope {
+  scopeId: string;
+  runId?: string;
+  sessionId?: string;
+  generation?: number;
+}
 export interface SharedStatusInput {
   contractVersion: '1.0';
   correlationId: string;
@@ -322,6 +328,7 @@ export interface SharedInputs {
   grant_put: SharedGrantInput;
   host_register: SharedRegisterInput;
   heartbeat: SharedHeartbeatInput;
+  blackboard: SharedBlackboardInput;
   status: SharedStatusInput;
   claim: SharedClaimInput;
   lease_renew: SharedLeaseRenewInput;

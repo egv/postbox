@@ -39,11 +39,16 @@ import {
   timingSafeEqual,
 } from 'node:crypto';
 import type { Clock } from '../domain/clock';
-import type { CrossCrewArbiter, CrossCrewArbiterMode } from '../domain/cross-crew';
-import { HybridPeerArbiter } from './cross-crew';
+import type {
+  CrossCrewArbiter,
+  CrossCrewArbiterMode,
+  CrossCrewDeclarations,
+} from '../domain/cross-crew';
+import { buildBlackboardSnapshot, HybridPeerArbiter, type BlackboardRunSource } from './cross-crew';
 import { PostboxError } from '../domain/errors';
 import { newId } from '../domain/ids';
 import type {
+  SharedBlackboardInput,
   SharedConfiguration,
   SharedEnvelope,
   SharedCredential,
@@ -617,6 +622,8 @@ export class SharedService {
           return this.heartbeat(current.credential, input as SharedHeartbeatInput);
         case 'status':
           return this.status(current.credential, input as SharedStatusInput);
+        case 'blackboard':
+          return this.blackboard(current.credential, input as SharedBlackboardInput);
         case 'claim':
           return this.claim(current.credential, input as Coordination.SharedClaimInput);
         case 'lease_renew':
@@ -2374,6 +2381,84 @@ export class SharedService {
         ),
       );
       return this.sessionView(updated);
+    });
+  }
+  private blackboard(credential: SharedCredential, input: SharedBlackboardInput) {
+    const scope = this.scope(credential, input.scopeId);
+    const observer = credential.permissions.some((p) => p === 'operator' || p === 'audit');
+    let session: SharedSessionRecord | undefined;
+    if (!observer || input.sessionId !== undefined) {
+      reject(input.sessionId !== undefined && input.generation !== undefined);
+      session = this.currentSession(credential, scope.scopeId, input.sessionId!, input.generation!);
+    }
+    if (input.runId !== undefined) {
+      const metadata = this.store.getSharedRun(this.tenantId, input.runId);
+      if (
+        !metadata ||
+        metadata.tenantId !== this.tenantId ||
+        metadata.scopeId !== scope.scopeId ||
+        !this.store.getCrewRun(this.tenantId, input.runId)
+      )
+        throw new PostboxError('NOT_FOUND', 'run not found');
+      if (!observer)
+        reject(
+          metadata.memberIdentities.some((member) => member.sessionId === session!.sessionId),
+          'run participation required',
+        );
+    }
+    // Revalidate scope and session authority even when returning a saved snapshot.
+    return this.replay(credential, 'blackboard', input, () => {
+      const runs = this.store
+        .listSharedRuns(this.tenantId)
+        .flatMap((metadata): BlackboardRunSource[] => {
+          if (metadata.tenantId !== this.tenantId || metadata.scopeId !== scope.scopeId) return [];
+          const run = this.store.getCrewRun(this.tenantId, metadata.runId);
+          if (!run) return [];
+          const declarations = metadata as Coordination.SharedRunRecord & CrossCrewDeclarations;
+          const pin = this.store.getRunGitState(this.tenantId, run.id);
+          return [
+            {
+              tenantId: this.tenantId,
+              scopeId: scope.scopeId,
+              runId: run.id,
+              brief: run.brief,
+              state: run.state,
+              stage: metadata.stage,
+              territory: declarations.territory ?? run.territory,
+              contracts: declarations.contracts,
+              tasks: this.store
+                .listTasks(run.id)
+                .filter((task) => task.tenantId === this.tenantId && task.crewRunId === run.id)
+                .map((task) => {
+                  const label = metadata.taskLabels[task.id] as
+                    (Coordination.SharedTaskDefinition & CrossCrewDeclarations) | undefined;
+                  return {
+                    taskId: task.id,
+                    key: label?.key ?? task.id,
+                    title: label?.title ?? task.description,
+                    description: task.description,
+                    state: task.state,
+                    territory: label?.territory ?? [],
+                    contracts: label?.contracts ?? [],
+                    dependsOn: task.dependsOn,
+                  };
+                }),
+              decisions: this.store.listTaskDecisions(this.tenantId, run.id),
+              integrationBranch: pin?.integrationBranch,
+              integrationSha: pin?.integrationSha,
+              deliveryPr: metadata.deliveryPr,
+              createdAt: run.createdAt,
+              updatedAt: run.updatedAt,
+            },
+          ];
+        });
+      return buildBlackboardSnapshot({
+        tenantId: this.tenantId,
+        scopeId: scope.scopeId,
+        runId: input.runId ?? '',
+        now: this.clock.now().toISOString(),
+        runs,
+      });
     });
   }
   private status(credential: SharedCredential, input: SharedStatusInput, admission = false) {
