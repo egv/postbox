@@ -1544,7 +1544,9 @@ function paintBoard(board) {
     waves.get(task.waveIndex).push(task);
   }
   if (!waves.size) {
-    target.append(el('p', 'Waiting for the task plan.', 'muted'));
+    target.append(board.waitReason === 'waiting_on_operator_triage'
+      ? el('p', 'Planning is blocked. Operator attention required.', 'tag amber')
+      : el('p', 'Waiting for the task plan.', 'muted'));
     boardTimelines = timelines;
     return;
   }

@@ -21,12 +21,14 @@ import {
 } from '../contracts/runner-pool';
 import { sharedCatalog, sharedSchemaDefinitions } from '../contracts/shared-schema';
 import { canonicalCrewPayload } from '../store/store';
+import { sharedInitialPlan } from '../domain/taskgraph';
 import type {
   CanonicalSharedRole,
   SharedArtifact,
   SharedBlocker,
   SharedCheck,
   SharedDesignAuthorization,
+  SharedPlanTask,
   SharedRole,
 } from '../domain/shared';
 import type { ProviderDriverId, SlotProgressPulse, WaitReason } from '../domain/wave1-types';
@@ -413,6 +415,7 @@ interface Assignment {
   reviewedIntegrationSha?: string;
   designAuthorization?: SharedDesignAuthorization;
 }
+type CorrectionCode = GitGuardError['code'] | 'INVALID_INITIAL_PLAN';
 interface Job {
   change?: { requestId: string; affectedTaskIds: string[]; blocker: Record<string, unknown> };
   invitation: Invitation;
@@ -438,7 +441,9 @@ interface Job {
   stopped?: () => void;
   outputDigest?: string;
   pulse?: SlotProgressPulse;
-  guardRetry?: { code: GitGuardError['code']; slot?: WorktreeSlot };
+  guardRetry?: { code: CorrectionCode; slot?: WorktreeSlot };
+  planCorrectionUsed?: boolean;
+  emptyDeliveryCorrectionUsed?: boolean;
   restored?: boolean;
   admissionDeferred?: boolean;
   commitSha?: string;
@@ -1935,7 +1940,7 @@ export class SharedRunner {
     job: Job,
     slot: WorktreeSlot,
     charter?: string,
-    correction?: GitGuardError['code'],
+    correction?: CorrectionCode,
   ) {
     const assignment = job.assignment;
     const instructions =
@@ -1956,9 +1961,14 @@ export class SharedRunner {
           ? `Review ${slot.baseSha}...${slot.reviewedSha} without changing files or Git state. Return ONLY a single JSON object (no surrounding prose, no extra keys) matching {"decision":"SHIP"|"NEEDS_WORK"|"MAJOR_RETHINK","feedback":"...","findings":[]}. Each finding (if any) must include: id, severity ("P1"|"P2"|"P3"), filePath (string or null), line (integer >= 1 or null), inDiff (boolean), title, detail.`
           : assignment.kind === 'qa'
             ? `Verify the integrated run at ${slot.reviewedSha} without changing tracked or untracked files or Git state. Return ONLY a single JSON object (no surrounding prose, no extra keys) matching {"verdict":"QA_PASS"|"QA_FAIL","criteriaChecks":[{"criterion":"...","passed":true,"evidence":"..."}],"commandEvidence":[{"command":"...","exitCode":0,"evidence":"..."}],"findings":[]}.`
-            : 'Return ONLY a single JSON object (no surrounding prose, no extra keys) matching {"tasks":[{"key":"short-slug","title":"...","description":"...","dependsOn":[],"substantial":true,"integration":false,"role":"worker","capabilities":[],"reviewCapabilities":[]}]}. Every task MUST include all 9 fields (key, title, description, dependsOn, substantial, integration, role ("worker" or "dev"), capabilities, reviewCapabilities) with no additional properties.';
+            : `Return ONLY a single JSON object (no surrounding prose, no extra keys) matching {"tasks":[{"key":"short-slug","title":"...","description":"...","dependsOn":[],"substantial":true,"integration":${job.change ? 'false' : 'true'},"role":"worker","capabilities":[],"reviewCapabilities":[]}]}. Every task MUST include all 9 fields (key, title, description, dependsOn, substantial, integration, role ("worker" or "dev"), capabilities, reviewCapabilities) with no additional properties.`;
     return [
       instructions,
+      ...(assignment.kind === 'planning' && !job.change
+        ? [
+            'Return an acyclic graph with unique keys, no unknown dependencies, and exactly one integration task (integration: true). It must depend directly or transitively on every other task. For a small fix use a single integration task including implementation and regression tests. Every task must produce a source or test change; separate review, QA and PR stages are automatic.',
+          ]
+        : []),
       `Required checks: ${(assignment.requiredChecks ?? []).join(', ')}`,
       ...(this.options.turnkey?.workerChecks &&
       (assignment.kind === 'review' || assignment.kind === 'qa')
@@ -1970,6 +1980,11 @@ export class SharedRunner {
       ...(correction
         ? [
             `The previous turn was rejected with ${correction}. Correct the issue and submit a fresh result for this attempt.`,
+            ...(correction === 'NO_COMMITS_PRODUCED' && this.options.turnkey?.workerChecks
+              ? [
+                  'No edits were found. Address any outstanding review findings with real changes or report failure. Do not create a commit yourself.',
+                ]
+              : []),
           ]
         : []),
       ...(job.change ? [JSON.stringify(job.change)] : []),
@@ -2036,10 +2051,17 @@ export class SharedRunner {
             '\0',
           ),
         ].filter(Boolean);
+        if (!paths.length) {
+          if (job.emptyDeliveryCorrectionUsed)
+            throw new WorkerCheckError('worker produced no edits');
+          job.emptyDeliveryCorrectionUsed = true;
+          throw new GitGuardError('NO_COMMITS_PRODUCED', 'Worker reported success without edits');
+        }
         await collectSourceManifest(slot.path, workspace.repositoryId, slot.baseSha, paths);
         if (!(await this.canStart(job))) throw new Error('assignment fenced');
         verifiedSha = await this.pool!.commitEdits(slot);
-      } catch {
+      } catch (error) {
+        if (error instanceof GitGuardError || error instanceof WorkerCheckError) throw error;
         throw new WorkerCheckError('runner commit failed');
       }
       if (managed) {
@@ -2371,7 +2393,30 @@ export class SharedRunner {
       job.invitation.correlationId,
     );
     if (assignment.kind === 'planning') {
-      const proposal = checked<{ tasks: unknown[] }>('PlannerProposal', value);
+      let proposal: { tasks: SharedPlanTask[] };
+      try {
+        proposal = checked('PlannerProposal', value);
+        if (!job.change && this.options.turnkey) sharedInitialPlan(proposal.tasks);
+      } catch (error) {
+        // Retry only before dispatch. Never replay a rejected or ambiguous coordinator write.
+        if (
+          !job.change &&
+          this.options.turnkey &&
+          !job.planCorrectionUsed &&
+          this.executionOpen(job)
+        ) {
+          job.planCorrectionUsed = true;
+          job.guardRetry = { code: 'INVALID_INITIAL_PLAN' };
+          this.event('provider_result_rejected', {
+            assignmentId: assignment.assignmentId,
+            code: job.guardRetry.code,
+          });
+          return;
+        }
+        // Graph errors can contain arbitrary provider-supplied task keys.
+        if (job.planCorrectionUsed) throw new Error('Invalid initial plan after correction');
+        throw error;
+      }
       const authority = assignment.designAuthorization!;
       const status = await this.call('status', {
         contractVersion: '1.0',
@@ -2381,7 +2426,7 @@ export class SharedRunner {
         generation: assignment.generation,
       });
       ensure(Number.isInteger(status.revision), 'invalid status revision');
-      const proposed = proposal.tasks as Array<{ key: string; dependsOn: string[] }>;
+      const proposed = proposal.tasks;
       const terminal = proposed
         .filter((task) => !proposed.some((other) => other.dependsOn.includes(task.key)))
         .map((task) => task.key);

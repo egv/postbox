@@ -795,6 +795,7 @@ const DRAIN_GRACE_MS = 240_000;
  * still live; every other rejected result can neither run nor publish again.
  */
 const RETRIABLE_REJECTIONS = new Set([
+  'INVALID_INITIAL_PLAN',
   'DIRTY_WORKTREE',
   'NO_COMMITS_PRODUCED',
   'NO_REWORK_COMMIT',

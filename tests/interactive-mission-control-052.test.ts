@@ -436,6 +436,10 @@ describe('052 interactive mission control console', () => {
       await flushMicrotasks();
       expect(dom.byId('mode-badge').text).toBe('Factory · read only');
       expect(dom.byId('board').text).toContain('Awaiting plan');
+      snapshot.buckets.active[0].waitReason = 'waiting_on_operator_triage';
+      await dom.byId('btn-refresh').dispatch('click');
+      await flushMicrotasks();
+      expect(dom.byId('board').text).toContain('Planning is blocked. Operator attention required.');
       signedIn = false;
       await dom.byId('btn-refresh').dispatch('click');
       await flushMicrotasks();

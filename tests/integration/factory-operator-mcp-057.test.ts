@@ -1213,6 +1213,11 @@ describe('User Story 3: runs, task retry, credential pool, audit tail, --print-c
   it('retries failed work once and replaces the previous worker invitation', async () => {
     const task = gh.store.listTasks(runId).find((item) => item.state === 'ready')!;
     gh.store.updateTask({ ...task, state: 'failed', updatedAt: gh.clock.now().toISOString() });
+    const attention = await call(operator, 'factory_run_inspect', { runId });
+    expect(attention.body).toMatchObject({
+      bucket: 'needs_attention',
+      waitReason: 'waiting_on_operator_triage',
+    });
     const args = { runId, taskId: task.id, guidance: 'Retry after the runner fix' };
     expect(await mutate(operator, 'factory_task_retry', args)).toMatchObject({
       ...args,
@@ -1226,9 +1231,19 @@ describe('User Story 3: runs, task retry, credential pool, audit tail, --print-c
     expect(offers).toHaveLength(1);
     expect(offers[0]).toMatchObject({ attempt: task.attempt + 1 });
     expect(offers[0]!.summary).toContain(args.guidance);
+    expect(gh.store.getSharedRun(task.tenantId, runId)?.taskLabels[task.id]?.retryGuidance).toEqual(
+      { attempt: task.attempt + 1, text: args.guidance },
+    );
   });
 
   it('pauses, resumes and cancels the run', async () => {
+    const task = gh.store.listTasks(runId).find((item) => item.state === 'ready')!;
+    gh.store.updateTask({ ...task, state: 'failed' });
+    await mutate(operator, 'factory_task_retry', {
+      runId,
+      taskId: task.id,
+      guidance: 'Keep this through pause',
+    });
     // Whatever the worker is offered before the pause must be offered again, unchanged,
     // after the resume (the attempt depends on which scenarios ran before this one).
     const offered = (await workerInbox(linuxSession, tokens.contributor)).filter(
@@ -1260,6 +1275,9 @@ describe('User Story 3: runs, task retry, credential pool, audit tail, --print-c
     // Resuming a running run is an idempotent no-op.
     expect((await mutate(operator, 'factory_run_control', { runId, action: 'resume' })).state).toBe(
       'executing',
+    );
+    expect(gh.store.getSharedRun(task.tenantId, runId)?.taskLabels[task.id]?.retryGuidance).toEqual(
+      { attempt: task.attempt + 1, text: 'Keep this through pause' },
     );
     const cancelled = await mutate(operator, 'factory_run_control', { runId, action: 'cancel' });
     expect(cancelled).toMatchObject({ runId, action: 'cancel', state: 'stopped' });
