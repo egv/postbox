@@ -150,6 +150,65 @@ export interface CrossCrewDependency extends CrossCrewDependencyTerms {
   updatedAt: string;
 }
 
+type CrossCrewCycleEdge = Readonly<
+  Pick<CrossCrewDependency, 'tenantId' | 'scopeId' | 'dependentRunId' | 'upstreamRunId' | 'state'>
+>;
+
+/**
+ * True if the combined persisted and proposed run graph contains any cycle,
+ * including a pre-existing one. Supply the complete ledger, not a bounded
+ * blackboard projection. Both inputs are filtered to the exact tenant/scope.
+ * Cancelled rows contribute no edge; waiting, satisfied and upstream_failed
+ * rows still define structural dependencies. Task IDs and git mode do not
+ * affect the run graph, and duplicate run pairs count only once.
+ * This is an additive check: proposed rows do not replace existing rows.
+ * Inputs are never mutated; loading and transactional enforcement are caller-owned.
+ */
+export function wouldCreateCrossCrewCycle(input: {
+  tenantId: string;
+  scopeId: string;
+  existing: readonly CrossCrewCycleEdge[];
+  proposed: readonly CrossCrewCycleEdge[];
+}): boolean {
+  const graph = new Map<string, Set<string>>();
+  const indegree = new Map<string, number>();
+  for (const edges of [input.existing, input.proposed]) {
+    for (const edge of edges) {
+      if (
+        edge.tenantId !== input.tenantId ||
+        edge.scopeId !== input.scopeId ||
+        edge.state === 'cancelled'
+      ) {
+        continue;
+      }
+      const { dependentRunId, upstreamRunId } = edge;
+      let upstreams = graph.get(dependentRunId);
+      if (!upstreams) {
+        upstreams = new Set();
+        graph.set(dependentRunId, upstreams);
+      }
+      if (upstreams.has(upstreamRunId)) continue;
+      upstreams.add(upstreamRunId);
+      if (!indegree.has(dependentRunId)) indegree.set(dependentRunId, 0);
+      indegree.set(upstreamRunId, (indegree.get(upstreamRunId) ?? 0) + 1);
+    }
+  }
+
+  // Iterative topological traversal also handles ledgers deeper than the call stack.
+  const ready: string[] = [];
+  for (const [runId, count] of indegree) {
+    if (count === 0) ready.push(runId);
+  }
+  for (const runId of ready) {
+    for (const upstreamRunId of graph.get(runId) ?? []) {
+      const remaining = indegree.get(upstreamRunId)! - 1;
+      indegree.set(upstreamRunId, remaining);
+      if (remaining === 0) ready.push(upstreamRunId);
+    }
+  }
+  return ready.length !== indegree.size;
+}
+
 export type CrossCrewBulletinKind =
   | 'peer_planned'
   | 'peer_shipped_task'
