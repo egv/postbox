@@ -137,6 +137,7 @@ const boardTaskCard = Type.Object({
       pulse: nullable(slotPulse),
     }),
   ),
+  failureReason: Type.Optional(Type.String({ maxLength: 512 })),
   findingsSummary: Type.Object({ p1: count, p2: count, p3: count }),
   decisionsCount: count,
   reviewedSha: nullable(Type.String()),

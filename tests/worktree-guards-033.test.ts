@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { sanitizeSubtaskMessage, verifyWorkerTree } from '../src/adapters/git-guards';
 import { SqliteWorktreeStateStore, WorktreeSlotPool } from '../src/adapters/worktree-slots';
 import type { WorktreeSlot } from '../src/adapters/worktree-slots';
+import { postboxChecks } from '../src/adapters/worker-checks';
 import { SCHEMA_SQL } from '../src/store/sqlite/schema';
 
 const execute = promisify(execFile);
@@ -310,6 +311,64 @@ describe('033: an isolated worktree pool', () => {
     await expect(pool.release(first)).rejects.toHaveProperty('code', 'STALE_WORKTREE_SLOT');
     await pool.release(next);
   }, 20_000);
+
+  it('prepares private copies of both dependency sets only for matching manifests', async () => {
+    await openRun();
+    const slot = await pool.claimWork(assignment('deps'));
+    const install = join(root, 'trusted');
+    const checks = postboxChecks(install, 'a'.repeat(64));
+    for (const dir of ['.', 'bb-plugin-postbox']) {
+      await mkdir(join(install, dir, 'node_modules'), { recursive: true });
+      await mkdir(join(slot.path, dir), { recursive: true });
+      await writeFile(join(install, dir, 'node_modules', 'fixture'), 'original');
+      for (const base of [slot.path, install]) {
+        await writeFile(join(base, dir, 'package.json'), '{}');
+        await writeFile(join(base, dir, 'package-lock.json'), '{}');
+      }
+    }
+    await writeFile(join(slot.path, 'package-lock.json'), 'different');
+    await expect(checks.prepare(slot)).rejects.toThrow('manifest mismatch');
+    await writeFile(join(slot.path, 'package-lock.json'), '{}');
+    await checks.prepare(slot);
+    for (const dir of ['.', 'bb-plugin-postbox']) {
+      const file = join(dir, 'node_modules', 'fixture');
+      expect(await readFile(join(slot.path, file), 'utf8')).toBe('original');
+      await writeFile(join(slot.path, file), 'changed');
+      expect(await readFile(join(install, file), 'utf8')).toBe('original');
+    }
+    await expect(checks.prepare(slot)).rejects.toThrow();
+  });
+
+  it('restores only the pinned prior rescue as edits and commits them on the new attempt', async () => {
+    pool = new WorktreeSlotPool({ postboxHome, maxSlots: 1 });
+    await openRun();
+    const first = await pool.claimWork(assignment('recover'));
+    await writeFile(join(first.path, 'new.txt'), 'saved work\n');
+    const record = await pool.release(first, { interrupted: true });
+    const pin = await git(first.repositoryPath, 'rev-parse', record!.rescueRef!);
+    const other = await pool.claimWork(assignment('other', 1));
+    expect(await pool.restoreRescue(other, pin)).toBe(false);
+    await pool.release(other);
+    const next = await pool.claimWork(assignment('recover', 1));
+    expect(await pool.restoreRescue(next, next.baseSha)).toBe(false);
+    expect(await pool.restoreRescue(next, pin)).toBe(true);
+    expect(await git(next.path, 'rev-parse', 'HEAD')).toBe(next.baseSha);
+    expect(await git(next.path, 'status', '--porcelain')).toBe('?? new.txt');
+    const sha = await pool.commitEdits(next);
+    expect(await git(next.path, 'show', `${sha}:new.txt`)).toBe('saved work');
+    expect((await pool.completeWork(next)).reviewedSha).toBe(sha);
+  });
+
+  it('rejects runner-owned commits after branch changes', async () => {
+    pool = new WorktreeSlotPool({ postboxHome, maxSlots: 1 });
+    await openRun();
+    const slot = await pool.claimWork(assignment('wrong-branch'));
+    await git(slot.path, 'checkout', '-b', 'unrelated');
+    await writeFile(join(slot.path, 'new.txt'), 'must not land\n');
+    await expect(pool.commitEdits(slot)).rejects.toThrow('assigned branch');
+    expect(await git(slot.path, 'rev-parse', 'HEAD')).toBe(slot.baseSha);
+    await pool.release(slot, { interrupted: true });
+  });
 
   it('recovers a dead worker from a fresh pool while protecting the same lease when its owner is alive', async () => {
     const task = assignment('crashed');

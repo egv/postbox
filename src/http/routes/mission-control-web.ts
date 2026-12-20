@@ -369,6 +369,7 @@ function publicBoard(
             pulse: task.assignee.pulse ? publicPulse(task.assignee.pulse, label) : null,
           }
         : null,
+      ...(label && task.failureReason ? { failureReason: task.failureReason } : {}),
       findingsSummary: task.findingsSummary,
       decisionsCount: task.decisionsCount,
       reviewedSha: null,
@@ -1708,6 +1709,7 @@ function paintInspector(board, detail) {
   if (task.assignee?.pulse?.tokenUsage) addUsagePills(pills, task.assignee.pulse.tokenUsage);
   if (task.reviewedSha) pills.append(tag('SHA ' + String(task.reviewedSha).slice(0, 7)));
   insp.append(pills);
+  if (task.failureReason) insp.append(el('p', 'Failure: ' + scrub(task.failureReason), 'tag amber'));
 
   if (task.attention?.some((item) => item.reason !== 'approval')) {
     const hint = task.attention.some((item) => item.reason === 'owner_decision')

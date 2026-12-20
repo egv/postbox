@@ -241,7 +241,7 @@ emit({ type: 'turn.failed', error: { message: 'Disconnected' } });`,
     ).rejects.toThrow(/codex.*failed/i);
   });
 
-  it('grants Codex write access to linked Git worktree metadata only for writable roles', async () => {
+  it('never grants Codex additional write access to linked Git metadata', async () => {
     const repo = join(root, 'repo.git');
     const worktreeGitDir = join(repo, 'worktrees', 'slot-1');
     await mkdir(worktreeGitDir, { recursive: true });
@@ -264,7 +264,7 @@ emit({ type: 'turn.completed' });`,
       kind: 'completed',
       outcome: {
         capture: {
-          args: ['exec', '--json', '--sandbox', 'workspace-write', '--add-dir', repo, '-'],
+          args: ['exec', '--json', '--sandbox', 'workspace-write', '-'],
         },
       },
     });
@@ -284,8 +284,6 @@ emit({ type: 'turn.completed' });`,
             cwd,
             '--sandbox',
             'workspace-write',
-            '--add-dir',
-            repo,
             'resume',
             '--json',
             '--',

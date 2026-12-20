@@ -9,7 +9,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import type { Static, TSchema } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
-import { runGit } from '../adapters/git-guards';
+import { runGit, validSha } from '../adapters/git-guards';
+import { postboxChecks } from '../adapters/worker-checks';
 import { BbDriver } from '../adapters/providers/bb';
 import { ClaudeCodeDriver } from '../adapters/providers/claude-code';
 import {
@@ -664,8 +665,16 @@ async function assembleRunner(
     artifactOrigins: settings.artifactOrigins ?? [coordinator.origin],
   };
   await bearer(credentialFile);
+  const image = context.env.POSTBOX_CHECK_IMAGE;
+  const depsRoot = context.env.POSTBOX_CHECK_DEPS_ROOT;
+  const rescueSha = context.env.POSTBOX_RESCUE_SHA;
+  if ((image || depsRoot) && (!image || !depsRoot || settings.repoScope !== 'egv/postbox'))
+    throw new Error('Configure both Postbox check settings for egv/postbox only');
+  if (rescueSha && !validSha(rescueSha)) throw new Error('Invalid Postbox rescue SHA');
   const turnkey: TurnkeyRunnerOptions = {
     driver,
+    ...(image && depsRoot ? { workerChecks: postboxChecks(depsRoot, image) } : {}),
+    rescueSha,
     postboxHome: context.home,
     repoScope: settings.repoScope,
     remoteUrl,
