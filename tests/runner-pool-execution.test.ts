@@ -300,6 +300,33 @@ it.each(['pass', 'fail'] as const)(
   30_000,
 );
 
+it('corrects empty runner delivery once without publishing or claiming a new attempt', async () => {
+  const f = await fixture();
+  try {
+    const driver = vi.fn<ProviderDriver['executeTurn']>(async () => ({
+      kind: 'completed',
+      sessionId: null,
+      outcome: {
+        outcome: 'completed',
+        delivery: 'runner',
+        checks: [{ name: 'test', status: 'pass' }],
+      },
+    }));
+    const alice = await f.runner('alice', fakeDriver('codex', driver));
+    for (let i = 0; i < 3; i++) {
+      await alice.step();
+      await alice.settle();
+    }
+    expect(driver).toHaveBeenCalledTimes(2);
+    expect(driver.mock.calls[1]![0].prompt).toContain('NO_COMMITS_PRODUCED');
+    expect(f.h.store.getSharedRun(tenant, f.h.runId)!.coordination!.outcomes).toMatchObject([
+      { attempt: 0, outcome: 'failed', note: 'worker produced no edits' },
+    ]);
+  } finally {
+    await f.close();
+  }
+});
+
 it('keeps actionable worker failure categories without publishing provider text', async () => {
   const f = await fixture();
   try {
@@ -833,6 +860,28 @@ it('reconciles a non-conflicting sibling that ships from another host during pub
   }
 }, 30_000);
 
+function seedPlanningProjection(f: Awaited<ReturnType<typeof fixture>>) {
+  const metadata = f.h.store.getSharedRun(tenant, f.h.runId)!;
+  metadata.taskLabels = {};
+  metadata.projection = {
+    parentIssueNumber: 97,
+    tasks: {},
+    intents: [
+      {
+        key: 'dashboard',
+        kind: 'dashboard',
+        marker: '<!-- fixture-dashboard -->',
+        state: 'pending',
+        generation: 0,
+        retries: 0,
+        desiredRevision: 0,
+        payloadHash: hash(''),
+      },
+    ],
+  };
+  f.h.store.putSharedRun(metadata);
+}
+
 it.each([true, false])(
   'resolves a planning receipt from the coordinator (enabled: %s)',
   async (enabled) => {
@@ -841,25 +890,7 @@ it.each([true, false])(
     const client = new Client({ name: 'planning-authority-test', version: '1.0' });
     try {
       f.h.acceptedDesigns[0]!.enabled = enabled;
-      const metadata = f.h.store.getSharedRun(tenant, f.h.runId)!;
-      metadata.taskLabels = {};
-      metadata.projection = {
-        parentIssueNumber: 97,
-        tasks: {},
-        intents: [
-          {
-            key: 'dashboard',
-            kind: 'dashboard',
-            marker: '<!-- fixture-dashboard -->',
-            state: 'pending',
-            generation: 0,
-            retries: 0,
-            desiredRevision: 0,
-            payloadHash: hash(''),
-          },
-        ],
-      };
-      f.h.store.putSharedRun(metadata);
+      seedPlanningProjection(f);
       const driver = vi.fn<ProviderDriver['executeTurn']>(async () => ({
         kind: 'completed',
         sessionId: null,
@@ -946,6 +977,60 @@ it.each([true, false])(
   30_000,
 );
 
+it('asks for one corrected initial graph before submitting an invalid integration plan', async () => {
+  const f = await fixture(true);
+  try {
+    seedPlanningProjection(f);
+    let turns = 0;
+    const driver = fakeDriver('codex', async ({ prompt }) => {
+      turns++;
+      expect(prompt).toContain('exactly one integration');
+      if (turns === 2) expect(prompt).toContain('INVALID_INITIAL_PLAN');
+      const task = {
+        key: 'work',
+        title: 'Work',
+        description: 'Implement',
+        dependsOn: [],
+        role: 'worker',
+        capabilities: [],
+        reviewCapabilities: [],
+        substantial: false,
+        integration: false,
+      };
+      return {
+        kind: 'completed',
+        sessionId: null,
+        outcome: {
+          tasks: [
+            task,
+            {
+              ...task,
+              key: 'verify',
+              title: 'Verify',
+              dependsOn: ['work'],
+              integration: turns === 2,
+            },
+          ],
+        },
+      };
+    });
+    const alice = await f.runner('alice', driver);
+    await alice.step();
+    await alice.settle();
+    expect(f.h.store.listTasks(f.h.runId)).toHaveLength(0);
+    await alice.step();
+    await alice.settle();
+    expect(turns, JSON.stringify(alice.events)).toBe(2);
+    expect(f.h.store.getSharedRun(tenant, f.h.runId)).toMatchObject({
+      planningState: 'planned',
+      planningAttempt: 0,
+    });
+    expect(f.h.store.listTasks(f.h.runId)).toHaveLength(2);
+  } finally {
+    await f.close();
+  }
+});
+
 it('fences a quota-limited planner and reissues the same planning attempt after its reset', async () => {
   const f = await fixture(true);
   try {
@@ -1031,6 +1116,11 @@ it.each([
             scenario === 'rework' && workTurns > 0 ? 'worker-context' : undefined,
           );
           expect(turn.prompt).toContain(charter.trim());
+          if (scenario === 'rework' && workTurns > 0) {
+            expect(turn.prompt).toContain('Reviewed exact commit.');
+            expect(turn.prompt).toContain('Cover the interrupted case');
+            expect(turn.prompt).not.toContain('secret-canary-value');
+          }
           expect(turn.cwd).toContain('/worktrees/owner/repo/slot-');
           if (scenario === 'dirty worker' && workTurns > 0) {
             expect(turn.prompt).toContain('DIRTY_WORKTREE');
@@ -1075,6 +1165,21 @@ it.each([
             outcome: {
               decision: scenario === 'rework' && reviewTurns === 1 ? 'NEEDS_WORK' : 'SHIP',
               feedback: 'Reviewed exact commit.',
+              ...(scenario === 'rework' && reviewTurns === 1
+                ? {
+                    findings: [
+                      {
+                        id: 'R1',
+                        severity: 'P2',
+                        title: 'Missing regression',
+                        detail: 'Cover the interrupted case. Bearer secret-canary-value',
+                        filePath: 'tracked.txt',
+                        line: 1,
+                        inDiff: true,
+                      },
+                    ],
+                  }
+                : {}),
             },
           };
         }),

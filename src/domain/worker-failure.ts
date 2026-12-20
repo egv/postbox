@@ -7,6 +7,7 @@ const reasons = [
   [/\blint\b|eslint|prettier/i, 'lint failed'],
   [/tests? failed|failing tests?|vitest/i, 'tests failed'],
   [/verification/i, 'isolated verification failed'],
+  [/no edits/i, 'worker produced no edits'],
   [/runner commit/i, 'runner commit failed'],
   [/rescue restore/i, 'rescue restore failed'],
   [/time[ -]?out|timed out/i, 'command timed out'],

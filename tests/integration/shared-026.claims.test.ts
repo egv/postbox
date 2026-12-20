@@ -218,6 +218,9 @@ describe.each(['memory', 'sqlite'] as const)('%s evidence and capacity boundarie
     expect((await h.request('outcome', failed, tokens.contributor)).body.code).toBe(
       'STALE_ASSIGNMENT',
     );
+    const metadata = h.store.getSharedRun(tenant, h.runId)!;
+    metadata.taskLabels[h.ids.a]!.retryGuidance = { attempt: 1, text: 'Cover the regression' };
+    h.store.putSharedRun(metadata);
     const next = (
       await h.claim(
         'a',
@@ -226,6 +229,9 @@ describe.each(['memory', 'sqlite'] as const)('%s evidence and capacity boundarie
       )
     ).body as unknown as Assignment;
     expect(next.attempt).toBe(1);
+    expect(next).toMatchObject({
+      context: expect.stringContaining('Operator guidance: Cover the regression'),
+    });
     expect(h.store.getSharedRun(tenant, h.runId)!.coordination!.outcomes).toHaveLength(1);
   });
   it('enforces pool, host and run capacity while unrelated safe work remains claimable', async () => {

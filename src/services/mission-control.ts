@@ -63,6 +63,7 @@ import type { PresenceService } from './presence';
 import { assertLegacyAccess, isSharedTenant } from './shared-access';
 import type { SharedService } from './shared';
 import { workerFailure } from '../domain/worker-failure';
+import { requiresLeaseRecovery } from '../domain/shared';
 
 type Card = CrewBoardResponse['tasks'][number];
 type RunState = CrewBoardResponse['state'];
@@ -905,6 +906,14 @@ export class MissionControlService {
       })[0]?.value.failure;
     if (stalled) bucket = 'needs_attention';
     const data = this.data(entry);
+    const recovery = shared && bucket === 'active' && requiresLeaseRecovery(shared);
+    if (
+      recovery ||
+      (shared &&
+        bucket === 'active' &&
+        data.tasks.some((task) => task.state === 'failed' || task.state === 'needs_human'))
+    )
+      bucket = 'needs_attention';
     const waves = topologicalWaves(data.tasks);
     const members = this.store
       .listCrewMembers(run.id)
@@ -912,7 +921,7 @@ export class MissionControlService {
     const live = members.filter(isLive);
     const byId = new Map(members.map((member) => [member.id, member]));
     const local = shared ? [] : live.map((member) => this.localSlot(run, member, data, now, state));
-    const assignments = shared?.coordination?.assignments.filter(activeAssignment) ?? [];
+    const assignments = shared?.coordination?.assignments.filter((a) => a.state === 'active') ?? [];
     const sharedPulses = new Map(
       assignments.map((assignment) => [assignment.assignmentId, this.sharedPulse(assignment, now)]),
     );
@@ -1043,20 +1052,25 @@ export class MissionControlService {
         : 'clarifying';
     const horizon = this.horizon(remaining, telemetry, stage);
     const ownerNeeded = indicators.some((a) => a.kind === 'needsAuthor');
-    const base: Wait = stalled
+    const base: Wait = recovery
       ? diagnostic(
           'waiting_on_operator_triage',
-          `Member turn failed: ${stalled.cause}. Inspect Postbox supervision.`,
+          'Assignment quarantined; verify stop and recover its lease',
         )
-      : state === 'paused_limit'
-        ? diagnostic('quota_hibernating', 'Waiting for provider quota', 'provider_quota_hold')
-        : indicators[0]
-          ? inputWait(indicators[0])
-          : bucket === 'needs_attention'
-            ? diagnostic('waiting_on_operator_triage', 'An operator needs to inspect the run')
-            : state === 'planning'
-              ? diagnostic('waiting_on_planner', 'Waiting for the plan')
-              : noWait;
+      : stalled
+        ? diagnostic(
+            'waiting_on_operator_triage',
+            `Member turn failed: ${stalled.cause}. Inspect Postbox supervision.`,
+          )
+        : state === 'paused_limit'
+          ? diagnostic('quota_hibernating', 'Waiting for provider quota', 'provider_quota_hold')
+          : indicators[0]
+            ? inputWait(indicators[0])
+            : bucket === 'needs_attention'
+              ? diagnostic('waiting_on_operator_triage', 'An operator needs to inspect the run')
+              : state === 'planning'
+                ? diagnostic('waiting_on_planner', 'Waiting for the plan')
+                : noWait;
     // Stage-level starvation (planner / QA) on top of what the waiting tasks reported,
     // only while the stage is queued and unclaimed.
     const stageItem = (
@@ -1134,7 +1148,8 @@ export class MissionControlService {
         deferredTasks: countAttention(cards, 'deferred'),
         overdueTasks: countAttention(cards, 'overdue'),
         needsTriageTasks: cards.filter(
-          ({ attention, state }) => !attention?.length && state === 'needs_human',
+          ({ attention, state }) =>
+            !attention?.length && (state === 'needs_human' || state === 'failed'),
         ).length,
       },
       github: scope
@@ -1260,7 +1275,7 @@ export class MissionControlService {
   ): Wait {
     const { run, shared } = entry;
     if (stage === 'delivered' || isWorking(task)) return noWait;
-    if (task.state === 'needs_human' || state === 'paused')
+    if (task.state === 'failed' || task.state === 'needs_human' || state === 'paused')
       return diagnostic('waiting_on_operator_triage', 'An operator needs to inspect the task');
     const dependencyIds = task.dependsOn.filter((id) => !data.shipped.has(id));
     if (dependencyIds.length)
@@ -1500,7 +1515,7 @@ export class MissionControlService {
     const assignments = new Map<string, Slot[]>();
     for (const { shared } of entries) {
       for (const assignment of shared?.coordination?.assignments ?? []) {
-        if (!activeAssignment(assignment)) continue;
+        if (assignment.state !== 'active') continue;
         const session = this.store.getSharedSession(tenantId, assignment.sessionId);
         if (!session || session.scopeId !== shared?.scopeId) continue;
         const list = assignments.get(session.sessionId) ?? [];

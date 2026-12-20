@@ -1,4 +1,5 @@
 import { PostboxError } from './errors';
+import type { SharedPlanTask } from './shared';
 
 export interface PlanTask {
   id: string;
@@ -45,6 +46,32 @@ export function validatePlan(tasks: PlanTask[]): void {
     color.set(id, 'black');
   };
   for (const t of tasks) if (color.get(t.id) === 'white') visit(t.id);
+}
+
+/** The runner preflights this same invariant; the coordinator remains authoritative. */
+export function sharedInitialPlan(input: SharedPlanTask[]): SharedPlanTask[] {
+  const tasks = input.map((task) =>
+    input.length === 1
+      ? {
+          ...task,
+          integration: true,
+          substantial: task.substantial && Boolean(task.existingIssueId),
+        }
+      : task,
+  );
+  validatePlan(
+    tasks.map((t) => ({ id: t.key, description: t.description, dependsOn: t.dependsOn })),
+  );
+  // In a DAG a unique terminal task is transitively dependent on every other task.
+  const dependencies = new Set(tasks.flatMap((t) => t.dependsOn));
+  const integration = tasks.filter((t) => t.integration);
+  if (integration.length !== 1)
+    throw new PostboxError('INVALID_PLAN', 'exactly one integration task required');
+  if (dependencies.size !== tasks.length - 1 || dependencies.has(integration[0]!.key))
+    throw new PostboxError('INVALID_PLAN', 'integration must depend on all tasks');
+  if (tasks.some((t) => t.existingIssueId && !t.substantial))
+    throw new PostboxError('INVALID_PLAN', 'small tasks remain checklists');
+  return tasks;
 }
 
 /** True when a task's dependencies are all satisfied (a dependency is satisfied

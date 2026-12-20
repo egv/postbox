@@ -39,6 +39,7 @@ import {
   type SharedInvitationRecord,
   type SharedPrincipal,
   type SharedReconcileLease,
+  requiresLeaseRecovery,
   type SharedRunRecord,
   type SharedScopeInput,
   type SharedScopeRecord,
@@ -1539,8 +1540,11 @@ export class FactoryOperatorService {
             ['owner_decision', 'intake_gate', 'needs_decision'].includes(reason);
     const acknowledged =
       run.summary?.acknowledged === true || typeof run.summary?.acknowledgedAt === 'string';
+    const failedTasks = tasks.filter((task) => task.state === 'failed').length;
+    const executionHold =
+      !TERMINAL_RUN_STATES.has(state) && (failedTasks > 0 || requiresLeaseRecovery(metadata));
     const bucket: FactoryRunSummary['bucket'] =
-      state === 'paused'
+      state === 'paused' || executionHold
         ? 'needs_attention'
         : state === 'failed'
           ? acknowledged
@@ -1554,15 +1558,17 @@ export class FactoryOperatorService {
     const waitReason: FactoryRunSummary['waitReason'] =
       state === 'paused_limit'
         ? 'quota_hibernating'
-        : WAIT_REASONS.has(metadata.waitReason as string)
-          ? (metadata.waitReason as FactoryRunSummary['waitReason'])
-          : ownerNeeded
-            ? 'waiting_on_github_author'
-            : state === 'paused'
-              ? 'waiting_on_operator_triage'
-              : state === 'planning'
-                ? 'waiting_on_planner'
-                : 'none';
+        : executionHold
+          ? 'waiting_on_operator_triage'
+          : WAIT_REASONS.has(metadata.waitReason as string)
+            ? (metadata.waitReason as FactoryRunSummary['waitReason'])
+            : ownerNeeded
+              ? 'waiting_on_github_author'
+              : state === 'paused'
+                ? 'waiting_on_operator_triage'
+                : state === 'planning'
+                  ? 'waiting_on_planner'
+                  : 'none';
     return {
       tasks,
       state,
@@ -1577,7 +1583,7 @@ export class FactoryOperatorService {
         blockedTasks: tasks.filter((task) => ['blocked', 'needs_human'].includes(task.state))
           .length,
         needsAuthorTasks: ownerNeeded ? needsHumanTasks : 0,
-        needsTriageTasks: ownerNeeded ? 0 : needsHumanTasks,
+        needsTriageTasks: failedTasks + (ownerNeeded ? 0 : needsHumanTasks),
       },
     };
   }
@@ -2143,6 +2149,11 @@ export class FactoryOperatorService {
         updatedAt: now,
       };
       this.store.updateTask(updated);
+      // Invitation summaries are not the provider prompt. Bind guidance to the actual
+      // work attempt so pause/resume and invitation replacement cannot lose it.
+      const label = metadata.taskLabels[task.id];
+      if (label && guidance) label.retryGuidance = { attempt: updated.attempt, text: guidance };
+      else if (label) delete label.retryGuidance;
 
       // The run's post-retry state is decided BEFORE anything is published: a run that
       // stays paused (manual pause, quota hold or any other hold) must not receive a

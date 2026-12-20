@@ -401,7 +401,13 @@ export interface SharedRunRecord {
   planningState: 'queued' | 'claimed' | 'planned' | 'suspect' | 'complete';
   projectionState: 'pending' | 'confirmed' | 'uncertain' | 'blocked';
   dashboardCommentId?: string;
-  taskLabels: Record<string, SharedTaskDefinition>;
+  taskLabels: Record<
+    string,
+    SharedTaskDefinition & {
+      /** Redacted operator input for exactly one work attempt, including reissued invitations. */
+      retryGuidance?: { attempt: number; text: string };
+    }
+  >;
   requiredChecks?: string[];
   stage?: PipelineStage;
   qaStage?: 'required' | 'off';
@@ -641,6 +647,14 @@ export interface SharedInboxAckInput extends SharedEnvelope {
   messageIds: string[];
   role: SharedTeamRole;
 }
+/** Quarantined assignments still reserve capacity, but they are not live work. */
+export function requiresLeaseRecovery(run: SharedRunRecord): boolean {
+  return (
+    run.planningState === 'suspect' ||
+    !!run.coordination?.assignments.some((a) => a.state === 'suspect')
+  );
+}
+
 export interface SharedTaskDefinition {
   key: string;
   title: string;
