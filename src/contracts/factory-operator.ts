@@ -112,6 +112,10 @@ const scopeFields = {
   acceptedDesignReceiptId: id,
   qaStage: Type.Optional(literals(['required', 'off'])),
   baseBranch: Type.Optional(Type.String({ minLength: 1, maxLength: 255 })),
+  coordinationMode: Type.Optional(literals(['hybrid', 'team_lead'])),
+  pactTimeoutSeconds: Type.Optional(
+    Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER, default: 600 }),
+  ),
 };
 export const FactoryScopeSchema = Type.Object(
   { ...scopeFields, repoScope, revision: counter, createdAt: timestamp, updatedAt: timestamp },

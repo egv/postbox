@@ -45,6 +45,13 @@ const scopeOptions = {
   qaStage: values('required', 'off'),
   baseBranch: string(255),
   strictIssueSections: flag,
+  coordinationMode: { ...values('hybrid', 'team_lead'), default: 'hybrid' },
+  pactTimeoutSeconds: {
+    type: 'integer',
+    minimum: 1,
+    maximum: Number.MAX_SAFE_INTEGER,
+    default: 600,
+  },
 };
 const assignmentKind = values('planning', 'work', 'review', 'qa');
 const waitReason = values(

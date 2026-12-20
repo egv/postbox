@@ -39,6 +39,8 @@ import {
   timingSafeEqual,
 } from 'node:crypto';
 import type { Clock } from '../domain/clock';
+import type { CrossCrewArbiter, CrossCrewArbiterMode } from '../domain/cross-crew';
+import { HybridPeerArbiter } from './cross-crew';
 import { PostboxError } from '../domain/errors';
 import { newId } from '../domain/ids';
 import type {
@@ -104,6 +106,13 @@ type SharedRunWithPlacement = Coordination.SharedRunRecord & PlacementRunMetadat
 export type PlacementRulesResolver = (
   scope: SharedScopeRecord,
 ) => readonly PlacementRule[] | undefined;
+
+type CrossCrewScopeSettings = Pick<SharedScopeInput, 'coordinationMode' | 'pactTimeoutSeconds'>;
+interface ResolvedCrossCrewCoordination {
+  coordinationMode: CrossCrewArbiterMode;
+  pactTimeoutSeconds: number;
+  arbiter: CrossCrewArbiter;
+}
 
 /**
  * `POSTBOX_SHARED_REPO_PATHS` maps a shared scope's GitHub `owner/repository` to
@@ -189,8 +198,11 @@ export class SharedService {
     private readonly wakeup: WakeupRegistry,
     private readonly missionControlUrl?: string,
     private readonly placementRulesResolver?: PlacementRulesResolver,
+    crossCrewArbiters: readonly CrossCrewArbiter[] = [],
   ) {
     validateSharedConfiguration(config);
+    for (const arbiter of [new HybridPeerArbiter(), ...crossCrewArbiters])
+      this.crossCrewArbiters.set(arbiter.mode, arbiter);
     this.sharedRepoPaths = parseSharedRepoPaths(process.env[SHARED_REPO_PATHS_ENV]);
     this.tenantId = `shared:${config.collaborationId}`;
     this.webhooks = new SharedReconciler(store, clock, config, {
@@ -212,12 +224,32 @@ export class SharedService {
   }
 
   private readonly telemetryInvalidationListeners = new Set<(tenantId: string) => void>();
+  private readonly crossCrewArbiters = new Map<CrossCrewArbiterMode, CrossCrewArbiter>();
   /** Explicit per-scope placement rules; they take precedence over any resolver. */
   private readonly scopePlacementRules = new Map<string, readonly PlacementRule[]>();
   /** Checkouts the operator mapped to repositories, keyed by lower-case `owner/repository`. */
   private readonly sharedRepoPaths: ReadonlyMap<string, string>;
   /** Built on first mapped use from the process configuration, like every other crew-file reader. */
   private crewFileReader: ProjectConfigService | undefined;
+
+  /** Resolve both new and persisted scope settings without writing or invoking policy. */
+  resolveCrossCrewCoordination(scope: CrossCrewScopeSettings): ResolvedCrossCrewCoordination {
+    const coordinationMode =
+      scope.coordinationMode === undefined ? 'hybrid' : scope.coordinationMode;
+    const pactTimeoutSeconds =
+      scope.pactTimeoutSeconds === undefined ? 600 : scope.pactTimeoutSeconds;
+    if (coordinationMode !== 'hybrid' && coordinationMode !== 'team_lead')
+      throw new PostboxError('BAD_REQUEST', 'invalid cross-crew coordination mode');
+    if (!Number.isSafeInteger(pactTimeoutSeconds) || pactTimeoutSeconds <= 0)
+      throw new PostboxError('BAD_REQUEST', 'pact timeout must be a positive safe integer');
+    const arbiter = this.crossCrewArbiters.get(coordinationMode);
+    if (!arbiter)
+      throw new PostboxError(
+        'UNSUPPORTED_CAPABILITY',
+        `no cross-crew arbiter registered for ${coordinationMode}`,
+      );
+    return { coordinationMode, pactTimeoutSeconds, arbiter };
+  }
 
   /**
    * Pins the declarative placement rules for one scope (056 FR-003). Rules are
@@ -626,7 +658,10 @@ export class SharedService {
     return sharedServiceAccess(principal, scopeId, operation)(action);
   }
 
-  private authorizeScope(credential: SharedCredential, input: SharedScopeInput): void {
+  private authorizeScope(
+    credential: SharedCredential,
+    input: SharedScopeInput,
+  ): ResolvedCrossCrewCoordination {
     reject(
       credential.permissions.includes('operator') &&
         credential.scopeIds.includes(input.scopeId) &&
@@ -645,6 +680,14 @@ export class SharedService {
           existing.repositoryId === input.repositoryId),
       'scope repository identity is immutable',
     );
+    return this.resolveCrossCrewCoordination({
+      coordinationMode:
+        input.coordinationMode === undefined ? existing?.coordinationMode : input.coordinationMode,
+      pactTimeoutSeconds:
+        input.pactTimeoutSeconds === undefined
+          ? existing?.pactTimeoutSeconds
+          : input.pactTimeoutSeconds,
+    });
   }
   private scope(
     credential: SharedCredential,
@@ -662,7 +705,8 @@ export class SharedService {
       ),
       'current repository authority required',
     );
-    return scope;
+    const { coordinationMode, pactTimeoutSeconds } = this.resolveCrossCrewCoordination(scope);
+    return { ...scope, coordinationMode, pactTimeoutSeconds };
   }
   private grant(credential: SharedCredential, scope: SharedScopeRecord): SharedGrantRecord {
     reject(
@@ -730,7 +774,7 @@ export class SharedService {
     return response;
   }
   private scopePut(credential: SharedCredential, input: SharedScopeInput & SharedIssueGate) {
-    this.authorizeScope(credential, input);
+    const { coordinationMode, pactTimeoutSeconds } = this.authorizeScope(credential, input);
     return this.replay(credential, 'scope_put', input, () => {
       const existing = this.store.getSharedScope(this.tenantId, input.scopeId);
       if ((existing?.revision ?? 0) !== input.expectedRevision)
@@ -739,6 +783,8 @@ export class SharedService {
       const now = this.clock.now().toISOString();
       const record: SharedScopeRecord & SharedIssueGate = {
         ...fields,
+        coordinationMode,
+        pactTimeoutSeconds,
         ...(existing?.mailboxes ? { mailboxes: existing.mailboxes } : {}),
         tenantId: this.tenantId,
         revision: (existing?.revision ?? 0) + 1,
@@ -774,6 +820,8 @@ export class SharedService {
         plannerPoolIds,
         maxConcurrent,
         acceptedDesignReceiptId,
+        coordinationMode,
+        pactTimeoutSeconds,
         ...(qaStage === undefined ? {} : { qaStage }),
         ...(baseBranch === undefined ? {} : { baseBranch }),
         ...(strictIssueSections === undefined ? {} : { strictIssueSections }),

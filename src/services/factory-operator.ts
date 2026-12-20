@@ -828,6 +828,10 @@ export class FactoryOperatorService {
       acceptedDesignReceiptId: scope.acceptedDesignReceiptId,
       ...(scope.qaStage === undefined ? {} : { qaStage: scope.qaStage }),
       ...(scope.baseBranch === undefined ? {} : { baseBranch: scope.baseBranch }),
+      ...(scope.coordinationMode === undefined ? {} : { coordinationMode: scope.coordinationMode }),
+      ...(scope.pactTimeoutSeconds === undefined
+        ? {}
+        : { pactTimeoutSeconds: scope.pactTimeoutSeconds }),
       revision: scope.revision,
       createdAt: scope.createdAt,
       updatedAt: scope.updatedAt,
@@ -856,6 +860,10 @@ export class FactoryOperatorService {
       acceptedDesignReceiptId: scope.acceptedDesignReceiptId,
       ...(scope.qaStage === undefined ? {} : { qaStage: scope.qaStage }),
       ...(scope.baseBranch === undefined ? {} : { baseBranch: scope.baseBranch }),
+      ...(scope.coordinationMode === undefined ? {} : { coordinationMode: scope.coordinationMode }),
+      ...(scope.pactTimeoutSeconds === undefined
+        ? {}
+        : { pactTimeoutSeconds: scope.pactTimeoutSeconds }),
       ...(gate === undefined ? {} : { strictIssueSections: gate }),
     };
   }

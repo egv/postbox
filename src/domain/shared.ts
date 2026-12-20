@@ -1,5 +1,5 @@
 import type { GitHubClient, GitHubIssue } from '../adapters/github';
-import type { CrossCrewDeclarations } from './cross-crew';
+import type { CrossCrewArbiterMode, CrossCrewDeclarations } from './cross-crew';
 import type { PipelineStage, ReviewFinding, SlotProgressPhase, WaitReason } from './wave1-types';
 /** Dedicated shared coordination identity and persisted foundation records. */
 export const SHARED_ROLES = ['planner', 'worker', 'reviewer', 'qa', 'pm', 'dev'] as const;
@@ -276,6 +276,8 @@ export interface SharedScopeInput extends SharedEnvelope, SharedRepositoryIdenti
   acceptedDesignReceiptId: string;
   qaStage?: 'required' | 'off';
   baseBranch?: string;
+  coordinationMode?: CrossCrewArbiterMode;
+  pactTimeoutSeconds?: number;
 }
 export interface SharedGrantInput extends SharedEnvelope {
   scopeId: string;
