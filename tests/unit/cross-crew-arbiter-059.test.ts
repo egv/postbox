@@ -100,7 +100,49 @@ describe('059 HybridPeerArbiter synchronous policy', () => {
     expect(arbiter.evaluatePlan(input)).toStrictEqual({ kind: 'allow' });
   });
 
+  it.each([undefined, []])(
+    'does not infer legacy plan declarations from persisted tasks: %j',
+    (relations) => {
+      const input = context(relations);
+      for (const entry of input.blackboard.entries) {
+        entry.territory = ['src/billing'];
+        entry.contracts = ['BillingLedger'];
+        entry.tasks[0]!.territory = ['src/billing/schema.ts'];
+        entry.tasks[0]!.contracts = ['BillingLedger'];
+      }
+      const original = structuredClone(input);
+
+      expect(arbiter.evaluatePlan(input)).toStrictEqual({ kind: 'allow' });
+      expect(input).toStrictEqual(original);
+    },
+  );
+
+  it('allows disjoint task declarations despite a broader run summary', () => {
+    const input = context();
+    input.plan.territory = ['src'];
+    input.plan.contracts = ['BillingLedger'];
+    for (const plannedTask of input.plan.tasks) {
+      plannedTask.territory = [`src/${plannedTask.key}`];
+      plannedTask.contracts = [];
+    }
+    input.blackboard.entries[0]!.territory = ['src/schema'];
+    input.blackboard.entries[0]!.contracts = ['BillingLedger'];
+
+    expect(arbiter.evaluatePlan(input)).toStrictEqual({ kind: 'allow' });
+  });
+
   describe.each(['sequence', 'deduplicate'] as const)('%s', (kind) => {
+    it('rejects a finite timeout that exceeds the representable expiry range', () => {
+      const input = context([{ kind, targetRunId: 'run-a' }]);
+      input.pactTimeoutSeconds = 1e13;
+      const original = structuredClone(input);
+
+      expect(() => arbiter.evaluatePlan(input)).toThrowError(
+        expect.objectContaining({ code: 'BAD_REQUEST' }),
+      );
+      expect(input).toStrictEqual(original);
+    });
+
     it.each(['wait_only', 'rebase_onto_peer'] as const)(
       'immediately accepts Class B task terms with explicit %s dependencies',
       (gitMode) => {
@@ -189,6 +231,40 @@ describe('059 HybridPeerArbiter synchronous policy', () => {
       expect(applied(input).dependencies.map((dependency) => dependency.dependentTaskId)).toEqual([
         'persisted-run-b-billing',
       ]);
+    });
+
+    it('emits one pact and dependency for the same run and task declaration', () => {
+      const relation = { kind, targetRunId: 'run-a', taskKeys: ['billing'] };
+      const input = context([relation]);
+      const directive = applied(input);
+      input.plan.tasks[0]!.peerRelations = [structuredClone(relation)];
+
+      expect(applied(input)).toStrictEqual(directive);
+      expect(directive.pacts).toHaveLength(1);
+      expect(directive.dependencies).toHaveLength(1);
+    });
+
+    it('orders equal-age peers by runId independently of declaration and snapshot order', () => {
+      const input = context([
+        { kind, targetRunId: 'run-a2', taskKeys: ['billing'] },
+        { kind, targetRunId: 'run-a1', taskKeys: ['docs'] },
+      ]);
+      input.blackboard.entries.splice(
+        0,
+        1,
+        run('run-a2', createdAt, ['schema']),
+        run('run-a1', createdAt, ['schema']),
+      );
+      const directive = applied(input);
+
+      expect(directive.pacts.map((pact) => pact.targetRunId)).toEqual(['run-a1', 'run-a2']);
+      expect(directive.dependencies.map((dependency) => dependency.upstreamRunId)).toEqual([
+        'run-a1',
+        'run-a2',
+      ]);
+      input.plan.peerRelations!.reverse();
+      input.blackboard.entries.reverse();
+      expect(applied(input)).toStrictEqual(directive);
     });
 
     it('uses explicit task declarations to keep unrelated tasks out of run summary overlap', () => {

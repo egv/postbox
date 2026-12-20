@@ -168,8 +168,8 @@ export class HybridPeerArbiter implements CrossCrewArbiter {
               kind: 'deduplicate',
               terms: { reason, taskIds: selectedIds, dependencies: dependencyTerms },
             };
-      const expiresAt = timestamp(context.now) + context.pactTimeoutSeconds * 1000;
-      if (!Number.isFinite(expiresAt) || context.pactTimeoutSeconds < 0) {
+      const expiresAt = new Date(timestamp(context.now) + context.pactTimeoutSeconds * 1000);
+      if (!Number.isFinite(expiresAt.getTime()) || context.pactTimeoutSeconds < 0) {
         throw new PostboxError('BAD_REQUEST', 'Invalid cross-crew pact timeout');
       }
       const pact: CrossCrewPact = {
@@ -182,7 +182,7 @@ export class HybridPeerArbiter implements CrossCrewArbiter {
         arbiterMode: this.mode,
         state: 'accepted',
         round: 1,
-        expiresAt: new Date(expiresAt).toISOString(),
+        expiresAt: expiresAt.toISOString(),
         decidedBy: `cross-crew:${this.mode}`,
         createdAt: context.now,
         updatedAt: context.now,
