@@ -72,7 +72,7 @@ node scripts/build-client-binary.mjs --compile --target bun-linux-x64
 
 ### Runner-owned work and isolated Postbox checks
 
-Turnkey workers can return `delivery: "runner"` with a completed result and the required checks. Postbox validates the slot, branch, base and source files, commits the edits, then uses the existing artifact, review and publication pipeline. Codex does not need write access to the shared Git directory. To recover failed work, an operator can set `POSTBOX_RESCUE_SHA` to a full inspected commit ID. Only a matching local rescue ref for the same run, task and immediately preceding attempt on the unchanged base is restored as edits; reviewed rework takes precedence. Remove the pin after recovery.
+Turnkey workers can return `delivery: "runner"` with a completed result and the required checks. Postbox validates the slot, branch, base and source files, commits the edits, then uses the existing artifact, review and publication pipeline. Codex does not need write access to the shared Git directory. To recover failed work, an operator can set `POSTBOX_RESCUE_SHA` to a full inspected commit ID. On the unchanged base, only a matching local rescue ref from the preceding attempt or the exact same task branch two attempts back (capped review followed by operator retry) is restored as edits. Normal reviewed rework takes precedence. No checks or verdicts carry over. Remove the pin after recovery.
 
 For **egv/postbox** runners, opt in to the repository's isolated `test` check from a trusted installation, not a worker slot:
 
@@ -84,7 +84,7 @@ export POSTBOX_CHECK_DEPS_ROOT="$PWD"
 postbox up
 ```
 
-The runner copies matching preinstalled root and plugin dependencies into fresh worker slots. A disposable offline container verifies the exact committed tree, runs typecheck, lint, shared claims integration tests and changed or task-named Vitest files. This is a task-level gate, not the full integration/CI suite. Rebuild the image and installation when manifests change. Missing dependencies, unsupported check sets or a failed verifier block publication. Mission Control displays bounded failure categories for authenticated viewers, not raw provider output.
+The runner copies matching preinstalled root and plugin dependencies into fresh worker, review and QA slots. Review and QA independently repeat the isolated check against their assigned SHA before the read-only agent starts. A disposable offline container verifies the exact committed tree, runs typecheck, lint, shared claims integration tests and changed or task-named Vitest files. This is a task-level gate, not the full integration/CI suite. Rebuild the image and installation when manifests change. Missing dependencies, unsupported check sets or a failed verifier block publication. Mission Control displays bounded failure categories for authenticated viewers, not raw provider output.
 
 ## Capabilities
 

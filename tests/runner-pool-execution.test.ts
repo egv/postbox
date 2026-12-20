@@ -269,6 +269,25 @@ it.each(['pass', 'fail'] as const)(
       if (status === 'pass') {
         expect(record.checks).toMatchObject([{ name: 'test', status: 'pass' }]);
         expect(record.sourceDigest).toBeTruthy();
+        const reviewer = await f.runner(
+          'bob',
+          fakeDriver('codex', async ({ cwd, prompt }) => {
+            expect(prepare).toHaveBeenCalledTimes(2);
+            expect(verify).toHaveBeenCalledTimes(2);
+            expect(await git(cwd, 'rev-parse', 'HEAD')).toBe(verify.mock.calls[0]![1]);
+            expect(prompt).toContain('Independent runner verification passed');
+            return {
+              kind: 'completed',
+              sessionId: null,
+              outcome: { decision: 'SHIP', feedback: 'Reviewed the independently tested tree.' },
+            };
+          }),
+          { workerChecks: { prepare, verify } },
+        );
+        await reviewer.step();
+        await reviewer.settle();
+        expect(verify, JSON.stringify(reviewer.events)).toHaveBeenCalledTimes(2);
+        expect(f.h.store.getTask(tenant, f.h.ids.b)?.state).toBe('ready');
       } else {
         expect(record.note).toContain('verification');
         expect(JSON.stringify(record)).not.toContain('should-not-leak');

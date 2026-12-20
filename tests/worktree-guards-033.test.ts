@@ -359,6 +359,18 @@ describe('033: an isolated worktree pool', () => {
     expect((await pool.completeWork(next)).reviewedSha).toBe(sha);
   });
 
+  it('can seed a fresh operator retry with a pinned local task branch after a capped review', async () => {
+    await openRun();
+    const first = await pool.claimWork(assignment('reviewed'));
+    await writeFile(join(first.path, 'new.txt'), 'saved work\n');
+    const pin = await pool.commitEdits(first);
+    await pool.completeWork(first);
+    const next = await pool.claimWork(assignment('reviewed', 2));
+    expect(await pool.restoreRescue(next, pin)).toBe(true);
+    expect(await git(next.path, 'status', '--porcelain')).toBe('?? new.txt');
+    expect(await git(next.path, 'rev-parse', 'HEAD')).toBe(next.baseSha);
+  });
+
   it('rejects runner-owned commits after branch changes', async () => {
     pool = new WorktreeSlotPool({ postboxHome, maxSlots: 1 });
     await openRun();
