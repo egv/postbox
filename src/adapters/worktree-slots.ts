@@ -1064,13 +1064,20 @@ export class WorktreeSlotPool {
     this.slots.delete(slot.leaseId);
   }
 
-  /** Only a manually pinned rescue for the exact previous attempt on the unchanged base. */
+  /** Only an operator-pinned local source for this task on the unchanged base. */
   restoreRescue(input: WorktreeSlot, pin: string): Promise<boolean> {
     return this.serial(async () => {
       const { slot, previousReviewedSha } = await this.held(input, 'worker');
       if (!slot.attempt || previousReviewedSha || !validSha(pin)) return false;
       const ref = `refs/postbox/rescue/${slot.runId}/${taskRefSegment(slot.taskId)}/${slot.attempt - 1}`;
-      if ((await optionalGitRef(slot.repositoryPath, ref)) !== pin) return false;
+      if ((await optionalGitRef(slot.repositoryPath, ref)) !== pin) {
+        // A capped review advances once to needs_human and the explicit operator
+        // retry advances again. Restore only edits; no checks or verdict carry over.
+        if (slot.attempt < 2) return false;
+        const prior = taskBranch({ ...slot, attempt: slot.attempt - 2 });
+        if ((await optionalGitRef(slot.repositoryPath, `refs/heads/${prior}`)) !== pin)
+          return false;
+      }
       if ((await resolveGitCommit(slot.path, `${pin}^`)) !== slot.baseSha)
         throw new Error('Rescue base mismatch');
       await runGit(slot.path, ['restore', '--source', pin, '--worktree', '--', '.']);

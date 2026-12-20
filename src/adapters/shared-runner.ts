@@ -1699,6 +1699,14 @@ export class SharedRunner {
         provider: driver.id,
         cwd: slot.path,
       });
+      if ((review || assignment.kind === 'qa') && options.workerChecks) {
+        const sha = review?.reviewedSha ?? assignment.reviewedIntegrationSha!;
+        await options.workerChecks.prepare(slot);
+        if (!(await this.canStart(job))) return;
+        await options.workerChecks.verify(slot, sha, assignment.context, job.controller.signal);
+        await verifyReviewerTree(slot.path, sha);
+        if (!(await this.canStart(job))) return;
+      }
       if (assignment.kind === 'work' && !correction?.slot) {
         if (options.rescueSha && !previousReviewedSha) {
           try {
@@ -1867,7 +1875,12 @@ export class SharedRunner {
         await this.reportResult(job, outcome, assignment.kind === 'work');
       if (reviewId && job.done) sessions.finishReview(reviewId, target);
     } catch (error) {
-      if (slot && error instanceof WorkerCheckError && this.executionOpen(job)) {
+      if (
+        slot &&
+        assignment.kind === 'work' &&
+        error instanceof WorkerCheckError &&
+        this.executionOpen(job)
+      ) {
         await pool.release(slot, { interrupted: true });
         slot = undefined;
         if (!(await this.canStart(job))) return;
@@ -1947,6 +1960,12 @@ export class SharedRunner {
     return [
       instructions,
       `Required checks: ${(assignment.requiredChecks ?? []).join(', ')}`,
+      ...(this.options.turnkey?.workerChecks &&
+      (assignment.kind === 'review' || assignment.kind === 'qa')
+        ? [
+            `Independent runner verification passed on ${slot.reviewedSha}: npm run typecheck, npm run lint, Vitest shared claims integration and changed/task-named test files. The runner used an offline disposable container. Both dependency sets are also preinstalled here. Inspect the exact diff and requirements independently. Do not write to this checkout or rerun listener tests in the read-only sandbox.`,
+          ]
+        : []),
       assignment.context,
       ...(correction
         ? [
