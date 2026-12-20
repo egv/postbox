@@ -314,8 +314,6 @@ export function buildApp(services: Services, options: BuildAppOptions = {}): Fas
     },
   );
 
-  registerMissionControlWebRoutes(app, services);
-
   if (services.config.listenerProfile === 'shared') {
     app.addHook('onReady', async () => {
       services.shared?.webhooks.start();
@@ -357,6 +355,11 @@ export function buildApp(services: Services, options: BuildAppOptions = {}): Fas
           })
         : undefined);
     registerFactoryPortalRoutes(app, { portalAuth, coordinatorUrl: origin });
+    registerMissionControlWebRoutes(
+      app,
+      services,
+      portalAuth ? createPortalSessionGuard(portalAuth) : undefined,
+    );
     // Central credential plane (055): the rotating LLM gateway and the Portal
     // credential routes live only on the shared coordinator profile.
     const effectiveSessionGuard =
@@ -382,6 +385,7 @@ export function buildApp(services: Services, options: BuildAppOptions = {}): Fas
     return app;
   }
 
+  registerMissionControlWebRoutes(app, services);
   app.register(
     async (v1) => {
       registerActorRoutes(v1, services);

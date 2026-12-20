@@ -1047,6 +1047,47 @@ describe('US1 scenario 3 · repo add / repo list on a live coordinator (FR-003)'
     expect(fake.count('GET', /^\/repos\/owner\/repo1\/issues\?/)).toBeGreaterThan(callsBefore);
   }, 110_000);
 
+  it('shows only authorized Mission Control boards to a signed-in portal operator', async () => {
+    const { handle, tenantId, firstIssue } = await bootstrap();
+    const call = listener(handle.address);
+    const run = runsFor(handle.store, tenantId, 'owner/repo1').find(
+      (entry) => entry.parentIssueId === firstIssue.id,
+    )!;
+    const board = `/mission-control/runs/${run.runId}/board`;
+    const data = '/mission-control/data?history=true';
+    expect((await call('GET', board)).status).toBe(404);
+    expect((await call('GET', '/mission-control')).text).toContain('data-portal="true"');
+    const anonymous = await call('GET', data);
+    expect(anonymous.text).not.toContain(run.runId);
+    expect(anonymous.json()).toMatchObject({ portalAccess: 'signed-out' });
+    const contributor = await oauthLogin(call, 'collab-board');
+    expect((await call('GET', board, { cookie: contributor.cookie })).status).toBe(404);
+
+    fake.setAccess(USERS.admin.login, 'owner/repo2', 'none');
+    const { cookie, identity } = await oauthLogin(call, 'admin-board');
+    expect(identity.role).toBe('operator');
+    const snapshot = await call('GET', data, { cookie });
+    expect(snapshot.status).toBe(200);
+    expect(snapshot.text).toContain(run.runId);
+    expect(snapshot.json()).toMatchObject({ portalAccess: 'observer' });
+    expect(header(snapshot, 'cache-control')).toBe('no-store');
+    expect(snapshot.text).not.toContain(identity.csrfToken);
+    expect((await call('GET', board, { cookie })).status).toBe(200);
+    for (const other of runsFor(handle.store, tenantId, 'owner/repo2')) {
+      expect(snapshot.text).not.toContain(other.runId);
+      expect(
+        (await call('GET', `/mission-control/runs/${other.runId}/board`, { cookie })).status,
+      ).toBe(404);
+    }
+    expect((await call('GET', '/v1/crew/now', { cookie })).status).toBe(401);
+    expect((await call('GET', data, { cookie, authorization: 'Bearer invalid' })).status).toBe(401);
+    expect(
+      (await logout(call, { cookie, origin: COORDINATOR_URL, csrf: identity.csrfToken })).status,
+    ).toBe(200);
+    expect((await call('GET', board, { cookie })).status).toBe(404);
+    expect((await call('GET', data, { cookie })).text).not.toContain(run.runId);
+  });
+
   it('serves the portal on the real listener: /factory shell and /me without a session', async () => {
     const { handle } = await bootstrap();
     const call = listener(handle.address);
