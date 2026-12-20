@@ -233,6 +233,81 @@ async function fixture(planning = false) {
   };
 }
 
+it.each(['pass', 'fail'] as const)(
+  'owns the commit and gates publication on isolated checks: %s',
+  async (status) => {
+    const f = await fixture();
+    try {
+      const prepare = vi.fn(async () => {});
+      const verify = vi.fn(async (slot: { path: string }, sha: string) => {
+        expect(await git(slot.path, 'rev-parse', 'HEAD')).toBe(sha);
+        expect(await git(slot.path, 'status', '--porcelain')).toBe('');
+        expect(await git(slot.path, 'show', 'HEAD:tracked.txt')).toBe('new content');
+        expect(await git(slot.path, 'show', 'HEAD:new.txt')).toBe('added');
+        if (status === 'fail') throw new Error('test failed: Bearer should-not-leak');
+      });
+      const worker = await f.runner(
+        'alice',
+        fakeDriver('codex', async ({ cwd, prompt }) => {
+          expect(prepare).toHaveBeenCalledOnce();
+          expect(prompt).toContain('Do not stage, commit, or push');
+          await writeFile(join(cwd, 'tracked.txt'), 'new content\n');
+          await writeFile(join(cwd, 'new.txt'), 'added\n');
+          return {
+            kind: 'completed',
+            sessionId: null,
+            outcome: { outcome: 'completed', delivery: 'runner' },
+          };
+        }),
+        { workerChecks: { prepare, verify } },
+      );
+      await worker.step();
+      await worker.settle();
+      expect(verify, JSON.stringify(worker.events)).toHaveBeenCalledOnce();
+      const record = f.h.store.getSharedRun(tenant, f.h.runId)!.coordination!.outcomes.at(-1)!;
+      expect(record.outcome).toBe(status === 'pass' ? 'completed' : 'failed');
+      if (status === 'pass') {
+        expect(record.checks).toMatchObject([{ name: 'test', status: 'pass' }]);
+        expect(record.sourceDigest).toBeTruthy();
+      } else {
+        expect(record.note).toContain('verification');
+        expect(JSON.stringify(record)).not.toContain('should-not-leak');
+        expect(record.sourceDigest).toBeUndefined();
+      }
+    } finally {
+      await f.close();
+    }
+  },
+  30_000,
+);
+
+it('keeps actionable worker failure categories without publishing provider text', async () => {
+  const f = await fixture();
+  try {
+    const worker = await f.runner(
+      'alice',
+      fakeDriver('codex', async () => ({
+        kind: 'completed',
+        sessionId: null,
+        outcome: {
+          outcome: 'failed',
+          note: 'index.lock permission denied; missing plugin dependencies; Bearer private-token',
+        },
+      })),
+    );
+    await worker.step();
+    await worker.settle();
+    const record = f.h.store.getSharedRun(tenant, f.h.runId)!.coordination!.outcomes.at(-1)!;
+    expect(record.note).toContain('Git index');
+    expect(record.note).toContain('dependencies');
+    expect(record.note).not.toContain('private-token');
+    const board = f.h.services.missionControl.getBoard(tenant, f.h.runId, new Set(['scope']));
+    expect(board.tasks.find((t) => t.taskId === f.h.ids.a)?.failureReason).toBe(record.note);
+  } finally {
+    await f.close();
+  }
+});
+
 it('rescues a killed runner’s one-slot checkout before claiming work in another run', async () => {
   const f = await fixture();
   const postboxHome = join(f.h.root, 'alice');

@@ -50,6 +50,8 @@ import {
 import { QuotaRamGuard, type QuotaRamGuardOptions } from './quota-ram-guard';
 import { SessionPolicy, verifyCharterPin, type SessionPolicyOptions } from './session-policy';
 import { WorktreeSlotPool, validateWorktreeRemote, type WorktreeSlot } from './worktree-slots';
+import { WorkerCheckError, type WorkerChecks } from './worker-checks';
+import { workerFailure } from '../domain/worker-failure';
 
 const digest = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 const MAX_BYTES = 1024 * 1024;
@@ -437,6 +439,7 @@ interface Job {
   outputDigest?: string;
   pulse?: SlotProgressPulse;
   guardRetry?: { code: GitGuardError['code']; slot?: WorktreeSlot };
+  restored?: boolean;
   admissionDeferred?: boolean;
   commitSha?: string;
   reviewedSha?: string;
@@ -477,6 +480,8 @@ export interface TurnkeyProviderDriver extends ProviderDriver {
 
 export interface TurnkeyRunnerOptions {
   driver: TurnkeyProviderDriver;
+  workerChecks?: WorkerChecks;
+  rescueSha?: string;
   fallbackDrivers?: Readonly<Partial<Record<ProviderDriverId, TurnkeyProviderDriver>>>;
   roleModels?: Readonly<
     Partial<
@@ -1694,6 +1699,23 @@ export class SharedRunner {
         provider: driver.id,
         cwd: slot.path,
       });
+      if (assignment.kind === 'work' && !correction?.slot) {
+        if (options.rescueSha && !previousReviewedSha) {
+          try {
+            job.restored = await pool.restoreRescue(slot, options.rescueSha);
+          } catch {
+            throw new WorkerCheckError('rescue restore failed');
+          }
+        }
+        if (options.workerChecks) {
+          try {
+            await options.workerChecks.prepare(slot);
+          } catch {
+            throw new WorkerCheckError('dependencies preparation failed');
+          }
+        }
+        if (!(await this.canStart(job))) return;
+      }
       const providerSlot = slot;
       const result = await driver.executeTurn({
         cwd: slot.path,
@@ -1778,7 +1800,7 @@ export class SharedRunner {
           slot = undefined;
           outcome = {
             outcome: 'failed',
-            note: 'Provider reported incomplete work',
+            note: workerFailure(result.outcome.note),
             evidenceDigest: digest(canonicalCrewPayload(result.outcome)),
             ...(result.outcome.blocker ? { blocker: result.outcome.blocker } : {}),
           };
@@ -1845,6 +1867,18 @@ export class SharedRunner {
         await this.reportResult(job, outcome, assignment.kind === 'work');
       if (reviewId && job.done) sessions.finishReview(reviewId, target);
     } catch (error) {
+      if (slot && error instanceof WorkerCheckError && this.executionOpen(job)) {
+        await pool.release(slot, { interrupted: true });
+        slot = undefined;
+        if (!(await this.canStart(job))) return;
+        const note = workerFailure(error.message);
+        await this.reportResult(
+          job,
+          { outcome: 'failed', note, evidenceDigest: digest(note) },
+          true,
+        );
+        return;
+      }
       if (
         !slot &&
         error instanceof GitGuardError &&
@@ -1893,7 +1927,18 @@ export class SharedRunner {
     const assignment = job.assignment;
     const instructions =
       assignment.kind === 'work'
-        ? 'Commit changes on the assigned branch and leave the worktree clean. Do not push. Return ONLY a single JSON object (no surrounding prose, no extra keys) matching {"outcome":"completed","checks":[{"name":"<required-check>","status":"pass"}]} or {"outcome":"failed","note":"..."}.'
+        ? [
+            'Edit only task files. Do not stage, commit, or push. The runner commits your edits.',
+            ...(job.restored
+              ? [
+                  'The previous attempt was restored as uncommitted edits. Inspect, reuse and finish them.',
+                ]
+              : []),
+            this.options.turnkey?.workerChecks
+              ? 'Dependencies are preinstalled. The runner performs typecheck, lint and isolated tests after your turn. Do not install dependencies or run network/listener tests. Run focused sandbox-compatible tests only. On implementation success return ONLY {"outcome":"completed","delivery":"runner"}.'
+              : 'Run required checks. On success return ONLY {"outcome":"completed","delivery":"runner","checks":[{"name":"<required-check>","status":"pass"}]}.',
+            'On failure return ONLY {"outcome":"failed","note":"..."}.',
+          ].join(' ')
         : assignment.kind === 'review'
           ? `Review ${slot.baseSha}...${slot.reviewedSha} without changing files or Git state. Return ONLY a single JSON object (no surrounding prose, no extra keys) matching {"decision":"SHIP"|"NEEDS_WORK"|"MAJOR_RETHINK","feedback":"...","findings":[]}. Each finding (if any) must include: id, severity ("P1"|"P2"|"P3"), filePath (string or null), line (integer >= 1 or null), inDiff (boolean), title, detail.`
           : assignment.kind === 'qa'
@@ -1944,7 +1989,12 @@ export class SharedRunner {
     options: TurnkeyRunnerOptions,
   ) {
     const { assignment, workspace } = job;
-    const checks = (assignment.requiredChecks ?? []).map((name) => {
+    const required = assignment.requiredChecks ?? [];
+    const managed = options.workerChecks;
+    if (managed && (required.length !== 1 || required[0] !== 'test'))
+      throw new WorkerCheckError('verification check set unsupported');
+    const checks = required.map((name) => {
+      if (managed) return { name, status: 'pass' as const };
       ensure(
         Array.isArray(result.checks) &&
           result.checks.some((entry: unknown) => {
@@ -1955,9 +2005,40 @@ export class SharedRunner {
       );
       return { name, status: 'pass' as const };
     });
+    let verifiedSha: string | undefined;
+    if (managed || result.delivery === 'runner') {
+      await this.pool!.verifySlot(slot);
+      try {
+        const paths = [
+          ...(
+            await git(slot.path, ['diff', '--no-ext-diff', '--name-only', '-z', slot.baseSha, '--'])
+          ).split('\0'),
+          ...(await git(slot.path, ['ls-files', '--others', '--exclude-standard', '-z'])).split(
+            '\0',
+          ),
+        ].filter(Boolean);
+        await collectSourceManifest(slot.path, workspace.repositoryId, slot.baseSha, paths);
+        if (!(await this.canStart(job))) throw new Error('assignment fenced');
+        verifiedSha = await this.pool!.commitEdits(slot);
+      } catch {
+        throw new WorkerCheckError('runner commit failed');
+      }
+      if (managed) {
+        job.outputDigest = digest(verifiedSha);
+        try {
+          await managed.verify(slot, verifiedSha, assignment.context, job.controller.signal);
+        } catch (error) {
+          throw error instanceof WorkerCheckError
+            ? error
+            : new WorkerCheckError('verification failed');
+        }
+      }
+    }
     let outcome: Record<string, unknown> | undefined;
     await this.pool!.completeWork(slot, async ({ reviewedSha, baseSha }) => {
       ensure(reviewedSha && slot.branch, 'worker Git result is missing');
+      if (verifiedSha && reviewedSha !== verifiedSha)
+        throw new WorkerCheckError('verification revision changed');
       const paths = (
         await git(slot.path, ['diff', '--no-ext-diff', '--name-only', '-z', baseSha, '--'])
       )

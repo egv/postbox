@@ -62,6 +62,7 @@ import { deriveRunTitle } from './crew';
 import type { PresenceService } from './presence';
 import { assertLegacyAccess, isSharedTenant } from './shared-access';
 import type { SharedService } from './shared';
+import { workerFailure } from '../domain/worker-failure';
 
 type Card = CrewBoardResponse['tasks'][number];
 type RunState = CrewBoardResponse['state'];
@@ -1011,6 +1012,18 @@ export class MissionControlService {
                   : (activity.get(task.id)?.pulse ?? null),
               }
             : null,
+        ...(shared && task.state === 'failed'
+          ? {
+              failureReason: workerFailure(
+                shared.coordination?.outcomes.find(
+                  (entry) =>
+                    entry.taskId === task.id &&
+                    entry.attempt === task.attempt &&
+                    entry.outcome === 'failed',
+                )?.note,
+              ),
+            }
+          : {}),
         findingsSummary: findings(reviews),
         decisionsCount: decisionsByTask.get(task.id) ?? 0,
         reviewedSha: gitSha(git?.reviewedSha),

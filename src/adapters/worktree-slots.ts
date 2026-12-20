@@ -1064,6 +1064,40 @@ export class WorktreeSlotPool {
     this.slots.delete(slot.leaseId);
   }
 
+  /** Only a manually pinned rescue for the exact previous attempt on the unchanged base. */
+  restoreRescue(input: WorktreeSlot, pin: string): Promise<boolean> {
+    return this.serial(async () => {
+      const { slot, previousReviewedSha } = await this.held(input, 'worker');
+      if (!slot.attempt || previousReviewedSha || !validSha(pin)) return false;
+      const ref = `refs/postbox/rescue/${slot.runId}/${taskRefSegment(slot.taskId)}/${slot.attempt - 1}`;
+      if ((await optionalGitRef(slot.repositoryPath, ref)) !== pin) return false;
+      if ((await resolveGitCommit(slot.path, `${pin}^`)) !== slot.baseSha)
+        throw new Error('Rescue base mismatch');
+      await runGit(slot.path, ['restore', '--source', pin, '--worktree', '--', '.']);
+      return true;
+    });
+  }
+
+  /** The provider has settled. Never commit a switched branch or silently include a provider commit. */
+  commitEdits(input: WorktreeSlot): Promise<string> {
+    return this.serial(async () => {
+      const { slot } = await this.held(input, 'worker');
+      const branch = (await runGit(slot.path, ['symbolic-ref', 'HEAD'])).stdout.trim();
+      if (
+        branch !== `refs/heads/${slot.branch}` ||
+        (await resolveGitCommit(slot.path, 'HEAD')) !== slot.baseSha
+      )
+        throw new Error('Worker changed the assigned branch or base');
+      await runGit(slot.path, ['add', '--all', '--', '.']);
+      await runGit(slot.path, [
+        'commit',
+        '-m',
+        `Postbox task ${slot.taskId} attempt ${slot.attempt}`,
+      ]);
+      return resolveGitCommit(slot.path, 'HEAD');
+    });
+  }
+
   completeWork(
     input: WorktreeSlot,
     observe?: (record: Readonly<TaskAttemptGitRecord>) => Promise<void>,

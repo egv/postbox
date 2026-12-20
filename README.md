@@ -70,6 +70,22 @@ npm run build:client
 node scripts/build-client-binary.mjs --compile --target bun-linux-x64
 ```
 
+### Runner-owned work and isolated Postbox checks
+
+Turnkey workers can return `delivery: "runner"` with a completed result and the required checks. Postbox validates the slot, branch, base and source files, commits the edits, then uses the existing artifact, review and publication pipeline. Codex does not need write access to the shared Git directory. To recover failed work, an operator can set `POSTBOX_RESCUE_SHA` to a full inspected commit ID. Only a matching local rescue ref for the same run, task and immediately preceding attempt on the unchanged base is restored as edits; reviewed rework takes precedence. Remove the pin after recovery.
+
+For **egv/postbox** runners, opt in to the repository's isolated `test` check from a trusted installation, not a worker slot:
+
+```sh
+npm ci && npm ci --prefix bb-plugin-postbox
+podman build -t localhost/postbox-checks:node22 -f scripts/postbox-checks.Containerfile .
+export POSTBOX_CHECK_IMAGE=$(podman image inspect --format '{{.Id}}' localhost/postbox-checks:node22)
+export POSTBOX_CHECK_DEPS_ROOT="$PWD"
+postbox up
+```
+
+The runner copies matching preinstalled root and plugin dependencies into fresh worker slots. A disposable offline container verifies the exact committed tree, runs typecheck, lint, shared claims integration tests and changed or task-named Vitest files. This is a task-level gate, not the full integration/CI suite. Rebuild the image and installation when manifests change. Missing dependencies, unsupported check sets or a failed verifier block publication. Mission Control displays bounded failure categories for authenticated viewers, not raw provider output.
+
 ## Capabilities
 
 | Area                       | HTTP                                                      | MCP                                                          |
