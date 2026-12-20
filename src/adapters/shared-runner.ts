@@ -41,6 +41,7 @@ import {
   type GitAuthentication,
   type GitIntegrationResult,
 } from './git-guards';
+import { InvalidProviderOutcome } from './providers/runtime';
 import type { ProviderDriver, ProviderTurnRequest, ProviderTurnResult } from './providers/types';
 import {
   OvernightLifecycleController,
@@ -1880,15 +1881,7 @@ export class SharedRunner {
             const proposal = checked<{ tasks: SharedPlanTask[] }>('PlannerProposal', outcome);
             sharedInitialPlan(proposal.tasks);
           } catch {
-            // Avoid logging provider-supplied task keys, even after the correction fails.
-            if (job.planCorrectionUsed) throw new Error('Invalid initial plan after correction');
-            job.planCorrectionUsed = true;
-            job.guardRetry = { code: 'INVALID_INITIAL_PLAN' };
-            this.event('provider_result_rejected', {
-              assignmentId: assignment.assignmentId,
-              code: job.guardRetry.code,
-            });
-            return;
+            return this.correctInitialPlan(job);
           }
         }
       }
@@ -1897,6 +1890,15 @@ export class SharedRunner {
         await this.reportResult(job, outcome, assignment.kind === 'work');
       if (reviewId && job.done) sessions.finishReview(reviewId, target);
     } catch (error) {
+      if (
+        slot &&
+        assignment.kind === 'planning' &&
+        !job.change &&
+        error instanceof InvalidProviderOutcome &&
+        this.executionOpen(job)
+      ) {
+        return this.correctInitialPlan(job);
+      }
       if (
         slot &&
         assignment.kind === 'work' &&
@@ -1944,6 +1946,17 @@ export class SharedRunner {
       if (reviewId) sessions.releaseReview(reviewId);
       if (slot) await this.releaseInterruptedSlot(job, slot);
     }
+  }
+  private correctInitialPlan(job: Job) {
+    // One shared budget for malformed output, contract errors and invalid graphs.
+    // Never log provider text or retry a coordinator write.
+    if (job.planCorrectionUsed) throw new Error('Invalid initial plan after correction');
+    job.planCorrectionUsed = true;
+    job.guardRetry = { code: 'INVALID_INITIAL_PLAN' };
+    this.event('provider_result_rejected', {
+      assignmentId: job.assignment.assignmentId,
+      code: job.guardRetry.code,
+    });
   }
   private async releaseInterruptedSlot(job: Job, slot: WorktreeSlot) {
     try {
