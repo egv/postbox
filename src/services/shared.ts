@@ -760,6 +760,7 @@ export class SharedService {
         maxConcurrent,
         acceptedDesignReceiptId,
         qaStage,
+        reviewIndependence,
         baseBranch,
         strictIssueSections,
       } = record;
@@ -775,6 +776,7 @@ export class SharedService {
         maxConcurrent,
         acceptedDesignReceiptId,
         ...(qaStage === undefined ? {} : { qaStage }),
+        ...(reviewIndependence === undefined ? {} : { reviewIndependence }),
         ...(baseBranch === undefined ? {} : { baseBranch }),
         ...(strictIssueSections === undefined ? {} : { strictIssueSections }),
       };
@@ -1370,6 +1372,9 @@ export class SharedService {
             ...projection.intents.filter((i) => i.kind === 'dashboard' || i.kind === 'question'),
           ];
           context.metadata.planningState = 'planned';
+          context.assignment.noProgressDeadlineAt = new Date(
+            Date.parse(now) + (this.config.leasePolicy?.noProgressMs ?? 900_000),
+          ).toISOString();
           context.metadata.stage = 'in_dev';
           context.metadata.projectionState = 'pending';
           this.store.updateCrewRun({ ...context.run, state: 'executing', updatedAt: now });
@@ -2649,7 +2654,8 @@ export class SharedService {
             binding.attempt !== task.attempt ||
             binding.sourceDigest !== outcome.sourceDigest ||
             binding.checksDigest !== outcome.checksDigest ||
-            binding.reviewerUserId === producer.userId ||
+            (this.requiresDistinctReviewUser(scope) &&
+              binding.reviewerUserId === producer.userId) ||
             binding.reviewerMemberId === producer.memberId
           )
             return false;
@@ -2767,9 +2773,13 @@ export class SharedService {
         : {}),
     };
   }
+  private requiresDistinctReviewUser(scope: SharedScopeRecord): boolean {
+    return (scope.reviewIndependence ?? 'distinct_user') === 'distinct_user';
+  }
   private eligible(
     credential: SharedCredential,
     session: SharedSessionRecord,
+    scope: SharedScopeRecord,
     metadata: Coordination.SharedRunRecord,
     invitation: Coordination.SharedInvitationRecord,
   ): boolean {
@@ -2794,7 +2804,7 @@ export class SharedService {
         metadata.qaState === 'in_qa' &&
         invitation.attempt === metadata.qaAttempt &&
         invitation.reviewedIntegrationSha === metadata.reviewedIntegrationSha &&
-        this.independentQa(metadata, credential.userId) &&
+        this.independentQa(scope, metadata, credential.userId) &&
         subset(this.qaCapabilitiesOf(metadata), session.capabilities)
       );
     const task = invitation.taskId && this.store.getTask(this.tenantId, invitation.taskId);
@@ -2823,7 +2833,7 @@ export class SharedService {
       if (
         !outcome?.sourceDigest ||
         !producer ||
-        producer.userId === credential.userId ||
+        (this.requiresDistinctReviewUser(scope) && producer.userId === credential.userId) ||
         outcome.sourceDigest !== invitation.sourceDigest ||
         outcome.checksDigest !== invitation.checksDigest
       )
@@ -2831,7 +2841,12 @@ export class SharedService {
     }
     return true;
   }
-  private independentQa(metadata: Coordination.SharedRunRecord, userId: string): boolean {
+  private independentQa(
+    scope: SharedScopeRecord,
+    metadata: Coordination.SharedRunRecord,
+    userId: string,
+  ): boolean {
+    if (!this.requiresDistinctReviewUser(scope)) return true;
     const { outcomes = [], assignments = [] } = metadata.coordination ?? {};
     const tasks = this.store.listTasks(metadata.runId);
     const current = new Set(tasks.map((task) => this.outcomeFor(metadata, task)?.assignmentId));
@@ -3105,7 +3120,7 @@ export class SharedService {
     );
     if (!invitation || invitation.kind !== input.kind || invitation.state === 'retired')
       throw new PostboxError('STALE_ASSIGNMENT', 'invitation is not current');
-    reject(this.eligible(credential, session, context.metadata, invitation));
+    reject(this.eligible(credential, session, context.scope, context.metadata, invitation));
     if (input.kind === 'planning') {
       if (
         invitation.planningAttempt !== input.expectedPlanningAttempt ||
@@ -3358,7 +3373,7 @@ export class SharedService {
           (context.metadata.qaState !== 'in_qa' ||
             assignment.attempt !== context.metadata.qaAttempt ||
             assignment.reviewedIntegrationSha !== context.metadata.reviewedIntegrationSha ||
-            !this.independentQa(context.metadata, credential.userId)))
+            !this.independentQa(context.scope, context.metadata, credential.userId)))
       )
         throw new PostboxError('STALE_ASSIGNMENT', 'QA attempt or integration SHA changed');
     } else {
@@ -3416,8 +3431,18 @@ export class SharedService {
         )
           throw new PostboxError('CONFLICT', 'new progress metadata requires a new checkpoint');
         const now = this.clock.now().getTime();
+        const noProgressWindow = this.config.leasePolicy?.noProgressMs ?? 900_000;
+        const idlePlannedStandby =
+          assignment.kind === 'planning' &&
+          context.metadata.planningState === 'planned' &&
+          input.processState === 'waiting' &&
+          !this.changes(context.metadata.runId).some(
+            (change) =>
+              change.view.state === 'approved' ||
+              (change.view.state === 'pending' &&
+                change.blocker.classification === 'in_scope_prerequisite'),
+          );
         if (progressAdvanced) {
-          const window = this.config.leasePolicy?.noProgressMs ?? 900_000;
           const previousAt = Date.parse(previous?.lastProgressAt ?? assignment.createdAt);
           assignment.progress = {
             ...previous,
@@ -3427,7 +3452,9 @@ export class SharedService {
               Math.min(now, Math.max(previousAt, reportedAt ?? now)),
             ).toISOString(),
           };
-          assignment.noProgressDeadlineAt = new Date(now + window).toISOString();
+          assignment.noProgressDeadlineAt = new Date(now + noProgressWindow).toISOString();
+        } else if (idlePlannedStandby) {
+          assignment.noProgressDeadlineAt = new Date(now + noProgressWindow).toISOString();
         }
         assignment.progressSequence = input.progressSequence;
         assignment.progressDigest = input.progressDigest ?? null;
@@ -3475,7 +3502,7 @@ export class SharedService {
           input.generation,
         );
         reject(hasRole(session, role));
-        this.scope(credential, input.scopeId);
+        const scope = this.scope(credential, input.scopeId);
         const selected = new Map<string, string[]>();
         const add = (actorId: string, messageId: string) => {
           const ids = selected.get(actorId) ?? [];
@@ -3491,7 +3518,7 @@ export class SharedService {
             if (
               invitation.state === 'retired' ||
               this.role(invitation.kind) !== role ||
-              !this.eligible(credential, session, metadata, invitation)
+              !this.eligible(credential, session, scope, metadata, invitation)
             )
               continue;
             if (invitation.state === 'claimed' && invitation.sessionId !== session.sessionId)
@@ -3568,6 +3595,7 @@ export class SharedService {
           input.generation,
         );
         reject(hasRole(session, role));
+        const scope = this.scope(credential, input.scopeId);
         const runs = this.store
           .listSharedRuns(this.tenantId)
           .filter((run) => run.scopeId === input.scopeId);
@@ -3595,7 +3623,7 @@ export class SharedService {
             invitation &&
             this.role(invitation.kind) === role &&
             invitation.state !== 'retired' &&
-            this.eligible(credential, session, metadata, invitation)
+            this.eligible(credential, session, scope, metadata, invitation)
           ) {
             if (invitation.state === 'claimed') {
               const assignment = metadata.coordination.assignments.find(
@@ -4542,7 +4570,8 @@ export class SharedService {
       (a) => a.assignmentId === outcome.assignmentId,
     )!;
     reject(
-      producer.userId !== credential.userId && producer.memberId !== context.assignment.memberId,
+      (!this.requiresDistinctReviewUser(context.scope) || producer.userId !== credential.userId) &&
+        producer.memberId !== context.assignment.memberId,
       'independent reviewer required',
     );
     return this.replay(credential, 'review', { ...input, scopeId: context.scope.scopeId }, () => {
@@ -5379,8 +5408,12 @@ export class SharedService {
             context.scope.allowedPoolIds.includes(grant.poolId) &&
             hasRole(grant, this.role(assignment.kind)) &&
             subset(capabilities, grant.capabilities) &&
-            (assignment.kind !== 'review' || (producer && grant.ownerUserId !== producer.userId)) &&
-            (assignment.kind !== 'qa' || this.independentQa(context.metadata, grant.ownerUserId)) &&
+            (assignment.kind !== 'review' ||
+              (producer &&
+                (!this.requiresDistinctReviewUser(context.scope) ||
+                  grant.ownerUserId !== producer.userId))) &&
+            (assignment.kind !== 'qa' ||
+              this.independentQa(context.scope, context.metadata, grant.ownerUserId)) &&
             (assignment.kind !== 'planning' ||
               context.scope.plannerPoolIds.includes(grant.poolId)) &&
             (input.proofKind !== 'isolated_workspace' ||

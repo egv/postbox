@@ -1,8 +1,37 @@
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { isReview, readTokenUsage, record, sessionId, StreamingDriver } from './runtime';
 import type { NativeStepUpdate, StreamEvent } from './runtime';
 import type { ProviderDriverOptions } from './types';
 
 const endedAgentStates = new Set(['interrupted', 'completed', 'errored', 'shutdown', 'not_found']);
+
+function worktreeGitCommonDir(cwd: string): string | null {
+  try {
+    const dotGit = join(cwd, '.git');
+    const stat = lstatSync(dotGit);
+    if (!stat.isFile()) return null;
+    const match = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, 'utf8'));
+    if (!match?.[1]) return null;
+    const gitDir = realpathSync(resolve(cwd, match[1].trim()));
+    if (!lstatSync(gitDir).isDirectory()) return null;
+    const commonPointer = join(gitDir, 'commondir');
+    try {
+      if (lstatSync(commonPointer).isFile()) {
+        const commonRel = readFileSync(commonPointer, 'utf8').trim();
+        if (commonRel) {
+          const commonDir = realpathSync(resolve(gitDir, commonRel));
+          if (lstatSync(commonDir).isDirectory()) return commonDir;
+        }
+      }
+    } catch {
+      // Fall back to the worktree's gitdir when no commondir file exists.
+    }
+    return gitDir;
+  } catch {
+    return null;
+  }
+}
 
 function readCodexTurn() {
   // An item can finish after launching a child that is still running. Correlate
@@ -85,14 +114,17 @@ export class CodexDriver extends StreamingDriver {
       {
         id: 'codex',
         command: 'codex',
-        args: (turn, resume, cwd) =>
-          resume
+        args: (turn, resume, cwd) => {
+          const gitCommonDir = isReview(turn) ? null : worktreeGitCommonDir(cwd);
+          const writableGitDir = gitCommonDir ? ['--add-dir', gitCommonDir] : [];
+          return resume
             ? [
                 'exec',
                 '--cd',
                 cwd,
                 '--sandbox',
                 'workspace-write',
+                ...writableGitDir,
                 'resume',
                 '--json',
                 '--',
@@ -104,9 +136,11 @@ export class CodexDriver extends StreamingDriver {
                 '--json',
                 '--sandbox',
                 isReview(turn) ? 'read-only' : 'workspace-write',
+                ...writableGitDir,
                 ...(turn.role === 'worker' ? [] : ['--ephemeral']),
                 '-',
-              ],
+              ];
+        },
         read: readCodexTurn,
       },
       options,
