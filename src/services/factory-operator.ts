@@ -2111,7 +2111,10 @@ export class FactoryOperatorService {
       const task = this.store.getTask(this.tenantId, input.taskId);
       if (!task || task.crewRunId !== run.id)
         throw new PostboxError('NOT_FOUND', `unknown task: ${input.taskId}`);
-      if (!['paused', 'executing'].includes(run.state) || task.state !== 'needs_human')
+      if (
+        !['paused', 'executing'].includes(run.state) ||
+        !['needs_human', 'failed'].includes(task.state)
+      )
         throw new PostboxError('CONFLICT', 'task cannot be retried in its current state');
       // Same holds as CrewService.retryTask: an open clarification or a pending structured
       // request must be resolved first, since its answer may change the work.

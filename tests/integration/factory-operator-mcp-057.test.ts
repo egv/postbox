@@ -1210,6 +1210,24 @@ describe('User Story 3: runs, task retry, credential pool, audit tail, --print-c
     );
   });
 
+  it('retries failed work once and replaces the previous worker invitation', async () => {
+    const task = gh.store.listTasks(runId).find((item) => item.state === 'ready')!;
+    gh.store.updateTask({ ...task, state: 'failed', updatedAt: gh.clock.now().toISOString() });
+    const args = { runId, taskId: task.id, guidance: 'Retry after the runner fix' };
+    expect(await mutate(operator, 'factory_task_retry', args)).toMatchObject({
+      ...args,
+      state: 'ready',
+      attempt: task.attempt + 1,
+    });
+    expect((await call(operator, 'factory_task_retry', args)).body.code).toBe('CONFLICT');
+    const offers = (await workerInbox(linuxSession, tokens.contributor)).filter(
+      (delivery) => delivery.kind === 'work_available' && delivery.taskId === task.id,
+    );
+    expect(offers).toHaveLength(1);
+    expect(offers[0]).toMatchObject({ attempt: task.attempt + 1 });
+    expect(offers[0]!.summary).toContain(args.guidance);
+  });
+
   it('pauses, resumes and cancels the run', async () => {
     // Whatever the worker is offered before the pause must be offered again, unchanged,
     // after the resume (the attempt depends on which scenarios ran before this one).

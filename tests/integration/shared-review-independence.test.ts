@@ -19,9 +19,9 @@ describe.each(['memory', 'sqlite'] as const)('%s scope reviewIndependence policy
 
     const work = (await h.claim('a', (await h.inbox('a', 'worker'))[0]!))
       .body as unknown as Assignment;
-    expect((await h.request('outcome', await h.outcomeInput(work), tokens.contributor)).status).toBe(
-      200,
-    );
+    expect(
+      (await h.request('outcome', await h.outcomeInput(work), tokens.contributor)).status,
+    ).toBe(200);
 
     // Default policy (distinct_user): the same user cannot see or claim review_available.
     expect(await h.inbox('a', 'reviewer')).toEqual([]);
@@ -69,9 +69,9 @@ describe.each(['memory', 'sqlite'] as const)('%s scope reviewIndependence policy
 
     const work = (await h.claim('a', (await h.inbox('a', 'worker'))[0]!))
       .body as unknown as Assignment;
-    expect((await h.request('outcome', await h.outcomeInput(work), tokens.contributor)).status).toBe(
-      200,
-    );
+    expect(
+      (await h.request('outcome', await h.outcomeInput(work), tokens.contributor)).status,
+    ).toBe(200);
 
     const review = (await h.claim('a', (await h.inbox('a', 'reviewer'))[0]!, 'review'))
       .body as unknown as Assignment;
