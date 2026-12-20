@@ -28,8 +28,8 @@ import type {
   SharedBlocker,
   SharedCheck,
   SharedDesignAuthorization,
-  SharedPlanTask,
   SharedRole,
+  SharedPlanTask,
 } from '../domain/shared';
 import type { ProviderDriverId, SlotProgressPulse, WaitReason } from '../domain/wave1-types';
 import { isDeterministicQuotaFailure, type RoleModelCandidate } from '../domain/model-failover';
@@ -1874,6 +1874,23 @@ export class SharedRunner {
       } else {
         await pool.release(slot);
         slot = undefined;
+        if (!job.change) {
+          // Preflight only fresh plans. Never retry a rejected or ambiguous coordinator write.
+          try {
+            const proposal = checked<{ tasks: SharedPlanTask[] }>('PlannerProposal', outcome);
+            sharedInitialPlan(proposal.tasks);
+          } catch {
+            // Avoid logging provider-supplied task keys, even after the correction fails.
+            if (job.planCorrectionUsed) throw new Error('Invalid initial plan after correction');
+            job.planCorrectionUsed = true;
+            job.guardRetry = { code: 'INVALID_INITIAL_PLAN' };
+            this.event('provider_result_rejected', {
+              assignmentId: assignment.assignmentId,
+              code: job.guardRetry.code,
+            });
+            return;
+          }
+        }
       }
       job.live = false;
       if (this.executionOpen(job))
@@ -2393,30 +2410,7 @@ export class SharedRunner {
       job.invitation.correlationId,
     );
     if (assignment.kind === 'planning') {
-      let proposal: { tasks: SharedPlanTask[] };
-      try {
-        proposal = checked('PlannerProposal', value);
-        if (!job.change && this.options.turnkey) sharedInitialPlan(proposal.tasks);
-      } catch (error) {
-        // Retry only before dispatch. Never replay a rejected or ambiguous coordinator write.
-        if (
-          !job.change &&
-          this.options.turnkey &&
-          !job.planCorrectionUsed &&
-          this.executionOpen(job)
-        ) {
-          job.planCorrectionUsed = true;
-          job.guardRetry = { code: 'INVALID_INITIAL_PLAN' };
-          this.event('provider_result_rejected', {
-            assignmentId: assignment.assignmentId,
-            code: job.guardRetry.code,
-          });
-          return;
-        }
-        // Graph errors can contain arbitrary provider-supplied task keys.
-        if (job.planCorrectionUsed) throw new Error('Invalid initial plan after correction');
-        throw error;
-      }
+      const proposal = checked<{ tasks: unknown[] }>('PlannerProposal', value);
       const authority = assignment.designAuthorization!;
       const status = await this.call('status', {
         contractVersion: '1.0',
@@ -2426,7 +2420,7 @@ export class SharedRunner {
         generation: assignment.generation,
       });
       ensure(Number.isInteger(status.revision), 'invalid status revision');
-      const proposed = proposal.tasks;
+      const proposed = proposal.tasks as Array<{ key: string; dependsOn: string[] }>;
       const terminal = proposed
         .filter((task) => !proposed.some((other) => other.dependsOn.includes(task.key)))
         .map((task) => task.key);

@@ -1153,20 +1153,22 @@ export class SharedService {
       throw new PostboxError('DESIGN_NOT_ACCEPTED', 'current pinned design authorization required');
     return { ...context, credential };
   }
+  private validateSharedPlan(tasks: Coordination.SharedPlanTask[]) {
+    try {
+      return sharedInitialPlan(tasks);
+    } catch (error) {
+      if (error instanceof PostboxError && error.code === 'INVALID_PLAN')
+        throw new PostboxError('BAD_REQUEST', 'invalid shared initial task graph');
+      throw error;
+    }
+  }
   private async plan(
     bearer: string | undefined,
     input: Coordination.SharedPlanInput,
     principal: SharedPrincipal,
   ) {
     const initial = this.store.transaction(() => this.planAuthority(bearer, input, principal));
-    let tasks: Coordination.SharedPlanTask[];
-    try {
-      tasks = sharedInitialPlan(input.tasks);
-    } catch (error) {
-      if (error instanceof PostboxError && error.code === 'INVALID_PLAN')
-        throw new PostboxError('BAD_REQUEST', 'invalid shared initial task graph');
-      throw error;
-    }
+    const tasks = this.validateSharedPlan(input.tasks);
     const previous = this.store.getSharedRequest(
       this.tenantId,
       initial.credential.id,
