@@ -27,6 +27,7 @@ import type {
   SharedBlocker,
   SharedCheck,
   SharedDesignAuthorization,
+  SharedPlannerProposal,
   SharedRole,
 } from '../domain/shared';
 import type { ProviderDriverId, SlotProgressPulse, WaitReason } from '../domain/wave1-types';
@@ -2266,7 +2267,7 @@ export class SharedRunner {
       job.invitation.correlationId,
     );
     if (assignment.kind === 'planning') {
-      const proposal = checked<{ tasks: unknown[] }>('PlannerProposal', value);
+      const proposal = checked<SharedPlannerProposal>('PlannerProposal', value);
       const authority = assignment.designAuthorization!;
       const status = await this.call('status', {
         contractVersion: '1.0',
@@ -2276,7 +2277,7 @@ export class SharedRunner {
         generation: assignment.generation,
       });
       ensure(Number.isInteger(status.revision), 'invalid status revision');
-      const proposed = proposal.tasks as Array<{ key: string; dependsOn: string[] }>;
+      const proposed = proposal.tasks;
       const terminal = proposed
         .filter((task) => !proposed.some((other) => other.dependsOn.includes(task.key)))
         .map((task) => task.key);
@@ -2290,6 +2291,11 @@ export class SharedRunner {
           designManifestDigest: authority.manifestDigest,
           designReviewReceiptId: authority.receiptId,
           expectedDesignRegistryRevision: authority.registryRevision,
+          ...(proposal.territory !== undefined ? { territory: proposal.territory } : {}),
+          ...(proposal.contracts !== undefined ? { contracts: proposal.contracts } : {}),
+          ...(proposal.peerRelations !== undefined
+            ? { peerRelations: proposal.peerRelations }
+            : {}),
           ...(job.change
             ? {
                 changeRequestId: job.change.requestId,
