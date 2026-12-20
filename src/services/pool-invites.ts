@@ -306,6 +306,7 @@ function dependencyAccepted(
   task: Task,
   requiredChecks: string[],
   assignmentId?: string,
+  reviewIndependence: SharedScopeRecord['reviewIndependence'] = 'distinct_user',
 ): boolean {
   if (task.state !== 'completed') return false;
   const outcome = currentOutcome(coordination, task);
@@ -347,7 +348,8 @@ function dependencyAccepted(
             binding.sourceDigest === outcome.sourceDigest &&
             binding.checksDigest === outcome.checksDigest &&
             (assignmentId === undefined || binding.assignmentId === assignmentId) &&
-            binding.reviewerUserId !== producer.userId &&
+            (reviewIndependence === 'distinct_member' ||
+              binding.reviewerUserId !== producer.userId) &&
             binding.reviewerMemberId !== producer.memberId &&
             coordination.assignments.some(
               (assignment) =>
@@ -1707,6 +1709,7 @@ export class PoolInvitesService {
         task,
         metadata.requiredChecks ?? scope.requiredChecks,
         intent.assignmentId,
+        scope.reviewIndependence,
       )
       ? outcome
       : undefined;
@@ -1826,6 +1829,7 @@ export class PoolInvitesService {
             metadata.taskLabels[task.id]!.integration,
             coordination,
             metadata.requiredChecks ?? scope.requiredChecks,
+            scope.reviewIndependence,
           )
           ? 'ready'
           : 'blocked'
@@ -2250,6 +2254,7 @@ export class PoolInvitesService {
     integration: boolean,
     coordination: SharedCoordinationState,
     requiredChecks: string[],
+    reviewIndependence?: SharedScopeRecord['reviewIndependence'],
   ): boolean {
     const { store } = this.options;
     const revisions = store.listCrewRecords(this.tenantId, task.crewRunId);
@@ -2282,7 +2287,14 @@ export class PoolInvitesService {
       const dependency = tasks.find((entry) => entry.id === id);
       return (
         dependency !== undefined &&
-        dependencyAccepted(store, coordination, dependency, requiredChecks)
+        dependencyAccepted(
+          store,
+          coordination,
+          dependency,
+          requiredChecks,
+          undefined,
+          reviewIndependence,
+        )
       );
     });
   }

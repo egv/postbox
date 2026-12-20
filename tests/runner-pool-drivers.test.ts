@@ -241,6 +241,71 @@ emit({ type: 'turn.failed', error: { message: 'Disconnected' } });`,
     ).rejects.toThrow(/codex.*failed/i);
   });
 
+  it('grants Codex write access to linked Git worktree metadata only for writable roles', async () => {
+    const repo = join(root, 'repo.git');
+    const worktreeGitDir = join(repo, 'worktrees', 'slot-1');
+    await mkdir(worktreeGitDir, { recursive: true });
+    await writeFile(join(worktreeGitDir, 'commondir'), '../..\n');
+    await writeFile(join(cwd, '.git'), 'gitdir: ' + worktreeGitDir + '\n');
+    const path = await executable(
+      'codex-wt',
+      `${emit}
+${input}
+const verdict = args.includes('read-only')
+  ? { decision: 'SHIP', feedback: 'Clean', capture }
+  : { outcome: 'completed', capture };
+emit({ type: 'thread.started', thread_id: 'wt-session' });
+emit({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(verdict) } });
+emit({ type: 'turn.completed' });`,
+    );
+    const driver = new CodexDriver({ executable: path });
+    const fresh = await driver.executeTurn({ cwd, prompt: 'Work', role: 'worker' });
+    expect(fresh).toMatchObject({
+      kind: 'completed',
+      outcome: {
+        capture: {
+          args: ['exec', '--json', '--sandbox', 'workspace-write', '--add-dir', repo, '-'],
+        },
+      },
+    });
+    const resumed = await driver.executeTurn({
+      cwd,
+      prompt: 'Rework',
+      role: 'worker',
+      resumeSessionId: 'wt-session',
+    });
+    expect(resumed).toMatchObject({
+      kind: 'completed',
+      outcome: {
+        capture: {
+          args: [
+            'exec',
+            '--cd',
+            cwd,
+            '--sandbox',
+            'workspace-write',
+            '--add-dir',
+            repo,
+            'resume',
+            '--json',
+            '--',
+            'wt-session',
+            '-',
+          ],
+        },
+      },
+    });
+    const review = await driver.executeTurn({ cwd, prompt: 'Review', role: 'reviewer' });
+    expect(review).toMatchObject({
+      kind: 'completed',
+      outcome: {
+        capture: {
+          args: ['exec', '--json', '--sandbox', 'read-only', '--ephemeral', '-'],
+        },
+      },
+    });
+  });
+
   it('rejects a worktree that was replaced with a symlink', async () => {
     const binary = await executable(
       'codex',

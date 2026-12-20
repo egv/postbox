@@ -35,6 +35,7 @@ const qaOnlyRoles = [
 ];
 const scopeOptions = {
   qaStage: values('required', 'off'),
+  reviewIndependence: values('distinct_user', 'distinct_member'),
   baseBranch: string(255),
   strictIssueSections: flag,
 };

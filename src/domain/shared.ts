@@ -262,6 +262,7 @@ export interface SharedEnvelope {
   correlationId: string;
   requestId: string;
 }
+export type SharedReviewIndependence = 'distinct_user' | 'distinct_member';
 export interface SharedScopeInput extends SharedEnvelope, SharedRepositoryIdentity {
   scopeId: string;
   expectedRevision: number;
@@ -274,6 +275,7 @@ export interface SharedScopeInput extends SharedEnvelope, SharedRepositoryIdenti
   enabled: boolean;
   acceptedDesignReceiptId: string;
   qaStage?: 'required' | 'off';
+  reviewIndependence?: SharedReviewIndependence;
   baseBranch?: string;
 }
 export interface SharedGrantInput extends SharedEnvelope {
