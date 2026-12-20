@@ -1,6 +1,7 @@
 import type { ConsultationRecord } from '../domain/consultation';
 import type { OrdinaryRecord } from '../domain/ordinary-consultation';
 import type { InputFilter, InputKind, InputRecord, InputWrite } from '../domain/crew-input';
+import type { CrossCrewPact, CrossCrewPactState } from '../domain/cross-crew';
 import type {
   SupervisorOrigin,
   SupervisionCursor,
@@ -80,6 +81,12 @@ export interface HistoryCrewRunsPage {
   total: number;
 }
 
+export interface CrossCrewPactFilter {
+  state?: CrossCrewPactState;
+  /** Match either the proposer or target run within the requested tenant and scope. */
+  runId?: string;
+}
+
 export interface Store {
   getConsultation(tenantId: string, actorId: string, id: string): ConsultationRecord | undefined;
   getOrdinary(id: string): OrdinaryRecord | undefined;
@@ -149,6 +156,14 @@ export interface Store {
   listSharedRuns(tenantId: string): SharedRunRecord[];
   getSharedRun(tenantId: string, runId: string): SharedRunRecord | undefined;
   putSharedRun(record: SharedRunRecord): void;
+  getCrossCrewPact(tenantId: string, scopeId: string, pactId: string): CrossCrewPact | undefined;
+  listCrossCrewPacts(
+    tenantId: string,
+    scopeId: string,
+    filter?: CrossCrewPactFilter,
+  ): CrossCrewPact[];
+  /** Upsert a globally identified pact; its tenant, scope, and run pair cannot change. */
+  putCrossCrewPact(record: CrossCrewPact): void;
   listSharedGrants(tenantId: string, scopeId: string): SharedGrantRecord[];
   listSharedSessions(tenantId: string, scopeId?: string): SharedSessionRecord[];
 
@@ -368,6 +383,37 @@ export interface Store {
 
   /** Release resources (e.g. close the DB handle). */
   close(): void;
+}
+
+/** Keep both adapters subject to the same ledger constraints, without applying policy. */
+export function validateCrossCrewPact(record: CrossCrewPact): void {
+  const textFields = [
+    'pactId',
+    'tenantId',
+    'scopeId',
+    'proposerRunId',
+    'targetRunId',
+    'expiresAt',
+    'createdAt',
+    'updatedAt',
+  ] as const;
+  if (
+    textFields.some((field) => typeof record[field] !== 'string') ||
+    !['hybrid', 'team_lead'].includes(record.arbiterMode) ||
+    !['partition', 'sequence', 'deduplicate', 'shared_contract', 'escalate'].includes(
+      record.kind,
+    ) ||
+    !['proposed', 'countered', 'accepted', 'rejected', 'escalated', 'superseded'].includes(
+      record.state,
+    ) ||
+    (record.round !== 1 && record.round !== 2) ||
+    record.terms === null ||
+    typeof record.terms !== 'object' ||
+    Array.isArray(record.terms) ||
+    (record.decidedBy !== undefined && typeof record.decidedBy !== 'string')
+  ) {
+    throw new PostboxError('INVALID_BODY', 'invalid cross-crew pact ledger record');
+  }
 }
 
 /** Stable representation of a JSON payload for idempotency comparison. */
