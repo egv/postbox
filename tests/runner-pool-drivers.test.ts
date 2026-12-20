@@ -152,6 +152,47 @@ const done = setInterval(() => {
     await expect(readFile(join(cwd, 'unsafe'))).rejects.toHaveProperty('code', 'ENOENT');
   });
 
+  it('constrains ephemeral Codex plans with a disposable strict schema outside the checkout', async () => {
+    const path = await executable(
+      'codex-plan',
+      `${emit}
+${input}
+const fs = require('node:fs');
+const schema = args[args.indexOf('--output-schema') + 1];
+if (!args.includes('--output-schema') || !args.includes('--ephemeral')) process.exit(2);
+fs.writeFileSync('observed-' + prompt, JSON.stringify({schema, shape:JSON.parse(fs.readFileSync(schema, 'utf8'))}));
+emit({ type: 'item.completed', item: { type: 'agent_message', text: prompt === 'bad' ? 'not a plan' : '{"tasks":[{}]}' } });
+emit({ type: 'turn.completed' });`,
+    );
+    const driver = new CodexDriver({ executable: path });
+    await expect(driver.executeTurn({ cwd, role: 'planner', prompt: 'ok' })).resolves.toMatchObject(
+      { kind: 'completed' },
+    );
+    await expect(driver.executeTurn({ cwd, role: 'planner', prompt: 'bad' })).rejects.toThrow(
+      /structured planner outcome/,
+    );
+    for (const prompt of ['ok', 'bad']) {
+      const { schema, shape } = JSON.parse(await readFile(join(cwd, 'observed-' + prompt), 'utf8'));
+      expect(schema.startsWith(cwd)).toBe(false);
+      await expect(readFile(schema)).rejects.toHaveProperty('code', 'ENOENT');
+      expect(shape).toMatchObject({ additionalProperties: false, required: ['tasks'] });
+      const task = shape.properties.tasks.items;
+      expect(task.additionalProperties).toBe(false);
+      expect(task.required.sort()).toEqual([
+        'capabilities',
+        'dependsOn',
+        'description',
+        'integration',
+        'key',
+        'reviewCapabilities',
+        'role',
+        'substantial',
+        'title',
+      ]);
+      expect(Object.keys(task.properties).sort()).toEqual(task.required);
+    }
+  });
+
   it('uses a fresh Codex review session and extracts the final JSONL verdict', async () => {
     const path = await executable(
       'codex',

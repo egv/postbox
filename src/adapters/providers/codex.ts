@@ -1,3 +1,6 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { isReview, readTokenUsage, record, sessionId, StreamingDriver } from './runtime';
 import type { NativeStepUpdate, StreamEvent } from './runtime';
 import type { ProviderDriverOptions } from './types';
@@ -79,6 +82,47 @@ function readCodexTurn() {
   };
 }
 
+// Constrain the wire shape only. The runner still checks the full proposal
+// contract and DAG before submitting it. Keep this in the standalone bundle.
+async function plannerArgs(args: string[]) {
+  const text = { type: 'string' };
+  const list = { type: 'array', items: text };
+  const flag = { type: 'boolean' };
+  const fields = {
+    key: text,
+    title: text,
+    description: text,
+    dependsOn: list,
+    substantial: flag,
+    integration: flag,
+    role: { type: 'string', enum: ['worker', 'dev'] },
+    capabilities: list,
+    reviewCapabilities: list,
+  };
+  const task = {
+    type: 'object',
+    additionalProperties: false,
+    properties: fields,
+    required: Object.keys(fields),
+  };
+  const schema = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['tasks'],
+    properties: { tasks: { type: 'array', items: task, minItems: 1, maxItems: 100 } },
+  };
+  const dir = await mkdtemp(join(tmpdir(), 'postbox-plan-'));
+  const path = join(dir, 'schema.json');
+  const cleanup = () => rm(dir, { recursive: true, force: true });
+  try {
+    await writeFile(path, JSON.stringify(schema), { flag: 'wx', mode: 0o600 });
+    return { args: [...args, '--output-schema', path, '-'], cleanup };
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
+}
+
 export class CodexDriver extends StreamingDriver {
   constructor(options: ProviderDriverOptions = {}) {
     super(
@@ -86,27 +130,27 @@ export class CodexDriver extends StreamingDriver {
         id: 'codex',
         command: 'codex',
         args: (turn, resume, cwd) => {
-          return resume
-            ? [
-                'exec',
-                '--cd',
-                cwd,
-                '--sandbox',
-                'workspace-write',
-                'resume',
-                '--json',
-                '--',
-                resume,
-                '-',
-              ]
-            : [
-                'exec',
-                '--json',
-                '--sandbox',
-                isReview(turn) ? 'read-only' : 'workspace-write',
-                ...(turn.role === 'worker' ? [] : ['--ephemeral']),
-                '-',
-              ];
+          if (resume)
+            return [
+              'exec',
+              '--cd',
+              cwd,
+              '--sandbox',
+              'workspace-write',
+              'resume',
+              '--json',
+              '--',
+              resume,
+              '-',
+            ];
+          const args = [
+            'exec',
+            '--json',
+            '--sandbox',
+            isReview(turn) ? 'read-only' : 'workspace-write',
+          ];
+          if (turn.role !== 'worker') args.push('--ephemeral');
+          return turn.role === 'planner' ? plannerArgs(args) : [...args, '-'];
         },
         read: readCodexTurn,
       },

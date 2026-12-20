@@ -400,6 +400,10 @@ export function trackProgress(
   };
 }
 
+// A successful provider exit with a malformed result is distinct from a launch,
+// quota, cancellation or transport failure. Never include the raw response.
+export class InvalidProviderOutcome extends Error {}
+
 export function validatedOutcome(
   provider: ProviderDriverId,
   role: ProviderTurnRequest['role'],
@@ -438,7 +442,8 @@ export function validatedOutcome(
           : outcome.decision === 'SHIP' ||
             outcome.decision === 'NEEDS_WORK' ||
             outcome.decision === 'MAJOR_RETHINK');
-  if (!valid) throw new Error(`${provider} did not return a structured ${role} outcome`);
+  if (!valid)
+    throw new InvalidProviderOutcome(`${provider} did not return a structured ${role} outcome`);
   return outcome;
 }
 
@@ -465,7 +470,11 @@ export interface StreamEvent {
 export interface StreamProtocol {
   id: ProviderDriverId;
   command: string;
-  args: (turn: ProviderTurnRequest, resume: string | null, cwd: string) => string[];
+  args: (
+    turn: ProviderTurnRequest,
+    resume: string | null,
+    cwd: string,
+  ) => string[] | Promise<{ args: string[]; cleanup: () => Promise<void> }>;
   read: () => (event: Record<string, unknown>) => StreamEvent | undefined;
   /**
    * Per-turn environment layered over the scrubbed base (e.g. gateway base URL and
@@ -514,12 +523,15 @@ export class StreamingDriver implements ProviderDriver {
     let session = resume;
     const diagnostics: unknown[] = [];
     let reportedSoft: QuotaWindowState | null = null;
+    let cleanup: (() => Promise<void>) | undefined;
     try {
       const envOverrides = await this.protocol.env?.(turn, resume, cwd);
+      const prepared = await this.protocol.args(turn, resume, cwd);
+      if (!Array.isArray(prepared)) cleanup = prepared.cleanup;
       const exit = await runProviderProcess(
         this.id,
         binary,
-        this.protocol.args(turn, resume, cwd),
+        Array.isArray(prepared) ? prepared : prepared.args,
         {
           cwd,
           input: turn.prompt,
@@ -570,6 +582,7 @@ export class StreamingDriver implements ProviderDriver {
       throw new Error(`${this.id} turn failed (exit ${exit.code ?? 'signal'})`);
     } finally {
       progress.close();
+      await cleanup?.();
     }
   }
 }

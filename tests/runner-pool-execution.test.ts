@@ -9,6 +9,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { expect, it, vi } from 'vitest';
 import { ClaudeCodeDriver } from '../src/adapters/providers/claude-code';
+import { validatedOutcome } from '../src/adapters/providers/runtime';
 import type { ProviderDriver } from '../src/adapters/providers/types';
 import { WorktreeSlotPool } from '../src/adapters/worktree-slots';
 import {
@@ -977,59 +978,72 @@ it.each([true, false])(
   30_000,
 );
 
-it('asks for one corrected initial graph before submitting an invalid integration plan', async () => {
-  const f = await fixture(true);
-  try {
-    seedPlanningProjection(f);
-    let turns = 0;
-    const driver = fakeDriver('codex', async ({ prompt }) => {
-      turns++;
-      expect(prompt).toContain('exactly one integration');
-      if (turns === 2) expect(prompt).toContain('INVALID_INITIAL_PLAN');
-      const task = {
-        key: 'work',
-        title: 'Work',
-        description: 'Implement',
-        dependsOn: [],
-        role: 'worker',
-        capabilities: [],
-        reviewCapabilities: [],
-        substantial: false,
-        integration: false,
-      };
-      return {
-        kind: 'completed',
-        sessionId: null,
-        outcome: {
-          tasks: [
-            task,
-            {
-              ...task,
-              key: 'verify',
-              title: 'Verify',
-              dependsOn: ['work'],
-              integration: turns === 2,
-            },
-          ],
-        },
-      };
-    });
-    const alice = await f.runner('alice', driver);
-    await alice.step();
-    await alice.settle();
-    expect(f.h.store.listTasks(f.h.runId)).toHaveLength(0);
-    await alice.step();
-    await alice.settle();
-    expect(turns, JSON.stringify(alice.events)).toBe(2);
-    expect(f.h.store.getSharedRun(tenant, f.h.runId)).toMatchObject({
-      planningState: 'planned',
-      planningAttempt: 0,
-    });
-    expect(f.h.store.listTasks(f.h.runId)).toHaveLength(2);
-  } finally {
-    await f.close();
-  }
-});
+it.each(['graph', 'format', 'both'])(
+  'bounds planner corrections before submission: %s',
+  async (failure) => {
+    const f = await fixture(true);
+    try {
+      seedPlanningProjection(f);
+      let turns = 0;
+      const driver = fakeDriver('codex', async ({ prompt }) => {
+        turns++;
+        expect(prompt).toContain('exactly one integration');
+        if (turns === 2) expect(prompt).toContain('INVALID_INITIAL_PLAN');
+        if (turns === 1 && failure !== 'graph')
+          validatedOutcome('codex', 'planner', 'no tasks here');
+        const task = {
+          key: 'work',
+          title: 'Work',
+          description: 'Implement',
+          dependsOn: [],
+          role: 'worker',
+          capabilities: [],
+          reviewCapabilities: [],
+          substantial: false,
+          integration: false,
+        };
+        return {
+          kind: 'completed',
+          sessionId: null,
+          outcome: {
+            tasks: [
+              task,
+              {
+                ...task,
+                key: 'verify',
+                title: 'Verify',
+                dependsOn: ['work'],
+                integration: turns === 2 && failure !== 'both',
+              },
+            ],
+          },
+        };
+      });
+      const alice = await f.runner('alice', driver);
+      await alice.step();
+      await alice.settle();
+      expect(f.h.store.listTasks(f.h.runId)).toHaveLength(0);
+      await alice.step();
+      await alice.settle();
+      if (failure === 'both') {
+        await alice.step();
+        await alice.settle();
+        expect(turns).toBe(2);
+        expect(f.h.store.listTasks(f.h.runId)).toHaveLength(0);
+        expect(JSON.stringify(alice.events)).not.toContain('no tasks here');
+        return;
+      }
+      expect(turns, JSON.stringify(alice.events)).toBe(2);
+      expect(f.h.store.getSharedRun(tenant, f.h.runId)).toMatchObject({
+        planningState: 'planned',
+        planningAttempt: 0,
+      });
+      expect(f.h.store.listTasks(f.h.runId)).toHaveLength(2);
+    } finally {
+      await f.close();
+    }
+  },
+);
 
 it('fences a quota-limited planner and reissues the same planning attempt after its reset', async () => {
   const f = await fixture(true);
