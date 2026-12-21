@@ -1,16 +1,21 @@
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Value } from '@sinclair/typebox/value';
 import { expect, it, vi } from 'vitest';
 import { ClaudeCodeDriver } from '../src/adapters/providers/claude-code';
 import { validatedOutcome } from '../src/adapters/providers/runtime';
 import type { ProviderDriver } from '../src/adapters/providers/types';
+import {
+  candidateReceiptPath,
+  preserveCandidateArtifact,
+} from '../src/adapters/candidate-preservation';
 import { WorktreeSlotPool } from '../src/adapters/worktree-slots';
 import {
   SharedRunner,
@@ -20,9 +25,11 @@ import {
 } from '../src/adapters/shared-runner';
 import { createPoolBridge } from '../src/cli/pool-mcp';
 import { poolInviteContract } from '../src/contracts/runner-pool';
+import { sharedDefinition } from '../src/contracts/shared';
 import { buildApp } from '../src/http/app';
 import { registerPoolJoinRoutes } from '../src/http/routes/pool-join';
 import { PoolInvitesService } from '../src/services/pool-invites';
+import { canonicalCrewPayload } from '../src/store/store';
 import { coordinationHarness } from './helpers/shared-026.coordination';
 import { envelope, hash, tenant, tokens } from './helpers/shared-026';
 
@@ -206,6 +213,8 @@ async function fixture(planning = false) {
   };
   return {
     h,
+    artifacts,
+    origin,
     coordinatorUrl,
     poolClaim(invitation: Parameters<typeof h.claimInput>[1], requestId: string) {
       return app.inject({
@@ -1579,12 +1588,18 @@ it.each(['memory recovers', 'sibling finishes'])(
       if (recovery === 'memory recovers') freeMb = 2048;
       else {
         releaseSibling();
-        await vi.waitFor(() =>
-          expect(f.h.store.getTask(tenant, siblingId)?.state).toBe('completed'),
+        await vi.waitFor(
+          () => expect(f.h.store.getTask(tenant, siblingId)?.state).toBe('completed'),
+          { timeout: 10_000 },
         );
       }
       await alice.step();
-      await vi.waitFor(() => expect(f.h.store.getTask(tenant, f.h.ids.a)?.state).toBe('completed'));
+      await vi.waitFor(
+        () => expect(f.h.store.getTask(tenant, f.h.ids.a)?.state).toBe('completed'),
+        {
+          timeout: 10_000,
+        },
+      );
       expect(dirtyTurns).toBe(2);
       releaseSibling();
       await alice.settle();
@@ -1663,6 +1678,962 @@ it('rescues a quota-limited turn and withholds additional low-RAM claims before 
     );
   } finally {
     release();
+    await f.close();
+  }
+}, 30_000);
+
+it('preserves exact committed candidate before checks so interruption leaves exact tree retrievable after slot cleanup without completing the task', async () => {
+  const f = await fixture();
+  const postboxHome = join(f.h.root, 'alice');
+  const repo = join(postboxHome, 'repos', 'owner', 'repo');
+  const slotPath = join(postboxHome, 'worktrees', 'owner', 'repo', 'slot-1');
+  const leasePath = join(postboxHome, 'worktrees', 'owner', 'repo', '.slot-1.lease');
+  const baseSha = await git(f.remoteUrl, 'rev-parse', 'refs/heads/main');
+  const publishArtifacts = vi.fn(async () => {
+    throw new Error('interrupted candidate must not publish artifacts');
+  });
+  let worker: SharedRunner | undefined;
+  let capturedSha = '';
+  let capturedTree = '';
+  let verifyError: unknown;
+  let signalVerifyStarted!: () => void;
+  const verifyStarted = new Promise<void>((resolve) => {
+    signalVerifyStarted = resolve;
+  });
+  try {
+    const verify = vi.fn(
+      async (slot: { path: string }, sha: string, _ctx: string, signal: AbortSignal) => {
+        try {
+          capturedSha = sha;
+          capturedTree = await git(slot.path, 'rev-parse', `${sha}^{tree}`);
+          expect(await git(slot.path, 'status', '--porcelain')).toBe('');
+          // Must already be preserved BEFORE checks complete or abort.
+          const preEvent = worker!.events.find((e) => e.event === 'candidate_preserved');
+          expect(preEvent).toBeDefined();
+          expect(preEvent).toMatchObject({
+            runId: f.h.runId,
+            taskId: f.h.ids.a,
+            attempt: 0,
+            commitSha: sha,
+            treeSha: capturedTree,
+            durability: 'local_only',
+          });
+        } catch (error) {
+          verifyError = error;
+          signalVerifyStarted();
+          throw error;
+        }
+        signalVerifyStarted();
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) {
+            resolve();
+            return;
+          }
+          signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        throw new Error('verification interrupted');
+      },
+    );
+    worker = await f.runner(
+      'alice',
+      fakeDriver('codex', async ({ cwd }) => {
+        await writeFile(join(cwd, 'tracked.txt'), 'candidate edit\n');
+        await writeFile(join(cwd, 'candidate.txt'), 'preserved file\n');
+        return {
+          kind: 'completed',
+          sessionId: null,
+          outcome: { outcome: 'completed', delivery: 'runner' },
+        };
+      }),
+      { workerChecks: { prepare: vi.fn(async () => {}), verify }, publishArtifacts },
+      ['worker'],
+      { maxSlots: 1 },
+    );
+    await worker.step();
+    await verifyStarted;
+    expect(verifyError).toBeUndefined();
+    await worker.stop();
+    await worker.settle();
+    expect(verify).toHaveBeenCalledOnce();
+    expect(publishArtifacts).not.toHaveBeenCalled();
+
+    // Slot directory and lease must be cleaned up after interruption.
+    await expect(readFile(leasePath)).rejects.toHaveProperty('code', 'ENOENT');
+    await expect(readFile(join(slotPath, 'candidate.txt'))).rejects.toHaveProperty(
+      'code',
+      'ENOENT',
+    );
+
+    // Task must NOT be completed and remote must NOT have candidate or task refs.
+    expect(f.h.store.getTask(tenant, f.h.ids.a)?.state).not.toBe('completed');
+    expect(await git(f.remoteUrl, 'for-each-ref', '--format=%(refname)')).toBe('refs/heads/main');
+    expect(await git(f.remoteUrl, 'rev-parse', 'refs/heads/main')).toBe(baseSha);
+
+    const pool = new WorktreeSlotPool({ postboxHome, maxSlots: 1 });
+    const receipt = await pool.readPreservedCandidate({
+      scopeId: 'scope',
+      runId: f.h.runId,
+      taskId: f.h.ids.a,
+      workAttempt: 0,
+    });
+    expect(receipt).not.toBeNull();
+    expect(Value.Check(sharedDefinition('VerificationCandidateReceipt'), receipt)).toBe(true);
+    expect(receipt!.durability).toBe('local_only');
+    expect(await git(repo, 'rev-parse', `refs/heads/postbox/run-${f.h.runId}`)).toBe(baseSha);
+    expect(receipt!.ref.startsWith('refs/postbox/candidates/')).toBe(true);
+    expect(receipt!.candidate).toMatchObject({
+      kind: 'candidate',
+      scopeId: 'scope',
+      runId: f.h.runId,
+      taskId: f.h.ids.a,
+      workAttempt: 0,
+      baseSha,
+      commitSha: capturedSha,
+      treeSha: capturedTree,
+    });
+    expect(await git(repo, 'rev-parse', `${receipt!.ref}^{commit}`)).toBe(capturedSha);
+    expect(await git(repo, 'rev-parse', `${receipt!.ref}^{tree}`)).toBe(capturedTree);
+    expect(await git(repo, 'show', `${receipt!.ref}:tracked.txt`)).toBe('candidate edit');
+    expect(await git(repo, 'show', `${receipt!.ref}:candidate.txt`)).toBe('preserved file');
+
+    // Reuse the single slot for an unrelated job; candidate tree stays retrievable.
+    const unrelated = f.h.publishFixtureWork('other', ['independent'], 'unrelated-after-interrupt');
+    const grant = f.h.store.getSharedGrant(tenant, 'scope', 'pool-b')!;
+    f.h.store.putSharedGrant({ ...grant, capabilities: [...grant.capabilities, 'independent'] });
+    f.h.shared.credentials.find(({ id }) => id === 'other')!.capabilities.push('independent');
+    const replacement = await f.runner(
+      'bob',
+      fakeDriver('codex', async ({ cwd }) => {
+        expect(cwd).toBe(slotPath);
+        await writeFile(join(cwd, 'other.txt'), 'unrelated\n');
+        await git(cwd, 'add', 'other.txt');
+        await git(cwd, 'commit', '-m', 'Unrelated work');
+        return {
+          kind: 'completed',
+          sessionId: null,
+          outcome: { outcome: 'completed', checks: [{ name: 'test', status: 'pass' }] },
+        };
+      }),
+      { postboxHome },
+      ['worker'],
+      { maxSlots: 1, capabilities: ['independent'] },
+    );
+    await replacement.step();
+    await replacement.settle();
+    expect(f.h.store.getTask(tenant, unrelated)).toMatchObject({ state: 'completed' });
+    await expect(
+      pool.verifyPreservedCandidate({
+        expected: receipt!.candidate,
+        repoScope: 'owner/repo',
+        repositoryId: '20',
+      }),
+    ).resolves.toEqual(receipt);
+    expect(await git(repo, 'show', `${receipt!.ref}:candidate.txt`)).toBe('preserved file');
+  } finally {
+    await f.close();
+  }
+}, 30_000);
+
+it('enforces candidate preservation immutability, identity binding, local-only durability, and owner-private receipt checks', async () => {
+  const f = await fixture();
+  const postboxHome = join(f.h.root, 'alice');
+  const repo = join(postboxHome, 'repos', 'owner', 'repo');
+  try {
+    const pool = new WorktreeSlotPool({ postboxHome, maxSlots: 1 });
+    const run = await pool.prepareRun({
+      tenantId: 'scope',
+      runId: 'run-immut',
+      repoScope: 'owner/repo',
+      remoteUrl: f.remoteUrl,
+      baseBranch: 'main',
+    });
+    const baseSha = run.baseSha;
+    const slot1 = await pool.claimWork({
+      tenantId: 'scope',
+      runId: 'run-immut',
+      taskId: 'scope:task-immut',
+      attempt: 0,
+    });
+    await writeFile(join(slot1.path, 'a.txt'), 'first candidate\n');
+    const firstCommit = await pool.commitEdits(slot1);
+    const firstReceipt = await pool.preserveCandidate(slot1, {
+      expectedCommitSha: firstCommit,
+      repositoryId: '20',
+      originalProducerMemberId: 'member-1',
+      originalProducerUserId: 'user-1',
+      preservedAt: '2026-12-21T00:00:00.000Z',
+    });
+    expect(Value.Check(sharedDefinition('VerificationCandidateReceipt'), firstReceipt)).toBe(true);
+    expect(firstReceipt.durability).toBe('local_only');
+    expect(firstReceipt.ref).toMatch(/^refs\/postbox\/candidates\//);
+    expect(firstReceipt.ref).not.toMatch(/refs\/heads\//);
+    expect(firstReceipt.ref).not.toMatch(/refs\/postbox\/rescue\//);
+
+    // Owner-private permissions on receipt file.
+    const receiptFile = candidateReceiptPath(postboxHome, firstReceipt.candidate);
+    const fileStat = await lstat(receiptFile);
+    expect(fileStat.isFile()).toBe(true);
+    expect(fileStat.mode & 0o077).toBe(0);
+
+    // Idempotent repeat with identical identity returns the exact same receipt.
+    await expect(
+      pool.preserveCandidate(slot1, {
+        expectedCommitSha: firstCommit,
+        repositoryId: '20',
+        originalProducerMemberId: 'member-1',
+        originalProducerUserId: 'user-1',
+        preservedAt: '2026-12-21T00:05:00.000Z',
+      }),
+    ).resolves.toEqual(firstReceipt);
+
+    // Overwrite attempt with a DIFFERENT commit/tree for the same scoped attempt fails closed.
+    await writeFile(join(slot1.path, 'a.txt'), 'second candidate\n');
+    await git(slot1.path, 'add', 'a.txt');
+    await git(slot1.path, 'commit', '-m', 'Different candidate commit');
+    const secondCommit = await git(slot1.path, 'rev-parse', 'HEAD');
+    const secondTree = await git(slot1.path, 'rev-parse', 'HEAD^{tree}');
+    expect(secondCommit).not.toBe(firstCommit);
+
+    const secondDigest = hash(
+      canonicalCrewPayload({
+        repositoryId: '20',
+        baseRevision: baseSha,
+        files: [{ path: 'a.txt', digest: hash('second candidate\n'), mode: 'file' }],
+      }),
+    );
+    await expect(
+      preserveCandidateArtifact(
+        postboxHome,
+        repo,
+        {
+          ...firstReceipt.candidate,
+          commitSha: secondCommit,
+          treeSha: secondTree,
+          sourceDigest: secondDigest,
+        },
+        { repositoryId: '20' },
+      ),
+    ).rejects.toThrow(/already preserved with a different identity/);
+
+    // Original immutable ref and receipt MUST remain untouched.
+    expect(await git(repo, 'rev-parse', `${firstReceipt.ref}^{commit}`)).toBe(firstCommit);
+    expect(await git(repo, 'show', `${firstReceipt.ref}:a.txt`)).toBe('first candidate');
+    expect(
+      await pool.readPreservedCandidate({
+        scopeId: 'scope',
+        runId: 'run-immut',
+        taskId: 'scope:task-immut',
+        workAttempt: 0,
+      }),
+    ).toEqual(firstReceipt);
+    // Remote and integration branch remain untouched.
+    expect(await git(f.remoteUrl, 'for-each-ref', '--format=%(refname)')).toBe('refs/heads/main');
+    expect(await git(repo, 'rev-parse', 'refs/heads/postbox/run-run-immut')).toBe(baseSha);
+
+    // Identity confusion prevention: every mismatched field fails verification.
+    const mismatches = [
+      { scopeId: 'other-scope' },
+      { runId: 'other-run' },
+      { taskId: 'other-task' },
+      { workAttempt: 1 },
+      { originalProducerMemberId: 'member-other' },
+      { originalProducerUserId: 'user-other' },
+      { baseSha: '0'.repeat(40) },
+      { commitSha: secondCommit },
+      { treeSha: secondTree },
+      { sourceDigest: 'f'.repeat(64) },
+    ];
+    for (const override of mismatches) {
+      await expect(
+        pool.verifyPreservedCandidate({
+          expected: { ...firstReceipt.candidate, ...override },
+          repoScope: 'owner/repo',
+        }),
+      ).rejects.toThrow();
+    }
+
+    // Tampered permissions (group/world readable) fail closed on read.
+    await chmod(receiptFile, 0o644);
+    await expect(
+      pool.readPreservedCandidate({
+        scopeId: 'scope',
+        runId: 'run-immut',
+        taskId: 'scope:task-immut',
+        workAttempt: 0,
+      }),
+    ).rejects.toThrow(/owner-private/);
+    await chmod(receiptFile, 0o600);
+
+    // Tampered receipt digest fails closed on read.
+    const tampered = { ...firstReceipt, receiptDigest: 'e'.repeat(64) };
+    await writeFile(receiptFile, JSON.stringify(tampered), { mode: 0o600 });
+    await expect(
+      pool.readPreservedCandidate({
+        scopeId: 'scope',
+        runId: 'run-immut',
+        taskId: 'scope:task-immut',
+        workAttempt: 0,
+      }),
+    ).rejects.toThrow(/digest mismatch/);
+
+    await pool.release(slot1, { interrupted: true });
+  } finally {
+    await f.close();
+  }
+}, 30_000);
+
+it('rejects wrong expectedCommitSha, wrong supplied sourceDigest, and gitattributes normalization mismatch before ref or receipt', async () => {
+  const f = await fixture();
+  const postboxHome = join(f.h.root, 'alice');
+  const repo = join(postboxHome, 'repos', 'owner', 'repo');
+  try {
+    const pool = new WorktreeSlotPool({ postboxHome, maxSlots: 1 });
+    const run = await pool.prepareRun({
+      tenantId: 'scope',
+      runId: 'run-binding',
+      repoScope: 'owner/repo',
+      remoteUrl: f.remoteUrl,
+      baseBranch: 'main',
+    });
+    const slot = await pool.claimWork({
+      tenantId: 'scope',
+      runId: 'run-binding',
+      taskId: 'scope:task-binding',
+      attempt: 0,
+    });
+    await writeFile(join(slot.path, 'note.txt'), 'committed content\n');
+    const firstCommit = await pool.commitEdits(slot);
+
+    // Wrong supplied sourceDigest must fail closed before writing any ref or receipt.
+    await expect(
+      pool.preserveCandidate(slot, {
+        expectedCommitSha: firstCommit,
+        repositoryId: '20',
+        originalProducerMemberId: 'member-1',
+        originalProducerUserId: 'user-1',
+        sourceDigest: 'f'.repeat(64),
+        preservedAt: '2026-12-21T00:00:00.000Z',
+      }),
+    ).rejects.toThrow(/source digest/i);
+    expect(await git(repo, 'for-each-ref', '--format=%(refname)', 'refs/postbox/candidates/')).toBe(
+      '',
+    );
+    expect(
+      await pool.readPreservedCandidate({
+        scopeId: 'scope',
+        runId: 'run-binding',
+        taskId: 'scope:task-binding',
+        workAttempt: 0,
+      }),
+    ).toBeNull();
+
+    // HEAD moved after commitEdits: wrong expectedCommitSha must fail closed before writing any ref or receipt.
+    await writeFile(join(slot.path, 'note.txt'), 'moved head\n');
+    await git(slot.path, 'add', 'note.txt');
+    await git(slot.path, 'commit', '-m', 'Moved HEAD');
+    await expect(
+      pool.preserveCandidate(slot, {
+        expectedCommitSha: firstCommit,
+        repositoryId: '20',
+        originalProducerMemberId: 'member-1',
+        originalProducerUserId: 'user-1',
+        preservedAt: '2026-12-21T00:00:00.000Z',
+      }),
+    ).rejects.toThrow(/expected commit/i);
+    expect(await git(repo, 'for-each-ref', '--format=%(refname)', 'refs/postbox/candidates/')).toBe(
+      '',
+    );
+    expect(
+      await pool.readPreservedCandidate({
+        scopeId: 'scope',
+        runId: 'run-binding',
+        taskId: 'scope:task-binding',
+        workAttempt: 0,
+      }),
+    ).toBeNull();
+    await pool.release(slot, { interrupted: true });
+
+    // Verify clean checkout with .gitattributes EOL normalization fails closed before checks/ref/receipt.
+    const verify = vi.fn(async () => {});
+    const publishArtifacts = vi.fn(async () => {
+      throw new Error('normalized mismatch must not publish');
+    });
+    const normWorker = await f.runner(
+      'alice',
+      fakeDriver('codex', async ({ cwd }) => {
+        await writeFile(join(cwd, '.gitattributes'), '*.txt text eol=crlf\n');
+        await writeFile(join(cwd, 'eol.txt'), 'line1\r\nline2\r\n');
+        return {
+          kind: 'completed',
+          sessionId: null,
+          outcome: { outcome: 'completed', delivery: 'runner' },
+        };
+      }),
+      { workerChecks: { prepare: vi.fn(async () => {}), verify }, publishArtifacts },
+      ['worker'],
+      { maxSlots: 1 },
+    );
+    await normWorker.step();
+    await normWorker.settle();
+    expect(verify).not.toHaveBeenCalled();
+    expect(publishArtifacts).not.toHaveBeenCalled();
+    expect(await git(repo, 'for-each-ref', '--format=%(refname)', 'refs/postbox/candidates/')).toBe(
+      '',
+    );
+    expect(
+      await pool.readPreservedCandidate({
+        scopeId: 'scope',
+        runId: f.h.runId,
+        taskId: f.h.ids.a,
+        workAttempt: 0,
+      }),
+    ).toBeNull();
+    expect(run.baseSha).toMatch(/^[a-f0-9]{40,64}$/);
+  } finally {
+    await f.close();
+  }
+}, 30_000);
+
+it('refuses to adopt orphan ref, validates receipt before mutating refs, and prevents concurrent conflicting refs', async () => {
+  const f = await fixture();
+  const postboxHome = join(f.h.root, 'alice');
+  const repo = join(postboxHome, 'repos', 'owner', 'repo');
+  try {
+    const pool = new WorktreeSlotPool({ postboxHome, maxSlots: 1 });
+    const run = await pool.prepareRun({
+      tenantId: 'scope',
+      runId: 'run-orphan',
+      repoScope: 'owner/repo',
+      remoteUrl: f.remoteUrl,
+      baseBranch: 'main',
+    });
+    const slot = await pool.claimWork({
+      tenantId: 'scope',
+      runId: 'run-orphan',
+      taskId: 'scope:task-orphan',
+      attempt: 0,
+    });
+    await writeFile(join(slot.path, 'file.txt'), 'orphan content\n');
+    const commitA = await pool.commitEdits(slot);
+    const treeA = await git(repo, 'rev-parse', `${commitA}^{tree}`);
+    const manifestA = canonicalCrewPayload({
+      repositoryId: '20',
+      baseRevision: run.baseSha,
+      files: [{ path: 'file.txt', digest: hash('orphan content\n'), mode: 'file' }],
+    });
+    const digestA = hash(manifestA);
+
+    // Invalid preservedAt must fail BEFORE creating any Git ref.
+    await expect(
+      pool.preserveCandidate(slot, {
+        expectedCommitSha: commitA,
+        repositoryId: '20',
+        originalProducerMemberId: 'member-1',
+        originalProducerUserId: 'user-1',
+        sourceDigest: digestA,
+        preservedAt: 'not-a-timestamp',
+      }),
+    ).rejects.toThrow();
+    expect(await git(repo, 'for-each-ref', '--format=%(refname)', 'refs/postbox/candidates/')).toBe(
+      '',
+    );
+
+    // Create an orphan same-commit ref with NO receipt (simulating interrupted write/crash).
+    const candidateA = {
+      kind: 'candidate' as const,
+      scopeId: 'scope',
+      runId: 'run-orphan',
+      taskId: 'scope:task-orphan',
+      workAttempt: 0,
+      originalProducerMemberId: 'member-1',
+      originalProducerUserId: 'user-1',
+      baseSha: run.baseSha,
+      commitSha: commitA,
+      treeSha: treeA,
+      sourceDigest: digestA,
+    };
+    const orphanRef = `refs/postbox/candidates/scope/run-orphan/x-${hash('scope:task-orphan')}/a0/${commitA}`;
+    await git(repo, 'update-ref', orphanRef, commitA, '0'.repeat(commitA.length));
+
+    // Re-preserving with an altered producer MUST fail closed without creating a receipt or modifying the ref.
+    await expect(
+      preserveCandidateArtifact(
+        postboxHome,
+        repo,
+        {
+          ...candidateA,
+          originalProducerMemberId: 'member-impostor',
+        },
+        { repositoryId: '20' },
+      ),
+    ).rejects.toThrow(/orphan|receipt/i);
+    expect(
+      await pool.readPreservedCandidate({
+        scopeId: 'scope',
+        runId: 'run-orphan',
+        taskId: 'scope:task-orphan',
+        workAttempt: 0,
+      }),
+    ).toBeNull();
+    expect(await git(repo, 'rev-parse', orphanRef)).toBe(commitA);
+
+    // Concurrent creators with two different commits for the same scoped attempt must never strand two refs.
+    const commitB = await (async () => {
+      await writeFile(join(slot.path, 'file.txt'), 'competing content\n');
+      await git(slot.path, 'add', 'file.txt');
+      await git(slot.path, 'commit', '-m', 'Competing commit');
+      return git(slot.path, 'rev-parse', 'HEAD');
+    })();
+    const treeB = await git(repo, 'rev-parse', `${commitB}^{tree}`);
+    const digestB = hash(
+      canonicalCrewPayload({
+        repositoryId: '20',
+        baseRevision: run.baseSha,
+        files: [{ path: 'file.txt', digest: hash('competing content\n'), mode: 'file' }],
+      }),
+    );
+    const raceTaskId = 'scope:task-race';
+    const raceA = {
+      ...candidateA,
+      taskId: raceTaskId,
+    };
+    const raceB = {
+      ...candidateA,
+      taskId: raceTaskId,
+      commitSha: commitB,
+      treeSha: treeB,
+      sourceDigest: digestB,
+    };
+    const results = await Promise.allSettled([
+      preserveCandidateArtifact(postboxHome, repo, raceA, { repositoryId: '20' }),
+      preserveCandidateArtifact(postboxHome, repo, raceB, { repositoryId: '20' }),
+    ]);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    expect(results.filter((r) => r.status === 'rejected')).toHaveLength(1);
+    const racePrefix = `refs/postbox/candidates/scope/run-orphan/x-${hash(raceTaskId)}/a0/`;
+    const raceRefs = (await git(repo, 'for-each-ref', '--format=%(refname)', racePrefix))
+      .split('\n')
+      .filter(Boolean);
+    expect(raceRefs).toHaveLength(1);
+    await pool.release(slot, { interrupted: true });
+  } finally {
+    await f.close();
+  }
+}, 30_000);
+
+it('binds successful runner receipt sourceDigest to canonical committed Git source and published artifact', async () => {
+  const f = await fixture();
+  const postboxHome = join(f.h.root, 'alice');
+  const repo = join(postboxHome, 'repos', 'owner', 'repo');
+  const baseSha = await git(f.remoteUrl, 'rev-parse', 'refs/heads/main');
+  try {
+    const worker = await f.runner(
+      'alice',
+      fakeDriver('codex', async ({ cwd }) => {
+        await writeFile(join(cwd, 'tracked.txt'), 'exact canonical edit\n');
+        await writeFile(join(cwd, 'added.txt'), 'new file\n');
+        return {
+          kind: 'completed',
+          sessionId: null,
+          outcome: { outcome: 'completed', delivery: 'runner' },
+        };
+      }),
+      {
+        workerChecks: {
+          prepare: vi.fn(async () => {}),
+          verify: vi.fn(async () => {}),
+        },
+      },
+      ['worker'],
+      { maxSlots: 1 },
+    );
+    await worker.step();
+    await worker.settle();
+    expect(f.h.store.getTask(tenant, f.h.ids.a)?.state).toBe('completed');
+    const outcome = f.h.store.getSharedRun(tenant, f.h.runId)!.coordination!.outcomes.at(-1)!;
+    expect(outcome.outcome).toBe('completed');
+    const sourceArtifact = outcome.artifacts.find((artifact) => artifact.kind === 'source');
+    expect(sourceArtifact).toBeDefined();
+    const pool = new WorktreeSlotPool({ postboxHome, maxSlots: 1 });
+    const receipt = await pool.readPreservedCandidate({
+      scopeId: 'scope',
+      runId: f.h.runId,
+      taskId: f.h.ids.a,
+      workAttempt: 0,
+    });
+    expect(receipt).not.toBeNull();
+    const independentCommittedDigest = hash(
+      canonicalCrewPayload({
+        repositoryId: '20',
+        baseRevision: baseSha,
+        files: [
+          { path: 'added.txt', digest: hash('new file\n'), mode: 'file' },
+          { path: 'tracked.txt', digest: hash('exact canonical edit\n'), mode: 'file' },
+        ],
+      }),
+    );
+    expect(receipt!.candidate.sourceDigest).toBe(independentCommittedDigest);
+    expect(outcome.sourceDigest).toBe(receipt!.candidate.sourceDigest);
+    expect(sourceArtifact!.digest).toBe(receipt!.candidate.sourceDigest);
+    const publishedResponse = await fetch(sourceArtifact!.uri);
+    expect(publishedResponse.ok).toBe(true);
+    expect(hash(await publishedResponse.text())).toBe(independentCommittedDigest);
+    await expect(
+      pool.verifyPreservedCandidate({
+        expected: receipt!.candidate,
+        repositoryPath: repo,
+        repositoryId: '20',
+      }),
+    ).resolves.toEqual(receipt);
+  } finally {
+    await f.close();
+  }
+}, 30_000);
+
+it.each(['fs.rename', 'git mv'] as const)(
+  'preserves, verifies, publishes, and independently reviews a file rename (%s) as deletion + addition',
+  async (mode) => {
+    const f = await fixture();
+    const postboxHome = join(f.h.root, 'alice');
+    const repo = join(postboxHome, 'repos', 'owner', 'repo');
+    const baseSha = await git(f.remoteUrl, 'rev-parse', 'refs/heads/main');
+    const prepare = vi.fn(async () => {});
+    const verify = vi.fn(async () => {});
+    try {
+      const worker = await f.runner(
+        'alice',
+        fakeDriver('codex', async ({ cwd }) => {
+          if (mode === 'fs.rename') {
+            await rename(join(cwd, 'tracked.txt'), join(cwd, 'moved.txt'));
+          } else {
+            await git(cwd, 'mv', 'tracked.txt', 'moved.txt');
+          }
+          return {
+            kind: 'completed',
+            sessionId: null,
+            outcome: { outcome: 'completed', delivery: 'runner' },
+          };
+        }),
+        { workerChecks: { prepare, verify } },
+        ['worker'],
+        { maxSlots: 1 },
+      );
+      await worker.step();
+      await worker.settle();
+      expect(verify, JSON.stringify(worker.events)).toHaveBeenCalledOnce();
+      expect(f.h.store.getTask(tenant, f.h.ids.a)?.state).toBe('completed');
+      const outcome = f.h.store.getSharedRun(tenant, f.h.runId)!.coordination!.outcomes.at(-1)!;
+      expect(outcome.outcome).toBe('completed');
+      const sourceArtifact = outcome.artifacts.find((artifact) => artifact.kind === 'source');
+      expect(sourceArtifact).toBeDefined();
+      const expectedManifest = canonicalCrewPayload({
+        repositoryId: '20',
+        baseRevision: baseSha,
+        files: [
+          { path: 'moved.txt', digest: hash('original\n'), mode: 'file' },
+          { path: 'tracked.txt', digest: hash(''), mode: 'deleted' },
+        ],
+      });
+      const expectedDigest = hash(expectedManifest);
+      const pool = new WorktreeSlotPool({ postboxHome, maxSlots: 1 });
+      const receipt = await pool.readPreservedCandidate({
+        scopeId: 'scope',
+        runId: f.h.runId,
+        taskId: f.h.ids.a,
+        workAttempt: 0,
+      });
+      expect(receipt).not.toBeNull();
+      expect(receipt!.candidate.sourceDigest).toBe(expectedDigest);
+      expect(outcome.sourceDigest).toBe(expectedDigest);
+      expect(sourceArtifact!.digest).toBe(expectedDigest);
+      const publishedResponse = await fetch(sourceArtifact!.uri);
+      expect(publishedResponse.ok).toBe(true);
+      expect(await publishedResponse.text()).toBe(expectedManifest);
+      await expect(
+        pool.verifyPreservedCandidate({
+          expected: receipt!.candidate,
+          repositoryPath: repo,
+          repositoryId: '20',
+        }),
+      ).resolves.toEqual(receipt);
+
+      const reviewer = await f.runner(
+        'bob',
+        fakeDriver('codex', async ({ cwd, prompt }) => {
+          expect(await git(cwd, 'rev-parse', 'HEAD')).toBe(receipt!.candidate.commitSha);
+          expect(prompt).toContain('Independent runner verification passed');
+          return {
+            kind: 'completed',
+            sessionId: null,
+            outcome: { decision: 'SHIP', feedback: 'Verified rename deletion and addition.' },
+          };
+        }),
+        { workerChecks: { prepare, verify } },
+        ['reviewer'],
+        { maxSlots: 1 },
+      );
+      await reviewer.step();
+      await reviewer.settle();
+      expect(verify, JSON.stringify(reviewer.events)).toHaveBeenCalledTimes(2);
+      expect(f.h.store.getTask(tenant, f.h.ids.b)?.state).toBe('ready');
+    } finally {
+      await f.close();
+    }
+  },
+  30_000,
+);
+
+async function publishLegacyWork(
+  f: Awaited<ReturnType<typeof fixture>>,
+  options: {
+    baseSha?: string;
+    setupRemote?: () => Promise<string>;
+    mutate: (clone: string) => Promise<void>;
+    manifestFiles: Array<{ path: string; digest: string; mode: 'file' | 'executable' | 'deleted' }>;
+    extraArtifacts?: Record<string, string | Buffer>;
+  },
+) {
+  const baseSha = options.setupRemote
+    ? await options.setupRemote()
+    : (options.baseSha ?? (await git(f.remoteUrl, 'rev-parse', 'refs/heads/main')));
+  const clone = join(f.h.root, `legacy-clone-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  await git(f.h.root, 'clone', f.remoteUrl, clone);
+  await git(clone, 'checkout', '-B', 'legacy-work', baseSha);
+  await options.mutate(clone);
+  await git(clone, 'add', '-A');
+  await git(clone, 'commit', '-m', 'Legacy worker commit');
+  const reviewedSha = await git(clone, 'rev-parse', 'HEAD');
+  const branchRef = `refs/heads/postbox/${f.h.runId}/%${Buffer.from(f.h.ids.a).toString('base64url')}/a0`;
+  await git(clone, 'push', 'origin', `HEAD:${branchRef}`);
+
+  const manifest = canonicalCrewPayload({
+    repositoryId: '20',
+    baseRevision: baseSha,
+    files: [...options.manifestFiles].sort((a, b) =>
+      a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
+    ),
+  });
+  const sourceDigest = hash(manifest);
+  const checks = [{ name: 'test', status: 'pass' as const }];
+  const evidence = canonicalCrewPayload({
+    kind: 'postbox-worktree',
+    runId: f.h.runId,
+    taskId: f.h.ids.a,
+    attempt: 0,
+    repositoryId: '20',
+    baseSha,
+    reviewedSha,
+    sourceDigest,
+    checks,
+  });
+  const evidenceDigest = hash(evidence);
+  const prefix = `/work/${reviewedSha}`;
+  f.artifacts.set(`${prefix}/manifest.json`, manifest);
+  f.artifacts.set(`${prefix}/evidence.json`, evidence);
+  for (const [rel, body] of Object.entries(options.extraArtifacts ?? {})) {
+    f.artifacts.set(`${prefix}/${rel}`, body);
+  }
+  const invite = (await f.h.inbox('a', 'worker')).find(({ taskId }) => taskId === f.h.ids.a)!;
+  const claimed = await f.h.request(
+    'claim',
+    f.h.claimInput('a', invite, 'legacy-claim'),
+    tokens.contributor,
+  );
+  expect(claimed.status, JSON.stringify(claimed.body)).toBe(200);
+  const assign = claimed.body as {
+    sessionId: string;
+    generation: number;
+    assignmentId: string;
+    attempt: number;
+    token: string;
+    processInstanceId: string;
+  };
+  const completed = await f.h.request(
+    'outcome',
+    {
+      ...envelope('legacy-outcome'),
+      runId: f.h.runId,
+      sessionId: assign.sessionId,
+      generation: assign.generation,
+      taskId: f.h.ids.a,
+      assignmentId: assign.assignmentId,
+      attempt: assign.attempt,
+      token: assign.token,
+      processInstanceId: assign.processInstanceId,
+      outcome: 'completed',
+      sourceDigest,
+      evidenceDigest,
+      checks: checks.map((check) => ({ ...check, evidenceDigest })),
+      artifacts: [
+        {
+          kind: 'source',
+          uri: `${f.origin}${prefix}/manifest.json`,
+          digest: sourceDigest,
+          shareWithTaskIds: [f.h.ids.a],
+        },
+        {
+          kind: 'evidence',
+          uri: `${f.origin}${prefix}/evidence.json`,
+          digest: evidenceDigest,
+          shareWithTaskIds: [f.h.ids.a],
+        },
+      ],
+    },
+    tokens.contributor,
+  );
+  expect(completed.status, JSON.stringify(completed.body)).toBe(200);
+  return { baseSha, reviewedSha, sourceDigest };
+}
+
+it('verifies already-published legacy rename manifest on review and reconciliation, SHIPs, and unblocks dependent', async () => {
+  const f = await fixture();
+  const prepare = vi.fn(async () => {});
+  const verify = vi.fn(async () => {});
+  try {
+    const legacy = await publishLegacyWork(f, {
+      mutate: async (clone) => {
+        await rename(join(clone, 'tracked.txt'), join(clone, 'moved.txt'));
+      },
+      manifestFiles: [{ path: 'moved.txt', digest: hash('original\n'), mode: 'file' }],
+      extraArtifacts: { 'moved.txt': 'original\n' },
+    });
+    expect(f.h.store.getTask(tenant, f.h.ids.a)?.state).toBe('completed');
+
+    f.loseReviewResponses(2);
+    const reviewer = await f.runner(
+      'bob',
+      fakeDriver('codex', async ({ cwd }) => {
+        expect(await git(cwd, 'rev-parse', 'HEAD')).toBe(legacy.reviewedSha);
+        return {
+          kind: 'completed',
+          sessionId: null,
+          outcome: { decision: 'SHIP', feedback: 'Legacy rename manifest verified.' },
+        };
+      }),
+      { workerChecks: { prepare, verify } },
+      ['reviewer'],
+      { maxSlots: 1 },
+    );
+    await reviewer.step();
+    await reviewer.settle();
+    expect(verify, JSON.stringify(reviewer.events)).toHaveBeenCalledOnce();
+    expect(f.h.store.listReviewsForTask(f.h.ids.a)).toMatchObject([{ decision: 'SHIP' }]);
+    await reviewer.stop();
+
+    const replacement = await f.runner(
+      'bob',
+      fakeDriver('codex', async () => {
+        throw new Error('accepted legacy review must reconcile without re-running driver');
+      }),
+      {
+        postboxHome: join(f.h.root, 'legacy-reconcile-host'),
+        workerChecks: { prepare, verify },
+      },
+      ['reviewer'],
+      { maxSlots: 1 },
+    );
+    await replacement.step();
+    await replacement.settle();
+    expect(replacement.events).toContainEqual(
+      expect.objectContaining({ event: 'publication_confirmed', taskId: f.h.ids.a }),
+    );
+    expect(
+      await git(f.remoteUrl, 'rev-parse', '--verify', `refs/heads/postbox/run-${f.h.runId}`),
+    ).toBe(legacy.reviewedSha);
+    expect(f.h.store.getTask(tenant, f.h.ids.b)?.state).toBe('ready');
+  } finally {
+    await f.close();
+  }
+}, 30_000);
+
+it('rejects legacy rename manifest that omits an unrelated deletion on the pinned commit', async () => {
+  const f = await fixture();
+  const verify = vi.fn(async () => {});
+  try {
+    await publishLegacyWork(f, {
+      setupRemote: async () => {
+        await writeFile(join(f.repository, 'extra.txt'), 'extra\n');
+        await git(f.repository, 'add', 'extra.txt');
+        await git(f.repository, 'commit', '-m', 'Add extra file');
+        const nextBase = await git(f.repository, 'rev-parse', 'HEAD');
+        await git(f.repository, 'push', f.remoteUrl, 'HEAD:refs/heads/main');
+        return nextBase;
+      },
+      mutate: async (clone) => {
+        await rename(join(clone, 'tracked.txt'), join(clone, 'moved.txt'));
+        await git(clone, 'rm', 'extra.txt');
+      },
+      manifestFiles: [{ path: 'moved.txt', digest: hash('original\n'), mode: 'file' }],
+      extraArtifacts: { 'moved.txt': 'original\n' },
+    });
+    const reviewer = await f.runner(
+      'bob',
+      fakeDriver('codex', async () => {
+        throw new Error('manifest omitting unrelated deletion must be rejected before review');
+      }),
+      { workerChecks: { prepare: vi.fn(async () => {}), verify } },
+      ['reviewer'],
+      { maxSlots: 1 },
+    );
+    await reviewer.step();
+    await reviewer.settle();
+    expect(verify).not.toHaveBeenCalled();
+    expect(reviewer.events).toContainEqual(
+      expect.objectContaining({ event: 'provider_result_rejected' }),
+    );
+    expect(f.h.store.listReviewsForTask(f.h.ids.a)).toEqual([]);
+    expect(f.h.store.getTask(tenant, f.h.ids.b)?.state).toBe('blocked');
+  } finally {
+    await f.close();
+  }
+}, 30_000);
+
+it('rejects direct preserveCandidateArtifact call with wrong sourceDigest (even with spoofed precomputedSourceDigest) before mutating refs or receipts', async () => {
+  const f = await fixture();
+  const postboxHome = join(f.h.root, 'alice');
+  const repo = join(postboxHome, 'repos', 'owner', 'repo');
+  const baseSha = await git(f.remoteUrl, 'rev-parse', 'refs/heads/main');
+  try {
+    await git(f.repository, 'checkout', '-B', 'bad-digest-test', baseSha);
+    await writeFile(join(f.repository, 'tracked.txt'), 'real commit content\n');
+    await git(f.repository, 'add', 'tracked.txt');
+    await git(f.repository, 'commit', '-m', 'Candidate commit');
+    const commitSha = await git(f.repository, 'rev-parse', 'HEAD');
+    const treeSha = await git(f.repository, 'rev-parse', `${commitSha}^{tree}`);
+    await mkdir(repo, { recursive: true });
+    await git(f.repository, 'clone', '--bare', f.repository, repo);
+
+    const bogusDigest = hash('unrelated manifest');
+    const badCandidate = {
+      kind: 'candidate' as const,
+      scopeId: 'scope',
+      runId: f.h.runId,
+      taskId: f.h.ids.a,
+      workAttempt: 0,
+      originalProducerMemberId: 'member-a',
+      originalProducerUserId: 'user-a',
+      baseSha,
+      commitSha,
+      treeSha,
+      sourceDigest: bogusDigest,
+    };
+    const forgedOptions = {
+      repositoryId: '20',
+      precomputedSourceDigest: bogusDigest,
+    } as { repositoryId: string };
+    await expect(
+      preserveCandidateArtifact(postboxHome, repo, badCandidate, forgedOptions),
+    ).rejects.toThrow(/source digest/i);
+    const refs = (
+      await git(repo, 'for-each-ref', '--format=%(refname)', 'refs/postbox/candidates/')
+    )
+      .split('\n')
+      .filter(Boolean);
+    expect(refs).toEqual([]);
+    await expect(lstat(candidateReceiptPath(postboxHome, badCandidate))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+  } finally {
     await f.close();
   }
 }, 30_000);

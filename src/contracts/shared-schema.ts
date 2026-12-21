@@ -1,5 +1,20 @@
 import catalog from '../../specs/026-github-crosshost-crews/contracts/mcp.schema.json';
-import { CLASS_C_REASON_CATEGORIES, SHARED_ROLES, type SharedOperation } from '../domain/shared';
+import {
+  CLASS_C_REASON_CATEGORIES,
+  EVIDENCE_ONLY_CATEGORIES,
+  SHARED_ROLES,
+  TASK_DELIVERY_MODES,
+  VERIFICATION_STAGES,
+  type SharedOperation,
+} from '../domain/shared';
+import {
+  ASSERTION_FAILURE_REASONS,
+  PASS_VERIFICATION_REASONS,
+  UNAVAILABLE_VERIFICATION_REASONS,
+  UNKNOWN_VERIFICATION_REASONS,
+  VERIFICATION_OUTCOMES,
+  VERIFICATION_REASONS,
+} from '../domain/verification';
 
 const legacy = catalog.$defs;
 const ref = (name: string) => ({ $ref: '#/$defs/' + name });
@@ -38,6 +53,7 @@ const scopeOptions = {
   reviewIndependence: values('distinct_user', 'distinct_member'),
   baseBranch: string(255),
   strictIssueSections: flag,
+  evidenceOnlyPolicy: ref('EvidenceOnlyPolicy'),
 };
 const assignmentKind = values('planning', 'work', 'review', 'qa');
 const waitReason = values(
@@ -196,8 +212,246 @@ const qaBusProperties = {
   attempt: count,
   reviewedIntegrationSha: gitSha,
 };
+const candidateRef = {
+  type: 'string',
+  minLength: 73,
+  maxLength: 512,
+  pattern:
+    '^refs/postbox/candidates/(?!.*(?:\\.\\.|\\.lock(?:/|$)))[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?/[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?/[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?/a(?:0|[1-9][0-9]*)/[a-f0-9]{40}(?:[a-f0-9]{24})?$',
+};
+const verificationStageTargetRules = [
+  {
+    if: { properties: { stage: { const: 'qa' } } },
+    then: {
+      properties: {
+        target: {
+          type: 'object',
+          required: ['kind'],
+          properties: { kind: { const: 'integrated_qa' } },
+        },
+      },
+    },
+    else: {
+      properties: {
+        target: {
+          type: 'object',
+          required: ['kind'],
+          properties: { kind: { const: 'candidate' } },
+        },
+      },
+    },
+  },
+];
+const checkVerificationRules = [
+  {
+    if: { required: ['verification'], properties: { status: { const: 'pass' } } },
+    then: {
+      properties: {
+        verification: {
+          type: 'object',
+          required: ['outcome'],
+          properties: { outcome: { const: 'pass' } },
+        },
+      },
+    },
+  },
+  {
+    if: { required: ['verification'], properties: { status: { const: 'fail' } } },
+    then: {
+      properties: {
+        verification: {
+          type: 'object',
+          required: ['outcome'],
+          properties: { outcome: { const: 'assertion_failure' } },
+        },
+      },
+    },
+  },
+  {
+    if: { required: ['verification'], properties: { status: { const: 'pending' } } },
+    then: {
+      properties: {
+        verification: {
+          type: 'object',
+          required: ['outcome'],
+          properties: { outcome: values('unavailable', 'unknown') },
+        },
+      },
+    },
+  },
+];
+function verificationStageRule(stage: 'work' | 'review' | 'qa') {
+  return {
+    if: { required: ['verificationResults'] },
+    then: {
+      properties: {
+        verificationResults: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['stage'],
+            properties: { stage: { const: stage } },
+          },
+        },
+      },
+    },
+  };
+}
+function positiveVerificationPassRule(
+  field: 'outcome' | 'decision' | 'verdict',
+  positiveValue: 'completed' | 'SHIP' | 'QA_PASS',
+  stage: 'work' | 'review' | 'qa',
+) {
+  return {
+    if: { required: ['verificationResults'], properties: { [field]: { const: positiveValue } } },
+    then: {
+      properties: {
+        verificationResults: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['outcome', 'stage'],
+            properties: { outcome: { const: 'pass' }, stage: { const: stage } },
+          },
+        },
+      },
+    },
+  };
+}
+const verificationCheckInputProperties = {
+  target: ref('VerificationTargetIdentity'),
+  stage: ref('VerificationStage'),
+  checkId: string(128),
+  profileVersion: string(128),
+  profileDigest: ref('Digest'),
+  policyDigest: ref('Digest'),
+  inputDigest: ref('Digest'),
+  assignmentGeneration: count,
+  requiredChecksDigest: ref('Digest'),
+};
+const verificationOutcomeReasonRules = [
+  {
+    if: { properties: { outcome: { const: 'pass' } } },
+    then: { properties: { reason: values(...PASS_VERIFICATION_REASONS) } },
+  },
+  {
+    if: { properties: { outcome: { const: 'assertion_failure' } } },
+    then: { properties: { reason: values(...ASSERTION_FAILURE_REASONS) } },
+  },
+  {
+    if: { properties: { outcome: { const: 'unavailable' } } },
+    then: { properties: { reason: values(...UNAVAILABLE_VERIFICATION_REASONS) } },
+  },
+  {
+    if: { properties: { outcome: { const: 'unknown' } } },
+    then: { properties: { reason: values(...UNKNOWN_VERIFICATION_REASONS) } },
+  },
+];
+const optionalVerificationBindings = {
+  requiredChecksDigest: ref('Digest'),
+  verificationResults: {
+    ...list(ref('VerificationCheckResult'), 32),
+    minItems: 1,
+    uniqueItems: true,
+  },
+};
 const extendedDefinitions: Record<string, unknown> = {
+  VerificationStage: values(...VERIFICATION_STAGES),
+  VerificationCandidateIdentity: object({
+    kind: { type: 'string', const: 'candidate' },
+    scopeId: ref('Id'),
+    runId: ref('Id'),
+    taskId: ref('Id'),
+    workAttempt: count,
+    originalProducerMemberId: ref('Id'),
+    originalProducerUserId: ref('Id'),
+    baseSha: gitSha,
+    commitSha: gitSha,
+    treeSha: gitSha,
+    sourceDigest: ref('Digest'),
+  }),
+  VerificationQaIdentity: object({
+    kind: { type: 'string', const: 'integrated_qa' },
+    scopeId: ref('Id'),
+    runId: ref('Id'),
+    qaAttempt: count,
+    integratedCommitSha: gitSha,
+    integratedTreeSha: gitSha,
+  }),
+  VerificationTargetIdentity: {
+    oneOf: [ref('VerificationCandidateIdentity'), ref('VerificationQaIdentity')],
+  },
+  VerificationRequiredCheck: object({
+    checkId: string(128),
+    stage: ref('VerificationStage'),
+    profileVersion: string(128),
+    profileDigest: ref('Digest'),
+  }),
+  VerificationRequiredChecksPin: object({
+    requiredChecks: { ...list(ref('VerificationRequiredCheck'), 32), uniqueItems: true },
+    requiredChecksDigest: ref('Digest'),
+  }),
+  VerificationCheckInput: {
+    ...object(verificationCheckInputProperties),
+    allOf: verificationStageTargetRules,
+  },
+  VerificationCheckResult: {
+    ...object({
+      ...verificationCheckInputProperties,
+      evidenceDigest: ref('Digest'),
+      outcome: values(...VERIFICATION_OUTCOMES),
+      reason: values(...VERIFICATION_REASONS),
+    }),
+    allOf: [...verificationStageTargetRules, ...verificationOutcomeReasonRules],
+  },
+  VerificationCandidateReceipt: object({
+    candidate: ref('VerificationCandidateIdentity'),
+    ref: candidateRef,
+    durability: { type: 'string', const: 'local_only' },
+    preservedAt: ref('Time'),
+    receiptDigest: ref('Digest'),
+  }),
+  Check: {
+    ...legacy.Check,
+    properties: {
+      ...legacy.Check.properties,
+      verification: ref('VerificationCheckResult'),
+    },
+    allOf: checkVerificationRules,
+  },
   Role: values(...SHARED_ROLES),
+  EvidenceOnlyCategory: values(...EVIDENCE_ONLY_CATEGORIES),
+  TaskDeliveryMode: values(...TASK_DELIVERY_MODES),
+  EvidenceOnlyPolicy: {
+    ...object({
+      enabled: flag,
+      policyVersion: string(128),
+      policyDigest: ref('Digest'),
+      allowedCategories: { ...list(ref('EvidenceOnlyCategory'), 2), uniqueItems: true },
+      requiredChecks: { ...list(string(128), 32), uniqueItems: true },
+    }),
+    allOf: [
+      {
+        if: { properties: { enabled: { const: true } } },
+        then: {
+          properties: {
+            allowedCategories: {
+              ...list(ref('EvidenceOnlyCategory'), 2),
+              minItems: 1,
+              uniqueItems: true,
+            },
+            requiredChecks: { ...list(string(128), 32), minItems: 1, uniqueItems: true },
+          },
+        },
+      },
+    ],
+  },
+  EvidenceOnlyDeclaration: object({
+    category: ref('EvidenceOnlyCategory'),
+    policyVersion: string(128),
+    policyDigest: ref('Digest'),
+    requiredChecks: { ...list(string(128), 32), minItems: 1, uniqueItems: true },
+  }),
   RunnerConfiguration: {
     ...legacy.RunnerConfiguration,
     properties: {
@@ -210,7 +464,22 @@ const extendedDefinitions: Record<string, unknown> = {
   },
   TaskInput: {
     ...legacy.TaskInput,
-    properties: { ...legacy.TaskInput.properties, role: values('worker', 'dev') },
+    properties: {
+      ...legacy.TaskInput.properties,
+      role: values('worker', 'dev'),
+      deliveryMode: ref('TaskDeliveryMode'),
+      evidenceOnlyDeclaration: ref('EvidenceOnlyDeclaration'),
+    },
+    allOf: [
+      {
+        if: {
+          properties: { deliveryMode: { const: 'evidence_only' } },
+          required: ['deliveryMode'],
+        },
+        then: { required: ['evidenceOnlyDeclaration'] },
+        else: forbid('evidenceOnlyDeclaration'),
+      },
+    ],
   },
   ScopePutInput: {
     ...legacy.ScopePutInput,
@@ -262,7 +531,35 @@ const extendedDefinitions: Record<string, unknown> = {
     properties: {
       ...legacy.OutcomeInput.properties,
       decisions: ref('TacticalDecisions'),
+      ...optionalVerificationBindings,
     },
+    allOf: [
+      ...legacy.OutcomeInput.allOf,
+      verificationStageRule('work'),
+      positiveVerificationPassRule('outcome', 'completed', 'work'),
+      {
+        if: { required: ['checks'], properties: { outcome: { const: 'completed' } } },
+        then: {
+          properties: {
+            checks: {
+              type: 'array',
+              items: {
+                if: { required: ['verification'] },
+                then: {
+                  properties: {
+                    verification: {
+                      type: 'object',
+                      required: ['outcome', 'stage'],
+                      properties: { outcome: { const: 'pass' }, stage: { const: 'work' } },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    ],
   },
   TacticalDecisions: list(
     object({ what: string(512), why: string(512), alternative: string(512) }),
@@ -270,7 +567,15 @@ const extendedDefinitions: Record<string, unknown> = {
   ),
   ReviewInput: {
     ...legacy.ReviewInput,
-    properties: { ...legacy.ReviewInput.properties, findings: list(ref('ReviewFinding'), 100) },
+    properties: {
+      ...legacy.ReviewInput.properties,
+      findings: list(ref('ReviewFinding'), 100),
+      ...optionalVerificationBindings,
+    },
+    allOf: [
+      verificationStageRule('review'),
+      positiveVerificationPassRule('decision', 'SHIP', 'review'),
+    ],
   },
   ReviewFinding: reviewFinding,
   MemberView: {
@@ -279,11 +584,21 @@ const extendedDefinitions: Record<string, unknown> = {
   },
   TaskView: {
     ...legacy.TaskView,
-    properties: { ...legacy.TaskView.properties, decisions: taskDecisions },
+    properties: {
+      ...legacy.TaskView.properties,
+      decisions: taskDecisions,
+      deliveryMode: ref('TaskDeliveryMode'),
+      evidenceOnlyDeclaration: ref('EvidenceOnlyDeclaration'),
+    },
   },
   ExecutionAssignment: {
     ...legacy.ExecutionAssignment,
-    properties: { ...legacy.ExecutionAssignment.properties, decisions: taskDecisions },
+    properties: {
+      ...legacy.ExecutionAssignment.properties,
+      decisions: taskDecisions,
+      deliveryMode: ref('TaskDeliveryMode'),
+      evidenceOnlyDeclaration: ref('EvidenceOnlyDeclaration'),
+    },
   },
   PlanningAssignment: {
     ...legacy.PlanningAssignment,
@@ -379,18 +694,36 @@ const extendedDefinitions: Record<string, unknown> = {
     },
     ['runId', 'questions'],
   ),
-  QaSubmitInput: object({
-    ...envelope,
-    ...qaReportProperties,
-    sessionId: ref('Id'),
-    generation: count,
-    processInstanceId: ref('Id'),
-    assignmentId: ref('Id'),
-    token,
-    headSha: gitSha,
-    observedTreeSha: gitSha,
-    worktreeDirty: flag,
-  }),
+  QaSubmitInput: {
+    ...object(
+      {
+        ...envelope,
+        ...qaReportProperties,
+        sessionId: ref('Id'),
+        generation: count,
+        processInstanceId: ref('Id'),
+        assignmentId: ref('Id'),
+        token,
+        headSha: gitSha,
+        observedTreeSha: gitSha,
+        worktreeDirty: flag,
+        ...optionalVerificationBindings,
+      },
+      [
+        ...Object.keys(envelope),
+        ...Object.keys(qaReportProperties),
+        'sessionId',
+        'generation',
+        'processInstanceId',
+        'assignmentId',
+        'token',
+        'headSha',
+        'observedTreeSha',
+        'worktreeDirty',
+      ],
+    ),
+    allOf: [verificationStageRule('qa'), positiveVerificationPassRule('verdict', 'QA_PASS', 'qa')],
+  },
   QaVerificationReport: object(qaReportProperties),
   QaSubmitView: object(
     { ...qaReportProperties, deliveryPr: ref('DeliveryPullRequest') },
