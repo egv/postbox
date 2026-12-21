@@ -816,6 +816,7 @@ export class CrewService {
     memberId?: string,
     targetHost?: string | null,
     targetEnvironmentId?: string | null,
+    mode: 'auto' | 'queue' = 'auto',
   ): void {
     if (this.recoveryClosed) return;
     const current = this.store.getCrewRun(run.tenantId, run.id);
@@ -848,7 +849,7 @@ export class CrewService {
         member.state !== 'finished' &&
         member.state !== 'dead'
       ) {
-        void this.waker.wake(member.bbThreadId, reason).catch(() => {});
+        void this.waker.wake(member.bbThreadId, reason, mode).catch(() => {});
       }
     }
   }
@@ -3643,13 +3644,16 @@ export class CrewService {
       const current = this.requireRun(caller, runId);
       if (current.state === 'executing') {
         await this.healRoster(current).catch(() => {});
+        // A steer can disappear into a sibling review already in progress. Queue
+        // the cue behind that turn; only fresh status can authorize review work.
         this.wakeRole(
           current,
           'reviewer',
-          'A task is completed and awaiting your review. Call crew_status, inspect the change, then crew_submit_review.',
+          'Call crew_status. If the run is executing, independently inspect each eligible current attempt awaiting review and use crew_submit_review with its expectedAttempt. Recheck status between reviews. If none remain, end your turn.',
           undefined,
           completedHost ?? null,
           completedEnv ?? null,
+          'queue',
         );
       }
     }
