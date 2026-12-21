@@ -15,6 +15,13 @@ import { link, lstat, mkdir, open, readdir, realpath, unlink } from 'node:fs/pro
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { RunGitState, TaskAttemptGitRecord } from '../domain/wave1-types';
+import type { VerificationCandidateIdentity, VerificationCandidateReceipt } from '../domain/shared';
+import {
+  preserveCommittedCandidate,
+  readCandidateReceipt,
+  verifyCandidateArtifact,
+  type CandidateAttemptLookup,
+} from './candidate-preservation';
 import {
   GitGuardError,
   gitIsAncestor,
@@ -1083,6 +1090,81 @@ export class WorktreeSlotPool {
       await runGit(slot.path, ['restore', '--source', pin, '--worktree', '--', '.']);
       return true;
     });
+  }
+
+  /**
+   * Preserve the exact committed candidate on a held clean worker slot BEFORE checks run.
+   * Uses an immutable non-integrated local Git ref (zero old-OID update-ref) and an
+   * owner-private durable local receipt (durability: 'local_only').
+   */
+  preserveCandidate(
+    input: WorktreeSlot,
+    metadata: {
+      expectedCommitSha: string;
+      repositoryId: string;
+      originalProducerMemberId: string;
+      originalProducerUserId: string;
+      sourceDigest?: string;
+      preservedAt?: string;
+    },
+  ): Promise<VerificationCandidateReceipt> {
+    return this.serial(async () => {
+      if (!validSha(metadata.expectedCommitSha)) {
+        throw new Error('Invalid expected commit SHA for candidate preservation');
+      }
+      const { slot } = await this.held(input, 'worker');
+      const branch = await runGit(slot.path, ['symbolic-ref', '--quiet', 'HEAD'], { allow: [1] });
+      if (branch.stdout.trim() !== `refs/heads/${slot.branch}`)
+        throw new GitGuardError(
+          'NO_COMMITS_PRODUCED',
+          'Worker must commit on the assigned task branch',
+        );
+      const commitSha = await verifyWorkerTree(slot.path, { baseSha: slot.baseSha });
+      if (commitSha !== metadata.expectedCommitSha) {
+        throw new Error('Candidate HEAD does not match expected commit SHA');
+      }
+      return preserveCommittedCandidate(this.home, slot.repositoryPath, {
+        scopeId: slot.tenantId,
+        runId: slot.runId,
+        taskId: slot.taskId,
+        workAttempt: slot.attempt,
+        originalProducerMemberId: metadata.originalProducerMemberId,
+        originalProducerUserId: metadata.originalProducerUserId,
+        baseSha: slot.baseSha,
+        commitSha,
+        repositoryId: metadata.repositoryId,
+        expectedSourceDigest: metadata.sourceDigest,
+        preservedAt: metadata.preservedAt,
+      });
+    });
+  }
+
+  readPreservedCandidate(
+    lookup: CandidateAttemptLookup,
+  ): Promise<VerificationCandidateReceipt | null> {
+    return readCandidateReceipt(this.home, lookup);
+  }
+
+  verifyPreservedCandidate(input: {
+    expected: VerificationCandidateIdentity;
+    repoScope?: string;
+    repositoryPath?: string;
+    repositoryId?: string;
+  }): Promise<VerificationCandidateReceipt> {
+    const repositoryPath =
+      input.repositoryPath ??
+      this.runs.get(runKey({ tenantId: input.expected.scopeId, runId: input.expected.runId }))
+        ?.repositoryPath ??
+      (input.repoScope ? join(this.home, 'repos', ...scopeParts(input.repoScope)) : undefined);
+    if (!repositoryPath) {
+      throw new Error('Repository path or scope required to verify preserved candidate');
+    }
+    return verifyCandidateArtifact(
+      this.home,
+      repositoryPath,
+      input.expected,
+      input.repositoryId ? { repositoryId: input.repositoryId } : undefined,
+    );
   }
 
   /** The provider has settled. Never commit a switched branch or silently include a provider commit. */

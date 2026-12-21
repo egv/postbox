@@ -1,5 +1,6 @@
 import type { GitHubClient, GitHubIssue } from '../adapters/github';
 import type { PipelineStage, ReviewFinding, SlotProgressPhase, WaitReason } from './wave1-types';
+import type { VerificationOutcome, VerificationReason } from './verification';
 /** Dedicated shared coordination identity and persisted foundation records. */
 export const SHARED_ROLES = ['planner', 'worker', 'reviewer', 'qa', 'pm', 'dev'] as const;
 export type SharedTeamRole = (typeof SHARED_ROLES)[number];
@@ -277,6 +278,7 @@ export interface SharedScopeInput extends SharedEnvelope, SharedRepositoryIdenti
   qaStage?: 'required' | 'off';
   reviewIndependence?: SharedReviewIndependence;
   baseBranch?: string;
+  evidenceOnlyPolicy?: SharedEvidenceOnlyPolicy;
 }
 export interface SharedGrantInput extends SharedEnvelope {
   scopeId: string;
@@ -412,6 +414,7 @@ export interface SharedRunRecord {
   stage?: PipelineStage;
   qaStage?: 'required' | 'off';
   baseBranch?: string;
+  evidenceOnlyPolicy?: SharedEvidenceOnlyPolicy;
   qaAttempt?: number;
   qaState?: 'idle' | 'in_qa' | 'passed' | 'failed';
   reviewedIntegrationSha?: string;
@@ -436,6 +439,7 @@ export interface SharedCheck {
   name: string;
   status: 'pass' | 'fail' | 'pending';
   evidenceDigest: string;
+  verification?: VerificationCheckResult;
 }
 export interface SharedArtifact {
   uri: string;
@@ -570,6 +574,8 @@ interface SharedResultIdentity extends SharedEnvelope, SharedExecutionIdentity {
 export type SharedOutcomeInput = SharedResultIdentity & {
   note?: string;
   decisions?: SharedTacticalDecisionInput[];
+  requiredChecksDigest?: string;
+  verificationResults?: VerificationCheckResult[];
   blocker?: {
     classification:
       'in_scope_prerequisite' | 'owner_decision' | 'authority_decision' | 'execution_failure';
@@ -597,6 +603,8 @@ export interface SharedReviewInput extends SharedResultIdentity {
   decision: 'SHIP' | 'NEEDS_WORK' | 'MAJOR_RETHINK';
   feedback: string;
   findings?: ReviewFinding[];
+  requiredChecksDigest?: string;
+  verificationResults?: VerificationCheckResult[];
 }
 export interface SharedQuestionAskInput extends SharedEnvelope {
   runId: string;
@@ -618,6 +626,8 @@ export interface SharedQaSubmitInput
   headSha: string;
   observedTreeSha: string;
   worktreeDirty: boolean;
+  requiredChecksDigest?: string;
+  verificationResults?: VerificationCheckResult[];
 }
 export type SharedRecoverInput = SharedEnvelope & {
   runId: string;
@@ -662,6 +672,8 @@ export interface SharedTaskDefinition {
   reviewCapabilities: string[];
   integration: boolean;
   selectedMemberId?: string;
+  deliveryMode?: TaskDeliveryMode;
+  evidenceOnlyDeclaration?: SharedEvidenceOnlyDeclaration;
 }
 export interface SharedInvitationRecord {
   messageId: string;
@@ -851,4 +863,95 @@ export interface SharedChangeAmendInput extends Omit<SharedPlanInput, 'tasks'> {
   changeRequestId: string;
   newTasks: SharedPlanTask[];
   addDependencies: Array<{ taskId: string; dependsOn: string[] }>;
+}
+
+export const VERIFICATION_STAGES = ['work', 'review', 'qa'] as const;
+export type VerificationStage = (typeof VERIFICATION_STAGES)[number];
+
+export interface VerificationCandidateIdentity {
+  kind: 'candidate';
+  scopeId: string;
+  runId: string;
+  taskId: string;
+  workAttempt: number;
+  originalProducerMemberId: string;
+  originalProducerUserId: string;
+  baseSha: string;
+  commitSha: string;
+  treeSha: string;
+  sourceDigest: string;
+}
+
+export interface VerificationQaIdentity {
+  kind: 'integrated_qa';
+  scopeId: string;
+  runId: string;
+  qaAttempt: number;
+  integratedCommitSha: string;
+  integratedTreeSha: string;
+}
+
+export type VerificationTargetIdentity = VerificationCandidateIdentity | VerificationQaIdentity;
+
+export interface VerificationRequiredCheck {
+  checkId: string;
+  stage: VerificationStage;
+  profileVersion: string;
+  profileDigest: string;
+}
+
+export interface VerificationRequiredChecksPin {
+  requiredChecks: VerificationRequiredCheck[];
+  requiredChecksDigest: string;
+}
+
+export type VerificationStageTarget =
+  | { stage: 'work' | 'review'; target: VerificationCandidateIdentity }
+  | { stage: 'qa'; target: VerificationQaIdentity };
+
+interface VerificationCheckInputBase {
+  checkId: string;
+  profileVersion: string;
+  profileDigest: string;
+  policyDigest: string;
+  inputDigest: string;
+  assignmentGeneration: number;
+  requiredChecksDigest: string;
+}
+
+export type VerificationCheckInput = VerificationCheckInputBase & VerificationStageTarget;
+
+export type VerificationCheckResult = VerificationCheckInput & {
+  evidenceDigest: string;
+  outcome: VerificationOutcome;
+  reason: VerificationReason;
+};
+
+export interface VerificationCandidateReceipt {
+  candidate: VerificationCandidateIdentity;
+  ref: string;
+  durability: 'local_only';
+  preservedAt: string;
+  receiptDigest: string;
+}
+
+export const EVIDENCE_ONLY_CATEGORIES = ['measurement', 'reproduction'] as const;
+export type EvidenceOnlyCategory = (typeof EVIDENCE_ONLY_CATEGORIES)[number];
+
+export const TASK_DELIVERY_MODES = ['source', 'evidence_only'] as const;
+export type TaskDeliveryMode = (typeof TASK_DELIVERY_MODES)[number];
+
+export interface SharedEvidenceOnlyPolicy {
+  enabled: boolean;
+  policyVersion: string;
+  policyDigest: string;
+  allowedCategories: EvidenceOnlyCategory[];
+  requiredChecks: string[];
+}
+
+export interface SharedEvidenceOnlyDeclaration {
+  category: EvidenceOnlyCategory;
+  policyVersion: string;
+  policyDigest: string;
+  requiredChecks: string[];
 }

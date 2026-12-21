@@ -311,32 +311,27 @@ export interface SourceManifest {
   baseRevision: string;
   files: Array<{ path: string; digest: string; mode: 'file' | 'executable' | 'deleted' }>;
 }
-export async function collectSourceManifest(
-  root: string,
-  repositoryId: string,
-  baseRevision: string,
-  paths: string[],
-): Promise<SourceManifest> {
-  await canonicalRoot(root);
-  ensure(/^[a-f0-9]{40,64}$/.test(baseRevision), 'invalid base revision');
-  paths.forEach(sourcePath);
-  ensure(
-    new Set(paths).size === paths.length && paths.length > 0 && paths.length <= 10000,
-    'invalid path grants',
-  );
-  const changed = (
-    await git(root, ['diff', '--no-ext-diff', '--name-only', '-z', baseRevision, '--'])
+async function diffChangedPaths(root: string, baseRevision: string): Promise<string[]> {
+  return (
+    await git(root, [
+      'diff',
+      '--no-ext-diff',
+      '--no-renames',
+      '--name-only',
+      '-z',
+      baseRevision,
+      '--',
+    ])
   )
     .split('\0')
     .filter(Boolean);
-  const untracked = (await git(root, ['ls-files', '--others', '--exclude-standard', '-z']))
-    .split('\0')
-    .filter(Boolean);
-  const delta = [...new Set([...changed, ...untracked])].sort();
-  ensure(
-    canonicalCrewPayload([...paths].sort()) === canonicalCrewPayload(delta),
-    'unlisted source delta or ungranted path',
-  );
+}
+async function buildSourceManifestFiles(
+  root: string,
+  repositoryId: string,
+  baseRevision: string,
+  delta: string[],
+): Promise<SourceManifest> {
   const files: SourceManifest['files'] = [];
   for (const path of delta) {
     sourcePath(path);
@@ -360,6 +355,76 @@ export async function collectSourceManifest(
     }
   }
   return checked<SourceManifest>('SourceManifest', { repositoryId, baseRevision, files });
+}
+export async function collectSourceManifest(
+  root: string,
+  repositoryId: string,
+  baseRevision: string,
+  paths: string[],
+): Promise<SourceManifest> {
+  await canonicalRoot(root);
+  ensure(/^[a-f0-9]{40,64}$/.test(baseRevision), 'invalid base revision');
+  paths.forEach(sourcePath);
+  ensure(
+    new Set(paths).size === paths.length && paths.length > 0 && paths.length <= 10000,
+    'invalid path grants',
+  );
+  const changed = await diffChangedPaths(root, baseRevision);
+  const untracked = (await git(root, ['ls-files', '--others', '--exclude-standard', '-z']))
+    .split('\0')
+    .filter(Boolean);
+  const delta = [...new Set([...changed, ...untracked])].sort();
+  ensure(
+    canonicalCrewPayload([...paths].sort()) === canonicalCrewPayload(delta),
+    'unlisted source delta or ungranted path',
+  );
+  return buildSourceManifestFiles(root, repositoryId, baseRevision, delta);
+}
+async function collectLegacyRenameManifest(
+  root: string,
+  repositoryId: string,
+  baseRevision: string,
+  reviewedSha: string,
+  paths: string[],
+): Promise<SourceManifest> {
+  await canonicalRoot(root);
+  ensure(
+    /^[a-f0-9]{40,64}$/.test(baseRevision) && /^[a-f0-9]{40,64}$/.test(reviewedSha),
+    'invalid commit revision',
+  );
+  paths.forEach(sourcePath);
+  ensure(
+    new Set(paths).size === paths.length && paths.length > 0 && paths.length <= 10000,
+    'invalid path grants',
+  );
+  ensure(
+    (await git(root, ['rev-parse', '--verify', 'HEAD'])).trim() === reviewedSha,
+    'reviewed HEAD mismatch',
+  );
+  ensure(
+    (await git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all'])) === '',
+    'legacy rename verification requires a clean worktree',
+  );
+  const legacyPaths = (
+    await git(root, [
+      'diff',
+      '--no-ext-diff',
+      '--find-renames',
+      '--name-only',
+      '-z',
+      baseRevision,
+      reviewedSha,
+      '--',
+    ])
+  )
+    .split('\0')
+    .filter(Boolean);
+  const delta = [...new Set(legacyPaths)].sort();
+  ensure(
+    canonicalCrewPayload([...paths].sort()) === canonicalCrewPayload(delta),
+    'unlisted source delta or ungranted path',
+  );
+  return buildSourceManifestFiles(root, repositoryId, baseRevision, delta);
 }
 interface Session {
   sessionId: string;
@@ -1647,6 +1712,7 @@ export class SharedRunner {
           undefined,
           job.controller.signal,
           review.baseSha,
+          review.reviewedSha,
         );
       } else if (assignment.kind === 'qa') {
         reviewId = sessions.beginReview(target, 'qa').id;
@@ -2070,13 +2136,13 @@ export class SharedRunner {
       return { name, status: 'pass' as const };
     });
     let verifiedSha: string | undefined;
+    let preservedReceipt:
+      { candidate: { baseSha: string; commitSha: string; sourceDigest: string } } | undefined;
     if (managed || result.delivery === 'runner') {
       await this.pool!.verifySlot(slot);
       try {
         const paths = [
-          ...(
-            await git(slot.path, ['diff', '--no-ext-diff', '--name-only', '-z', slot.baseSha, '--'])
-          ).split('\0'),
+          ...(await diffChangedPaths(slot.path, slot.baseSha)),
           ...(await git(slot.path, ['ls-files', '--others', '--exclude-standard', '-z'])).split(
             '\0',
           ),
@@ -2090,6 +2156,41 @@ export class SharedRunner {
         await collectSourceManifest(slot.path, workspace.repositoryId, slot.baseSha, paths);
         if (!(await this.canStart(job))) throw new Error('assignment fenced');
         verifiedSha = await this.pool!.commitEdits(slot);
+        const committedPaths = await diffChangedPaths(slot.path, slot.baseSha);
+        const committedManifest = await collectSourceManifest(
+          slot.path,
+          workspace.repositoryId,
+          slot.baseSha,
+          committedPaths,
+        );
+        const preCheckSourceDigest = digest(canonicalCrewPayload(committedManifest));
+        const originalProducerUserId = this.session?.userId;
+        ensure(originalProducerUserId, 'session user identity required to preserve candidate');
+        try {
+          const receipt = await this.pool!.preserveCandidate(slot, {
+            expectedCommitSha: verifiedSha,
+            repositoryId: workspace.repositoryId,
+            originalProducerMemberId: assignment.memberId,
+            originalProducerUserId,
+            sourceDigest: preCheckSourceDigest,
+            preservedAt: new Date(this.now()).toISOString(),
+          });
+          preservedReceipt = receipt;
+          this.event('candidate_preserved', {
+            assignmentId: assignment.assignmentId,
+            runId: receipt.candidate.runId,
+            taskId: receipt.candidate.taskId,
+            attempt: receipt.candidate.workAttempt,
+            commitSha: receipt.candidate.commitSha,
+            treeSha: receipt.candidate.treeSha,
+            sourceDigest: receipt.candidate.sourceDigest,
+            ref: receipt.ref,
+            durability: receipt.durability,
+            receiptDigest: receipt.receiptDigest,
+          });
+        } catch {
+          throw new WorkerCheckError('candidate preservation failed');
+        }
       } catch (error) {
         if (error instanceof GitGuardError || error instanceof WorkerCheckError) throw error;
         throw new WorkerCheckError('runner commit failed');
@@ -2110,11 +2211,7 @@ export class SharedRunner {
       ensure(reviewedSha && slot.branch, 'worker Git result is missing');
       if (verifiedSha && reviewedSha !== verifiedSha)
         throw new WorkerCheckError('verification revision changed');
-      const paths = (
-        await git(slot.path, ['diff', '--no-ext-diff', '--name-only', '-z', baseSha, '--'])
-      )
-        .split('\0')
-        .filter(Boolean);
+      const paths = await diffChangedPaths(slot.path, baseSha);
       const manifest = await collectSourceManifest(
         slot.path,
         workspace.repositoryId,
@@ -2123,6 +2220,14 @@ export class SharedRunner {
       );
       const source = canonicalCrewPayload(manifest);
       const sourceDigest = digest(source);
+      if (preservedReceipt) {
+        if (baseSha !== preservedReceipt.candidate.baseSha)
+          throw new WorkerCheckError('preserved candidate base mismatch');
+        if (reviewedSha !== preservedReceipt.candidate.commitSha)
+          throw new WorkerCheckError('preserved candidate revision mismatch');
+        if (sourceDigest !== preservedReceipt.candidate.sourceDigest)
+          throw new WorkerCheckError('preserved candidate source digest mismatch');
+      }
       const evidence = canonicalCrewPayload({
         kind: 'postbox-worktree',
         runId: slot.runId,
@@ -2654,6 +2759,7 @@ export class SharedRunner {
           undefined,
           this.shutdown.signal,
           target.baseSha,
+          target.reviewedSha,
         );
         const { integration } = await pool.completeReview(slot, 'SHIP', async () => {
           const current = await this.pendingPublications();
@@ -3004,6 +3110,7 @@ export class SharedRunner {
     checks?: SharedCheck[],
     signal?: AbortSignal,
     baseSha?: string,
+    legacyReviewedSha?: string,
   ) {
     ensure(
       artifacts.length <= 32 &&
@@ -3029,12 +3136,32 @@ export class SharedRunner {
     );
     if (workspace) {
       ensure(manifest.repositoryId === workspace.repositoryId, 'source repository mismatch');
-      const actual = await collectSourceManifest(
-        workspace.root,
-        workspace.repositoryId,
-        manifest.baseRevision,
-        manifest.files.map((file) => file.path),
-      );
+      const manifestPaths = manifest.files.map((file) => file.path);
+      let actual: SourceManifest;
+      try {
+        actual = await collectSourceManifest(
+          workspace.root,
+          workspace.repositoryId,
+          manifest.baseRevision,
+          manifestPaths,
+        );
+      } catch (error) {
+        if (
+          !legacyReviewedSha ||
+          !(error instanceof Error) ||
+          error.message !== 'unlisted source delta or ungranted path'
+        )
+          throw error;
+        // Read-side compatibility for already-published baseline rename manifests
+        // pinned to the exact reviewed commit on a clean checkout.
+        actual = await collectLegacyRenameManifest(
+          workspace.root,
+          workspace.repositoryId,
+          manifest.baseRevision,
+          legacyReviewedSha,
+          manifestPaths,
+        );
+      }
       ensure(
         canonicalCrewPayload(actual) === canonicalCrewPayload(manifest),
         'source files differ from shared snapshot',

@@ -764,6 +764,7 @@ export class SharedService {
         reviewIndependence,
         baseBranch,
         strictIssueSections,
+        evidenceOnlyPolicy,
       } = record;
       return {
         scopeId,
@@ -780,6 +781,9 @@ export class SharedService {
         ...(reviewIndependence === undefined ? {} : { reviewIndependence }),
         ...(baseBranch === undefined ? {} : { baseBranch }),
         ...(strictIssueSections === undefined ? {} : { strictIssueSections }),
+        ...(evidenceOnlyPolicy === undefined
+          ? {}
+          : { evidenceOnlyPolicy: structuredClone(evidenceOnlyPolicy) }),
       };
     });
   }
@@ -1056,6 +1060,9 @@ export class SharedService {
               ? 'required'
               : undefined),
           baseBranch: scope.baseBranch,
+          ...(scope.evidenceOnlyPolicy
+            ? { evidenceOnlyPolicy: structuredClone(scope.evidenceOnlyPolicy) }
+            : {}),
           projectionState: 'pending',
           taskLabels: {},
           memberIdentities: [],
@@ -1153,6 +1160,38 @@ export class SharedService {
       throw new PostboxError('DESIGN_NOT_ACCEPTED', 'current pinned design authorization required');
     return { ...context, credential };
   }
+  private validateEvidenceOnlyDeclaration(
+    policy: Coordination.SharedEvidenceOnlyPolicy | undefined,
+    task: Pick<Coordination.SharedPlanTask, 'deliveryMode' | 'evidenceOnlyDeclaration'>,
+  ) {
+    if (task.deliveryMode === undefined || task.deliveryMode === 'source') {
+      if (task.evidenceOnlyDeclaration !== undefined)
+        throw new PostboxError(
+          'BAD_REQUEST',
+          'evidence-only declaration is forbidden for source delivery',
+        );
+      return;
+    }
+    reject(
+      policy?.enabled === true,
+      'evidence-only delivery is not enabled by pinned scope policy',
+    );
+    const declaration = task.evidenceOnlyDeclaration;
+    reject(declaration !== undefined, 'evidence-only declaration is required');
+    reject(
+      policy!.allowedCategories.includes(declaration!.category),
+      'evidence-only category is not allowed by pinned scope policy',
+    );
+    reject(
+      declaration!.policyVersion === policy!.policyVersion &&
+        declaration!.policyDigest === policy!.policyDigest,
+      'evidence-only policy pin does not match run policy',
+    );
+    reject(
+      subset(policy!.requiredChecks, declaration!.requiredChecks),
+      'evidence-only declaration cannot omit policy-required checks',
+    );
+  }
   private validateSharedPlan(tasks: Coordination.SharedPlanTask[]) {
     try {
       return sharedInitialPlan(tasks);
@@ -1249,6 +1288,8 @@ export class SharedService {
                 throw new PostboxError('CONFLICT', 'issue already mapped to another task');
             }
           }
+          for (const task of tasks)
+            this.validateEvidenceOnlyDeclaration(context.metadata.evidenceOnlyPolicy, task);
           const ids = new Map(tasks.map((t) => [t.key, newId()]));
           const now = this.clock.now().toISOString();
           context.metadata.requiredChecks = [...context.scope.requiredChecks];
@@ -1279,6 +1320,10 @@ export class SharedService {
               reviewCapabilities: placed.get(task.key)!.reviewCapabilities,
               integration: task.integration,
               ...(task.selectedMemberId ? { selectedMemberId: task.selectedMemberId } : {}),
+              ...(task.deliveryMode ? { deliveryMode: task.deliveryMode } : {}),
+              ...(task.evidenceOnlyDeclaration
+                ? { evidenceOnlyDeclaration: structuredClone(task.evidenceOnlyDeclaration) }
+                : {}),
             };
             projection.tasks[id] = {
               substantial: task.substantial,
@@ -2732,6 +2777,10 @@ export class SharedService {
       state,
       attempt: task.attempt,
       dependsOn: task.dependsOn,
+      ...(label.deliveryMode ? { deliveryMode: label.deliveryMode } : {}),
+      ...(label.evidenceOnlyDeclaration
+        ? { evidenceOnlyDeclaration: structuredClone(label.evidenceOnlyDeclaration) }
+        : {}),
       ...(decisions.length ? { decisions } : {}),
       ...(blocker ? { blocker } : {}),
       ...(outcome
@@ -3090,6 +3139,16 @@ export class SharedService {
       taskId: task.id,
       attempt: task.attempt,
       requiredChecks: assignment.requiredChecks,
+      ...(context.metadata.taskLabels[task.id]?.deliveryMode
+        ? { deliveryMode: context.metadata.taskLabels[task.id]!.deliveryMode }
+        : {}),
+      ...(context.metadata.taskLabels[task.id]?.evidenceOnlyDeclaration
+        ? {
+            evidenceOnlyDeclaration: structuredClone(
+              context.metadata.taskLabels[task.id]!.evidenceOnlyDeclaration!,
+            ),
+          }
+        : {}),
       context: [
         ...rework,
         guidance,
@@ -3101,6 +3160,9 @@ export class SharedService {
       ...this.decisionContext(context.metadata, task.id),
       ...(kind === 'review' ? { sourceDigest: assignment.sourceDigest } : {}),
     };
+  }
+  private isEvidenceOnlyTask(metadata: Coordination.SharedRunRecord, taskId: string): boolean {
+    return metadata.taskLabels[taskId]?.deliveryMode === 'evidence_only';
   }
   private decisionContext(metadata: Coordination.SharedRunRecord, taskId?: string) {
     const decisions = this.taskDecisions(metadata, taskId);
@@ -3142,6 +3204,11 @@ export class SharedService {
       (input.kind === 'review' && invitation.sourceDigest !== input.expectedSourceDigest)
     )
       throw new PostboxError('STALE_ASSIGNMENT', 'task/source attempt changed');
+    if (input.kind === 'work' && this.isEvidenceOnlyTask(context.metadata, input.taskId))
+      throw new PostboxError(
+        'FORBIDDEN',
+        'evidence-only delivery fulfillment is disabled until A5/C2',
+      );
     const design =
       input.kind === 'planning'
         ? this.designAuthorization(context.scope, input.runId, input.designReviewReceiptId)
@@ -4085,6 +4152,18 @@ export class SharedService {
       ))
         if (invitation.attempt !== task.attempt)
           this.retireInvitation(invitation, 'task attempt superseded');
+      if (this.isEvidenceOnlyTask(metadata, task.id)) {
+        // Approved evidence-only declarations stay visible and pinned, but
+        // executable work invitations/claims are withheld until A5/C2.
+        for (const invitation of context.coordination.invitations.filter(
+          (invite) =>
+            invite.taskId === task.id && invite.kind === 'work' && invite.state !== 'retired',
+        ))
+          this.retireInvitation(invitation, 'evidence-only execution disabled until A5/C2');
+        if (task.state === 'ready')
+          this.store.updateTask({ ...task, state: 'blocked', updatedAt: now });
+        continue;
+      }
       if (
         (task.state === 'blocked' || task.state === 'ready') &&
         this.prerequisites(context.metadata, context.scope, task)
@@ -4451,6 +4530,11 @@ export class SharedService {
     input: Coordination.SharedOutcomeInput,
   ) {
     if (input.outcome !== 'completed') return;
+    if (context.metadata.taskLabels[input.taskId]?.deliveryMode === 'evidence_only')
+      throw new PostboxError(
+        'FORBIDDEN',
+        'evidence-only delivery fulfillment is disabled until A5/C2',
+      );
     reject(
       new Set(input.checks.map((check) => check.name)).size === input.checks.length,
       'duplicate check names',
@@ -5094,6 +5178,8 @@ export class SharedService {
                 'selected member not eligible',
               );
             }
+          for (const definition of input.newTasks)
+            this.validateEvidenceOnlyDeclaration(context.metadata.evidenceOnlyPolicy, definition);
           const mappedIssues = this.store
             .listSharedRuns(this.tenantId)
             .flatMap((r) =>
@@ -5139,6 +5225,10 @@ export class SharedService {
               integration: false,
               ...(definition.selectedMemberId
                 ? { selectedMemberId: definition.selectedMemberId }
+                : {}),
+              ...(definition.deliveryMode ? { deliveryMode: definition.deliveryMode } : {}),
+              ...(definition.evidenceOnlyDeclaration
+                ? { evidenceOnlyDeclaration: structuredClone(definition.evidenceOnlyDeclaration) }
                 : {}),
             };
             projection.tasks[id] = {
