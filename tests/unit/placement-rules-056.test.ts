@@ -36,15 +36,24 @@ import {
   MAX_CAPABILITY_TAGS,
   MAX_CAPABILITY_TAG_LENGTH,
   MAX_GLOB_PATTERN_LENGTH,
+  MAX_CHECK_ID_LENGTH,
+  MAX_CHECK_PINS,
   MAX_PLACEMENT_RULES,
+  MAX_REQUIRED_CHECKS,
   PLACEMENT_ROLES,
+  VERIFICATION_STAGES,
+  deriveEffectiveVerificationPolicy,
   evaluateCapabilityStarvation,
   evaluatePlacementCapabilities,
+  evaluatePlacementChecks,
+  evaluateStageRequiredChecks,
   extractPathsFromText,
   formatCapabilityStarvationDetail,
   isValidCapabilityTag,
+  isValidCheckId,
   matchGlob,
   mergeRequiredCapabilities,
+  mergeRequiredChecks,
   normalizeRepoPath,
   validatePlacementConfig,
   type PlacementRule,
@@ -1631,5 +1640,435 @@ describe('056 FR-005 postbox service install|status|uninstall', () => {
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
+  });
+});
+
+describe('B1 opaque verification check IDs and effective policy', () => {
+  const digestA = 'a'.repeat(64);
+  const digestB = 'b'.repeat(64);
+  const digestC = 'c'.repeat(64);
+
+  it('resolves QA-only opaque check ID without affecting dev/reviewer or capabilities', () => {
+    const qaOnlyRule: PlacementRule = {
+      id: 'qa-synthetic-smoke',
+      match: {
+        labels: ['ui'],
+        paths: ['ui/**'],
+        roles: ['qa'],
+      },
+      requireChecks: ['synthetic.qa-browser-smoke'],
+    };
+    const validated = validatePlacementConfig({ rules: [qaOnlyRule] });
+    expect(validated.rules).toEqual([qaOnlyRule]);
+
+    expect(
+      evaluatePlacementChecks(validated.rules, {
+        issueLabels: ['ui'],
+        paths: ['ui/app.ts'],
+        role: 'qa',
+      }),
+    ).toEqual(['synthetic.qa-browser-smoke']);
+
+    expect(
+      evaluatePlacementChecks(validated.rules, {
+        issueLabels: ['ui'],
+        paths: ['ui/app.ts'],
+        role: 'dev',
+      }),
+    ).toEqual([]);
+
+    expect(
+      evaluatePlacementChecks(validated.rules, {
+        issueLabels: ['ui'],
+        paths: ['ui/app.ts'],
+        role: 'reviewer',
+      }),
+    ).toEqual([]);
+
+    // Capability tags stay strictly separate from check IDs.
+    expect(
+      evaluatePlacementCapabilities(validated.rules, {
+        issueLabels: ['ui'],
+        paths: ['ui/app.ts'],
+        role: 'qa',
+      }),
+    ).toEqual([]);
+  });
+
+  it('accepts arbitrary unknown opaque check IDs and rejects invalid IDs and malformed pins', () => {
+    expect(MAX_REQUIRED_CHECKS).toBe(31);
+    expect(MAX_CHECK_ID_LENGTH).toBe(128);
+    expect(MAX_CHECK_PINS).toBe(64);
+    expect(VERIFICATION_STAGES).toEqual(['work', 'review', 'qa']);
+
+    // Arbitrary previously unknown opaque check ID (no hardcoded tool/lang/profile enum).
+    const opaque = 'vendor-x/custom_profile:v9.4';
+    expect(isValidCheckId(opaque)).toBe(true);
+    expect(isValidCheckId('qa')).toBe(true);
+    expect(
+      validatePlacementConfig({
+        policyVersion: 'policy-2026.1',
+        rules: [
+          {
+            id: 'opaque-rule',
+            match: { labels: ['any-label'] },
+            requireChecks: [opaque],
+          },
+        ],
+        checks: {
+          [opaque]: {
+            profileVersion: '2.0.0',
+            profileDigest: digestA,
+            inputsDigest: digestB,
+            requiredCapabilities: ['custom-host'],
+          },
+        },
+      }),
+    ).toEqual({
+      policyVersion: 'policy-2026.1',
+      rules: [
+        {
+          id: 'opaque-rule',
+          match: { labels: ['any-label'] },
+          requireChecks: [opaque],
+        },
+      ],
+      checks: {
+        [opaque]: {
+          profileVersion: '2.0.0',
+          profileDigest: digestA,
+          inputsDigest: digestB,
+          requiredCapabilities: ['custom-host'],
+        },
+      },
+    });
+
+    // Invalid check IDs: empty, whitespace, control chars, over-length.
+    for (const badId of [
+      '',
+      '   ',
+      'has space',
+      'tab\there',
+      'ctrl\u0000char',
+      'a'.repeat(129),
+      42,
+      null,
+    ]) {
+      expect(isValidCheckId(badId)).toBe(false);
+      const err = caught(() =>
+        validatePlacementConfig({
+          rules: [{ id: 'bad', match: { labels: ['x'] }, requireChecks: [badId] }],
+        }),
+      );
+      expect(err.code).toBe('INVALID_BODY');
+      expect(err.message).toContain('placement.rules[0] (bad): requireChecks[0]');
+    }
+
+    // Duplicate check ID in a single rule rejects with INVALID_BODY.
+    expectInvalid(
+      {
+        rules: [
+          {
+            id: 'dup-check',
+            match: { labels: ['x'] },
+            requireChecks: ['synthetic.a', 'synthetic.a'],
+          },
+        ],
+      },
+      'placement.rules[0] (dup-check)',
+      /duplicates/,
+    );
+
+    // Empty requireChecks or over-limit rejects with INVALID_BODY.
+    expectInvalid(
+      { rules: [{ id: 'empty-checks', match: { labels: ['x'] }, requireChecks: [] }] },
+      'placement.rules[0] (empty-checks)',
+      'requireChecks must be a non-empty array',
+    );
+    expectInvalid(
+      {
+        rules: [
+          {
+            id: 'too-many-checks',
+            match: { labels: ['x'] },
+            requireChecks: Array.from({ length: 32 }, (_, i) => `chk-${i}`),
+          },
+        ],
+      },
+      'placement.rules[0] (too-many-checks)',
+      'requireChecks exceeds the 31-check limit',
+    );
+
+    // Malformed checks pins: bad SHA-256 digest, uppercase digest, unknown/command fields, bad inputsDigest, reserved capability tag, non-object.
+    for (const badPin of [
+      { profileVersion: '1', profileDigest: 'not-a-digest' },
+      { profileVersion: '1', profileDigest: 'A'.repeat(64) },
+      { profileVersion: '1', profileDigest: digestA, inputsDigest: 'short' },
+      { profileVersion: '1', profileDigest: digestA, command: ['echo', 'hi'] },
+      { profileVersion: '1', profileDigest: digestA, script: 'rm -rf /' },
+      { profileVersion: '1', profileDigest: digestA, unknownField: true },
+      { profileVersion: '1', profileDigest: digestA, requiredCapabilities: ['qa'] },
+      { profileVersion: '', profileDigest: digestA },
+    ]) {
+      const err = caught(() =>
+        validatePlacementConfig({
+          rules: [],
+          checks: { 'synthetic.one': badPin },
+        }),
+      );
+      expect(err.code).toBe('INVALID_BODY');
+    }
+
+    expect(caught(() => validatePlacementConfig({ rules: [], checks: [] })).code).toBe(
+      'INVALID_BODY',
+    );
+    expect(
+      caught(() => validatePlacementConfig({ rules: [], policyVersion: 'bad version' })).code,
+    ).toBe('INVALID_BODY');
+    expect(
+      caught(() =>
+        validatePlacementConfig({
+          rules: [],
+          checks: { constructor: { profileVersion: '1', profileDigest: digestA } },
+        }),
+      ).code,
+    ).toBe('INVALID_BODY');
+    expect(
+      caught(() =>
+        validatePlacementConfig({
+          rules: [],
+          checks: JSON.parse(
+            '{"__proto__":{"profileVersion":"1","profileDigest":"' + digestA + '"}}',
+          ),
+        }),
+      ).code,
+    ).toBe('INVALID_BODY');
+  });
+
+  it('derives a deterministic canonical effective verification policy with SHA-256 digest', () => {
+    const configA = {
+      policyVersion: 'v2.1',
+      rules: [
+        {
+          id: 'qa-ui',
+          match: { labels: ['ui'], roles: ['qa'] as PlacementRule['match']['roles'] },
+          requireChecks: ['synthetic.qa-smoke'],
+        },
+        {
+          id: 'work-core',
+          match: { paths: ['core/**'], roles: ['dev'] as PlacementRule['match']['roles'] },
+          requireChecks: ['synthetic.core-verify'],
+        },
+      ],
+      checks: {
+        'synthetic.qa-smoke': {
+          profileVersion: '1.0',
+          profileDigest: digestA,
+          inputsDigest: digestB,
+          requiredCapabilities: ['browser'],
+        },
+        'synthetic.core-verify': {
+          profileVersion: '3.0',
+          profileDigest: digestC,
+        },
+      },
+    };
+    const configB = {
+      checks: {
+        'synthetic.core-verify': {
+          profileDigest: digestC,
+          profileVersion: '3.0',
+        },
+        'synthetic.qa-smoke': {
+          requiredCapabilities: ['browser'],
+          inputsDigest: digestB,
+          profileDigest: digestA,
+          profileVersion: '1.0',
+        },
+      },
+      rules: [
+        {
+          requireChecks: ['synthetic.qa-smoke'],
+          match: { roles: ['qa'] as PlacementRule['match']['roles'], labels: ['ui'] },
+          id: 'qa-ui',
+        },
+        {
+          requireChecks: ['synthetic.core-verify'],
+          match: { roles: ['dev'] as PlacementRule['match']['roles'], paths: ['core/**'] },
+          id: 'work-core',
+        },
+      ],
+      policyVersion: 'v2.1',
+    };
+
+    const policyA = deriveEffectiveVerificationPolicy(configA, {
+      issueLabels: ['ui'],
+      paths: ['core/mod.ts'],
+    });
+    const policyB = deriveEffectiveVerificationPolicy(configB, {
+      issueLabels: ['ui'],
+      paths: ['core/mod.ts'],
+    });
+
+    expect(policyA.policyVersion).toBe('v2.1');
+    expect(policyA.policyDigest).toMatch(/^[0-9a-f]{64}$/);
+    expect(policyA.policyDigest).toBe(policyB.policyDigest);
+    expect(policyA.stageChecks).toEqual({
+      work: ['synthetic.core-verify'],
+      review: [],
+      qa: ['synthetic.qa-smoke'],
+    });
+
+    // Changing any pinned field changes the policyDigest.
+    const policyChanged = deriveEffectiveVerificationPolicy(
+      { ...configA, policyVersion: 'v2.2' },
+      { issueLabels: ['ui'], paths: ['core/mod.ts'] },
+    );
+    expect(policyChanged.policyDigest).not.toBe(policyA.policyDigest);
+
+    // Mutating the input config after derivation cannot weaken the effective policy.
+    configA.rules[0]!.requireChecks = [];
+    configA.checks['synthetic.qa-smoke']!.profileDigest = '0'.repeat(64);
+    expect(policyA.rules[0]?.requireChecks).toEqual(['synthetic.qa-smoke']);
+    expect(policyA.checks['synthetic.qa-smoke']?.profileDigest).toBe(digestA);
+  });
+
+  it('merges checks monotonically and keeps stages strictly separable', () => {
+    expect(mergeRequiredChecks(['pinned.a'], ['added.b', 'pinned.a', 'bad id', ''])).toEqual([
+      'pinned.a',
+      'added.b',
+    ]);
+    // Pinned checks are always preserved and valid additions are never dropped at 31.
+    const fullPinned = Array.from({ length: 35 }, (_, i) => `mandatory.${i}`);
+    expect(mergeRequiredChecks(fullPinned, ['extra.x'])).toEqual([...fullPinned, 'extra.x']);
+
+    const policy = deriveEffectiveVerificationPolicy(
+      {
+        policyVersion: '1',
+        rules: [
+          {
+            id: 'qa-only',
+            match: { labels: ['needs-ui'], paths: ['web/**'], roles: ['qa'] },
+            requireChecks: ['synthetic.qa-only'],
+          },
+          {
+            id: 'work-only',
+            match: { paths: ['engine/**'], roles: ['dev'] },
+            requireChecks: ['synthetic.engine-work'],
+          },
+          {
+            id: 'review-only',
+            match: { paths: ['security/**'], roles: ['reviewer'] },
+            requireChecks: ['synthetic.sec-review'],
+          },
+        ],
+      },
+      { issueLabels: ['needs-ui'], paths: [] },
+    );
+
+    // Later edits/empty labels/amendments cannot drop pinned QA check.
+    expect(
+      evaluateStageRequiredChecks(policy, {
+        issueLabels: [],
+        plannedPaths: [],
+        actualPaths: [],
+        stage: 'qa',
+      }),
+    ).toEqual(['synthetic.qa-only']);
+
+    // Planned and actual paths can only ADD requirements for their own stage.
+    expect(
+      evaluateStageRequiredChecks(policy, {
+        issueLabels: [],
+        plannedPaths: ['engine/run.ts'],
+        actualPaths: ['web/view.ts', 'security/auth.ts'],
+        stage: 'work',
+      }),
+    ).toEqual(['synthetic.engine-work']);
+
+    expect(
+      evaluateStageRequiredChecks(policy, {
+        issueLabels: [],
+        plannedPaths: ['engine/run.ts'],
+        actualPaths: ['web/view.ts', 'security/auth.ts'],
+        stage: 'review',
+      }),
+    ).toEqual(['synthetic.sec-review']);
+
+    expect(
+      evaluateStageRequiredChecks(policy, {
+        issueLabels: [],
+        plannedPaths: ['engine/run.ts'],
+        actualPaths: ['security/auth.ts'],
+        stage: 'qa',
+      }),
+    ).toEqual(['synthetic.qa-only']);
+
+    // Mutating policy.rules after admission cannot remove pinned stageChecks.
+    policy.rules.length = 0;
+    expect(
+      evaluateStageRequiredChecks(policy, {
+        issueLabels: [],
+        plannedPaths: [],
+        actualPaths: [],
+        stage: 'qa',
+      }),
+    ).toEqual(['synthetic.qa-only']);
+  });
+
+  it('retains mandatory checks beyond 31 across matching rules and actual paths', () => {
+    const releaseChecks = Array.from({ length: 31 }, (_, i) => `release.check-${i}`);
+    const config = {
+      policyVersion: 'overflow-1',
+      rules: [
+        {
+          id: 'qa-release',
+          match: { labels: ['release'], roles: ['qa'] as PlacementRule['match']['roles'] },
+          requireChecks: releaseChecks,
+        },
+        {
+          id: 'qa-restricted',
+          match: {
+            labels: ['restricted'],
+            paths: ['restricted/**'],
+            roles: ['qa'] as PlacementRule['match']['roles'],
+          },
+          requireChecks: ['mandatory.extra'],
+        },
+      ],
+    };
+
+    // Admission with both labels retains all 32 deduplicated mandatory checks.
+    const policyBoth = deriveEffectiveVerificationPolicy(config, {
+      issueLabels: ['release', 'restricted'],
+      paths: [],
+    });
+    expect(policyBoth.stageChecks.qa).toHaveLength(32);
+    expect(policyBoth.stageChecks.qa).toEqual([...releaseChecks, 'mandatory.extra']);
+    expect(policyBoth.stageChecks.work).toEqual([]);
+    expect(policyBoth.stageChecks.review).toEqual([]);
+
+    // Admission with only release (31 checks), then actualPaths adding restricted/file, retains mandatory.extra.
+    const policyReleaseOnly = deriveEffectiveVerificationPolicy(config, {
+      issueLabels: ['release'],
+      paths: [],
+    });
+    expect(policyReleaseOnly.stageChecks.qa).toHaveLength(31);
+    const afterActualPath = evaluateStageRequiredChecks(policyReleaseOnly, {
+      issueLabels: [],
+      plannedPaths: [],
+      actualPaths: ['restricted/file'],
+      stage: 'qa',
+    });
+    expect(afterActualPath).toHaveLength(32);
+    expect(afterActualPath).toEqual([...releaseChecks, 'mandatory.extra']);
+    expect(
+      evaluateStageRequiredChecks(policyReleaseOnly, {
+        issueLabels: [],
+        plannedPaths: ['restricted/file'],
+        actualPaths: [],
+        stage: 'work',
+      }),
+    ).toEqual([]);
   });
 });

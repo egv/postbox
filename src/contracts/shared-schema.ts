@@ -8,6 +8,16 @@ import {
   type SharedOperation,
 } from '../domain/shared';
 import {
+  MAX_CAPABILITY_TAGS,
+  MAX_CAPABILITY_TAG_LENGTH,
+  MAX_CHECK_ID_LENGTH,
+  MAX_CHECK_PINS,
+  MAX_GLOB_PATTERN_LENGTH,
+  MAX_PLACEMENT_RULES,
+  MAX_REQUIRED_CHECKS,
+  PLACEMENT_ROLES,
+} from '../domain/placement-rules';
+import {
   ASSERTION_FAILURE_REASONS,
   PASS_VERIFICATION_REASONS,
   UNAVAILABLE_VERIFICATION_REASONS,
@@ -54,6 +64,7 @@ const scopeOptions = {
   baseBranch: string(255),
   strictIssueSections: flag,
   evidenceOnlyPolicy: ref('EvidenceOnlyPolicy'),
+  verificationPolicy: ref('VerificationPolicy'),
 };
 const assignmentKind = values('planning', 'work', 'review', 'qa');
 const waitReason = values(
@@ -200,6 +211,8 @@ const statusView = {
     deliveryPr: ref('DeliveryPullRequest'),
     followUpIssues: { type: 'array', items: ref('FollowUpIssueRecord') },
     decisionsDigest: taskDecisions,
+    effectiveVerificationPolicy: ref('EffectiveVerificationPolicy'),
+    qaChecks: { type: 'array', items: ref('VerificationCheckId'), uniqueItems: true },
   },
 };
 const qaBusProperties = {
@@ -452,6 +465,127 @@ const extendedDefinitions: Record<string, unknown> = {
     policyDigest: ref('Digest'),
     requiredChecks: { ...list(string(128), 32), minItems: 1, uniqueItems: true },
   }),
+  PlacementRole: values(...PLACEMENT_ROLES),
+  VerificationCheckId: {
+    type: 'string',
+    minLength: 1,
+    maxLength: MAX_CHECK_ID_LENGTH,
+    pattern: '^[A-Za-z0-9._:/-]+$',
+  },
+  VerificationRuleMatch: {
+    ...object(
+      {
+        labels: { type: 'array', items: string(128) },
+        paths: { type: 'array', items: string(MAX_GLOB_PATTERN_LENGTH) },
+        roles: {
+          ...list(ref('PlacementRole'), PLACEMENT_ROLES.length),
+          minItems: 1,
+          uniqueItems: true,
+        },
+      },
+      [],
+    ),
+    anyOf: [{ required: ['labels'] }, { required: ['paths'] }],
+  },
+  VerificationRule: {
+    ...object(
+      {
+        id: string(128),
+        match: ref('VerificationRuleMatch'),
+        requireCapabilities: {
+          ...list(string(MAX_CAPABILITY_TAG_LENGTH), MAX_CAPABILITY_TAGS),
+          minItems: 1,
+          uniqueItems: true,
+        },
+        requireChecks: {
+          ...list(ref('VerificationCheckId'), MAX_REQUIRED_CHECKS),
+          minItems: 1,
+          uniqueItems: true,
+        },
+      },
+      ['id', 'match'],
+    ),
+    anyOf: [{ required: ['requireCapabilities'] }, { required: ['requireChecks'] }],
+  },
+  ReadinessTime: {
+    type: 'string',
+    format: 'date-time',
+    pattern: '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,9})?(?:Z|[+-]\\d{2}:\\d{2})$',
+  },
+  VerificationVersionToken: {
+    type: 'string',
+    minLength: 1,
+    maxLength: 128,
+    pattern: '^[A-Za-z0-9._:/-]+$',
+  },
+  CapabilityTag: {
+    type: 'string',
+    minLength: 1,
+    maxLength: MAX_CAPABILITY_TAG_LENGTH,
+    pattern: '^[A-Za-z0-9._:/-]+$',
+  },
+  VerificationReadinessOffer: object({
+    scopeId: ref('Id'),
+    checkId: ref('VerificationCheckId'),
+    profileVersion: ref('VerificationVersionToken'),
+    profileDigest: ref('Digest'),
+    inputsDigest: ref('Digest'),
+    requiredCapabilities: {
+      ...list(ref('CapabilityTag'), MAX_CAPABILITY_TAGS),
+      uniqueItems: true,
+    },
+    probedAt: ref('ReadinessTime'),
+    expiresAt: ref('ReadinessTime'),
+    probeDigest: ref('Digest'),
+  }),
+  VerificationCheckPin: object(
+    {
+      profileVersion: ref('VerificationVersionToken'),
+      profileDigest: ref('Digest'),
+      inputsDigest: ref('Digest'),
+      requiredCapabilities: {
+        ...list(ref('CapabilityTag'), MAX_CAPABILITY_TAGS),
+        minItems: 1,
+        uniqueItems: true,
+      },
+    },
+    ['profileVersion', 'profileDigest'],
+  ),
+  VerificationPolicy: object(
+    {
+      policyVersion: string(128),
+      rules: list(ref('VerificationRule'), MAX_PLACEMENT_RULES),
+      checks: {
+        type: 'object',
+        additionalProperties: false,
+        maxProperties: MAX_CHECK_PINS,
+        patternProperties: {
+          [`^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9._:/-]{1,${MAX_CHECK_ID_LENGTH}}$`]:
+            ref('VerificationCheckPin'),
+        },
+      },
+    },
+    ['rules'],
+  ),
+  EffectiveVerificationPolicy: object({
+    policyVersion: string(128),
+    policyDigest: ref('Digest'),
+    rules: list(ref('VerificationRule'), MAX_PLACEMENT_RULES),
+    checks: {
+      type: 'object',
+      additionalProperties: false,
+      maxProperties: MAX_CHECK_PINS,
+      patternProperties: {
+        [`^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9._:/-]{1,${MAX_CHECK_ID_LENGTH}}$`]:
+          ref('VerificationCheckPin'),
+      },
+    },
+    stageChecks: object({
+      work: { type: 'array', items: ref('VerificationCheckId'), uniqueItems: true },
+      review: { type: 'array', items: ref('VerificationCheckId'), uniqueItems: true },
+      qa: { type: 'array', items: ref('VerificationCheckId'), uniqueItems: true },
+    }),
+  }),
   RunnerConfiguration: {
     ...legacy.RunnerConfiguration,
     properties: {
@@ -496,8 +630,19 @@ const extendedDefinitions: Record<string, unknown> = {
   },
   HostRegisterInput: {
     ...legacy.HostRegisterInput,
-    properties: { ...legacy.HostRegisterInput.properties, roles },
+    properties: {
+      ...legacy.HostRegisterInput.properties,
+      roles,
+      readiness: { ...list(ref('VerificationReadinessOffer'), 32), uniqueItems: true },
+    },
     allOf: qaOnlyRoles,
+  },
+  HeartbeatInput: {
+    ...legacy.HeartbeatInput,
+    properties: {
+      ...legacy.HeartbeatInput.properties,
+      readiness: { ...list(ref('VerificationReadinessOffer'), 32), uniqueItems: true },
+    },
   },
   GrantView: {
     ...legacy.GrantView,
@@ -506,7 +651,11 @@ const extendedDefinitions: Record<string, unknown> = {
   },
   SessionView: {
     ...legacy.SessionView,
-    properties: { ...legacy.SessionView.properties, roles },
+    properties: {
+      ...legacy.SessionView.properties,
+      roles,
+      readiness: { ...list(ref('VerificationReadinessOffer'), 32), uniqueItems: true },
+    },
   },
   ClaimInput: withQaBinding(legacy.ClaimInput, 'expectedIntegrationSha', 'expectedAttempt', [
     'taskId',
@@ -589,6 +738,8 @@ const extendedDefinitions: Record<string, unknown> = {
       decisions: taskDecisions,
       deliveryMode: ref('TaskDeliveryMode'),
       evidenceOnlyDeclaration: ref('EvidenceOnlyDeclaration'),
+      workChecks: { type: 'array', items: ref('VerificationCheckId'), uniqueItems: true },
+      reviewChecks: { type: 'array', items: ref('VerificationCheckId'), uniqueItems: true },
     },
   },
   ExecutionAssignment: {

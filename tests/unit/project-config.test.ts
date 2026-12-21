@@ -264,4 +264,96 @@ describe('ProjectConfigService (010 FR-002/FR-006)', () => {
       rmSync(outside, { recursive: true, force: true });
     }
   });
+
+  it('reads, validates, and preserves placement.rules requireChecks and profile pins', () => {
+    const repo = tmpRepo();
+    const digest = 'd'.repeat(64);
+    try {
+      writeCrewFile(
+        repo,
+        [
+          'maxParallelWorkers: 3',
+          'placement:',
+          '  policyVersion: "policy-1"',
+          '  rules:',
+          '    - id: qa-smoke',
+          '      match:',
+          '        labels: ["ui"]',
+          '        roles: ["qa"]',
+          '      requireChecks: ["synthetic.qa-browser-smoke"]',
+          '  checks:',
+          '    synthetic.qa-browser-smoke:',
+          '      profileVersion: "1.0.0"',
+          `      profileDigest: "${digest}"`,
+          '      requiredCapabilities: ["browser"]',
+          '',
+        ].join('\n'),
+      );
+      const s = svc();
+      const loaded = s.read(repo);
+      expect(loaded.placement).toEqual({
+        policyVersion: 'policy-1',
+        rules: [
+          {
+            id: 'qa-smoke',
+            match: { labels: ['ui'], roles: ['qa'] },
+            requireChecks: ['synthetic.qa-browser-smoke'],
+          },
+        ],
+        checks: {
+          'synthetic.qa-browser-smoke': {
+            profileVersion: '1.0.0',
+            profileDigest: digest,
+            requiredCapabilities: ['browser'],
+          },
+        },
+      });
+
+      // Older settings clients omitting placement preserve the check rules and pins.
+      s.write(repo, { maxParallelWorkers: 5 });
+      const after = s.read(repo);
+      expect(after.maxParallelWorkers).toBe(5);
+      expect(after.placement).toEqual(loaded.placement);
+
+      // Existing 056 requireCapabilities-only configs remain backward compatible.
+      s.write(repo, {
+        placement: {
+          rules: [
+            {
+              id: 'legacy-ios',
+              match: { labels: ['ios'], roles: ['dev'] },
+              requireCapabilities: ['macos', 'xcode'],
+            },
+          ],
+        },
+      });
+      expect(s.read(repo).placement).toEqual({
+        rules: [
+          {
+            id: 'legacy-ios',
+            match: { labels: ['ios'], roles: ['dev'] },
+            requireCapabilities: ['macos', 'xcode'],
+          },
+        ],
+      });
+
+      // Symlinked crew.yaml is still rejected even with check rules.
+      const outside = tmpRepo();
+      try {
+        unlinkSync(join(repo, '.postbox', 'crew.yaml'));
+        const target = join(outside, 'target.yaml');
+        writeFileSync(
+          target,
+          'placement:\n  rules:\n    - id: x\n      match:\n        labels: ["ui"]\n      requireChecks: ["synthetic.x"]\n',
+          'utf8',
+        );
+        symlinkSync(target, join(repo, '.postbox', 'crew.yaml'));
+        expect(caught(() => s.read(repo)).code).toBe('FORBIDDEN');
+      } finally {
+        rmSync(outside, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
 });

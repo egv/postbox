@@ -56,6 +56,8 @@ import type {
   SharedScopeRecord,
   SharedSessionRecord,
   SharedStatusInput,
+  SharedReadinessCheckHistory,
+  SharedVerificationReadinessOffer,
 } from '../domain/shared';
 import {
   parseSharedInput,
@@ -68,20 +70,143 @@ import type { PresenceService } from './presence';
 import { sharedServiceAccess } from './shared-access';
 import { topologicalWaves } from './mission-control';
 import {
+  CAPABILITY_TAG_PATTERN,
+  CHECK_ID_PATTERN,
+  MAX_CAPABILITY_TAG_LENGTH,
   MAX_CAPABILITY_TAGS,
+  deriveEffectiveVerificationPolicy,
   evaluateCapabilityStarvation,
   evaluatePlacementCapabilities,
+  evaluatePlacementChecks,
+  evaluateStageRequiredChecks,
   extractPathsFromText,
+  isValidCheckId,
   mergeRequiredCapabilities,
+  mergeRequiredChecks,
   validatePlacementConfig,
+  type EffectiveVerificationPolicy,
+  type PlacementConfig,
+  type PlacementRole,
   type PlacementRule,
   type PlacementRunMetadata,
+  type VerificationStage,
 } from '../domain/placement-rules';
 import { delimiter, isAbsolute } from 'node:path';
 import { loadConfig } from '../config/config';
 import { ProjectConfigService } from './project-config';
+import {
+  MAX_READINESS_CLOCK_SKEW_MS,
+  MAX_READINESS_TTL_MS,
+  MAX_READINESS_VERSION_LENGTH,
+  evaluateStageReadinessWait,
+  evaluateVerificationReadinessEligibility,
+  formatReadinessWaitDetail,
+  hasReadinessTransitionToReady,
+  isVerificationReadinessRequired,
+  parseStrictIsoTimestampMs,
+  sortedUniqueStrings,
+  type EligibilityStage,
+  type VerificationReadinessCandidate,
+  type VerificationReadinessEligibilityResult,
+  type VerificationReadinessWaitNotice,
+} from '../domain/verification-eligibility';
 
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
+const STAGE_TO_PLACEMENT_ROLE: Readonly<Record<VerificationStage, PlacementRole>> = {
+  work: 'dev',
+  review: 'reviewer',
+  qa: 'qa',
+};
+
+/**
+ * Pure, monotonic per-stage check derivation against an admission-pinned
+ * effective verification policy when verified actual changed paths are
+ * supplied (for task `work`/`review` or integrated `qa`).
+ *
+ * NOTE: Authoritative actual-diff/receipt ingestion is deferred to Phase C and
+ * is intentionally NOT performed by SharedService in B1b.
+ */
+export function deriveStageChecksWithActualPaths(
+  policy: EffectiveVerificationPolicy,
+  input: {
+    issueLabels?: readonly string[];
+    plannedPaths?: readonly string[];
+    actualPaths: readonly string[];
+    currentChecks?: readonly string[];
+    stage: VerificationStage;
+  },
+): string[] {
+  const evaluated = evaluateStageRequiredChecks(policy, {
+    issueLabels: input.issueLabels,
+    plannedPaths: input.plannedPaths,
+    actualPaths: input.actualPaths,
+    stage: input.stage,
+  });
+  return mergeRequiredChecks(input.currentChecks ?? [], evaluated);
+}
+
+/**
+ * True when an admission-pinned policy contains at least one path-matched
+ * `requireChecks` rule that could apply to `stage`. Because B1b has no
+ * authoritative actual-diff/receipt ingestion (deferred to Phase C), opted-in
+ * stages with potentially applicable path-based checks must fail closed before
+ * positive advancement rather than treating unobserved actual paths as empty
+ * or planned paths as exhaustive.
+ */
+export function hasUnverifiablePathChecks(
+  policy: EffectiveVerificationPolicy | undefined,
+  stage: VerificationStage,
+): boolean {
+  if (!policy) return false;
+  const role = STAGE_TO_PLACEMENT_ROLE[stage];
+  return policy.rules.some(
+    (rule) =>
+      Boolean(rule.requireChecks?.length) &&
+      Boolean(rule.match.paths?.length) &&
+      (!rule.match.roles?.length || rule.match.roles.includes(role)),
+  );
+}
+
+/**
+ * Deduplicated union of pinned mandatory checks attached to a stage (task/run
+ * stage check fields plus the admission-pinned effective policy stage list).
+ */
+function pinnedStageChecks(
+  metadata: Coordination.SharedRunRecord,
+  stage: VerificationStage,
+  taskId?: string,
+): string[] {
+  const taskLabel = taskId ? metadata.taskLabels[taskId] : undefined;
+  const stageChecks =
+    stage === 'work'
+      ? taskLabel?.workChecks
+      : stage === 'review'
+        ? taskLabel?.reviewChecks
+        : metadata.qaChecks;
+  return mergeRequiredChecks(
+    stageChecks ?? [],
+    metadata.effectiveVerificationPolicy?.stageChecks[stage] ?? [],
+  );
+}
+
+const QA_COMPLETION_GATE_MESSAGE =
+  'trusted verification check receipt authority is unavailable (deferred to Phase C); cannot complete or deliver run when pinned QA checks or path-based QA check rules apply';
+
+/**
+ * True when an opted-in run stage must fail closed because mandatory pinned
+ * checks or potentially applicable path-based check rules lack authoritative
+ * verification check receipts (deferred to Phase C).
+ */
+function stageVerificationGateBlocked(
+  metadata: Coordination.SharedRunRecord,
+  stage: VerificationStage,
+  taskId?: string,
+): boolean {
+  return (
+    hasUnverifiablePathChecks(metadata.effectiveVerificationPolicy, stage) ||
+    pinnedStageChecks(metadata, stage, taskId).length > 0
+  );
+}
 const subset = <T>(values: T[], ceiling: T[]) => values.every((value) => ceiling.includes(value));
 const canonicalRoles = (roles: Coordination.SharedTeamRole[]) => roles.map(normalizeSharedRole);
 const hasRole = (
@@ -100,7 +225,8 @@ const gitSha = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
 const waitingOnAuthor = 'waiting_on_github_author';
 type SharedIssueGate = { strictIssueSections?: boolean };
 /** Run placement metadata (056 FR-003) rides on the shared record next to `taskLabels`. */
-type SharedRunWithPlacement = Coordination.SharedRunRecord & PlacementRunMetadata;
+type SharedRunWithPlacement = Coordination.SharedRunRecord &
+  PlacementRunMetadata & { planningChecks?: string[] };
 /** Resolves a scope's declarative placement rules when none were set explicitly. */
 export type PlacementRulesResolver = (
   scope: SharedScopeRecord,
@@ -146,8 +272,27 @@ export function parseSharedRepoPaths(value: string | undefined): ReadonlyMap<str
   return mapped;
 }
 
-/** Rules attached to a scope record by an older settings client or the operator. */
-function attachedPlacementRules(scope: SharedScopeRecord): readonly PlacementRule[] {
+function isVerificationPolicyOptedIn(
+  config: PlacementConfig | undefined,
+): config is PlacementConfig {
+  if (!config) return false;
+  if (config.policyVersion !== undefined) return true;
+  if (config.checks !== undefined && Object.keys(config.checks).length > 0) return true;
+  return config.rules.some((rule) => (rule.requireChecks?.length ?? 0) > 0);
+}
+
+function validateScopeVerificationPolicy(value: unknown): PlacementConfig {
+  try {
+    return validatePlacementConfig(value, 'verificationPolicy');
+  } catch (error) {
+    if (error instanceof PostboxError && error.code === 'INVALID_BODY')
+      throw new PostboxError('BAD_REQUEST', error.message);
+    throw error;
+  }
+}
+
+/** Placement config attached to a scope record by an older settings client or the operator. */
+function attachedPlacementConfig(scope: SharedScopeRecord): PlacementConfig | undefined {
   const holders: unknown[] = [
     (scope as { placement?: unknown }).placement,
     (scope as { config?: unknown }).config,
@@ -156,9 +301,209 @@ function attachedPlacementRules(scope: SharedScopeRecord): readonly PlacementRul
     if (!holder || typeof holder !== 'object') continue;
     const placement = 'rules' in holder ? holder : (holder as { placement?: unknown }).placement;
     if (placement && typeof placement === 'object' && 'rules' in placement)
-      return validatePlacementConfig(placement).rules;
+      return validatePlacementConfig(placement);
   }
-  return [];
+  return undefined;
+}
+
+/**
+ * Combine repository/base placement config with an explicit scope-level
+ * verification policy without allowing colliding rule IDs or check pin merges
+ * to silently drop mandatory checks.
+ */
+function combinePlacementConfigs(
+  base: PlacementConfig | undefined,
+  override: PlacementConfig | undefined,
+): PlacementConfig | undefined {
+  if (!base) return override;
+  if (!override) return base;
+  const rules: PlacementRule[] = [...override.rules];
+  const seenIds = new Set(rules.map((rule) => rule.id));
+  const seenJson = new Set(rules.map((rule) => canonicalCrewPayload(rule)));
+  for (const rule of base.rules) {
+    if (seenJson.has(canonicalCrewPayload(rule))) continue;
+    let id = rule.id;
+    if (seenIds.has(id)) {
+      const baseId = rule.id.slice(0, 120);
+      let suffix = 0;
+      do {
+        id = suffix === 0 ? `repo:${baseId}` : `repo:${suffix}:${baseId}`.slice(0, 128);
+        suffix += 1;
+      } while (seenIds.has(id));
+    }
+    seenIds.add(id);
+    seenJson.add(canonicalCrewPayload(rule));
+    rules.push(id === rule.id ? rule : { ...rule, id });
+  }
+  const normalizedBaseChecks =
+    base.checks !== undefined
+      ? validatePlacementConfig({ checks: base.checks, rules: [] }, 'verificationPolicy').checks
+      : undefined;
+  const normalizedOverrideChecks =
+    override.checks !== undefined
+      ? validatePlacementConfig({ checks: override.checks, rules: [] }, 'verificationPolicy').checks
+      : undefined;
+  const checks: NonNullable<PlacementConfig['checks']> = { ...(normalizedBaseChecks ?? {}) };
+  for (const [checkId, overridePin] of Object.entries(normalizedOverrideChecks ?? {})) {
+    if (
+      Object.hasOwn(checks, checkId) &&
+      canonicalCrewPayload(checks[checkId]) !== canonicalCrewPayload(overridePin)
+    ) {
+      throw new PostboxError(
+        'CONFLICT',
+        `verificationPolicy.checks[${checkId}] conflicts with repository check pin`,
+      );
+    }
+    checks[checkId] = overridePin;
+  }
+  const policyVersion = override.policyVersion ?? base.policyVersion;
+  return validatePlacementConfig(
+    {
+      ...(policyVersion !== undefined ? { policyVersion } : {}),
+      ...(Object.keys(checks).length > 0 ? { checks } : {}),
+      rules,
+    },
+    'verificationPolicy',
+  );
+}
+const MAX_SEEN_PROBE_DIGESTS = 64;
+
+function appendUniqueDigest(existing: readonly string[], digest: string): string[] {
+  const next = existing.filter((d) => d !== digest);
+  next.push(digest);
+  return next.length > MAX_SEEN_PROBE_DIGESTS ? next.slice(-MAX_SEEN_PROBE_DIGESTS) : next;
+}
+
+function mergeReadinessBoundaryAtMs(
+  sessions: readonly SharedSessionRecord[],
+  scopeId: string,
+): number | undefined {
+  let boundary: number | undefined;
+  for (const session of sessions) {
+    if (session.scopeId !== scopeId || session.readinessBoundaryAtMs === undefined) continue;
+    boundary =
+      boundary === undefined
+        ? session.readinessBoundaryAtMs
+        : Math.max(boundary, session.readinessBoundaryAtMs);
+  }
+  return boundary;
+}
+
+function mergeReadinessHistories(
+  sessions: readonly SharedSessionRecord[],
+  scopeId: string,
+): Record<string, SharedReadinessCheckHistory> | undefined {
+  const ordered = sessions
+    .filter((s) => s.scopeId === scopeId && s.readinessHistory !== undefined)
+    .sort((a, b) => a.generation - b.generation);
+  if (ordered.length === 0) return undefined;
+  const merged: Record<string, SharedReadinessCheckHistory> = {};
+  for (const session of ordered) {
+    for (const [checkId, entry] of Object.entries(session.readinessHistory ?? {})) {
+      const prev = Object.hasOwn(merged, checkId) ? merged[checkId] : undefined;
+      let seen = prev ? [...prev.seenProbeDigests] : [];
+      for (const digest of entry.seenProbeDigests) {
+        seen = appendUniqueDigest(seen, digest);
+      }
+      const withdrawnAtMs =
+        prev?.withdrawnAtMs === undefined && entry.withdrawnAtMs === undefined
+          ? undefined
+          : Math.max(prev?.withdrawnAtMs ?? 0, entry.withdrawnAtMs ?? 0);
+      const lastProbedAtMs = prev
+        ? Math.max(prev.lastProbedAtMs, entry.lastProbedAtMs)
+        : entry.lastProbedAtMs;
+      merged[checkId] = {
+        lastProbedAtMs,
+        ...(withdrawnAtMs !== undefined ? { withdrawnAtMs } : {}),
+        ...(entry.activeProbeDigest !== undefined
+          ? {
+              activeProbeDigest: entry.activeProbeDigest,
+              activeOfferFingerprint: entry.activeOfferFingerprint,
+              activeSessionId: entry.activeSessionId,
+              activeGeneration: entry.activeGeneration,
+            }
+          : {}),
+        seenProbeDigests: seen,
+      };
+    }
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+function fenceReadinessHistory(
+  history: Record<string, SharedReadinessCheckHistory> | undefined,
+  nowMs: number,
+): Record<string, SharedReadinessCheckHistory> | undefined {
+  if (!history) return undefined;
+  const entries = Object.entries(history);
+  if (entries.length === 0) return undefined;
+  const fenced: Record<string, SharedReadinessCheckHistory> = {};
+  for (const [checkId, entry] of entries) {
+    const withdrawnAtMs = Math.max(entry.withdrawnAtMs ?? 0, nowMs);
+    fenced[checkId] = {
+      lastProbedAtMs: entry.lastProbedAtMs,
+      ...(withdrawnAtMs !== undefined ? { withdrawnAtMs } : {}),
+      seenProbeDigests: [...entry.seenProbeDigests],
+    };
+  }
+  return fenced;
+}
+
+function advanceReadinessHistory(
+  priorHistory: Record<string, SharedReadinessCheckHistory> | undefined,
+  acceptedOffers: readonly SharedVerificationReadinessOffer[] | undefined,
+  sessionId: string,
+  generation: number,
+  nowMs: number,
+  kind: 'register' | 'heartbeat',
+): Record<string, SharedReadinessCheckHistory> | undefined {
+  const next: Record<string, SharedReadinessCheckHistory> = {};
+  const offerByCheck = new Map<string, SharedVerificationReadinessOffer>();
+  for (const offer of acceptedOffers ?? []) {
+    offerByCheck.set(offer.checkId, offer);
+  }
+  for (const [checkId, entry] of Object.entries(priorHistory ?? {})) {
+    if (offerByCheck.has(checkId)) {
+      next[checkId] = {
+        ...entry,
+        seenProbeDigests: [...entry.seenProbeDigests],
+      };
+      continue;
+    }
+    const withdrawnAtMs = Math.max(entry.withdrawnAtMs ?? 0, nowMs);
+    next[checkId] = {
+      lastProbedAtMs: entry.lastProbedAtMs,
+      ...(withdrawnAtMs !== undefined ? { withdrawnAtMs } : {}),
+      seenProbeDigests: [...entry.seenProbeDigests],
+    };
+  }
+  for (const offer of acceptedOffers ?? []) {
+    const prev = Object.hasOwn(next, offer.checkId) ? next[offer.checkId] : undefined;
+    const probedAtMs = parseStrictIsoTimestampMs(offer.probedAt)!;
+    const fingerprint = canonicalCrewPayload(offer);
+    const isKeepAlive =
+      kind === 'heartbeat' &&
+      prev?.activeSessionId === sessionId &&
+      prev?.activeGeneration === generation &&
+      prev?.activeProbeDigest === offer.probeDigest;
+    if (isKeepAlive && prev) {
+      next[offer.checkId] = {
+        ...prev,
+        seenProbeDigests: [...prev.seenProbeDigests],
+      };
+      continue;
+    }
+    const seenProbeDigests = appendUniqueDigest(prev?.seenProbeDigests ?? [], offer.probeDigest);
+    next[offer.checkId] = {
+      lastProbedAtMs: prev ? Math.max(prev.lastProbedAtMs, probedAtMs) : probedAtMs,
+      activeProbeDigest: offer.probeDigest,
+      activeOfferFingerprint: fingerprint,
+      activeSessionId: sessionId,
+      activeGeneration: generation,
+      seenProbeDigests,
+    };
+  }
+  return Object.keys(next).length > 0 ? next : undefined;
 }
 const reject = (
   condition: unknown,
@@ -232,16 +577,28 @@ export class SharedService {
    * Precedence: explicit rules -> resolver -> the mapped repository's own
    * `.postbox/crew.yaml` -> rules attached to the scope -> none.
    */
-  private placementRules(scope: SharedScopeRecord): readonly PlacementRule[] {
+  private placementConfig(scope: SharedScopeRecord): PlacementConfig | undefined {
     const explicit = this.scopePlacementRules.get(scope.scopeId);
-    if (explicit) return explicit;
-    const resolved = this.placementRulesResolver?.(scope);
-    if (resolved) return resolved;
-    return this.repositoryPlacementRules(scope) ?? attachedPlacementRules(scope);
+    let base: PlacementConfig | undefined;
+    if (explicit) {
+      base = { rules: [...explicit] };
+    } else {
+      const resolved = this.placementRulesResolver?.(scope);
+      base = resolved
+        ? { rules: [...resolved] }
+        : (this.repositoryPlacementConfig(scope) ?? attachedPlacementConfig(scope));
+    }
+    if (scope.verificationPolicy === undefined) return base;
+    const scopePolicy = validateScopeVerificationPolicy(scope.verificationPolicy);
+    return combinePlacementConfigs(base, scopePolicy);
+  }
+
+  private placementRules(scope: SharedScopeRecord): readonly PlacementRule[] {
+    return this.placementConfig(scope)?.rules ?? [];
   }
 
   /**
-   * Placement rules from the repository's own `.postbox/crew.yaml` (056
+   * Placement config from the repository's own `.postbox/crew.yaml` (056
    * FR-002/FR-003), read through the same confined reader a legacy crew uses —
    * `lstat` + `O_NOFOLLOW`, the size bound, full validation, and the
    * `POSTBOX_REPO_ROOTS` allowlist in multi-tenant mode — whenever the operator
@@ -252,14 +609,14 @@ export class SharedService {
    * restart or an edited rule needs no cache to expire. `undefined` when the
    * operator mapped no checkout for the scope.
    */
-  private repositoryPlacementRules(scope: SharedScopeRecord): readonly PlacementRule[] | undefined {
+  private repositoryPlacementConfig(scope: SharedScopeRecord): PlacementConfig | undefined {
     const repoPath = this.sharedRepoPaths.get(`${scope.owner}/${scope.repository}`.toLowerCase());
     if (repoPath === undefined) return undefined;
     // Honors the engine's crew-file byte limit; the reader takes the repo-root
     // allowlist and auth mode from the environment itself, as every other
     // ProjectConfigService does.
     this.crewFileReader ??= new ProjectConfigService(loadConfig(process.env, this.config));
-    return this.crewFileReader.read(repoPath).placement?.rules ?? [];
+    return this.crewFileReader.read(repoPath).placement;
   }
 
   /**
@@ -288,27 +645,55 @@ export class SharedService {
     metadata: Coordination.SharedRunRecord,
     task: Coordination.SharedPlanTask,
     rules: readonly PlacementRule[],
-  ): { capabilities: string[]; reviewCapabilities: string[]; paths: string[] } {
+  ): {
+    capabilities: string[];
+    reviewCapabilities: string[];
+    workChecks: string[];
+    reviewChecks: string[];
+    paths: string[];
+  } {
     const paths = extractPathsFromText(`${task.title}\n${task.description}`);
     const context = {
       issueLabels: (metadata as SharedRunWithPlacement).issueLabels ?? [],
       paths,
     };
+    const policy = metadata.effectiveVerificationPolicy;
+    const capabilityRules = policy?.rules ?? rules;
     const union = (role: 'dev' | 'reviewer', planner: string[]) =>
       SharedService.unionCapabilities(
-        evaluatePlacementCapabilities(rules, { ...context, role }),
+        evaluatePlacementCapabilities(capabilityRules, { ...context, role }),
         planner,
       );
+    const workChecks = policy
+      ? evaluateStageRequiredChecks(policy, {
+          issueLabels: context.issueLabels,
+          plannedPaths: paths,
+          stage: 'work',
+        })
+      : [];
+    const reviewChecks = policy
+      ? evaluateStageRequiredChecks(policy, {
+          issueLabels: context.issueLabels,
+          plannedPaths: paths,
+          stage: 'review',
+        })
+      : [];
     return {
       paths,
       capabilities: union('dev', task.capabilities),
       reviewCapabilities: union('reviewer', task.reviewCapabilities),
+      workChecks,
+      reviewChecks,
     };
   }
 
   /** Rule-derived `pm` capabilities recorded at admission (056 FR-003); empty when no rule matched. */
   private planningCapabilitiesOf(metadata: Coordination.SharedRunRecord): string[] {
     return (metadata as SharedRunWithPlacement).planningCapabilities ?? [];
+  }
+
+  private planningChecksOf(metadata: Coordination.SharedRunRecord): string[] {
+    return (metadata as SharedRunWithPlacement).planningChecks ?? [];
   }
 
   private qaCapabilitiesOf(metadata: Coordination.SharedRunRecord): string[] {
@@ -403,6 +788,311 @@ export class SharedService {
     return notices;
   }
 
+  private requiredChecksForStage(
+    metadata: Coordination.SharedRunRecord,
+    kind: Coordination.SharedAssignmentKind,
+    taskId?: string,
+  ): string[] {
+    if (kind === 'planning') return this.planningChecksOf(metadata);
+    return pinnedStageChecks(metadata, kind, taskId);
+  }
+
+  private activeCredentialForSession(
+    session: SharedSessionRecord,
+    nowMs: number,
+  ): SharedCredential | undefined {
+    return this.config.credentials.find(
+      (c) =>
+        c.id === session.credentialId &&
+        c.audience === 'shared-v1' &&
+        c.revokedAt === null &&
+        Date.parse(c.expiresAt) > nowMs,
+    );
+  }
+
+  private currentCandidateAuthority(
+    scope: SharedScopeRecord,
+    session: SharedSessionRecord,
+    nowMs: number,
+    options?: {
+      requireNotDraining?: boolean;
+      role?: Coordination.CanonicalSharedRole;
+      kind?: Coordination.SharedAssignmentKind;
+      workspaceId?: string;
+      requireIsolatedWorkspace?: boolean;
+    },
+  ): { credential: SharedCredential; grant: SharedGrantRecord } | undefined {
+    if (
+      session.status !== 'active' ||
+      session.scopeId !== scope.scopeId ||
+      Date.parse(session.expiresAt) <= nowMs ||
+      (options?.requireNotDraining && session.activity === 'draining') ||
+      (options?.role && !hasRole(session, options.role))
+    ) {
+      return undefined;
+    }
+    const credential = this.activeCredentialForSession(session, nowMs);
+    if (
+      !credential ||
+      credential.userId !== session.userId ||
+      credential.poolId !== session.poolId
+    ) {
+      return undefined;
+    }
+    let grant: SharedGrantRecord;
+    try {
+      this.currentSession(credential, scope.scopeId, session.sessionId, session.generation);
+      grant = this.grant(credential, scope);
+    } catch (error) {
+      if (
+        error instanceof PostboxError &&
+        ['FORBIDDEN', 'NOT_FOUND', 'STALE_ASSIGNMENT'].includes(error.code)
+      ) {
+        return undefined;
+      }
+      throw error;
+    }
+    if (options?.role && (!hasRole(grant, options.role) || !hasRole(credential, options.role))) {
+      return undefined;
+    }
+    if (
+      options?.kind === 'planning' &&
+      (!credential.permissions.includes('plan') || !scope.plannerPoolIds.includes(grant.poolId))
+    ) {
+      return undefined;
+    }
+    const requireIsolated = Boolean(options?.requireIsolatedWorkspace || options?.kind === 'qa');
+    if (options?.workspaceId) {
+      if (
+        !session.workspaceIds.includes(options.workspaceId) ||
+        !grant.workspaces.some(
+          (w) =>
+            w.id === options.workspaceId &&
+            w.repositoryId === scope.repositoryId &&
+            (!requireIsolated || w.isolation === 'isolated'),
+        )
+      ) {
+        return undefined;
+      }
+    } else if (requireIsolated) {
+      if (
+        !session.workspaceIds.some((id) =>
+          grant.workspaces.some(
+            (w) =>
+              w.id === id && w.repositoryId === scope.repositoryId && w.isolation === 'isolated',
+          ),
+        )
+      ) {
+        return undefined;
+      }
+    }
+    return { credential, grant };
+  }
+
+  private evaluateSessionReadiness(
+    scopeId: string,
+    metadata: Coordination.SharedRunRecord,
+    stage: EligibilityStage,
+    requiredChecks: readonly string[],
+    session: SharedSessionRecord,
+    grantCapabilities: readonly string[] | undefined,
+    credentialCapabilities: readonly string[] | undefined,
+    nowMs: number,
+    requireNotDraining = true,
+  ): VerificationReadinessEligibilityResult {
+    return evaluateVerificationReadinessEligibility({
+      scopeId,
+      stage,
+      policy: metadata.effectiveVerificationPolicy,
+      requiredChecks,
+      session,
+      grantCapabilities,
+      credentialCapabilities,
+      nowMs,
+      requireNotDraining,
+      requireAuthorityLists: true,
+    });
+  }
+
+  /**
+   * 056 FR-003/FR-004: every waiting item whose required verification checks
+   * lack an approved pin (`unconfigured_mandatory_check`) or have no online,
+   * non-draining, role-authorized, readiness-fresh host (`waiting_unavailable`).
+   * Evaluated live through the same common eligibility module used by
+   * `inbox`, `claim`, `recover`, and `selectedMemberId` checks.
+   */
+  verificationReadinessWaits(
+    metadata: Coordination.SharedRunRecord,
+    scope: SharedScopeRecord,
+  ): VerificationReadinessWaitNotice[] {
+    const policy = metadata.effectiveVerificationPolicy;
+    if (!policy) return [];
+    const run = this.store.getCrewRun(this.tenantId, metadata.runId);
+    if (!run || ['done', 'failed', 'stopped'].includes(run.state)) return [];
+    if (metadata.reconciliation?.blocked) return [];
+    const nowMs = this.clock.now().getTime();
+    const sessions = this.store.listSharedSessions(this.tenantId, scope.scopeId);
+    const candidatesFor = (
+      role: Coordination.CanonicalSharedRole,
+      requiredCaps: readonly string[],
+      kind: Coordination.SharedAssignmentKind,
+      taskId?: string,
+      extra?: (session: SharedSessionRecord) => boolean,
+    ): VerificationReadinessCandidate[] => {
+      const pin = metadata.coordination?.replacementWorkspaces?.[this.workspaceKey(kind, taskId)];
+      return sessions.flatMap((session) => {
+        if (!subset([...requiredCaps], session.capabilities)) return [];
+        if (extra && !extra(session)) return [];
+        const authority = this.currentCandidateAuthority(scope, session, nowMs, {
+          requireNotDraining: true,
+          role,
+          kind,
+          workspaceId: pin,
+        });
+        if (!authority) return [];
+        return [
+          {
+            session,
+            grantCapabilities: authority.grant.capabilities,
+            credentialCapabilities: authority.credential.capabilities,
+          },
+        ];
+      });
+    };
+    const live = (assignment: Coordination.SharedAssignmentRecord) =>
+      this.held(assignment) && !this.leaseExpired(assignment);
+    const assignments = metadata.coordination?.assignments ?? [];
+    const waits: VerificationReadinessWaitNotice[] = [];
+    const record = (
+      label: string,
+      stage: EligibilityStage,
+      requiredChecks: string[],
+      candidates: readonly VerificationReadinessCandidate[],
+      taskId?: string,
+    ) => {
+      if (!isVerificationReadinessRequired(policy, requiredChecks)) return;
+      const result = evaluateStageReadinessWait({
+        scopeId: scope.scopeId,
+        stage,
+        policy,
+        requiredChecks,
+        candidates,
+        nowMs,
+      });
+      if (result.status === 'eligible') return;
+      waits.push({
+        label,
+        stage,
+        ...(taskId ? { taskId } : {}),
+        status: result.status,
+        requiredChecks: result.requiredChecks,
+        coveredChecks: result.coveredChecks,
+        missingChecks: result.missingChecks,
+        unconfiguredChecks: result.unconfiguredChecks,
+        singleHostEligible: result.singleHostEligible,
+        perCheck: result.perCheck,
+        onlineHostsChecked: result.onlineHostsChecked,
+        detail: formatReadinessWaitDetail(result),
+      });
+    };
+    if (
+      metadata.planningState === 'queued' &&
+      !this.questionBlocks(metadata) &&
+      !assignments.some(
+        (a) => a.kind === 'planning' && a.planningAttempt === metadata.planningAttempt && live(a),
+      )
+    ) {
+      const requiredChecks = this.requiredChecksForStage(metadata, 'planning');
+      record(
+        'Planning',
+        'planning',
+        requiredChecks,
+        candidatesFor('planner', this.planningCapabilitiesOf(metadata), 'planning'),
+      );
+    }
+    const tasks = this.store.listTasks(metadata.runId);
+    for (const task of tasks) {
+      const label = metadata.taskLabels[task.id];
+      if (!label) continue;
+      const claimed = (kind: Coordination.SharedAssignmentKind) =>
+        assignments.some(
+          (a) => a.kind === kind && a.taskId === task.id && a.attempt === task.attempt && live(a),
+        );
+      if (
+        (task.state === 'ready' || task.state === 'blocked') &&
+        this.prerequisites(metadata, scope, task, tasks) &&
+        !claimed('work')
+      ) {
+        const requiredChecks = this.requiredChecksForStage(metadata, 'work', task.id);
+        record(
+          label.title,
+          'work',
+          requiredChecks,
+          candidatesFor('worker', label.capabilities, 'work', task.id, (session) =>
+            !label.selectedMemberId
+              ? true
+              : metadata.memberIdentities.some(
+                  (m) =>
+                    m.memberId === label.selectedMemberId &&
+                    m.sessionId === session.sessionId &&
+                    m.role === 'worker',
+                ),
+          ),
+          task.id,
+        );
+      } else if (
+        task.state === 'completed' &&
+        !this.accepted(metadata, scope, task) &&
+        !this.questionBlocks(metadata, task.id) &&
+        !claimed('review')
+      ) {
+        const outcome = this.outcomeFor(metadata, task);
+        const producer =
+          outcome?.sourceDigest &&
+          metadata.coordination?.assignments.find((a) => a.assignmentId === outcome.assignmentId);
+        if (outcome?.sourceDigest && producer) {
+          const requiredChecks = this.requiredChecksForStage(metadata, 'review', task.id);
+          record(
+            `${label.title} (review)`,
+            'review',
+            requiredChecks,
+            candidatesFor(
+              'reviewer',
+              label.reviewCapabilities,
+              'review',
+              task.id,
+              (session) =>
+                !this.requiresDistinctReviewUser(scope) || producer.userId !== session.userId,
+            ),
+            task.id,
+          );
+        }
+      }
+    }
+    if (
+      metadata.qaState === 'in_qa' &&
+      !this.questionBlocks(metadata) &&
+      !assignments.some(
+        (a) =>
+          a.kind === 'qa' &&
+          a.attempt === metadata.qaAttempt &&
+          a.reviewedIntegrationSha === metadata.reviewedIntegrationSha &&
+          live(a),
+      )
+    ) {
+      const requiredChecks = this.requiredChecksForStage(metadata, 'qa');
+      record(
+        'QA',
+        'qa',
+        requiredChecks,
+        candidatesFor('qa', this.qaCapabilitiesOf(metadata), 'qa', undefined, (session) =>
+          this.independentQa(scope, metadata, session.userId),
+        ),
+      );
+    }
+    return waits;
+  }
+
   /**
    * Run-level QA capabilities: issue labels plus every planned task's paths,
    * unioned across amendments so rule-derived tags are never weakened.
@@ -419,6 +1109,28 @@ export class SharedService {
     });
     const qaCapabilities = mergeRequiredCapabilities(this.qaCapabilitiesOf(metadata), derived);
     if (qaCapabilities.length) (metadata as SharedRunWithPlacement).qaCapabilities = qaCapabilities;
+  }
+
+  /**
+   * Run-level QA check IDs: evaluated exclusively against the run's
+   * admission-pinned `effectiveVerificationPolicy` and merged monotonically so
+   * later config edits or amendments can never weaken mandatory QA gates.
+   */
+  private unionQaChecks(
+    metadata: Coordination.SharedRunRecord,
+    plannedPaths: readonly string[],
+    actualPaths: readonly string[] = [],
+  ): void {
+    const policy = metadata.effectiveVerificationPolicy;
+    if (!policy) return;
+    const evaluated = evaluateStageRequiredChecks(policy, {
+      issueLabels: (metadata as SharedRunWithPlacement).issueLabels ?? [],
+      plannedPaths,
+      actualPaths,
+      stage: 'qa',
+    });
+    const qaChecks = mergeRequiredChecks(metadata.qaChecks ?? [], evaluated);
+    if (qaChecks.length) metadata.qaChecks = qaChecks;
   }
 
   onTelemetryInvalidated(listener: (tenantId: string) => void): void {
@@ -737,9 +1449,16 @@ export class SharedService {
       if ((existing?.revision ?? 0) !== input.expectedRevision)
         throw new PostboxError('STALE_REVISION', 'scope revision changed');
       const fields = sharedFields(input);
+      const validatedPolicy =
+        fields.verificationPolicy === undefined
+          ? undefined
+          : validateScopeVerificationPolicy(fields.verificationPolicy);
       const now = this.clock.now().toISOString();
       const record: SharedScopeRecord & SharedIssueGate = {
         ...fields,
+        ...(validatedPolicy === undefined
+          ? {}
+          : { verificationPolicy: structuredClone(validatedPolicy) }),
         ...(existing?.mailboxes ? { mailboxes: existing.mailboxes } : {}),
         tenantId: this.tenantId,
         revision: (existing?.revision ?? 0) + 1,
@@ -765,6 +1484,7 @@ export class SharedService {
         baseBranch,
         strictIssueSections,
         evidenceOnlyPolicy,
+        verificationPolicy,
       } = record;
       return {
         scopeId,
@@ -784,6 +1504,9 @@ export class SharedService {
         ...(evidenceOnlyPolicy === undefined
           ? {}
           : { evidenceOnlyPolicy: structuredClone(evidenceOnlyPolicy) }),
+        ...(verificationPolicy === undefined
+          ? {}
+          : { verificationPolicy: structuredClone(verificationPolicy) }),
       };
     });
   }
@@ -889,6 +1612,177 @@ export class SharedService {
       );
     return grant;
   }
+  private validateReadinessOffers(
+    credential: SharedCredential,
+    grant: SharedGrantRecord,
+    scope: SharedScopeRecord,
+    sessionCapabilities: string[],
+    rawOffers: SharedVerificationReadinessOffer[] | undefined,
+    priorHistory: Record<string, SharedReadinessCheckHistory> | undefined,
+    priorBoundaryAtMs: number | undefined,
+    context: { kind: 'register' | 'heartbeat'; sessionId?: string; generation: number },
+    nowMs: number,
+  ): SharedVerificationReadinessOffer[] | undefined {
+    if (rawOffers === undefined) return undefined;
+    if (rawOffers.length === 0) return [];
+    const checks = this.placementConfig(scope)?.checks;
+    const seenCheckIds = new Set<string>();
+    const normalized: SharedVerificationReadinessOffer[] = [];
+    for (const offer of rawOffers) {
+      if (!isValidCheckId(offer.checkId)) {
+        throw new PostboxError('BAD_REQUEST', 'invalid readiness checkId');
+      }
+      if (seenCheckIds.has(offer.checkId)) {
+        throw new PostboxError('BAD_REQUEST', 'duplicate readiness offer for checkId');
+      }
+      seenCheckIds.add(offer.checkId);
+      if (
+        typeof offer.profileVersion !== 'string' ||
+        offer.profileVersion.length < 1 ||
+        offer.profileVersion.length > MAX_READINESS_VERSION_LENGTH ||
+        !CHECK_ID_PATTERN.test(offer.profileVersion)
+      ) {
+        throw new PostboxError('BAD_REQUEST', 'invalid readiness profileVersion token');
+      }
+      reject(offer.scopeId === scope.scopeId, 'readiness offer scope does not match session scope');
+      for (const tag of offer.requiredCapabilities) {
+        if (tag.toLowerCase() === 'qa') {
+          throw new PostboxError(
+            'FORBIDDEN',
+            'reserved capability tag qa is not allowed in readiness offers',
+          );
+        }
+        if (
+          tag.length < 1 ||
+          tag.length > MAX_CAPABILITY_TAG_LENGTH ||
+          !CAPABILITY_TAG_PATTERN.test(tag)
+        ) {
+          throw new PostboxError('BAD_REQUEST', 'invalid readiness capability tag');
+        }
+      }
+      reject(
+        subset(offer.requiredCapabilities, sessionCapabilities) &&
+          subset(offer.requiredCapabilities, grant.capabilities) &&
+          subset(offer.requiredCapabilities, credential.capabilities),
+        'readiness offer capabilities exceed session authority',
+      );
+      const probedAtMs = parseStrictIsoTimestampMs(offer.probedAt);
+      const expiresAtMs = parseStrictIsoTimestampMs(offer.expiresAt);
+      if (probedAtMs === null || expiresAtMs === null) {
+        throw new PostboxError('BAD_REQUEST', 'invalid readiness offer timestamp');
+      }
+      if (probedAtMs > nowMs + MAX_READINESS_CLOCK_SKEW_MS) {
+        throw new PostboxError('BAD_REQUEST', 'readiness offer probedAt is too far in the future');
+      }
+      if (expiresAtMs <= probedAtMs) {
+        throw new PostboxError('BAD_REQUEST', 'readiness offer expiresAt must follow probedAt');
+      }
+      if (expiresAtMs - probedAtMs > MAX_READINESS_TTL_MS) {
+        throw new PostboxError('BAD_REQUEST', 'readiness offer TTL exceeds maximum bound');
+      }
+      if (expiresAtMs <= nowMs) {
+        throw new PostboxError('BAD_REQUEST', 'readiness offer has expired');
+      }
+      const normalizedCaps = sortedUniqueStrings(offer.requiredCapabilities);
+      const pin =
+        checks && Object.hasOwn(checks, offer.checkId) ? checks[offer.checkId] : undefined;
+      if (!pin) {
+        throw new PostboxError(
+          'FORBIDDEN',
+          'readiness offer check is not approved by scope policy',
+        );
+      }
+      if (
+        pin.profileVersion !== offer.profileVersion ||
+        pin.profileDigest !== offer.profileDigest ||
+        (pin.inputsDigest !== undefined && pin.inputsDigest !== offer.inputsDigest)
+      ) {
+        throw new PostboxError(
+          'FORBIDDEN',
+          'readiness offer does not match approved scope check pin',
+        );
+      }
+      if (
+        pin.requiredCapabilities !== undefined &&
+        canonicalCrewPayload(sortedUniqueStrings(pin.requiredCapabilities)) !==
+          canonicalCrewPayload(normalizedCaps)
+      ) {
+        throw new PostboxError(
+          'FORBIDDEN',
+          'readiness offer capabilities do not match approved scope check pin',
+        );
+      }
+      const normalizedOffer: SharedVerificationReadinessOffer = {
+        scopeId: offer.scopeId,
+        checkId: offer.checkId,
+        profileVersion: offer.profileVersion,
+        profileDigest: offer.profileDigest,
+        inputsDigest: offer.inputsDigest,
+        requiredCapabilities: normalizedCaps,
+        probedAt: offer.probedAt,
+        expiresAt: offer.expiresAt,
+        probeDigest: offer.probeDigest,
+      };
+      const prev =
+        priorHistory && Object.hasOwn(priorHistory, offer.checkId)
+          ? priorHistory[offer.checkId]
+          : undefined;
+      const isActiveKeepAlive =
+        prev !== undefined &&
+        context.kind === 'heartbeat' &&
+        prev.activeSessionId === context.sessionId &&
+        prev.activeGeneration === context.generation &&
+        prev.activeProbeDigest === normalizedOffer.probeDigest;
+      if (isActiveKeepAlive) {
+        const offerFingerprint = canonicalCrewPayload(normalizedOffer);
+        if (prev.activeOfferFingerprint !== offerFingerprint) {
+          throw new PostboxError(
+            'CONFLICT',
+            'readiness offer probeDigest reused with changed payload',
+          );
+        }
+      } else {
+        const wasActiveOnCurrentSession =
+          prev !== undefined &&
+          context.kind === 'heartbeat' &&
+          prev.activeSessionId === context.sessionId &&
+          prev.activeGeneration === context.generation &&
+          prev.activeProbeDigest !== undefined;
+        if (
+          !wasActiveOnCurrentSession &&
+          priorBoundaryAtMs !== undefined &&
+          probedAtMs <= priorBoundaryAtMs
+        ) {
+          throw new PostboxError(
+            'CONFLICT',
+            'readiness offer must be probed after the latest snapshot or restart',
+          );
+        }
+        if (prev) {
+          if (prev.seenProbeDigests.includes(normalizedOffer.probeDigest)) {
+            throw new PostboxError(
+              'CONFLICT',
+              'readiness offer probeDigest was already used or withdrawn',
+            );
+          }
+          if (probedAtMs <= prev.lastProbedAtMs) {
+            throw new PostboxError(
+              'CONFLICT',
+              'readiness offer probedAt must be newer than prior report',
+            );
+          }
+          if (prev.withdrawnAtMs !== undefined && probedAtMs <= prev.withdrawnAtMs) {
+            throw new PostboxError(
+              'CONFLICT',
+              'readiness offer must be probed after withdrawal or restart',
+            );
+          }
+        }
+      }
+      normalized.push(normalizedOffer);
+    }
+    return normalized.sort((a, b) => (a.checkId < b.checkId ? -1 : a.checkId > b.checkId ? 1 : 0));
+  }
   private sessionView(session: SharedSessionRecord) {
     const {
       sessionId,
@@ -901,7 +1795,17 @@ export class SharedService {
       expiresAt,
       status,
       roles,
+      readiness,
+      readinessBinding,
     } = session;
+    const activeReadiness =
+      status === 'active' &&
+      readiness &&
+      readiness.length > 0 &&
+      readinessBinding?.sessionId === sessionId &&
+      readinessBinding?.generation === generation
+        ? structuredClone(readiness)
+        : undefined;
     return {
       sessionId,
       scopeId,
@@ -913,6 +1817,7 @@ export class SharedService {
       expiresAt,
       status,
       roles,
+      ...(activeReadiness ? { readiness: activeReadiness } : {}),
     };
   }
   private github() {
@@ -1007,7 +1912,8 @@ export class SharedService {
         // 056 FR-003: decide placement once, at admission, from the issue's own
         // labels and body. `pm` capabilities gate planning; `issueLabels` stay on
         // the run so later tasks evaluate against the same admission context.
-        const placement = this.placementRules(scope);
+        const placementCfg = this.placementConfig(scope);
+        const placement = placementCfg?.rules ?? [];
         const issueLabels = [
           ...new Set(parent.labels.map((label) => label.trim().toLowerCase()).filter(Boolean)),
         ];
@@ -1017,6 +1923,21 @@ export class SharedService {
           paths: issuePaths,
           role: 'pm',
         });
+        const effectiveVerificationPolicy =
+          placementCfg &&
+          (scope.verificationPolicy !== undefined || isVerificationPolicyOptedIn(placementCfg))
+            ? deriveEffectiveVerificationPolicy(placementCfg, {
+                issueLabels,
+                paths: issuePaths,
+              })
+            : undefined;
+        const planningChecks = effectiveVerificationPolicy
+          ? evaluatePlacementChecks(effectiveVerificationPolicy.rules, {
+              issueLabels,
+              paths: issuePaths,
+              role: 'pm',
+            })
+          : [];
         this.store.insertCrewRun({
           id: runId,
           tenantId: this.tenantId,
@@ -1046,6 +1967,7 @@ export class SharedService {
           parentIssueId: parent.id,
           ...(issueLabels.length ? { issueLabels } : {}),
           ...(planningCapabilities.length ? { planningCapabilities } : {}),
+          ...(planningChecks.length ? { planningChecks } : {}),
           reconciliation: {
             parentHash: sha256(canonicalCrewPayload({ title: parent.title, body: parent.body })),
             parentState: parent.state,
@@ -1062,6 +1984,15 @@ export class SharedService {
           baseBranch: scope.baseBranch,
           ...(scope.evidenceOnlyPolicy
             ? { evidenceOnlyPolicy: structuredClone(scope.evidenceOnlyPolicy) }
+            : {}),
+          ...(effectiveVerificationPolicy
+            ? {
+                effectiveVerificationPolicy,
+                requiredChecks: [...scope.requiredChecks],
+              }
+            : {}),
+          ...(effectiveVerificationPolicy?.stageChecks.qa.length
+            ? { qaChecks: [...effectiveVerificationPolicy.stageChecks.qa] }
             : {}),
           projectionState: 'pending',
           taskLabels: {},
@@ -1247,7 +2178,9 @@ export class SharedService {
           // 056 FR-003: every planned task gets the rule-derived capabilities for
           // its own paths (plus the run's issue labels) before anything else
           // reads them, so the planner can only ever add requirements.
-          const placement = this.placementRules(context.scope);
+          const placement =
+            context.metadata.effectiveVerificationPolicy?.rules ??
+            this.placementRules(context.scope);
           const placed = new Map(
             tasks.map((task) => [task.key, this.placedTask(context.metadata, task, placement)]),
           );
@@ -1259,11 +2192,38 @@ export class SharedService {
               );
               const session =
                 identity && this.store.getSharedSession(this.tenantId, identity.sessionId);
+              const nowMs = this.clock.now().getTime();
+              const placedTask = placed.get(task.key)!;
+              const readinessRequired = isVerificationReadinessRequired(
+                context.metadata.effectiveVerificationPolicy,
+                placedTask.workChecks,
+              );
+              const authority =
+                session &&
+                this.currentCandidateAuthority(context.scope, session, nowMs, {
+                  requireNotDraining: readinessRequired,
+                  role: 'worker',
+                  kind: 'work',
+                });
+              const readiness =
+                session &&
+                authority &&
+                this.evaluateSessionReadiness(
+                  context.scope.scopeId,
+                  context.metadata,
+                  'work',
+                  placedTask.workChecks,
+                  session,
+                  authority.grant.capabilities,
+                  authority.credential.capabilities,
+                  nowMs,
+                  readinessRequired,
+                );
               reject(
                 session &&
-                  session.status === 'active' &&
-                  hasRole(session, 'worker') &&
-                  subset(placed.get(task.key)!.capabilities, session.capabilities),
+                  authority &&
+                  subset(placedTask.capabilities, session.capabilities) &&
+                  readiness?.eligible,
                 'selected member must be eligible',
               );
             }
@@ -1292,7 +2252,11 @@ export class SharedService {
             this.validateEvidenceOnlyDeclaration(context.metadata.evidenceOnlyPolicy, task);
           const ids = new Map(tasks.map((t) => [t.key, newId()]));
           const now = this.clock.now().toISOString();
-          context.metadata.requiredChecks = [...context.scope.requiredChecks];
+          if (context.metadata.effectiveVerificationPolicy) {
+            context.metadata.requiredChecks ??= [...context.scope.requiredChecks];
+          } else {
+            context.metadata.requiredChecks = [...context.scope.requiredChecks];
+          }
           const projection = context.metadata.projection;
           // Issues first; relationships follow all durable issue intents.
           const intents: Coordination.SharedProjectionIntent[] = [];
@@ -1318,6 +2282,12 @@ export class SharedService {
               title: task.title,
               capabilities: placed.get(task.key)!.capabilities,
               reviewCapabilities: placed.get(task.key)!.reviewCapabilities,
+              ...(placed.get(task.key)!.workChecks.length
+                ? { workChecks: placed.get(task.key)!.workChecks }
+                : {}),
+              ...(placed.get(task.key)!.reviewChecks.length
+                ? { reviewChecks: placed.get(task.key)!.reviewChecks }
+                : {}),
               integration: task.integration,
               ...(task.selectedMemberId ? { selectedMemberId: task.selectedMemberId } : {}),
               ...(task.deliveryMode ? { deliveryMode: task.deliveryMode } : {}),
@@ -1347,11 +2317,13 @@ export class SharedService {
               });
             }
           }
+          const plannedPaths = [...placed.values()].flatMap(({ paths }) => paths);
           this.unionQaCapabilities(
             context.metadata,
-            placement,
-            [...placed.values()].flatMap(({ paths }) => paths),
+            context.metadata.effectiveVerificationPolicy?.rules ?? placement,
+            plannedPaths,
           );
+          this.unionQaChecks(context.metadata, plannedPaths);
           for (const task of tasks.filter((t) => t.substantial)) {
             const id = ids.get(task.key)!;
             intents.push({
@@ -1494,12 +2466,16 @@ export class SharedService {
       )
       .map((i) => `- ${i.kind}: ${i.state} (${i.lastError ?? 'awaiting verification'})`);
     const notices = this.capabilityStarvation(metadata, scope);
+    const readinessWaits = this.verificationReadinessWaits(metadata, scope);
     return [
       `Shared crew ${metadata.runId}`,
       `State: ${run.state}; planning: ${metadata.planningState}; revision: ${this.store.getCrewRevision(this.tenantId, run.id)}`,
       `Stage: ${stage}`,
-      ...(notices.length ? ['Specialist host waits'] : []),
+      ...(notices.length || readinessWaits.length ? ['Specialist host waits'] : []),
       ...renderCapabilityStarvationNotice(notices),
+      ...readinessWaits.map(
+        (wait) => `- ${escapeMarkdown(wait.label)} — ${escapeMarkdown(wait.detail)}`,
+      ),
       ...(metadata.waitReason === 'waiting_on_operator_triage' &&
       this.deliveryEnabled(metadata, scope)
         ? ['Delivery is waiting on GitHub integration verification or PR support.']
@@ -2245,7 +3221,7 @@ export class SharedService {
   }
   private register(credential: SharedCredential, input: SharedRegisterInput) {
     const scope = this.scope(credential, input.scopeId);
-    this.profile(
+    const grant = this.profile(
       credential,
       scope,
       input.roles,
@@ -2264,11 +3240,59 @@ export class SharedService {
             s.agentId === input.agentId,
         );
       const generation = previous.length ? Math.max(...previous.map((s) => s.generation)) + 1 : 0;
-      const now = this.clock.now().toISOString();
-      for (const session of previous)
-        this.store.putSharedSession({ ...session, status: 'fenced', updatedAt: now });
+      const nowDate = this.clock.now();
+      const nowMs = nowDate.getTime();
+      const now = nowDate.toISOString();
+      const priorHistory = mergeReadinessHistories(previous, scope.scopeId);
+      const priorBoundaryAtMs = mergeReadinessBoundaryAtMs(previous, scope.scopeId);
+      const readiness = this.validateReadinessOffers(
+        credential,
+        grant,
+        scope,
+        input.capabilities,
+        input.readiness,
+        priorHistory,
+        priorBoundaryAtMs,
+        { kind: 'register', generation },
+        nowMs,
+      );
+      for (const session of previous) {
+        const {
+          readiness: _priorReadiness,
+          readinessBinding: _priorBinding,
+          readinessHistory: _priorHistory,
+          readinessBoundaryAtMs: _priorBoundary,
+          ...fencedBase
+        } = session;
+        void _priorReadiness;
+        void _priorBinding;
+        void _priorHistory;
+        void _priorBoundary;
+        const fencedHistory = fenceReadinessHistory(session.readinessHistory, nowMs);
+        const fencedBoundaryAtMs = Math.max(session.readinessBoundaryAtMs ?? 0, nowMs);
+        this.store.putSharedSession({
+          ...fencedBase,
+          status: 'fenced',
+          ...(fencedHistory ? { readinessHistory: fencedHistory } : {}),
+          ...(fencedBoundaryAtMs !== undefined
+            ? { readinessBoundaryAtMs: fencedBoundaryAtMs }
+            : {}),
+          updatedAt: now,
+        });
+      }
       for (const metadata of this.store.listSharedRuns(this.tenantId)) this.observeLeases(metadata);
-      const fields = sharedFields(input);
+      const { readiness: _rawReadiness, ...fields } = sharedFields(input);
+      void _rawReadiness;
+      const sessionId = newId();
+      const readinessHistory = advanceReadinessHistory(
+        priorHistory,
+        readiness,
+        sessionId,
+        generation,
+        nowMs,
+        'register',
+      );
+      const readinessBoundaryAtMs = Math.max(priorBoundaryAtMs ?? 0, nowMs);
       const actor = this.authorized(credential, scope.scopeId, 'host_register', () =>
         this.actors.register(this.tenantId, { displayName: 'shared session', kind: 'agent' }),
       );
@@ -2276,14 +3300,19 @@ export class SharedService {
         ...fields,
         actorId: actor.id,
         tenantId: this.tenantId,
-        sessionId: newId(),
+        sessionId,
         credentialId: credential.id,
         userId: credential.userId,
         poolId: credential.poolId!,
         generation,
-        expiresAt: new Date(this.clock.now().getTime() + 60_000).toISOString(),
+        expiresAt: new Date(nowMs + 60_000).toISOString(),
         status: 'active',
         activity: 'registered',
+        ...(readiness && readiness.length > 0
+          ? { readiness, readinessBinding: { sessionId, generation } }
+          : {}),
+        ...(readinessHistory ? { readinessHistory } : {}),
+        ...(readinessBoundaryAtMs !== undefined ? { readinessBoundaryAtMs } : {}),
         createdAt: now,
         updatedAt: now,
       };
@@ -2291,6 +3320,9 @@ export class SharedService {
       this.authorized(credential, scope.scopeId, 'host_register', () =>
         this.presence.heartbeat({ tenantId: this.tenantId, actorId: actor.id }, 'registered'),
       );
+      if (hasReadinessTransitionToReady(undefined, session, scope.scopeId, nowMs)) {
+        this.notify(scope.scopeId);
+      }
       return this.sessionView(session);
     });
     this.currentSession(credential, input.scopeId, result.sessionId, result.generation);
@@ -2334,12 +3366,58 @@ export class SharedService {
       input.generation,
     );
     return this.replay(credential, 'heartbeat', input, () => {
-      const now = this.clock.now().toISOString();
+      const scope = this.scope(credential, input.scopeId);
+      const grant = this.grant(credential, scope);
+      const nowDate = this.clock.now();
+      const nowMs = nowDate.getTime();
+      const now = nowDate.toISOString();
+      const readiness = this.validateReadinessOffers(
+        credential,
+        grant,
+        scope,
+        session.capabilities,
+        input.readiness,
+        session.readinessHistory,
+        session.readinessBoundaryAtMs,
+        { kind: 'heartbeat', sessionId: session.sessionId, generation: session.generation },
+        nowMs,
+      );
+      const readinessHistory = advanceReadinessHistory(
+        session.readinessHistory,
+        readiness,
+        session.sessionId,
+        session.generation,
+        nowMs,
+        'heartbeat',
+      );
+      const readinessBoundaryAtMs = Math.max(session.readinessBoundaryAtMs ?? 0, nowMs);
+      const {
+        readiness: _priorReadiness,
+        readinessBinding: _priorBinding,
+        readinessHistory: _priorHistory,
+        readinessBoundaryAtMs: _priorBoundary,
+        ...baseSession
+      } = session;
+      void _priorReadiness;
+      void _priorBinding;
+      void _priorHistory;
+      void _priorBoundary;
       const updated: SharedSessionRecord = {
-        ...session,
+        ...baseSession,
         activity: input.activity,
         updatedAt: now,
-        expiresAt: new Date(this.clock.now().getTime() + 60_000).toISOString(),
+        expiresAt: new Date(nowMs + 60_000).toISOString(),
+        ...(readiness && readiness.length > 0
+          ? {
+              readiness,
+              readinessBinding: {
+                sessionId: session.sessionId,
+                generation: session.generation,
+              },
+            }
+          : {}),
+        ...(readinessHistory ? { readinessHistory } : {}),
+        ...(readinessBoundaryAtMs !== undefined ? { readinessBoundaryAtMs } : {}),
       };
       this.store.putSharedSession(updated);
       this.authorized(credential, input.scopeId, 'heartbeat', () =>
@@ -2348,6 +3426,9 @@ export class SharedService {
           input.activity,
         ),
       );
+      if (hasReadinessTransitionToReady(session, updated, scope.scopeId, nowMs)) {
+        this.notify(scope.scopeId);
+      }
       return this.sessionView(updated);
     });
   }
@@ -2428,6 +3509,10 @@ export class SharedService {
       ...(metadata.deliveryPr ? { deliveryPr: metadata.deliveryPr } : {}),
       ...(metadata.followUpIssues?.length ? { followUpIssues: metadata.followUpIssues } : {}),
       ...(decisionsDigest.length ? { decisionsDigest } : {}),
+      ...(metadata.effectiveVerificationPolicy
+        ? { effectiveVerificationPolicy: structuredClone(metadata.effectiveVerificationPolicy) }
+        : {}),
+      ...(metadata.qaChecks?.length ? { qaChecks: [...metadata.qaChecks] } : {}),
       leases: (metadata.coordination?.assignments ?? [])
         .filter((a) => !ownSession || a.sessionId === ownSession.sessionId)
         .map((a) => ({
@@ -2781,6 +3866,8 @@ export class SharedService {
       ...(label.evidenceOnlyDeclaration
         ? { evidenceOnlyDeclaration: structuredClone(label.evidenceOnlyDeclaration) }
         : {}),
+      ...(label.workChecks?.length ? { workChecks: [...label.workChecks] } : {}),
+      ...(label.reviewChecks?.length ? { reviewChecks: [...label.reviewChecks] } : {}),
       ...(decisions.length ? { decisions } : {}),
       ...(blocker ? { blocker } : {}),
       ...(outcome
@@ -2798,12 +3885,30 @@ export class SharedService {
   private requiresDistinctReviewUser(scope: SharedScopeRecord): boolean {
     return (scope.reviewIndependence ?? 'distinct_user') === 'distinct_user';
   }
+  private isOwnedActiveClaimedInvitation(
+    metadata: Coordination.SharedRunRecord,
+    session: SharedSessionRecord,
+    invitation: Coordination.SharedInvitationRecord,
+  ): boolean {
+    if (invitation.state !== 'claimed' || !invitation.assignmentId) return false;
+    const assignment = metadata.coordination?.assignments.find(
+      (a) => a.assignmentId === invitation.assignmentId,
+    );
+    return Boolean(
+      assignment &&
+      assignment.sessionId === session.sessionId &&
+      assignment.generation === session.generation &&
+      assignment.state === 'active' &&
+      !this.leaseExpired(assignment),
+    );
+  }
   private eligible(
     credential: SharedCredential,
     session: SharedSessionRecord,
     scope: SharedScopeRecord,
     metadata: Coordination.SharedRunRecord,
     invitation: Coordination.SharedInvitationRecord,
+    options?: { skipReadinessCheck?: boolean },
   ): boolean {
     if (metadata.reconciliation?.blocked) return false;
     if (
@@ -2816,10 +3921,41 @@ export class SharedService {
         this.workspaceKey(invitation.kind, invitation.taskId)
       ];
     if (pin && !session.workspaceIds.includes(pin)) return false;
+    const nowMs = this.clock.now().getTime();
+    const requiredChecks = this.requiredChecksForStage(
+      metadata,
+      invitation.kind,
+      invitation.taskId,
+    );
+    const checkReadiness = () => {
+      if (options?.skipReadinessCheck) return true;
+      if (!isVerificationReadinessRequired(metadata.effectiveVerificationPolicy, requiredChecks)) {
+        return true;
+      }
+      const authority = this.currentCandidateAuthority(scope, session, nowMs, {
+        requireNotDraining: true,
+        role: this.role(invitation.kind),
+        kind: invitation.kind,
+        workspaceId: pin,
+      });
+      if (!authority || authority.credential.id !== credential.id) return false;
+      return this.evaluateSessionReadiness(
+        scope.scopeId,
+        metadata,
+        invitation.kind,
+        requiredChecks,
+        session,
+        authority.grant.capabilities,
+        authority.credential.capabilities,
+        nowMs,
+        true,
+      ).eligible;
+    };
     if (invitation.kind === 'planning')
       return (
         credential.permissions.includes('plan') &&
-        subset(this.planningCapabilitiesOf(metadata), session.capabilities)
+        subset(this.planningCapabilitiesOf(metadata), session.capabilities) &&
+        checkReadiness()
       );
     if (invitation.kind === 'qa')
       return (
@@ -2827,7 +3963,8 @@ export class SharedService {
         invitation.attempt === metadata.qaAttempt &&
         invitation.reviewedIntegrationSha === metadata.reviewedIntegrationSha &&
         this.independentQa(scope, metadata, credential.userId) &&
-        subset(this.qaCapabilitiesOf(metadata), session.capabilities)
+        subset(this.qaCapabilitiesOf(metadata), session.capabilities) &&
+        checkReadiness()
       );
     const task = invitation.taskId && this.store.getTask(this.tenantId, invitation.taskId);
     if (!task || task.crewRunId !== metadata.runId || task.attempt !== invitation.attempt)
@@ -2861,7 +3998,7 @@ export class SharedService {
       )
         return false;
     }
-    return true;
+    return checkReadiness();
   }
   private independentQa(
     scope: SharedScopeRecord,
@@ -3185,7 +4322,11 @@ export class SharedService {
     );
     if (!invitation || invitation.kind !== input.kind || invitation.state === 'retired')
       throw new PostboxError('STALE_ASSIGNMENT', 'invitation is not current');
-    reject(this.eligible(credential, session, context.scope, context.metadata, invitation));
+    reject(
+      this.eligible(credential, session, context.scope, context.metadata, invitation, {
+        skipReadinessCheck: invitation.state === 'claimed',
+      }),
+    );
     if (input.kind === 'planning') {
       if (
         invitation.planningAttempt !== input.expectedPlanningAttempt ||
@@ -3585,13 +4726,17 @@ export class SharedService {
           if (!metadata.coordination) continue;
           this.observeLeases(metadata);
           for (const invitation of metadata.coordination.invitations) {
+            if (invitation.state === 'retired' || this.role(invitation.kind) !== role) continue;
+            const ownedClaimed =
+              invitation.state === 'claimed'
+                ? this.isOwnedActiveClaimedInvitation(metadata, session, invitation)
+                : false;
+            if (invitation.state === 'claimed' && !ownedClaimed) continue;
             if (
-              invitation.state === 'retired' ||
-              this.role(invitation.kind) !== role ||
-              !this.eligible(credential, session, scope, metadata, invitation)
+              !this.eligible(credential, session, scope, metadata, invitation, {
+                skipReadinessCheck: ownedClaimed,
+              })
             )
-              continue;
-            if (invitation.state === 'claimed' && invitation.sessionId !== session.sessionId)
               continue;
             add(invitation.mailboxActorId, invitation.messageId);
           }
@@ -3689,25 +4834,19 @@ export class SharedService {
           const invitation = metadata.coordination.invitations.find(
             (i) => i.messageId === item.message.id,
           );
+          const ownedClaimed =
+            invitation?.state === 'claimed'
+              ? this.isOwnedActiveClaimedInvitation(metadata, session, invitation)
+              : false;
           if (
             invitation &&
             this.role(invitation.kind) === role &&
             invitation.state !== 'retired' &&
-            this.eligible(credential, session, scope, metadata, invitation)
+            (invitation.state !== 'claimed' || ownedClaimed) &&
+            this.eligible(credential, session, scope, metadata, invitation, {
+              skipReadinessCheck: ownedClaimed,
+            })
           ) {
-            if (invitation.state === 'claimed') {
-              const assignment = metadata.coordination.assignments.find(
-                (a) => a.assignmentId === invitation.assignmentId,
-              );
-              if (
-                !assignment ||
-                assignment.sessionId !== session.sessionId ||
-                assignment.generation !== session.generation ||
-                assignment.state === 'fenced' ||
-                assignment.state === 'suspect'
-              )
-                continue;
-            }
             if (invitation.kind === 'planning')
               result.push({
                 ...common,
@@ -4204,6 +5343,7 @@ export class SharedService {
         metadata.stage = 'in_review';
       if (
         !this.config.github?.getIntegrationRevision ||
+        (metadata.qaStage === 'off' && stageVerificationGateBlocked(metadata, 'qa')) ||
         ((metadata.qaStage === 'off' || metadata.qaState === 'passed') &&
           (!this.config.github.listPullRequests || !this.config.github.upsertPullRequest))
       ) {
@@ -4212,6 +5352,11 @@ export class SharedService {
       }
       if (metadata.qaState === 'in_qa')
         this.publishInvitation(credential, context, 'qa', correlationId, operation);
+      return;
+    }
+    if (stageVerificationGateBlocked(metadata, 'qa')) {
+      metadata.waitReason = 'waiting_on_operator_triage';
+      metadata.ownerNeeded = false;
       return;
     }
     this.completeRun(context);
@@ -4231,6 +5376,8 @@ export class SharedService {
   private completeRun(context: ReturnType<SharedService['boundRun']>) {
     const now = this.clock.now().toISOString();
     const { metadata, coordination, run } = context;
+    if (stageVerificationGateBlocked(metadata, 'qa'))
+      throw new PostboxError('DEPENDENCY_BLOCKED', QA_COMPLETION_GATE_MESSAGE);
     this.store.updateCrewRun({ ...run, state: 'done', updatedAt: now });
     this.notifyTelemetryInvalidated();
     if (metadata.deliveryPr) metadata.stage = 'delivered';
@@ -4346,11 +5493,15 @@ export class SharedService {
       });
       return;
     }
+    if (stageVerificationGateBlocked(metadata, 'qa'))
+      throw new PostboxError('DEPENDENCY_BLOCKED', QA_COMPLETION_GATE_MESSAGE);
     const qaReport = metadata.qaReports?.findLast(
       (report) => report.attempt === metadata.qaAttempt && report.verdict === 'QA_PASS',
     );
     const assertDelivery = () => {
       const current = assertReady();
+      if (stageVerificationGateBlocked(current.metadata, 'qa'))
+        throw new PostboxError('DEPENDENCY_BLOCKED', QA_COMPLETION_GATE_MESSAGE);
       if (
         (current.metadata.qaStage ?? current.scope.qaStage ?? 'required') !== stage ||
         (stage === 'required' &&
@@ -4447,6 +5598,12 @@ export class SharedService {
           this.store.putSharedRun(metadata);
           return { guard: error.code } as const;
         }
+        if (report.verdict === 'QA_PASS' && stageVerificationGateBlocked(metadata, 'qa')) {
+          throw new PostboxError(
+            'DEPENDENCY_BLOCKED',
+            'trusted verification check receipt authority is unavailable (deferred to Phase C); cannot pass QA stage when pinned checks or path-based check rules apply',
+          );
+        }
         (metadata.qaReports ??= []).push(report);
         assignment.state = 'reviewed';
         assignment.updatedAt = now;
@@ -4535,6 +5692,12 @@ export class SharedService {
         'FORBIDDEN',
         'evidence-only delivery fulfillment is disabled until A5/C2',
       );
+    if (stageVerificationGateBlocked(context.metadata, 'work', input.taskId)) {
+      throw new PostboxError(
+        'DEPENDENCY_BLOCKED',
+        'trusted verification check receipt authority is unavailable (deferred to Phase C); cannot advance work stage when pinned checks or path-based check rules apply',
+      );
+    }
     reject(
       new Set(input.checks.map((check) => check.name)).size === input.checks.length,
       'duplicate check names',
@@ -4666,6 +5829,14 @@ export class SharedService {
         throw new PostboxError('STALE_ASSIGNMENT', 'review result is immutable');
       if (this.questionBlocks(context.metadata, input.taskId))
         throw new PostboxError('CONFLICT', 'waiting on GitHub issue author');
+      if (
+        input.decision === 'SHIP' &&
+        stageVerificationGateBlocked(context.metadata, 'review', input.taskId)
+      )
+        throw new PostboxError(
+          'DEPENDENCY_BLOCKED',
+          'trusted verification check receipt authority is unavailable (deferred to Phase C); cannot approve review stage when pinned checks or path-based check rules apply',
+        );
       if (input.decision === 'SHIP' && !this.checksPass(context.metadata, context.scope, outcome))
         throw new PostboxError('DEPENDENCY_BLOCKED', 'all required checks must pass');
       const now = this.clock.now().toISOString();
@@ -5143,7 +6314,9 @@ export class SharedService {
           }
           // 056 FR-003: amended tasks get the same rule-derived capabilities as
           // the initial plan, and the run's QA tags only ever grow.
-          const placement = this.placementRules(context.scope);
+          const placement =
+            context.metadata.effectiveVerificationPolicy?.rules ??
+            this.placementRules(context.scope);
           const placed = new Map(
             input.newTasks.map((task) => [
               task.key,
@@ -5157,24 +6330,34 @@ export class SharedService {
               );
               const session =
                 identity && this.store.getSharedSession(this.tenantId, identity.sessionId);
-              const selected =
-                session &&
-                this.config.credentials.find(
-                  (c) =>
-                    c.id === session.credentialId &&
-                    c.revokedAt === null &&
-                    Date.parse(c.expiresAt) > this.clock.now().getTime(),
-                );
-              reject(session && selected, 'selected member unavailable');
-              const current = this.currentSession(
-                selected!,
-                context.scope.scopeId,
-                session!.sessionId,
-                session!.generation,
+              const nowMs = this.clock.now().getTime();
+              const placedTask = placed.get(definition.key)!;
+              const readinessRequired = isVerificationReadinessRequired(
+                context.metadata.effectiveVerificationPolicy,
+                placedTask.workChecks,
               );
+              const authority =
+                session &&
+                this.currentCandidateAuthority(context.scope, session, nowMs, {
+                  requireNotDraining: readinessRequired,
+                  role: 'worker',
+                  kind: 'work',
+                });
               reject(
-                hasRole(current, 'worker') &&
-                  subset(placed.get(definition.key)!.capabilities, current.capabilities),
+                session &&
+                  authority &&
+                  subset(placedTask.capabilities, session.capabilities) &&
+                  this.evaluateSessionReadiness(
+                    context.scope.scopeId,
+                    context.metadata,
+                    'work',
+                    placedTask.workChecks,
+                    session,
+                    authority.grant.capabilities,
+                    authority.credential.capabilities,
+                    nowMs,
+                    readinessRequired,
+                  ).eligible,
                 'selected member not eligible',
               );
             }
@@ -5222,6 +6405,12 @@ export class SharedService {
               title: definition.title,
               capabilities: placed.get(definition.key)!.capabilities,
               reviewCapabilities: placed.get(definition.key)!.reviewCapabilities,
+              ...(placed.get(definition.key)!.workChecks.length
+                ? { workChecks: placed.get(definition.key)!.workChecks }
+                : {}),
+              ...(placed.get(definition.key)!.reviewChecks.length
+                ? { reviewChecks: placed.get(definition.key)!.reviewChecks }
+                : {}),
               integration: false,
               ...(definition.selectedMemberId
                 ? { selectedMemberId: definition.selectedMemberId }
@@ -5253,11 +6442,13 @@ export class SharedService {
               });
             }
           }
+          const amendedPaths = [...placed.values()].flatMap(({ paths }) => paths);
           this.unionQaCapabilities(
             context.metadata,
-            placement,
-            [...placed.values()].flatMap(({ paths }) => paths),
+            context.metadata.effectiveVerificationPolicy?.rules ?? placement,
+            amendedPaths,
           );
+          this.unionQaChecks(context.metadata, amendedPaths);
           for (const id of affected) {
             const task = tasks.find((t) => t.id === id)!;
             this.store.updateTask({
@@ -5429,30 +6620,36 @@ export class SharedService {
           (m) => m.memberId === selectedLabel.selectedMemberId && m.role === 'worker',
         );
         const session = identity && this.store.getSharedSession(this.tenantId, identity.sessionId);
-        const selectedCredential =
+        const nowMs = this.clock.now().getTime();
+        const workChecks = this.requiredChecksForStage(context.metadata, 'work', assignment.taskId);
+        const readinessRequired = isVerificationReadinessRequired(
+          context.metadata.effectiveVerificationPolicy,
+          workChecks,
+        );
+        const authority =
           session &&
-          this.config.credentials.find(
-            (c) =>
-              c.id === session.credentialId &&
-              c.audience === 'shared-v1' &&
-              c.revokedAt === null &&
-              Date.parse(c.expiresAt) > this.clock.now().getTime(),
-          );
+          this.currentCandidateAuthority(context.scope, session, nowMs, {
+            requireNotDraining: readinessRequired,
+            role: 'worker',
+            kind: 'work',
+            workspaceId: input.replacementWorkspaceId,
+            requireIsolatedWorkspace: input.proofKind === 'isolated_workspace',
+          });
         reject(
-          session && selectedCredential,
-          'selected member requires current recovery authority',
-        );
-        const current = this.currentSession(
-          selectedCredential!,
-          context.scope.scopeId,
-          session!.sessionId,
-          session!.generation,
-        );
-        reject(
-          hasRole(current, 'worker') &&
-            subset(selectedLabel.capabilities, current.capabilities) &&
-            (!input.replacementWorkspaceId ||
-              current.workspaceIds.includes(input.replacementWorkspaceId)),
+          session &&
+            authority &&
+            subset(selectedLabel.capabilities, session.capabilities) &&
+            this.evaluateSessionReadiness(
+              context.scope.scopeId,
+              context.metadata,
+              'work',
+              workChecks,
+              session,
+              authority.grant.capabilities,
+              authority.credential.capabilities,
+              nowMs,
+              readinessRequired,
+            ).eligible,
           'replacement workspace must remain eligible for the selected member',
         );
       }
@@ -5513,6 +6710,75 @@ export class SharedService {
               input.replacementWorkspaceId !== assignment.workspaceId),
           'replacement workspace requires current scope, repository and role grant',
         );
+        const requiredChecks = this.requiredChecksForStage(
+          context.metadata,
+          assignment.kind,
+          assignment.taskId,
+        );
+        if (
+          isVerificationReadinessRequired(
+            context.metadata.effectiveVerificationPolicy,
+            requiredChecks,
+          )
+        ) {
+          const nowMs = this.clock.now().getTime();
+          const role = this.role(assignment.kind);
+          const readyReplacementExists = this.store
+            .listSharedSessions(this.tenantId, context.scope.scopeId)
+            .some((session) => {
+              if (session.poolId !== grant!.poolId || !subset(capabilities, session.capabilities)) {
+                return false;
+              }
+              if (
+                assignment.kind === 'review' &&
+                producer &&
+                this.requiresDistinctReviewUser(context.scope) &&
+                session.userId === producer.userId
+              ) {
+                return false;
+              }
+              if (
+                assignment.kind === 'qa' &&
+                !this.independentQa(context.scope, context.metadata, session.userId)
+              ) {
+                return false;
+              }
+              if (
+                selectedLabel?.selectedMemberId &&
+                !context.metadata.memberIdentities.some(
+                  (m) =>
+                    m.memberId === selectedLabel.selectedMemberId &&
+                    m.sessionId === session.sessionId &&
+                    m.role === 'worker',
+                )
+              ) {
+                return false;
+              }
+              const authority = this.currentCandidateAuthority(context.scope, session, nowMs, {
+                requireNotDraining: true,
+                role,
+                kind: assignment.kind,
+                workspaceId: input.replacementWorkspaceId,
+                requireIsolatedWorkspace: input.proofKind === 'isolated_workspace',
+              });
+              if (!authority) return false;
+              return this.evaluateSessionReadiness(
+                context.scope.scopeId,
+                context.metadata,
+                assignment.kind,
+                requiredChecks,
+                session,
+                authority.grant.capabilities,
+                authority.credential.capabilities,
+                nowMs,
+                true,
+              ).eligible;
+            });
+          reject(
+            readyReplacementExists,
+            'replacement workspace requires a verification-ready eligible host',
+          );
+        }
         reject(
           !this.store
             .listSharedRuns(this.tenantId)

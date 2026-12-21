@@ -2,6 +2,7 @@ import { FormatRegistry, Type, type TSchema } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
 import catalog from '../../specs/026-github-crosshost-crews/contracts/mcp.schema.json';
 import { PostboxError } from '../domain/errors';
+import { isValidCheckId } from '../domain/placement-rules';
 import type { SharedInputs, SharedOperation, SharedTacticalDecisionInput } from '../domain/shared';
 import {
   sharedCatalog,
@@ -64,7 +65,32 @@ function toTypeBox(value: unknown, inherited: Record<string, unknown> = {}): TSc
         return [key, required.includes(key) ? field : Type.Optional(field)];
       }),
     );
-    base = Type.Object(fields, { additionalProperties: schema.additionalProperties !== false });
+    const objectBounds: Record<string, unknown> = {};
+    if (typeof schema.minProperties === 'number') objectBounds.minProperties = schema.minProperties;
+    if (typeof schema.maxProperties === 'number') objectBounds.maxProperties = schema.maxProperties;
+    if (schema.propertyNames !== undefined)
+      objectBounds.propertyNames = toTypeBox(schema.propertyNames, context);
+    const patternEntries =
+      schema.patternProperties &&
+      typeof schema.patternProperties === 'object' &&
+      !Array.isArray(schema.patternProperties)
+        ? Object.entries(schema.patternProperties as Record<string, unknown>)
+        : [];
+    if (keys.size === 0 && patternEntries.length === 1 && schema.additionalProperties === false) {
+      const [pattern, valueSchema] = patternEntries[0]!;
+      base = Type.Record(Type.String({ pattern }), toTypeBox(valueSchema, context), {
+        additionalProperties: false,
+        ...objectBounds,
+      });
+    } else {
+      const additionalProperties =
+        schema.additionalProperties === undefined
+          ? true
+          : typeof schema.additionalProperties === 'boolean'
+            ? schema.additionalProperties
+            : toTypeBox(schema.additionalProperties, context);
+      base = Type.Object(fields, { additionalProperties, ...objectBounds });
+    }
   } else if (type === 'array')
     base = Type.Array(toTypeBox(schema.items ?? inherited.items), {
       ...schema,
@@ -127,6 +153,21 @@ const schemas = Object.fromEntries(
 export function sharedSchema(operation: SharedOperation): TSchema {
   return schemas[operation];
 }
+const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function hasValidVerificationPolicyKeys(input: unknown): boolean {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return true;
+  const policy = (input as Record<string, unknown>).verificationPolicy;
+  if (!policy || typeof policy !== 'object' || Array.isArray(policy)) return true;
+  const checks = (policy as Record<string, unknown>).checks;
+  if (checks === undefined) return true;
+  if (!checks || typeof checks !== 'object' || Array.isArray(checks)) return false;
+  for (const key of Object.getOwnPropertyNames(checks)) {
+    if (UNSAFE_OBJECT_KEYS.has(key) || !isValidCheckId(key)) return false;
+  }
+  return true;
+}
+
 export function parseSharedInput<K extends SharedOperation>(
   operation: K,
   input: unknown,
@@ -153,7 +194,10 @@ export function parseSharedInput<K extends SharedOperation>(
       })),
     } as SharedInputs[K];
   }
-  if (!Value.Check(sharedSchema(operation), input)) {
+  if (
+    !Value.Check(sharedSchema(operation), input) ||
+    (operation === 'scope_put' && !hasValidVerificationPolicyKeys(input))
+  ) {
     const message =
       operation === 'question_ask'
         ? 'Invalid GitHub question. Provide a Class C reason and impacted boundary. Record tactical choices as Class B decisions.'

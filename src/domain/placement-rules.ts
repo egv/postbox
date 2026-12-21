@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { PostboxError } from './errors';
 
 /**
@@ -23,14 +24,48 @@ export interface PlacementMatch {
   roles?: PlacementRole[];
 }
 
+export type VerificationStage = 'work' | 'review' | 'qa';
+
+export const VERIFICATION_STAGES = ['work', 'review', 'qa'] as const;
+
+export interface ApprovedVerificationCheckPin {
+  profileVersion: string;
+  profileDigest: string;
+  inputsDigest?: string;
+  requiredCapabilities?: string[];
+}
+
 export interface PlacementRule {
   id: string;
   match: PlacementMatch;
-  requireCapabilities: string[];
+  requireCapabilities?: string[];
+  requireChecks?: string[];
 }
 
 export interface PlacementConfig {
   rules: PlacementRule[];
+  policyVersion?: string;
+  checks?: Record<string, ApprovedVerificationCheckPin>;
+}
+
+export interface EffectivePolicyContext {
+  issueLabels?: readonly string[];
+  paths?: readonly string[];
+}
+
+export interface EffectiveVerificationPolicy {
+  policyVersion: string;
+  policyDigest: string;
+  rules: PlacementRule[];
+  checks: Record<string, ApprovedVerificationCheckPin>;
+  stageChecks: Record<VerificationStage, string[]>;
+}
+
+export interface StageCheckEvaluationInput {
+  issueLabels?: readonly string[];
+  plannedPaths?: readonly string[];
+  actualPaths?: readonly string[];
+  stage: VerificationStage;
 }
 
 export interface PlacementEvaluationContext {
@@ -62,9 +97,23 @@ export const MAX_PLACEMENT_RULES = 16;
 /** Matches the 31-tag ceiling the runner-pool contract enforces on capability lists. */
 export const MAX_CAPABILITY_TAGS = 31;
 export const MAX_CAPABILITY_TAG_LENGTH = 64;
+export const MAX_REQUIRED_CHECKS = 31;
+export const MAX_CHECK_ID_LENGTH = 128;
+export const MAX_CHECK_PINS = 64;
 export const MAX_GLOB_PATTERN_LENGTH = 256;
 /** Identical to the runner-pool capability tag contract, so rules can only name registrable tags. */
 export const CAPABILITY_TAG_PATTERN = /^[A-Za-z0-9._:/-]+$/;
+/** Opaque verification check identifier token pattern (no hardcoded tool/profile/language enum). */
+export const CHECK_ID_PATTERN = /^[A-Za-z0-9._:/-]+$/;
+const MAX_POLICY_VERSION_LENGTH = 128;
+const MAX_PROFILE_VERSION_LENGTH = 128;
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
+const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const STAGE_TO_ROLE: Readonly<Record<VerificationStage, PlacementRole>> = {
+  work: 'dev',
+  review: 'reviewer',
+  qa: 'qa',
+};
 
 /** Granted through role grants (pool-invites), never an arbitrary capability tag. */
 const RESERVED_CAPABILITY_TAGS: readonly string[] = ['qa'];
@@ -102,6 +151,25 @@ export function isValidCapabilityTag(tag: unknown): tag is string {
     tag.length <= MAX_CAPABILITY_TAG_LENGTH &&
     CAPABILITY_TAG_PATTERN.test(tag) &&
     !RESERVED_CAPABILITY_TAGS.includes(tag.toLowerCase())
+  );
+}
+
+/** True when `checkId` is a non-empty, bounded opaque verification check identifier. */
+export function isValidCheckId(checkId: unknown): checkId is string {
+  return (
+    typeof checkId === 'string' &&
+    checkId.length >= 1 &&
+    checkId.length <= MAX_CHECK_ID_LENGTH &&
+    CHECK_ID_PATTERN.test(checkId)
+  );
+}
+
+function isSafeVersionToken(value: unknown, maxLength: number): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length >= 1 &&
+    value.length <= maxLength &&
+    CHECK_ID_PATTERN.test(value)
   );
 }
 
@@ -519,37 +587,15 @@ function validateMatch(ref: string, value: unknown): PlacementMatch {
   return match;
 }
 
-function validateRule(
-  fieldPath: string,
-  index: number,
-  value: unknown,
-  seenIds: Set<string>,
-): PlacementRule {
-  if (!isPlainObject(value))
-    throw invalid(`${fieldPath}.rules[${index}]`, 'rule must be a mapping');
-  const { id, match, requireCapabilities } = value;
-  if (!isRuleId(id)) {
-    throw invalid(
-      `${fieldPath}.rules[${index}]`,
-      `id must be a non-empty string of at most ${MAX_RULE_ID_LENGTH} characters`,
-    );
+function validateCapabilityList(ref: string, fieldName: string, raw: unknown): string[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw invalid(ref, `${fieldName} must be a non-empty array`);
   }
-  const ref = ruleRef(fieldPath, index, id);
-  for (const field of Object.keys(value)) {
-    if (field !== 'id' && field !== 'match' && field !== 'requireCapabilities') {
-      throw invalid(ref, `unknown field in rule: ${printable(field)}`);
-    }
-  }
-  if (seenIds.has(id)) throw invalid(ref, 'duplicate rule id');
-  seenIds.add(id);
-  if (!Array.isArray(requireCapabilities) || requireCapabilities.length === 0) {
-    throw invalid(ref, 'requireCapabilities must be a non-empty array');
-  }
-  if (requireCapabilities.length > MAX_CAPABILITY_TAGS) {
-    throw invalid(ref, `requireCapabilities exceeds the ${MAX_CAPABILITY_TAGS}-tag limit`);
+  if (raw.length > MAX_CAPABILITY_TAGS) {
+    throw invalid(ref, `${fieldName} exceeds the ${MAX_CAPABILITY_TAGS}-tag limit`);
   }
   const require: string[] = [];
-  for (const [tagIndex, tag] of requireCapabilities.entries()) {
+  for (const [tagIndex, tag] of raw.entries()) {
     if (
       typeof tag === 'string' &&
       tag.length <= MAX_CAPABILITY_TAG_LENGTH &&
@@ -558,15 +604,154 @@ function validateRule(
       if (RESERVED_CAPABILITY_TAGS.includes(tag.toLowerCase())) {
         throw invalid(
           ref,
-          `requireCapabilities[${tagIndex}] "${printable(tag)}" is reserved for role grants`,
+          `${fieldName}[${tagIndex}] "${printable(tag)}" is reserved for role grants`,
         );
       }
       if (!require.includes(tag)) require.push(tag);
       continue;
     }
-    throw invalid(ref, `requireCapabilities[${tagIndex}] is not a valid capability tag`);
+    throw invalid(ref, `${fieldName}[${tagIndex}] is not a valid capability tag`);
   }
-  return { id, match: validateMatch(ref, match), requireCapabilities: require };
+  return require;
+}
+
+function validateCheckIdList(ref: string, raw: unknown): string[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw invalid(ref, 'requireChecks must be a non-empty array');
+  }
+  if (raw.length > MAX_REQUIRED_CHECKS) {
+    throw invalid(ref, `requireChecks exceeds the ${MAX_REQUIRED_CHECKS}-check limit`);
+  }
+  const checks: string[] = [];
+  for (const [checkIndex, checkId] of raw.entries()) {
+    if (!isValidCheckId(checkId)) {
+      throw invalid(ref, `requireChecks[${checkIndex}] is not a valid check id`);
+    }
+    if (checks.includes(checkId)) {
+      throw invalid(ref, `requireChecks[${checkIndex}] duplicates "${printable(checkId)}"`);
+    }
+    checks.push(checkId);
+  }
+  return checks;
+}
+
+function validateCheckPin(
+  fieldPath: string,
+  checkId: string,
+  value: unknown,
+): ApprovedVerificationCheckPin {
+  const ref = `${fieldPath}.checks[${printable(checkId)}]`;
+  if (UNSAFE_OBJECT_KEYS.has(checkId) || !isValidCheckId(checkId)) {
+    throw invalid(ref, 'invalid check id');
+  }
+  if (!isPlainObject(value)) {
+    throw invalid(ref, 'check pin must be a mapping');
+  }
+  for (const field of Object.keys(value)) {
+    if (
+      field !== 'profileVersion' &&
+      field !== 'profileDigest' &&
+      field !== 'inputsDigest' &&
+      field !== 'requiredCapabilities'
+    ) {
+      throw invalid(ref, `unknown field ${printable(field)}`);
+    }
+  }
+  const { profileVersion, profileDigest, inputsDigest, requiredCapabilities } = value;
+  if (!isSafeVersionToken(profileVersion, MAX_PROFILE_VERSION_LENGTH)) {
+    throw invalid(ref, 'profileVersion must be a valid version token');
+  }
+  if (typeof profileDigest !== 'string' || !SHA256_HEX_PATTERN.test(profileDigest)) {
+    throw invalid(ref, 'profileDigest must be a 64-character lowercase hex SHA-256 digest');
+  }
+  const pin: ApprovedVerificationCheckPin = {
+    profileVersion,
+    profileDigest,
+  };
+  if (inputsDigest !== undefined) {
+    if (typeof inputsDigest !== 'string' || !SHA256_HEX_PATTERN.test(inputsDigest)) {
+      throw invalid(ref, 'inputsDigest must be a 64-character lowercase hex SHA-256 digest');
+    }
+    pin.inputsDigest = inputsDigest;
+  }
+  if (requiredCapabilities !== undefined) {
+    pin.requiredCapabilities = validateCapabilityList(
+      ref,
+      'requiredCapabilities',
+      requiredCapabilities,
+    );
+  }
+  return pin;
+}
+
+function validateCheckPins(
+  fieldPath: string,
+  rawChecks: unknown,
+): Record<string, ApprovedVerificationCheckPin> {
+  if (!isPlainObject(rawChecks)) {
+    throw new PostboxError('INVALID_BODY', `${fieldPath}.checks must be a mapping`);
+  }
+  const entries = Object.entries(rawChecks);
+  if (entries.length > MAX_CHECK_PINS) {
+    throw new PostboxError(
+      'INVALID_BODY',
+      `${fieldPath}.checks exceeds the ${MAX_CHECK_PINS}-check limit`,
+    );
+  }
+  const sortedEntries = entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const checks: Record<string, ApprovedVerificationCheckPin> = {};
+  for (const [checkId, pin] of sortedEntries) {
+    checks[checkId] = validateCheckPin(fieldPath, checkId, pin);
+  }
+  return checks;
+}
+
+function validateRule(
+  fieldPath: string,
+  index: number,
+  value: unknown,
+  seenIds: Set<string>,
+): PlacementRule {
+  if (!isPlainObject(value))
+    throw invalid(`${fieldPath}.rules[${index}]`, 'rule must be a mapping');
+  const { id, match, requireCapabilities, requireChecks } = value;
+  if (!isRuleId(id)) {
+    throw invalid(
+      `${fieldPath}.rules[${index}]`,
+      `id must be a non-empty string of at most ${MAX_RULE_ID_LENGTH} characters`,
+    );
+  }
+  const ref = ruleRef(fieldPath, index, id);
+  for (const field of Object.keys(value)) {
+    if (
+      field !== 'id' &&
+      field !== 'match' &&
+      field !== 'requireCapabilities' &&
+      field !== 'requireChecks'
+    ) {
+      throw invalid(ref, `unknown field in rule: ${printable(field)}`);
+    }
+  }
+  if (seenIds.has(id)) throw invalid(ref, 'duplicate rule id');
+  seenIds.add(id);
+  const hasCapabilities =
+    Object.hasOwn(value, 'requireCapabilities') && requireCapabilities !== undefined;
+  const hasChecks = Object.hasOwn(value, 'requireChecks') && requireChecks !== undefined;
+  if (!hasCapabilities && !hasChecks) {
+    throw invalid(ref, 'requireCapabilities must be a non-empty array');
+  }
+  const rule: PlacementRule = { id, match: validateMatch(ref, match) };
+  if (hasCapabilities) {
+    rule.requireCapabilities = validateCapabilityList(
+      ref,
+      'requireCapabilities',
+      requireCapabilities,
+    );
+  }
+  if (hasChecks) {
+    rule.requireChecks = validateCheckIdList(ref, requireChecks);
+  }
+  return rule;
 }
 
 /**
@@ -583,7 +768,7 @@ export function validatePlacementConfig(value: unknown, fieldPath = 'placement')
     throw new PostboxError('INVALID_BODY', `${fieldPath} must be a mapping with a rules array`);
   }
   for (const field of Object.keys(value)) {
-    if (field !== 'rules') {
+    if (field !== 'rules' && field !== 'policyVersion' && field !== 'checks') {
       throw new PostboxError('INVALID_BODY', `${fieldPath}: unknown field ${printable(field)}`);
     }
   }
@@ -601,7 +786,20 @@ export function validatePlacementConfig(value: unknown, fieldPath = 'placement')
     }
     rules.push(validateRule(fieldPath, index, rule, seenIds));
   }
-  return { rules };
+  const config: PlacementConfig = { rules };
+  if (Object.hasOwn(value, 'policyVersion') && value.policyVersion !== undefined) {
+    if (!isSafeVersionToken(value.policyVersion, MAX_POLICY_VERSION_LENGTH)) {
+      throw new PostboxError(
+        'INVALID_BODY',
+        `${fieldPath}.policyVersion must be a valid version token`,
+      );
+    }
+    config.policyVersion = value.policyVersion;
+  }
+  if (Object.hasOwn(value, 'checks') && value.checks !== undefined) {
+    config.checks = validateCheckPins(fieldPath, value.checks);
+  }
+  return config;
 }
 
 /**
@@ -611,10 +809,11 @@ export function validatePlacementConfig(value: unknown, fieldPath = 'placement')
  * both fires for a labeled issue even when the task names no path, and for an
  * unlabeled task whose path matches. Rules without a criterion never match.
  */
-export function evaluatePlacementCapabilities(
-  rules: readonly PlacementRule[],
-  context: PlacementEvaluationContext,
-): string[] {
+function normalizeEvaluationContext(context: PlacementEvaluationContext): {
+  labels: Set<string>;
+  paths: string[];
+  role: PlacementRole;
+} {
   const labels = new Set<string>();
   for (const label of context.issueLabels) {
     const normalized = label.trim().toLowerCase();
@@ -625,23 +824,168 @@ export function evaluatePlacementCapabilities(
     const normalized = normalizeRepoPath(path);
     if (normalized !== '') paths.push(normalized);
   }
+  return { labels, paths, role: context.role };
+}
+
+function ruleMatchesContext(
+  rule: PlacementRule,
+  labels: ReadonlySet<string>,
+  paths: readonly string[],
+  role: PlacementRole,
+): boolean {
+  if (rule.match.roles && rule.match.roles.length > 0 && !rule.match.roles.includes(role)) {
+    return false;
+  }
+  const ruleLabels = rule.match.labels ?? [];
+  const rulePaths = rule.match.paths ?? [];
+  if (ruleLabels.length === 0 && rulePaths.length === 0) return false;
+  const labelMatched = ruleLabels.some((label) => labels.has(label.trim().toLowerCase()));
+  if (labelMatched) return true;
+  return paths.some((path) => rulePaths.some((glob) => matchGlob(glob, path)));
+}
+
+export function evaluatePlacementCapabilities(
+  rules: readonly PlacementRule[],
+  context: PlacementEvaluationContext,
+): string[] {
+  const { labels, paths, role } = normalizeEvaluationContext(context);
   const required: string[] = [];
   for (const rule of rules) {
     if (required.length >= MAX_CAPABILITY_TAGS) break;
-    if (rule.match.roles && rule.match.roles.length > 0 && !rule.match.roles.includes(context.role))
-      continue;
-    const ruleLabels = rule.match.labels ?? [];
-    const rulePaths = rule.match.paths ?? [];
-    if (ruleLabels.length === 0 && rulePaths.length === 0) continue;
-    const labelMatched = ruleLabels.some((label) => labels.has(label.trim().toLowerCase()));
-    const pathMatched =
-      !labelMatched && paths.some((path) => rulePaths.some((glob) => matchGlob(glob, path)));
-    if (!labelMatched && !pathMatched) continue;
-    for (const tag of rule.requireCapabilities) {
+    if (!ruleMatchesContext(rule, labels, paths, role)) continue;
+    for (const tag of rule.requireCapabilities ?? []) {
       if (!required.includes(tag) && required.length < MAX_CAPABILITY_TAGS) required.push(tag);
     }
   }
   return required;
+}
+
+/**
+ * Complete deduplicated union of `requireChecks` across every matching rule for
+ * the context, strictly separate from capability tags. Per-rule validation
+ * enforces {@link MAX_REQUIRED_CHECKS}; aggregation never truncates mandatory
+ * checks across rules.
+ */
+export function evaluatePlacementChecks(
+  rules: readonly PlacementRule[],
+  context: PlacementEvaluationContext,
+): string[] {
+  const { labels, paths, role } = normalizeEvaluationContext(context);
+  const required: string[] = [];
+  const seen = new Set<string>();
+  for (const rule of rules) {
+    if (!ruleMatchesContext(rule, labels, paths, role)) continue;
+    for (const checkId of rule.requireChecks ?? []) {
+      if (!seen.has(checkId)) {
+        seen.add(checkId);
+        required.push(checkId);
+      }
+    }
+  }
+  return required;
+}
+
+/**
+ * Monotonically merge pinned mandatory check IDs with additionally discovered
+ * check IDs. Retains the complete deduplicated union with pinned mandatory
+ * checks first so neither admission gates nor path-derived additions are ever
+ * silently truncated.
+ */
+export function mergeRequiredChecks(
+  pinned: readonly string[],
+  added?: readonly string[],
+): string[] {
+  const merged: string[] = [];
+  const seen = new Set<string>();
+  for (const checkId of pinned) {
+    if (isValidCheckId(checkId) && !seen.has(checkId)) {
+      seen.add(checkId);
+      merged.push(checkId);
+    }
+  }
+  for (const checkId of Array.isArray(added) ? added : []) {
+    if (isValidCheckId(checkId) && !seen.has(checkId)) {
+      seen.add(checkId);
+      merged.push(checkId);
+    }
+  }
+  return merged;
+}
+
+function canonicalJson(value: unknown): string {
+  const normalize = (item: unknown): unknown => {
+    if (Array.isArray(item)) return item.map(normalize);
+    if (item && typeof item === 'object') {
+      return Object.fromEntries(
+        Object.entries(item)
+          .filter(([, entry]) => entry !== undefined)
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .map(([key, entry]) => [key, normalize(entry)]),
+      );
+    }
+    return item;
+  };
+  return JSON.stringify(normalize(value));
+}
+
+/**
+ * Derive a deterministic, version- and SHA-256-digest-pinned effective
+ * verification policy from a placement config and admission context. The
+ * returned policy is deep-cloned so later mutations to the input config cannot
+ * weaken mandatory checks.
+ */
+export function deriveEffectiveVerificationPolicy(
+  config: PlacementConfig,
+  context: EffectivePolicyContext = {},
+): EffectiveVerificationPolicy {
+  const validated = validatePlacementConfig(config);
+  const policyVersion = validated.policyVersion ?? '1';
+  const checks = validated.checks ?? {};
+  const issueLabels = context.issueLabels ?? [];
+  const paths = context.paths ?? [];
+  const stageChecks: Record<VerificationStage, string[]> = {
+    work: evaluatePlacementChecks(validated.rules, { issueLabels, paths, role: 'dev' }),
+    review: evaluatePlacementChecks(validated.rules, { issueLabels, paths, role: 'reviewer' }),
+    qa: evaluatePlacementChecks(validated.rules, { issueLabels, paths, role: 'qa' }),
+  };
+  const policyDigest = createHash('sha256')
+    .update(
+      canonicalJson({
+        policyVersion,
+        rules: validated.rules,
+        checks,
+        stageChecks,
+      }),
+    )
+    .digest('hex');
+  return {
+    policyVersion,
+    policyDigest,
+    rules: validated.rules,
+    checks,
+    stageChecks,
+  };
+}
+
+/**
+ * Evaluate required check IDs for a single stage using a pinned effective
+ * policy. Pinned admission checks for the stage are always preserved; planned
+ * and actual paths can only add checks for that stage and never leak across
+ * separable stages.
+ */
+export function evaluateStageRequiredChecks(
+  policy: EffectiveVerificationPolicy,
+  input: StageCheckEvaluationInput,
+): string[] {
+  const role = STAGE_TO_ROLE[input.stage];
+  const pinned = policy.stageChecks[input.stage] ?? [];
+  const paths = [...(input.plannedPaths ?? []), ...(input.actualPaths ?? [])];
+  const added = evaluatePlacementChecks(policy.rules, {
+    issueLabels: input.issueLabels ?? [],
+    paths,
+    role,
+  });
+  return mergeRequiredChecks(pinned, added);
 }
 
 /**
