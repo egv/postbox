@@ -118,6 +118,16 @@ attestations. Use `postbox_resolve_followup` for explicit duty disposition.
 Wakes may repeat, and inbox acknowledgment leaves the underlying duty open.
 Crew writers and reviewers retain their existing publication restrictions.
 
+For a pending Step-Back review, each assigned coordinator gets one durable
+inbox notice and at most three wake requests: the initial request, then
+reminders after 2 and 5 quiet minutes respectively. Reported progress delays
+reminders; status polling does not. After another 10 quiet minutes, look for
+`stepback_unresponsive` in the run diagnostics and inspect the coordinator's
+thread and bridge before intervening. Maintenance can run later than these
+thresholds. A timeout neither proves that a turn stopped nor authorizes a
+replacement, a retry of the task, or a review decision. The pending review
+can still be resolved, and a replacement member gets its own notice.
+
 ## Build
 
 ```bash

@@ -4,6 +4,7 @@ import { effectiveChangeRequests } from '../domain/change-requests';
 import { InputError, isInputId, neutralInputActor } from '../contracts/crew-input';
 import { CrewInputService, terminalInputRun } from './crew-input';
 import { InputDiagnosis } from './input-diagnosis';
+import { reserveReviewWake, reviewWakeExhausted } from './review-wake';
 import { nativeBridge, type ResolveConventionalOutput } from './input-authority';
 import type { ThreadResolver } from './thread-resolver';
 import { assertLegacyAccess } from './shared-access';
@@ -411,6 +412,8 @@ export class CrewService {
       requests: (run) => this.changeRequests(run.id),
       awaitingReview: (task) => this.awaitingReview(task),
       recoveries: (run) => this.reviewRecoveries(run),
+      reviewWakeExhausted: (run, reviewId) =>
+        reviewWakeExhausted(store, run, reviewId, this.stepbackRole(run)),
       tasksForRole: (run, role) => this.tasksForInputRole(run, role),
       claimSlot: (run, role) => this.slotForRoleKey(run.tenantId, role, run),
       capacity: (run, role) => this.inputCapacity(run, role),
@@ -2703,6 +2706,7 @@ export class CrewService {
       for (const planner of this.store
         .listCrewMembers(run.id)
         .filter((m) => m.role === coordinatorKey && ['active', 'spawning'].includes(m.state))) {
+        let wake = false;
         for (const recovery of pending)
           this.store.withCrewTransaction(run.tenantId, run.id, null, () => {
             const current = this.store.getCrewRun(run.tenantId, run.id);
@@ -2745,14 +2749,30 @@ export class CrewService {
               { tenantId: run.tenantId, actorId: record.payload.reviewer as string },
               { destKind: 'actor', dest: planner.id, type: 'event', body, idempotencyKey: key },
             );
+            if (
+              !member.bbThreadId ||
+              this.input.manual(current) ||
+              this.input.expectedWait(member.id, run.tenantId)
+            )
+              return;
+            const reserved = reserveReviewWake(
+              this.store,
+              current,
+              recovery.reviewId,
+              member,
+              this.clock.now().getTime(),
+              this.presence.reportedProgressAt(run.tenantId, member.id),
+            );
+            if (reserved) wake = true;
           });
+        if (wake)
+          this.wakeRole(
+            run,
+            coordinatorKey,
+            'A review needs Step-Back. Call crew_status and inspect reviewRecoveries, attempt history, and source. Use crew_recover_review with the current revision, diagnosis, and a proposal to simplify, split, or escalate. Legacy clients can use action retry or escalate.',
+            planner.id,
+          );
       }
-      if (pending.length)
-        this.wakeRole(
-          run,
-          coordinatorKey,
-          'A review needs Step-Back. Call crew_status and inspect reviewRecoveries, attempt history, and source. Use crew_recover_review with the current revision, diagnosis, and a proposal to simplify, split, or escalate. Legacy clients can use action retry or escalate.',
-        );
     }
     if (this.recoveryClosed) return;
     this.store.withCrewTransaction(latest.tenantId, latest.id, null, () => {
