@@ -277,6 +277,8 @@ function decodePlacementKey(placementKey: string): PlacementSpec {
   return { role: placementKey };
 }
 
+const STEPBACK_WAKE =
+  'A review needs Step-Back. Call crew_status and inspect reviewRecoveries, attempt history, and source. Use crew_recover_review with the current revision, diagnosis, and a proposal to simplify, split, or escalate. Legacy clients can use action retry or escalate.';
 const PENDING_CHANGE_WAKE =
   'A dependency change request is pending. Call crew_status, inspect the request and evidence, then use crew_amend_graph with its id and current revision within its authorized affected tasks.';
 
@@ -609,6 +611,9 @@ export class CrewService {
       ? run.config.models[role.key as CrewRole]
       : undefined;
     const instructions = [
+      ...(token.startsWith('cap:')
+        ? [`The plan already exists. Do not submit a new plan. ${STEPBACK_WAKE}`]
+        : []),
       'If genuinely blocked, use crew_input_ask for your current phase, then end your turn to let the launching supervisor investigate.',
       'On a Postbox input wake, query once with crew_input_query. Acknowledge the exact reply with crew_input_ack_reply, then call crew_input_continue.',
       'If continuation is vetoed, end the turn. When permitted, continue the same phase and include the exact inputContinuationId on plan, outcome, or review.',
@@ -665,7 +670,16 @@ export class CrewService {
         this.store.withCrewTransaction(tenantId, runId, null, () => {
           const run = this.store.getCrewRun(tenantId, runId);
           if (!run) return;
-          if (this.input.binding(run)?.native) this.nativeLaunches.reconcile(run);
+          if (this.input.binding(run)?.native) {
+            this.nativeLaunches.reconcile(run);
+            for (const row of this.store.listInput('stepbackChange', {
+              tenantId,
+              runId,
+              index: 'pending',
+            })) {
+              this.wakePendingChangePlanner(run, row.key, row.value.requestKey!);
+            }
+          }
           const revision = this.store.getCrewRevision(tenantId, runId);
           const changed = this.input.changed(run, false);
           if (changed && revision === this.store.getCrewRevision(tenantId, runId))
@@ -1787,17 +1801,27 @@ export class CrewService {
       throw new PostboxError('CONFLICT', 'idempotency conflict');
     return previous;
   }
-  private wakePendingChangePlanner(run: CrewRun, memberId?: string): void {
+  private wakePendingChangePlanner(run: CrewRun, memberId?: string, deferredKey?: string): void {
     // Settlement runs inside the mapping transaction. Publish only after commit,
     // using current request, run and mapping state even for a delayed retry.
     this.store.afterCommit(() => {
       if (this.recoveryClosed) return;
       const latest = this.store.getCrewRun(run.tenantId, run.id);
       if (latest?.state !== 'executing' || !this.input.binding(latest)?.native) return;
+      // The wake is a cue to inspect the whole current inbox. The deferred key
+      // fences stale callbacks, not sibling requests: the first may already be applied.
       const request = this.pendingRequests(run.id).find(
         (entry) => entry.result.status === 'pending',
       );
-      if (!request || !this.launchAllowed(latest, 'planner', `change:${request.key}`)) return;
+      if (!request && deferredKey === undefined) return;
+      if (request && !this.launchAllowed(latest, 'planner', `change:${request.key}`)) return;
+      if (
+        request &&
+        deferredKey !== undefined &&
+        memberId &&
+        this.input.expectedWait(memberId, run.tenantId)
+      )
+        return;
       const planner = this.store.listCrewMembers(run.id).find((member) => {
         if (
           (memberId !== undefined && member.id !== memberId) ||
@@ -1815,7 +1839,42 @@ export class CrewService {
             member.id
         );
       });
-      if (planner) this.wakeRole(latest, 'planner', PENDING_CHANGE_WAKE, planner.id);
+      // Only a Step-Back coordinator shares the membership slot here. An unrelated
+      // request can race the spawn receipt; retain one cue for the next eligible tick.
+      const target = planner?.id ?? memberId;
+      if (!target || (!planner && deferredKey === undefined)) return;
+      const send = this.store.withCrewTransaction(run.tenantId, run.id, null, () => {
+        const slot = {
+          kind: 'stepbackChange' as const,
+          tenantId: run.tenantId,
+          runId: run.id,
+          key: target,
+        };
+        const previous = this.store.input(slot.kind, slot.tenantId, slot.runId, slot.key);
+        if (deferredKey !== undefined && previous?.value.requestKey !== deferredKey) return false;
+        if (!previous) return Boolean(request && planner);
+        const now = this.clock.now().getTime();
+        const thread = planner?.bbThreadId;
+        const waiting =
+          thread && request && !this.input.delivery.wakeAvailable(run.tenantId, thread, now);
+        const requestKey = waiting ? request.key : null;
+        if (previous.value.requestKey !== requestKey)
+          this.store.saveInput({
+            ...slot,
+            index: requestKey ? 'pending' : undefined,
+            value: { requestKey },
+          });
+        if (!thread || !request || waiting) return false;
+        this.input.delivery.recordWake(run.tenantId, thread, now);
+        return true;
+      });
+      if (send && planner)
+        this.wakeRole(
+          latest,
+          'planner',
+          `${PENDING_CHANGE_WAKE} Inspect all current pending requests.`,
+          planner.id,
+        );
     });
   }
 
@@ -2755,23 +2814,28 @@ export class CrewService {
               this.input.expectedWait(member.id, run.tenantId)
             )
               return;
+            const now = this.clock.now().getTime();
+            const native = this.input.binding(current)?.native;
+            if (
+              native &&
+              !wake &&
+              !this.input.delivery.wakeAvailable(run.tenantId, member.bbThreadId, now)
+            )
+              return;
             const reserved = reserveReviewWake(
               this.store,
               current,
               recovery.reviewId,
               member,
-              this.clock.now().getTime(),
+              now,
               this.presence.reportedProgressAt(run.tenantId, member.id),
             );
-            if (reserved) wake = true;
+            if (reserved && !wake) {
+              if (native) this.input.delivery.recordWake(run.tenantId, member.bbThreadId, now);
+              wake = true;
+            }
           });
-        if (wake)
-          this.wakeRole(
-            run,
-            coordinatorKey,
-            'A review needs Step-Back. Call crew_status and inspect reviewRecoveries, attempt history, and source. Use crew_recover_review with the current revision, diagnosis, and a proposal to simplify, split, or escalate. Legacy clients can use action retry or escalate.',
-            planner.id,
-          );
+        if (wake) this.wakeRole(run, coordinatorKey, STEPBACK_WAKE, planner.id);
       }
     }
     if (this.recoveryClosed) return;
@@ -3095,6 +3159,7 @@ export class CrewService {
         detail: diagnosis,
       });
       if (proposal === 'split') this.recomputeReady(run.id, now);
+      this.input.closeJoin(run, caller.actorId);
       this.maybeCompleteRun(run);
       return { task: updated, replay: false };
     });

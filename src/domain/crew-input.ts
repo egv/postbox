@@ -143,6 +143,7 @@ type InputRecords = {
   duty: Duty;
   wakeSlot: { lastSent: number };
   reviewWake: { attempts: number; lastSent: number; progressAt: number; exhausted: boolean };
+  stepbackChange: { requestKey: string | null };
   cursor: { after: number; through: number };
   cursorKey: { signer: string };
   runScan: { after: string; through: string };

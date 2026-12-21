@@ -5,6 +5,7 @@ import { newId } from '../domain/ids';
 import type { CrewMember, CrewRun } from '../domain/types';
 import type { Store } from '../store/store';
 import { terminalInputRun, type CrewInputService } from './crew-input';
+import { reserveReviewWake } from './review-wake';
 import { SpawnFailure, type Spawner, type SpawnRequest, type SpawnResult } from './spawner';
 
 export const FIRST_PLAN = 'first-plan';
@@ -391,7 +392,24 @@ export class NativeLaunches {
           !!settled || (observed?.state === 'quarantined' && !terminalInputRun(current));
         this.journal(current, record, known ? 'joined' : 'unknown');
         this.save(current, { ...record, state: known ? 'started' : 'unknown' });
-        if (settled) this.guards.settled(current, settled);
+        if (settled) {
+          if (record.token.startsWith('cap:')) {
+            // The first turn already carries the Step-Back cue. Give it the same
+            // quiet window as a wake before the mandatory join duty can steer it.
+            const now = this.clock.now().getTime();
+            this.input.delivery.recordWake(current.tenantId, threadId, now);
+            reserveReviewWake(this.store, current, record.token.slice(4), settled, now, null);
+            // A separate change request can arrive while this coordinator is starting.
+            this.store.saveInput({
+              kind: 'stepbackChange',
+              tenantId: current.tenantId,
+              runId: current.id,
+              key: settled.id,
+              value: { requestKey: null },
+            });
+          }
+          this.guards.settled(current, settled);
+        }
       } else {
         this.input.unresolved(current, member);
         this.journal(current, record, 'unknown');
