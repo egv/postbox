@@ -399,6 +399,14 @@ export class NativeLaunches {
             const now = this.clock.now().getTime();
             this.input.delivery.recordWake(current.tenantId, threadId, now);
             reserveReviewWake(this.store, current, record.token.slice(4), settled, now, null);
+            // A separate change request can arrive while this coordinator is starting.
+            this.store.saveInput({
+              kind: 'stepbackChange',
+              tenantId: current.tenantId,
+              runId: current.id,
+              key: settled.id,
+              value: { requestKey: null },
+            });
           }
           this.guards.settled(current, settled);
         }

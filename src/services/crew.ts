@@ -670,7 +670,16 @@ export class CrewService {
         this.store.withCrewTransaction(tenantId, runId, null, () => {
           const run = this.store.getCrewRun(tenantId, runId);
           if (!run) return;
-          if (this.input.binding(run)?.native) this.nativeLaunches.reconcile(run);
+          if (this.input.binding(run)?.native) {
+            this.nativeLaunches.reconcile(run);
+            for (const row of this.store.listInput('stepbackChange', {
+              tenantId,
+              runId,
+              index: 'pending',
+            })) {
+              this.wakePendingChangePlanner(run, row.key, row.value.requestKey!);
+            }
+          }
           const revision = this.store.getCrewRevision(tenantId, runId);
           const changed = this.input.changed(run, false);
           if (changed && revision === this.store.getCrewRevision(tenantId, runId))
@@ -1792,7 +1801,7 @@ export class CrewService {
       throw new PostboxError('CONFLICT', 'idempotency conflict');
     return previous;
   }
-  private wakePendingChangePlanner(run: CrewRun, memberId?: string): void {
+  private wakePendingChangePlanner(run: CrewRun, memberId?: string, deferredKey?: string): void {
     // Settlement runs inside the mapping transaction. Publish only after commit,
     // using current request, run and mapping state even for a delayed retry.
     this.store.afterCommit(() => {
@@ -1800,9 +1809,19 @@ export class CrewService {
       const latest = this.store.getCrewRun(run.tenantId, run.id);
       if (latest?.state !== 'executing' || !this.input.binding(latest)?.native) return;
       const request = this.pendingRequests(run.id).find(
-        (entry) => entry.result.status === 'pending',
+        (entry) =>
+          entry.result.status === 'pending' &&
+          (deferredKey === undefined || entry.key === deferredKey),
       );
-      if (!request || !this.launchAllowed(latest, 'planner', `change:${request.key}`)) return;
+      if (!request && deferredKey === undefined) return;
+      if (request && !this.launchAllowed(latest, 'planner', `change:${request.key}`)) return;
+      if (
+        request &&
+        deferredKey !== undefined &&
+        memberId &&
+        this.input.expectedWait(memberId, run.tenantId)
+      )
+        return;
       const planner = this.store.listCrewMembers(run.id).find((member) => {
         if (
           (memberId !== undefined && member.id !== memberId) ||
@@ -1820,7 +1839,36 @@ export class CrewService {
             member.id
         );
       });
-      if (planner) this.wakeRole(latest, 'planner', PENDING_CHANGE_WAKE, planner.id);
+      // Only a Step-Back coordinator shares the membership slot here. An unrelated
+      // request can race the spawn receipt; retain one cue for the next eligible tick.
+      const target = planner?.id ?? memberId;
+      if (!target || (!planner && deferredKey === undefined)) return;
+      const send = this.store.withCrewTransaction(run.tenantId, run.id, null, () => {
+        const slot = {
+          kind: 'stepbackChange' as const,
+          tenantId: run.tenantId,
+          runId: run.id,
+          key: target,
+        };
+        const previous = this.store.input(slot.kind, slot.tenantId, slot.runId, slot.key);
+        if (deferredKey !== undefined && previous?.value.requestKey !== deferredKey) return false;
+        if (!previous) return Boolean(request && planner);
+        const now = this.clock.now().getTime();
+        const thread = planner?.bbThreadId;
+        const waiting =
+          thread && request && !this.input.delivery.wakeAvailable(run.tenantId, thread, now);
+        const requestKey = waiting ? request.key : null;
+        if (previous.value.requestKey !== requestKey)
+          this.store.saveInput({
+            ...slot,
+            index: requestKey ? 'pending' : undefined,
+            value: { requestKey },
+          });
+        if (!thread || !request || waiting) return false;
+        this.input.delivery.recordWake(run.tenantId, thread, now);
+        return true;
+      });
+      if (send && planner) this.wakeRole(latest, 'planner', PENDING_CHANGE_WAKE, planner.id);
     });
   }
 
