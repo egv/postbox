@@ -150,6 +150,22 @@ it('renders the worktree-relative path without changing selection, template, or 
   }
 });
 
+it('queues reviewer work behind a live turn without steering it', async () => {
+  const { BbCliWaker } = await import('../../src/services/waker');
+  calls.length = 0;
+  await new BbCliWaker('fake').wake('thr_review', 'review available', 'queue');
+  expect(calls[0]).toEqual([
+    'thread',
+    'tell',
+    '--mode',
+    'queue',
+    '--message-file',
+    '-',
+    '--',
+    'thr_review',
+  ]);
+});
+
 it('wakes a hidden member by its native thread id', async () => {
   const { BbCliWaker } = await import('../../src/services/waker');
   calls.length = 0;
