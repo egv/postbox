@@ -1808,10 +1808,10 @@ export class CrewService {
       if (this.recoveryClosed) return;
       const latest = this.store.getCrewRun(run.tenantId, run.id);
       if (latest?.state !== 'executing' || !this.input.binding(latest)?.native) return;
+      // The wake is a cue to inspect the whole current inbox. The deferred key
+      // fences stale callbacks, not sibling requests: the first may already be applied.
       const request = this.pendingRequests(run.id).find(
-        (entry) =>
-          entry.result.status === 'pending' &&
-          (deferredKey === undefined || entry.key === deferredKey),
+        (entry) => entry.result.status === 'pending',
       );
       if (!request && deferredKey === undefined) return;
       if (request && !this.launchAllowed(latest, 'planner', `change:${request.key}`)) return;
@@ -1868,7 +1868,13 @@ export class CrewService {
         this.input.delivery.recordWake(run.tenantId, thread, now);
         return true;
       });
-      if (send && planner) this.wakeRole(latest, 'planner', PENDING_CHANGE_WAKE, planner.id);
+      if (send && planner)
+        this.wakeRole(
+          latest,
+          'planner',
+          `${PENDING_CHANGE_WAKE} Inspect all current pending requests.`,
+          planner.id,
+        );
     });
   }
 

@@ -2225,6 +2225,7 @@ for (const backend of ['memory', 'sqlite'] as const) {
               tasks: [
                 { id: 'cap', description: 'work' },
                 { id: 'later', description: 'dependent', dependsOn: ['cap'] },
+                { id: 'sibling', description: 'sibling', dependsOn: ['cap'] },
               ],
             },
             original.bbThreadId!,
@@ -2327,9 +2328,40 @@ for (const backend of ['memory', 'sqlite'] as const) {
               ),
             ),
           ).toMatchObject({ state: 'ready', attempt: 2 });
+          // A and B arrive during the cooldown. Resolving A must not discard B's cue.
+          const later = `${runId}:later`;
+          await crew.requestChange(caller, runId, graphRequest('a', later));
+          await crew.requestChange(caller, runId, graphRequest('b', `${runId}:sibling`));
+          await crew.amendGraph(
+            { ...caller, actorId: planner.id },
+            runId,
+            graphAmendment('resolve-a', 'a', revision(h, runId), later, `${runId}:extra`),
+          );
+          expect(reminders()).toHaveLength(1);
+          await tick(60_000);
+          expect(reminders()).toHaveLength(2);
+          expect(reminders()[1]?.reason).toContain('A dependency change request is pending');
+          // Another change call is deferred too, but no cue is due if all are resolved.
+          await crew.requestChange(caller, runId, graphRequest('c', `${runId}:extra`));
+          for (const [key, affected] of [
+            ['b', 'sibling'],
+            ['c', 'extra'],
+          ] as const) {
+            await crew.amendGraph(
+              { ...caller, actorId: planner.id },
+              runId,
+              graphAmendment(
+                `resolve-${key}`,
+                key,
+                revision(h, runId),
+                `${runId}:${affected}`,
+                `${runId}:extra-${key}`,
+              ),
+            );
+          }
           await tick(300_000);
           expect(joins()).toHaveLength(2);
-          expect(reminders()).toHaveLength(1);
+          expect(reminders()).toHaveLength(2);
         },
         { native: true },
       ),
