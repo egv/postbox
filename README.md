@@ -1,5 +1,12 @@
 # Postbox
 
+<a href="https://mitncpulse.dev/#repo/egv/postbox" target="_blank" rel="noopener noreferrer">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://mitncpulse.dev/badges/1449786200.svg"/>
+    <img src="https://mitncpulse.dev/badges/1449786200-light.svg" alt="egv/postbox | MITNC Pulse" width="138" height="24"/>
+  </picture>
+</a>
+
 Agent-agnostic **GitHub team pipeline, Mission Control, and crew orchestrator**. Postbox coordinates autonomous coding agents (`claude-code`, `codex`, `bb`) across local crews and distributed contributor pools — turning briefs and GitHub Issues into planned task graphs, executing them in isolated Git worktrees, running calibrated independent code review + QA verification, and delivering verified Pull Requests.
 
 The engine is a single library with 1:1 HTTP/JSON and MCP transports, an embedded BB sidebar plugin ([`bb-plugin-postbox/`](bb-plugin-postbox/)), a browser **Mission Control** console (`/mission-control`), and a zero-Node standalone contributor CLI (`postbox`).
