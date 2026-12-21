@@ -116,6 +116,12 @@ export class PresenceService {
     return { activity, previousPresence };
   }
 
+  /** Only reported progress, not the dashboard's fallback to ordinary tool-call liveness. */
+  reportedProgressAt(tenantId: string, actorId: string): string | null {
+    assertLegacyAccess(this.store, tenantId, actorId);
+    return this.pulses.get(JSON.stringify([tenantId, actorId]))?.lastProgressAt ?? null;
+  }
+
   getPulse(
     tenantId: string,
     actorId: string,

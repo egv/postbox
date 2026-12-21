@@ -14,6 +14,7 @@ interface DiagnosisGuards {
   recoveries(
     run: CrewRun,
   ): ReadonlyArray<{ taskId: string; attempt: number; reviewId: string; status: string }>;
+  reviewWakeExhausted(run: CrewRun, reviewId: string): boolean;
   tasksForRole(run: CrewRun, role: string): Task[];
   claimSlot(run: CrewRun, role: string): CrewRole;
   capacity(run: CrewRun, role: string): boolean;
@@ -219,8 +220,11 @@ export class InputDiagnosis {
     const recoveries = this.guards
       .recoveries(run)
       .filter((entry) => entry.status === 'pending' || entry.status === 'needs_operator');
-    for (const recovery of recoveries)
+    for (const recovery of recoveries) {
+      if (recovery.status === 'pending' && this.guards.reviewWakeExhausted(run, recovery.reviewId))
+        add('stepback_unresponsive', 'inspect_planner', recovery.reviewId);
       add('review_needs_operator', 'inspect_review', recovery.reviewId);
+    }
     for (const request of pending) {
       if (request.payload.source !== 'worker')
         add('coordination_pending', 'inspect_coordination', request.key);

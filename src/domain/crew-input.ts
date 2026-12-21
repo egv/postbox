@@ -142,6 +142,7 @@ type InputRecords = {
   thread: { memberId?: string; owner?: boolean; quarantined?: boolean };
   duty: Duty;
   wakeSlot: { lastSent: number };
+  reviewWake: { attempts: number; lastSent: number; progressAt: number; exhausted: boolean };
   cursor: { after: number; through: number };
   cursorKey: { signer: string };
   runScan: { after: string; through: string };
