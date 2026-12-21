@@ -198,6 +198,22 @@ export class InputDelivery {
     );
   }
 
+  /** Native sends and Step-Back cues share one thread slot. Check and reserve in one transaction. */
+  wakeAvailable(tenantId: string, threadId: string, now: number): boolean {
+    const slot = this.store.input('wakeSlot', tenantId, '', threadId)?.value;
+    return !slot || now - slot.lastSent >= 60_000;
+  }
+
+  recordWake(tenantId: string, threadId: string, now: number): void {
+    this.store.saveInput({
+      kind: 'wakeSlot',
+      tenantId,
+      runId: '',
+      key: threadId,
+      value: { lastSent: now },
+    });
+  }
+
   /** Charge all currently due eligible duties represented by a single native send. */
   private tryDelivery(tenantId: string, runId: string, eventId: string) {
     if (!this.bridge || this.closed) return;
@@ -206,8 +222,7 @@ export class InputDelivery {
     const now = this.clock.now().getTime();
     let memberFailure = false;
     const eligible = this.store.transaction(() => {
-      const slot = this.store.input('wakeSlot', tenantId, '', target.threadId)?.value;
-      if (slot && now - slot.lastSent < 60_000) return false;
+      if (!this.wakeAvailable(tenantId, target.threadId, now)) return false;
       const run = this.store.getCrewRun(tenantId, runId);
       const current = this.store.input('duty', tenantId, runId, eventId)?.value;
       if (!run || !current || current.threadId !== target.threadId) return false;
@@ -243,13 +258,7 @@ export class InputDelivery {
         const candidate = this.store.getCrewRun(tenantId, row.runId);
         if (candidate) due(candidate, row.value);
       }
-      this.store.saveInput({
-        kind: 'wakeSlot',
-        tenantId,
-        runId: '',
-        key: target.threadId,
-        value: { lastSent: now },
-      });
+      this.recordWake(tenantId, target.threadId, now);
       return true;
     });
     if (!eligible) return;

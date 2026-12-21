@@ -1030,7 +1030,8 @@ export class CrewInputService {
     return mappedMember;
   }
 
-  private closeJoin(run: CrewRun, memberId: string) {
+  /** Called in the same transaction as the authenticated member's accepted role action. */
+  closeJoin(run: CrewRun, memberId: string) {
     for (const { value: duty } of this.store.listInput('duty', {
       tenantId: run.tenantId,
       runId: run.id,

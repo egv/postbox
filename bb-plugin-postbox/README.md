@@ -119,8 +119,12 @@ Wakes may repeat, and inbox acknowledgment leaves the underlying duty open.
 Crew writers and reviewers retain their existing publication restrictions.
 
 For a pending Step-Back review, each assigned coordinator gets one durable
-inbox notice and at most three wake requests: the initial request, then
-reminders after 2 and 5 quiet minutes respectively. Reported progress delays
+inbox notice and at most three Step-Back cues: the initial request, then
+reminders after 2 and 5 quiet minutes respectively. A newly launched native
+coordinator receives the first cue in its initial prompt. Membership nudges
+and Step-Back reminders share a 60-second cooldown so neither interrupts the
+first minute of startup. A committed decision closes the membership duty.
+Reported progress delays
 reminders; status polling does not. After another 10 quiet minutes, look for
 `stepback_unresponsive` in the run diagnostics and inspect the coordinator's
 thread and bridge before intervening. Maintenance can run later than these

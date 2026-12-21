@@ -277,6 +277,8 @@ function decodePlacementKey(placementKey: string): PlacementSpec {
   return { role: placementKey };
 }
 
+const STEPBACK_WAKE =
+  'A review needs Step-Back. Call crew_status and inspect reviewRecoveries, attempt history, and source. Use crew_recover_review with the current revision, diagnosis, and a proposal to simplify, split, or escalate. Legacy clients can use action retry or escalate.';
 const PENDING_CHANGE_WAKE =
   'A dependency change request is pending. Call crew_status, inspect the request and evidence, then use crew_amend_graph with its id and current revision within its authorized affected tasks.';
 
@@ -609,6 +611,9 @@ export class CrewService {
       ? run.config.models[role.key as CrewRole]
       : undefined;
     const instructions = [
+      ...(token.startsWith('cap:')
+        ? [`The plan already exists. Do not submit a new plan. ${STEPBACK_WAKE}`]
+        : []),
       'If genuinely blocked, use crew_input_ask for your current phase, then end your turn to let the launching supervisor investigate.',
       'On a Postbox input wake, query once with crew_input_query. Acknowledge the exact reply with crew_input_ack_reply, then call crew_input_continue.',
       'If continuation is vetoed, end the turn. When permitted, continue the same phase and include the exact inputContinuationId on plan, outcome, or review.',
@@ -2755,23 +2760,28 @@ export class CrewService {
               this.input.expectedWait(member.id, run.tenantId)
             )
               return;
+            const now = this.clock.now().getTime();
+            const native = this.input.binding(current)?.native;
+            if (
+              native &&
+              !wake &&
+              !this.input.delivery.wakeAvailable(run.tenantId, member.bbThreadId, now)
+            )
+              return;
             const reserved = reserveReviewWake(
               this.store,
               current,
               recovery.reviewId,
               member,
-              this.clock.now().getTime(),
+              now,
               this.presence.reportedProgressAt(run.tenantId, member.id),
             );
-            if (reserved) wake = true;
+            if (reserved && !wake) {
+              if (native) this.input.delivery.recordWake(run.tenantId, member.bbThreadId, now);
+              wake = true;
+            }
           });
-        if (wake)
-          this.wakeRole(
-            run,
-            coordinatorKey,
-            'A review needs Step-Back. Call crew_status and inspect reviewRecoveries, attempt history, and source. Use crew_recover_review with the current revision, diagnosis, and a proposal to simplify, split, or escalate. Legacy clients can use action retry or escalate.',
-            planner.id,
-          );
+        if (wake) this.wakeRole(run, coordinatorKey, STEPBACK_WAKE, planner.id);
       }
     }
     if (this.recoveryClosed) return;
@@ -3095,6 +3105,7 @@ export class CrewService {
         detail: diagnosis,
       });
       if (proposal === 'split') this.recomputeReady(run.id, now);
+      this.input.closeJoin(run, caller.actorId);
       this.maybeCompleteRun(run);
       return { task: updated, replay: false };
     });
