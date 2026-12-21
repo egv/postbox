@@ -525,6 +525,39 @@ describe.each(['memory', 'sqlite'])('review recovery 028 (%s)', (backend) => {
     expect(wakes()).toHaveLength(3);
   });
 
+  it.each(['touch', 'heartbeat then restart'])(
+    'does not count an empty heartbeat after %s as Step-Back progress',
+    async (mode) => {
+      const h = await setup(backend, 'http');
+      await h.cap();
+      const actor = caller(h.member('planner').id);
+      let services = h.services;
+      h.clock.advanceMs(90_000);
+      if (mode === 'touch') services.presence.touch(actor);
+      else {
+        services.presence.heartbeat(actor);
+        services = buildServices(
+          loadConfig({ AUTH_MODE: 'local' }),
+          h.store,
+          h.clock,
+          h.spawner,
+          h.waker,
+        );
+      }
+      h.clock.advanceMs(30_000);
+      services.presence.heartbeat(actor);
+      await services.crew.reconcileReviewRecoveries();
+      expect(
+        h.waker.wakes.filter((w) => w.reason.includes('A review needs Step-Back')),
+      ).toHaveLength(2);
+      expect(services.presence.reportedProgressAt(actor.tenantId, actor.actorId)).toBeNull();
+      expect(
+        services.presence.getPulse(actor.tenantId, actor.actorId, h.clock.now().getTime())
+          .silentSeconds,
+      ).toBe(30);
+    },
+  );
+
   it('coalesces due reviews for a single planner without dropping either notice', async () => {
     const h = await setup(backend, 'http', true);
     await h.cap();
