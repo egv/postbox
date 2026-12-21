@@ -789,3 +789,142 @@ describe('verification shared contracts (A2)', () => {
     );
   });
 });
+
+describe('verification readiness shared contracts (B3a)', () => {
+  function readinessOffer(overrides: Record<string, unknown> = {}) {
+    return {
+      scopeId: 'scope-1',
+      checkId: 'synthetic.alpha-check',
+      profileVersion: '1.0.0',
+      profileDigest: digest2,
+      inputsDigest: digest3,
+      requiredCapabilities: ['linux'],
+      probedAt: '2026-12-21T00:00:00.000Z',
+      expiresAt: '2026-12-21T00:02:00.000Z',
+      probeDigest: digest4,
+      ...overrides,
+    };
+  }
+
+  function hostRegisterBase(overrides: Record<string, unknown> = {}) {
+    return {
+      ...envelope('req-register'),
+      scopeId: 'scope-1',
+      hostId: 'host-1',
+      agentId: 'agent-1',
+      bootId: 'boot-1',
+      roles: ['worker'],
+      capabilities: ['linux'],
+      workspaceIds: ['workspace-1'],
+      maxConcurrent: 1,
+      runnerType: 'cli',
+      provider: 'fake',
+      ...overrides,
+    };
+  }
+
+  function heartbeatBase(overrides: Record<string, unknown> = {}) {
+    return {
+      ...envelope('req-heartbeat'),
+      scopeId: 'scope-1',
+      sessionId: 'session-1',
+      generation: 0,
+      activity: 'idle',
+      ...overrides,
+    };
+  }
+
+  function sessionViewBase(overrides: Record<string, unknown> = {}) {
+    return {
+      sessionId: 'session-1',
+      scopeId: 'scope-1',
+      userId: 'user-1',
+      poolId: 'pool-1',
+      hostId: 'host-1',
+      agentId: 'agent-1',
+      generation: 0,
+      expiresAt: isoTime,
+      status: 'active',
+      roles: ['worker'],
+      ...overrides,
+    };
+  }
+
+  it('validates additive readiness offers on HostRegisterInput, HeartbeatInput, and SessionView while preserving legacy payloads', () => {
+    const offer = readinessOffer();
+    expectValid('VerificationReadinessOffer', offer);
+    expectValid('HostRegisterInput', hostRegisterBase());
+    expectValid('HostRegisterInput', hostRegisterBase({ readiness: [offer] }));
+    expectValid('HeartbeatInput', heartbeatBase());
+    expectValid('HeartbeatInput', heartbeatBase({ readiness: [] }));
+    expectValid('HeartbeatInput', heartbeatBase({ readiness: [offer] }));
+    expectValid('SessionView', sessionViewBase());
+    expectValid('SessionView', sessionViewBase({ readiness: [offer] }));
+
+    const taglessOffer = readinessOffer({ requiredCapabilities: [] });
+    expectValid('VerificationReadinessOffer', taglessOffer);
+    expectValid('HostRegisterInput', hostRegisterBase({ readiness: [taglessOffer] }));
+    expectValid('HeartbeatInput', heartbeatBase({ readiness: [taglessOffer] }));
+    expectValid('SessionView', sessionViewBase({ readiness: [taglessOffer] }));
+    expect(
+      parseSharedInput('host_register', hostRegisterBase({ readiness: [taglessOffer] })),
+    ).toMatchObject({ readiness: [taglessOffer] });
+    expect(
+      parseSharedInput('heartbeat', heartbeatBase({ readiness: [taglessOffer] })),
+    ).toMatchObject({ readiness: [taglessOffer] });
+
+    expect(
+      parseSharedInput('host_register', hostRegisterBase({ readiness: [offer] })),
+    ).toMatchObject({ readiness: [offer] });
+    expect(parseSharedInput('heartbeat', heartbeatBase({ readiness: [offer] }))).toMatchObject({
+      readiness: [offer],
+    });
+    expect(sharedCatalog).toHaveLength(21);
+  });
+
+  it('rejects malformed readiness offers with BAD_REQUEST on HostRegisterInput and HeartbeatInput', () => {
+    const offer = readinessOffer();
+    const badOffers: unknown[] = [
+      omit(offer, 'profileDigest'),
+      omit(offer, 'inputsDigest'),
+      omit(offer, 'expiresAt'),
+      omit(offer, 'probedAt'),
+      omit(offer, 'probeDigest'),
+      readinessOffer({ status: 'unready' }),
+      readinessOffer({ status: 'ready' }),
+      readinessOffer({ unexpected: true }),
+      readinessOffer({ profileDigest: 'not-a-digest' }),
+      readinessOffer({ inputsDigest: 'UPPER'.padEnd(64, 'a') }),
+      readinessOffer({ probedAt: 'not-a-date' }),
+      readinessOffer({ expiresAt: '2026-12-21' }),
+      readinessOffer({ profileVersion: '1.0.0\nbad' }),
+      readinessOffer({ profileVersion: '1.0.0 alpha' }),
+      readinessOffer({ profileVersion: 'v'.repeat(129) }),
+      readinessOffer({ requiredCapabilities: ['bad tag'] }),
+      readinessOffer({ requiredCapabilities: ['bad\ntag'] }),
+      readinessOffer({ requiredCapabilities: ['a'.repeat(65)] }),
+      readinessOffer({ requiredCapabilities: ['linux', 'linux'] }),
+      readinessOffer({ checkId: 'bad check id with spaces' }),
+    ];
+
+    for (const bad of badOffers) {
+      expectInvalid('VerificationReadinessOffer', bad);
+      expectInvalid('HostRegisterInput', hostRegisterBase({ readiness: [bad] }));
+      expectInvalid('HeartbeatInput', heartbeatBase({ readiness: [bad] }));
+      expect(() =>
+        parseSharedInput('host_register', hostRegisterBase({ readiness: [bad] })),
+      ).toThrow(expect.objectContaining({ code: 'BAD_REQUEST' }));
+      expect(() => parseSharedInput('heartbeat', heartbeatBase({ readiness: [bad] }))).toThrow(
+        expect.objectContaining({ code: 'BAD_REQUEST' }),
+      );
+    }
+
+    const tooMany = Array.from({ length: 33 }, (_, i) =>
+      readinessOffer({ checkId: `synthetic.check-${i}` }),
+    );
+    expectInvalid('HostRegisterInput', hostRegisterBase({ readiness: tooMany }));
+    expectInvalid('HeartbeatInput', heartbeatBase({ readiness: tooMany }));
+    expectInvalid('HostRegisterInput', hostRegisterBase({ readiness: [offer, offer] }));
+    expectInvalid('HeartbeatInput', heartbeatBase({ readiness: [offer, offer] }));
+  });
+});

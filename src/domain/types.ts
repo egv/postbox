@@ -1,11 +1,16 @@
 import type { ConsultationConfig } from '../../specs/031-advisor-council/schemas';
 import type { RoleModelCandidate } from './model-failover';
 import type {
+  ApprovedVerificationCheckPin,
   CapabilityStarvationDiagnostic,
+  EffectivePolicyContext,
+  EffectiveVerificationPolicy,
   PlacementConfig,
   PlacementMatch,
   PlacementRole,
   PlacementRule,
+  StageCheckEvaluationInput,
+  VerificationStage,
 } from './placement-rules';
 import type { ReviewFinding } from './wave1-types';
 /**
@@ -15,11 +20,16 @@ import type { ReviewFinding } from './wave1-types';
  */
 
 export {
+  type ApprovedVerificationCheckPin,
   type CapabilityStarvationDiagnostic,
+  type EffectivePolicyContext,
+  type EffectiveVerificationPolicy,
   type PlacementConfig,
   type PlacementMatch,
   type PlacementRole,
   type PlacementRule,
+  type StageCheckEvaluationInput,
+  type VerificationStage,
 };
 
 export const DEFAULT_TENANT = 'default';

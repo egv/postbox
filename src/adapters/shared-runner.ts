@@ -30,6 +30,7 @@ import type {
   SharedDesignAuthorization,
   SharedRole,
   SharedPlanTask,
+  SharedVerificationReadinessOffer,
 } from '../domain/shared';
 import type { ProviderDriverId, SlotProgressPulse, WaitReason } from '../domain/wave1-types';
 import { isDeterministicQuotaFailure, type RoleModelCandidate } from '../domain/model-failover';
@@ -53,6 +54,13 @@ import {
 import { QuotaRamGuard, type QuotaRamGuardOptions } from './quota-ram-guard';
 import { SessionPolicy, verifyCharterPin, type SessionPolicyOptions } from './session-policy';
 import { WorktreeSlotPool, validateWorktreeRemote, type WorktreeSlot } from './worktree-slots';
+import {
+  probeVerificationProfile,
+  resolveCheckReadinessStatus,
+  type ApprovedProbeHandlerRegistry,
+  type ApprovedProfileManifest,
+  type ProfileProbeResult,
+} from './verification-profiles';
 import { WorkerCheckError, type WorkerChecks } from './worker-checks';
 import { workerFailure } from '../domain/worker-failure';
 
@@ -437,6 +445,7 @@ interface Session {
   agentId: string;
   status: string;
   roles: Array<SharedRole | 'qa'>;
+  capabilities?: string[];
 }
 interface Invitation {
   messageId: string;
@@ -580,12 +589,22 @@ export interface TurnkeyRunnerOptions {
   ) => Promise<{ sourceUri: string; evidenceUri: string }>;
 }
 
+export interface RunnerVerificationReadinessOptions {
+  catalog: ReadonlyMap<string, ApprovedProfileManifest>;
+  registry: ApprovedProbeHandlerRegistry;
+  ttlMs?: number;
+  scratchBaseDir?: string;
+  checkoutRoots?: readonly string[];
+  now?: () => Date;
+}
+
 export interface RunnerOptions {
   now?: () => number;
   mcpClient?: Client;
   onEvent?: (event: Readonly<Record<string, unknown>>) => void;
   turnkey?: TurnkeyRunnerOptions;
   overnight?: OvernightLifecycleOptions;
+  verificationReadiness?: RunnerVerificationReadinessOptions;
 }
 class CoordinatorError extends Error {
   constructor(readonly code: string) {
@@ -624,6 +643,9 @@ class ChildTransport implements Transport {
     if (this.child.exitCode === null && this.child.signalCode === null) this.child.kill('SIGTERM');
   }
 }
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
+const MAX_RECOVERING_HEARTBEAT_INTERVAL_MS = 19_000;
+
 export class SharedRunner {
   readonly config: RunnerConfiguration;
   readonly events: Array<Record<string, unknown>> = [];
@@ -654,12 +676,52 @@ export class SharedRunner {
   private overnightReady = false;
   private overnightDrained = false;
   private manuallyPaused = false;
+  private probeSeq = 0;
+  private readinessProbeEpoch = 0;
+  private readinessSnapshotVersion = 0;
+  private readinessDirty = false;
+  private lastTurnFailed = false;
+  private readinessWakePending = false;
+  private readinessWakeWaiters = new Set<() => void>();
+  private readinessReprobeAfterMs = -Infinity;
+  private readinessRejectionBackoffMs = 0;
+  private lastReadinessSentAtMs = -Infinity;
+  private lastSentReadinessOffers = new Map<string, SharedVerificationReadinessOffer>();
+  private readinessInFlight = new Map<
+    string,
+    {
+      epoch: number;
+      sessionId: string;
+      generation: number;
+      probeStartMs: number;
+      promise: Promise<void>;
+    }
+  >();
+  private lastReadinessProbeAt = new Map<string, number>();
+  private readinessNeedsReprobeChecks = new Set<string>();
+  private readinessSnapshot?: {
+    bootId: string;
+    sessionId: string;
+    generation: number;
+    offers: SharedVerificationReadinessOffer[];
+  };
+  private pendingRegisterBody?: { bootId: string; body: Record<string, unknown> };
+  private readonly readinessCatalog?: ReadonlyMap<string, ApprovedProfileManifest>;
+  private lastReadinessStates = new Map<string, { status: 'ready' | 'unready'; reason: string }>();
   constructor(
     config: unknown,
     private options: RunnerOptions = {},
   ) {
     this.config = validateRunnerConfiguration(config, options.turnkey !== undefined);
     this.now = options.now ?? Date.now;
+    if (options.verificationReadiness) {
+      this.readinessCatalog = new Map(options.verificationReadiness.catalog);
+      const eligible = this.eligibleReadinessEntries(this.readinessCatalog);
+      ensure(
+        eligible.length <= 32,
+        'verification readiness eligible catalog exceeds transport limit of 32',
+      );
+    }
     if (options.overnight?.enabled)
       this.overnight = new OvernightLifecycleController({
         clock: { now: () => new Date(this.now()) },
@@ -892,33 +954,650 @@ export class SharedRunner {
     }
     this.initialized = true;
   }
+  private sanitizeReadinessReason(reason: unknown): string {
+    return typeof reason === 'string' && /^[a-z0-9_.-]{1,64}$/.test(reason)
+      ? reason
+      : 'runtime_unavailable';
+  }
+  private readinessNow(): Date {
+    return (this.options.verificationReadiness?.now ?? (() => new Date(this.now())))();
+  }
+  private invalidateReadiness(clearPendingRegister = false): void {
+    this.readinessProbeEpoch += 1;
+    this.readinessInFlight.clear();
+    this.lastReadinessProbeAt.clear();
+    this.readinessNeedsReprobeChecks.clear();
+    this.readinessSnapshot = undefined;
+    this.readinessDirty = false;
+    this.readinessWakePending = false;
+    if (this.readinessWakeWaiters.size > 0) {
+      const waiters = [...this.readinessWakeWaiters];
+      this.readinessWakeWaiters.clear();
+      for (const resolve of waiters) resolve();
+    }
+    this.readinessRejectionBackoffMs = 0;
+    this.readinessReprobeAfterMs = -Infinity;
+    this.lastReadinessSentAtMs = -Infinity;
+    this.lastSentReadinessOffers.clear();
+    if (clearPendingRegister) this.pendingRegisterBody = undefined;
+  }
+  private eligibleReadinessEntries(
+    catalog: ReadonlyMap<string, ApprovedProfileManifest>,
+    sessionCaps?: ReadonlySet<string>,
+  ): Array<[string, ApprovedProfileManifest]> {
+    const configuredCaps = new Set(this.config.capabilities ?? []);
+    const allowedCaps = new Set(
+      [...configuredCaps].filter(
+        (cap) => cap.toLowerCase() !== 'qa' && (!sessionCaps || sessionCaps.has(cap)),
+      ),
+    );
+    return [...catalog.entries()]
+      .filter(
+        ([catalogKey, manifest]) =>
+          catalogKey === manifest.checkId &&
+          !manifest.requiredCapabilities.some((cap) => cap.toLowerCase() === 'qa') &&
+          manifest.requiredCapabilities.every((cap) => allowedCaps.has(cap)),
+      )
+      .sort(([a], [b]) => a.localeCompare(b));
+  }
+  private filterFreshOffers(
+    offers: readonly SharedVerificationReadinessOffer[],
+    nowMs = this.readinessNow().getTime(),
+  ): SharedVerificationReadinessOffer[] {
+    return offers.filter((offer) => {
+      const probedMs = Date.parse(offer.probedAt);
+      const expiresMs = Date.parse(offer.expiresAt);
+      return (
+        Number.isFinite(nowMs) &&
+        Number.isFinite(probedMs) &&
+        Number.isFinite(expiresMs) &&
+        probedMs <= nowMs &&
+        expiresMs > probedMs &&
+        nowMs < expiresMs
+      );
+    });
+  }
+  private isOfferAllowedToSend(offer: SharedVerificationReadinessOffer): boolean {
+    const activeSent = this.lastSentReadinessOffers.get(offer.checkId);
+    if (activeSent) {
+      if (activeSent.probeDigest === offer.probeDigest) {
+        return true;
+      }
+      const probedAtMs = Date.parse(offer.probedAt);
+      const activeProbedAtMs = Date.parse(activeSent.probedAt);
+      return (
+        Number.isFinite(probedAtMs) &&
+        Number.isFinite(activeProbedAtMs) &&
+        probedAtMs > activeProbedAtMs
+      );
+    }
+    const probedAtMs = Date.parse(offer.probedAt);
+    return Number.isFinite(probedAtMs) && probedAtMs > this.lastReadinessSentAtMs;
+  }
+  private hasReadinessSetChanged(offers: readonly SharedVerificationReadinessOffer[]): boolean {
+    if (offers.length !== this.lastSentReadinessOffers.size) return true;
+    return offers.some((offer) => !this.lastSentReadinessOffers.has(offer.checkId));
+  }
+  private readinessDiffersFromLastSent(
+    offers: readonly SharedVerificationReadinessOffer[],
+  ): boolean {
+    if (this.hasReadinessSetChanged(offers)) return true;
+    return offers.some((offer) => {
+      const sent = this.lastSentReadinessOffers.get(offer.checkId);
+      return !sent || sent.probeDigest !== offer.probeDigest;
+    });
+  }
+  private wakeReadinessSupervisor(): void {
+    if (this.stopped) return;
+    this.readinessWakePending = true;
+    if (this.readinessWakeWaiters.size === 0) return;
+    const waiters = [...this.readinessWakeWaiters];
+    this.readinessWakeWaiters.clear();
+    for (const resolve of waiters) resolve();
+  }
+  private hasInFlightRecoveringProbe(session: Session): boolean {
+    if (!this.options.verificationReadiness || this.readinessInFlight.size === 0) return false;
+    const epoch = this.readinessProbeEpoch;
+    for (const [checkId, entry] of this.readinessInFlight) {
+      if (entry.epoch !== epoch) continue;
+      if (entry.sessionId !== session.sessionId || entry.generation !== session.generation) {
+        continue;
+      }
+      if (this.lastSentReadinessOffers.has(checkId)) continue;
+      if (entry.probeStartMs > this.lastReadinessSentAtMs) return true;
+    }
+    return false;
+  }
+  private readinessHeartbeatIntervalMs(session: Session): number {
+    return this.hasInFlightRecoveringProbe(session)
+      ? MAX_RECOVERING_HEARTBEAT_INTERVAL_MS
+      : DEFAULT_HEARTBEAT_INTERVAL_MS;
+  }
+  private async waitForNextTurn(pollIntervalMs: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted || this.stopped) {
+      return;
+    }
+    if (this.options.verificationReadiness && this.lastTurnFailed) {
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal.removeEventListener('abort', done);
+          resolve();
+        };
+        const timer = setTimeout(done, pollIntervalMs);
+        signal.addEventListener('abort', done, { once: true });
+      });
+      return;
+    }
+    if (this.options.verificationReadiness && this.readinessWakePending) {
+      return;
+    }
+    let waitMs = pollIntervalMs;
+    if (this.options.verificationReadiness && this.session && this.heartbeatAt > 0) {
+      const presenceIntervalMs = this.readinessHeartbeatIntervalMs(this.session);
+      const untilPresenceMs = Math.max(0, this.heartbeatAt + presenceIntervalMs - this.now());
+      waitMs = Math.min(waitMs, untilPresenceMs);
+    }
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal.removeEventListener('abort', done);
+        this.readinessWakeWaiters.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(done, waitMs);
+      signal.addEventListener('abort', done, { once: true });
+      if (this.options.verificationReadiness) {
+        this.readinessWakeWaiters.add(done);
+      }
+    });
+  }
+  private readinessRefreshIntervalMs(): number {
+    const verification = this.options.verificationReadiness!;
+    const effectiveTtlMs = Math.max(1, Math.min(verification.ttlMs ?? 60_000, 300_000));
+    return Math.min(15_000, Math.max(1, Math.floor(effectiveTtlMs / 2)));
+  }
+  private readinessPublishMarginMs(): number {
+    const verification = this.options.verificationReadiness!;
+    const effectiveTtlMs = Math.max(1, Math.min(verification.ttlMs ?? 60_000, 300_000));
+    return Math.min(2_000, Math.max(1, Math.floor(effectiveTtlMs / 2)));
+  }
+  private hasSentOfferExpiringWithReplacement(
+    session: Session,
+    nowMs = this.readinessNow().getTime(),
+  ): boolean {
+    const snapshot = this.readinessSnapshot;
+    if (
+      !snapshot ||
+      snapshot.bootId !== this.bootId ||
+      snapshot.sessionId !== session.sessionId ||
+      snapshot.generation !== session.generation
+    ) {
+      return false;
+    }
+    const marginMs = this.readinessPublishMarginMs();
+    for (const [checkId, sent] of this.lastSentReadinessOffers) {
+      const sentExpiresMs = Date.parse(sent.expiresAt);
+      if (Number.isFinite(sentExpiresMs) && sentExpiresMs - nowMs > marginMs) continue;
+      const replacement = snapshot.offers.find(
+        (offer) =>
+          offer.checkId === checkId &&
+          offer.probeDigest !== sent.probeDigest &&
+          this.filterFreshOffers([offer], nowMs).length > 0 &&
+          this.isOfferAllowedToSend(offer),
+      );
+      if (replacement) return true;
+    }
+    return false;
+  }
+  private markCheckReprobeNeeded(checkId: string): void {
+    this.readinessNeedsReprobeChecks.add(checkId);
+    this.readinessReprobeAfterMs = Math.max(
+      this.readinessReprobeAfterMs,
+      this.lastReadinessSentAtMs,
+    );
+  }
+  private markAllEligibleChecksReprobe(session: Session): void {
+    if (!this.readinessCatalog) return;
+    const sessionCaps =
+      session.capabilities !== undefined ? new Set(session.capabilities) : undefined;
+    for (const [checkId] of this.eligibleReadinessEntries(this.readinessCatalog, sessionCaps)) {
+      this.readinessNeedsReprobeChecks.add(checkId);
+    }
+  }
+  private buildReadinessOffer(offer: {
+    checkId: string;
+    profileVersion: string;
+    profileDigest: string;
+    inputsDigest: string;
+    requiredCapabilities: readonly string[];
+    probedAt: string;
+    expiresAt: string;
+  }): SharedVerificationReadinessOffer {
+    const requiredCapabilities = [...new Set(offer.requiredCapabilities)].sort();
+    this.probeSeq += 1;
+    const probeDigest = digest(
+      canonicalCrewPayload({
+        scopeId: this.config.scopeId,
+        bootId: this.bootId,
+        checkId: offer.checkId,
+        profileVersion: offer.profileVersion,
+        profileDigest: offer.profileDigest,
+        inputsDigest: offer.inputsDigest,
+        requiredCapabilities,
+        probedAt: offer.probedAt,
+        expiresAt: offer.expiresAt,
+        probeSeq: this.probeSeq,
+      }),
+    );
+    return {
+      scopeId: this.config.scopeId,
+      checkId: offer.checkId,
+      profileVersion: offer.profileVersion,
+      profileDigest: offer.profileDigest,
+      inputsDigest: offer.inputsDigest,
+      requiredCapabilities,
+      probedAt: offer.probedAt,
+      expiresAt: offer.expiresAt,
+      probeDigest,
+    };
+  }
+  private pruneSnapshotAfterBoundary(): void {
+    const snapshot = this.readinessSnapshot;
+    if (!snapshot) return;
+    const kept = snapshot.offers.filter((offer) => {
+      if (this.isOfferAllowedToSend(offer)) return true;
+      this.markCheckReprobeNeeded(offer.checkId);
+      return false;
+    });
+    if (kept.length !== snapshot.offers.length) {
+      this.readinessSnapshot = { ...snapshot, offers: kept };
+    }
+  }
+  private applyImmediateFailure(
+    checkId: string,
+    reason: string,
+    liveSession: { bootId: string; sessionId: string; generation: number },
+  ): boolean {
+    this.applyReadinessTransitions([{ checkId, status: 'unready', reason }]);
+    const snapshot = this.readinessSnapshot;
+    if (
+      !snapshot ||
+      snapshot.bootId !== liveSession.bootId ||
+      snapshot.sessionId !== liveSession.sessionId ||
+      snapshot.generation !== liveSession.generation
+    ) {
+      return false;
+    }
+    const nextOffers = snapshot.offers.filter((offer) => offer.checkId !== checkId);
+    const removedFromSnapshot = nextOffers.length !== snapshot.offers.length;
+    const wasSent = this.lastSentReadinessOffers.has(checkId);
+    if (removedFromSnapshot || wasSent) {
+      this.readinessSnapshot = { ...snapshot, offers: nextOffers };
+      this.readinessSnapshotVersion += 1;
+      if (this.readinessDiffersFromLastSent(nextOffers)) {
+        this.readinessDirty = true;
+        return true;
+      }
+    }
+    return false;
+  }
+  private applyImmediateSuccess(
+    offer: SharedVerificationReadinessOffer,
+    liveSession: { bootId: string; sessionId: string; generation: number },
+  ): boolean {
+    const snapshot = this.readinessSnapshot;
+    if (
+      !snapshot ||
+      snapshot.bootId !== liveSession.bootId ||
+      snapshot.sessionId !== liveSession.sessionId ||
+      snapshot.generation !== liveSession.generation
+    ) {
+      return false;
+    }
+    const nowMs = this.readinessNow().getTime();
+    if (this.filterFreshOffers([offer], nowMs).length === 0 || !this.isOfferAllowedToSend(offer)) {
+      this.markCheckReprobeNeeded(offer.checkId);
+      return nowMs > Math.max(this.readinessReprobeAfterMs, this.lastReadinessSentAtMs);
+    }
+    this.readinessNeedsReprobeChecks.delete(offer.checkId);
+    this.applyReadinessTransitions([
+      { checkId: offer.checkId, status: 'ready', reason: 'verified_pass' },
+    ]);
+    const nextOffers = [
+      ...snapshot.offers.filter((existing) => existing.checkId !== offer.checkId),
+      offer,
+    ].sort((a, b) => a.checkId.localeCompare(b.checkId));
+    this.readinessSnapshot = { ...snapshot, offers: nextOffers };
+    this.readinessSnapshotVersion += 1;
+    const sent = this.lastSentReadinessOffers.get(offer.checkId);
+    const sentExpiresMs = sent ? Date.parse(sent.expiresAt) : NaN;
+    const sentExpiringSoon =
+      !sent ||
+      !Number.isFinite(sentExpiresMs) ||
+      sentExpiresMs - nowMs <= this.readinessPublishMarginMs();
+    const shouldPublishNow =
+      this.hasReadinessSetChanged(nextOffers) ||
+      sentExpiringSoon ||
+      !(this.session && this.hasInFlightRecoveringProbe(this.session));
+    if (shouldPublishNow && this.readinessDiffersFromLastSent(nextOffers)) {
+      this.readinessDirty = true;
+      return true;
+    }
+    return false;
+  }
+  private currentReadinessOffers(
+    session: Session,
+    nowMs = this.readinessNow().getTime(),
+  ): SharedVerificationReadinessOffer[] {
+    const snapshot = this.readinessSnapshot;
+    if (
+      !snapshot ||
+      snapshot.bootId !== this.bootId ||
+      snapshot.sessionId !== session.sessionId ||
+      snapshot.generation !== session.generation
+    ) {
+      return [];
+    }
+    const fresh = this.filterFreshOffers(snapshot.offers, nowMs);
+    return fresh.filter((offer) => {
+      if (this.isOfferAllowedToSend(offer)) return true;
+      this.markCheckReprobeNeeded(offer.checkId);
+      return false;
+    });
+  }
+  private applyReadinessTransitions(
+    transitions: ReadonlyArray<{ checkId: string; status: 'ready' | 'unready'; reason: string }>,
+  ): void {
+    for (const { checkId, status, reason } of transitions) {
+      const prev = this.lastReadinessStates.get(checkId);
+      if (!prev || prev.status !== status || prev.reason !== reason) {
+        this.lastReadinessStates.set(checkId, { status, reason });
+        this.event('readiness_changed', { checkId, status, reason });
+      }
+    }
+  }
+  private async runReadinessProbes(
+    sessionCaps: ReadonlySet<string> | undefined,
+    epoch: number,
+  ): Promise<{
+    offers: SharedVerificationReadinessOffer[];
+    transitions: Array<{ checkId: string; status: 'ready' | 'unready'; reason: string }>;
+    readyKeys: string[];
+    stale: boolean;
+  }> {
+    const verification = this.options.verificationReadiness!;
+    const eligibleEntries = this.eligibleReadinessEntries(this.readinessCatalog!, sessionCaps);
+    const eligibleCatalog = new Map<string, ApprovedProfileManifest>(eligibleEntries);
+    // Always include configured workspace roots so caller checkoutRoots can only augment containment.
+    const checkoutRoots = [
+      ...new Set([
+        ...this.config.workspaces.map((workspace) => workspace.root),
+        ...(verification.checkoutRoots ?? []),
+      ]),
+    ];
+    const probeResults = new Map<string, ProfileProbeResult>();
+    const thrownChecks = new Set<string>();
+    const isStale = () => this.stopped || epoch !== this.readinessProbeEpoch;
+    await Promise.all(
+      eligibleEntries.map(async ([checkId, manifest]) => {
+        if (isStale()) return;
+        const probeStart = this.readinessNow();
+        try {
+          const result = await probeVerificationProfile(manifest, verification.registry, {
+            now: () => probeStart,
+            ttlMs: verification.ttlMs,
+            scratchBaseDir: verification.scratchBaseDir,
+            checkoutRoots,
+          });
+          probeResults.set(checkId, result);
+        } catch {
+          thrownChecks.add(checkId);
+        }
+      }),
+    );
+    if (isStale()) {
+      return { offers: [], transitions: [], readyKeys: [], stale: true };
+    }
+    const sendNow = this.readinessNow();
+    const offers: SharedVerificationReadinessOffer[] = [];
+    const transitions: Array<{ checkId: string; status: 'ready' | 'unready'; reason: string }> = [];
+    for (const [checkId] of eligibleEntries) {
+      const resolved = resolveCheckReadinessStatus(checkId, eligibleCatalog, probeResults, {
+        now: sendNow,
+      });
+      if (resolved.status === 'ready') {
+        const provisional: SharedVerificationReadinessOffer = {
+          scopeId: this.config.scopeId,
+          checkId: resolved.offer.checkId,
+          profileVersion: resolved.offer.profileVersion,
+          profileDigest: resolved.offer.profileDigest,
+          inputsDigest: resolved.offer.inputsDigest,
+          requiredCapabilities: [...new Set(resolved.offer.requiredCapabilities)].sort(),
+          probedAt: resolved.offer.probedAt,
+          expiresAt: resolved.offer.expiresAt,
+          probeDigest: '',
+        };
+        if (!this.isOfferAllowedToSend(provisional)) {
+          this.markCheckReprobeNeeded(checkId);
+          transitions.push({
+            checkId,
+            status: 'unready',
+            reason: 'profile_unavailable',
+          });
+          continue;
+        }
+        offers.push(this.buildReadinessOffer(resolved.offer));
+        transitions.push({ checkId, status: 'ready', reason: 'verified_pass' });
+      } else {
+        transitions.push({
+          checkId,
+          status: 'unready',
+          reason: thrownChecks.has(checkId)
+            ? 'runtime_unavailable'
+            : this.sanitizeReadinessReason(resolved.reason),
+        });
+      }
+    }
+    return {
+      offers,
+      transitions,
+      readyKeys: offers.map((offer) => offer.checkId),
+      stale: false,
+    };
+  }
+  private async probeSingleCheck(
+    checkId: string,
+    manifest: ApprovedProfileManifest,
+    epoch: number,
+    liveSession: { bootId: string; sessionId: string; generation: number },
+    probeStart: Date,
+  ): Promise<boolean> {
+    const verification = this.options.verificationReadiness!;
+    const checkoutRoots = [
+      ...new Set([
+        ...this.config.workspaces.map((workspace) => workspace.root),
+        ...(verification.checkoutRoots ?? []),
+      ]),
+    ];
+    const isSessionStale = () =>
+      this.stopped ||
+      epoch !== this.readinessProbeEpoch ||
+      this.bootId !== liveSession.bootId ||
+      this.session?.sessionId !== liveSession.sessionId ||
+      this.session?.generation !== liveSession.generation;
+    const probeResults = new Map<string, ProfileProbeResult>();
+    let threw = false;
+    try {
+      const result = await probeVerificationProfile(manifest, verification.registry, {
+        now: () => probeStart,
+        ttlMs: verification.ttlMs,
+        scratchBaseDir: verification.scratchBaseDir,
+        checkoutRoots,
+      });
+      probeResults.set(checkId, result);
+    } catch {
+      threw = true;
+    }
+    if (isSessionStale()) return false;
+    const singleCatalog = new Map<string, ApprovedProfileManifest>([[checkId, manifest]]);
+    const singleNow = this.readinessNow();
+    const resolved = resolveCheckReadinessStatus(checkId, singleCatalog, probeResults, {
+      now: singleNow,
+    });
+    if (threw || resolved.status !== 'ready') {
+      const reason =
+        threw || resolved.status === 'ready'
+          ? 'runtime_unavailable'
+          : this.sanitizeReadinessReason(resolved.reason);
+      this.readinessNeedsReprobeChecks.delete(checkId);
+      return this.applyImmediateFailure(checkId, reason, liveSession);
+    }
+    const offer = this.buildReadinessOffer(resolved.offer);
+    if (!this.isOfferAllowedToSend(offer)) {
+      this.markCheckReprobeNeeded(checkId);
+      return (
+        singleNow.getTime() > Math.max(this.readinessReprobeAfterMs, this.lastReadinessSentAtMs)
+      );
+    }
+    return this.applyImmediateSuccess(offer, liveSession);
+  }
+  private startDueReadinessProbes(session: Session): Promise<void>[] {
+    if (!this.options.verificationReadiness || !this.readinessCatalog || this.stopped) return [];
+    const nowMs = this.now();
+    const nowReadinessMs = this.readinessNow().getTime();
+    const boundaryMs = Math.max(this.readinessReprobeAfterMs, this.lastReadinessSentAtMs);
+    if (nowReadinessMs <= boundaryMs) return [];
+    const refreshIntervalMs = this.readinessRefreshIntervalMs();
+    const sessionCaps =
+      session.capabilities !== undefined ? new Set(session.capabilities) : undefined;
+    const eligibleEntries = this.eligibleReadinessEntries(this.readinessCatalog, sessionCaps);
+    const snapshot = this.readinessSnapshot;
+    const epoch = this.readinessProbeEpoch;
+    const bootId = this.bootId;
+    const { sessionId, generation } = session;
+    const launched: Promise<void>[] = [];
+    for (const [checkId, manifest] of eligibleEntries) {
+      if (this.readinessInFlight.has(checkId)) continue;
+      const activeOffer =
+        snapshot &&
+        snapshot.bootId === bootId &&
+        snapshot.sessionId === sessionId &&
+        snapshot.generation === generation
+          ? snapshot.offers.find((offer) => offer.checkId === checkId)
+          : undefined;
+      const activeExpiresMs = activeOffer ? Date.parse(activeOffer.expiresAt) : NaN;
+      const lastProbeAt = this.lastReadinessProbeAt.get(checkId);
+      const missingFreshOffer =
+        !activeOffer ||
+        !Number.isFinite(activeExpiresMs) ||
+        this.filterFreshOffers([activeOffer], nowReadinessMs).length === 0;
+      const expiringSoon =
+        Number.isFinite(activeExpiresMs) && activeExpiresMs - nowReadinessMs <= refreshIntervalMs;
+      const elapsedSinceProbe = lastProbeAt === undefined ? Infinity : nowMs - lastProbeAt;
+      const due =
+        this.readinessNeedsReprobeChecks.has(checkId) ||
+        (missingFreshOffer && elapsedSinceProbe >= refreshIntervalMs) ||
+        expiringSoon ||
+        elapsedSinceProbe >= 15_000;
+      if (!due) continue;
+      this.readinessNeedsReprobeChecks.delete(checkId);
+      this.lastReadinessProbeAt.set(checkId, nowMs);
+      const probeStart = this.readinessNow();
+      const probeStartMs = probeStart.getTime();
+      let shouldWake = false;
+      const promise = this.probeSingleCheck(
+        checkId,
+        manifest,
+        epoch,
+        {
+          bootId,
+          sessionId,
+          generation,
+        },
+        probeStart,
+      )
+        .then((wake) => {
+          shouldWake = wake;
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (this.readinessInFlight.get(checkId)?.epoch === epoch) {
+            this.readinessInFlight.delete(checkId);
+          }
+          if (shouldWake) this.wakeReadinessSupervisor();
+        });
+      this.readinessInFlight.set(checkId, {
+        epoch,
+        sessionId,
+        generation,
+        probeStartMs,
+        promise,
+      });
+      launched.push(promise);
+    }
+    return launched;
+  }
   private async register() {
     await this.initialize();
     if (this.stopped) return;
     if (this.session) return;
-    const session = await this.call('host_register', {
-      ...this.envelope('register', this.bootId),
-      scopeId: this.config.scopeId,
-      hostId: this.config.hostId,
-      agentId: this.config.agentId,
-      bootId: this.bootId,
-      roles: this.config.profiles
-        .map((profile) => profile.role)
-        .filter((role) => role !== 'qa' || !this.config.capabilities!.includes('qa')),
-      // One validated identity-wide vector, stable across registration retries; grants remain authoritative.
-      capabilities: [...this.config.capabilities!],
-      workspaceIds: this.config.workspaces.map((workspace) => workspace.id),
-      maxConcurrent: this.config.maxConcurrent,
-      runnerType: this.config.profiles.some((profile) => profile.transport === 'mcp')
-        ? 'mcp'
-        : 'cli',
-      provider:
-        this.options.turnkey?.driver.id ??
-        this.config.profiles
-          .map((profile) => profile.provider)
-          .join('+')
-          .slice(0, 128),
-    });
+    let body: Record<string, unknown>;
+    if (this.pendingRegisterBody?.bootId === this.bootId) {
+      body = this.pendingRegisterBody.body;
+    } else {
+      let readiness: SharedVerificationReadinessOffer[] | undefined;
+      if (this.options.verificationReadiness) {
+        const epoch = this.readinessProbeEpoch;
+        const probed = await this.runReadinessProbes(undefined, epoch);
+        if (this.stopped || epoch !== this.readinessProbeEpoch) return;
+        this.applyReadinessTransitions(probed.transitions);
+        readiness = this.filterFreshOffers(probed.offers);
+      }
+      body = {
+        ...this.envelope('register', this.bootId),
+        scopeId: this.config.scopeId,
+        hostId: this.config.hostId,
+        agentId: this.config.agentId,
+        bootId: this.bootId,
+        roles: this.config.profiles
+          .map((profile) => profile.role)
+          .filter((role) => role !== 'qa' || !this.config.capabilities!.includes('qa')),
+        // One validated identity-wide vector, stable across registration retries; grants remain authoritative.
+        capabilities: [...this.config.capabilities!],
+        workspaceIds: this.config.workspaces.map((workspace) => workspace.id),
+        maxConcurrent: this.config.maxConcurrent,
+        runnerType: this.config.profiles.some((profile) => profile.transport === 'mcp')
+          ? 'mcp'
+          : 'cli',
+        provider:
+          this.options.turnkey?.driver.id ??
+          this.config.profiles
+            .map((profile) => profile.provider)
+            .join('+')
+            .slice(0, 128),
+        ...(readiness !== undefined ? { readiness } : {}),
+      };
+      this.pendingRegisterBody = { bootId: this.bootId, body };
+    }
+    const registerSendNowMs = this.options.verificationReadiness
+      ? this.readinessNow().getTime()
+      : 0;
+    let session: Record<string, unknown>;
+    try {
+      session = await this.call('host_register', body);
+    } catch (error) {
+      // Clear only on authoritative coordinator rejection; keep exact body across unknown transport loss.
+      if (error instanceof CoordinatorError) this.pendingRegisterBody = undefined;
+      throw error;
+    }
+    this.pendingRegisterBody = undefined;
     ensure(
       typeof session.sessionId === 'string' &&
         Number.isInteger(session.generation) &&
@@ -929,6 +1608,45 @@ export class SharedRunner {
     );
     this.session = session as unknown as Session;
     this.heartbeatAt = this.now();
+    if (this.options.verificationReadiness) {
+      const sentReadiness = Array.isArray(body.readiness)
+        ? (body.readiness as SharedVerificationReadinessOffer[])
+        : [];
+      this.readinessSnapshot = {
+        bootId: this.bootId,
+        sessionId: this.session.sessionId,
+        generation: this.session.generation,
+        offers: sentReadiness,
+      };
+      this.readinessDirty = false;
+      this.readinessRejectionBackoffMs = 0;
+      this.readinessNeedsReprobeChecks.clear();
+      this.lastReadinessProbeAt.clear();
+      this.readinessReprobeAfterMs = -Infinity;
+      if (this.readinessCatalog) {
+        const sessionCaps =
+          this.session.capabilities !== undefined ? new Set(this.session.capabilities) : undefined;
+        const registeredAt = this.now();
+        for (const [checkId] of this.eligibleReadinessEntries(this.readinessCatalog, sessionCaps)) {
+          this.lastReadinessProbeAt.set(checkId, registeredAt);
+        }
+      }
+      this.lastReadinessSentAtMs = Math.max(
+        this.lastReadinessSentAtMs,
+        registerSendNowMs,
+        this.readinessNow().getTime(),
+      );
+      this.lastSentReadinessOffers = new Map(sentReadiness.map((offer) => [offer.checkId, offer]));
+      if (this.readinessCatalog) {
+        const sessionCaps =
+          this.session.capabilities !== undefined ? new Set(this.session.capabilities) : undefined;
+        for (const [checkId] of this.eligibleReadinessEntries(this.readinessCatalog, sessionCaps)) {
+          if (!this.lastSentReadinessOffers.has(checkId)) {
+            this.readinessNeedsReprobeChecks.add(checkId);
+          }
+        }
+      }
+    }
     this.event('registered', {
       sessionId: this.session.sessionId,
       generation: this.session.generation,
@@ -941,7 +1659,9 @@ export class SharedRunner {
     this.stepping = this.turn();
     try {
       await this.stepping;
+      this.lastTurnFailed = false;
     } catch (error) {
+      this.lastTurnFailed = true;
       this.observeOvernight('unavailable');
       if (
         !this.stopped &&
@@ -960,12 +1680,14 @@ export class SharedRunner {
         // remote workspace/capacity may be released; server-side explicit recovery still owns that.
         this.session = undefined;
         this.bootId = randomUUID();
+        this.invalidateReadiness(true);
         this.claimRequests.clear();
         this.event('reconnecting', {
           sessionId: oldSession.sessionId,
           generation: oldSession.generation,
         });
         await this.register();
+        this.lastTurnFailed = false;
         return;
       }
       if (!this.stopped) throw error;
@@ -981,33 +1703,148 @@ export class SharedRunner {
     const session = this.session!;
     for (const provider of this.quota?.reconcileQuotaResumes() ?? [])
       this.event('quota_resumed', { provider });
-    if (this.now() - this.heartbeatAt >= 15000) {
+    if (this.options.verificationReadiness && !this.stopped) {
+      this.readinessWakePending = false;
+      const launched = this.startDueReadinessProbes(session);
+      const hasOverdueRenewal = [...this.jobs.values()].some(
+        (job) =>
+          !job.fenced &&
+          (job.live || job.waiting || job.guardRetry || job.admissionDeferred) &&
+          this.now() >= Date.parse(job.assignment.renewBy) - 1000,
+      );
+      if (launched.length > 0 && !hasOverdueRenewal) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 25);
+          void Promise.allSettled(launched).then(() => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+      if (this.stopped) return;
+    }
+    if (
+      this.now() - this.heartbeatAt >= this.readinessHeartbeatIntervalMs(session) ||
+      (this.options.verificationReadiness &&
+        (this.readinessDirty || this.hasSentOfferExpiringWithReplacement(session)))
+    ) {
+      const sentVersion = this.readinessSnapshotVersion;
+      const heartbeatSendNowMs = this.options.verificationReadiness
+        ? this.readinessNow().getTime()
+        : 0;
+      const readiness = this.options.verificationReadiness
+        ? this.currentReadinessOffers(session, heartbeatSendNowMs)
+        : undefined;
+      const activity = this.options.turnkey
+        ? JSON.stringify(
+            [...this.jobs.values()]
+              .filter((job) => job.live && job.pulse)
+              .slice(0, 4)
+              .map(({ pulse }) => pulse),
+          ).slice(0, 2000)
+        : 'Supervising configured jobs';
+      let heartbeatAccepted = false;
       try {
         await this.call('heartbeat', {
-          ...this.envelope('heartbeat', String(this.now())),
+          ...this.envelope('heartbeat', `${this.now()}:${sentVersion}`),
           scopeId: this.config.scopeId,
           sessionId: session.sessionId,
           generation: session.generation,
-          activity: this.options.turnkey
-            ? JSON.stringify(
-                [...this.jobs.values()]
-                  .filter((job) => job.live && job.pulse)
-                  .slice(0, 4)
-                  .map(({ pulse }) => pulse),
-              ).slice(0, 2000)
-            : 'Supervising configured jobs',
+          activity,
+          ...(readiness !== undefined ? { readiness } : {}),
         });
+        heartbeatAccepted = true;
       } catch (error) {
-        await Promise.all(
-          [...this.jobs.values()].map(async (job) => {
-            job.fenced = true;
-            await this.cancel(job);
-          }),
-        );
-        throw error;
+        if (
+          readiness !== undefined &&
+          readiness.length > 0 &&
+          error instanceof CoordinatorError &&
+          (error.code === 'CONFLICT' || error.code === 'BAD_REQUEST')
+        ) {
+          try {
+            await this.call('heartbeat', {
+              ...this.envelope(
+                'heartbeat',
+                `${this.now()}:${sentVersion}:empty-fallback:${++this.probeSeq}`,
+              ),
+              scopeId: this.config.scopeId,
+              sessionId: session.sessionId,
+              generation: session.generation,
+              activity,
+              readiness: [],
+            });
+          } catch (fallbackError) {
+            await Promise.all(
+              [...this.jobs.values()].map(async (job) => {
+                job.fenced = true;
+                await this.cancel(job);
+              }),
+            );
+            throw fallbackError;
+          }
+          const fallbackNowMs = this.readinessNow().getTime();
+          this.heartbeatAt = this.now();
+          this.lastSentReadinessOffers.clear();
+          this.readinessSnapshot = {
+            bootId: this.bootId,
+            sessionId: session.sessionId,
+            generation: session.generation,
+            offers: [],
+          };
+          this.readinessSnapshotVersion += 1;
+          this.readinessDirty = false;
+          this.lastReadinessSentAtMs = Math.max(
+            this.lastReadinessSentAtMs,
+            heartbeatSendNowMs,
+            fallbackNowMs,
+          );
+          this.readinessRejectionBackoffMs =
+            this.readinessRejectionBackoffMs === 0
+              ? 2_000
+              : Math.min(this.readinessRejectionBackoffMs * 2, 15_000);
+          this.readinessReprobeAfterMs = Math.max(
+            this.readinessReprobeAfterMs,
+            fallbackNowMs + this.readinessRejectionBackoffMs,
+          );
+          this.markAllEligibleChecksReprobe(session);
+          this.event('readiness_changed', {
+            checkId: 'snapshot',
+            status: 'unready',
+            reason: 'stale_snapshot_rejected',
+          });
+          this.event('heartbeat');
+        } else {
+          await Promise.all(
+            [...this.jobs.values()].map(async (job) => {
+              job.fenced = true;
+              await this.cancel(job);
+            }),
+          );
+          throw error;
+        }
       }
-      this.heartbeatAt = this.now();
-      this.event('heartbeat');
+      if (heartbeatAccepted) {
+        this.heartbeatAt = this.now();
+        if (readiness !== undefined) {
+          if (readiness.length > 0) this.readinessRejectionBackoffMs = 0;
+          this.lastReadinessSentAtMs = Math.max(
+            this.lastReadinessSentAtMs,
+            heartbeatSendNowMs,
+            this.readinessNow().getTime(),
+          );
+          this.lastSentReadinessOffers = new Map(readiness.map((offer) => [offer.checkId, offer]));
+          this.pruneSnapshotAfterBoundary();
+        }
+        if (this.readinessSnapshotVersion === sentVersion) {
+          const currentOffers = this.currentReadinessOffers(session, this.readinessNow().getTime());
+          this.readinessDirty =
+            readiness !== undefined &&
+            (this.hasReadinessSetChanged(currentOffers) ||
+              (this.readinessNeedsReprobeChecks.size === 0 &&
+                this.readinessDiffersFromLastSent(currentOffers)));
+        }
+        this.event('heartbeat');
+      }
     }
     for (const job of this.jobs.values()) {
       if (job.fenced) continue;
@@ -3235,6 +4072,7 @@ export class SharedRunner {
   }
   async stop(): Promise<void> {
     this.stopped = true;
+    this.invalidateReadiness(true);
     this.shutdown.abort();
     if (!this.stopping)
       this.stopping = (async () => {
@@ -3257,7 +4095,7 @@ export class SharedRunner {
           this.event('supervisor_error');
         }
         if (!signal.aborted && (await this.finishOvernight())) break;
-        await delay(pollIntervalMs, undefined, { signal }).catch(() => {});
+        await this.waitForNextTurn(pollIntervalMs, signal);
       }
     } finally {
       await this.stop();

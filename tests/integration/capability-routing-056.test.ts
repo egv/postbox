@@ -1408,3 +1408,3142 @@ describe('056 SC-003 / US3 postbox service install|status|uninstall', () => {
     },
   );
 });
+
+describe('B4 readiness-aware placement gating, waits, wake-up, and recovery', () => {
+  const synthCheck = 'synth.alpha-verify';
+  const synthWorkCheck = 'synth.work-only';
+  const synthReviewCheck = 'synth.review-only';
+  const synthQaCheck = 'synth.qa-only';
+  const synthMissingCheck = 'synth.unconfigured-pin';
+  const synthCap = 'synth-rig';
+  const synthProfileVersion = 'v1';
+  const synthProfileDigest = hash('synth-alpha-profile-v1');
+  const synthInputsDigest = hash('synth-alpha-inputs-v1');
+  const synthWorkDigest = hash('synth-work-profile-v1');
+  const synthWorkInputs = hash('synth-work-inputs-v1');
+  const synthReviewDigest = hash('synth-review-profile-v1');
+  const synthReviewInputs = hash('synth-review-inputs-v1');
+  const synthQaDigest = hash('synth-qa-profile-v1');
+  const synthQaInputs = hash('synth-qa-inputs-v1');
+  const synthAltDigest = hash('synth-alpha-profile-v2');
+
+  let probeSeq = 0;
+  const offerFor = (
+    clock: { now(): Date },
+    overrides: Partial<{
+      scopeId: string;
+      checkId: string;
+      profileVersion: string;
+      profileDigest: string;
+      inputsDigest: string;
+      requiredCapabilities: string[];
+      probedOffsetMs: number;
+      ttlMs: number;
+      probeDigest: string;
+    }> = {},
+  ) => {
+    const nowMs = clock.now().getTime();
+    const probedAtMs = nowMs + (overrides.probedOffsetMs ?? 0);
+    const expiresAtMs = probedAtMs + (overrides.ttlMs ?? 20_000);
+    return {
+      scopeId: overrides.scopeId ?? 'scope',
+      checkId: overrides.checkId ?? synthCheck,
+      profileVersion: overrides.profileVersion ?? synthProfileVersion,
+      profileDigest: overrides.profileDigest ?? synthProfileDigest,
+      inputsDigest: overrides.inputsDigest ?? synthInputsDigest,
+      requiredCapabilities: overrides.requiredCapabilities ?? [synthCap],
+      probedAt: new Date(probedAtMs).toISOString(),
+      expiresAt: new Date(expiresAtMs).toISOString(),
+      probeDigest: overrides.probeDigest ?? hash(`b4-probe-${++probeSeq}`),
+    };
+  };
+
+  async function b4Fixture(kind: 'memory' | 'sqlite', placement: Record<string, unknown>) {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'b4-readiness-')));
+    const checkout = join(root, 'checkout');
+    const crewPath = join(checkout, '.postbox', 'crew.yaml');
+    mkdirSync(join(checkout, '.postbox'), { recursive: true });
+    writeFileSync(crewPath, yaml({ placement }));
+    process.env.POSTBOX_SHARED_REPO_PATHS = `owner/repo=${checkout}`;
+    let h: GitHubHarness;
+    try {
+      h = await githubHarness(kind);
+    } catch (error) {
+      rmSync(root, { recursive: true, force: true });
+      throw error;
+    }
+
+    const files = new Map<string, string>();
+    const artifacts = createServer(async (request, response) => {
+      const path = files.get(request.url ?? '');
+      if (!path) {
+        response.writeHead(404);
+        response.end();
+        return;
+      }
+      try {
+        response.writeHead(200, { 'content-type': 'application/octet-stream' });
+        response.end(await readFile(path));
+      } catch {
+        response.writeHead(500);
+        response.end();
+      }
+    });
+    artifacts.listen(0, '127.0.0.1');
+    await once(artifacts, 'listening');
+    const address = artifacts.address();
+    if (!address || typeof address === 'string') throw new Error('artifact fixture unavailable');
+    const origin = `http://127.0.0.1:${address.port}`;
+    h.services.config.shared!.artifactOrigins = [origin];
+
+    const isolated = (id: string) => ({ ...workspace, id, isolation: 'isolated' as const });
+    const devWs = isolated('ws-dev');
+    const revWs = isolated('ws-rev');
+    const qaAWs1 = isolated('ws-qa-a-1');
+    const qaAWs2 = isolated('ws-qa-a-2');
+    const qaBWs1 = isolated('ws-qa-b-1');
+    const qaBWs2 = isolated('ws-qa-b-2');
+    const qaAToken = 'fake-b4-qa-a';
+    const qaBToken = 'fake-b4-qa-b';
+
+    const [contributor, other] = [h.shared.credentials[1]!, h.shared.credentials[2]!];
+    contributor.capabilities = ['linux', synthCap];
+    contributor.maxConcurrent = 8;
+    contributor.workspaces.push(devWs);
+    other.capabilities = ['linux', synthCap, 'qa'];
+    other.roles.push('qa');
+    other.maxConcurrent = 4;
+    other.workspaces.push(revWs);
+
+    h.shared.credentials.push(
+      {
+        id: 'b4-qa-a',
+        audience: 'shared-v1',
+        tokenHash: hash(qaAToken),
+        userId: 'user-qa-a',
+        poolId: 'pool-qa-a',
+        scopeIds: ['scope'],
+        permissions: ['contribute'],
+        repositories: [{ installationId: '10', repositoryId: '20' }],
+        roles: ['qa'],
+        capabilities: [synthCap, 'qa'],
+        workspaces: [qaAWs1, qaAWs2],
+        maxConcurrent: 2,
+        expiresAt: '2099-01-01T00:00:00.000Z',
+        revokedAt: null,
+      },
+      {
+        id: 'b4-qa-b',
+        audience: 'shared-v1',
+        tokenHash: hash(qaBToken),
+        userId: 'user-qa-b',
+        poolId: 'pool-qa-b',
+        scopeIds: ['scope'],
+        permissions: ['contribute'],
+        repositories: [{ installationId: '10', repositoryId: '20' }],
+        roles: ['qa'],
+        capabilities: [synthCap, 'qa'],
+        workspaces: [qaBWs1, qaBWs2],
+        maxConcurrent: 2,
+        expiresAt: '2099-01-01T00:00:00.000Z',
+        revokedAt: null,
+      },
+    );
+
+    const integration = { headSha: '4'.repeat(40), treeSha: '5'.repeat(40) };
+    const pullRequests: SharedGitHubPullRequest[] = [];
+    const extended: SharedGitHubExtendedApi = {
+      async getIntegrationRevision() {
+        return integration;
+      },
+      async listPullRequests(_scope, headBranch, baseBranch) {
+        return pullRequests.filter(
+          (pr) => pr.headBranch === headBranch && pr.baseBranch === baseBranch,
+        );
+      },
+      async upsertPullRequest(_scope, input, authorize) {
+        authorize?.();
+        const pr = {
+          number: 77,
+          url: 'https://github.com/owner/repo/pull/77',
+          headBranch: input.headBranch,
+          baseBranch: input.baseBranch,
+          headSha: input.headSha,
+        };
+        pullRequests[0] = pr;
+        return pr;
+      },
+    };
+    Object.assign(h.services.config.shared!.github!, extended);
+
+    const call = async (
+      operation: string,
+      body: unknown,
+      token: string | null = tokens.operator,
+    ): Promise<Reply> => {
+      const reply = await h.request(operation, body, token);
+      return { status: reply.status, body: reply.body as Rec };
+    };
+    const put = async (
+      operation: string,
+      body: unknown,
+      token: string | null = tokens.operator,
+    ) => {
+      const reply = await call(operation, body, token);
+      if (reply.status !== 200)
+        throw new Error(`${operation} -> ${reply.status} ${JSON.stringify(reply.body)}`);
+      return reply.body;
+    };
+
+    await put('scope_put', {
+      ...scopeInput(),
+      eligibleLabel: 'postbox',
+      allowedPoolIds: ['pool-a', 'pool-b', 'pool-qa-a', 'pool-qa-b'],
+      maxConcurrent: 6,
+    });
+    await put(
+      'grant_put',
+      {
+        ...grantInput(),
+        roles: ['planner', 'worker', 'reviewer'],
+        capabilities: ['linux', synthCap],
+        workspaces: [workspace, devWs],
+        maxConcurrent: 8,
+      },
+      tokens.contributor,
+    );
+    await put(
+      'grant_put',
+      {
+        ...grantInput('grant-b'),
+        poolId: 'pool-b',
+        roles: ['worker', 'reviewer', 'qa'],
+        capabilities: ['linux', synthCap, 'qa'],
+        workspaces: [revWs],
+        maxConcurrent: 4,
+      },
+      tokens.other,
+    );
+    await put(
+      'grant_put',
+      {
+        ...grantInput('grant-qa-a'),
+        poolId: 'pool-qa-a',
+        roles: ['qa'],
+        capabilities: [synthCap, 'qa'],
+        workspaces: [qaAWs1, qaAWs2],
+        maxConcurrent: 2,
+      },
+      qaAToken,
+    );
+    await put(
+      'grant_put',
+      {
+        ...grantInput('grant-qa-b'),
+        poolId: 'pool-qa-b',
+        roles: ['qa'],
+        capabilities: [synthCap, 'qa'],
+        workspaces: [qaBWs1, qaBWs2],
+        maxConcurrent: 2,
+      },
+      qaBToken,
+    );
+
+    let regs = 0;
+    const register = async (token: string, input: Rec): Promise<Session> => {
+      const body = await put(
+        'host_register',
+        { ...registerInput(`b4-reg-${++regs}`), ...input },
+        token,
+      );
+      return { sessionId: String(body.sessionId), generation: Number(body.generation) };
+    };
+    const registerCall = (token: string, input: Rec) =>
+      call('host_register', { ...registerInput(`b4-reg-${++regs}`), ...input }, token);
+    const heartbeat = async (
+      session: Session,
+      token: string,
+      activity: string,
+      id: string,
+      readiness?: unknown[],
+    ) =>
+      put(
+        'heartbeat',
+        {
+          ...envelope(id),
+          scopeId: 'scope',
+          ...session,
+          activity,
+          ...(readiness !== undefined ? { readiness } : {}),
+        },
+        token,
+      );
+
+    let runId = '';
+    const run = () => obj(h.store.getSharedRun(tenant, runId));
+    const scopeRec = () => h.store.getSharedScope(tenant, 'scope')!;
+    const taskLabels = (): Record<string, TaskLabel> => {
+      const out: Record<string, TaskLabel> = {};
+      for (const [taskId, value] of Object.entries(obj(run().taskLabels))) {
+        const label = obj(value);
+        out[String(label.key)] = {
+          taskId,
+          capabilities: label.capabilities as string[],
+          reviewCapabilities: label.reviewCapabilities as string[],
+        };
+      }
+      return out;
+    };
+    const inbox = async (
+      session: Session,
+      role: string,
+      token: string,
+      waitMs = 0,
+    ): Promise<Delivery[]> => {
+      const body = await put(
+        'inbox',
+        {
+          contractVersion: '1.0',
+          correlationId: 'b4-inbox',
+          scopeId: 'scope',
+          ...session,
+          role,
+          limit: 100,
+          waitMs,
+        },
+        token,
+      );
+      return (body.deliveries as Delivery[]).filter((delivery) => delivery.runId === runId);
+    };
+    const claim = (session: Session, token: string, input: Rec) =>
+      call('claim', { ...envelope(String(input.requestId)), runId, ...session, ...input }, token);
+    const admit = async (labels: string[], title = 'Synthetic check run', body = 'Run checks.') => {
+      h.parent.labels = labels.map((name) => ({ name }));
+      h.parent.title = title;
+      h.parent.body = body;
+      const reply = await call('admit', {
+        ...envelope('b4-admit'),
+        scopeId: 'scope',
+        parentIssueId: '30',
+        parentIssueNumber: 1,
+      });
+      if (reply.status === 200) runId = String(reply.body.runId);
+      return reply;
+    };
+    const plan = async (session: Session, token: string, tasks: Rec[]) => {
+      const invitation = (await inbox(session, 'planner', token)).find(
+        (d) => d.kind === 'planning_request',
+      );
+      expect(invitation, 'planner received no planning invitation').toBeDefined();
+      const claimed = obj(
+        await put(
+          'claim',
+          {
+            ...envelope('b4-plan-claim'),
+            runId,
+            ...session,
+            kind: 'planning',
+            processInstanceId: 'proc-b4-plan',
+            invitationMessageId: invitation!.messageId,
+            expectedPlanningAttempt: invitation!.planningAttempt,
+            designReviewReceiptId: 'design',
+          },
+          token,
+        ),
+      );
+      const design = obj(claimed.designAuthorization);
+      const status = obj(
+        await put('status', { contractVersion: '1.0', correlationId: 'status', runId }),
+      );
+      return obj(
+        await put(
+          'plan',
+          {
+            ...envelope('b4-plan'),
+            runId,
+            ...session,
+            assignmentId: claimed.assignmentId,
+            token: claimed.token,
+            processInstanceId: claimed.processInstanceId,
+            planningAttempt: claimed.planningAttempt,
+            expectedRevision: status.revision,
+            designManifestDigest: design.manifestDigest,
+            designReviewReceiptId: design.receiptId,
+            expectedDesignRegistryRevision: design.registryRevision,
+            tasks,
+          },
+          token,
+        ),
+      );
+    };
+    const publish = async (id: string, assignment: Assignment) => {
+      const reviewedSha = hash(`${runId}:${id}`).slice(0, 40);
+      const dir = join(root, 'artifacts', id);
+      mkdirSync(dir, { recursive: true });
+      const sourceDigest = hash(reviewedSha);
+      const evidence = canonicalCrewPayload({
+        command: 'npm test',
+        exitCode: 0,
+        checks: (assignment.requiredChecks ?? []).map((name) => ({ name, status: 'pass' })),
+        sourceDigest,
+      });
+      const evidenceDigest = hash(evidence);
+      writeFileSync(join(dir, 'source'), reviewedSha);
+      writeFileSync(join(dir, 'evidence'), evidence);
+      files.set(`/${id}/source`, join(dir, 'source'));
+      files.set(`/${id}/evidence`, join(dir, 'evidence'));
+      const shareWith = Object.values(taskLabels()).map(({ taskId }) => taskId);
+      return {
+        reviewedSha,
+        sourceDigest,
+        evidenceDigest,
+        checks: (assignment.requiredChecks ?? []).map((name) => ({
+          name,
+          status: 'pass',
+          evidenceDigest,
+        })),
+        artifacts: [
+          {
+            kind: 'source',
+            uri: `${origin}/${id}/source`,
+            digest: sourceDigest,
+            shareWithTaskIds: shareWith,
+          },
+          {
+            kind: 'evidence',
+            uri: `${origin}/${id}/evidence`,
+            digest: evidenceDigest,
+            shareWithTaskIds: shareWith,
+          },
+        ],
+      };
+    };
+    const reviewedShas = new Map<string, string>();
+    const completeAndShip = async (dev: Session, rev: Session, key: string, id: string) => {
+      const { taskId } = taskLabels()[key]!;
+      const workInv = (await inbox(dev, 'worker', tokens.contributor)).find(
+        (d) => d.kind === 'work_available' && d.taskId === taskId,
+      );
+      expect(workInv, `${id}: no work invitation`).toBeDefined();
+      const workReply = await claim(dev, tokens.contributor, {
+        requestId: `claim-${id}`,
+        kind: 'work',
+        processInstanceId: `proc-w-${id}`,
+        invitationMessageId: workInv!.messageId,
+        taskId,
+        expectedAttempt: workInv!.attempt,
+      });
+      expect(workReply.status, JSON.stringify(workReply.body)).toBe(200);
+      const wa = assignmentOf(workReply.body);
+      const published = await publish(id, wa);
+      reviewedShas.set(taskId, published.reviewedSha);
+      await put(
+        'outcome',
+        {
+          ...envelope(`outcome-${id}`),
+          runId,
+          ...dev,
+          taskId,
+          assignmentId: wa.assignmentId,
+          attempt: wa.attempt,
+          token: wa.token,
+          processInstanceId: wa.processInstanceId,
+          outcome: 'completed',
+          sourceDigest: published.sourceDigest,
+          evidenceDigest: published.evidenceDigest,
+          checks: published.checks,
+          artifacts: published.artifacts,
+        },
+        tokens.contributor,
+      );
+      const revInv = (await inbox(rev, 'reviewer', tokens.other)).find(
+        (d) => d.kind === 'review_available' && d.taskId === taskId,
+      );
+      expect(revInv, `${id}: no review invitation`).toBeDefined();
+      const revReply = await claim(rev, tokens.other, {
+        requestId: `rev-claim-${id}`,
+        kind: 'review',
+        processInstanceId: `proc-r-${id}`,
+        invitationMessageId: revInv!.messageId,
+        taskId,
+        expectedAttempt: revInv!.attempt,
+        expectedSourceDigest: revInv!.sourceDigest,
+      });
+      expect(revReply.status, JSON.stringify(revReply.body)).toBe(200);
+      const ra = assignmentOf(revReply.body);
+      const source = ra.artifacts.find((a) => a.kind === 'source')!;
+      const evidence = ra.artifacts.find((a) => a.kind === 'evidence')!;
+      expect(hash(await (await fetch(source.uri)).text())).toBe(source.digest);
+      expect(hash(await (await fetch(evidence.uri)).text())).toBe(evidence.digest);
+      await put(
+        'review',
+        {
+          ...envelope(`review-${id}`),
+          runId,
+          ...rev,
+          taskId,
+          assignmentId: ra.assignmentId,
+          attempt: ra.attempt,
+          token: ra.token,
+          processInstanceId: ra.processInstanceId,
+          sourceDigest: ra.sourceDigest,
+          evidenceDigest: hash(`verified-${source.digest}`),
+          decision: 'SHIP',
+          feedback: 'Verified source and checks',
+        },
+        tokens.other,
+      );
+    };
+    const confirmPublication = () => {
+      const now = h.clock.now().toISOString();
+      const baseSha = '1'.repeat(40);
+      h.store.transaction(() => {
+        h.store.upsertRunGitState({
+          crewRunId: runId,
+          tenantId: tenant,
+          baseBranch: 'main',
+          baseSha,
+          integrationBranch: `postbox/run-${runId}`,
+          integrationSha: integration.headSha,
+          updatedAt: now,
+        });
+        for (const { taskId } of Object.values(taskLabels()))
+          h.store.upsertTaskAttemptGit({
+            crewRunId: runId,
+            tenantId: tenant,
+            taskId,
+            attempt: h.store.getTask(tenant, taskId)!.attempt,
+            baseSha,
+            reviewedSha: reviewedShas.get(taskId) ?? null,
+            integratedSha: integration.headSha,
+            rescueRef: null,
+            updatedAt: now,
+          });
+      });
+    };
+    const reconcile = (id: string) => put('reconcile', { ...envelope(id), runId });
+    const status = () => put('status', { contractVersion: '1.0', correlationId: 'status', runId });
+    const dashboardComment = () =>
+      h.comments
+        .map((c) => String(c.body))
+        .find((b) => b.startsWith(`<!-- postbox:${tenant}:${runId}:dashboard -->`)) ?? '';
+    const qaClaimInput = (session: Session, invitation: Delivery, id: string) => ({
+      ...envelope(id),
+      runId,
+      ...session,
+      kind: 'qa',
+      processInstanceId: `proc-qa-${id}`,
+      invitationMessageId: invitation.messageId,
+      expectedAttempt: invitation.attempt,
+      expectedIntegrationSha: integration.headSha,
+    });
+    const qaVerdict = (session: Session, token: string, assignment: Assignment) =>
+      h.app.inject({
+        method: 'POST',
+        url: '/v1/shared/qa/verdicts',
+        headers: { authorization: `Bearer ${token}` },
+        payload: {
+          ...envelope('b4-qa-report'),
+          runId,
+          ...session,
+          assignmentId: assignment.assignmentId,
+          token: assignment.token,
+          processInstanceId: assignment.processInstanceId,
+          attempt: assignment.attempt,
+          reviewedIntegrationSha: integration.headSha,
+          headSha: integration.headSha,
+          observedTreeSha: integration.treeSha,
+          worktreeDirty: false,
+          verdict: 'QA_PASS',
+          criteriaChecks: [{ criterion: 'check', passed: true, evidence: 'ok' }],
+          commandEvidence: [{ command: 'synth', exitCode: 0, evidence: 'ok' }],
+          findings: [],
+        },
+      });
+    const close = async () => {
+      try {
+        artifacts.closeAllConnections();
+        await new Promise<void>((resolve, reject) =>
+          artifacts.close((error) => (error ? reject(error) : resolve())),
+        );
+      } finally {
+        await h.close();
+        rmSync(root, { recursive: true, force: true });
+      }
+    };
+
+    return {
+      h,
+      crewPath,
+      qaAToken,
+      qaBToken,
+      devWs,
+      revWs,
+      qaAWs1,
+      qaAWs2,
+      qaBWs1,
+      qaBWs2,
+      integration,
+      call,
+      put,
+      register,
+      registerCall,
+      heartbeat,
+      inbox,
+      claim,
+      admit,
+      plan,
+      completeAndShip,
+      confirmPublication,
+      reconcile,
+      status,
+      dashboardComment,
+      qaClaimInput,
+      qaVerdict,
+      run,
+      runId: () => runId,
+      scopeRec,
+      taskLabels,
+      close,
+    };
+  }
+
+  it.each(['memory', 'sqlite'] as const)(
+    'gates QA readiness across inbox, claim, stale-at-claim, visible wait, and wakeup (%s)',
+    async (kind) => {
+      const f = await b4Fixture(kind, {
+        policyVersion: 'v1',
+        checks: {
+          [synthCheck]: {
+            profileVersion: synthProfileVersion,
+            profileDigest: synthProfileDigest,
+            inputsDigest: synthInputsDigest,
+            requiredCapabilities: [synthCap],
+          },
+        },
+        rules: [
+          {
+            id: 'synth-qa-only',
+            match: { labels: ['synthetic-qa'], roles: ['qa'] },
+            requireChecks: [synthCheck],
+          },
+        ],
+      });
+      try {
+        const dev = await f.register(tokens.contributor, {
+          hostId: 'host-dev',
+          agentId: 'agent-dev',
+          bootId: 'boot-dev',
+          roles: ['planner', 'worker'],
+          capabilities: ['linux'],
+          workspaceIds: [workspace.id, f.devWs.id],
+          maxConcurrent: 2,
+        });
+        const rev = await f.register(tokens.other, {
+          hostId: 'host-rev',
+          agentId: 'agent-rev',
+          bootId: 'boot-rev',
+          roles: ['reviewer'],
+          capabilities: ['linux'],
+          workspaceIds: [f.revWs.id],
+          maxConcurrent: 2,
+        });
+        // QA-only check rule must NOT pin unrelated dev/review tasks.
+        expect((await f.admit(['postbox', 'synthetic-qa'])).status).toBe(200);
+        await f.plan(
+          dev,
+          tokens.contributor,
+          withIntegration([task('impl', 'Core work', 'Edit `src/app.ts`.')]),
+        );
+        await f.completeAndShip(dev, rev, 'impl', 'b4-impl');
+        await f.completeAndShip(dev, rev, 'integration', 'b4-integration');
+        f.confirmPublication();
+        await f.reconcile('b4-to-qa');
+        expect(f.run().qaState).toBe('in_qa');
+        const initialQaAttempt = Number(f.run().qaAttempt);
+
+        // host-b: legacy (missing readiness) advertising synth-rig + qa
+        const hostBLegacy = await f.register(f.qaBToken, {
+          hostId: 'host-b',
+          agentId: 'agent-qa-b',
+          bootId: 'boot-qa-b',
+          roles: ['qa'],
+          capabilities: [synthCap],
+          workspaceIds: [f.qaBWs1.id, f.qaBWs2.id],
+          maxConcurrent: 1,
+        });
+        expect(await f.inbox(hostBLegacy, 'qa', f.qaBToken)).toEqual([]);
+
+        // host-b: explicitly unready (empty readiness snapshot)
+        const hostBEmpty = await f.register(f.qaBToken, {
+          hostId: 'host-b',
+          agentId: 'agent-qa-b',
+          bootId: 'boot-qa-b-2',
+          roles: ['qa'],
+          capabilities: [synthCap],
+          workspaceIds: [f.qaBWs1.id, f.qaBWs2.id],
+          maxConcurrent: 1,
+          readiness: [],
+        });
+        expect(await f.inbox(hostBEmpty, 'qa', f.qaBToken)).toEqual([]);
+
+        // host-b: unauthorized/wrong-digest registration is rejected
+        const wrongDigestReg = await f.registerCall(f.qaBToken, {
+          hostId: 'host-b',
+          agentId: 'agent-qa-b',
+          bootId: 'boot-qa-b-bad',
+          roles: ['qa'],
+          capabilities: [synthCap],
+          workspaceIds: [f.qaBWs1.id],
+          maxConcurrent: 1,
+          readiness: [offerFor(f.h.clock, { profileDigest: synthAltDigest })],
+        });
+        expect(wrongDigestReg.status).toBe(403);
+        const reservedCapReg = await f.registerCall(f.qaBToken, {
+          hostId: 'host-b',
+          agentId: 'agent-qa-b',
+          bootId: 'boot-qa-b-qa',
+          roles: ['qa'],
+          capabilities: [synthCap, 'qa'],
+          workspaceIds: [f.qaBWs1.id],
+          maxConcurrent: 1,
+          readiness: [offerFor(f.h.clock, { requiredCapabilities: [synthCap, 'qa'] })],
+        });
+        expect(reservedCapReg.status).toBe(403);
+
+        // host-a: ready with fresh approved offer -> sees invitation in inbox
+        const hostA = await f.register(f.qaAToken, {
+          hostId: 'host-a',
+          agentId: 'agent-qa-a',
+          bootId: 'boot-qa-a',
+          roles: ['qa'],
+          capabilities: [synthCap],
+          workspaceIds: [f.qaAWs1.id, f.qaAWs2.id],
+          maxConcurrent: 1,
+          readiness: [offerFor(f.h.clock, { ttlMs: 20_000 })],
+        });
+        const hostAInvitations = await f.inbox(hostA, 'qa', f.qaAToken);
+        const qaInv = hostAInvitations.find((d) => d.kind === 'qa_available');
+        expect(qaInv).toBeDefined();
+
+        // Direct claim by unready host-b is rejected FORBIDDEN without burning qaAttempt.
+        const rejectedB = await f.claim(
+          hostBEmpty,
+          f.qaBToken,
+          f.qaClaimInput(hostBEmpty, qaInv!, 'b4-claim-unready-b'),
+        );
+        expect(rejectedB.status).toBe(403);
+        expect(Number(f.run().qaAttempt)).toBe(initialQaAttempt);
+
+        // Narrowed grant authority: host-b registered ready while authorized, then grant drops synthCap.
+        f.h.clock.advanceMs(1_000);
+        const hostBReadyThenNarrowed = await f.register(f.qaBToken, {
+          hostId: 'host-b',
+          agentId: 'agent-qa-b',
+          bootId: 'boot-qa-b-3',
+          roles: ['qa'],
+          capabilities: [synthCap],
+          workspaceIds: [f.qaBWs1.id, f.qaBWs2.id],
+          maxConcurrent: 1,
+          readiness: [offerFor(f.h.clock, { ttlMs: 20_000 })],
+        });
+        expect(
+          (await f.inbox(hostBReadyThenNarrowed, 'qa', f.qaBToken)).some(
+            (d) => d.kind === 'qa_available',
+          ),
+        ).toBe(true);
+        const grantB = f.h.store.getSharedGrant(tenant, 'scope', 'pool-qa-b')!;
+        await f.put(
+          'grant_put',
+          {
+            ...grantInput('grant-b-narrow'),
+            poolId: 'pool-qa-b',
+            expectedRevision: grantB.revision,
+            roles: ['qa'],
+            capabilities: ['qa'],
+            workspaces: [f.qaBWs1, f.qaBWs2],
+            maxConcurrent: 2,
+          },
+          f.qaBToken,
+        );
+        const narrowedInbox = await f.call(
+          'inbox',
+          {
+            contractVersion: '1.0',
+            correlationId: 'b4-inbox-narrowed',
+            scopeId: 'scope',
+            ...hostBReadyThenNarrowed,
+            role: 'qa',
+            limit: 100,
+            waitMs: 0,
+          },
+          f.qaBToken,
+        );
+        expect(narrowedInbox.status).toBe(403);
+        const rejectedNarrowed = await f.claim(
+          hostBReadyThenNarrowed,
+          f.qaBToken,
+          f.qaClaimInput(hostBReadyThenNarrowed, qaInv!, 'b4-claim-narrowed-b'),
+        );
+        expect(rejectedNarrowed.status).toBe(403);
+        expect(Number(f.run().qaAttempt)).toBe(initialQaAttempt);
+
+        // Restore pool-qa-b grant and verify admission-pinned digest mismatch rejects host-b even with valid v2 scope offer.
+        const grantBNarrowed = f.h.store.getSharedGrant(tenant, 'scope', 'pool-qa-b')!;
+        await f.put(
+          'grant_put',
+          {
+            ...grantInput('grant-b-restore'),
+            poolId: 'pool-qa-b',
+            expectedRevision: grantBNarrowed.revision,
+            roles: ['qa'],
+            capabilities: [synthCap, 'qa'],
+            workspaces: [f.qaBWs1, f.qaBWs2],
+            maxConcurrent: 2,
+          },
+          f.qaBToken,
+        );
+        const origCrewYaml = readFileSync(f.crewPath, 'utf8');
+        writeFileSync(
+          f.crewPath,
+          yaml({
+            placement: {
+              policyVersion: 'v2',
+              checks: {
+                [synthCheck]: {
+                  profileVersion: synthProfileVersion,
+                  profileDigest: synthAltDigest,
+                  inputsDigest: synthInputsDigest,
+                  requiredCapabilities: [synthCap],
+                },
+              },
+              rules: [
+                {
+                  id: 'synth-qa-only',
+                  match: { labels: ['synthetic-qa'], roles: ['qa'] },
+                  requireChecks: [synthCheck],
+                },
+              ],
+            },
+          }),
+        );
+        f.h.clock.advanceMs(1_000);
+        const hostBWrongPinned = await f.register(f.qaBToken, {
+          hostId: 'host-b',
+          agentId: 'agent-qa-b',
+          bootId: 'boot-qa-b-v2',
+          roles: ['qa'],
+          capabilities: [synthCap],
+          workspaceIds: [f.qaBWs1.id, f.qaBWs2.id],
+          maxConcurrent: 1,
+          readiness: [offerFor(f.h.clock, { profileDigest: synthAltDigest, ttlMs: 30_000 })],
+        });
+        writeFileSync(f.crewPath, origCrewYaml);
+        expect(await f.inbox(hostBWrongPinned, 'qa', f.qaBToken)).toEqual([]);
+        const rejectedPinnedMismatch = await f.claim(
+          hostBWrongPinned,
+          f.qaBToken,
+          f.qaClaimInput(hostBWrongPinned, qaInv!, 'b4-claim-pinned-mismatch'),
+        );
+        expect(rejectedPinnedMismatch.status).toBe(403);
+        expect(Number(f.run().qaAttempt)).toBe(initialQaAttempt);
+
+        // Stale-at-claim: host-a saw invitation while fresh; offer expires (25s > 20s) while session stays live (60s).
+        f.h.clock.advanceMs(25_000);
+        const staleClaim = await f.claim(
+          hostA,
+          f.qaAToken,
+          f.qaClaimInput(hostA, qaInv!, 'b4-claim-stale-a'),
+        );
+        expect(staleClaim.status).toBe(403);
+        expect(Number(f.run().qaAttempt)).toBe(initialQaAttempt);
+        expect(await f.inbox(hostA, 'qa', f.qaAToken)).toEqual([]);
+
+        // Visible wait surfaced by SharedService wait diagnostics and dashboard comment (zero attempt burn).
+        const waits = f.h.services.shared!.verificationReadinessWaits(
+          f.run() as never,
+          f.scopeRec(),
+        );
+        expect(waits).toMatchObject([
+          {
+            label: 'QA',
+            stage: 'qa',
+            status: 'waiting_unavailable',
+            requiredChecks: [synthCheck],
+            missingChecks: [synthCheck],
+            unconfiguredChecks: [],
+          },
+        ]);
+        await f.reconcile('b4-wait-visible');
+        expect(f.dashboardComment()).toMatch(/synth\\?\.alpha-verify/);
+        expect(f.dashboardComment()).toMatch(/Waiting on verification-ready host/i);
+
+        // Healthy return via heartbeat automatically signals wakeup and resumes eligibility.
+        const waitStartedAt = Date.now();
+        const longPoll = f.inbox(hostA, 'qa', f.qaAToken, 5_000);
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        f.h.clock.advanceMs(1_000);
+        await f.heartbeat(hostA, f.qaAToken, 'idle', 'b4-hb-ready-a', [
+          offerFor(f.h.clock, { ttlMs: 30_000 }),
+        ]);
+        const wokenDeliveries = await longPoll;
+        expect(Date.now() - waitStartedAt).toBeLessThan(3_000);
+        const wokenQa = wokenDeliveries.find((d) => d.kind === 'qa_available');
+        expect(wokenQa).toBeDefined();
+        expect(
+          f.h.services.shared!.verificationReadinessWaits(f.run() as never, f.scopeRec()),
+        ).toEqual([]);
+
+        // Healthy host-a claims cleanly.
+        const claimedQa = await f.claim(
+          hostA,
+          f.qaAToken,
+          f.qaClaimInput(hostA, wokenQa!, 'b4-claim-ready-a'),
+        );
+        expect(claimedQa.status, JSON.stringify(claimedQa.body)).toBe(200);
+        const qaAssignment = assignmentOf(claimedQa.body);
+
+        // Readiness alone NEVER produces passing verification verdicts (B1b gate stays closed).
+        const passRes = await f.qaVerdict(hostA, f.qaAToken, qaAssignment);
+        expect(passRes.statusCode).toBeGreaterThanOrEqual(400);
+        expect(f.run().qaState).not.toBe('passed');
+      } finally {
+        await f.close();
+      }
+    },
+    scenarioTimeout,
+  );
+
+  it.each(['memory', 'sqlite'] as const)(
+    'distinguishes unconfigured mandatory check and fails closed with zero attempt burn (%s)',
+    async (kind) => {
+      const f = await b4Fixture(kind, {
+        policyVersion: 'v1',
+        checks: {
+          [synthCheck]: {
+            profileVersion: synthProfileVersion,
+            profileDigest: synthProfileDigest,
+            inputsDigest: synthInputsDigest,
+            requiredCapabilities: [synthCap],
+          },
+        },
+        rules: [
+          {
+            id: 'unconfigured-qa',
+            match: { labels: ['unconfigured-qa'], roles: ['qa'] },
+            requireChecks: [synthMissingCheck],
+          },
+        ],
+      });
+      try {
+        const dev = await f.register(tokens.contributor, {
+          hostId: 'host-dev',
+          agentId: 'agent-dev',
+          bootId: 'boot-dev',
+          roles: ['planner', 'worker'],
+          capabilities: ['linux'],
+          workspaceIds: [workspace.id, f.devWs.id],
+          maxConcurrent: 2,
+        });
+        const rev = await f.register(tokens.other, {
+          hostId: 'host-rev',
+          agentId: 'agent-rev',
+          bootId: 'boot-rev',
+          roles: ['reviewer'],
+          capabilities: ['linux'],
+          workspaceIds: [f.revWs.id],
+          maxConcurrent: 2,
+        });
+        expect((await f.admit(['postbox', 'unconfigured-qa'])).status).toBe(200);
+        await f.plan(
+          dev,
+          tokens.contributor,
+          withIntegration([task('t1', 'Work', 'Edit `src/x.ts`.')]),
+        );
+        await f.completeAndShip(dev, rev, 't1', 'u-t1');
+        await f.completeAndShip(dev, rev, 'integration', 'u-int');
+        f.confirmPublication();
+        await f.reconcile('u-to-qa');
+        const qaAttempt = Number(f.run().qaAttempt);
+
+        const hostA = await f.register(f.qaAToken, {
+          hostId: 'host-a',
+          agentId: 'agent-qa-a',
+          bootId: 'boot-qa-a',
+          roles: ['qa'],
+          capabilities: [synthCap],
+          workspaceIds: [f.qaAWs1.id],
+          maxConcurrent: 1,
+          readiness: [offerFor(f.h.clock, { ttlMs: 30_000 })],
+        });
+        expect(await f.inbox(hostA, 'qa', f.qaAToken)).toEqual([]);
+        const waits = f.h.services.shared!.verificationReadinessWaits(
+          f.run() as never,
+          f.scopeRec(),
+        );
+        expect(waits).toMatchObject([
+          {
+            label: 'QA',
+            stage: 'qa',
+            status: 'unconfigured_mandatory_check',
+            unconfiguredChecks: [synthMissingCheck],
+          },
+        ]);
+        await f.reconcile('u-dashboard');
+        expect(f.dashboardComment()).toMatch(/synth\\?\.unconfigured-pin/);
+        expect(f.dashboardComment()).toMatch(/unconfigured/i);
+        const qaInvId = (
+          f.run().coordination as {
+            invitations: Array<{ kind: string; messageId: string; attempt: number }>;
+          }
+        ).invitations.find((i) => i.kind === 'qa')!;
+        const claimReply = await f.claim(hostA, f.qaAToken, {
+          ...envelope('u-claim'),
+          runId: f.runId(),
+          ...hostA,
+          kind: 'qa',
+          processInstanceId: 'proc-u-qa',
+          invitationMessageId: qaInvId.messageId,
+          expectedAttempt: qaInvId.attempt,
+          expectedIntegrationSha: f.integration.headSha,
+        });
+        expect(claimReply.status).toBe(403);
+        expect(Number(f.run().qaAttempt)).toBe(qaAttempt);
+      } finally {
+        await f.close();
+      }
+    },
+    scenarioTimeout,
+  );
+
+  it('keeps stage checks separated without unioning checks across stages', async () => {
+    const f = await b4Fixture('memory', {
+      policyVersion: 'v1',
+      checks: {
+        [synthWorkCheck]: {
+          profileVersion: 'v1',
+          profileDigest: synthWorkDigest,
+          inputsDigest: synthWorkInputs,
+          requiredCapabilities: [synthCap],
+        },
+        [synthReviewCheck]: {
+          profileVersion: 'v1',
+          profileDigest: synthReviewDigest,
+          inputsDigest: synthReviewInputs,
+          requiredCapabilities: [synthCap],
+        },
+        [synthQaCheck]: {
+          profileVersion: 'v1',
+          profileDigest: synthQaDigest,
+          inputsDigest: synthQaInputs,
+          requiredCapabilities: [synthCap],
+        },
+      },
+      rules: [
+        {
+          id: 'work-rule',
+          match: { labels: ['staged'], roles: ['dev'] },
+          requireChecks: [synthWorkCheck],
+        },
+        {
+          id: 'review-rule',
+          match: { labels: ['staged'], roles: ['reviewer'] },
+          requireChecks: [synthReviewCheck],
+        },
+        {
+          id: 'qa-rule',
+          match: { labels: ['staged'], roles: ['qa'] },
+          requireChecks: [synthQaCheck],
+        },
+      ],
+    });
+    try {
+      const planner = await f.register(tokens.contributor, {
+        hostId: 'host-plan',
+        agentId: 'agent-plan',
+        bootId: 'boot-plan',
+        roles: ['planner'],
+        capabilities: ['linux'],
+        workspaceIds: [workspace.id],
+        maxConcurrent: 1,
+      });
+      // Worker only offers synth.work-only (NOT review or qa checks)
+      const worker = await f.register(tokens.contributor, {
+        hostId: 'host-work',
+        agentId: 'agent-work',
+        bootId: 'boot-work',
+        roles: ['worker'],
+        capabilities: ['linux', synthCap],
+        workspaceIds: [f.devWs.id],
+        maxConcurrent: 2,
+        readiness: [
+          offerFor(f.h.clock, {
+            checkId: synthWorkCheck,
+            profileDigest: synthWorkDigest,
+            inputsDigest: synthWorkInputs,
+            ttlMs: 30_000,
+          }),
+        ],
+      });
+      // QA host only offers synth.qa-only (NOT work or review checks)
+      const qaOnly = await f.register(f.qaAToken, {
+        hostId: 'host-qa-only',
+        agentId: 'agent-qa-only',
+        bootId: 'boot-qa-only',
+        roles: ['qa'],
+        capabilities: [synthCap],
+        workspaceIds: [f.qaAWs1.id],
+        maxConcurrent: 1,
+        readiness: [
+          offerFor(f.h.clock, {
+            checkId: synthQaCheck,
+            profileDigest: synthQaDigest,
+            inputsDigest: synthQaInputs,
+            ttlMs: 30_000,
+          }),
+        ],
+      });
+      expect((await f.admit(['postbox', 'staged'])).status).toBe(200);
+      await f.plan(
+        planner,
+        tokens.contributor,
+        withIntegration([task('t1', 'Staged', 'Edit `src/s.ts`.')]),
+      );
+
+      // Worker with ONLY work check MUST see and claim the work task (never unioned with review/qa).
+      const workInv = (await f.inbox(worker, 'worker', tokens.contributor)).find(
+        (d) => d.kind === 'work_available' && d.taskId === f.taskLabels().t1!.taskId,
+      );
+      expect(workInv).toBeDefined();
+      const workClaim = await f.claim(worker, tokens.contributor, {
+        requestId: 'staged-work-claim',
+        kind: 'work',
+        processInstanceId: 'proc-staged-work',
+        invitationMessageId: workInv!.messageId,
+        taskId: workInv!.taskId,
+        expectedAttempt: workInv!.attempt,
+      });
+      expect(workClaim.status, JSON.stringify(workClaim.body)).toBe(200);
+      expect(
+        f.h.services.shared!.verificationReadinessWaits(f.run() as never, f.scopeRec()),
+      ).toEqual([]);
+      // QA host holding only synth.qa-only must NOT see work task.
+      expect(await f.inbox(qaOnly, 'qa', f.qaAToken)).toEqual([]);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it.each(['memory', 'sqlite'] as const)(
+    'applies common readiness eligibility to recover replacementWorkspaceId and preserves pins (%s)',
+    async (kind) => {
+      const f = await b4Fixture(kind, {
+        policyVersion: 'v1',
+        checks: {
+          [synthCheck]: {
+            profileVersion: synthProfileVersion,
+            profileDigest: synthProfileDigest,
+            inputsDigest: synthInputsDigest,
+            requiredCapabilities: [synthCap],
+          },
+        },
+        rules: [
+          {
+            id: 'synth-qa-recover',
+            match: { labels: ['synthetic-qa'], roles: ['qa'] },
+            requireChecks: [synthCheck],
+          },
+        ],
+      });
+      try {
+        const dev = await f.register(tokens.contributor, {
+          hostId: 'host-dev',
+          agentId: 'agent-dev',
+          bootId: 'boot-dev',
+          roles: ['planner', 'worker'],
+          capabilities: ['linux'],
+          workspaceIds: [workspace.id, f.devWs.id],
+          maxConcurrent: 2,
+        });
+        const rev = await f.register(tokens.other, {
+          hostId: 'host-rev',
+          agentId: 'agent-rev',
+          bootId: 'boot-rev',
+          roles: ['reviewer'],
+          capabilities: ['linux'],
+          workspaceIds: [f.revWs.id],
+          maxConcurrent: 2,
+        });
+        expect((await f.admit(['postbox', 'synthetic-qa'])).status).toBe(200);
+        await f.plan(
+          dev,
+          tokens.contributor,
+          withIntegration([task('t1', 'Work', 'Edit `src/r.ts`.')]),
+        );
+        await f.completeAndShip(dev, rev, 't1', 'r-t1');
+        await f.completeAndShip(dev, rev, 'integration', 'r-int');
+        f.confirmPublication();
+        await f.reconcile('r-to-qa');
+
+        const hostA = await f.register(f.qaAToken, {
+          hostId: 'host-a',
+          agentId: 'agent-qa-a',
+          bootId: 'boot-qa-a',
+          roles: ['qa'],
+          capabilities: [synthCap],
+          workspaceIds: [f.qaAWs1.id, f.qaAWs2.id],
+          maxConcurrent: 1,
+          readiness: [offerFor(f.h.clock, { ttlMs: 30_000 })],
+        });
+        const hostBUnready = await f.register(f.qaBToken, {
+          hostId: 'host-b',
+          agentId: 'agent-qa-b',
+          bootId: 'boot-qa-b',
+          roles: ['qa'],
+          capabilities: [synthCap],
+          workspaceIds: [f.qaBWs1.id, f.qaBWs2.id],
+          maxConcurrent: 1,
+          readiness: [],
+        });
+
+        const qaInv = (await f.inbox(hostA, 'qa', f.qaAToken)).find(
+          (d) => d.kind === 'qa_available',
+        )!;
+        const claimed = await f.claim(hostA, f.qaAToken, f.qaClaimInput(hostA, qaInv, 'r-claim-a'));
+        expect(claimed.status).toBe(200);
+        const qaAssign = assignmentOf(claimed.body);
+        const statusNow = obj(await f.status());
+        const lease = (statusNow.leases as Rec[]).find(
+          (l) => l.assignmentId === qaAssign.assignmentId,
+        )!;
+
+        // Recovering to unready pool-qa-b's workspace MUST fail closed (403).
+        const badRecover = await f.call('recover', {
+          ...envelope('r-recover-bad'),
+          runId: f.runId(),
+          assignmentId: qaAssign.assignmentId,
+          expectedRevision: statusNow.revision,
+          expectedLeaseRevision: lease.leaseRevision,
+          proofKind: 'isolated_workspace',
+          proofEvidenceDigest: hash('stop-proof-bad'),
+          note: 'attempt isolated replacement onto unready pool',
+          replacementWorkspaceId: f.qaBWs1.id,
+        });
+        expect(badRecover.status).toBe(403);
+        expect(hostBUnready.sessionId).toBeTruthy();
+
+        // Original live assignment remains untouched and NOT evicted.
+        const stillLive = obj(await f.status());
+        const sameLease = (stillLive.leases as Rec[]).find(
+          (l) => l.assignmentId === qaAssign.assignmentId,
+        )!;
+        expect(sameLease.state).toBe('active');
+
+        // Recovering to ready pool-qa-a's isolated replacement workspace succeeds and pins the workspace.
+        const goodRecover = await f.call('recover', {
+          ...envelope('r-recover-good'),
+          runId: f.runId(),
+          assignmentId: qaAssign.assignmentId,
+          expectedRevision: stillLive.revision,
+          expectedLeaseRevision: sameLease.leaseRevision,
+          proofKind: 'isolated_workspace',
+          proofEvidenceDigest: hash('stop-proof-good'),
+          note: 'isolated replacement onto ready pool',
+          replacementWorkspaceId: f.qaAWs2.id,
+        });
+        expect(goodRecover.status, JSON.stringify(goodRecover.body)).toBe(200);
+
+        // Ready host-a can claim again under the pinned replacement workspace.
+        const recoveredInv = (await f.inbox(hostA, 'qa', f.qaAToken)).find(
+          (d) => d.kind === 'qa_available',
+        )!;
+        expect(recoveredInv).toBeDefined();
+        const reClaim = await f.claim(
+          hostA,
+          f.qaAToken,
+          f.qaClaimInput(hostA, recoveredInv, 'r-reclaim-a'),
+        );
+        expect(reClaim.status, JSON.stringify(reClaim.body)).toBe(200);
+        expect(reClaim.body.workspaceId).toBe(f.qaAWs2.id);
+      } finally {
+        await f.close();
+      }
+    },
+    scenarioTimeout,
+  );
+
+  it.each(['memory', 'sqlite'] as const)(
+    'gates selectedMemberId in change_amend and recover using the common readiness evaluator (%s)',
+    async (kind) => {
+      const f = await b4Fixture(kind, {
+        policyVersion: 'v1',
+        checks: {
+          [synthWorkCheck]: {
+            profileVersion: 'v1',
+            profileDigest: synthWorkDigest,
+            inputsDigest: synthWorkInputs,
+            requiredCapabilities: [synthCap],
+          },
+        },
+        rules: [
+          {
+            id: 'synth-work-check',
+            match: { labels: ['work-ready'], roles: ['dev'] },
+            requireChecks: [synthWorkCheck],
+          },
+        ],
+      });
+      try {
+        const planner = await f.register(tokens.contributor, {
+          hostId: 'host-plan',
+          agentId: 'agent-plan',
+          bootId: 'boot-plan',
+          roles: ['planner'],
+          capabilities: ['linux'],
+          workspaceIds: [workspace.id],
+          maxConcurrent: 1,
+        });
+        const worker = await f.register(tokens.contributor, {
+          hostId: 'host-work',
+          agentId: 'agent-work',
+          bootId: 'boot-work',
+          roles: ['worker'],
+          capabilities: ['linux', synthCap],
+          workspaceIds: [f.devWs.id],
+          maxConcurrent: 2,
+          readiness: [
+            offerFor(f.h.clock, {
+              checkId: synthWorkCheck,
+              profileDigest: synthWorkDigest,
+              inputsDigest: synthWorkInputs,
+              ttlMs: 30_000,
+            }),
+          ],
+        });
+        expect((await f.admit(['postbox', 'work-ready'])).status).toBe(200);
+        const planInv = (await f.inbox(planner, 'planner', tokens.contributor)).find(
+          (d) => d.kind === 'planning_request',
+        )!;
+        const planClaim = obj(
+          await f.put(
+            'claim',
+            {
+              ...envelope('sm-plan-claim'),
+              runId: f.runId(),
+              ...planner,
+              kind: 'planning',
+              processInstanceId: 'proc-sm-plan',
+              invitationMessageId: planInv.messageId,
+              expectedPlanningAttempt: planInv.planningAttempt,
+              designReviewReceiptId: 'design',
+            },
+            tokens.contributor,
+          ),
+        );
+        const design = obj(planClaim.designAuthorization);
+        const status0 = obj(await f.status());
+        await f.put(
+          'plan',
+          {
+            ...envelope('sm-plan'),
+            runId: f.runId(),
+            ...planner,
+            assignmentId: planClaim.assignmentId,
+            token: planClaim.token,
+            processInstanceId: planClaim.processInstanceId,
+            planningAttempt: planClaim.planningAttempt,
+            expectedRevision: status0.revision,
+            designManifestDigest: design.manifestDigest,
+            designReviewReceiptId: design.receiptId,
+            expectedDesignRegistryRevision: design.registryRevision,
+            tasks: withIntegration([task('t1', 'First task', 'Edit \`src/one.ts\`.')]),
+          },
+          tokens.contributor,
+        );
+        const t1Id = f.taskLabels().t1!.taskId;
+        const workInv = (await f.inbox(worker, 'worker', tokens.contributor)).find(
+          (d) => d.kind === 'work_available' && d.taskId === t1Id,
+        )!;
+        const workClaim = await f.claim(worker, tokens.contributor, {
+          requestId: 'sm-work-claim',
+          kind: 'work',
+          processInstanceId: 'proc-sm-work',
+          invitationMessageId: workInv.messageId,
+          taskId: t1Id,
+          expectedAttempt: workInv.attempt,
+        });
+        expect(workClaim.status).toBe(200);
+        const wa = assignmentOf(workClaim.body);
+        const workerMemberId = String(workClaim.body.memberId);
+
+        // Release current work assignment via operator recovery so change_request can proceed.
+        const statusPreCr = obj(await f.status());
+        const t1Lease = (statusPreCr.leases as Rec[]).find(
+          (l) => l.assignmentId === wa.assignmentId,
+        )!;
+        await f.put('recover', {
+          ...envelope('sm-release-t1'),
+          runId: f.runId(),
+          assignmentId: wa.assignmentId,
+          expectedRevision: statusPreCr.revision,
+          expectedLeaseRevision: t1Lease.leaseRevision,
+          proofKind: 'verified_stop',
+          proofEvidenceDigest: hash('sm-release-t1'),
+          note: 'release before requesting follow-up change',
+        });
+
+        const cr = obj(
+          await f.put(
+            'change_request',
+            {
+              ...envelope('sm-cr'),
+              runId: f.runId(),
+              blocker: {
+                classification: 'in_scope_prerequisite',
+                reason: 'Need a follow-up task pinned to this worker',
+                affectedTaskIds: [t1Id],
+                evidenceDigest: hash('sm-cr-evidence'),
+              },
+            },
+            tokens.operator,
+          ),
+        );
+
+        // Withdraw worker readiness -> change_amend with selectedMemberId MUST be rejected (403).
+        f.h.clock.advanceMs(1_000);
+        await f.heartbeat(worker, tokens.contributor, 'working', 'sm-hb-withdraw', []);
+        const statusBeforeAmend = obj(await f.status());
+        const badAmend = await f.call(
+          'change_amend',
+          {
+            ...envelope('sm-amend-bad'),
+            runId: f.runId(),
+            ...planner,
+            assignmentId: planClaim.assignmentId,
+            token: planClaim.token,
+            processInstanceId: planClaim.processInstanceId,
+            planningAttempt: planClaim.planningAttempt,
+            changeRequestId: String(cr.requestId),
+            expectedRevision: statusBeforeAmend.revision,
+            designManifestDigest: design.manifestDigest,
+            designReviewReceiptId: design.receiptId,
+            expectedDesignRegistryRevision: design.registryRevision,
+            newTasks: [
+              task('t2', 'Pinned follow-up', 'Edit `src/two.ts`.', {
+                selectedMemberId: workerMemberId,
+              }),
+            ],
+            addDependencies: [{ taskId: t1Id, dependsOn: ['t2'] }],
+          },
+          tokens.contributor,
+        );
+        expect(badAmend.status).toBe(403);
+
+        // Restore worker readiness -> change_amend with selectedMemberId succeeds (200).
+        f.h.clock.advanceMs(1_000);
+        await f.heartbeat(worker, tokens.contributor, 'working', 'sm-hb-ready', [
+          offerFor(f.h.clock, {
+            checkId: synthWorkCheck,
+            profileDigest: synthWorkDigest,
+            inputsDigest: synthWorkInputs,
+            ttlMs: 30_000,
+          }),
+        ]);
+        const goodAmend = await f.call(
+          'change_amend',
+          {
+            ...envelope('sm-amend-good'),
+            runId: f.runId(),
+            ...planner,
+            assignmentId: planClaim.assignmentId,
+            token: planClaim.token,
+            processInstanceId: planClaim.processInstanceId,
+            planningAttempt: planClaim.planningAttempt,
+            changeRequestId: String(cr.requestId),
+            expectedRevision: statusBeforeAmend.revision,
+            designManifestDigest: design.manifestDigest,
+            designReviewReceiptId: design.receiptId,
+            expectedDesignRegistryRevision: design.registryRevision,
+            newTasks: [
+              task('t2', 'Pinned follow-up', 'Edit `src/two.ts`.', {
+                selectedMemberId: workerMemberId,
+              }),
+            ],
+            addDependencies: [{ taskId: t1Id, dependsOn: ['t2'] }],
+          },
+          tokens.contributor,
+        );
+        expect(goodAmend.status, JSON.stringify(goodAmend.body)).toBe(200);
+
+        // Claim pinned task t2, withdraw readiness, verify recover rejects (403) without evicting live owner.
+        const t2Id = f.taskLabels().t2!.taskId;
+        const t2Inv = (await f.inbox(worker, 'worker', tokens.contributor)).find(
+          (d) => d.kind === 'work_available' && d.taskId === t2Id,
+        )!;
+        expect(t2Inv).toBeDefined();
+        const t2Claim = await f.claim(worker, tokens.contributor, {
+          requestId: 'sm-t2-claim',
+          kind: 'work',
+          processInstanceId: 'proc-sm-t2',
+          invitationMessageId: t2Inv.messageId,
+          taskId: t2Id,
+          expectedAttempt: t2Inv.attempt,
+        });
+        expect(t2Claim.status).toBe(200);
+        const t2Assign = assignmentOf(t2Claim.body);
+        f.h.clock.advanceMs(1_000);
+        await f.heartbeat(worker, tokens.contributor, 'working', 'sm-hb-withdraw-2', []);
+        const statusBeforeRecover = obj(await f.status());
+        const t2Lease = (statusBeforeRecover.leases as Rec[]).find(
+          (l) => l.assignmentId === t2Assign.assignmentId,
+        )!;
+        const badRecover = await f.call('recover', {
+          ...envelope('sm-recover-bad'),
+          runId: f.runId(),
+          assignmentId: t2Assign.assignmentId,
+          expectedRevision: statusBeforeRecover.revision,
+          expectedLeaseRevision: t2Lease.leaseRevision,
+          proofKind: 'verified_stop',
+          proofEvidenceDigest: hash('sm-stop-bad'),
+          note: 'attempt recovery while selected member lacks readiness',
+        });
+        expect(badRecover.status).toBe(403);
+        const afterBadRecover = obj(await f.status());
+        expect(
+          (afterBadRecover.leases as Rec[]).find((l) => l.assignmentId === t2Assign.assignmentId)!
+            .state,
+        ).toBe('active');
+        f.h.clock.advanceMs(1_000);
+        await f.heartbeat(worker, tokens.contributor, 'working', 'sm-hb-ready-2', [
+          offerFor(f.h.clock, {
+            checkId: synthWorkCheck,
+            profileDigest: synthWorkDigest,
+            inputsDigest: synthWorkInputs,
+            ttlMs: 30_000,
+          }),
+        ]);
+        const goodRecover = await f.call('recover', {
+          ...envelope('sm-recover-good'),
+          runId: f.runId(),
+          assignmentId: t2Assign.assignmentId,
+          expectedRevision: afterBadRecover.revision,
+          expectedLeaseRevision: t2Lease.leaseRevision,
+          proofKind: 'verified_stop',
+          proofEvidenceDigest: hash('sm-stop-good'),
+          note: 'recovery while selected member is ready',
+        });
+        expect(goodRecover.status, JSON.stringify(goodRecover.body)).toBe(200);
+      } finally {
+        await f.close();
+      }
+    },
+    scenarioTimeout,
+  );
+
+  it.each(['memory', 'sqlite'] as const)(
+    'gates planning stage checks from admission labels/paths across waits, inbox, claim, and recovery (%s)',
+    async (kind) => {
+      const f = await b4Fixture(kind, {
+        policyVersion: 'v1',
+        checks: {
+          [synthCheck]: {
+            profileVersion: synthProfileVersion,
+            profileDigest: synthProfileDigest,
+            inputsDigest: synthInputsDigest,
+            requiredCapabilities: [synthCap],
+          },
+        },
+        rules: [
+          {
+            id: 'pm-gated',
+            match: { labels: ['gated-pm'], roles: ['pm'] },
+            requireChecks: [synthCheck],
+          },
+          {
+            id: 'pm-unconfigured',
+            match: { labels: ['unconfigured-pm'], roles: ['pm'] },
+            requireChecks: [synthMissingCheck],
+          },
+        ],
+      });
+      try {
+        const planner = await f.register(tokens.contributor, {
+          hostId: 'host-pm-gated',
+          agentId: 'agent-pm-gated',
+          bootId: 'boot-pm-gated',
+          roles: ['planner'],
+          capabilities: ['linux', synthCap],
+          workspaceIds: [workspace.id],
+          maxConcurrent: 1,
+        });
+        expect((await f.admit(['postbox', 'gated-pm'])).status).toBe(200);
+        const gatedRunId = f.runId();
+        const planAttempt = Number(f.run().planningAttempt);
+
+        // Unready planner sees no planning_request and direct claim is rejected with zero state mutation.
+        expect(await f.inbox(planner, 'planner', tokens.contributor)).toEqual([]);
+        const waits = f.h.services.shared!.verificationReadinessWaits(
+          f.run() as never,
+          f.scopeRec(),
+        );
+        expect(waits).toMatchObject([
+          {
+            label: 'Planning',
+            stage: 'planning',
+            status: 'waiting_unavailable',
+            requiredChecks: [synthCheck],
+            missingChecks: [synthCheck],
+            unconfiguredChecks: [],
+          },
+        ]);
+        const planInv = (
+          f.run().coordination as {
+            invitations: Array<{ kind: string; messageId: string; planningAttempt: number }>;
+          }
+        ).invitations.find((i) => i.kind === 'planning')!;
+        const unreadyClaim = await f.claim(planner, tokens.contributor, {
+          requestId: 'pm-claim-unready',
+          kind: 'planning',
+          processInstanceId: 'proc-pm-unready',
+          invitationMessageId: planInv.messageId,
+          expectedPlanningAttempt: planInv.planningAttempt,
+          designReviewReceiptId: 'design',
+        });
+        expect(unreadyClaim.status).toBe(403);
+        expect(f.run().planningState).toBe('queued');
+        expect(Number(f.run().planningAttempt)).toBe(planAttempt);
+
+        // Fresh readiness unlocks inbox, then expiring before claim fails stale-at-claim without mutating state.
+        f.h.clock.advanceMs(1_000);
+        await f.heartbeat(planner, tokens.contributor, 'idle', 'pm-hb-ready', [
+          offerFor(f.h.clock, { ttlMs: 10_000 }),
+        ]);
+        expect(
+          f.h.services.shared!.verificationReadinessWaits(f.run() as never, f.scopeRec()),
+        ).toEqual([]);
+        const readyInv = (await f.inbox(planner, 'planner', tokens.contributor)).find(
+          (d) => d.kind === 'planning_request',
+        );
+        expect(readyInv).toBeDefined();
+        f.h.clock.advanceMs(11_000);
+        const staleClaim = await f.claim(planner, tokens.contributor, {
+          requestId: 'pm-claim-stale',
+          kind: 'planning',
+          processInstanceId: 'proc-pm-stale',
+          invitationMessageId: readyInv!.messageId,
+          expectedPlanningAttempt: readyInv!.planningAttempt,
+          designReviewReceiptId: 'design',
+        });
+        expect(staleClaim.status).toBe(403);
+        expect(f.run().planningState).toBe('queued');
+
+        // Fresh readiness again allows claim (200) and commits the plan.
+        f.h.clock.advanceMs(1_000);
+        await f.heartbeat(planner, tokens.contributor, 'idle', 'pm-hb-ready-2', [
+          offerFor(f.h.clock, { ttlMs: 30_000 }),
+        ]);
+        const freshClaim = await f.claim(planner, tokens.contributor, {
+          requestId: 'pm-claim-fresh',
+          kind: 'planning',
+          processInstanceId: 'proc-pm-fresh',
+          invitationMessageId: readyInv!.messageId,
+          expectedPlanningAttempt: readyInv!.planningAttempt,
+          designReviewReceiptId: 'design',
+        });
+        expect(freshClaim.status, JSON.stringify(freshClaim.body)).toBe(200);
+        expect(f.runId()).toBe(gatedRunId);
+
+        // Unconfigured mandatory PM check fails closed with unconfigured_mandatory_check wait.
+        const fUnconf = await b4Fixture(kind, {
+          policyVersion: 'v1',
+          checks: {
+            [synthCheck]: {
+              profileVersion: synthProfileVersion,
+              profileDigest: synthProfileDigest,
+              inputsDigest: synthInputsDigest,
+              requiredCapabilities: [synthCap],
+            },
+          },
+          rules: [
+            {
+              id: 'pm-unconfigured',
+              match: { labels: ['unconfigured-pm'], roles: ['pm'] },
+              requireChecks: [synthMissingCheck],
+            },
+          ],
+        });
+        try {
+          const uPlanner = await fUnconf.register(tokens.contributor, {
+            hostId: 'host-pm-u',
+            agentId: 'agent-pm-u',
+            bootId: 'boot-pm-u',
+            roles: ['planner'],
+            capabilities: ['linux', synthCap],
+            workspaceIds: [workspace.id],
+            maxConcurrent: 1,
+            readiness: [offerFor(fUnconf.h.clock, { ttlMs: 30_000 })],
+          });
+          expect((await fUnconf.admit(['postbox', 'unconfigured-pm'])).status).toBe(200);
+          expect(await fUnconf.inbox(uPlanner, 'planner', tokens.contributor)).toEqual([]);
+          expect(
+            fUnconf.h.services.shared!.verificationReadinessWaits(
+              fUnconf.run() as never,
+              fUnconf.scopeRec(),
+            ),
+          ).toMatchObject([
+            {
+              label: 'Planning',
+              stage: 'planning',
+              status: 'unconfigured_mandatory_check',
+              unconfiguredChecks: [synthMissingCheck],
+            },
+          ]);
+          const uPlanInv = (
+            fUnconf.run().coordination as {
+              invitations: Array<{ kind: string; messageId: string; planningAttempt: number }>;
+            }
+          ).invitations.find((i) => i.kind === 'planning')!;
+          expect(
+            (
+              await fUnconf.claim(uPlanner, tokens.contributor, {
+                requestId: 'pm-claim-unconf',
+                kind: 'planning',
+                processInstanceId: 'proc-pm-unconf',
+                invitationMessageId: uPlanInv.messageId,
+                expectedPlanningAttempt: uPlanInv.planningAttempt,
+                designReviewReceiptId: 'design',
+              })
+            ).status,
+          ).toBe(403);
+          expect(fUnconf.run().planningState).toBe('queued');
+        } finally {
+          await fUnconf.close();
+        }
+
+        // Non-matching labels leave planning unrestricted.
+        const fPlain = await b4Fixture(kind, {
+          policyVersion: 'v1',
+          checks: {
+            [synthCheck]: {
+              profileVersion: synthProfileVersion,
+              profileDigest: synthProfileDigest,
+              inputsDigest: synthInputsDigest,
+              requiredCapabilities: [synthCap],
+            },
+          },
+          rules: [
+            {
+              id: 'pm-gated',
+              match: { labels: ['gated-pm'], roles: ['pm'] },
+              requireChecks: [synthCheck],
+            },
+          ],
+        });
+        try {
+          const pPlanner = await fPlain.register(tokens.contributor, {
+            hostId: 'host-pm-plain',
+            agentId: 'agent-pm-plain',
+            bootId: 'boot-pm-plain',
+            roles: ['planner'],
+            capabilities: ['linux'],
+            workspaceIds: [workspace.id],
+            maxConcurrent: 1,
+          });
+          expect((await fPlain.admit(['postbox'])).status).toBe(200);
+          expect(
+            fPlain.h.services.shared!.verificationReadinessWaits(
+              fPlain.run() as never,
+              fPlain.scopeRec(),
+            ),
+          ).toEqual([]);
+          const pInv = (await fPlain.inbox(pPlanner, 'planner', tokens.contributor)).find(
+            (d) => d.kind === 'planning_request',
+          );
+          expect(pInv).toBeDefined();
+          expect(
+            (
+              await fPlain.claim(pPlanner, tokens.contributor, {
+                requestId: 'pm-claim-plain',
+                kind: 'planning',
+                processInstanceId: 'proc-pm-plain',
+                invitationMessageId: pInv!.messageId,
+                expectedPlanningAttempt: pInv!.planningAttempt,
+                designReviewReceiptId: 'design',
+              })
+            ).status,
+          ).toBe(200);
+        } finally {
+          await fPlain.close();
+        }
+      } finally {
+        await f.close();
+      }
+    },
+    scenarioTimeout,
+  );
+
+  it.each(['memory', 'sqlite'] as const)(
+    'rejects recover and waits for sessions that fail currentSession/profile grant workspace checks (%s)',
+    async (kind) => {
+      const f = await b4Fixture(kind, {
+        policyVersion: 'v1',
+        checks: {
+          [synthCheck]: {
+            profileVersion: synthProfileVersion,
+            profileDigest: synthProfileDigest,
+            inputsDigest: synthInputsDigest,
+            requiredCapabilities: [synthCap],
+          },
+          [synthWorkCheck]: {
+            profileVersion: 'v1',
+            profileDigest: synthWorkDigest,
+            inputsDigest: synthWorkInputs,
+            requiredCapabilities: [synthCap],
+          },
+        },
+        rules: [
+          {
+            id: 'synth-qa-grant',
+            match: { labels: ['synthetic-qa'], roles: ['qa'] },
+            requireChecks: [synthCheck],
+          },
+          {
+            id: 'synth-work-grant',
+            match: { labels: ['work-grant'], roles: ['dev'] },
+            requireChecks: [synthWorkCheck],
+          },
+        ],
+      });
+      try {
+        const dev = await f.register(tokens.contributor, {
+          hostId: 'host-dev-g',
+          agentId: 'agent-dev-g',
+          bootId: 'boot-dev-g',
+          roles: ['planner', 'worker'],
+          capabilities: ['linux', synthCap],
+          workspaceIds: [workspace.id, f.devWs.id],
+          maxConcurrent: 2,
+          readiness: [
+            offerFor(f.h.clock, {
+              checkId: synthWorkCheck,
+              profileDigest: synthWorkDigest,
+              inputsDigest: synthWorkInputs,
+              ttlMs: 30_000,
+            }),
+          ],
+        });
+        const rev = await f.register(tokens.other, {
+          hostId: 'host-rev-g',
+          agentId: 'agent-rev-g',
+          bootId: 'boot-rev-g',
+          roles: ['reviewer'],
+          capabilities: ['linux'],
+          workspaceIds: [f.revWs.id],
+          maxConcurrent: 2,
+        });
+        const hostA = await f.register(f.qaAToken, {
+          hostId: 'host-qa-a-g',
+          agentId: 'agent-qa-a-g',
+          bootId: 'boot-qa-a-g',
+          roles: ['qa'],
+          capabilities: [synthCap],
+          workspaceIds: [f.qaAWs1.id],
+          maxConcurrent: 1,
+          readiness: [offerFor(f.h.clock, { ttlMs: 30_000 })],
+        });
+        const hostB = await f.register(f.qaBToken, {
+          hostId: 'host-qa-b-g',
+          agentId: 'agent-qa-b-g',
+          bootId: 'boot-qa-b-g',
+          roles: ['qa'],
+          capabilities: [synthCap],
+          workspaceIds: [f.qaBWs1.id, f.qaBWs2.id],
+          maxConcurrent: 1,
+          readiness: [offerFor(f.h.clock, { ttlMs: 30_000 })],
+        });
+        expect((await f.admit(['postbox', 'synthetic-qa'])).status).toBe(200);
+        await f.plan(
+          dev,
+          tokens.contributor,
+          withIntegration([task('t1', 'Grant check', 'Edit `src/g.ts`.')]),
+        );
+
+        // Removing the only work session workspace from its grant must surface a readiness wait.
+        const fWork = await b4Fixture(kind, {
+          policyVersion: 'v1',
+          checks: {
+            [synthWorkCheck]: {
+              profileVersion: 'v1',
+              profileDigest: synthWorkDigest,
+              inputsDigest: synthWorkInputs,
+              requiredCapabilities: [synthCap],
+            },
+          },
+          rules: [
+            {
+              id: 'synth-work-grant',
+              match: { labels: ['work-grant'], roles: ['dev'] },
+              requireChecks: [synthWorkCheck],
+            },
+          ],
+        });
+        try {
+          const wDev = await fWork.register(tokens.contributor, {
+            hostId: 'host-w-g',
+            agentId: 'agent-w-g',
+            bootId: 'boot-w-g',
+            roles: ['planner', 'worker'],
+            capabilities: ['linux', synthCap],
+            workspaceIds: [workspace.id, fWork.devWs.id],
+            maxConcurrent: 2,
+            readiness: [
+              offerFor(fWork.h.clock, {
+                checkId: synthWorkCheck,
+                profileDigest: synthWorkDigest,
+                inputsDigest: synthWorkInputs,
+                ttlMs: 30_000,
+              }),
+            ],
+          });
+          expect((await fWork.admit(['postbox', 'work-grant'])).status).toBe(200);
+          await fWork.plan(
+            wDev,
+            tokens.contributor,
+            withIntegration([task('tw', 'Work grant', 'Edit `src/wg.ts`.')]),
+          );
+          const grantA = fWork.h.store.getSharedGrant(tenant, 'scope', 'pool-a')!;
+          await fWork.put(
+            'grant_put',
+            {
+              ...grantInput('grant-a-drop-dev'),
+              expectedRevision: grantA.revision,
+              roles: ['planner', 'worker', 'reviewer'],
+              capabilities: ['linux', synthCap],
+              workspaces: [workspace],
+              maxConcurrent: 8,
+            },
+            tokens.contributor,
+          );
+          const workWaits = fWork.h.services.shared!.verificationReadinessWaits(
+            fWork.run() as never,
+            fWork.scopeRec(),
+          );
+          expect(workWaits).toMatchObject([
+            {
+              stage: 'work',
+              status: 'waiting_unavailable',
+              missingChecks: [synthWorkCheck],
+            },
+          ]);
+        } finally {
+          await fWork.close();
+        }
+        await f.completeAndShip(dev, rev, 't1', 'grant-t1');
+        await f.completeAndShip(dev, rev, 'integration', 'grant-integration');
+        await f.confirmPublication();
+        await f.reconcile('g-to-qa');
+
+        const qaInv = (await f.inbox(hostA, 'qa', f.qaAToken)).find(
+          (d) => d.kind === 'qa_available',
+        )!;
+        const qaClaim = await f.claim(hostA, f.qaAToken, f.qaClaimInput(hostA, qaInv, 'g-qa-a'));
+        expect(qaClaim.status).toBe(200);
+        const qaAssign = assignmentOf(qaClaim.body);
+        const qaAttemptBefore = Number(f.run().qaAttempt);
+
+        // Narrow B grant to ws-qa-b-1 only so B session (registered with ws-qa-b-1 & ws-qa-b-2) fails profile().
+        const grantB = f.h.store.getSharedGrant(tenant, 'scope', 'pool-qa-b')!;
+        await f.put(
+          'grant_put',
+          {
+            ...grantInput('grant-b-narrow-ws'),
+            poolId: 'pool-qa-b',
+            expectedRevision: grantB.revision,
+            roles: ['qa'],
+            capabilities: [synthCap, 'qa'],
+            workspaces: [f.qaBWs1],
+            maxConcurrent: 2,
+          },
+          f.qaBToken,
+        );
+        const beforeBadRecover = obj(await f.status());
+        const leaseA = (beforeBadRecover.leases as Rec[]).find(
+          (l) => l.assignmentId === qaAssign.assignmentId,
+        )!;
+        const badRecover = await f.call('recover', {
+          ...envelope('g-recover-bad'),
+          runId: f.runId(),
+          assignmentId: qaAssign.assignmentId,
+          expectedRevision: beforeBadRecover.revision,
+          expectedLeaseRevision: leaseA.leaseRevision,
+          proofKind: 'isolated_workspace',
+          proofEvidenceDigest: hash('g-stop-bad'),
+          note: 'must reject narrowed-grant session',
+          replacementWorkspaceId: f.qaBWs1.id,
+        });
+        expect(badRecover.status).toBe(403);
+        const afterBadRecover = obj(await f.status());
+        expect(
+          (afterBadRecover.leases as Rec[]).find((l) => l.assignmentId === qaAssign.assignmentId)!
+            .state,
+        ).toBe('active');
+        expect(Number(f.run().qaAttempt)).toBe(qaAttemptBefore);
+        const coordAfterBad = f.run().coordination as {
+          quarantines: unknown[];
+          replacementWorkspaces?: Record<string, string>;
+        };
+        expect(coordAfterBad.quarantines).toEqual([]);
+        expect(coordAfterBad.replacementWorkspaces).toBeUndefined();
+
+        // Suppress unused variable lint if hostB is checked for 403
+        expect(
+          (
+            await f.call(
+              'inbox',
+              {
+                contractVersion: '1.0',
+                correlationId: 'g-b',
+                scopeId: 'scope',
+                ...hostB,
+                role: 'qa',
+                limit: 10,
+                waitMs: 0,
+              },
+              f.qaBToken,
+            )
+          ).status,
+        ).toBe(403);
+
+        // Register valid alternate B2 matching narrowed grant [ws-qa-b-1]; recover succeeds and B2 claims.
+        const hostB2 = await f.register(f.qaBToken, {
+          hostId: 'host-qa-b2-g',
+          agentId: 'agent-qa-b2-g',
+          bootId: 'boot-qa-b2-g',
+          roles: ['qa'],
+          capabilities: [synthCap],
+          workspaceIds: [f.qaBWs1.id],
+          maxConcurrent: 1,
+          readiness: [offerFor(f.h.clock, { ttlMs: 30_000 })],
+        });
+        const goodRecover = await f.call('recover', {
+          ...envelope('g-recover-good'),
+          runId: f.runId(),
+          assignmentId: qaAssign.assignmentId,
+          expectedRevision: afterBadRecover.revision,
+          expectedLeaseRevision: leaseA.leaseRevision,
+          proofKind: 'isolated_workspace',
+          proofEvidenceDigest: hash('g-stop-good'),
+          note: 'valid alternate matches narrowed grant',
+          replacementWorkspaceId: f.qaBWs1.id,
+        });
+        expect(goodRecover.status, JSON.stringify(goodRecover.body)).toBe(200);
+        const invB2 = (await f.inbox(hostB2, 'qa', f.qaBToken)).find(
+          (d) => d.kind === 'qa_available',
+        )!;
+        expect(invB2).toBeDefined();
+        const claimB2 = await f.claim(hostB2, f.qaBToken, f.qaClaimInput(hostB2, invB2, 'g-qa-b2'));
+        expect(claimB2.status, JSON.stringify(claimB2.body)).toBe(200);
+        expect(claimB2.body.workspaceId).toBe(f.qaBWs1.id);
+      } finally {
+        await f.close();
+      }
+    },
+    scenarioTimeout,
+  );
+
+  it.each(['memory', 'sqlite'] as const)(
+    'excludes draining sessions from new gated inbox, claim, and selectedMemberId while preserving existing ownership (%s)',
+    async (kind) => {
+      const f = await b4Fixture(kind, {
+        policyVersion: 'v1',
+        checks: {
+          [synthWorkCheck]: {
+            profileVersion: 'v1',
+            profileDigest: synthWorkDigest,
+            inputsDigest: synthWorkInputs,
+            requiredCapabilities: [synthCap],
+          },
+        },
+        rules: [
+          {
+            id: 'drain-work',
+            match: { labels: ['drain-ready'], roles: ['dev'] },
+            requireChecks: [synthWorkCheck],
+          },
+        ],
+      });
+      try {
+        const planner = await f.register(tokens.contributor, {
+          hostId: 'host-drain-plan',
+          agentId: 'agent-drain-plan',
+          bootId: 'boot-drain-plan',
+          roles: ['planner'],
+          capabilities: ['linux'],
+          workspaceIds: [workspace.id],
+          maxConcurrent: 1,
+        });
+        const worker = await f.register(tokens.contributor, {
+          hostId: 'host-drain-work',
+          agentId: 'agent-drain-work',
+          bootId: 'boot-drain-work',
+          roles: ['worker'],
+          capabilities: ['linux', synthCap],
+          workspaceIds: [f.devWs.id],
+          maxConcurrent: 1,
+          readiness: [
+            offerFor(f.h.clock, {
+              checkId: synthWorkCheck,
+              profileDigest: synthWorkDigest,
+              inputsDigest: synthWorkInputs,
+              ttlMs: 30_000,
+            }),
+          ],
+        });
+        expect((await f.admit(['postbox', 'drain-ready'])).status).toBe(200);
+        const planInv = (await f.inbox(planner, 'planner', tokens.contributor)).find(
+          (d) => d.kind === 'planning_request',
+        )!;
+        const planClaim = obj(
+          await f.put(
+            'claim',
+            {
+              ...envelope('drain-plan-claim'),
+              runId: f.runId(),
+              ...planner,
+              kind: 'planning',
+              processInstanceId: 'proc-drain-plan',
+              invitationMessageId: planInv.messageId,
+              expectedPlanningAttempt: planInv.planningAttempt,
+              designReviewReceiptId: 'design',
+            },
+            tokens.contributor,
+          ),
+        );
+        const design = obj(planClaim.designAuthorization);
+        const status0 = obj(await f.status());
+        // Plan one task first so worker has a memberId registered on the run.
+        await f.put(
+          'plan',
+          {
+            ...envelope('drain-plan'),
+            runId: f.runId(),
+            ...planner,
+            assignmentId: planClaim.assignmentId,
+            token: planClaim.token,
+            processInstanceId: planClaim.processInstanceId,
+            planningAttempt: planClaim.planningAttempt,
+            expectedRevision: status0.revision,
+            designManifestDigest: design.manifestDigest,
+            designReviewReceiptId: design.receiptId,
+            expectedDesignRegistryRevision: design.registryRevision,
+            tasks: withIntegration([task('t1', 'Drain test', 'Edit `src/d.ts`.')]),
+          },
+          tokens.contributor,
+        );
+        const t1Id = f.taskLabels().t1!.taskId;
+        const t1Inv = (
+          f.run().coordination as {
+            invitations: Array<{
+              kind: string;
+              taskId: string;
+              messageId: string;
+              attempt: number;
+            }>;
+          }
+        ).invitations.find((i) => i.kind === 'work' && i.taskId === t1Id)!;
+
+        // Heartbeat draining WITH fresh matching offer: wait visible, inbox empty, claim 403, zero attempt burn.
+        f.h.clock.advanceMs(1_000);
+        await f.heartbeat(worker, tokens.contributor, 'draining', 'drain-hb-on', [
+          offerFor(f.h.clock, {
+            checkId: synthWorkCheck,
+            profileDigest: synthWorkDigest,
+            inputsDigest: synthWorkInputs,
+            ttlMs: 30_000,
+          }),
+        ]);
+        expect(
+          f.h.services.shared!.verificationReadinessWaits(f.run() as never, f.scopeRec()),
+        ).toMatchObject([{ stage: 'work', status: 'waiting_unavailable' }]);
+        expect(await f.inbox(worker, 'worker', tokens.contributor)).toEqual([]);
+        const attemptBefore = f.h.store.getTask(tenant, t1Id)!.attempt;
+        const drainClaim = await f.claim(worker, tokens.contributor, {
+          requestId: 'drain-claim-bad',
+          kind: 'work',
+          processInstanceId: 'proc-drain-bad',
+          invitationMessageId: t1Inv.messageId,
+          taskId: t1Id,
+          expectedAttempt: t1Inv.attempt,
+        });
+        expect(drainClaim.status).toBe(403);
+        expect(f.h.store.getTask(tenant, t1Id)!.attempt).toBe(attemptBefore);
+
+        // Returning to idle with fresh readiness wakes long-poll and allows claim.
+        const longPoll = f.inbox(worker, 'worker', tokens.contributor, 5_000);
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        f.h.clock.advanceMs(1_000);
+        await f.heartbeat(worker, tokens.contributor, 'idle', 'drain-hb-idle', [
+          offerFor(f.h.clock, {
+            checkId: synthWorkCheck,
+            profileDigest: synthWorkDigest,
+            inputsDigest: synthWorkInputs,
+            ttlMs: 30_000,
+          }),
+        ]);
+        const woken = await longPoll;
+        const wokenInv = woken.find((d) => d.kind === 'work_available' && d.taskId === t1Id)!;
+        expect(wokenInv).toBeDefined();
+        const goodClaim = await f.claim(worker, tokens.contributor, {
+          requestId: 'drain-claim-good',
+          kind: 'work',
+          processInstanceId: 'proc-drain-good',
+          invitationMessageId: wokenInv.messageId,
+          taskId: t1Id,
+          expectedAttempt: wokenInv.attempt,
+        });
+        expect(goodClaim.status, JSON.stringify(goodClaim.body)).toBe(200);
+        const workAssign = assignmentOf(goodClaim.body);
+
+        // Existing owner transitioning to draining keeps ownership and can renew its lease.
+        f.h.clock.advanceMs(1_000);
+        await f.heartbeat(worker, tokens.contributor, 'draining', 'drain-hb-after-claim', [
+          offerFor(f.h.clock, {
+            checkId: synthWorkCheck,
+            profileDigest: synthWorkDigest,
+            inputsDigest: synthWorkInputs,
+            ttlMs: 30_000,
+          }),
+        ]);
+        const renew = await f.call(
+          'lease_renew',
+          {
+            ...envelope('drain-renew'),
+            runId: f.runId(),
+            ...worker,
+            kind: 'work',
+            assignmentId: workAssign.assignmentId,
+            token: workAssign.token,
+            processInstanceId: workAssign.processInstanceId,
+            taskId: t1Id,
+            attempt: workAssign.attempt,
+            expectedLeaseRevision: 0,
+            renewSequence: 1,
+            progressSequence: 0,
+            processState: 'running',
+          },
+          tokens.contributor,
+        );
+        expect(renew.status, JSON.stringify(renew.body)).toBe(200);
+
+        // selectedMemberId targeting draining worker in change_amend is rejected (403).
+        const workerMemberId = (
+          f.run().memberIdentities as Array<{ memberId: string; sessionId: string; role: string }>
+        ).find((m) => m.sessionId === worker.sessionId && m.role === 'worker')!.memberId;
+        await f.call('recover', {
+          ...envelope('drain-release'),
+          runId: f.runId(),
+          assignmentId: workAssign.assignmentId,
+          expectedRevision: obj(await f.status()).revision,
+          expectedLeaseRevision: 1,
+          proofKind: 'verified_stop',
+          proofEvidenceDigest: hash('drain-stop'),
+          note: 'release before change request',
+        });
+        const cr = obj(
+          await f.put(
+            'change_request',
+            {
+              ...envelope('drain-cr'),
+              runId: f.runId(),
+              blocker: {
+                classification: 'in_scope_prerequisite',
+                reason: 'check draining selectedMemberId',
+                affectedTaskIds: [t1Id],
+                evidenceDigest: hash('drain-cr-evidence'),
+              },
+            },
+            tokens.operator,
+          ),
+        );
+        const badAmend = await f.call(
+          'change_amend',
+          {
+            ...envelope('drain-amend-bad'),
+            runId: f.runId(),
+            ...planner,
+            assignmentId: planClaim.assignmentId,
+            token: planClaim.token,
+            processInstanceId: planClaim.processInstanceId,
+            planningAttempt: planClaim.planningAttempt,
+            changeRequestId: String(cr.requestId),
+            expectedRevision: obj(await f.status()).revision,
+            designManifestDigest: design.manifestDigest,
+            designReviewReceiptId: design.receiptId,
+            expectedDesignRegistryRevision: design.registryRevision,
+            newTasks: [
+              task('t2', 'Drain pinned', 'Edit `src/d2.ts`.', {
+                selectedMemberId: workerMemberId,
+              }),
+            ],
+            addDependencies: [{ taskId: t1Id, dependsOn: ['t2'] }],
+          },
+          tokens.contributor,
+        );
+        expect(badAmend.status).toBe(403);
+      } finally {
+        await f.close();
+      }
+    },
+    scenarioTimeout,
+  );
+
+  it.each(['memory', 'sqlite'] as const)(
+    'allows exact claim replay after readiness withdrawal or expiry without creating a second assignment (%s)',
+    async (kind) => {
+      const f = await b4Fixture(kind, {
+        policyVersion: 'v1',
+        checks: {
+          [synthCheck]: {
+            profileVersion: synthProfileVersion,
+            profileDigest: synthProfileDigest,
+            inputsDigest: synthInputsDigest,
+            requiredCapabilities: [synthCap],
+          },
+        },
+        rules: [
+          {
+            id: 'replay-qa',
+            match: { labels: ['synthetic-qa'], roles: ['qa'] },
+            requireChecks: [synthCheck],
+          },
+        ],
+      });
+      try {
+        const dev = await f.register(tokens.contributor, {
+          hostId: 'host-rp-dev',
+          agentId: 'agent-rp-dev',
+          bootId: 'boot-rp-dev',
+          roles: ['planner', 'worker'],
+          capabilities: ['linux'],
+          workspaceIds: [workspace.id, f.devWs.id],
+          maxConcurrent: 2,
+        });
+        const rev = await f.register(tokens.other, {
+          hostId: 'host-rp-rev',
+          agentId: 'agent-rp-rev',
+          bootId: 'boot-rp-rev',
+          roles: ['reviewer'],
+          capabilities: ['linux'],
+          workspaceIds: [f.revWs.id],
+          maxConcurrent: 2,
+        });
+        const qaA = await f.register(f.qaAToken, {
+          hostId: 'host-rp-qa',
+          agentId: 'agent-rp-qa',
+          bootId: 'boot-rp-qa',
+          roles: ['qa'],
+          capabilities: [synthCap],
+          workspaceIds: [f.qaAWs1.id],
+          maxConcurrent: 1,
+          readiness: [offerFor(f.h.clock, { ttlMs: 10_000 })],
+        });
+        expect((await f.admit(['postbox', 'synthetic-qa'])).status).toBe(200);
+        await f.plan(
+          dev,
+          tokens.contributor,
+          withIntegration([task('t1', 'Replay test', 'Edit `src/rp.ts`.')]),
+        );
+        await f.completeAndShip(dev, rev, 't1', 'replay-t1');
+        await f.completeAndShip(dev, rev, 'integration', 'replay-integration');
+        await f.confirmPublication();
+        await f.reconcile('rp-to-qa');
+        expect(
+          f.run().qaState,
+          JSON.stringify({
+            state: f.run().stage,
+            qaState: f.run().qaState,
+            wait: f.run().waitReason,
+          }),
+        ).toBe('in_qa');
+        f.h.clock.advanceMs(1_000);
+        await f.heartbeat(qaA, f.qaAToken, 'idle', 'rp-hb-fresh-0', [
+          offerFor(f.h.clock, { ttlMs: 10_000 }),
+        ]);
+
+        const qaInv = (await f.inbox(qaA, 'qa', f.qaAToken)).find(
+          (d) => d.kind === 'qa_available',
+        )!;
+        expect(qaInv).toBeDefined();
+
+        // Before claim: expiry MUST reject (403) with zero assignment created.
+        f.h.clock.advanceMs(12_000);
+        const beforeClaimExpired = await f.claim(
+          qaA,
+          f.qaAToken,
+          f.qaClaimInput(qaA, qaInv, 'rp-expired-before'),
+        );
+        expect(beforeClaimExpired.status).toBe(403);
+        expect(
+          (
+            (f.run().coordination as { assignments: Array<{ kind: string }> }).assignments ?? []
+          ).filter((a) => a.kind === 'qa'),
+        ).toHaveLength(0);
+
+        // Fresh offer allows claim (200).
+        f.h.clock.advanceMs(1_000);
+        await f.heartbeat(qaA, f.qaAToken, 'idle', 'rp-hb-ready', [
+          offerFor(f.h.clock, { ttlMs: 10_000 }),
+        ]);
+        const claimInput = f.qaClaimInput(qaA, qaInv, 'rp-claim-exact');
+        const firstClaim = await f.claim(qaA, f.qaAToken, claimInput);
+        expect(firstClaim.status, JSON.stringify(firstClaim.body)).toBe(200);
+        const firstAssign = assignmentOf(firstClaim.body);
+
+        // After commit: withdraw readiness via heartbeat([]) -> exact retry MUST return 200 with same token.
+        f.h.clock.advanceMs(1_000);
+        await f.heartbeat(qaA, f.qaAToken, 'working', 'rp-hb-withdraw', []);
+        const replayAfterWithdraw = await f.claim(qaA, f.qaAToken, claimInput);
+        expect(replayAfterWithdraw.status, JSON.stringify(replayAfterWithdraw.body)).toBe(200);
+        expect(assignmentOf(replayAfterWithdraw.body).assignmentId).toBe(firstAssign.assignmentId);
+        expect(assignmentOf(replayAfterWithdraw.body).token).toBe(firstAssign.token);
+
+        // After commit: advance past offer TTL (lease still active at 60s) -> exact retry still returns 200.
+        f.h.clock.advanceMs(15_000);
+        const replayAfterExpiry = await f.claim(qaA, f.qaAToken, claimInput);
+        expect(replayAfterExpiry.status, JSON.stringify(replayAfterExpiry.body)).toBe(200);
+        expect(assignmentOf(replayAfterExpiry.body).assignmentId).toBe(firstAssign.assignmentId);
+        expect(assignmentOf(replayAfterExpiry.body).token).toBe(firstAssign.token);
+
+        // Different requestId or changed payload must reject (409) and never create a second assignment.
+        const diffRequest = await f.claim(qaA, f.qaAToken, {
+          ...claimInput,
+          requestId: 'rp-claim-other-id',
+        });
+        expect(diffRequest.status).toBe(409);
+        const changedPayload = await f.claim(qaA, f.qaAToken, {
+          ...claimInput,
+          processInstanceId: 'proc-rp-tampered',
+        });
+        expect(changedPayload.status).toBe(409);
+        expect(
+          (
+            (f.run().coordination as { assignments: Array<{ kind: string }> }).assignments ?? []
+          ).filter((a) => a.kind === 'qa'),
+        ).toHaveLength(1);
+      } finally {
+        await f.close();
+      }
+    },
+    scenarioTimeout,
+  );
+
+  it.each(['memory', 'sqlite'] as const)(
+    'evaluates multi-check stages per distinct check without falsely reporting covered checks missing or authorizing partial hosts (%s)',
+    async (kind) => {
+      const f = await b4Fixture(kind, {
+        policyVersion: 'v1',
+        checks: {
+          [synthWorkCheck]: {
+            profileVersion: 'v1',
+            profileDigest: synthWorkDigest,
+            inputsDigest: synthWorkInputs,
+            requiredCapabilities: [synthCap],
+          },
+          [synthReviewCheck]: {
+            profileVersion: 'v1',
+            profileDigest: synthReviewDigest,
+            inputsDigest: synthReviewInputs,
+            requiredCapabilities: [synthCap],
+          },
+        },
+        rules: [
+          {
+            id: 'multi-work-checks',
+            match: { labels: ['multi-check'], roles: ['dev'] },
+            requireChecks: [synthWorkCheck, synthReviewCheck],
+          },
+        ],
+      });
+      try {
+        const planner = await f.register(tokens.contributor, {
+          hostId: 'host-mc-plan',
+          agentId: 'agent-mc-plan',
+          bootId: 'boot-mc-plan',
+          roles: ['planner'],
+          capabilities: ['linux'],
+          workspaceIds: [workspace.id],
+          maxConcurrent: 1,
+        });
+        const hostA = await f.register(tokens.contributor, {
+          hostId: 'host-mc-a',
+          agentId: 'agent-mc-a',
+          bootId: 'boot-mc-a',
+          roles: ['worker'],
+          capabilities: ['linux', synthCap],
+          workspaceIds: [f.devWs.id],
+          maxConcurrent: 1,
+          readiness: [
+            offerFor(f.h.clock, {
+              checkId: synthWorkCheck,
+              profileDigest: synthWorkDigest,
+              inputsDigest: synthWorkInputs,
+              ttlMs: 30_000,
+            }),
+          ],
+        });
+        const hostB = await f.register(tokens.other, {
+          hostId: 'host-mc-b',
+          agentId: 'agent-mc-b',
+          bootId: 'boot-mc-b',
+          roles: ['worker'],
+          capabilities: ['linux', synthCap],
+          workspaceIds: [f.revWs.id],
+          maxConcurrent: 1,
+          readiness: [
+            offerFor(f.h.clock, {
+              checkId: synthReviewCheck,
+              profileDigest: synthReviewDigest,
+              inputsDigest: synthReviewInputs,
+              ttlMs: 30_000,
+            }),
+          ],
+        });
+        expect((await f.admit(['postbox', 'multi-check'])).status).toBe(200);
+        await f.plan(
+          planner,
+          tokens.contributor,
+          withIntegration([task('t1', 'Multi-check', 'Edit `src/mc.ts`.')]),
+        );
+        const t1Id = f.taskLabels().t1!.taskId;
+        const t1Inv = (
+          f.run().coordination as {
+            invitations: Array<{
+              kind: string;
+              taskId: string;
+              messageId: string;
+              attempt: number;
+            }>;
+          }
+        ).invitations.find((i) => i.kind === 'work' && i.taskId === t1Id)!;
+
+        // Neither partial host may see or claim work requiring both checks.
+        expect(await f.inbox(hostA, 'worker', tokens.contributor)).toEqual([]);
+        expect(await f.inbox(hostB, 'worker', tokens.other)).toEqual([]);
+        expect(
+          (
+            await f.claim(hostA, tokens.contributor, {
+              requestId: 'mc-claim-a',
+              kind: 'work',
+              processInstanceId: 'proc-mc-a',
+              invitationMessageId: t1Inv.messageId,
+              taskId: t1Id,
+              expectedAttempt: t1Inv.attempt,
+            })
+          ).status,
+        ).toBe(403);
+        expect(
+          (
+            await f.claim(hostB, tokens.other, {
+              requestId: 'mc-claim-b',
+              kind: 'work',
+              processInstanceId: 'proc-mc-b',
+              invitationMessageId: t1Inv.messageId,
+              taskId: t1Id,
+              expectedAttempt: t1Inv.attempt,
+            })
+          ).status,
+        ).toBe(403);
+
+        // Wait diagnostics MUST evaluate per distinct check: neither check is missing!
+        const splitWaits = f.h.services.shared!.verificationReadinessWaits(
+          f.run() as never,
+          f.scopeRec(),
+        );
+        expect(splitWaits).toMatchObject([
+          {
+            stage: 'work',
+            status: 'waiting_split_host_deferred',
+            requiredChecks: [synthWorkCheck, synthReviewCheck],
+            missingChecks: [],
+            coveredChecks: [synthWorkCheck, synthReviewCheck],
+            singleHostEligible: false,
+          },
+        ]);
+
+        // Withdraw hostB offer -> ONLY synthReviewCheck is missing.
+        f.h.clock.advanceMs(1_000);
+        await f.heartbeat(hostB, tokens.other, 'idle', 'mc-hb-b-withdraw', []);
+        const missingWaits = f.h.services.shared!.verificationReadinessWaits(
+          f.run() as never,
+          f.scopeRec(),
+        );
+        expect(missingWaits).toMatchObject([
+          {
+            stage: 'work',
+            status: 'waiting_unavailable',
+            requiredChecks: [synthWorkCheck, synthReviewCheck],
+            missingChecks: [synthReviewCheck],
+            coveredChecks: [synthWorkCheck],
+            singleHostEligible: false,
+          },
+        ]);
+
+        // A single host covering BOTH checks becomes eligible and claims cleanly.
+        const hostC = await f.register(tokens.contributor, {
+          hostId: 'host-mc-c',
+          agentId: 'agent-mc-c',
+          bootId: 'boot-mc-c',
+          roles: ['worker'],
+          capabilities: ['linux', synthCap],
+          workspaceIds: [f.devWs.id],
+          maxConcurrent: 1,
+          readiness: [
+            offerFor(f.h.clock, {
+              checkId: synthWorkCheck,
+              profileDigest: synthWorkDigest,
+              inputsDigest: synthWorkInputs,
+              ttlMs: 30_000,
+            }),
+            offerFor(f.h.clock, {
+              checkId: synthReviewCheck,
+              profileDigest: synthReviewDigest,
+              inputsDigest: synthReviewInputs,
+              ttlMs: 30_000,
+            }),
+          ],
+        });
+        expect(
+          f.h.services.shared!.verificationReadinessWaits(f.run() as never, f.scopeRec()),
+        ).toEqual([]);
+        const invC = (await f.inbox(hostC, 'worker', tokens.contributor)).find(
+          (d) => d.kind === 'work_available' && d.taskId === t1Id,
+        )!;
+        expect(invC).toBeDefined();
+        expect(
+          (
+            await f.claim(hostC, tokens.contributor, {
+              requestId: 'mc-claim-c',
+              kind: 'work',
+              processInstanceId: 'proc-mc-c',
+              invitationMessageId: invC.messageId,
+              taskId: t1Id,
+              expectedAttempt: invC.attempt,
+            })
+          ).status,
+        ).toBe(200);
+        expect(await f.inbox(hostA, 'worker', tokens.contributor)).toEqual([]);
+      } finally {
+        await f.close();
+      }
+    },
+    scenarioTimeout,
+  );
+
+  it.each(['memory', 'sqlite'] as const)(
+    'redelivers unacknowledged claimed gated work and QA invitations through inbox after readiness expiry, withdrawal, or draining (%s)',
+    async (kind) => {
+      const f = await b4Fixture(kind, {
+        policyVersion: 'v1',
+        checks: {
+          [synthWorkCheck]: {
+            profileVersion: 'v1',
+            profileDigest: synthWorkDigest,
+            inputsDigest: synthWorkInputs,
+            requiredCapabilities: [synthCap],
+          },
+          [synthCheck]: {
+            profileVersion: synthProfileVersion,
+            profileDigest: synthProfileDigest,
+            inputsDigest: synthInputsDigest,
+            requiredCapabilities: [synthCap],
+          },
+        },
+        rules: [
+          {
+            id: 'redeliver-work',
+            match: { labels: ['redeliver'], roles: ['dev'] },
+            requireChecks: [synthWorkCheck],
+          },
+          {
+            id: 'redeliver-qa',
+            match: { labels: ['redeliver'], roles: ['qa'] },
+            requireChecks: [synthCheck],
+          },
+        ],
+      });
+      try {
+        const planner = await f.register(tokens.contributor, {
+          hostId: 'host-rd-plan',
+          agentId: 'agent-rd-plan',
+          bootId: 'boot-rd-plan',
+          roles: ['planner'],
+          capabilities: ['linux'],
+          workspaceIds: [workspace.id],
+          maxConcurrent: 1,
+        });
+        const hostA = await f.register(tokens.contributor, {
+          hostId: 'host-rd-a',
+          agentId: 'agent-rd-a',
+          bootId: 'boot-rd-a',
+          roles: ['worker'],
+          capabilities: ['linux', synthCap],
+          workspaceIds: [f.devWs.id],
+          maxConcurrent: 2,
+          readiness: [
+            offerFor(f.h.clock, {
+              checkId: synthWorkCheck,
+              profileDigest: synthWorkDigest,
+              inputsDigest: synthWorkInputs,
+              ttlMs: 3_000,
+            }),
+          ],
+        });
+        const hostB = await f.register(tokens.other, {
+          hostId: 'host-rd-b',
+          agentId: 'agent-rd-b',
+          bootId: 'boot-rd-b',
+          roles: ['worker'],
+          capabilities: ['linux', synthCap],
+          workspaceIds: [f.revWs.id],
+          maxConcurrent: 2,
+          readiness: [
+            offerFor(f.h.clock, {
+              checkId: synthWorkCheck,
+              profileDigest: synthWorkDigest,
+              inputsDigest: synthWorkInputs,
+              ttlMs: 60_000,
+            }),
+          ],
+        });
+
+        expect((await f.admit(['postbox', 'redeliver'])).status).toBe(200);
+        await f.plan(
+          planner,
+          tokens.contributor,
+          withIntegration([
+            task('t1', 'Owned claimed task', 'Edit `src/rd1.ts`.'),
+            task('t2', 'Unclaimed gated task', 'Edit `src/rd2.ts`.'),
+          ]),
+        );
+        const t1Id = f.taskLabels().t1!.taskId;
+        const t2Id = f.taskLabels().t2!.taskId;
+        const invsA = await f.inbox(hostA, 'worker', tokens.contributor);
+        const t1Inv = invsA.find((d) => d.kind === 'work_available' && d.taskId === t1Id)!;
+        const t2Inv = invsA.find((d) => d.kind === 'work_available' && d.taskId === t2Id)!;
+        expect(t1Inv).toBeDefined();
+        expect(t2Inv).toBeDefined();
+
+        // hostA claims t1 (response lost: never acks t1Inv.messageId); t2 stays unclaimed.
+        const t1ClaimInput = {
+          requestId: 'rd-claim-t1',
+          kind: 'work',
+          processInstanceId: 'proc-rd-t1',
+          invitationMessageId: t1Inv.messageId,
+          taskId: t1Id,
+          expectedAttempt: t1Inv.attempt,
+        };
+        const t1First = await f.claim(hostA, tokens.contributor, t1ClaimInput);
+        expect(t1First.status, JSON.stringify(t1First.body)).toBe(200);
+        const t1Assign = assignmentOf(t1First.body);
+
+        // Advance past readiness TTL (3s -> +4s) while lease/session remain valid.
+        f.h.clock.advanceMs(4_000);
+        const afterExpiryInbox = await f.inbox(hostA, 'worker', tokens.contributor);
+        expect(afterExpiryInbox.some((d) => d.kind === 'work_available' && d.taskId === t1Id)).toBe(
+          true,
+        );
+        expect(afterExpiryInbox.some((d) => d.kind === 'work_available' && d.taskId === t2Id)).toBe(
+          false,
+        );
+        expect(
+          (await f.inbox(hostB, 'worker', tokens.other)).some(
+            (d) => d.kind === 'work_available' && d.taskId === t1Id,
+          ),
+        ).toBe(false);
+        // Unclaimed t2 remains strictly gated (403 FORBIDDEN).
+        expect(
+          (
+            await f.claim(hostA, tokens.contributor, {
+              requestId: 'rd-claim-t2-expired',
+              kind: 'work',
+              processInstanceId: 'proc-rd-t2',
+              invitationMessageId: t2Inv.messageId,
+              taskId: t2Id,
+              expectedAttempt: t2Inv.attempt,
+            })
+          ).status,
+        ).toBe(403);
+        // Exact retry of t1 returns 200 with same assignment/token.
+        const t1Retry = await f.claim(hostA, tokens.contributor, t1ClaimInput);
+        expect(t1Retry.status, JSON.stringify(t1Retry.body)).toBe(200);
+        expect(assignmentOf(t1Retry.body).assignmentId).toBe(t1Assign.assignmentId);
+        expect(assignmentOf(t1Retry.body).token).toBe(t1Assign.token);
+
+        // Withdraw readiness explicitly AND drain: owner still gets t1 redelivery, NOT t2.
+        await f.heartbeat(hostA, tokens.contributor, 'draining', 'rd-hb-withdraw-drain', []);
+        const afterDrainInbox = await f.inbox(hostA, 'worker', tokens.contributor);
+        expect(afterDrainInbox.some((d) => d.kind === 'work_available' && d.taskId === t1Id)).toBe(
+          true,
+        );
+        expect(afterDrainInbox.some((d) => d.kind === 'work_available' && d.taskId === t2Id)).toBe(
+          false,
+        );
+
+        // Keep session alive while t1's unrenewed lease expires; inbox must NOT redeliver t1 even to the original owner.
+        for (let step = 0; step < 5; step++) {
+          f.h.clock.advanceMs(20_000);
+          await f.heartbeat(hostA, tokens.contributor, 'working', `rd-hb-late-t1-${step}`, []);
+        }
+        expect(
+          (await f.inbox(hostA, 'worker', tokens.contributor)).some(
+            (d) => d.kind === 'work_available' && d.taskId === t1Id,
+          ),
+        ).toBe(false);
+        expect(
+          (
+            (f.run().coordination as { assignments: Array<{ kind: string; taskId?: string }> })
+              .assignments ?? []
+          ).filter((a) => a.kind === 'work' && a.taskId === t1Id),
+        ).toHaveLength(1);
+      } finally {
+        await f.close();
+      }
+
+      // QA sub-case in a clean fixture: claim QA without acking, then verify owner-only redelivery across expiry, withdrawal, and draining.
+      const qf = await b4Fixture(kind, {
+        policyVersion: 'v1',
+        checks: {
+          [synthCheck]: {
+            profileVersion: synthProfileVersion,
+            profileDigest: synthProfileDigest,
+            inputsDigest: synthInputsDigest,
+            requiredCapabilities: [synthCap],
+          },
+        },
+        rules: [
+          {
+            id: 'redeliver-qa-only',
+            match: { labels: ['synthetic-qa'], roles: ['qa'] },
+            requireChecks: [synthCheck],
+          },
+        ],
+      });
+      try {
+        const dev = await qf.register(tokens.contributor, {
+          hostId: 'host-rd-qa-dev',
+          agentId: 'agent-rd-qa-dev',
+          bootId: 'boot-rd-qa-dev',
+          roles: ['planner', 'worker'],
+          capabilities: ['linux'],
+          workspaceIds: [workspace.id, qf.devWs.id],
+          maxConcurrent: 2,
+        });
+        const rev = await qf.register(tokens.other, {
+          hostId: 'host-rd-qa-rev',
+          agentId: 'agent-rd-qa-rev',
+          bootId: 'boot-rd-qa-rev',
+          roles: ['reviewer'],
+          capabilities: ['linux'],
+          workspaceIds: [qf.revWs.id],
+          maxConcurrent: 2,
+        });
+        expect((await qf.admit(['postbox', 'synthetic-qa'])).status).toBe(200);
+        await qf.plan(
+          dev,
+          tokens.contributor,
+          withIntegration([task('t1', 'QA redeliver', 'Edit `src/rdqa.ts`.')]),
+        );
+        await qf.completeAndShip(dev, rev, 't1', 'rdqa-t1');
+        await qf.completeAndShip(dev, rev, 'integration', 'rdqa-int');
+        await qf.confirmPublication();
+        await qf.reconcile('rdqa-to-qa');
+        expect(qf.run().qaState).toBe('in_qa');
+        // QA sub-case: register qaA & qaB, claim QA with qaA without acking, then test withdraw, expiry, and draining.
+        const qaA = await qf.register(qf.qaAToken, {
+          hostId: 'host-rd-qa-a',
+          agentId: 'agent-rd-qa-a',
+          bootId: 'boot-rd-qa-a',
+          roles: ['qa'],
+          capabilities: [synthCap],
+          workspaceIds: [qf.qaAWs1.id],
+          maxConcurrent: 1,
+          readiness: [offerFor(qf.h.clock, { ttlMs: 3_000 })],
+        });
+        const qaB = await qf.register(qf.qaBToken, {
+          hostId: 'host-rd-qa-b',
+          agentId: 'agent-rd-qa-b',
+          bootId: 'boot-rd-qa-b',
+          roles: ['qa'],
+          capabilities: [synthCap],
+          workspaceIds: [qf.qaBWs1.id],
+          maxConcurrent: 1,
+          readiness: [offerFor(qf.h.clock, { ttlMs: 60_000 })],
+        });
+        const qaInv = (await qf.inbox(qaA, 'qa', qf.qaAToken)).find(
+          (d) => d.kind === 'qa_available',
+        )!;
+        expect(qaInv).toBeDefined();
+        const qaClaimInput = qf.qaClaimInput(qaA, qaInv, 'rd-qa-claim');
+        const qaFirst = await qf.claim(qaA, qf.qaAToken, qaClaimInput);
+        expect(qaFirst.status, JSON.stringify(qaFirst.body)).toBe(200);
+        const qaAssign = assignmentOf(qaFirst.body);
+
+        // 1. After expiry
+        qf.h.clock.advanceMs(4_000);
+        expect(
+          (await qf.inbox(qaA, 'qa', qf.qaAToken)).some((d) => d.kind === 'qa_available'),
+        ).toBe(true);
+        expect(
+          (await qf.inbox(qaB, 'qa', qf.qaBToken)).some((d) => d.kind === 'qa_available'),
+        ).toBe(false);
+        const qaRetryExpiry = await qf.claim(qaA, qf.qaAToken, qaClaimInput);
+        expect(qaRetryExpiry.status).toBe(200);
+        expect(assignmentOf(qaRetryExpiry.body).token).toBe(qaAssign.token);
+
+        // 2. After withdrawal
+        await qf.heartbeat(qaA, qf.qaAToken, 'working', 'rd-qa-withdraw', []);
+        expect(
+          (await qf.inbox(qaA, 'qa', qf.qaAToken)).some((d) => d.kind === 'qa_available'),
+        ).toBe(true);
+        const qaRetryWithdraw = await qf.claim(qaA, qf.qaAToken, qaClaimInput);
+        expect(qaRetryWithdraw.status).toBe(200);
+        expect(assignmentOf(qaRetryWithdraw.body).token).toBe(qaAssign.token);
+
+        // 3. After draining
+        await qf.heartbeat(qaA, qf.qaAToken, 'draining', 'rd-qa-drain', []);
+        expect(
+          (await qf.inbox(qaA, 'qa', qf.qaAToken)).some((d) => d.kind === 'qa_available'),
+        ).toBe(true);
+        const qaRetryDrain = await qf.claim(qaA, qf.qaAToken, qaClaimInput);
+        expect(qaRetryDrain.status).toBe(200);
+        expect(assignmentOf(qaRetryDrain.body).token).toBe(qaAssign.token);
+
+        expect(
+          (
+            (qf.run().coordination as { assignments: Array<{ kind: string }> }).assignments ?? []
+          ).filter((a) => a.kind === 'qa'),
+        ).toHaveLength(1);
+
+        // Keep session alive while QA's unrenewed lease expires; inbox must NOT redeliver to qaA.
+        for (let step = 0; step < 5; step++) {
+          qf.h.clock.advanceMs(20_000);
+          await qf.heartbeat(qaA, qf.qaAToken, 'working', `rd-qa-late-${step}`, []);
+        }
+        expect(
+          (await qf.inbox(qaA, 'qa', qf.qaAToken)).some((d) => d.kind === 'qa_available'),
+        ).toBe(false);
+      } finally {
+        await qf.close();
+      }
+    },
+    scenarioTimeout,
+  );
+
+  it.each(['memory', 'sqlite'] as const)(
+    'enforces static QA isolated workspace eligibility consistently across waits, inbox, and claim while preserving legacy QA (%s)',
+    async (kind) => {
+      const f = await b4Fixture(kind, {
+        policyVersion: 'v1',
+        checks: {
+          [synthCheck]: {
+            profileVersion: synthProfileVersion,
+            profileDigest: synthProfileDigest,
+            inputsDigest: synthInputsDigest,
+            requiredCapabilities: [synthCap],
+          },
+        },
+        rules: [
+          {
+            id: 'qa-iso-parity',
+            match: { labels: ['synthetic-qa'], roles: ['qa'] },
+            requireChecks: [synthCheck],
+          },
+        ],
+      });
+      try {
+        const qaExclWs = {
+          id: 'ws-qa-a-excl',
+          repositoryId: '20',
+          isolation: 'exclusive' as const,
+        };
+        const qaACred = f.h.shared.credentials.find((c) => c.id === 'b4-qa-a')!;
+        qaACred.workspaces.push(qaExclWs);
+        const currentGrant = f.h.store.getSharedGrant(tenant, 'scope', 'pool-qa-a')!;
+        expect(
+          (
+            await f.call(
+              'grant_put',
+              {
+                ...grantInput('grant-qa-a-excl'),
+                poolId: 'pool-qa-a',
+                expectedRevision: currentGrant.revision,
+                roles: ['qa'],
+                capabilities: [synthCap, 'qa'],
+                workspaces: [f.qaAWs1, f.qaAWs2, qaExclWs],
+                maxConcurrent: 2,
+              },
+              f.qaAToken,
+            )
+          ).status,
+        ).toBe(200);
+
+        const dev = await f.register(tokens.contributor, {
+          hostId: 'host-iso-dev',
+          agentId: 'agent-iso-dev',
+          bootId: 'boot-iso-dev',
+          roles: ['planner', 'worker'],
+          capabilities: ['linux'],
+          workspaceIds: [workspace.id, f.devWs.id],
+          maxConcurrent: 2,
+        });
+        const rev = await f.register(tokens.other, {
+          hostId: 'host-iso-rev',
+          agentId: 'agent-iso-rev',
+          bootId: 'boot-iso-rev',
+          roles: ['reviewer'],
+          capabilities: ['linux'],
+          workspaceIds: [f.revWs.id],
+          maxConcurrent: 2,
+        });
+        // Register QA host with ONLY exclusive workspace plus a fresh matching readiness offer.
+        const qaExcl = await f.register(f.qaAToken, {
+          hostId: 'host-iso-qa-excl',
+          agentId: 'agent-iso-qa-excl',
+          bootId: 'boot-iso-qa-excl',
+          roles: ['qa'],
+          capabilities: [synthCap],
+          workspaceIds: [qaExclWs.id],
+          maxConcurrent: 1,
+          readiness: [offerFor(f.h.clock, { ttlMs: 30_000 })],
+        });
+
+        expect((await f.admit(['postbox', 'synthetic-qa'])).status).toBe(200);
+        await f.plan(
+          dev,
+          tokens.contributor,
+          withIntegration([task('t1', 'ISO parity', 'Edit `src/iso.ts`.')]),
+        );
+        await f.completeAndShip(dev, rev, 't1', 'iso-t1');
+        await f.completeAndShip(dev, rev, 'integration', 'iso-int');
+        await f.confirmPublication();
+        await f.reconcile('iso-to-qa');
+        expect(f.run().qaState).toBe('in_qa');
+
+        const qaInvRecord = (
+          f.run().coordination as {
+            invitations: Array<{
+              runId?: string;
+              kind: string;
+              messageId: string;
+              attempt: number;
+              reviewedIntegrationSha: string;
+            }>;
+          }
+        ).invitations.find((i) => i.kind === 'qa')!;
+        const qaInv = { ...qaInvRecord, runId: String(f.run().runId) };
+        expect(qaInv).toBeDefined();
+
+        // Waits reports waiting_unavailable; inbox omits qa_available; direct claim returns 403 FORBIDDEN (not 409 CAPACITY_EXCEEDED).
+        expect(
+          f.h.services.shared!.verificationReadinessWaits(f.run() as never, f.scopeRec()),
+        ).toMatchObject([{ stage: 'qa', status: 'waiting_unavailable' }]);
+        expect(
+          (await f.inbox(qaExcl, 'qa', f.qaAToken)).some((d) => d.kind === 'qa_available'),
+        ).toBe(false);
+        const exclClaim = await f.claim(
+          qaExcl,
+          f.qaAToken,
+          f.qaClaimInput(qaExcl, qaInv, 'iso-claim-excl'),
+        );
+        expect(exclClaim.status, JSON.stringify(exclClaim.body)).toBe(403);
+        expect(
+          (
+            (f.run().coordination as { assignments: Array<{ kind: string }> }).assignments ?? []
+          ).filter((a) => a.kind === 'qa'),
+        ).toHaveLength(0);
+        expect(f.run().qaAttempt).toBe(qaInv.attempt);
+
+        // Alternate QA host registering a granted isolated workspace plus fresh matching offer clears waits and claims 200.
+        const qaIso = await f.register(f.qaBToken, {
+          hostId: 'host-iso-qa-ok',
+          agentId: 'agent-iso-qa-ok',
+          bootId: 'boot-iso-qa-ok',
+          roles: ['qa'],
+          capabilities: [synthCap],
+          workspaceIds: [f.qaBWs1.id],
+          maxConcurrent: 1,
+          readiness: [offerFor(f.h.clock, { ttlMs: 30_000 })],
+        });
+        expect(
+          f.h.services.shared!.verificationReadinessWaits(f.run() as never, f.scopeRec()),
+        ).toEqual([]);
+        const isoDelivery = (await f.inbox(qaIso, 'qa', f.qaBToken)).find(
+          (d) => d.kind === 'qa_available',
+        );
+        expect(isoDelivery).toBeDefined();
+        expect(
+          (await f.claim(qaIso, f.qaBToken, f.qaClaimInput(qaIso, qaInv, 'iso-claim-ok'))).status,
+        ).toBe(200);
+      } finally {
+        await f.close();
+      }
+
+      // Legacy non-opted-in QA scope (no required QA checks) remains unchanged without readiness offers.
+      const lf = await b4Fixture(kind, {
+        policyVersion: 'v1',
+        checks: {},
+        rules: [],
+      });
+      try {
+        const dev = await lf.register(tokens.contributor, {
+          hostId: 'host-leg-dev',
+          agentId: 'agent-leg-dev',
+          bootId: 'boot-leg-dev',
+          roles: ['planner', 'worker'],
+          capabilities: ['linux'],
+          workspaceIds: [workspace.id, lf.devWs.id],
+          maxConcurrent: 2,
+        });
+        const rev = await lf.register(tokens.other, {
+          hostId: 'host-leg-rev',
+          agentId: 'agent-leg-rev',
+          bootId: 'boot-leg-rev',
+          roles: ['reviewer'],
+          capabilities: ['linux'],
+          workspaceIds: [lf.revWs.id],
+          maxConcurrent: 2,
+        });
+        const qaLegacy = await lf.register(lf.qaAToken, {
+          hostId: 'host-leg-qa',
+          agentId: 'agent-leg-qa',
+          bootId: 'boot-leg-qa',
+          roles: ['qa'],
+          capabilities: [synthCap],
+          workspaceIds: [lf.qaAWs1.id],
+          maxConcurrent: 1,
+        });
+        expect((await lf.admit(['postbox', 'synthetic-qa'])).status).toBe(200);
+        await lf.plan(
+          dev,
+          tokens.contributor,
+          withIntegration([task('t1', 'Legacy QA', 'Edit `src/leg.ts`.')]),
+        );
+        await lf.completeAndShip(dev, rev, 't1', 'leg-t1');
+        await lf.completeAndShip(dev, rev, 'integration', 'leg-int');
+        await lf.confirmPublication();
+        await lf.reconcile('leg-to-qa');
+        const legQaInv = (await lf.inbox(qaLegacy, 'qa', lf.qaAToken)).find(
+          (d) => d.kind === 'qa_available',
+        )!;
+        expect(legQaInv).toBeDefined();
+        expect(
+          (await lf.claim(qaLegacy, lf.qaAToken, lf.qaClaimInput(qaLegacy, legQaInv, 'leg-qa-ok')))
+            .status,
+        ).toBe(200);
+      } finally {
+        await lf.close();
+      }
+    },
+    scenarioTimeout,
+  );
+});

@@ -1,6 +1,12 @@
 import type { GitHubClient, GitHubIssue } from '../adapters/github';
 import type { PipelineStage, ReviewFinding, SlotProgressPhase, WaitReason } from './wave1-types';
 import type { VerificationOutcome, VerificationReason } from './verification';
+import type {
+  ApprovedVerificationCheckPin,
+  EffectiveVerificationPolicy,
+  PlacementConfig,
+} from './placement-rules';
+export type { ApprovedVerificationCheckPin, EffectiveVerificationPolicy, PlacementConfig };
 /** Dedicated shared coordination identity and persisted foundation records. */
 export const SHARED_ROLES = ['planner', 'worker', 'reviewer', 'qa', 'pm', 'dev'] as const;
 export type SharedTeamRole = (typeof SHARED_ROLES)[number];
@@ -279,6 +285,7 @@ export interface SharedScopeInput extends SharedEnvelope, SharedRepositoryIdenti
   reviewIndependence?: SharedReviewIndependence;
   baseBranch?: string;
   evidenceOnlyPolicy?: SharedEvidenceOnlyPolicy;
+  verificationPolicy?: PlacementConfig;
 }
 export interface SharedGrantInput extends SharedEnvelope {
   scopeId: string;
@@ -289,6 +296,30 @@ export interface SharedGrantInput extends SharedEnvelope {
   workspaces: SharedWorkspace[];
   maxConcurrent: number;
   enabled: boolean;
+}
+export interface SharedVerificationReadinessOffer {
+  scopeId: string;
+  checkId: string;
+  profileVersion: string;
+  profileDigest: string;
+  inputsDigest: string;
+  requiredCapabilities: string[];
+  probedAt: string;
+  expiresAt: string;
+  probeDigest: string;
+}
+export interface SharedReadinessBinding {
+  sessionId: string;
+  generation: number;
+}
+export interface SharedReadinessCheckHistory {
+  lastProbedAtMs: number;
+  withdrawnAtMs?: number;
+  activeProbeDigest?: string;
+  activeOfferFingerprint?: string;
+  activeSessionId?: string;
+  activeGeneration?: number;
+  seenProbeDigests: string[];
 }
 export interface SharedRegisterInput extends SharedEnvelope {
   scopeId: string;
@@ -301,12 +332,14 @@ export interface SharedRegisterInput extends SharedEnvelope {
   maxConcurrent: number;
   runnerType: 'cli' | 'mcp' | 'bb';
   provider: string;
+  readiness?: SharedVerificationReadinessOffer[];
 }
 export interface SharedHeartbeatInput extends SharedEnvelope {
   scopeId: string;
   sessionId: string;
   generation: number;
   activity: string;
+  readiness?: SharedVerificationReadinessOffer[];
 }
 export interface SharedStatusInput {
   contractVersion: '1.0';
@@ -370,6 +403,9 @@ export interface SharedSessionRecord extends Omit<SharedRegisterInput, keyof Sha
   expiresAt: string;
   status: 'active' | 'suspect' | 'fenced';
   activity: string;
+  readinessBinding?: SharedReadinessBinding;
+  readinessHistory?: Record<string, SharedReadinessCheckHistory>;
+  readinessBoundaryAtMs?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -415,6 +451,8 @@ export interface SharedRunRecord {
   qaStage?: 'required' | 'off';
   baseBranch?: string;
   evidenceOnlyPolicy?: SharedEvidenceOnlyPolicy;
+  effectiveVerificationPolicy?: EffectiveVerificationPolicy;
+  qaChecks?: string[];
   qaAttempt?: number;
   qaState?: 'idle' | 'in_qa' | 'passed' | 'failed';
   reviewedIntegrationSha?: string;
@@ -670,6 +708,8 @@ export interface SharedTaskDefinition {
   title: string;
   capabilities: string[];
   reviewCapabilities: string[];
+  workChecks?: string[];
+  reviewChecks?: string[];
   integration: boolean;
   selectedMemberId?: string;
   deliveryMode?: TaskDeliveryMode;
