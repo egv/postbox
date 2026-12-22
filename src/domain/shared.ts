@@ -864,11 +864,19 @@ export interface SharedRecoveryRecord {
   replacementWorkspaceId?: string;
   at: string;
 }
+export interface SharedChildResultNoticeRecord {
+  messageId: string;
+  planningAttempt: number;
+  taskId: string;
+  attempt: number;
+  assignmentId: string;
+}
 export interface SharedCoordinationState {
   coordinatorActorId: string;
   invitations: SharedInvitationRecord[];
   assignments: SharedAssignmentRecord[];
   outcomes: SharedOutcomeRecord[];
+  childResultNotices?: SharedChildResultNoticeRecord[];
   reviewBindings: SharedReviewBinding[];
   quarantines: SharedQuarantine[];
   recoveries: SharedRecoveryRecord[];
@@ -1055,6 +1063,7 @@ export interface SharedEvidenceOnlyDeclaration {
 }
 
 export const VERIFICATION_JOBS_PROTOCOL_V1 = 'verification-jobs-v1';
+export const CHILD_RESULTS_PROTOCOL_V1 = 'child-results-v1';
 
 export const VERIFICATION_JOB_STATES = [
   'pending',

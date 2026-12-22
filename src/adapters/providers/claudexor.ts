@@ -380,7 +380,7 @@ export class ClaudexorDriver implements ProviderDriver {
             return {
               kind: 'completed',
               sessionId: session,
-              outcome: validatedOutcome(this.id, turn.role, run.output),
+              outcome: validatedOutcome(this.id, turn.role, run.output, turn.allowNoAction),
               ...(tokenUsage ? { tokenUsage } : {}),
             };
           }

@@ -357,7 +357,7 @@ export class BbDriver implements ProviderDriver {
         ) {
           markSettled(id);
           const result = record(await invoke('output', [id]));
-          const outcome = validatedOutcome(this.id, turn.role, result?.output);
+          const outcome = validatedOutcome(this.id, turn.role, result?.output, turn.allowNoAction);
           progress.report({ terminal: 'success' });
           if (turn.role === 'worker') {
             this.sessions.set(id, { cwd, sequence });

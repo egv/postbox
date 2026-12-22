@@ -16,6 +16,8 @@ export interface ProviderTurnRequest {
   cwd: string;
   prompt: string;
   role: ProviderTurnRole;
+  // Internal opt-in allowing observation-only planner turns to return {"action":"no_action"}.
+  allowNoAction?: boolean;
   // Supplied by the runner only for an eligible same-task rework.
   resumeSessionId?: string;
   signal?: AbortSignal;

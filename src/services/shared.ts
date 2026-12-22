@@ -57,7 +57,12 @@ import {
   validateQaSubmission,
 } from './shared-qa-pr';
 import { GitGuardError, runGit } from '../adapters/git-guards';
-import { VERIFICATION_JOBS_PROTOCOL_V1, normalizeSharedRole } from '../domain/shared';
+import {
+  CHILD_RESULTS_PROTOCOL_V1,
+  VERIFICATION_JOBS_PROTOCOL_V1,
+  normalizeSharedRole,
+} from '../domain/shared';
+import { workerFailure } from '../domain/worker-failure';
 import {
   isValidCandidateIdentity,
   isValidQaIdentity,
@@ -9265,6 +9270,31 @@ export class SharedService {
                 if (body?.planningAttempt === metadata.planningAttempt)
                   add(metadata.coordination.coordinatorActorId, notice.messageId);
               }
+              if (
+                session.protocolCapabilities?.includes(CHILD_RESULTS_PROTOCOL_V1) &&
+                this.childResultsDeliveryOpen(metadata)
+              ) {
+                const scopeForRun = this.scope(credential, metadata.scopeId);
+                let created = false;
+                for (const outcome of metadata.coordination.outcomes) {
+                  if (
+                    this.ensureChildResultNotice(
+                      credential,
+                      scopeForRun,
+                      metadata,
+                      outcome,
+                      'inbox',
+                      input.correlationId,
+                    )
+                  )
+                    created = true;
+                }
+                if (created) this.store.putSharedRun(metadata);
+                for (const notice of metadata.coordination.childResultNotices ?? []) {
+                  if (notice.planningAttempt === metadata.planningAttempt)
+                    add(metadata.coordination.coordinatorActorId, notice.messageId);
+                }
+              }
             }
           }
           for (const assignment of metadata.coordination.assignments) {
@@ -9479,6 +9509,72 @@ export class SharedService {
             }
             continue;
           }
+          if (body.kind === 'child_results_ready' && role === 'planner') {
+            if (
+              !session.protocolCapabilities?.includes(CHILD_RESULTS_PROTOCOL_V1) ||
+              !this.childResultsDeliveryOpen(metadata)
+            )
+              continue;
+            const control = metadata.coordination.assignments.find(
+              (a) =>
+                a.kind === 'planning' &&
+                a.sessionId === session.sessionId &&
+                a.generation === session.generation &&
+                a.state === 'active' &&
+                a.planningAttempt === metadata.planningAttempt &&
+                !this.leaseExpired(a),
+            );
+            const notice = metadata.coordination.childResultNotices?.find(
+              (n) =>
+                n.messageId === item.message.id && n.planningAttempt === metadata.planningAttempt,
+            );
+            const record =
+              notice &&
+              metadata.coordination.outcomes.find(
+                (o) =>
+                  o.taskId === notice.taskId &&
+                  o.attempt === notice.attempt &&
+                  o.assignmentId === notice.assignmentId,
+              );
+            if (control && notice && record && body.planningAttempt === metadata.planningAttempt) {
+              const design = this.designAuthorization(
+                this.scope(credential, metadata.scopeId),
+                metadata.runId,
+                control.designAuthorization!.receiptId,
+              );
+              if (
+                canonicalCrewPayload(design) !== canonicalCrewPayload(control.designAuthorization)
+              )
+                throw new PostboxError(
+                  'DESIGN_NOT_ACCEPTED',
+                  'current coordinator design required',
+                );
+              const checksPassed = record.checks.filter((c) => c.status === 'pass').length;
+              const checksFailed = record.checks.filter((c) => c.status !== 'pass').length;
+              result.push({
+                ...common,
+                summary: 'Child outcome ready',
+                kind: 'child_results_ready',
+                planningAttempt: metadata.planningAttempt,
+                taskId: record.taskId,
+                attempt: record.attempt,
+                assignmentId: record.assignmentId,
+                outcome: record.outcome,
+                evidenceDigest: record.evidenceDigest,
+                ...(record.sourceDigest ? { sourceDigest: record.sourceDigest } : {}),
+                checksPassed,
+                checksFailed,
+                ...(record.outcome === 'failed'
+                  ? { failureCause: workerFailure(record.note).slice(0, 512) }
+                  : {}),
+                ...(record.blocker?.classification
+                  ? { blockerClassification: record.blocker.classification }
+                  : {}),
+                completedAt: record.completedAt,
+              });
+            }
+            continue;
+          }
           if (
             body.kind === 'assignment' ||
             body.kind === 'review_assigned' ||
@@ -9570,6 +9666,41 @@ export class SharedService {
       let actorId: string | undefined;
       let metadata: Coordination.SharedRunRecord | undefined;
       for (const run of runs) {
+        const childNotice = run.coordination?.childResultNotices?.find(
+          (n) => n.messageId === messageId,
+        );
+        if (childNotice && role === 'planner') {
+          if (!session.protocolCapabilities?.includes(CHILD_RESULTS_PROTOCOL_V1))
+            throw new PostboxError('FORBIDDEN', 'child-results-v1 capability required');
+          if (!this.childResultsDeliveryOpen(run))
+            throw new PostboxError('CONFLICT', 'run is not open for child result ack');
+          const body = this.store.getMessage(this.tenantId, messageId)?.body as
+            Record<string, unknown> | undefined;
+          const record = run.coordination?.outcomes.find(
+            (o) =>
+              o.taskId === childNotice.taskId &&
+              o.attempt === childNotice.attempt &&
+              o.assignmentId === childNotice.assignmentId,
+          );
+          assignment = run.coordination?.assignments.find(
+            (a) =>
+              a.kind === 'planning' &&
+              a.sessionId === session.sessionId &&
+              a.generation === session.generation &&
+              a.planningAttempt === run.planningAttempt &&
+              a.state === 'active',
+          );
+          if (
+            !record ||
+            body?.kind !== 'child_results_ready' ||
+            body?.planningAttempt !== run.planningAttempt ||
+            childNotice.planningAttempt !== run.planningAttempt
+          )
+            throw new PostboxError('CONFLICT', 'durable child outcome required before ack');
+          metadata = run;
+          actorId = run.coordination!.coordinatorActorId;
+          break;
+        }
         const notice = this.controlNotices(run.runId).find((n) => n.messageId === messageId);
         if (notice && role === 'planner') {
           const body = this.store.getMessage(this.tenantId, messageId)?.body as
@@ -12460,6 +12591,29 @@ export class SharedService {
           state: 'completed',
         });
       }
+      const activePlanner = context.coordination.assignments.find(
+        (a) =>
+          a.kind === 'planning' &&
+          a.state === 'active' &&
+          a.planningAttempt === context.metadata.planningAttempt &&
+          !this.leaseExpired(a),
+      );
+      const plannerSession = activePlanner
+        ? this.store.getSharedSession(this.tenantId, activePlanner.sessionId)
+        : undefined;
+      if (
+        plannerSession?.protocolCapabilities?.includes(CHILD_RESULTS_PROTOCOL_V1) &&
+        this.childResultsDeliveryOpen(context.metadata)
+      ) {
+        this.ensureChildResultNotice(
+          credential,
+          context.scope,
+          context.metadata,
+          record,
+          'outcome',
+          input.correlationId,
+        );
+      }
       this.store.putSharedRun(context.metadata);
       this.notifyTelemetryInvalidated();
       this.notify(context.scope.scopeId);
@@ -13202,6 +13356,62 @@ export class SharedService {
         },
       ),
     ).messageId;
+  }
+  private childResultsDeliveryOpen(metadata: Coordination.SharedRunRecord): boolean {
+    if (metadata.planningState !== 'planned') return false;
+    if (this.questionBlocks(metadata) || metadata.reconciliation?.blocked) return false;
+    const run = this.store.getCrewRun(this.tenantId, metadata.runId);
+    return Boolean(run && ['executing', 'reviewing'].includes(run.state));
+  }
+  private ensureChildResultNotice(
+    credential: SharedCredential,
+    scope: SharedScopeRecord,
+    metadata: Coordination.SharedRunRecord,
+    outcome: Coordination.SharedOutcomeRecord,
+    operation: SharedOperation,
+    correlationId: string,
+  ): boolean {
+    const coordination = metadata.coordination!;
+    const notices = (coordination.childResultNotices ??= []);
+    if (
+      notices.some(
+        (n) =>
+          n.planningAttempt === metadata.planningAttempt &&
+          n.taskId === outcome.taskId &&
+          n.attempt === outcome.attempt &&
+          n.assignmentId === outcome.assignmentId,
+      )
+    )
+      return false;
+    const sent = this.authorized(credential, scope.scopeId, operation, () =>
+      this.bus.send(
+        { tenantId: this.tenantId, actorId: coordination.coordinatorActorId },
+        {
+          destKind: 'actor',
+          dest: coordination.coordinatorActorId,
+          body: {
+            kind: 'child_results_ready',
+            scopeId: scope.scopeId,
+            runId: metadata.runId,
+            planningAttempt: metadata.planningAttempt,
+            taskId: outcome.taskId,
+            attempt: outcome.attempt,
+            assignmentId: outcome.assignmentId,
+            summary: 'Child outcome ready',
+          },
+          type: 'event',
+          correlationId,
+        },
+      ),
+    );
+    notices.push({
+      messageId: sent.messageId,
+      planningAttempt: metadata.planningAttempt,
+      taskId: outcome.taskId,
+      attempt: outcome.attempt,
+      assignmentId: outcome.assignmentId,
+    });
+    return true;
   }
   private controlNotices(runId: string) {
     return this.store
