@@ -2,13 +2,13 @@ import type { SharedConfiguration } from '../../src/domain/shared';
 import { execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes, sign as ed25519Sign } from 'node:crypto';
 import {
-  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -84,12 +84,25 @@ const PRISM_QA_CHECK = 'synth.prism.qa';
 const PRISM_PROBE_REF = 'probe.prism.v1';
 const PRISM_EXEC_REF = 'exec.prism.v1';
 
-const REAL_SANDBOX_AVAILABLE =
-  process.platform === 'linux' &&
-  existsSync('/usr/bin/bwrap') &&
-  existsSync('/usr/bin/systemd-run') &&
-  existsSync('/usr/bin/systemctl') &&
-  Boolean(process.env.DBUS_SESSION_BUS_ADDRESS && process.env.XDG_RUNTIME_DIR);
+function isExecutableFile(binPath: string): boolean {
+  try {
+    const st = statSync(realpathSync(binPath));
+    return st.isFile() && (st.mode & 0o111) !== 0;
+  } catch {
+    return false;
+  }
+}
+
+function hasRealLinuxSandboxPrereqs(): boolean {
+  if (process.platform !== 'linux') return false;
+  if (!isExecutableFile('/usr/bin/bwrap')) return false;
+  if (!isExecutableFile('/usr/bin/systemd-run')) return false;
+  if (!isExecutableFile('/usr/bin/systemctl')) return false;
+  if (!process.env.DBUS_SESSION_BUS_ADDRESS || !process.env.XDG_RUNTIME_DIR) return false;
+  return true;
+}
+
+const REAL_SANDBOX_AVAILABLE = hasRealLinuxSandboxPrereqs();
 
 let savedRepoPathsEnv: string | undefined;
 const tempDirs: string[] = [];
@@ -1445,915 +1458,925 @@ async function bootstrapScopeAndWork(
 }
 
 describe.each(['memory', 'sqlite'] as const)('C7 combined C1–C6 acceptance (%s)', (kind) => {
-  it('executes full two-host C1–C6 workflow with novel profile, real Linux isolation, MCP/HTTP parity, restart, C6 recovery & repair proof, repeated review/QA blocks, and single PR', async () => {
-    expect(REAL_SANDBOX_AVAILABLE).toBe(true);
-    const h = await openPrismHarness(kind);
-    try {
-      const ctx = await bootstrapScopeAndWork(h, {
-        hostAHasPrism: false,
-        hostBReady: true,
-        hostCReady: true,
-        includePathRule: true,
-      });
-      const mcpA = await h.mcpClient(h.tokens.hostA, 'host-a');
-      let mcpB = await h.mcpClient(h.tokens.hostB, 'host-b');
-      let mcpC = await h.mcpClient(h.tokens.hostC, 'host-c');
+  it.skipIf(!REAL_SANDBOX_AVAILABLE)(
+    'executes full two-host C1–C6 workflow with novel profile, real Linux isolation, MCP/HTTP parity, restart, C6 recovery & repair proof, repeated review/QA blocks, and single PR',
+    async () => {
+      expect(REAL_SANDBOX_AVAILABLE).toBe(true);
+      const h = await openPrismHarness(kind);
+      try {
+        const ctx = await bootstrapScopeAndWork(h, {
+          hostAHasPrism: false,
+          hostBReady: true,
+          hostCReady: true,
+          includePathRule: true,
+        });
+        const mcpA = await h.mcpClient(h.tokens.hostA, 'host-a');
+        let mcpB = await h.mcpClient(h.tokens.hostB, 'host-b');
+        let mcpC = await h.mcpClient(h.tokens.hostC, 'host-c');
 
-      // --- C1a + C2b: Upload source-only bundle (add + modify + delete + rename) via MCP bridge ---
-      const uploadRes = await mcpA.call('postbox_pool_verification_bundle_upload', {
-        scopeId: 'scope',
-        runId: ctx.runId,
-        taskId: ctx.taskId,
-        attempt: 0,
-        sessionId: ctx.hostASession.sessionId,
-        generation: ctx.hostASession.generation,
-        assignmentId: ctx.workAssignment.assignmentId,
-        token: ctx.workAssignment.token,
-        processInstanceId: ctx.workAssignment.processInstanceId,
-        baseSha: h.repo.baseSha,
-        commitSha: h.repo.candidateSha,
-        treeSha: h.repo.candidateTreeSha,
-        sourceDigest: h.repo.candidateSourceDigest,
-        files: h.repo.candidateFiles,
-        deletions: h.repo.candidateDeletions,
-      });
-      expect(uploadRes.isError, JSON.stringify(uploadRes.body)).toBe(false);
-      const transferKey = String(uploadRes.body.transferKey);
-      const bundleDigest = String(uploadRes.body.bundleDigest);
-
-      // --- C3 Phase 1: Defer work on Host A (missing prism-runtime) ---
-      const deferRes = await h.request(
-        '/v1/shared/outcomes',
-        {
-          ...envelope('c3-defer-1'),
+        // --- C1a + C2b: Upload source-only bundle (add + modify + delete + rename) via MCP bridge ---
+        const uploadRes = await mcpA.call('postbox_pool_verification_bundle_upload', {
+          scopeId: 'scope',
           runId: ctx.runId,
-          sessionId: ctx.hostASession.sessionId,
-          generation: ctx.hostASession.generation,
-          processInstanceId: ctx.workAssignment.processInstanceId,
-          assignmentId: ctx.workAssignment.assignmentId,
-          token: ctx.workAssignment.token,
           taskId: ctx.taskId,
           attempt: 0,
-          outcome: 'deferred_verification',
-          evidenceDigest: bundleDigest,
+          sessionId: ctx.hostASession.sessionId,
+          generation: ctx.hostASession.generation,
+          assignmentId: ctx.workAssignment.assignmentId,
+          token: ctx.workAssignment.token,
+          processInstanceId: ctx.workAssignment.processInstanceId,
           baseSha: h.repo.baseSha,
           commitSha: h.repo.candidateSha,
           treeSha: h.repo.candidateTreeSha,
           sourceDigest: h.repo.candidateSourceDigest,
-          transferKey,
-          unavailableCheckIds: [PRISM_WORK_CHECK],
-        },
-        h.tokens.hostA,
-      );
-      expect(deferRes.status, JSON.stringify(deferRes.body)).toBe(200);
+          files: h.repo.candidateFiles,
+          deletions: h.repo.candidateDeletions,
+        });
+        expect(uploadRes.isError, JSON.stringify(uploadRes.body)).toBe(false);
+        const transferKey = String(uploadRes.body.transferKey);
+        const bundleDigest = String(uploadRes.body.bundleDigest);
 
-      const afterDefer = h.store.getSharedRun(TENANT_ID, ctx.runId)!;
-      const origWorkAsgn = afterDefer.coordination!.assignments.find(
-        (a) => a.assignmentId === ctx.workAssignment.assignmentId,
-      )!;
-      expect(origWorkAsgn.state).toBe('waiting_verification');
-      expect(afterDefer.coordination!.waitingCandidates).toHaveLength(1);
-      expect(h.store.getTask(TENANT_ID, ctx.taskId)!.attempt).toBe(0);
-      expect(afterDefer.coordination!.outcomes).toHaveLength(0);
-      expect(afterDefer.coordination!.verificationJobs).toHaveLength(1);
-      const workJobBeforeRestart = afterDefer.coordination!.verificationJobs![0]!;
-      expect(workJobBeforeRestart.stage).toBe('work');
-      expect(workJobBeforeRestart.state).toBe('pending');
-      expect(workJobBeforeRestart.transferKey).toBe(transferKey);
-
-      // --- Genuine SQLite close + reopen durability ---
-      if (kind === 'sqlite') {
-        await h.reopen();
-        mcpB = await h.mcpClient(h.tokens.hostB, 'host-b');
-        mcpC = await h.mcpClient(h.tokens.hostC, 'host-c');
-        const afterReopen = h.store.getSharedRun(TENANT_ID, ctx.runId)!;
-        expect(afterReopen.coordination!.waitingCandidates).toHaveLength(1);
-        expect(afterReopen.coordination!.verificationJobs![0]!.jobId).toBe(
-          workJobBeforeRestart.jobId,
+        // --- C3 Phase 1: Defer work on Host A (missing prism-runtime) ---
+        const deferRes = await h.request(
+          '/v1/shared/outcomes',
+          {
+            ...envelope('c3-defer-1'),
+            runId: ctx.runId,
+            sessionId: ctx.hostASession.sessionId,
+            generation: ctx.hostASession.generation,
+            processInstanceId: ctx.workAssignment.processInstanceId,
+            assignmentId: ctx.workAssignment.assignmentId,
+            token: ctx.workAssignment.token,
+            taskId: ctx.taskId,
+            attempt: 0,
+            outcome: 'deferred_verification',
+            evidenceDigest: bundleDigest,
+            baseSha: h.repo.baseSha,
+            commitSha: h.repo.candidateSha,
+            treeSha: h.repo.candidateTreeSha,
+            sourceDigest: h.repo.candidateSourceDigest,
+            transferKey,
+            unavailableCheckIds: [PRISM_WORK_CHECK],
+          },
+          h.tokens.hostA,
         );
-        expect(afterReopen.coordination!.verificationJobs![0]!.transferKey).toBe(transferKey);
-      }
+        expect(deferRes.status, JSON.stringify(deferRes.body)).toBe(200);
 
-      // --- HTTP and MCP parity for verification_inbox ---
-      const vinboxArgs = {
-        ...envelope('c7-vinbox-c'),
-        scopeId: 'scope',
-        runId: ctx.runId,
-        sessionId: ctx.hostCSession.sessionId,
-        sessionGeneration: ctx.hostCSession.generation,
-      };
-      const vinboxHttp = await h.request(
-        '/v1/shared/verification/inbox',
-        vinboxArgs,
-        h.tokens.hostC,
-      );
-      const vinboxMcp = await mcpC.call('postbox_shared_verification_inbox', vinboxArgs);
-      expect(vinboxHttp.status).toBe(200);
-      expect(vinboxMcp.isError).toBe(false);
-      expect(vinboxMcp.body).toEqual(vinboxHttp.body);
-      const inboxItemsC = vinboxMcp.body.items as Array<Record<string, unknown>>;
-      expect(inboxItemsC).toHaveLength(1);
+        const afterDefer = h.store.getSharedRun(TENANT_ID, ctx.runId)!;
+        const origWorkAsgn = afterDefer.coordination!.assignments.find(
+          (a) => a.assignmentId === ctx.workAssignment.assignmentId,
+        )!;
+        expect(origWorkAsgn.state).toBe('waiting_verification');
+        expect(afterDefer.coordination!.waitingCandidates).toHaveLength(1);
+        expect(h.store.getTask(TENANT_ID, ctx.taskId)!.attempt).toBe(0);
+        expect(afterDefer.coordination!.outcomes).toHaveLength(0);
+        expect(afterDefer.coordination!.verificationJobs).toHaveLength(1);
+        const workJobBeforeRestart = afterDefer.coordination!.verificationJobs![0]!;
+        expect(workJobBeforeRestart.stage).toBe('work');
+        expect(workJobBeforeRestart.state).toBe('pending');
+        expect(workJobBeforeRestart.transferKey).toBe(transferKey);
 
-      // --- C6: Host C claims, reports confirmed infra unavailable -> wait escalation -> operator repair proof -> requeue ---
-      const claimC = await mcpC.call('postbox_shared_verification_claim', {
-        ...envelope('c7-vclaim-c'),
-        runId: ctx.runId,
-        scopeId: 'scope',
-        sessionId: ctx.hostCSession.sessionId,
-        sessionGeneration: ctx.hostCSession.generation,
-        processInstanceId: 'checker-proc-c',
-        jobId: inboxItemsC[0]!.jobId,
-        expectedEligibilityGeneration: inboxItemsC[0]!.eligibilityGeneration,
-      });
-      expect(claimC.isError, JSON.stringify(claimC.body)).toBe(false);
-      const runAfterClaimC = h.store.getSharedRun(TENANT_ID, ctx.runId)!;
-      const jobAfterClaimC = runAfterClaimC.coordination!.verificationJobs![0]!;
-      const genC = jobAfterClaimC.generations[0]!;
+        // --- Genuine SQLite close + reopen durability ---
+        if (kind === 'sqlite') {
+          await h.reopen();
+          mcpB = await h.mcpClient(h.tokens.hostB, 'host-b');
+          mcpC = await h.mcpClient(h.tokens.hostC, 'host-c');
+          const afterReopen = h.store.getSharedRun(TENANT_ID, ctx.runId)!;
+          expect(afterReopen.coordination!.waitingCandidates).toHaveLength(1);
+          expect(afterReopen.coordination!.verificationJobs![0]!.jobId).toBe(
+            workJobBeforeRestart.jobId,
+          );
+          expect(afterReopen.coordination!.verificationJobs![0]!.transferKey).toBe(transferKey);
+        }
 
-      const unavailReport = makeSignedPrismReport({
-        keyPair: h.keys.hostC,
-        job: jobAfterClaimC,
-        generation: genC,
-        sessionId: ctx.hostCSession.sessionId,
-        sessionGeneration: ctx.hostCSession.generation,
-        leaseToken: String(claimC.body.token),
-        claimNonce: String(claimC.body.claimNonce),
-        nowMs: h.clock.now().getTime(),
-        requestId: 'c7-unavail-c',
-        bundleDigest,
-        outcome: 'unavailable',
-        reason: 'runtime_unavailable',
-      });
-      const unavailRes = await mcpC.call('postbox_shared_verification_report', unavailReport);
-      expect(unavailRes.isError, JSON.stringify(unavailRes.body)).toBe(false);
-
-      const afterUnavail = h.store.getSharedRun(TENANT_ID, ctx.runId)!;
-      const waitingJob = afterUnavail.coordination!.verificationJobs![0]!;
-      expect(waitingJob.state).toBe('waiting_unavailable');
-      expect(waitingJob.recovery.replacementsUsed).toBe(0);
-      expect(waitingJob.recovery.failedEnvironments).toHaveLength(1);
-      expect(waitingJob.recovery.failedEnvironments[0]!.environmentId).toBe(genC.environmentId);
-
-      // Make Host B temporarily unready so budget remains with NO eligible alternate -> wait escalation at 1,800,000 ms!
-      const hbBEmpty = await h.request(
-        '/v1/shared/hosts/heartbeat',
-        {
-          ...envelope('hb-b-empty'),
+        // --- HTTP and MCP parity for verification_inbox ---
+        const vinboxArgs = {
+          ...envelope('c7-vinbox-c'),
           scopeId: 'scope',
-          sessionId: ctx.hostBSession.sessionId,
-          generation: ctx.hostBSession.generation,
-          activity: 'busy',
-          readiness: [],
-        },
-        h.tokens.hostB,
-      );
-      expect(hbBEmpty.status, JSON.stringify(hbBEmpty.body)).toBe(200);
-      // Host C heartbeat with churned probeDigest/timestamp does NOT unblock same environmentId!
-      const hbCChurn = await h.request(
-        '/v1/shared/hosts/heartbeat',
-        {
-          ...envelope('hb-c-churn'),
+          runId: ctx.runId,
+          sessionId: ctx.hostCSession.sessionId,
+          sessionGeneration: ctx.hostCSession.generation,
+        };
+        const vinboxHttp = await h.request(
+          '/v1/shared/verification/inbox',
+          vinboxArgs,
+          h.tokens.hostC,
+        );
+        const vinboxMcp = await mcpC.call('postbox_shared_verification_inbox', vinboxArgs);
+        expect(vinboxHttp.status).toBe(200);
+        expect(vinboxMcp.isError).toBe(false);
+        expect(vinboxMcp.body).toEqual(vinboxHttp.body);
+        const inboxItemsC = vinboxMcp.body.items as Array<Record<string, unknown>>;
+        expect(inboxItemsC).toHaveLength(1);
+
+        // --- C6: Host C claims, reports confirmed infra unavailable -> wait escalation -> operator repair proof -> requeue ---
+        const claimC = await mcpC.call('postbox_shared_verification_claim', {
+          ...envelope('c7-vclaim-c'),
+          runId: ctx.runId,
           scopeId: 'scope',
           sessionId: ctx.hostCSession.sessionId,
-          generation: ctx.hostCSession.generation,
-          activity: 'ready',
-          readiness: [makeReadinessOffer(h.manifests.work, h.clock.now().getTime() + 1_000)],
-        },
-        h.tokens.hostC,
-      );
-      expect(hbCChurn.status, JSON.stringify(hbCChurn.body)).toBe(200);
-      h.services.shared!.sweepVerificationRecovery();
-      expect(
-        h.store.getSharedRun(TENANT_ID, ctx.runId)!.coordination!.verificationJobs![0]!.state,
-      ).toBe('waiting_unavailable');
+          sessionGeneration: ctx.hostCSession.generation,
+          processInstanceId: 'checker-proc-c',
+          jobId: inboxItemsC[0]!.jobId,
+          expectedEligibilityGeneration: inboxItemsC[0]!.eligibilityGeneration,
+        });
+        expect(claimC.isError, JSON.stringify(claimC.body)).toBe(false);
+        const runAfterClaimC = h.store.getSharedRun(TENANT_ID, ctx.runId)!;
+        const jobAfterClaimC = runAfterClaimC.coordination!.verificationJobs![0]!;
+        const genC = jobAfterClaimC.generations[0]!;
 
-      // Advance clock by 1,800,000 ms -> single durable wait escalation, zero budget burn.
-      h.clock.advanceMs(VERIFICATION_WAIT_ESCALATION_MS);
-      h.services.shared!.sweepVerificationRecovery();
-      const afterWaitEsc = h.store.getSharedRun(TENANT_ID, ctx.runId)!;
-      const escJob = afterWaitEsc.coordination!.verificationJobs![0]!;
-      expect(escJob.state).toBe('waiting_unavailable');
-      expect(escJob.recovery.replacementsUsed).toBe(0);
-      expect(escJob.recovery.waitEscalatedAt).toBeDefined();
-      expect(escJob.recovery.exhaustedEscalatedAt).toBeUndefined();
+        const unavailReport = makeSignedPrismReport({
+          keyPair: h.keys.hostC,
+          job: jobAfterClaimC,
+          generation: genC,
+          sessionId: ctx.hostCSession.sessionId,
+          sessionGeneration: ctx.hostCSession.generation,
+          leaseToken: String(claimC.body.token),
+          claimNonce: String(claimC.body.claimNonce),
+          nowMs: h.clock.now().getTime(),
+          requestId: 'c7-unavail-c',
+          bundleDigest,
+          outcome: 'unavailable',
+          reason: 'runtime_unavailable',
+        });
+        const unavailRes = await mcpC.call('postbox_shared_verification_report', unavailReport);
+        expect(unavailRes.isError, JSON.stringify(unavailRes.body)).toBe(false);
 
-      // Operator-authenticated monotonic repairEpoch proof on Host C's stable environmentId
-      const repairedAt = h.clock.now().toISOString();
-      expect(() =>
-        h.services.shared!.recordEnvironmentRepairProof(h.tokens.hostC, {
+        const afterUnavail = h.store.getSharedRun(TENANT_ID, ctx.runId)!;
+        const waitingJob = afterUnavail.coordination!.verificationJobs![0]!;
+        expect(waitingJob.state).toBe('waiting_unavailable');
+        expect(waitingJob.recovery.replacementsUsed).toBe(0);
+        expect(waitingJob.recovery.failedEnvironments).toHaveLength(1);
+        expect(waitingJob.recovery.failedEnvironments[0]!.environmentId).toBe(genC.environmentId);
+
+        // Make Host B temporarily unready so budget remains with NO eligible alternate -> wait escalation at 1,800,000 ms!
+        const hbBEmpty = await h.request(
+          '/v1/shared/hosts/heartbeat',
+          {
+            ...envelope('hb-b-empty'),
+            scopeId: 'scope',
+            sessionId: ctx.hostBSession.sessionId,
+            generation: ctx.hostBSession.generation,
+            activity: 'busy',
+            readiness: [],
+          },
+          h.tokens.hostB,
+        );
+        expect(hbBEmpty.status, JSON.stringify(hbBEmpty.body)).toBe(200);
+        // Host C heartbeat with churned probeDigest/timestamp does NOT unblock same environmentId!
+        const hbCChurn = await h.request(
+          '/v1/shared/hosts/heartbeat',
+          {
+            ...envelope('hb-c-churn'),
+            scopeId: 'scope',
+            sessionId: ctx.hostCSession.sessionId,
+            generation: ctx.hostCSession.generation,
+            activity: 'ready',
+            readiness: [makeReadinessOffer(h.manifests.work, h.clock.now().getTime() + 1_000)],
+          },
+          h.tokens.hostC,
+        );
+        expect(hbCChurn.status, JSON.stringify(hbCChurn.body)).toBe(200);
+        h.services.shared!.sweepVerificationRecovery();
+        expect(
+          h.store.getSharedRun(TENANT_ID, ctx.runId)!.coordination!.verificationJobs![0]!.state,
+        ).toBe('waiting_unavailable');
+
+        // Advance clock by 1,800,000 ms -> single durable wait escalation, zero budget burn.
+        h.clock.advanceMs(VERIFICATION_WAIT_ESCALATION_MS);
+        h.services.shared!.sweepVerificationRecovery();
+        const afterWaitEsc = h.store.getSharedRun(TENANT_ID, ctx.runId)!;
+        const escJob = afterWaitEsc.coordination!.verificationJobs![0]!;
+        expect(escJob.state).toBe('waiting_unavailable');
+        expect(escJob.recovery.replacementsUsed).toBe(0);
+        expect(escJob.recovery.waitEscalatedAt).toBeDefined();
+        expect(escJob.recovery.exhaustedEscalatedAt).toBeUndefined();
+
+        // Operator-authenticated monotonic repairEpoch proof on Host C's stable environmentId
+        const repairedAt = h.clock.now().toISOString();
+        expect(() =>
+          h.services.shared!.recordEnvironmentRepairProof(h.tokens.hostC, {
+            scopeId: 'scope',
+            environmentId: genC.environmentId,
+            repairEpoch: 1,
+            repairedAt,
+            reason: 'non-operator attempt',
+            evidenceDigest: sha256('non-op'),
+          }),
+        ).toThrow();
+        const repairProof = h.services.shared!.recordEnvironmentRepairProof(h.tokens.operator, {
           scopeId: 'scope',
           environmentId: genC.environmentId,
           repairEpoch: 1,
           repairedAt,
-          reason: 'non-operator attempt',
-          evidenceDigest: sha256('non-op'),
-        }),
-      ).toThrow();
-      const repairProof = h.services.shared!.recordEnvironmentRepairProof(h.tokens.operator, {
-        scopeId: 'scope',
-        environmentId: genC.environmentId,
-        repairEpoch: 1,
-        repairedAt,
-        reason: 'Synthetic prism runtime repaired',
-        evidenceDigest: sha256('repair-proof-1'),
-      });
-      expect(repairProof.repairEpoch).toBe(1);
-      expect(() =>
-        h.services.shared!.recordEnvironmentRepairProof(h.tokens.operator, {
+          reason: 'Synthetic prism runtime repaired',
+          evidenceDigest: sha256('repair-proof-1'),
+        });
+        expect(repairProof.repairEpoch).toBe(1);
+        expect(() =>
+          h.services.shared!.recordEnvironmentRepairProof(h.tokens.operator, {
+            scopeId: 'scope',
+            environmentId: genC.environmentId,
+            repairEpoch: 1,
+            repairedAt,
+            reason: 'Non-monotonic replay of epoch 1',
+            evidenceDigest: sha256('repair-proof-dup'),
+          }),
+        ).toThrow();
+
+        // Fresh healthy host sessions strictly after repairedAt (prior 60s sessions expired during 30m wait).
+        h.clock.advanceMs(5_000);
+        const reRegA = await h.request(
+          '/v1/shared/hosts/register',
+          {
+            ...envelope('re-reg-host-a'),
+            scopeId: 'scope',
+            hostId: 'host-a',
+            agentId: 'agent-a',
+            bootId: 'prism-boot-a-resumed',
+            runnerType: 'cli',
+            provider: 'fake',
+            roles: ['planner', 'worker', 'reviewer', 'qa'],
+            capabilities: ['typescript', PRISM_CAP],
+            workspaceIds: ['ws-a1', 'ws-a2'],
+            maxConcurrent: 4,
+            protocolCapabilities: [VERIFICATION_JOBS_PROTOCOL_V1],
+            readiness: [],
+          },
+          h.tokens.hostA,
+        );
+        expect(reRegA.status, JSON.stringify(reRegA.body)).toBe(200);
+        ctx.hostASession = reRegA.body as typeof ctx.hostASession;
+        const reRegB = await h.request(
+          '/v1/shared/hosts/register',
+          {
+            ...envelope('re-reg-host-b'),
+            scopeId: 'scope',
+            hostId: 'host-b',
+            agentId: 'agent-b',
+            bootId: 'prism-boot-b-ready',
+            runnerType: 'cli',
+            provider: 'fake',
+            roles: ['worker', 'reviewer', 'qa'],
+            capabilities: ['typescript', PRISM_CAP],
+            workspaceIds: ['ws-b1', 'ws-b2'],
+            maxConcurrent: 4,
+            protocolCapabilities: [VERIFICATION_JOBS_PROTOCOL_V1],
+            readiness: [
+              makeReadinessOffer(h.manifests.work, h.clock.now().getTime()),
+              makeReadinessOffer(h.manifests.review, h.clock.now().getTime()),
+              makeReadinessOffer(h.manifests.qa, h.clock.now().getTime()),
+            ],
+          },
+          h.tokens.hostB,
+        );
+        expect(reRegB.status, JSON.stringify(reRegB.body)).toBe(200);
+        ctx.hostBSession = reRegB.body as typeof ctx.hostBSession;
+        h.services.shared!.sweepVerificationRecovery();
+        const afterRequeue = h.store.getSharedRun(TENANT_ID, ctx.runId)!;
+        const requeuedJob = afterRequeue.coordination!.verificationJobs![0]!;
+        expect(requeuedJob.state).toBe('pending');
+        expect(requeuedJob.recovery.replacementsUsed).toBe(1);
+        expect(requeuedJob.recovery.waitEscalatedAt).toBeUndefined();
+        expect(requeuedJob.recovery.waitingSince).toBeUndefined();
+        expect(requeuedJob.eligibilityGeneration).toBeGreaterThan(
+          jobAfterClaimC.eligibilityGeneration,
+        );
+
+        // --- C2b: Host B claims, reads source-only bundle via MCP bridge, executes in REAL Linux sandbox, reports via MCP ---
+        const claimB = await mcpB.call('postbox_shared_verification_claim', {
+          ...envelope('c7-vclaim-b'),
+          runId: ctx.runId,
           scopeId: 'scope',
-          environmentId: genC.environmentId,
-          repairEpoch: 1,
-          repairedAt,
-          reason: 'Non-monotonic replay of epoch 1',
-          evidenceDigest: sha256('repair-proof-dup'),
-        }),
-      ).toThrow();
+          sessionId: ctx.hostBSession.sessionId,
+          sessionGeneration: ctx.hostBSession.generation,
+          processInstanceId: 'checker-proc-b',
+          jobId: requeuedJob.jobId,
+          expectedEligibilityGeneration: requeuedJob.eligibilityGeneration,
+        });
+        expect(claimB.isError, JSON.stringify(claimB.body)).toBe(false);
+        const runAfterClaimB = h.store.getSharedRun(TENANT_ID, ctx.runId)!;
+        const jobAfterClaimB = runAfterClaimB.coordination!.verificationJobs![0]!;
+        const genB = jobAfterClaimB.generations[jobAfterClaimB.generations.length - 1]!;
 
-      // Fresh healthy host sessions strictly after repairedAt (prior 60s sessions expired during 30m wait).
-      h.clock.advanceMs(5_000);
-      const reRegA = await h.request(
-        '/v1/shared/hosts/register',
-        {
-          ...envelope('re-reg-host-a'),
+        const readBundleMcp = await mcpB.call('postbox_pool_verification_bundle_read', {
           scopeId: 'scope',
-          hostId: 'host-a',
-          agentId: 'agent-a',
-          bootId: 'prism-boot-a-resumed',
-          runnerType: 'cli',
-          provider: 'fake',
-          roles: ['planner', 'worker', 'reviewer', 'qa'],
-          capabilities: ['typescript', PRISM_CAP],
-          workspaceIds: ['ws-a1', 'ws-a2'],
-          maxConcurrent: 4,
-          protocolCapabilities: [VERIFICATION_JOBS_PROTOCOL_V1],
-          readiness: [],
-        },
-        h.tokens.hostA,
-      );
-      expect(reRegA.status, JSON.stringify(reRegA.body)).toBe(200);
-      ctx.hostASession = reRegA.body as typeof ctx.hostASession;
-      const reRegB = await h.request(
-        '/v1/shared/hosts/register',
-        {
-          ...envelope('re-reg-host-b'),
-          scopeId: 'scope',
-          hostId: 'host-b',
-          agentId: 'agent-b',
-          bootId: 'prism-boot-b-ready',
-          runnerType: 'cli',
-          provider: 'fake',
-          roles: ['worker', 'reviewer', 'qa'],
-          capabilities: ['typescript', PRISM_CAP],
-          workspaceIds: ['ws-b1', 'ws-b2'],
-          maxConcurrent: 4,
-          protocolCapabilities: [VERIFICATION_JOBS_PROTOCOL_V1],
-          readiness: [
-            makeReadinessOffer(h.manifests.work, h.clock.now().getTime()),
-            makeReadinessOffer(h.manifests.review, h.clock.now().getTime()),
-            makeReadinessOffer(h.manifests.qa, h.clock.now().getTime()),
-          ],
-        },
-        h.tokens.hostB,
-      );
-      expect(reRegB.status, JSON.stringify(reRegB.body)).toBe(200);
-      ctx.hostBSession = reRegB.body as typeof ctx.hostBSession;
-      h.services.shared!.sweepVerificationRecovery();
-      const afterRequeue = h.store.getSharedRun(TENANT_ID, ctx.runId)!;
-      const requeuedJob = afterRequeue.coordination!.verificationJobs![0]!;
-      expect(requeuedJob.state).toBe('pending');
-      expect(requeuedJob.recovery.replacementsUsed).toBe(1);
-      expect(requeuedJob.recovery.waitEscalatedAt).toBeUndefined();
-      expect(requeuedJob.recovery.waitingSince).toBeUndefined();
-      expect(requeuedJob.eligibilityGeneration).toBeGreaterThan(
-        jobAfterClaimC.eligibilityGeneration,
-      );
-
-      // --- C2b: Host B claims, reads source-only bundle via MCP bridge, executes in REAL Linux sandbox, reports via MCP ---
-      const claimB = await mcpB.call('postbox_shared_verification_claim', {
-        ...envelope('c7-vclaim-b'),
-        runId: ctx.runId,
-        scopeId: 'scope',
-        sessionId: ctx.hostBSession.sessionId,
-        sessionGeneration: ctx.hostBSession.generation,
-        processInstanceId: 'checker-proc-b',
-        jobId: requeuedJob.jobId,
-        expectedEligibilityGeneration: requeuedJob.eligibilityGeneration,
-      });
-      expect(claimB.isError, JSON.stringify(claimB.body)).toBe(false);
-      const runAfterClaimB = h.store.getSharedRun(TENANT_ID, ctx.runId)!;
-      const jobAfterClaimB = runAfterClaimB.coordination!.verificationJobs![0]!;
-      const genB = jobAfterClaimB.generations[jobAfterClaimB.generations.length - 1]!;
-
-      const readBundleMcp = await mcpB.call('postbox_pool_verification_bundle_read', {
-        scopeId: 'scope',
-        runId: ctx.runId,
-        sessionId: ctx.hostBSession.sessionId,
-        sessionGeneration: ctx.hostBSession.generation,
-        processInstanceId: 'checker-proc-b',
-        jobId: jobAfterClaimB.jobId,
-        generation: genB.generation,
-        leaseId: genB.leaseId,
-        token: String(claimB.body.token),
-        transferKey,
-      });
-      expect(readBundleMcp.isError, JSON.stringify(readBundleMcp.body)).toBe(false);
-      const beforeScratchEntries = new Set(readdirSync(h.scratchBase));
-
-      const execOut = await executeApprovedVerificationProfile({
-        manifest: h.manifests.work,
-        registry: h.registry,
-        scratchBaseDir: h.scratchBase,
-        checkoutRoots: [h.repo.workDir],
-        now: () => h.clock.now(),
-        ttlMs: 120_000,
-        attestationSigner: {
-          keyId: h.keys.hostB.keyId,
-          privateKeyPem: h.keys.hostB.privateKeyPem,
-        },
-        job: {
+          runId: ctx.runId,
+          sessionId: ctx.hostBSession.sessionId,
+          sessionGeneration: ctx.hostBSession.generation,
+          processInstanceId: 'checker-proc-b',
           jobId: jobAfterClaimB.jobId,
           generation: genB.generation,
           leaseId: genB.leaseId,
           token: String(claimB.body.token),
-          claimNonce: String(claimB.body.claimNonce),
-          stage: jobAfterClaimB.stage,
-          target: jobAfterClaimB.target,
-          policyDigest: jobAfterClaimB.policyDigest,
-          inputDigest: jobAfterClaimB.inputDigest,
-          requiredChecksDigest: jobAfterClaimB.requiredChecksDigest,
-          profileDigest: jobAfterClaimB.profileDigest,
-          inputsDigest: jobAfterClaimB.inputsDigest,
-          environmentId: genB.environmentId,
           transferKey,
-        },
-        bundle: readBundleMcp.body as never,
-      });
-      expect(execOut.cleanedUp).toBe(true);
-      expect(execOut.envelope.result.outcome).toBe('pass');
-      expect(new Set(readdirSync(h.scratchBase))).toEqual(beforeScratchEntries);
+        });
+        expect(readBundleMcp.isError, JSON.stringify(readBundleMcp.body)).toBe(false);
+        const beforeScratchEntries = new Set(readdirSync(h.scratchBase));
 
-      const passReportArgs = {
-        ...envelope('c7-pass-report-b'),
-        runId: ctx.runId,
-        sessionId: ctx.hostBSession.sessionId,
-        sessionGeneration: ctx.hostBSession.generation,
-        processInstanceId: 'checker-proc-b',
-        ...execOut.envelope,
-      };
-      const passRes = await mcpB.call('postbox_shared_verification_report', passReportArgs);
-      expect(passRes.isError, JSON.stringify(passRes.body)).toBe(false);
+        const execOut = await executeApprovedVerificationProfile({
+          manifest: h.manifests.work,
+          registry: h.registry,
+          scratchBaseDir: h.scratchBase,
+          checkoutRoots: [h.repo.workDir],
+          now: () => h.clock.now(),
+          ttlMs: 120_000,
+          attestationSigner: {
+            keyId: h.keys.hostB.keyId,
+            privateKeyPem: h.keys.hostB.privateKeyPem,
+          },
+          job: {
+            jobId: jobAfterClaimB.jobId,
+            generation: genB.generation,
+            leaseId: genB.leaseId,
+            token: String(claimB.body.token),
+            claimNonce: String(claimB.body.claimNonce),
+            stage: jobAfterClaimB.stage,
+            target: jobAfterClaimB.target,
+            policyDigest: jobAfterClaimB.policyDigest,
+            inputDigest: jobAfterClaimB.inputDigest,
+            requiredChecksDigest: jobAfterClaimB.requiredChecksDigest,
+            profileDigest: jobAfterClaimB.profileDigest,
+            inputsDigest: jobAfterClaimB.inputsDigest,
+            environmentId: genB.environmentId,
+            transferKey,
+          },
+          bundle: readBundleMcp.body as never,
+        });
+        expect(execOut.cleanedUp).toBe(true);
+        expect(execOut.envelope.result.outcome).toBe('pass');
+        expect(new Set(readdirSync(h.scratchBase))).toEqual(beforeScratchEntries);
 
-      // Exact idempotent replay returns identical receipt; conflicting replay is rejected.
-      const replayPass = await mcpB.call('postbox_shared_verification_report', passReportArgs);
-      expect(replayPass.isError).toBe(false);
-      expect(passRes.body.replayed).toBe(false);
-      expect(replayPass.body).toEqual({ ...passRes.body, replayed: true });
-      const conflictReplay = await mcpB.call('postbox_shared_verification_report', {
-        ...passReportArgs,
-        requestId: 'c7-pass-conflict',
-        result: {
-          ...passReportArgs.result,
-          outcome: 'assertion_failure',
-          reason: 'assertion_failed',
-        },
-      });
-      expect(conflictReplay.isError).toBe(true);
-
-      // Passing work check MUST NOT auto-complete work or publish review or PR.
-      expect(h.store.getTask(TENANT_ID, ctx.taskId)!.state).not.toBe('completed');
-      expect(h.pullRequests).toHaveLength(0);
-
-      // --- C3 Phase 2: Original producer resumes same assignment, pushes, records attempt, completes ---
-      const resumeInbox = await h.request(
-        '/v1/shared/inbox',
-        {
-          contractVersion: '1.0',
-          correlationId: 'resume-inbox',
-          scopeId: 'scope',
-          sessionId: ctx.hostASession.sessionId,
-          generation: ctx.hostASession.generation,
-          role: 'worker',
-          limit: 50,
-          waitMs: 0,
-        },
-        h.tokens.hostA,
-      );
-      const resumeInvite = (resumeInbox.body.deliveries as Array<Record<string, unknown>>)[0]!;
-      const resumedClaim = await h.request(
-        '/v1/shared/claims',
-        {
-          ...envelope('c3-resume-claim'),
+        const passReportArgs = {
+          ...envelope('c7-pass-report-b'),
           runId: ctx.runId,
-          sessionId: ctx.hostASession.sessionId,
-          generation: ctx.hostASession.generation,
-          kind: 'work',
-          taskId: ctx.taskId,
-          expectedAttempt: 0,
-          processInstanceId: 'worker-proc-a-resumed',
-          invitationMessageId: resumeInvite.messageId,
-          expectedEligibilityGeneration: resumeInvite.eligibilityGeneration,
-        },
-        h.tokens.hostA,
-      );
-      expect(resumedClaim.status, JSON.stringify(resumedClaim.body)).toBe(200);
-      expect(resumedClaim.body.assignmentId).toBe(ctx.workAssignment.assignmentId);
-      expect(resumedClaim.body.token).not.toBe(ctx.workAssignment.token);
+          sessionId: ctx.hostBSession.sessionId,
+          sessionGeneration: ctx.hostBSession.generation,
+          processInstanceId: 'checker-proc-b',
+          ...execOut.envelope,
+        };
+        const passRes = await mcpB.call('postbox_shared_verification_report', passReportArgs);
+        expect(passRes.isError, JSON.stringify(passRes.body)).toBe(false);
 
-      // Publish artifacts & push original commit & record_attempt under active resumed lease
-      const sourceJson = JSON.stringify({ files: h.repo.candidateFiles });
-      const evidenceJson = JSON.stringify({ check: PRISM_WORK_CHECK, passed: true });
-      const evidenceDigest = sha256(evidenceJson);
-      const pubArt = await h.poolInvites.uploadArtifacts(h.tokens.hostA, {
-        ...envelope('c3-upload-artifacts'),
-        scopeId: 'scope',
-        runId: ctx.runId,
-        taskId: ctx.taskId,
-        attempt: 0,
-        sessionId: ctx.hostASession.sessionId,
-        generation: ctx.hostASession.generation,
-        assignmentId: String(resumedClaim.body.assignmentId),
-        token: String(resumedClaim.body.token),
-        processInstanceId: String(resumedClaim.body.processInstanceId),
-        manifest: sourceJson,
-        evidence: evidenceJson,
-        files: [],
-      });
-      expect(pubArt.sourceUri).toContain('/source-');
-      expect(pubArt.evidenceUri).toContain('/evidence-');
-      git(h.repo.workDir, ['push', 'origin', `${h.repo.candidateSha}:refs/heads/postbox/task-0`]);
-      const recorded = await h.poolInvites.gitState(h.tokens.hostA, {
-        ...envelope('c3-record-attempt'),
-        scopeId: 'scope',
-        runId: ctx.runId,
-        taskId: ctx.taskId,
-        attempt: 0,
-        sessionId: ctx.hostASession.sessionId,
-        generation: ctx.hostASession.generation,
-        assignmentId: String(resumedClaim.body.assignmentId),
-        token: String(resumedClaim.body.token),
-        processInstanceId: String(resumedClaim.body.processInstanceId),
-        action: 'record_attempt',
-        baseSha: h.repo.baseSha,
-        reviewedSha: h.repo.candidateSha,
-        sourceDigest: h.repo.candidateSourceDigest,
-      });
-      expect(recorded.run?.baseSha).toBe(h.repo.baseSha);
-      const completeRes = await h.request(
-        '/v1/shared/outcomes',
-        {
-          ...envelope('c3-complete-1'),
-          runId: ctx.runId,
-          sessionId: ctx.hostASession.sessionId,
-          generation: ctx.hostASession.generation,
-          processInstanceId: resumedClaim.body.processInstanceId,
-          assignmentId: resumedClaim.body.assignmentId,
-          token: resumedClaim.body.token,
-          taskId: ctx.taskId,
-          attempt: 0,
-          outcome: 'completed',
-          sourceDigest: h.repo.candidateSourceDigest,
-          evidenceDigest,
-          checks: [{ name: 'test', status: 'pass', evidenceDigest }],
-          artifacts: [
-            {
-              kind: 'source',
-              uri: `${ARTIFACT_ORIGIN}/source/${h.repo.candidateSourceDigest}`,
-              digest: h.repo.candidateSourceDigest,
-              shareWithTaskIds: [ctx.taskId],
-            },
-            {
-              kind: 'evidence',
-              uri: `${ARTIFACT_ORIGIN}/evidence/${evidenceDigest}`,
-              digest: evidenceDigest,
-              shareWithTaskIds: [ctx.taskId],
-            },
-          ],
-          verificationResults: [passRes.body.acceptedResult],
-        },
-        h.tokens.hostA,
-      );
-      expect(completeRes.status, JSON.stringify(completeRes.body)).toBe(200);
-      expect(h.store.getTask(TENANT_ID, ctx.taskId)!.state).toBe('completed');
+        // Exact idempotent replay returns identical receipt; conflicting replay is rejected.
+        const replayPass = await mcpB.call('postbox_shared_verification_report', passReportArgs);
+        expect(replayPass.isError).toBe(false);
+        expect(passRes.body.replayed).toBe(false);
+        expect(replayPass.body).toEqual({ ...passRes.body, replayed: true });
+        const conflictReplay = await mcpB.call('postbox_shared_verification_report', {
+          ...passReportArgs,
+          requestId: 'c7-pass-conflict',
+          result: {
+            ...passReportArgs.result,
+            outcome: 'assertion_failure',
+            reason: 'assertion_failed',
+          },
+        });
+        expect(conflictReplay.isError).toBe(true);
 
-      // --- C4: Independent review recovery + repeated BLOCKED_VERIFICATION after check passed ---
-      const claimReview = async (reqId: string) => {
-        const revInbox = await h.request(
+        // Passing work check MUST NOT auto-complete work or publish review or PR.
+        expect(h.store.getTask(TENANT_ID, ctx.taskId)!.state).not.toBe('completed');
+        expect(h.pullRequests).toHaveLength(0);
+
+        // --- C3 Phase 2: Original producer resumes same assignment, pushes, records attempt, completes ---
+        const resumeInbox = await h.request(
           '/v1/shared/inbox',
           {
             contractVersion: '1.0',
-            correlationId: `${reqId}-inbox`,
+            correlationId: 'resume-inbox',
             scopeId: 'scope',
-            sessionId: ctx.hostBSession.sessionId,
-            generation: ctx.hostBSession.generation,
-            role: 'reviewer',
+            sessionId: ctx.hostASession.sessionId,
+            generation: ctx.hostASession.generation,
+            role: 'worker',
             limit: 50,
             waitMs: 0,
           },
-          h.tokens.hostB,
+          h.tokens.hostA,
         );
-        const inv = (revInbox.body.deliveries as Array<Record<string, unknown>>)[0]!;
-        const c = await h.request(
+        const resumeInvite = (resumeInbox.body.deliveries as Array<Record<string, unknown>>)[0]!;
+        const resumedClaim = await h.request(
           '/v1/shared/claims',
           {
-            ...envelope(reqId),
+            ...envelope('c3-resume-claim'),
             runId: ctx.runId,
-            sessionId: ctx.hostBSession.sessionId,
-            generation: ctx.hostBSession.generation,
-            kind: 'review',
+            sessionId: ctx.hostASession.sessionId,
+            generation: ctx.hostASession.generation,
+            kind: 'work',
             taskId: ctx.taskId,
             expectedAttempt: 0,
-            expectedSourceDigest: h.repo.candidateSourceDigest,
-            processInstanceId: `${reqId}-proc`,
-            invitationMessageId: inv.messageId,
+            processInstanceId: 'worker-proc-a-resumed',
+            invitationMessageId: resumeInvite.messageId,
+            expectedEligibilityGeneration: resumeInvite.eligibilityGeneration,
           },
-          h.tokens.hostB,
+          h.tokens.hostA,
         );
-        expect(c.status, JSON.stringify(c.body)).toBe(200);
-        return c.body as Record<string, unknown>;
-      };
+        expect(resumedClaim.status, JSON.stringify(resumedClaim.body)).toBe(200);
+        expect(resumedClaim.body.assignmentId).toBe(ctx.workAssignment.assignmentId);
+        expect(resumedClaim.body.token).not.toBe(ctx.workAssignment.token);
 
-      const rev1 = await claimReview('c4-rev-1');
-      // Premature SHIP blocked while review check missing
-      const premShip = await h.request(
-        '/v1/shared/reviews',
-        {
-          ...envelope('c4-prem-ship'),
-          runId: ctx.runId,
-          sessionId: ctx.hostBSession.sessionId,
-          generation: ctx.hostBSession.generation,
-          processInstanceId: rev1.processInstanceId,
-          assignmentId: rev1.assignmentId,
-          token: rev1.token,
-          taskId: ctx.taskId,
-          attempt: 0,
-          sourceDigest: h.repo.candidateSourceDigest,
-          evidenceDigest: sha256('rev-prem'),
-          decision: 'SHIP',
-          feedback: 'Premature ship',
-        },
-        h.tokens.hostB,
-      );
-      expect(premShip.status).toBe(409);
-      expect(premShip.body.code).toBe('DEPENDENCY_BLOCKED');
-
-      const revBlock1 = await h.request(
-        '/v1/shared/reviews',
-        {
-          ...envelope('c4-block-1'),
-          runId: ctx.runId,
-          sessionId: ctx.hostBSession.sessionId,
-          generation: ctx.hostBSession.generation,
-          processInstanceId: rev1.processInstanceId,
-          assignmentId: rev1.assignmentId,
-          token: rev1.token,
-          taskId: ctx.taskId,
-          attempt: 0,
-          sourceDigest: h.repo.candidateSourceDigest,
-          evidenceDigest: sha256('rev-block-1'),
-          decision: 'BLOCKED_VERIFICATION',
-          feedback: 'Need prism review check',
-          unavailableCheckIds: [PRISM_REVIEW_CHECK],
-          findings: [],
-        },
-        h.tokens.hostB,
-      );
-      expect(revBlock1.status, JSON.stringify(revBlock1.body)).toBe(200);
-      expect(h.store.getTask(TENANT_ID, ctx.taskId)!.attempt).toBe(0);
-      expect(
-        h.store
-          .getSharedRun(TENANT_ID, ctx.runId)!
-          .coordination!.quarantines.filter((q) => q.assignmentId === rev1.assignmentId),
-      ).toHaveLength(0);
-
-      // Execute and pass review verification job on Host B
-      const revVinbox = await mcpB.call('postbox_shared_verification_inbox', {
-        ...envelope('c4-vinbox'),
-        scopeId: 'scope',
-        runId: ctx.runId,
-        sessionId: ctx.hostBSession.sessionId,
-        sessionGeneration: ctx.hostBSession.generation,
-      });
-      const revJobItem = (revVinbox.body.items as Array<Record<string, unknown>>)[0]!;
-      const revJobClaim = await mcpB.call('postbox_shared_verification_claim', {
-        ...envelope('c4-vclaim'),
-        runId: ctx.runId,
-        scopeId: 'scope',
-        sessionId: ctx.hostBSession.sessionId,
-        sessionGeneration: ctx.hostBSession.generation,
-        processInstanceId: 'c4-checker',
-        jobId: revJobItem.jobId,
-        expectedEligibilityGeneration: revJobItem.eligibilityGeneration,
-      });
-      const revRun = h.store.getSharedRun(TENANT_ID, ctx.runId)!;
-      const revJob = revRun.coordination!.verificationJobs!.find(
-        (j) => j.jobId === revJobItem.jobId,
-      )!;
-      const revGen = revJob.generations[revJob.generations.length - 1]!;
-      const revTransferKey = revJob.transferKey ?? `transfer-c4-${revJob.jobId}`;
-      revJob.transferKey = revTransferKey;
-      revRun.coordination!.verificationBundles ??= [];
-      let revBundle = revRun.coordination!.verificationBundles.find(
-        (b) => b.transferKey === revTransferKey,
-      );
-      if (!revBundle) {
-        revBundle = {
-          transferKey: revTransferKey,
-          bundleDigest: sha256(`prism-review-bundle-${revTransferKey}`),
+        // Publish artifacts & push original commit & record_attempt under active resumed lease
+        const sourceJson = JSON.stringify({ files: h.repo.candidateFiles });
+        const evidenceJson = JSON.stringify({ check: PRISM_WORK_CHECK, passed: true });
+        const evidenceDigest = sha256(evidenceJson);
+        const pubArt = await h.poolInvites.uploadArtifacts(h.tokens.hostA, {
+          ...envelope('c3-upload-artifacts'),
           scopeId: 'scope',
           runId: ctx.runId,
-          stage: 'review',
-          target: revJob.target,
-          createdAt: h.clock.now().toISOString(),
-        };
-        revRun.coordination!.verificationBundles.push(revBundle);
-        h.store.putSharedRun(revRun);
-      }
-      const revPassRes = await mcpB.call(
-        'postbox_shared_verification_report',
-        makeSignedPrismReport({
-          keyPair: h.keys.hostB,
-          job: revJob,
-          generation: revGen,
-          sessionId: ctx.hostBSession.sessionId,
-          sessionGeneration: ctx.hostBSession.generation,
-          leaseToken: String(revJobClaim.body.token),
-          claimNonce: String(revJobClaim.body.claimNonce),
-          nowMs: h.clock.now().getTime(),
-          requestId: 'c4-pass',
-          bundleDigest: revBundle.bundleDigest,
-          outcome: 'pass',
-        }),
-      );
-      expect(revPassRes.isError, JSON.stringify(revPassRes.body)).toBe(false);
-
-      // Repeated BLOCKED_VERIFICATION AFTER check already passed -> handled cleanly without cap burn!
-      const rev2 = await claimReview('c4-rev-2');
-      const revBlockAfterPass = await h.request(
-        '/v1/shared/reviews',
-        {
-          ...envelope('c4-block-after-pass'),
-          runId: ctx.runId,
-          sessionId: ctx.hostBSession.sessionId,
-          generation: ctx.hostBSession.generation,
-          processInstanceId: rev2.processInstanceId,
-          assignmentId: rev2.assignmentId,
-          token: rev2.token,
           taskId: ctx.taskId,
           attempt: 0,
-          sourceDigest: h.repo.candidateSourceDigest,
-          evidenceDigest: sha256('rev-block-2'),
-          decision: 'BLOCKED_VERIFICATION',
-          feedback: 'Repeated review block after pass',
-          unavailableCheckIds: [PRISM_REVIEW_CHECK],
-          findings: [],
-        },
-        h.tokens.hostB,
-      );
-      expect(revBlockAfterPass.status, JSON.stringify(revBlockAfterPass.body)).toBe(200);
-      expect(h.store.getTask(TENANT_ID, ctx.taskId)!.attempt).toBe(0);
-
-      // Fresh independent review emits genuine SHIP
-      const rev3 = await claimReview('c4-rev-3');
-      const shipRes = await h.request(
-        '/v1/shared/reviews',
-        {
-          ...envelope('c4-ship'),
+          sessionId: ctx.hostASession.sessionId,
+          generation: ctx.hostASession.generation,
+          assignmentId: String(resumedClaim.body.assignmentId),
+          token: String(resumedClaim.body.token),
+          processInstanceId: String(resumedClaim.body.processInstanceId),
+          manifest: sourceJson,
+          evidence: evidenceJson,
+          files: [],
+        });
+        expect(pubArt.sourceUri).toContain('/source-');
+        expect(pubArt.evidenceUri).toContain('/evidence-');
+        git(h.repo.workDir, ['push', 'origin', `${h.repo.candidateSha}:refs/heads/postbox/task-0`]);
+        const recorded = await h.poolInvites.gitState(h.tokens.hostA, {
+          ...envelope('c3-record-attempt'),
+          scopeId: 'scope',
           runId: ctx.runId,
-          sessionId: ctx.hostBSession.sessionId,
-          generation: ctx.hostBSession.generation,
-          processInstanceId: rev3.processInstanceId,
-          assignmentId: rev3.assignmentId,
-          token: rev3.token,
           taskId: ctx.taskId,
           attempt: 0,
+          sessionId: ctx.hostASession.sessionId,
+          generation: ctx.hostASession.generation,
+          assignmentId: String(resumedClaim.body.assignmentId),
+          token: String(resumedClaim.body.token),
+          processInstanceId: String(resumedClaim.body.processInstanceId),
+          action: 'record_attempt',
+          baseSha: h.repo.baseSha,
+          reviewedSha: h.repo.candidateSha,
           sourceDigest: h.repo.candidateSourceDigest,
-          evidenceDigest: sha256('rev-ship'),
-          decision: 'SHIP',
-          feedback: 'Independent SHIP after verified prism checks',
-        },
-        h.tokens.hostB,
-      );
-      expect(shipRes.status, JSON.stringify(shipRes.body)).toBe(200);
-
-      // --- C5: Integrated QA recovery + repeated QA_BLOCKED_VERIFICATION after pass -> single PR ---
-      h.store.upsertTaskAttemptGit({
-        tenantId: TENANT_ID,
-        crewRunId: ctx.runId,
-        taskId: ctx.taskId,
-        attempt: 0,
-        baseSha: h.repo.baseSha,
-        reviewedSha: h.repo.candidateSha,
-        integratedSha: h.repo.candidateSha,
-        rescueRef: null,
-        updatedAt: h.clock.now().toISOString(),
-      });
-      h.store.upsertRunGitState({
-        tenantId: TENANT_ID,
-        crewRunId: ctx.runId,
-        baseBranch: 'main',
-        baseSha: h.repo.baseSha,
-        integrationBranch: `postbox/run-${ctx.runId}`,
-        integrationSha: h.repo.candidateSha,
-        updatedAt: h.clock.now().toISOString(),
-      });
-      const runForDelivery = h.store.getSharedRun(TENANT_ID, ctx.runId)!;
-      const recRes = await h.request(
-        '/v1/shared/reconcile',
-        {
-          ...envelope('reconcile-to-qa'),
-          runId: runForDelivery.runId,
-        },
-        h.tokens.operator,
-      );
-      expect(recRes.status, JSON.stringify(recRes.body)).toBe(200);
-      const claimQa = async (reqId: string) => {
-        const qaInbox = await h.request(
-          '/v1/shared/inbox',
+        });
+        expect(recorded.run?.baseSha).toBe(h.repo.baseSha);
+        const completeRes = await h.request(
+          '/v1/shared/outcomes',
           {
-            contractVersion: '1.0',
-            correlationId: `${reqId}-inbox`,
-            scopeId: 'scope',
-            sessionId: ctx.hostBSession.sessionId,
-            generation: ctx.hostBSession.generation,
-            role: 'qa',
-            limit: 50,
-            waitMs: 0,
+            ...envelope('c3-complete-1'),
+            runId: ctx.runId,
+            sessionId: ctx.hostASession.sessionId,
+            generation: ctx.hostASession.generation,
+            processInstanceId: resumedClaim.body.processInstanceId,
+            assignmentId: resumedClaim.body.assignmentId,
+            token: resumedClaim.body.token,
+            taskId: ctx.taskId,
+            attempt: 0,
+            outcome: 'completed',
+            sourceDigest: h.repo.candidateSourceDigest,
+            evidenceDigest,
+            checks: [{ name: 'test', status: 'pass', evidenceDigest }],
+            artifacts: [
+              {
+                kind: 'source',
+                uri: `${ARTIFACT_ORIGIN}/source/${h.repo.candidateSourceDigest}`,
+                digest: h.repo.candidateSourceDigest,
+                shareWithTaskIds: [ctx.taskId],
+              },
+              {
+                kind: 'evidence',
+                uri: `${ARTIFACT_ORIGIN}/evidence/${evidenceDigest}`,
+                digest: evidenceDigest,
+                shareWithTaskIds: [ctx.taskId],
+              },
+            ],
+            verificationResults: [passRes.body.acceptedResult],
           },
-          h.tokens.hostB,
+          h.tokens.hostA,
         );
-        const inv = (qaInbox.body.deliveries as Array<Record<string, unknown>>)[0]!;
-        const c = await h.request(
-          '/v1/shared/claims',
+        expect(completeRes.status, JSON.stringify(completeRes.body)).toBe(200);
+        expect(h.store.getTask(TENANT_ID, ctx.taskId)!.state).toBe('completed');
+
+        // --- C4: Independent review recovery + repeated BLOCKED_VERIFICATION after check passed ---
+        const claimReview = async (reqId: string) => {
+          const revInbox = await h.request(
+            '/v1/shared/inbox',
+            {
+              contractVersion: '1.0',
+              correlationId: `${reqId}-inbox`,
+              scopeId: 'scope',
+              sessionId: ctx.hostBSession.sessionId,
+              generation: ctx.hostBSession.generation,
+              role: 'reviewer',
+              limit: 50,
+              waitMs: 0,
+            },
+            h.tokens.hostB,
+          );
+          const inv = (revInbox.body.deliveries as Array<Record<string, unknown>>)[0]!;
+          const c = await h.request(
+            '/v1/shared/claims',
+            {
+              ...envelope(reqId),
+              runId: ctx.runId,
+              sessionId: ctx.hostBSession.sessionId,
+              generation: ctx.hostBSession.generation,
+              kind: 'review',
+              taskId: ctx.taskId,
+              expectedAttempt: 0,
+              expectedSourceDigest: h.repo.candidateSourceDigest,
+              processInstanceId: `${reqId}-proc`,
+              invitationMessageId: inv.messageId,
+            },
+            h.tokens.hostB,
+          );
+          expect(c.status, JSON.stringify(c.body)).toBe(200);
+          return c.body as Record<string, unknown>;
+        };
+
+        const rev1 = await claimReview('c4-rev-1');
+        // Premature SHIP blocked while review check missing
+        const premShip = await h.request(
+          '/v1/shared/reviews',
           {
-            ...envelope(reqId),
+            ...envelope('c4-prem-ship'),
             runId: ctx.runId,
             sessionId: ctx.hostBSession.sessionId,
             generation: ctx.hostBSession.generation,
-            kind: 'qa',
-            expectedAttempt: 0,
-            expectedIntegrationSha: h.repo.candidateSha,
-            processInstanceId: `${reqId}-proc`,
-            invitationMessageId: inv.messageId,
+            processInstanceId: rev1.processInstanceId,
+            assignmentId: rev1.assignmentId,
+            token: rev1.token,
+            taskId: ctx.taskId,
+            attempt: 0,
+            sourceDigest: h.repo.candidateSourceDigest,
+            evidenceDigest: sha256('rev-prem'),
+            decision: 'SHIP',
+            feedback: 'Premature ship',
           },
           h.tokens.hostB,
         );
-        expect(c.status, JSON.stringify(c.body)).toBe(200);
-        return c.body as Record<string, unknown>;
-      };
+        expect(premShip.status).toBe(409);
+        expect(premShip.body.code).toBe('DEPENDENCY_BLOCKED');
 
-      const qa1 = await claimQa('c5-qa-1');
-      const qaBlock1 = await h.request(
-        '/v1/shared/qa/verdicts',
-        {
-          ...envelope('c5-block-1'),
-          runId: ctx.runId,
-          sessionId: ctx.hostBSession.sessionId,
-          generation: ctx.hostBSession.generation,
-          processInstanceId: qa1.processInstanceId,
-          assignmentId: qa1.assignmentId,
-          token: qa1.token,
-          attempt: 0,
-          reviewedIntegrationSha: h.repo.candidateSha,
-          headSha: h.repo.candidateSha,
-          observedTreeSha: h.repo.candidateTreeSha,
-          worktreeDirty: false,
-          verdict: 'QA_BLOCKED_VERIFICATION',
-          criteriaChecks: [],
-          commandEvidence: [],
-          findings: [],
-          unavailableCheckIds: [PRISM_QA_CHECK],
-        },
-        h.tokens.hostB,
-      );
-      expect(qaBlock1.status, JSON.stringify(qaBlock1.body)).toBe(200);
-      expect(h.store.getSharedRun(TENANT_ID, ctx.runId)!.qaAttempt).toBe(0);
-      expect(h.pullRequests).toHaveLength(0);
+        const revBlock1 = await h.request(
+          '/v1/shared/reviews',
+          {
+            ...envelope('c4-block-1'),
+            runId: ctx.runId,
+            sessionId: ctx.hostBSession.sessionId,
+            generation: ctx.hostBSession.generation,
+            processInstanceId: rev1.processInstanceId,
+            assignmentId: rev1.assignmentId,
+            token: rev1.token,
+            taskId: ctx.taskId,
+            attempt: 0,
+            sourceDigest: h.repo.candidateSourceDigest,
+            evidenceDigest: sha256('rev-block-1'),
+            decision: 'BLOCKED_VERIFICATION',
+            feedback: 'Need prism review check',
+            unavailableCheckIds: [PRISM_REVIEW_CHECK],
+            findings: [],
+          },
+          h.tokens.hostB,
+        );
+        expect(revBlock1.status, JSON.stringify(revBlock1.body)).toBe(200);
+        expect(h.store.getTask(TENANT_ID, ctx.taskId)!.attempt).toBe(0);
+        expect(
+          h.store
+            .getSharedRun(TENANT_ID, ctx.runId)!
+            .coordination!.quarantines.filter((q) => q.assignmentId === rev1.assignmentId),
+        ).toHaveLength(0);
 
-      const qaVinbox = await mcpB.call('postbox_shared_verification_inbox', {
-        ...envelope('c5-vinbox'),
-        scopeId: 'scope',
-        runId: ctx.runId,
-        sessionId: ctx.hostBSession.sessionId,
-        sessionGeneration: ctx.hostBSession.generation,
-      });
-      const qaJobItem = (qaVinbox.body.items as Array<Record<string, unknown>>)[0]!;
-      const qaJobClaim = await mcpB.call('postbox_shared_verification_claim', {
-        ...envelope('c5-vclaim'),
-        runId: ctx.runId,
-        scopeId: 'scope',
-        sessionId: ctx.hostBSession.sessionId,
-        sessionGeneration: ctx.hostBSession.generation,
-        processInstanceId: 'c5-checker',
-        jobId: qaJobItem.jobId,
-        expectedEligibilityGeneration: qaJobItem.eligibilityGeneration,
-      });
-      const qaRun = h.store.getSharedRun(TENANT_ID, ctx.runId)!;
-      const qaJob = qaRun.coordination!.verificationJobs!.find((j) => j.jobId === qaJobItem.jobId)!;
-      const qaGen = qaJob.generations[qaJob.generations.length - 1]!;
-      const qaTransferKey = qaJob.transferKey ?? `transfer-c5-${qaJob.jobId}`;
-      qaJob.transferKey = qaTransferKey;
-      qaRun.coordination!.verificationBundles ??= [];
-      let qaBundle = qaRun.coordination!.verificationBundles.find(
-        (b) => b.transferKey === qaTransferKey,
-      );
-      if (!qaBundle) {
-        qaBundle = {
-          transferKey: qaTransferKey,
-          bundleDigest: sha256(`prism-qa-bundle-${qaTransferKey}`),
+        // Execute and pass review verification job on Host B
+        const revVinbox = await mcpB.call('postbox_shared_verification_inbox', {
+          ...envelope('c4-vinbox'),
           scopeId: 'scope',
           runId: ctx.runId,
-          stage: 'qa',
-          target: qaJob.target,
-          createdAt: h.clock.now().toISOString(),
-        };
-        qaRun.coordination!.verificationBundles.push(qaBundle);
-        h.store.putSharedRun(qaRun);
-      }
-      const qaPassCheck = await mcpB.call(
-        'postbox_shared_verification_report',
-        makeSignedPrismReport({
-          keyPair: h.keys.hostB,
-          job: qaJob,
-          generation: qaGen,
           sessionId: ctx.hostBSession.sessionId,
           sessionGeneration: ctx.hostBSession.generation,
-          leaseToken: String(qaJobClaim.body.token),
-          claimNonce: String(qaJobClaim.body.claimNonce),
-          nowMs: h.clock.now().getTime(),
-          requestId: 'c5-check-pass',
-          bundleDigest: qaBundle.bundleDigest,
-          outcome: 'pass',
-        }),
-      );
-      expect(qaPassCheck.isError, JSON.stringify(qaPassCheck.body)).toBe(false);
-      expect(h.pullRequests).toHaveLength(0);
+        });
+        const revJobItem = (revVinbox.body.items as Array<Record<string, unknown>>)[0]!;
+        const revJobClaim = await mcpB.call('postbox_shared_verification_claim', {
+          ...envelope('c4-vclaim'),
+          runId: ctx.runId,
+          scopeId: 'scope',
+          sessionId: ctx.hostBSession.sessionId,
+          sessionGeneration: ctx.hostBSession.generation,
+          processInstanceId: 'c4-checker',
+          jobId: revJobItem.jobId,
+          expectedEligibilityGeneration: revJobItem.eligibilityGeneration,
+        });
+        const revRun = h.store.getSharedRun(TENANT_ID, ctx.runId)!;
+        const revJob = revRun.coordination!.verificationJobs!.find(
+          (j) => j.jobId === revJobItem.jobId,
+        )!;
+        const revGen = revJob.generations[revJob.generations.length - 1]!;
+        const revTransferKey = revJob.transferKey ?? `transfer-c4-${revJob.jobId}`;
+        revJob.transferKey = revTransferKey;
+        revRun.coordination!.verificationBundles ??= [];
+        let revBundle = revRun.coordination!.verificationBundles.find(
+          (b) => b.transferKey === revTransferKey,
+        );
+        if (!revBundle) {
+          revBundle = {
+            transferKey: revTransferKey,
+            bundleDigest: sha256(`prism-review-bundle-${revTransferKey}`),
+            scopeId: 'scope',
+            runId: ctx.runId,
+            stage: 'review',
+            target: revJob.target,
+            createdAt: h.clock.now().toISOString(),
+          };
+          revRun.coordination!.verificationBundles.push(revBundle);
+          h.store.putSharedRun(revRun);
+        }
+        const revPassRes = await mcpB.call(
+          'postbox_shared_verification_report',
+          makeSignedPrismReport({
+            keyPair: h.keys.hostB,
+            job: revJob,
+            generation: revGen,
+            sessionId: ctx.hostBSession.sessionId,
+            sessionGeneration: ctx.hostBSession.generation,
+            leaseToken: String(revJobClaim.body.token),
+            claimNonce: String(revJobClaim.body.claimNonce),
+            nowMs: h.clock.now().getTime(),
+            requestId: 'c4-pass',
+            bundleDigest: revBundle.bundleDigest,
+            outcome: 'pass',
+          }),
+        );
+        expect(revPassRes.isError, JSON.stringify(revPassRes.body)).toBe(false);
 
-      // Repeated QA_BLOCKED_VERIFICATION AFTER check passed -> handled cleanly without rework/PR
-      const qa2 = await claimQa('c5-qa-2');
-      const qaBlockAfterPass = await h.request(
-        '/v1/shared/qa/verdicts',
-        {
-          ...envelope('c5-block-after-pass'),
+        // Repeated BLOCKED_VERIFICATION AFTER check already passed -> handled cleanly without cap burn!
+        const rev2 = await claimReview('c4-rev-2');
+        const revBlockAfterPass = await h.request(
+          '/v1/shared/reviews',
+          {
+            ...envelope('c4-block-after-pass'),
+            runId: ctx.runId,
+            sessionId: ctx.hostBSession.sessionId,
+            generation: ctx.hostBSession.generation,
+            processInstanceId: rev2.processInstanceId,
+            assignmentId: rev2.assignmentId,
+            token: rev2.token,
+            taskId: ctx.taskId,
+            attempt: 0,
+            sourceDigest: h.repo.candidateSourceDigest,
+            evidenceDigest: sha256('rev-block-2'),
+            decision: 'BLOCKED_VERIFICATION',
+            feedback: 'Repeated review block after pass',
+            unavailableCheckIds: [PRISM_REVIEW_CHECK],
+            findings: [],
+          },
+          h.tokens.hostB,
+        );
+        expect(revBlockAfterPass.status, JSON.stringify(revBlockAfterPass.body)).toBe(200);
+        expect(h.store.getTask(TENANT_ID, ctx.taskId)!.attempt).toBe(0);
+
+        // Fresh independent review emits genuine SHIP
+        const rev3 = await claimReview('c4-rev-3');
+        const shipRes = await h.request(
+          '/v1/shared/reviews',
+          {
+            ...envelope('c4-ship'),
+            runId: ctx.runId,
+            sessionId: ctx.hostBSession.sessionId,
+            generation: ctx.hostBSession.generation,
+            processInstanceId: rev3.processInstanceId,
+            assignmentId: rev3.assignmentId,
+            token: rev3.token,
+            taskId: ctx.taskId,
+            attempt: 0,
+            sourceDigest: h.repo.candidateSourceDigest,
+            evidenceDigest: sha256('rev-ship'),
+            decision: 'SHIP',
+            feedback: 'Independent SHIP after verified prism checks',
+          },
+          h.tokens.hostB,
+        );
+        expect(shipRes.status, JSON.stringify(shipRes.body)).toBe(200);
+
+        // --- C5: Integrated QA recovery + repeated QA_BLOCKED_VERIFICATION after pass -> single PR ---
+        h.store.upsertTaskAttemptGit({
+          tenantId: TENANT_ID,
+          crewRunId: ctx.runId,
+          taskId: ctx.taskId,
+          attempt: 0,
+          baseSha: h.repo.baseSha,
+          reviewedSha: h.repo.candidateSha,
+          integratedSha: h.repo.candidateSha,
+          rescueRef: null,
+          updatedAt: h.clock.now().toISOString(),
+        });
+        h.store.upsertRunGitState({
+          tenantId: TENANT_ID,
+          crewRunId: ctx.runId,
+          baseBranch: 'main',
+          baseSha: h.repo.baseSha,
+          integrationBranch: `postbox/run-${ctx.runId}`,
+          integrationSha: h.repo.candidateSha,
+          updatedAt: h.clock.now().toISOString(),
+        });
+        const runForDelivery = h.store.getSharedRun(TENANT_ID, ctx.runId)!;
+        const recRes = await h.request(
+          '/v1/shared/reconcile',
+          {
+            ...envelope('reconcile-to-qa'),
+            runId: runForDelivery.runId,
+          },
+          h.tokens.operator,
+        );
+        expect(recRes.status, JSON.stringify(recRes.body)).toBe(200);
+        const claimQa = async (reqId: string) => {
+          const qaInbox = await h.request(
+            '/v1/shared/inbox',
+            {
+              contractVersion: '1.0',
+              correlationId: `${reqId}-inbox`,
+              scopeId: 'scope',
+              sessionId: ctx.hostBSession.sessionId,
+              generation: ctx.hostBSession.generation,
+              role: 'qa',
+              limit: 50,
+              waitMs: 0,
+            },
+            h.tokens.hostB,
+          );
+          const inv = (qaInbox.body.deliveries as Array<Record<string, unknown>>)[0]!;
+          const c = await h.request(
+            '/v1/shared/claims',
+            {
+              ...envelope(reqId),
+              runId: ctx.runId,
+              sessionId: ctx.hostBSession.sessionId,
+              generation: ctx.hostBSession.generation,
+              kind: 'qa',
+              expectedAttempt: 0,
+              expectedIntegrationSha: h.repo.candidateSha,
+              processInstanceId: `${reqId}-proc`,
+              invitationMessageId: inv.messageId,
+            },
+            h.tokens.hostB,
+          );
+          expect(c.status, JSON.stringify(c.body)).toBe(200);
+          return c.body as Record<string, unknown>;
+        };
+
+        const qa1 = await claimQa('c5-qa-1');
+        const qaBlock1 = await h.request(
+          '/v1/shared/qa/verdicts',
+          {
+            ...envelope('c5-block-1'),
+            runId: ctx.runId,
+            sessionId: ctx.hostBSession.sessionId,
+            generation: ctx.hostBSession.generation,
+            processInstanceId: qa1.processInstanceId,
+            assignmentId: qa1.assignmentId,
+            token: qa1.token,
+            attempt: 0,
+            reviewedIntegrationSha: h.repo.candidateSha,
+            headSha: h.repo.candidateSha,
+            observedTreeSha: h.repo.candidateTreeSha,
+            worktreeDirty: false,
+            verdict: 'QA_BLOCKED_VERIFICATION',
+            criteriaChecks: [],
+            commandEvidence: [],
+            findings: [],
+            unavailableCheckIds: [PRISM_QA_CHECK],
+          },
+          h.tokens.hostB,
+        );
+        expect(qaBlock1.status, JSON.stringify(qaBlock1.body)).toBe(200);
+        expect(h.store.getSharedRun(TENANT_ID, ctx.runId)!.qaAttempt).toBe(0);
+        expect(h.pullRequests).toHaveLength(0);
+
+        const qaVinbox = await mcpB.call('postbox_shared_verification_inbox', {
+          ...envelope('c5-vinbox'),
+          scopeId: 'scope',
+          runId: ctx.runId,
+          sessionId: ctx.hostBSession.sessionId,
+          sessionGeneration: ctx.hostBSession.generation,
+        });
+        const qaJobItem = (qaVinbox.body.items as Array<Record<string, unknown>>)[0]!;
+        const qaJobClaim = await mcpB.call('postbox_shared_verification_claim', {
+          ...envelope('c5-vclaim'),
+          runId: ctx.runId,
+          scopeId: 'scope',
+          sessionId: ctx.hostBSession.sessionId,
+          sessionGeneration: ctx.hostBSession.generation,
+          processInstanceId: 'c5-checker',
+          jobId: qaJobItem.jobId,
+          expectedEligibilityGeneration: qaJobItem.eligibilityGeneration,
+        });
+        const qaRun = h.store.getSharedRun(TENANT_ID, ctx.runId)!;
+        const qaJob = qaRun.coordination!.verificationJobs!.find(
+          (j) => j.jobId === qaJobItem.jobId,
+        )!;
+        const qaGen = qaJob.generations[qaJob.generations.length - 1]!;
+        const qaTransferKey = qaJob.transferKey ?? `transfer-c5-${qaJob.jobId}`;
+        qaJob.transferKey = qaTransferKey;
+        qaRun.coordination!.verificationBundles ??= [];
+        let qaBundle = qaRun.coordination!.verificationBundles.find(
+          (b) => b.transferKey === qaTransferKey,
+        );
+        if (!qaBundle) {
+          qaBundle = {
+            transferKey: qaTransferKey,
+            bundleDigest: sha256(`prism-qa-bundle-${qaTransferKey}`),
+            scopeId: 'scope',
+            runId: ctx.runId,
+            stage: 'qa',
+            target: qaJob.target,
+            createdAt: h.clock.now().toISOString(),
+          };
+          qaRun.coordination!.verificationBundles.push(qaBundle);
+          h.store.putSharedRun(qaRun);
+        }
+        const qaPassCheck = await mcpB.call(
+          'postbox_shared_verification_report',
+          makeSignedPrismReport({
+            keyPair: h.keys.hostB,
+            job: qaJob,
+            generation: qaGen,
+            sessionId: ctx.hostBSession.sessionId,
+            sessionGeneration: ctx.hostBSession.generation,
+            leaseToken: String(qaJobClaim.body.token),
+            claimNonce: String(qaJobClaim.body.claimNonce),
+            nowMs: h.clock.now().getTime(),
+            requestId: 'c5-check-pass',
+            bundleDigest: qaBundle.bundleDigest,
+            outcome: 'pass',
+          }),
+        );
+        expect(qaPassCheck.isError, JSON.stringify(qaPassCheck.body)).toBe(false);
+        expect(h.pullRequests).toHaveLength(0);
+
+        // Repeated QA_BLOCKED_VERIFICATION AFTER check passed -> handled cleanly without rework/PR
+        const qa2 = await claimQa('c5-qa-2');
+        const qaBlockAfterPass = await h.request(
+          '/v1/shared/qa/verdicts',
+          {
+            ...envelope('c5-block-after-pass'),
+            runId: ctx.runId,
+            sessionId: ctx.hostBSession.sessionId,
+            generation: ctx.hostBSession.generation,
+            processInstanceId: qa2.processInstanceId,
+            assignmentId: qa2.assignmentId,
+            token: qa2.token,
+            attempt: 0,
+            reviewedIntegrationSha: h.repo.candidateSha,
+            headSha: h.repo.candidateSha,
+            observedTreeSha: h.repo.candidateTreeSha,
+            worktreeDirty: false,
+            verdict: 'QA_BLOCKED_VERIFICATION',
+            criteriaChecks: [],
+            commandEvidence: [],
+            findings: [],
+            unavailableCheckIds: [PRISM_QA_CHECK],
+          },
+          h.tokens.hostB,
+        );
+        expect(qaBlockAfterPass.status, JSON.stringify(qaBlockAfterPass.body)).toBe(200);
+        expect(h.store.getSharedRun(TENANT_ID, ctx.runId)!.qaAttempt).toBe(0);
+        expect(h.pullRequests).toHaveLength(0);
+
+        // Fresh independent QA emits QA_PASS -> exactly ONE PR; replay stays ONE PR
+        const qa3 = await claimQa('c5-qa-3');
+        const qaPassPayload = {
+          ...envelope('c5-qa-pass'),
           runId: ctx.runId,
           sessionId: ctx.hostBSession.sessionId,
           generation: ctx.hostBSession.generation,
-          processInstanceId: qa2.processInstanceId,
-          assignmentId: qa2.assignmentId,
-          token: qa2.token,
+          processInstanceId: qa3.processInstanceId,
+          assignmentId: qa3.assignmentId,
+          token: qa3.token,
           attempt: 0,
           reviewedIntegrationSha: h.repo.candidateSha,
           headSha: h.repo.candidateSha,
           observedTreeSha: h.repo.candidateTreeSha,
           worktreeDirty: false,
-          verdict: 'QA_BLOCKED_VERIFICATION',
-          criteriaChecks: [],
-          commandEvidence: [],
+          verdict: 'QA_PASS',
+          criteriaChecks: [
+            { criterion: 'Prism checks verified', passed: true, evidence: 'real linux sandbox' },
+          ],
+          commandEvidence: [{ command: PRISM_QA_CHECK, exitCode: 0, evidence: 'ok' }],
           findings: [],
-          unavailableCheckIds: [PRISM_QA_CHECK],
-        },
-        h.tokens.hostB,
-      );
-      expect(qaBlockAfterPass.status, JSON.stringify(qaBlockAfterPass.body)).toBe(200);
-      expect(h.store.getSharedRun(TENANT_ID, ctx.runId)!.qaAttempt).toBe(0);
-      expect(h.pullRequests).toHaveLength(0);
+        };
+        const qaPassRes = await h.request('/v1/shared/qa/verdicts', qaPassPayload, h.tokens.hostB);
+        expect(qaPassRes.status, JSON.stringify(qaPassRes.body)).toBe(200);
+        expect(h.pullRequests).toHaveLength(1);
+        expect(h.upsertPullRequest).toHaveBeenCalledTimes(1);
 
-      // Fresh independent QA emits QA_PASS -> exactly ONE PR; replay stays ONE PR
-      const qa3 = await claimQa('c5-qa-3');
-      const qaPassPayload = {
-        ...envelope('c5-qa-pass'),
-        runId: ctx.runId,
-        sessionId: ctx.hostBSession.sessionId,
-        generation: ctx.hostBSession.generation,
-        processInstanceId: qa3.processInstanceId,
-        assignmentId: qa3.assignmentId,
-        token: qa3.token,
-        attempt: 0,
-        reviewedIntegrationSha: h.repo.candidateSha,
-        headSha: h.repo.candidateSha,
-        observedTreeSha: h.repo.candidateTreeSha,
-        worktreeDirty: false,
-        verdict: 'QA_PASS',
-        criteriaChecks: [
-          { criterion: 'Prism checks verified', passed: true, evidence: 'real linux sandbox' },
-        ],
-        commandEvidence: [{ command: PRISM_QA_CHECK, exitCode: 0, evidence: 'ok' }],
-        findings: [],
-      };
-      const qaPassRes = await h.request('/v1/shared/qa/verdicts', qaPassPayload, h.tokens.hostB);
-      expect(qaPassRes.status, JSON.stringify(qaPassRes.body)).toBe(200);
-      expect(h.pullRequests).toHaveLength(1);
-      expect(h.upsertPullRequest).toHaveBeenCalledTimes(1);
+        const qaPassReplay = await h.request(
+          '/v1/shared/qa/verdicts',
+          qaPassPayload,
+          h.tokens.hostB,
+        );
+        expect(qaPassReplay.status).toBe(200);
+        expect(qaPassReplay.body).toEqual(qaPassRes.body);
+        expect(h.upsertPullRequest).toHaveBeenCalledTimes(1);
 
-      const qaPassReplay = await h.request('/v1/shared/qa/verdicts', qaPassPayload, h.tokens.hostB);
-      expect(qaPassReplay.status).toBe(200);
-      expect(qaPassReplay.body).toEqual(qaPassRes.body);
-      expect(h.upsertPullRequest).toHaveBeenCalledTimes(1);
-
-      void mcpA;
-    } finally {
-      await h.close();
-    }
-  }, 60_000);
+        void mcpA;
+      } finally {
+        await h.close();
+      }
+    },
+    60_000,
+  );
 
   it('enforces auth/revocation, default-off grants, protocol isolation, source-only ingress, local_only rejection, negative/stale evidence, suspect fence, and A5 disabled', async () => {
     const h = await openPrismHarness(kind);
