@@ -1,12 +1,13 @@
 import { execFile } from 'node:child_process';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import type { ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { Value } from '@sinclair/typebox/value';
 import { describe, expect, it } from 'vitest';
 import { SharedRunner } from '../../src/adapters/shared-runner';
 import { InvalidProviderOutcome, validatedOutcome } from '../../src/adapters/providers/runtime';
-import type { TurnkeyProviderDriver } from '../../src/adapters/shared-runner';
+import type { RunnerOptions, TurnkeyProviderDriver } from '../../src/adapters/shared-runner';
 import type { ProviderTurnRequest } from '../../src/adapters/providers/types';
 import { sharedDefinition } from '../../src/contracts/shared';
 import { CHILD_RESULTS_PROTOCOL_V1 } from '../../src/domain/shared';
@@ -21,16 +22,66 @@ interface PlannerLogEntry {
   context: Record<string, unknown>;
 }
 
-async function setupPlannedRun(options?: { omitCapability?: boolean }) {
+interface SetupPlannedRunOptions {
+  omitCapability?: boolean;
+  childResultsObservation?: boolean;
+  transport?: 'cli' | 'mcp';
+  extraProfiles?: Array<Record<string, unknown>>;
+  verificationReadiness?: RunnerOptions['verificationReadiness'];
+  intercept?: (
+    path: string,
+    body: Record<string, unknown>,
+    response: ServerResponse,
+  ) => Promise<boolean>;
+}
+
+async function setupPlannedRun(options?: SetupPlannedRunOptions) {
   const h = await runnerHarness('memory', true);
   const logFile = join(h.root, 'planner-invocations.jsonl');
   const gateFile = join(h.root, 'planner-gate.flag');
   const modeFile = join(h.root, 'planner-mode.json');
-  const providerFile = join(h.root, 'recording-planner.mjs');
+  const transport = options?.transport ?? 'cli';
+  const providerFile = join(h.root, `recording-planner-${transport}.mjs`);
   await writeFile(modeFile, JSON.stringify(h.proposal));
-  await writeFile(
-    providerFile,
-    `
+
+  if (transport === 'mcp') {
+    const moduleUrl = (suffix: string) =>
+      new URL('../../node_modules/@modelcontextprotocol/sdk/dist/esm/' + suffix, import.meta.url)
+        .href;
+    await writeFile(
+      providerFile,
+      `
+import { Server } from ${JSON.stringify(moduleUrl('server/index.js'))};
+import { StdioServerTransport } from ${JSON.stringify(moduleUrl('server/stdio.js'))};
+import { CallToolRequestSchema, ListToolsRequestSchema } from ${JSON.stringify(moduleUrl('types.js'))};
+import { appendFile, readFile, access } from 'node:fs/promises';
+const server = new Server({ name: 'recording-mcp-planner', version: '1.0' }, { capabilities: { tools: {} } });
+server.setRequestHandler(ListToolsRequestSchema, async () => ({
+  tools: [{ name: 'execute', inputSchema: { type: 'object' } }],
+}));
+server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  const context = request.params.arguments.context;
+  await appendFile(process.argv[2], JSON.stringify({ context }) + '\\n');
+  const gate = process.argv[4];
+  while (await access(gate).then(() => true, () => false)) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  const result = JSON.parse(await readFile(process.argv[3], 'utf8'));
+  return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+});
+await server.connect(new StdioServerTransport());
+`,
+    );
+    h.config.profiles[0] = {
+      ...h.config.profiles[0]!,
+      transport: 'mcp',
+      ...{ toolName: 'execute' },
+      args: [providerFile, logFile, modeFile, gateFile],
+    };
+  } else {
+    await writeFile(
+      providerFile,
+      `
 import { appendFile, readFile, access } from 'node:fs/promises';
 let input = '';
 for await (const part of process.stdin) input += part;
@@ -43,32 +94,45 @@ while (await access(gate).then(() => true, () => false)) {
 const result = JSON.parse(await readFile(process.argv[3], 'utf8'));
 process.stdout.write(JSON.stringify(result));
 `,
-  );
-  h.config.profiles[0] = {
-    ...h.config.profiles[0]!,
-    args: [providerFile, logFile, modeFile, gateFile],
-  };
+    );
+    h.config.profiles[0] = {
+      ...h.config.profiles[0]!,
+      args: [providerFile, logFile, modeFile, gateFile],
+    };
+  }
 
+  if (options?.extraProfiles?.length) {
+    h.config.profiles.push(...(options.extraProfiles as unknown as typeof h.config.profiles));
+  }
+
+  const registerBodies: Record<string, unknown>[] = [];
   const plans: Record<string, unknown>[] = [];
   const amends: Record<string, unknown>[] = [];
   let plannerSessionId = '';
   let plannerGeneration = 0;
   const proxy = await coordinatorProxy(h, async (path, body, response) => {
-    if (path === '/v1/shared/hosts/register' && options?.omitCapability) {
-      const stripped = { ...body };
-      delete stripped.protocolCapabilities;
-      const upstream = await fetch(h.baseUrl + path, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${tokens.contributor}`,
-        },
-        body: JSON.stringify(stripped),
-      });
-      const text = await upstream.text();
-      response.writeHead(upstream.status, { 'content-type': 'application/json' });
-      response.end(text);
+    if (options?.intercept && (await options.intercept(path, body, response))) {
       return true;
+    }
+    if (path === '/v1/shared/hosts/register') {
+      registerBodies.push(body);
+      if (options?.omitCapability) {
+        const stripped = { ...body };
+        delete stripped.protocolCapabilities;
+        const upstream = await fetch(h.baseUrl + path, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${tokens.contributor}`,
+          },
+          body: JSON.stringify(stripped),
+        });
+        const text = await upstream.text();
+        response.writeHead(upstream.status, { 'content-type': 'application/json' });
+        response.end(text);
+        return true;
+      }
+      return false;
     }
     if (path === '/v1/shared/plans') {
       plans.push(body);
@@ -105,10 +169,17 @@ process.stdout.write(JSON.stringify(result));
     return false;
   });
 
-  const runner = new SharedRunner(
-    { ...h.config, coordinatorUrl: proxy.url },
-    { now: () => h.clock.now().getTime() },
-  );
+  const runnerOptions: RunnerOptions = {
+    now: () => h.clock.now().getTime(),
+    ...(options?.childResultsObservation !== undefined
+      ? { childResultsObservation: options.childResultsObservation }
+      : {}),
+    ...(options?.verificationReadiness !== undefined
+      ? { verificationReadiness: options.verificationReadiness }
+      : {}),
+  };
+
+  const runner = new SharedRunner({ ...h.config, coordinatorUrl: proxy.url }, runnerOptions);
 
   await runner.step();
   await runner.settle();
@@ -228,6 +299,7 @@ process.stdout.write(JSON.stringify(result));
   return {
     h,
     runner,
+    registerBodies,
     plans,
     amends,
     gateFile,
@@ -244,10 +316,33 @@ process.stdout.write(JSON.stringify(result));
   };
 }
 
+async function setupTurnkeyRepo(root: string) {
+  const remoteDir = join(root, 'remote.git');
+  const seedDir = join(root, 'seed');
+  const postboxHome = join(root, 'postbox-home');
+  await mkdir(remoteDir);
+  await mkdir(seedDir);
+  await mkdir(postboxHome);
+  await exec('/usr/bin/git', ['init', '--bare', remoteDir]);
+  await exec('/usr/bin/git', ['init', '-b', 'main', seedDir]);
+  await exec('/usr/bin/git', ['config', 'user.email', 'test@example.com'], { cwd: seedDir });
+  await exec('/usr/bin/git', ['config', 'user.name', 'Test'], { cwd: seedDir });
+  await writeFile(join(seedDir, 'README.md'), 'seed\n');
+  await exec('/usr/bin/git', ['add', 'README.md'], { cwd: seedDir });
+  await exec('/usr/bin/git', ['commit', '-m', 'init'], { cwd: seedDir });
+  await exec('/usr/bin/git', ['remote', 'add', 'origin', remoteDir], { cwd: seedDir });
+  await exec('/usr/bin/git', ['push', 'origin', 'main'], { cwd: seedDir });
+  const baseSha = (
+    await exec('/usr/bin/git', ['rev-parse', 'HEAD'], { cwd: seedDir })
+  ).stdout.trim();
+  return { remoteDir, postboxHome, baseSha };
+}
+
 describe('distributed child results delivery to existing planner', () => {
   it('delivers a committed successful worker outcome with bounded facts and permits no-op while review proceeds', async () => {
-    const ctx = await setupPlannedRun();
+    const ctx = await setupPlannedRun({ childResultsObservation: true });
     try {
+      expect(ctx.registerBodies[0]?.protocolCapabilities).toEqual([CHILD_RESULTS_PROTOCOL_V1]);
       const { taskId, assignment } = await ctx.claimWorkerTask('child-ok');
       const committed = await ctx.commitSuccess(assignment);
       await writeFile(ctx.modeFile, JSON.stringify({ action: 'no_action' }));
@@ -289,8 +384,46 @@ describe('distributed child results delivery to existing planner', () => {
     }
   });
 
+  it('delivers child results to an explicitly opted-in MCP command planner', async () => {
+    const ctx = await setupPlannedRun({ transport: 'mcp', childResultsObservation: true });
+    try {
+      expect(ctx.registerBodies[0]?.protocolCapabilities).toEqual([CHILD_RESULTS_PROTOCOL_V1]);
+      const { taskId, assignment } = await ctx.claimWorkerTask('mcp-child-ok');
+      const committed = await ctx.commitSuccess(assignment, 'mcp-ok');
+      await writeFile(ctx.modeFile, JSON.stringify({ action: 'no_action' }));
+
+      await ctx.runner.step();
+      await ctx.runner.settle();
+      await ctx.runner.step();
+
+      const invocations = await ctx.readInvocations();
+      expect(invocations).toHaveLength(2);
+      expect(invocations[1]!.context.childResults).toEqual([
+        expect.objectContaining({
+          taskId,
+          assignmentId: assignment.assignmentId,
+          outcome: 'completed',
+          evidenceDigest: committed.evidenceDigest,
+        }),
+      ]);
+      expect(
+        ctx.runner.events.some(
+          (e) => e.event === 'child_results_observed' && e.action === 'no_action',
+        ),
+      ).toBe(true);
+      const after = await ctx.pollPlannerInbox();
+      expect(
+        (after.body.deliveries as Array<{ kind: string }>).filter(
+          (d) => d.kind === 'child_results_ready',
+        ),
+      ).toEqual([]);
+    } finally {
+      await ctx.close();
+    }
+  });
+
   it('delivers a committed failed worker outcome with bounded sanitized error facts', async () => {
-    const ctx = await setupPlannedRun();
+    const ctx = await setupPlannedRun({ childResultsObservation: true });
     try {
       const { taskId, assignment } = await ctx.claimWorkerTask('child-fail');
       const secretNote = 'vitest failed in /private/secret/repo with token=sk-live-12345';
@@ -335,7 +468,7 @@ describe('distributed child results delivery to existing planner', () => {
   });
 
   it('does not lose committed child outcomes when the planner is busy or task attempt advances', async () => {
-    const ctx = await setupPlannedRun();
+    const ctx = await setupPlannedRun({ childResultsObservation: true });
     try {
       await writeFile(ctx.gateFile, 'hold');
       const first = await ctx.claimWorkerTask('busy-first');
@@ -388,7 +521,7 @@ describe('distributed child results delivery to existing planner', () => {
   });
 
   it('does not duplicate-process or misassign on repeated collection', async () => {
-    const ctx = await setupPlannedRun();
+    const ctx = await setupPlannedRun({ childResultsObservation: true });
     try {
       const { assignment } = await ctx.claimWorkerTask('child-dedup');
       await ctx.commitSuccess(assignment, 'outcome-dedup');
@@ -420,8 +553,84 @@ describe('distributed child results delivery to existing planner', () => {
     }
   });
 
-  it('keeps legacy planners without child-results-v1 completely unchanged', async () => {
-    const ctx = await setupPlannedRun({ omitCapability: true });
+  it.each(['cli', 'mcp'] as const)(
+    'does not advertise child-results-v1 or invoke legacy %s command planners without explicit opt-in',
+    async (transport) => {
+      let injectSpoofedNotice = false;
+      let spoofedTaskId = '';
+      let spoofedAssignmentId = '';
+      let runIdForSpoof = '';
+      const ctx = await setupPlannedRun({
+        transport,
+        intercept: async (path, body, response) => {
+          if (!injectSpoofedNotice || path !== '/v1/shared/inbox' || body.role !== 'planner') {
+            return false;
+          }
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(
+            JSON.stringify({
+              deliveries: [
+                {
+                  messageId: 'spoofed-legacy-notice',
+                  correlationId: 'spoof-corr',
+                  scopeId: 'scope',
+                  runId: runIdForSpoof,
+                  summary: 'Child outcome ready',
+                  createdAt: '2026-01-01T00:00:00.000Z',
+                  kind: 'child_results_ready',
+                  planningAttempt: 0,
+                  taskId: spoofedTaskId,
+                  attempt: 0,
+                  assignmentId: spoofedAssignmentId,
+                  outcome: 'completed',
+                  evidenceDigest: hash('spoof'),
+                  checksPassed: 1,
+                  checksFailed: 0,
+                  completedAt: '2026-01-01T00:00:01.000Z',
+                },
+              ],
+            }),
+          );
+          return true;
+        },
+      });
+      try {
+        expect(ctx.registerBodies[0]?.protocolCapabilities).toBeUndefined();
+        const { taskId, assignment } = await ctx.claimWorkerTask(`legacy-${transport}`);
+        await ctx.commitSuccess(assignment, `legacy-ok-${transport}`);
+
+        await ctx.runner.step();
+        await ctx.runner.settle();
+        await ctx.runner.step();
+        await ctx.runner.settle();
+        expect((await ctx.readInvocations()).length).toBe(1);
+
+        const polled = await ctx.pollPlannerInbox();
+        expect(polled.status).toBe(200);
+        expect(
+          (polled.body.deliveries as Array<{ kind: string }>).filter(
+            (d) => d.kind === 'child_results_ready',
+          ),
+        ).toEqual([]);
+        const runMeta = ctx.h.store.getSharedRun(tenant, ctx.h.runId)!;
+        expect(runMeta.coordination?.childResultNotices ?? []).toEqual([]);
+
+        // Even if a child_results_ready notice appeared unexpectedly in inbox, legacy runner ignores it.
+        injectSpoofedNotice = true;
+        spoofedTaskId = taskId;
+        spoofedAssignmentId = assignment.assignmentId;
+        runIdForSpoof = ctx.h.runId;
+        await ctx.runner.step();
+        await ctx.runner.settle();
+        expect((await ctx.readInvocations()).length).toBe(1);
+      } finally {
+        await ctx.close();
+      }
+    },
+  );
+
+  it('keeps legacy planners without child-results-v1 capability on coordinator completely unchanged', async () => {
+    const ctx = await setupPlannedRun({ omitCapability: true, childResultsObservation: true });
     try {
       const { assignment } = await ctx.claimWorkerTask('legacy-skip');
       await ctx.commitSuccess(assignment, 'legacy-ok');
@@ -444,8 +653,123 @@ describe('distributed child results delivery to existing planner', () => {
     }
   });
 
+  it('keeps capability advertisement independent across mixed profiles, verification-jobs-v1, and no-planner controls', async () => {
+    const emptyReadiness: NonNullable<RunnerOptions['verificationReadiness']> = {
+      catalog: new Map(),
+      registry: { probes: {}, executors: new Set(), sandboxBoundaries: {} },
+    };
+    const workerProfile = {
+      role: 'worker',
+      provider: 'fake',
+      transport: 'cli',
+      executable: process.execPath,
+      args: [],
+      allowedEnvKeys: [],
+    };
+
+    // Mixed legacy planner + worker + verificationReadiness (no opt-in) -> verification-jobs-v1 ONLY.
+    const mixedLegacy = await setupPlannedRun({
+      extraProfiles: [workerProfile],
+      verificationReadiness: emptyReadiness,
+    });
+    try {
+      expect(mixedLegacy.registerBodies[0]?.protocolCapabilities).toEqual(['verification-jobs-v1']);
+    } finally {
+      await mixedLegacy.close();
+    }
+
+    // Mixed opted-in planner + worker + verificationReadiness -> both capabilities.
+    const mixedOptIn = await setupPlannedRun({
+      childResultsObservation: true,
+      extraProfiles: [workerProfile],
+      verificationReadiness: emptyReadiness,
+    });
+    try {
+      expect(mixedOptIn.registerBodies[0]?.protocolCapabilities).toEqual([
+        'verification-jobs-v1',
+        CHILD_RESULTS_PROTOCOL_V1,
+      ]);
+    } finally {
+      await mixedOptIn.close();
+    }
+
+    // Explicit false opt-in on legacy planner -> no protocolCapabilities.
+    const explicitFalse = await setupPlannedRun({ childResultsObservation: false });
+    try {
+      expect(explicitFalse.registerBodies[0]?.protocolCapabilities).toBeUndefined();
+    } finally {
+      await explicitFalse.close();
+    }
+
+    // No-planner control (worker-only) with opt-in flag -> no child-results-v1.
+    const hWorker = await runnerHarness('memory', false);
+    const workerRegisters: Record<string, unknown>[] = [];
+    const workerProxy = await coordinatorProxy(hWorker, async (path, body) => {
+      if (path === '/v1/shared/hosts/register') workerRegisters.push(body);
+      return false;
+    });
+    const workerRunner = new SharedRunner(
+      { ...hWorker.config, coordinatorUrl: workerProxy.url },
+      {
+        now: () => hWorker.clock.now().getTime(),
+        childResultsObservation: true,
+      },
+    );
+    try {
+      await workerRunner.step();
+      expect(workerRegisters).toHaveLength(1);
+      expect(workerRegisters[0]?.protocolCapabilities).toBeUndefined();
+    } finally {
+      await workerRunner.stop();
+      await workerProxy.close();
+      await hWorker.close();
+    }
+
+    // No-planner control (worker-only) with turnkey -> no child-results-v1.
+    const hTurnkeyWorker = await runnerHarness('memory', false);
+    const { remoteDir, postboxHome } = await setupTurnkeyRepo(hTurnkeyWorker.root);
+    const turnkeyWorkerRegisters: Record<string, unknown>[] = [];
+    const turnkeyWorkerProxy = await coordinatorProxy(hTurnkeyWorker, async (path, body) => {
+      if (path === '/v1/shared/hosts/register') turnkeyWorkerRegisters.push(body);
+      return false;
+    });
+    const turnkeyWorkerRunner = new SharedRunner(
+      {
+        ...hTurnkeyWorker.config,
+        coordinatorUrl: turnkeyWorkerProxy.url,
+        profiles: [{ ...hTurnkeyWorker.config.profiles[0]!, provider: 'codex' }],
+        workspaces: hTurnkeyWorker.config.workspaces.map((w) => ({ ...w, isolation: 'isolated' })),
+      },
+      {
+        now: () => hTurnkeyWorker.clock.now().getTime(),
+        turnkey: {
+          postboxHome,
+          repoScope: 'owner/repo',
+          remoteUrl: remoteDir,
+          baseBranch: 'main',
+          driver: {
+            id: 'codex',
+            detect: async () => process.execPath,
+            classifyQuotaError: () => null,
+            executeTurn: async () => ({ kind: 'completed', sessionId: 's', outcome: {} }),
+          },
+          publishArtifacts: async () => ({ sourceUri: 's', evidenceUri: 'e' }),
+        },
+      },
+    );
+    try {
+      await turnkeyWorkerRunner.step();
+      expect(turnkeyWorkerRegisters).toHaveLength(1);
+      expect(turnkeyWorkerRegisters[0]?.protocolCapabilities).toBeUndefined();
+    } finally {
+      await turnkeyWorkerRunner.stop();
+      await turnkeyWorkerProxy.close();
+      await hTurnkeyWorker.close();
+    }
+  });
+
   it('enforces hold, paused, disabled scope, and expired lease on delivery and ack', async () => {
-    const ctx = await setupPlannedRun();
+    const ctx = await setupPlannedRun({ childResultsObservation: true });
     try {
       const { assignment } = await ctx.claimWorkerTask('auth-check');
       await ctx.commitSuccess(assignment, 'auth-ok');
@@ -541,32 +865,74 @@ describe('distributed child results delivery to existing planner', () => {
     }
   });
 
-  it('does not ack or silently drop on invalid observation response and does not interfere with pending change_request', async () => {
-    const ctx = await setupPlannedRun();
+  it('suppresses repeated model calls on unchanged rejected observation reply without acking or starving subsequent notices or change_request', async () => {
+    const ctx = await setupPlannedRun({ childResultsObservation: true });
     try {
       const { taskId, assignment } = await ctx.claimWorkerTask('invalid-then-change');
       await ctx.commitFailure(assignment, 'lint failed', 'fail-lint');
 
-      // First observation response is invalid ({ action: 'bogus' }): must not ack or drop.
-      await writeFile(ctx.modeFile, JSON.stringify({ action: 'bogus' }));
+      // Capture the first pending notice messageId before the runner attempts it.
+      const initialPending = await ctx.pollPlannerInbox();
+      const firstNotice = (
+        initialPending.body.deliveries as Array<{ kind: string; messageId: string }>
+      ).find((d) => d.kind === 'child_results_ready');
+      expect(firstNotice).toBeDefined();
+      const firstMessageId = firstNotice!.messageId;
+
+      // First observation response is malformed ({ action: 'bogus', secret: ... }): must not ack or drop.
+      await writeFile(
+        ctx.modeFile,
+        JSON.stringify({ action: 'bogus', secret: 'RAW_SECRET_PAYLOAD' }),
+      );
       await ctx.runner.step();
       await ctx.runner.settle();
-      expect(ctx.runner.events.some((e) => e.event === 'provider_child_results_rejected')).toBe(
-        true,
+
+      const rejectedEvents = ctx.runner.events.filter(
+        (e) => e.event === 'provider_child_results_rejected',
       );
-      const pendingAfterReject = await ctx.pollPlannerInbox();
+      expect(rejectedEvents).toHaveLength(1);
+      expect(JSON.stringify(rejectedEvents[0])).not.toContain('RAW_SECRET_PAYLOAD');
+      expect(JSON.stringify(rejectedEvents[0])).not.toContain('bogus');
+
+      // Even after modeFile switches to valid { action: 'no_action' }, repeated polls must NOT
+      // re-invoke the model on the unchanged rejected notice, and it must stay pending.
+      await writeFile(ctx.modeFile, JSON.stringify({ action: 'no_action' }));
+      for (let i = 0; i < 3; i += 1) {
+        await ctx.runner.step();
+        await ctx.runner.settle();
+      }
+      expect(await ctx.readInvocations()).toHaveLength(2);
+      expect(rejectedEvents[0]).toMatchObject({
+        event: 'provider_child_results_rejected',
+        messageIds: [firstMessageId],
+      });
+      expect(ctx.runner.events.some((e) => e.event === 'child_results_observed')).toBe(false);
+      const stillPending = await ctx.pollPlannerInbox();
       expect(
-        (pendingAfterReject.body.deliveries as Array<{ kind: string }>).some(
-          (d) => d.kind === 'child_results_ready',
+        (stillPending.body.deliveries as Array<{ kind: string; messageId: string }>).some(
+          (d) => d.kind === 'child_results_ready' && d.messageId === firstMessageId,
         ),
       ).toBe(true);
 
-      // Next step with valid { action: 'no_action' } observes and acks child result.
-      await writeFile(ctx.modeFile, JSON.stringify({ action: 'no_action' }));
+      // A distinct subsequent child_results_ready notice (new messageId) must NOT be starved.
+      const second = await ctx.claimWorkerTask('second-after-reject');
+      await ctx.commitSuccess(second.assignment, 'ok-after-reject');
       await ctx.runner.step();
       await ctx.runner.settle();
 
-      // Enqueue a pending in-scope change_request on another task and verify zero interference.
+      expect(await ctx.readInvocations()).toHaveLength(3);
+      const afterSecond = await ctx.pollPlannerInbox();
+      const remainingChildIds = (
+        afterSecond.body.deliveries as Array<{ kind: string; messageId: string }>
+      )
+        .filter((d) => d.kind === 'child_results_ready')
+        .map((d) => d.messageId);
+      expect(remainingChildIds).toEqual([firstMessageId]);
+      const observedEvents = ctx.runner.events.filter((e) => e.event === 'child_results_observed');
+      expect(observedEvents).toHaveLength(1);
+      expect(observedEvents[0]!.messageIds).not.toContain(firstMessageId);
+
+      // A pending legitimate change_request must NOT be starved while the rejected notice remains pending.
       const otherTaskId = await ctx.h.publishFixtureWork('change-target');
       const changeReq = await ctx.h.request(
         'change_request',
@@ -584,24 +950,87 @@ describe('distributed child results delivery to existing planner', () => {
       );
       expect(changeReq.status).toBe(200);
 
-      const afterAck = await ctx.pollPlannerInbox();
-      const kinds = (afterAck.body.deliveries as Array<{ kind: string }>).map((d) => d.kind);
-      expect(kinds).not.toContain('child_results_ready');
-      expect(kinds).toContain('change_request');
+      const pendingWithChange = await ctx.pollPlannerInbox();
+      const pendingKinds = (pendingWithChange.body.deliveries as Array<{ kind: string }>).map(
+        (d) => d.kind,
+      );
+      expect(pendingKinds).toContain('child_results_ready');
+      expect(pendingKinds).toContain('change_request');
 
-      // Enqueue another child result while change_request is pending; change_request stays pending until handled.
-      const second = await ctx.claimWorkerTask('second-while-change');
-      await ctx.commitSuccess(second.assignment, 'ok-while-change');
-      const bothPending = await ctx.pollPlannerInbox();
-      const bothKinds = (bothPending.body.deliveries as Array<{ kind: string }>).map((d) => d.kind);
-      expect(bothKinds).toContain('change_request');
-      expect(bothKinds).toContain('child_results_ready');
+      await writeFile(ctx.modeFile, JSON.stringify(ctx.h.proposal));
+      await ctx.runner.step();
+      await ctx.runner.settle();
+      expect(await ctx.readInvocations()).toHaveLength(4);
+      expect(ctx.amends).toHaveLength(1);
+      expect(taskId).not.toBe(otherTaskId);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('distinguishes child_results_ack transport failure from invalid provider reply and retries ack without re-invoking the planner', async () => {
+    let targetNoticeId = '';
+    let droppedAttempts = 0;
+    const ctx = await setupPlannedRun({
+      childResultsObservation: true,
+      intercept: async (path, body, response) => {
+        if (
+          path === '/v1/shared/inbox/ack' &&
+          droppedAttempts < 2 &&
+          Array.isArray(body.messageIds) &&
+          targetNoticeId.length > 0 &&
+          body.messageIds.includes(targetNoticeId)
+        ) {
+          droppedAttempts += 1;
+          response.socket?.destroy();
+          return true;
+        }
+        return false;
+      },
+    });
+    try {
+      const { assignment } = await ctx.claimWorkerTask('ack-transport-retry');
+      await ctx.commitSuccess(assignment, 'ok-ack-retry');
+
+      const pending = await ctx.pollPlannerInbox();
+      const notice = (pending.body.deliveries as Array<{ kind: string; messageId: string }>).find(
+        (d) => d.kind === 'child_results_ready',
+      );
+      expect(notice).toBeDefined();
+      targetNoticeId = notice!.messageId;
+
+      await writeFile(ctx.modeFile, JSON.stringify({ action: 'no_action' }));
+      await ctx.runner.step();
+      await ctx.runner.settle();
+
+      expect(droppedAttempts).toBe(2);
+      expect(await ctx.readInvocations()).toHaveLength(2);
+      expect(ctx.runner.events.some((e) => e.event === 'provider_child_results_rejected')).toBe(
+        false,
+      );
+      expect(ctx.runner.events.some((e) => e.event === 'report_unknown_or_rejected')).toBe(true);
+      const stillPending = await ctx.pollPlannerInbox();
+      expect(
+        (stillPending.body.deliveries as Array<{ kind: string; messageId: string }>).some(
+          (d) => d.kind === 'child_results_ready' && d.messageId === targetNoticeId,
+        ),
+      ).toBe(true);
+
+      // Next poll retries the pending ack directly without re-invoking the planner model.
+      await ctx.runner.step();
+      await ctx.runner.settle();
+      expect(await ctx.readInvocations()).toHaveLength(2);
       expect(
         ctx.runner.events.some(
           (e) => e.event === 'child_results_observed' && e.action === 'no_action',
         ),
       ).toBe(true);
-      expect(taskId).not.toBe(otherTaskId);
+      const afterAck = await ctx.pollPlannerInbox();
+      expect(
+        (afterAck.body.deliveries as Array<{ kind: string; messageId: string }>).some(
+          (d) => d.kind === 'child_results_ready' && d.messageId === targetNoticeId,
+        ),
+      ).toBe(false);
     } finally {
       await ctx.close();
     }
@@ -657,24 +1086,7 @@ describe('distributed child results delivery to existing planner', () => {
 
     // Turnkey planner path receives framed prompt and allowNoAction=true only on observation turn.
     const h = await runnerHarness('memory', true);
-    const remoteDir = join(h.root, 'remote.git');
-    const seedDir = join(h.root, 'seed');
-    const postboxHome = join(h.root, 'postbox-home');
-    await mkdir(remoteDir);
-    await mkdir(seedDir);
-    await mkdir(postboxHome);
-    await exec('/usr/bin/git', ['init', '--bare', remoteDir]);
-    await exec('/usr/bin/git', ['init', '-b', 'main', seedDir]);
-    await exec('/usr/bin/git', ['config', 'user.email', 'test@example.com'], { cwd: seedDir });
-    await exec('/usr/bin/git', ['config', 'user.name', 'Test'], { cwd: seedDir });
-    await writeFile(join(seedDir, 'README.md'), 'seed\n');
-    await exec('/usr/bin/git', ['add', 'README.md'], { cwd: seedDir });
-    await exec('/usr/bin/git', ['commit', '-m', 'init'], { cwd: seedDir });
-    await exec('/usr/bin/git', ['remote', 'add', 'origin', remoteDir], { cwd: seedDir });
-    await exec('/usr/bin/git', ['push', 'origin', 'main'], { cwd: seedDir });
-    const baseSha = (
-      await exec('/usr/bin/git', ['rev-parse', 'HEAD'], { cwd: seedDir })
-    ).stdout.trim();
+    const { remoteDir, postboxHome, baseSha } = await setupTurnkeyRepo(h.root);
 
     const turns: ProviderTurnRequest[] = [];
     const driver: TurnkeyProviderDriver = {
@@ -795,6 +1207,136 @@ describe('distributed child results delivery to existing planner', () => {
       );
       expect(turns[1]!.prompt).toContain('lint failed');
       expect(turns[1]!.prompt).not.toContain('/private/turnkey/secret');
+    } finally {
+      await runner.stop();
+      await proxy.close();
+      await h.close();
+    }
+  });
+
+  it('rejects turnkey child-results InvalidProviderOutcome without initial-plan correction or repeated polls', async () => {
+    const h = await runnerHarness('memory', true);
+    const { remoteDir, postboxHome, baseSha } = await setupTurnkeyRepo(h.root);
+    const turns: ProviderTurnRequest[] = [];
+    const driver: TurnkeyProviderDriver = {
+      id: 'codex',
+      detect: async () => process.execPath,
+      classifyQuotaError: () => null,
+      async executeTurn(turn) {
+        turns.push(turn);
+        if (turns.length === 1) {
+          return { kind: 'completed', sessionId: 's1', outcome: h.proposal };
+        }
+        throw new InvalidProviderOutcome('RAW_TURNKEY_SECRET');
+      },
+    };
+    const proxy = await coordinatorProxy(h, async (path, body, response) => {
+      if (path === '/v1/shared/git-state') {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(
+          JSON.stringify({
+            run: { baseBranch: 'main', baseSha },
+            previousReviewedSha: null,
+            previousEvidence: null,
+          }),
+        );
+        return true;
+      }
+      if (path === '/v1/shared/run-charter') {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ runId: h.runId, charter: null }));
+        return true;
+      }
+      if (path !== '/v1/shared/plans') return false;
+      const metadata = h.store.getSharedRun(tenant, h.runId)!;
+      const run = h.store.getCrewRun(tenant, h.runId)!;
+      metadata.planningState = 'planned';
+      h.store.putSharedRun(metadata);
+      h.store.updateCrewRun({
+        ...run,
+        state: 'executing',
+        updatedAt: h.clock.now().toISOString(),
+      });
+      const status = await h.request(
+        'status',
+        {
+          contractVersion: '1.0',
+          correlationId: 'plan-turnkey-invalid',
+          runId: h.runId,
+          sessionId: body.sessionId,
+          generation: body.generation,
+        },
+        tokens.contributor,
+      );
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify(status.body));
+      return true;
+    });
+    const runner = new SharedRunner(
+      {
+        ...h.config,
+        coordinatorUrl: proxy.url,
+        profiles: [{ ...h.config.profiles[0]!, provider: 'codex' }],
+      },
+      {
+        now: () => h.clock.now().getTime(),
+        turnkey: {
+          postboxHome,
+          repoScope: 'owner/repo',
+          remoteUrl: remoteDir,
+          baseBranch: 'main',
+          driver,
+        },
+      },
+    );
+    try {
+      await runner.step();
+      await runner.settle();
+      await runner.step();
+      expect(turns).toHaveLength(1);
+
+      const taskId = await h.publishFixtureWork('turnkey-invalid-child');
+      const invites = await h.inbox('b', 'worker');
+      const invite = invites.find((i) => i.kind === 'work_available' && i.taskId === taskId)!;
+      const claimed = await h.claim('b', invite, 'claim-turnkey-invalid');
+      const assignment = claimed.body as unknown as Assignment;
+      const note = 'tests failed';
+      const failed = await h.request(
+        'outcome',
+        {
+          ...envelope('turnkey-invalid-fail'),
+          runId: assignment.runId,
+          sessionId: assignment.sessionId,
+          generation: assignment.generation,
+          taskId: assignment.taskId,
+          assignmentId: assignment.assignmentId,
+          attempt: assignment.attempt,
+          token: assignment.token,
+          processInstanceId: assignment.processInstanceId,
+          outcome: 'failed',
+          evidenceDigest: hash(note),
+          note,
+        },
+        tokens.other,
+      );
+      expect(failed.status).toBe(200);
+
+      await runner.step();
+      await runner.settle();
+      await runner.step();
+      await runner.settle();
+      await runner.step();
+      await runner.settle();
+
+      expect(turns).toHaveLength(2);
+      const rejected = runner.events.filter((e) => e.event === 'provider_child_results_rejected');
+      expect(rejected).toHaveLength(1);
+      expect(JSON.stringify(rejected[0])).not.toContain('RAW_TURNKEY_SECRET');
+      expect(
+        runner.events.some(
+          (e) => e.event === 'provider_result_rejected' && e.code === 'INVALID_INITIAL_PLAN',
+        ),
+      ).toBe(false);
     } finally {
       await runner.stop();
       await proxy.close();

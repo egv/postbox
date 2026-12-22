@@ -944,6 +944,8 @@ export interface RunnerOptions {
   overnight?: OvernightLifecycleOptions;
   verificationReadiness?: RunnerVerificationReadinessOptions;
   verificationExecutor?: RunnerVerificationExecutorOptions;
+  /** Explicit opt-in for non-turnkey command planners (CLI/MCP) that support child-results-v1. */
+  childResultsObservation?: boolean;
 }
 class CoordinatorError extends Error {
   constructor(readonly code: string) {
@@ -1941,6 +1943,12 @@ export class SharedRunner {
     }
     return launched;
   }
+  private supportsChildResults(): boolean {
+    return (
+      this.config.profiles.some((profile) => profile.role === 'planner') &&
+      (this.options.turnkey !== undefined || this.options.childResultsObservation === true)
+    );
+  }
   private async register() {
     await this.initialize();
     if (this.stopped) return;
@@ -1989,9 +1997,7 @@ export class SharedRunner {
             ...(this.options.verificationExecutor || this.options.verificationReadiness
               ? ['verification-jobs-v1']
               : []),
-            ...(this.config.profiles.some((profile) => profile.role === 'planner')
-              ? [CHILD_RESULTS_PROTOCOL_V1]
-              : []),
+            ...(this.supportsChildResults() ? [CHILD_RESULTS_PROTOCOL_V1] : []),
           ];
           return protocolCapabilities.length ? { protocolCapabilities } : {};
         })(),
@@ -2337,8 +2343,10 @@ export class SharedRunner {
           continue;
         }
         if (invitation.kind === 'child_results_ready' && profile.role === 'planner') {
-          hasWork ||= !this.seen.has(invitation.messageId);
-          await this.prepareChildResults(invitation);
+          if (this.supportsChildResults()) {
+            hasWork ||= !this.seen.has(invitation.messageId);
+            await this.prepareChildResults(invitation);
+          }
           continue;
         }
         if (invitation.kind === 'assignment_fenced') {
@@ -2717,7 +2725,7 @@ export class SharedRunner {
     this.startExecution(job);
   }
   private async prepareChildResults(invitation: Invitation) {
-    if (this.seen.has(invitation.messageId)) return;
+    if (!this.supportsChildResults() || this.seen.has(invitation.messageId)) return;
     const job = [...this.jobs.values()].find(
       (j) =>
         j.assignment.kind === 'planning' &&
@@ -2959,14 +2967,16 @@ export class SharedRunner {
           this.event('provider_change_rejected', { changeRequestId: job.change.requestId });
           return;
         }
-        if (job.childResults) {
-          for (const id of job.childResultMessageIds ?? []) this.seen.delete(id);
+        if (job.childResults && job.pending?.operation !== 'child_results_ack') {
+          const messageIds = [...(job.childResultMessageIds ?? [])];
           job.childResults = undefined;
           job.childResultMessageIds = undefined;
           job.waiting = true;
           job.acknowledged = true;
           this.event('provider_child_results_rejected', {
             assignmentId: job.assignment.assignmentId,
+            messageIds,
+            code: 'INVALID_OBSERVATION_RESPONSE',
           });
           return;
         }
@@ -3542,6 +3552,7 @@ export class SharedRunner {
         slot &&
         assignment.kind === 'planning' &&
         !job.change &&
+        !job.childResults &&
         error instanceof InvalidProviderOutcome &&
         this.executionOpen(job)
       ) {
