@@ -91,7 +91,7 @@ import {
   parseC3WorkChecksContext,
   type C3AcceptedCheckProof,
   type C3ResumeContext,
-} from '../services/shared';
+} from '../domain/c3-headers';
 import { workerFailure } from '../domain/worker-failure';
 
 const PRESERVED_PROVIDER_CHECKS_DIR = 'verification-check-evidence';
