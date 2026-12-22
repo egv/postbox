@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { Value } from '@sinclair/typebox/value';
 import type { Config } from '../config/config';
@@ -17,13 +18,17 @@ import {
 } from '../contracts/mission-control';
 import type { Clock } from '../domain/clock';
 import { PostboxError } from '../domain/errors';
+import { activeRecheckForTask } from '../domain/factory-legacy-recovery';
 import {
   evaluateCapabilityStarvation,
   formatCapabilityStarvationDetail,
+  mergeRequiredChecks,
   type CapabilityStarvationDiagnostic,
+  type EffectiveVerificationPolicy,
   type PlacementHostCandidate,
   type PlacementRole,
   type PlacementRunMetadata,
+  type VerificationStage,
 } from '../domain/placement-rules';
 import {
   normalizeSharedRole,
@@ -32,7 +37,18 @@ import {
   type SharedRunRecord,
   type SharedScopeRecord,
   type SharedSessionRecord,
+  type SharedVerificationJobRecord,
+  type VerificationCandidateIdentity,
+  type VerificationQaIdentity,
+  type VerificationRequiredCheck,
 } from '../domain/shared';
+import { sameTargetIdentity } from '../domain/verification-diff';
+import {
+  buildVerificationWaitDisplay,
+  formatVerificationWaitSummary,
+  type VerificationWaitAttention,
+  type VerificationWaitDisplay,
+} from '../domain/verification-wait';
 import { MAX_RECENT_STEPS, sumTokenUsage } from '../domain/step-telemetry';
 import { isCurrentAttemptShipped } from '../domain/taskgraph';
 import type {
@@ -57,7 +73,7 @@ import type {
   TurnTokenUsage,
 } from '../domain/wave1-types';
 import { projectAttention } from './mission-attention';
-import type { Store } from '../store/store';
+import { canonicalCrewPayload, type Store } from '../store/store';
 import { deriveRunTitle } from './crew';
 import type { PresenceService } from './presence';
 import { assertLegacyAccess, isSharedTenant } from './shared-access';
@@ -265,6 +281,426 @@ const completedOutcome = (metadata: SharedRunRecord, task: Task) =>
       outcome.attempt === task.attempt &&
       outcome.outcome === 'completed',
   );
+
+const VERIFICATION_WAIT_PRIORITY: Readonly<Record<VerificationWaitAttention, number>> = {
+  assertion_failed: 0,
+  suspect_ownership: 1,
+  exhausted: 2,
+  timed_escalation: 3,
+  waiting: 4,
+};
+
+const sha256Hex = (value: string) => createHash('sha256').update(value).digest('hex');
+
+function compareVerificationWait(
+  a: { jobId: string; display: VerificationWaitDisplay },
+  b: { jobId: string; display: VerificationWaitDisplay },
+): number {
+  return (
+    VERIFICATION_WAIT_PRIORITY[a.display.attention] -
+      VERIFICATION_WAIT_PRIORITY[b.display.attention] ||
+    Number(b.display.needsTriage) - Number(a.display.needsTriage) ||
+    (b.display.ageSeconds ?? -1) - (a.display.ageSeconds ?? -1) ||
+    a.jobId.localeCompare(b.jobId)
+  );
+}
+
+function pickHigherPriorityWait(
+  candidates: readonly { jobId: string; display: VerificationWaitDisplay }[],
+): VerificationWaitDisplay | null {
+  if (!candidates.length) return null;
+  return [...candidates].sort(compareVerificationWait)[0]!.display;
+}
+
+function hasPathBasedCheckRules(policy: EffectiveVerificationPolicy, role: PlacementRole): boolean {
+  return policy.rules.some(
+    (rule) =>
+      Boolean(rule.requireChecks?.length) &&
+      Boolean(rule.match.paths?.length) &&
+      (!rule.match.roles?.length || rule.match.roles.includes(role)),
+  );
+}
+
+function computePinnedRequiredChecksDigest(
+  shared: SharedRunRecord,
+  policy: EffectiveVerificationPolicy,
+  stage: VerificationStage,
+  taskId?: string,
+): string | null {
+  const taskLabel = taskId ? shared.taskLabels[taskId] : undefined;
+  const stageChecks =
+    stage === 'work'
+      ? taskLabel?.workChecks
+      : stage === 'review'
+        ? taskLabel?.reviewChecks
+        : shared.qaChecks;
+  const checkIds = mergeRequiredChecks(stageChecks ?? [], policy.stageChecks[stage]).sort((a, b) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+  if (!checkIds.length) return null;
+  const entries: VerificationRequiredCheck[] = [];
+  for (const checkId of checkIds) {
+    const pin = Object.hasOwn(policy.checks, checkId) ? policy.checks[checkId] : undefined;
+    if (!pin) return null;
+    entries.push({
+      checkId,
+      stage,
+      profileVersion: pin.profileVersion,
+      profileDigest: pin.profileDigest,
+    });
+  }
+  return sha256Hex(canonicalCrewPayload(entries));
+}
+
+function isGenerationCurrentForJob(job: SharedVerificationJobRecord, now: number): boolean {
+  if (!Array.isArray(job.generations)) return false;
+  if (
+    typeof job.latestGeneration !== 'number' ||
+    !Number.isInteger(job.latestGeneration) ||
+    job.latestGeneration < 0
+  ) {
+    return false;
+  }
+  if (job.generations.some((g) => g.generation > job.latestGeneration)) return false;
+  if (job.state === 'leased') {
+    if (job.latestGeneration <= 0) return false;
+    const latestGen = job.generations.find((g) => g.generation === job.latestGeneration);
+    if (!latestGen || latestGen.state !== 'active') return false;
+    // Conservatively hide a leased job whose latest lease/deadline has already
+    // expired (pre-suspect limbo until observeLeases sweeps it to suspect).
+    const expired = [
+      latestGen.leaseExpiresAt,
+      latestGen.noProgressDeadlineAt,
+      latestGen.continuousDeadlineAt,
+    ].some((time) => now >= Date.parse(time));
+    if (expired) return false;
+  }
+  return true;
+}
+
+function isJobBoundToPolicy(
+  job: SharedVerificationJobRecord,
+  policy: EffectiveVerificationPolicy,
+): boolean {
+  if (job.policyDigest !== policy.policyDigest) return false;
+  const pin = Object.hasOwn(policy.checks, job.checkId) ? policy.checks[job.checkId] : undefined;
+  if (!pin) return false;
+  if (pin.profileVersion !== job.profileVersion || pin.profileDigest !== job.profileDigest) {
+    return false;
+  }
+  if (pin.inputsDigest !== undefined && pin.inputsDigest !== job.inputsDigest) {
+    return false;
+  }
+  return true;
+}
+
+function isBundleCompatible(
+  shared: SharedRunRecord,
+  scopeId: string,
+  runId: string,
+  job: SharedVerificationJobRecord,
+): boolean {
+  if (!job.transferKey) return true;
+  const bundles = shared.coordination?.verificationBundles;
+  if (!bundles?.length) return true;
+  const bundle = bundles.find((entry) => entry.transferKey === job.transferKey);
+  if (!bundle) return true;
+  return (
+    bundle.scopeId === scopeId &&
+    bundle.runId === runId &&
+    bundle.stage === job.stage &&
+    sameTargetIdentity(bundle.target, job.target)
+  );
+}
+
+function matchesStageRequiredChecksDigest(
+  shared: SharedRunRecord,
+  policy: EffectiveVerificationPolicy,
+  stage: 'review' | 'qa',
+  job: SharedVerificationJobRecord,
+  taskId?: string,
+): boolean {
+  const activeInv = shared.coordination?.invitations.find(
+    (inv) =>
+      (inv.state === 'active' || inv.state === 'claimed') &&
+      inv.kind === stage &&
+      inv.requiredChecksDigest !== undefined &&
+      (stage === 'qa'
+        ? inv.attempt === (job.target as VerificationQaIdentity).qaAttempt &&
+          inv.reviewedIntegrationSha === (job.target as VerificationQaIdentity).integratedCommitSha
+        : inv.taskId === taskId &&
+          inv.attempt === (job.target as VerificationCandidateIdentity).workAttempt &&
+          inv.sourceDigest === (job.target as VerificationCandidateIdentity).sourceDigest),
+  );
+  if (activeInv) {
+    return job.requiredChecksDigest === activeInv.requiredChecksDigest;
+  }
+  const role: PlacementRole = stage === 'review' ? 'reviewer' : 'qa';
+  if (!hasPathBasedCheckRules(policy, role)) {
+    const expected = computePinnedRequiredChecksDigest(shared, policy, stage, taskId);
+    if (expected !== null && job.requiredChecksDigest !== expected) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function projectJobDisplay(
+  job: SharedVerificationJobRecord,
+  policy: EffectiveVerificationPolicy,
+  fallbackCapabilities: readonly string[],
+  now: number,
+): { jobId: string; display: VerificationWaitDisplay } | null {
+  if (!job.recovery || typeof job.recovery !== 'object') return null;
+  if (job.state === 'passed' || job.state === 'superseded') return null;
+  if (!isGenerationCurrentForJob(job, now)) return null;
+  if (!isJobBoundToPolicy(job, policy)) return null;
+  const pin = Object.hasOwn(policy.checks, job.checkId) ? policy.checks[job.checkId] : undefined;
+  const approvedCapability = pin?.requiredCapabilities?.length
+    ? pin.requiredCapabilities[0]
+    : fallbackCapabilities[0];
+  const display = buildVerificationWaitDisplay({
+    stage: job.stage,
+    state: job.state,
+    approvedCapability,
+    waitingSince: job.recovery.waitingSince,
+    now,
+    waitEscalatedAt: job.recovery.waitEscalatedAt,
+    exhaustedEscalatedAt: job.recovery.exhaustedEscalatedAt,
+    replacementsUsed: job.recovery.replacementsUsed,
+    maxReplacements: job.recovery.maxReplacements,
+    lastOutcome: job.recovery.lastOutcome,
+    lastReason: job.recovery.lastReason,
+  });
+  return display ? { jobId: job.jobId, display } : null;
+}
+
+function verificationWaitReasonForStage(stage: VerificationStage): BoardWaitReason {
+  return stage === 'qa'
+    ? 'waiting_on_qa_slot'
+    : stage === 'review'
+      ? 'waiting_on_reviewer_slot'
+      : 'waiting_on_worker_slot';
+}
+
+function verificationWaitResult(display: VerificationWaitDisplay): Wait {
+  const reason = display.needsTriage
+    ? 'waiting_on_operator_triage'
+    : verificationWaitReasonForStage(display.stage);
+  return {
+    waitReason: reason,
+    waitDiagnostic: {
+      code: reason,
+      detail: formatVerificationWaitSummary(display),
+      verificationWait: display,
+    },
+  };
+}
+
+function withVerificationWait(wait: Wait, display: VerificationWaitDisplay): Wait {
+  if (wait.waitDiagnostic) {
+    return {
+      ...wait,
+      waitDiagnostic: {
+        ...wait.waitDiagnostic,
+        verificationWait: display,
+      },
+    };
+  }
+  return verificationWaitResult(display);
+}
+
+function combineVerificationWaitWithStarvation(
+  starved: Wait | undefined,
+  display: VerificationWaitDisplay,
+): Wait {
+  if (starved) {
+    const starvation = starved.waitDiagnostic?.capabilityStarvation;
+    return display.needsTriage && starvation
+      ? withStarvation(verificationWaitResult(display), starvation)
+      : withVerificationWait(starved, display);
+  }
+  return verificationWaitResult(display);
+}
+
+function activeVerificationContext(entry: Entry) {
+  const { run, shared, scope } = entry;
+  if (!shared || !scope) return null;
+  if (['done', 'stopped', 'failed'].includes(run.state) || shared.reconciliation?.blocked) {
+    return null;
+  }
+  const policy = shared.effectiveVerificationPolicy;
+  const jobs = shared.coordination?.verificationJobs;
+  if (!policy || !jobs?.length) return null;
+  return { run, shared, scope, policy, jobs };
+}
+
+function workVerificationWaitForTask(
+  entry: Entry,
+  task: Task,
+  now: number,
+): VerificationWaitDisplay | null {
+  const ctx = activeVerificationContext(entry);
+  if (!ctx) return null;
+  const { run, shared, scope, policy, jobs } = ctx;
+  const wc = shared.coordination?.waitingCandidates?.find(
+    (candidate) =>
+      candidate.taskId === task.id &&
+      candidate.workAttempt === task.attempt &&
+      !candidate.completedAt,
+  );
+  if (!wc || wc.policyDigest !== policy.policyDigest || wc.resumeState === 'checks_passed') {
+    return null;
+  }
+  const expectedTarget: VerificationCandidateIdentity = {
+    kind: 'candidate',
+    scopeId: scope.scopeId,
+    runId: run.id,
+    taskId: wc.taskId,
+    workAttempt: wc.workAttempt,
+    originalProducerMemberId: wc.originalProducerMemberId,
+    originalProducerUserId: wc.originalProducerUserId,
+    baseSha: wc.baseSha,
+    commitSha: wc.commitSha,
+    treeSha: wc.treeSha,
+    sourceDigest: wc.sourceDigest,
+  };
+  const fallback = taskRequirements(task, entry, 'work');
+  const candidates: { jobId: string; display: VerificationWaitDisplay }[] = [];
+  for (const job of jobs) {
+    if (
+      job.scopeId !== scope.scopeId ||
+      job.runId !== run.id ||
+      job.stage !== 'work' ||
+      !wc.verificationJobIds.includes(job.jobId) ||
+      job.requiredChecksDigest !== wc.requiredChecksDigest ||
+      !job.target ||
+      job.target.kind !== 'candidate' ||
+      !sameTargetIdentity(job.target, expectedTarget) ||
+      !isBundleCompatible(shared, scope.scopeId, run.id, job)
+    ) {
+      continue;
+    }
+    const projected = projectJobDisplay(job, policy, fallback, now);
+    if (projected) candidates.push(projected);
+  }
+  return pickHigherPriorityWait(candidates);
+}
+
+function reviewVerificationWaitForTask(
+  entry: Entry,
+  task: Task,
+  now: number,
+): VerificationWaitDisplay | null {
+  const ctx = activeVerificationContext(entry);
+  if (!ctx) return null;
+  const { run, shared, scope, policy, jobs } = ctx;
+  const activeRecheck = activeRecheckForTask(shared, task);
+  if (activeRecheck) {
+    if (task.state !== 'blocked' && task.state !== 'needs_human') return null;
+  } else if (task.state !== 'completed') {
+    return null;
+  }
+  const outcome = activeRecheck
+    ? shared.coordination?.outcomes.find(
+        (candidate) =>
+          candidate.taskId === task.id &&
+          candidate.attempt === activeRecheck.sourceAttempt &&
+          candidate.outcome === 'completed' &&
+          candidate.sourceDigest === activeRecheck.sourceDigest &&
+          candidate.checksDigest === activeRecheck.checksDigest,
+      )
+    : completedOutcome(shared, task);
+  if (!outcome?.sourceDigest) return null;
+  const expectedWorkAttempt = activeRecheck ? activeRecheck.sourceAttempt : task.attempt;
+  const workAssignment = activeRecheck
+    ? shared.coordination?.assignments.find(
+        (assignment) =>
+          assignment.assignmentId === activeRecheck.priorProducerAssignmentId &&
+          assignment.kind === 'work' &&
+          assignment.state === 'fenced' &&
+          assignment.taskId === task.id &&
+          assignment.attempt === activeRecheck.sourceAttempt,
+      )
+    : shared.coordination?.assignments.find(
+        (assignment) =>
+          assignment.kind === 'work' &&
+          assignment.state === 'completed' &&
+          assignment.taskId === task.id &&
+          assignment.attempt === task.attempt,
+      );
+  if (activeRecheck && !workAssignment) return null;
+  const fallback = taskRequirements(task, entry, 'review');
+  const candidates: { jobId: string; display: VerificationWaitDisplay }[] = [];
+  for (const job of jobs) {
+    if (
+      job.scopeId !== scope.scopeId ||
+      job.runId !== run.id ||
+      job.stage !== 'review' ||
+      !job.target ||
+      job.target.kind !== 'candidate' ||
+      job.target.scopeId !== scope.scopeId ||
+      job.target.runId !== run.id ||
+      job.target.taskId !== task.id ||
+      job.target.workAttempt !== expectedWorkAttempt ||
+      job.target.sourceDigest !== outcome.sourceDigest ||
+      (activeRecheck &&
+        (!activeRecheck.verificationJobIds.includes(job.jobId) ||
+          job.requiredChecksDigest !== activeRecheck.requiredChecksDigest)) ||
+      (workAssignment &&
+        (job.target.originalProducerMemberId !== workAssignment.memberId ||
+          job.target.originalProducerUserId !== workAssignment.userId)) ||
+      !isBundleCompatible(shared, scope.scopeId, run.id, job) ||
+      (!activeRecheck && !matchesStageRequiredChecksDigest(shared, policy, 'review', job, task.id))
+    ) {
+      continue;
+    }
+    const projected = projectJobDisplay(job, policy, fallback, now);
+    if (projected) candidates.push(projected);
+  }
+  return pickHigherPriorityWait(candidates);
+}
+
+function qaVerificationWaitForRun(entry: Entry, now: number): VerificationWaitDisplay | null {
+  const ctx = activeVerificationContext(entry);
+  if (!ctx) return null;
+  const { run, shared, scope, policy, jobs } = ctx;
+  if (
+    shared.qaState !== 'in_qa' ||
+    typeof shared.qaAttempt !== 'number' ||
+    typeof shared.reviewedIntegrationSha !== 'string' ||
+    typeof shared.reviewedIntegrationTreeSha !== 'string'
+  ) {
+    return null;
+  }
+  const expectedTarget: VerificationQaIdentity = {
+    kind: 'integrated_qa',
+    scopeId: scope.scopeId,
+    runId: run.id,
+    qaAttempt: shared.qaAttempt,
+    integratedCommitSha: shared.reviewedIntegrationSha,
+    integratedTreeSha: shared.reviewedIntegrationTreeSha,
+  };
+  const fallback = stageRequirements(entry, 'qaCapabilities');
+  const candidates: { jobId: string; display: VerificationWaitDisplay }[] = [];
+  for (const job of jobs) {
+    if (
+      job.scopeId !== scope.scopeId ||
+      job.runId !== run.id ||
+      job.stage !== 'qa' ||
+      !job.target ||
+      job.target.kind !== 'integrated_qa' ||
+      !sameTargetIdentity(job.target, expectedTarget) ||
+      !isBundleCompatible(shared, scope.scopeId, run.id, job) ||
+      !matchesStageRequiredChecksDigest(shared, policy, 'qa', job)
+    ) {
+      continue;
+    }
+    const projected = projectJobDisplay(job, policy, fallback, now);
+    if (projected) candidates.push(projected);
+  }
+  return pickHigherPriorityWait(candidates);
+}
 
 /** The task ids a shared change request parks, when its blocker is well-formed. */
 function affectedTaskIds(value: unknown): string[] {
@@ -634,7 +1070,10 @@ export class MissionControlService {
         overdue: countAttention(visible, 'overdue'),
         deferred: countAttention(visible, 'deferred'),
         needsTriage: buckets.needsAttention.filter(
-          (b) => b.waitReason === 'waiting_on_operator_triage' || !b.attention?.length,
+          (b) =>
+            b.waitReason === 'waiting_on_operator_triage' ||
+            b.waitDiagnostic?.verificationWait?.needsTriage === true ||
+            !b.attention?.length,
         ).length,
         silentSlots: live
           .flatMap(({ activeAssignments }) => activeAssignments)
@@ -954,6 +1393,10 @@ export class MissionControlService {
     );
     const eligible = this.capabilityHosts(entry, now);
     const readiness = this.readiness(entry, data, records, now);
+    const qaWait = qaVerificationWaitForRun(entry, now);
+    const verificationWaits: { jobId: string; display: VerificationWaitDisplay }[] = qaWait
+      ? [{ jobId: 'qa', display: qaWait }]
+      : [];
     const starved: StarvedItem[] = [];
     const cards: MissionControlCard[] = data.tasks.map((task) => {
       const reviews = data.reviews.get(task.id) ?? [];
@@ -975,8 +1418,24 @@ export class MissionControlService {
       const attention = byTask.get(task.id) ?? [];
       const title = shared?.taskLabels[task.id]?.title ?? deriveRunTitle(task.description, task.id);
       const git = gitByTask.get(task.id);
+      const activeRecheck = shared ? activeRecheckForTask(shared, task) : undefined;
+      const taskVerificationWait =
+        stage === 'delivered' || isWorking(task)
+          ? null
+          : activeRecheck
+            ? reviewVerificationWaitForTask(entry, task, now)
+            : stage === 'in_qa'
+              ? qaWait
+              : stage === 'in_review'
+                ? reviewVerificationWaitForTask(entry, task, now)
+                : workVerificationWaitForTask(entry, task, now);
+      if (taskVerificationWait && stage !== 'in_qa') {
+        verificationWaits.push({ jobId: task.id, display: taskVerificationWait });
+      }
       const wait = attention[0]
-        ? inputWait(attention[0])
+        ? taskVerificationWait
+          ? withVerificationWait(inputWait(attention[0]), taskVerificationWait)
+          : inputWait(attention[0])
         : this.taskWait(
             entry,
             task,
@@ -988,6 +1447,7 @@ export class MissionControlService {
             now,
             eligible,
             readiness,
+            taskVerificationWait,
           );
       const found = wait.waitDiagnostic?.capabilityStarvation;
       if (found) starved.push({ waitReason: wait.waitReason, diagnostic: found });
@@ -1051,6 +1511,10 @@ export class MissionControlService {
         ? 'delivered'
         : 'clarifying';
     const horizon = this.horizon(remaining, telemetry, stage);
+    const boardVerificationWait = pickHigherPriorityWait(verificationWaits);
+    if (boardVerificationWait?.needsTriage && bucket === 'active') {
+      bucket = 'needs_attention';
+    }
     const ownerNeeded = indicators.some((a) => a.kind === 'needsAuthor');
     const base: Wait = recovery
       ? diagnostic(
@@ -1103,7 +1567,7 @@ export class MissionControlService {
       state === 'paused_limit' ||
       indicators.length > 0 ||
       bucket === 'needs_attention';
-    const wait = !starvation
+    const preWait = !starvation
       ? base
       : attention
         ? withStarvation(base, starvation)
@@ -1113,6 +1577,17 @@ export class MissionControlService {
               : commonWaitReason(starvedItems.map(({ waitReason }) => waitReason)),
             starvation,
           );
+    const wait = !boardVerificationWait
+      ? preWait
+      : !recovery &&
+          !stalled &&
+          state !== 'paused_limit' &&
+          !indicators.length &&
+          (boardVerificationWait.needsTriage || !starvation)
+        ? starvation
+          ? withStarvation(verificationWaitResult(boardVerificationWait), starvation)
+          : verificationWaitResult(boardVerificationWait)
+        : withVerificationWait(preWait, boardVerificationWait);
     const issueNumber = shared?.projection?.parentIssueNumber ?? null;
     const activePulses = shared
       ? [...sharedPulses.values()]
@@ -1148,8 +1623,11 @@ export class MissionControlService {
         deferredTasks: countAttention(cards, 'deferred'),
         overdueTasks: countAttention(cards, 'overdue'),
         needsTriageTasks: cards.filter(
-          ({ attention, state }) =>
-            !attention?.length && (state === 'needs_human' || state === 'failed'),
+          ({ attention, state, waitDiagnostic }) =>
+            !attention?.length &&
+            (state === 'needs_human' ||
+              state === 'failed' ||
+              waitDiagnostic?.verificationWait?.needsTriage === true),
         ).length,
       },
       github: scope
@@ -1272,14 +1750,20 @@ export class MissionControlService {
     now: number,
     eligible: EligibleHosts,
     readiness: Readiness,
+    verificationWait: VerificationWaitDisplay | null = null,
   ): Wait {
     const { run, shared } = entry;
     if (stage === 'delivered' || isWorking(task)) return noWait;
-    if (task.state === 'failed' || task.state === 'needs_human' || state === 'paused')
-      return diagnostic('waiting_on_operator_triage', 'An operator needs to inspect the task');
+    if (task.state === 'failed' || task.state === 'needs_human' || state === 'paused') {
+      const base = diagnostic(
+        'waiting_on_operator_triage',
+        'An operator needs to inspect the task',
+      );
+      return verificationWait ? withVerificationWait(base, verificationWait) : base;
+    }
     const dependencyIds = task.dependsOn.filter((id) => !data.shipped.has(id));
-    if (dependencyIds.length)
-      return {
+    if (dependencyIds.length) {
+      const base: Wait = {
         waitReason: 'waiting_on_dependencies',
         waitDiagnostic: {
           code: 'waiting_dependencies',
@@ -1287,6 +1771,8 @@ export class MissionControlService {
           dependencyIds,
         },
       };
+      return verificationWait ? withVerificationWait(base, verificationWait) : base;
+    }
     // Starvation is only reported while the stage is unclaimed; a claimed stage
     // keeps its generic wait even if the claiming host goes on to drain.
     if (stage === 'in_qa') {
@@ -1298,6 +1784,9 @@ export class MissionControlService {
             eligible,
           )
         : undefined;
+      if (verificationWait) {
+        return combineVerificationWaitWithStarvation(starved, verificationWait);
+      }
       return (
         starved ?? diagnostic('waiting_on_qa_slot', 'Waiting for verified checks and integration')
       );
@@ -1311,21 +1800,43 @@ export class MissionControlService {
             eligible,
           )
         : undefined;
+      if (verificationWait) {
+        return combineVerificationWaitWithStarvation(starved, verificationWait);
+      }
       return starved ?? diagnostic('waiting_on_reviewer_slot', 'Waiting for a reviewer');
     }
-    if (state === 'paused_limit')
-      return diagnostic('quota_hibernating', 'Waiting for provider quota', 'provider_quota_hold');
+    if (verificationWait?.needsTriage) {
+      const starved = readiness.work(task)
+        ? this.starvation(
+            'waiting_on_worker_slot',
+            taskRequirements(task, entry, 'work'),
+            'dev',
+            eligible,
+          )
+        : undefined;
+      return combineVerificationWaitWithStarvation(starved, verificationWait);
+    }
+    if (state === 'paused_limit') {
+      const base = diagnostic(
+        'quota_hibernating',
+        'Waiting for provider quota',
+        'provider_quota_hold',
+      );
+      return verificationWait ? withVerificationWait(base, verificationWait) : base;
+    }
     const summary = run.summary;
     if (
       typeof summary?.availableMemoryMb === 'number' &&
       typeof summary.minimumMemoryMb === 'number' &&
       summary.availableMemoryMb < summary.minimumMemoryMb
-    )
-      return diagnostic(
+    ) {
+      const base = diagnostic(
         'memory_pressure',
         `${summary.availableMemoryMb} MB < ${summary.minimumMemoryMb} MB`,
         'low_host_memory',
       );
+      return verificationWait ? withVerificationWait(base, verificationWait) : base;
+    }
     const affinity: Task & { preferredActorId?: unknown; affinityUntil?: unknown } = task;
     const preferred = affinity.preferredActorId;
     const expiry =
@@ -1338,15 +1849,18 @@ export class MissionControlService {
       !busy.has(preferred)
     ) {
       const remainingSeconds = Math.ceil((expiry - now) / 1000);
-      return {
-        waitReason: 'waiting_on_worker_slot',
-        waitDiagnostic: {
-          code: 'rework_affinity_hold',
-          detail: `Preferred worker ${preferred} has ${remainingSeconds}s to claim`,
-          preferredActorId: preferred,
-          remainingSeconds,
-        },
-      };
+      {
+        const base: Wait = {
+          waitReason: 'waiting_on_worker_slot',
+          waitDiagnostic: {
+            code: 'rework_affinity_hold',
+            detail: `Preferred worker ${preferred} has ${remainingSeconds}s to claim`,
+            preferredActorId: preferred,
+            remainingSeconds,
+          },
+        };
+        return verificationWait ? withVerificationWait(base, verificationWait) : base;
+      }
     }
     // A specialist task nobody online can claim waits on the host, not a slot.
     const starved = readiness.work(task)
@@ -1357,6 +1871,11 @@ export class MissionControlService {
           eligible,
         )
       : undefined;
+    if (verificationWait) {
+      return starved
+        ? withVerificationWait(starved, verificationWait)
+        : verificationWaitResult(verificationWait);
+    }
     if (starved) return starved;
     const workers = live.filter(
       ({ role }) => role === 'worker' || roleFor(run, role)?.kind === 'worker',

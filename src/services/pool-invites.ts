@@ -768,6 +768,11 @@ const publicationKey = ({ runId, taskId, attempt }: PublicationTarget) =>
 
 export class PoolInvitesService {
   private readonly tenantId: string;
+
+  /** Read-only lookup for coordinator-authorized source-only verification bundle repository path. */
+  getVerificationBundleRepoPath(scope: SharedRepositoryIdentity): string | undefined {
+    return this.options.verificationBundleRepoPath?.(scope);
+  }
   private readonly storage: InviteStorage;
   private readonly coordinatorUrl: string;
   private readonly binaryBaseUrl: string;
@@ -3040,6 +3045,11 @@ export class PoolInvitesService {
     allowWaitingVerificationWorkAssignment?: boolean;
     waitingJobId?: string;
     waitingTransferKey?: string;
+    allowLegacyVerificationRecheck?: {
+      expectedTaskAttempt: number;
+      priorProducerAssignmentId: string;
+      policyDigest: string;
+    };
     job?: {
       checkId: string;
       profileVersion: string;
@@ -3324,7 +3334,19 @@ export class PoolInvitesService {
       }
       const target = params.target;
       const task = this.options.store.getTask(this.tenantId, target.taskId);
-      if (!task || task.crewRunId !== params.runId || task.attempt !== target.workAttempt) {
+      const legacyRecheck = params.allowLegacyVerificationRecheck;
+      const recheckMatched = Boolean(
+        legacyRecheck &&
+        task &&
+        policyDigest === legacyRecheck.policyDigest &&
+        task.attempt === legacyRecheck.expectedTaskAttempt &&
+        target.workAttempt === legacyRecheck.expectedTaskAttempt - 1,
+      );
+      if (
+        !task ||
+        task.crewRunId !== params.runId ||
+        (!recheckMatched && task.attempt !== target.workAttempt)
+      ) {
         throw new PostboxError(
           'CONFLICT',
           'review bundle target does not match current task attempt',
@@ -3356,7 +3378,11 @@ export class PoolInvitesService {
           entry.runId === params.runId &&
           entry.taskId === target.taskId &&
           entry.attempt === target.workAttempt &&
-          entry.state === 'completed',
+          (entry.state === 'completed' ||
+            (recheckMatched &&
+              legacyRecheck &&
+              entry.assignmentId === legacyRecheck.priorProducerAssignmentId &&
+              entry.state === 'fenced')),
       );
       if (!workAssignment) {
         throw new PostboxError(
@@ -4154,6 +4180,7 @@ export class PoolInvitesService {
     actualPaths?: readonly string[];
     diffDigest?: string;
     authorizeBeforeCommit: () => void;
+    onDeferredRecord?: (record: SharedVerificationBundleRecord, rollbackFile: () => void) => void;
   }): Promise<VerificationBundleUploadOutput> {
     const bundleDigest = computeSourceBundleDigest({
       baseSha: params.baseSha,
@@ -4248,7 +4275,7 @@ export class PoolInvitesService {
           }
         }
         try {
-          const bundles = (metadata.coordination.verificationBundles ??= []);
+          const bundles = metadata.coordination.verificationBundles ?? [];
           const prior = bundles.find((entry) => entry.transferKey === params.transferKey);
           if (prior) {
             if (
@@ -4283,8 +4310,28 @@ export class PoolInvitesService {
             ...(params.diffDigest !== undefined ? { diffDigest: params.diffDigest } : {}),
             createdAt,
           };
-          bundles.push(record);
-          this.options.store.putSharedRun(metadata);
+          if (params.onDeferredRecord) {
+            const rollbackFile = () => {
+              if (!weLinked) return;
+              try {
+                unlinkSync(dest);
+              } catch (unlinkErr) {
+                const code = (unlinkErr as NodeJS.ErrnoException)?.code;
+                logger.warn(
+                  {
+                    event: 'verification_bundle_rollback_unlink_failed',
+                    transferKey: params.transferKey,
+                    code: typeof code === 'string' ? code : 'unknown',
+                  },
+                  'failed to unlink staged verification bundle during deferred rollback',
+                );
+              }
+            };
+            params.onDeferredRecord(record, rollbackFile);
+          } else {
+            (metadata.coordination.verificationBundles ??= []).push(record);
+            this.options.store.putSharedRun(metadata);
+          }
         } catch (txErr) {
           if (weLinked) {
             try {
@@ -4508,6 +4555,12 @@ export class PoolInvitesService {
     target: VerificationTargetIdentity;
     transferKey?: string;
     baseSha?: string;
+    allowLegacyVerificationRecheck?: {
+      expectedTaskAttempt: number;
+      priorProducerAssignmentId: string;
+      policyDigest: string;
+    };
+    onDeferredRecord?: (record: SharedVerificationBundleRecord, rollbackFile: () => void) => void;
   }): Promise<VerificationBundleUploadOutput> {
     const checkState = () =>
       this.options.store.transaction(() =>
@@ -4516,6 +4569,9 @@ export class PoolInvitesService {
           runId: params.runId,
           stage: params.stage,
           target: params.target,
+          ...(params.allowLegacyVerificationRecheck
+            ? { allowLegacyVerificationRecheck: params.allowLegacyVerificationRecheck }
+            : {}),
         }),
       );
 
@@ -4647,6 +4703,7 @@ export class PoolInvitesService {
           );
         }
       },
+      ...(params.onDeferredRecord ? { onDeferredRecord: params.onDeferredRecord } : {}),
     });
   }
 

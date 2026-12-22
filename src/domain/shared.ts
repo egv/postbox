@@ -878,6 +878,7 @@ export interface SharedCoordinationState {
   verificationBundles?: SharedVerificationBundleRecord[];
   verificationEvidence?: SharedRetainedVerificationEvidence[];
   waitingCandidates?: SharedWaitingCandidateRecord[];
+  legacyVerificationRechecks?: SharedLegacyVerificationRecheckRecord[];
 }
 
 export interface SharedAdmitInput extends SharedEnvelope {
@@ -907,10 +908,14 @@ export interface SharedReconcileInput extends SharedEnvelope {
 }
 export interface SharedProjectionIntent {
   key: string;
-  kind: 'issue' | 'child' | 'dependency' | 'dashboard' | 'question';
+  kind: 'issue' | 'child' | 'dependency' | 'dashboard' | 'question' | 'verification_alert';
   questionId?: string;
   taskId?: string;
   dependencyId?: string;
+  alertKey?: string;
+  noticeKind?: 'escalation' | 'missing_capability';
+  alertStatus?: 'active' | 'cleared';
+  clearedAt?: string;
   marker: string;
   state: 'pending' | 'sending' | 'confirmed' | 'uncertain' | 'blocked';
   owner?: string;
@@ -1242,6 +1247,41 @@ export interface SharedVerificationBundleRecord {
   actualPaths?: string[];
   diffDigest?: string;
   createdAt: string;
+}
+
+export type SharedLegacyVerificationRecheckState =
+  'checking' | 'review_ready' | 'cleared' | 'failed';
+
+export interface SharedLegacyVerificationRecheckRecord {
+  recheckId: string;
+  requestId: string;
+  scopeId: string;
+  runId: string;
+  taskId: string;
+  sourceAttempt: number;
+  currentTaskAttempt: number;
+  priorReviewId: string;
+  priorProducerAssignmentId: string;
+  originalProducerMemberId: string;
+  originalProducerUserId: string;
+  baseSha: string;
+  commitSha: string;
+  treeSha: string;
+  sourceDigest: string;
+  checksDigest: string;
+  policyDigest: string;
+  requiredChecksDigest: string;
+  requiredChecks: string[];
+  transferKey: string;
+  verificationJobIds: string[];
+  state: SharedLegacyVerificationRecheckState;
+  confirmedByUserId: string;
+  confirmedByCredentialId: string;
+  confirmVerificationOnly: true;
+  createdAt: string;
+  updatedAt: string;
+  clearedByReviewId?: string;
+  failedByReviewId?: string;
 }
 
 export type SharedWaitingCandidateResumeState =

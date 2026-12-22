@@ -24,6 +24,7 @@ import {
   VERIFICATION_WAIT_REASON_LABELS,
   VERIFICATION_WAIT_STAGE_LABELS,
   formatVerificationWaitAge,
+  resolveSafeVerificationCapability,
 } from '../domain/verification-wait';
 import type { PipelineStage } from '../domain/wave1-types';
 import {
@@ -281,6 +282,200 @@ export function renderVerificationWaitNotices(
   return lines;
 }
 
+export type VerificationAlertEscalationKind =
+  'wait_timeout' | 'budget_exhausted' | 'non_retryable_unknown' | 'suspect';
+
+export interface VerificationAlertKeyInput {
+  readonly scopeId: string;
+  readonly runId: string;
+  readonly stage: VerificationWaitDiagnostic['stage'];
+  readonly taskId?: string;
+  readonly attempt?: number;
+  readonly jobId: string;
+  readonly escalationKind: VerificationAlertEscalationKind;
+  readonly transitionMarker: string;
+}
+
+const verificationAlertKeyPattern = /^[a-f0-9]{64}$/;
+const verificationAlertMarkerPattern =
+  /^<!-- postbox-verification-alert:([a-f0-9]{64}) -->(?:\r?\n|$)/;
+
+/**
+ * Computes a stable, opaque SHA-256 event key for one authoritative C6 verification
+ * escalation transition. Deliberately excludes elapsed wait age so repeated polls
+ * never duplicate the same escalation. Never echoed directly as raw identifiers.
+ */
+export function deriveVerificationAlertKey(input: VerificationAlertKeyInput): string {
+  return digest(
+    canonicalCrewPayload({
+      scopeId: input.scopeId,
+      runId: input.runId,
+      stage: input.stage,
+      ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+      ...(input.attempt !== undefined ? { attempt: input.attempt } : {}),
+      jobId: input.jobId,
+      escalationKind: input.escalationKind,
+      transitionMarker: input.transitionMarker,
+    }),
+  );
+}
+
+export function formatVerificationAlertMarker(alertKey: string): string {
+  if (!verificationAlertKeyPattern.test(alertKey)) {
+    throw new PostboxError('BAD_REQUEST', 'invalid verification alert key');
+  }
+  return '<!-- postbox-verification-alert:' + alertKey + ' -->';
+}
+
+export function parseVerificationAlertMarker(body: string): string | undefined {
+  return verificationAlertMarkerPattern.exec(body)?.[1];
+}
+
+/**
+ * Renders one sanitized durable verification alert comment using the merged #83
+ * formatter. Returns `null` for invalid diagnostics or ordinary recoverable waits
+ * (`needsTriage !== true`), and never echoes `eventKey`, raw `checkId`, or private IDs.
+ */
+export function renderVerificationAlertComment(
+  alertKey: string,
+  notice: VerificationWaitNoticeInput,
+): string | null {
+  if (!verificationAlertKeyPattern.test(alertKey)) {
+    throw new PostboxError('BAD_REQUEST', 'invalid verification alert key');
+  }
+  if (!notice || !isValidVerificationWaitDiagnostic(notice.diagnostic)) return null;
+  if (notice.diagnostic.needsTriage !== true) return null;
+  const lines = renderVerificationWaitNotices([notice]);
+  if (!lines.length) return null;
+  return [formatVerificationAlertMarker(alertKey), '### Verification alert', '', ...lines].join(
+    '\n',
+  );
+}
+
+export function createVerificationAlertIntent(params: {
+  readonly alertKey: string;
+  readonly notice: VerificationWaitNoticeInput;
+  readonly desiredRevision: number;
+  readonly taskId?: string;
+}): SharedProjectionIntent | null {
+  const body = renderVerificationAlertComment(params.alertKey, params.notice);
+  if (body === null) return null;
+  return {
+    key: 'verification_alert:' + params.alertKey,
+    kind: 'verification_alert',
+    noticeKind: 'escalation',
+    alertKey: params.alertKey,
+    alertStatus: 'active',
+    ...(params.taskId ? { taskId: params.taskId } : {}),
+    marker: formatVerificationAlertMarker(params.alertKey),
+    body,
+    payloadHash: digest(canonicalCrewPayload({ body })),
+    desiredRevision: params.desiredRevision,
+    state: 'pending',
+    generation: 0,
+    retries: 0,
+  };
+}
+
+export interface CapabilityMissingAlertKeyInput {
+  readonly scopeId: string;
+  readonly runId: string;
+  readonly stage: VerificationWaitDiagnostic['stage'];
+  readonly taskId?: string;
+  readonly attempt?: number;
+  readonly capability: string;
+}
+
+export interface CapabilityMissingNoticeInput {
+  readonly label?: string;
+  readonly stage: VerificationWaitDiagnostic['stage'];
+  readonly missingCapability: string;
+  readonly onlineHostsChecked: number;
+}
+
+/**
+ * Computes a stable, opaque SHA-256 key for one confirmed missing-capability
+ * notice bound strictly to (scope, run, stage, task, attempt, capability).
+ * Excludes jobId and wait age so re-polls and C6 30-minute sweeps never duplicate.
+ */
+export function deriveCapabilityMissingAlertKey(input: CapabilityMissingAlertKeyInput): string {
+  return digest(
+    canonicalCrewPayload({
+      noticeKind: 'missing_capability',
+      scopeId: input.scopeId,
+      runId: input.runId,
+      stage: input.stage,
+      ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+      ...(input.attempt !== undefined ? { attempt: input.attempt } : {}),
+      capability: input.capability.trim(),
+    }),
+  );
+}
+
+/**
+ * Renders one sanitized, non-triage durable missing-capability notice comment
+ * using the existing #83 capability-starvation helper. Unsafe capability tags
+ * are replaced with the generic capability label; raw checkIds, paths, tokens,
+ * and private IDs are never echoed.
+ */
+export function renderCapabilityMissingNoticeComment(
+  alertKey: string,
+  notice: CapabilityMissingNoticeInput,
+): string | null {
+  if (!verificationAlertKeyPattern.test(alertKey)) {
+    throw new PostboxError('BAD_REQUEST', 'invalid verification alert key');
+  }
+  if (!notice || typeof notice.missingCapability !== 'string') return null;
+  const trimmed = notice.missingCapability.trim();
+  if (!trimmed) return null;
+  const safeCapability = resolveSafeVerificationCapability(trimmed);
+  const safeLabel = sanitizeNoticeLabel(notice.label);
+  const stageLabel = VERIFICATION_WAIT_STAGE_LABELS[notice.stage];
+  const label = safeLabel ? `${safeLabel} (${stageLabel})` : stageLabel;
+  const lines = renderCapabilityStarvationNotice([
+    {
+      label,
+      diagnostic: {
+        required: [safeCapability],
+        missing: [safeCapability],
+        onlineHostsChecked: Math.max(0, Math.floor(notice.onlineHostsChecked)),
+      },
+    },
+  ]);
+  if (!lines.length) return null;
+  return [
+    formatVerificationAlertMarker(alertKey),
+    '### Missing verification capability',
+    '',
+    ...lines,
+  ].join('\n');
+}
+
+export function createCapabilityMissingNoticeIntent(params: {
+  readonly alertKey: string;
+  readonly notice: CapabilityMissingNoticeInput;
+  readonly desiredRevision: number;
+  readonly taskId?: string;
+}): SharedProjectionIntent | null {
+  const body = renderCapabilityMissingNoticeComment(params.alertKey, params.notice);
+  if (body === null) return null;
+  return {
+    key: 'verification_alert:' + params.alertKey,
+    kind: 'verification_alert',
+    noticeKind: 'missing_capability',
+    alertKey: params.alertKey,
+    alertStatus: 'active',
+    ...(params.taskId ? { taskId: params.taskId } : {}),
+    marker: formatVerificationAlertMarker(params.alertKey),
+    body,
+    payloadHash: digest(canonicalCrewPayload({ body })),
+    desiredRevision: params.desiredRevision,
+    state: 'pending',
+    generation: 0,
+    retries: 0,
+  };
+}
+
 const stageLabels: Record<PipelineStage, CanonicalGitHubStageLabel> = {
   clarifying: 'postbox',
   queued: 'postbox',
@@ -410,7 +605,10 @@ export class SharedGitHubProjector {
             intent.state = 'pending';
           }
         }
+        // P3-1: Cleared verification alert intents are skipped rather than edited/deleted so posted
+        // comments remain immutable historical records (matching question comments) while the live dashboard drops them.
         if (
+          (intent.kind === 'verification_alert' && intent.alertStatus === 'cleared') ||
           (intent.state === 'confirmed' && intent.kind !== 'dashboard') ||
           intent.state === 'blocked' ||
           (intent.nextAttemptAt && Date.parse(intent.nextAttemptAt) > this.clock.now().getTime())
@@ -454,6 +652,8 @@ export class SharedGitHubProjector {
             )
           )
             throw new PostboxError('STALE_REVISION', 'question is no longer open');
+          if (saved.kind === 'verification_alert' && saved.alertStatus !== 'active')
+            throw new PostboxError('STALE_REVISION', 'verification alert is no longer active');
           wrote = true;
         });
       };
@@ -588,6 +788,45 @@ export class SharedGitHubProjector {
           }
           if (!comment.appCreator || comment.body !== body)
             throw new PostboxError('UNCERTAIN', 'unverified question response');
+          remoteId = comment.id;
+        } else if (intent.kind === 'verification_alert') {
+          if (intent.alertStatus !== 'active')
+            throw new PostboxError('STALE_REVISION', 'verification alert is no longer active');
+          if (
+            !intent.alertKey ||
+            !intent.body ||
+            intent.marker !== formatVerificationAlertMarker(intent.alertKey) ||
+            digest(canonicalCrewPayload({ body: intent.body })) !== intent.payloadHash
+          )
+            throw new PostboxError('CONFLICT', 'verification alert projection payload changed');
+          const candidates = intent.remoteId
+            ? [await this.github.getComment(scope, intent.remoteId)]
+            : (await this.github.comments(scope, projection.parentIssueNumber)).filter(
+                (comment) =>
+                  comment.appCreator &&
+                  parseVerificationAlertMarker(comment.body) === intent.alertKey,
+              );
+          if (candidates.length > 1)
+            throw new PostboxError('CONFLICT', 'multiple App verification alert markers');
+          let comment = candidates[0];
+          if (comment && (!comment.appCreator || comment.body !== intent.body))
+            throw new PostboxError(
+              'CONFLICT',
+              'verification alert comment ownership or body changed',
+            );
+          if (!comment) {
+            if (wasUnknown)
+              throw new PostboxError('UNCERTAIN', 'unknown verification alert awaiting readback');
+            comment = await this.github.writeComment(
+              scope,
+              projection.parentIssueNumber,
+              intent.body,
+              undefined,
+              authorizeWrite,
+            );
+          }
+          if (!comment.appCreator || comment.body !== intent.body)
+            throw new PostboxError('UNCERTAIN', 'unverified verification alert response');
           remoteId = comment.id;
         } else {
           let comment;
@@ -779,8 +1018,17 @@ export class SharedGitHubProjector {
     return this.store.transaction(() => {
       authorize();
       const { metadata, projection } = load();
+      // P3-3: Cleared-unconfirmed verification alerts can never be sent, so exclude them from pending/uncertain/blocked counts.
       const count = (state: SharedProjectionIntent['state']) =>
-        projection.intents.filter((i) => i.state === state).length;
+        projection.intents.filter(
+          (i) =>
+            i.state === state &&
+            !(
+              i.kind === 'verification_alert' &&
+              i.alertStatus === 'cleared' &&
+              state !== 'confirmed'
+            ),
+        ).length;
       const uncertain = count('uncertain') + count('sending');
       const blocked =
         count('blocked') + Object.keys(metadata.reconciliation?.decisions ?? {}).length;

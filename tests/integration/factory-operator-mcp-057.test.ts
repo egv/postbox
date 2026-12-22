@@ -634,6 +634,29 @@ describe('auth and listener enforcement', () => {
       ['factory_task_retry', { runId: 'run', taskId: 'task' }],
       ['factory_key_revoke', { keyId: 'key' }],
       ['factory_account_set_enabled', { accountId: 'acct', enabled: false }],
+      [
+        'factory_verification_recheck',
+        {
+          requestId: 'req-forbid-1',
+          dryRun: true,
+          confirmVerificationOnly: true,
+          scopeId: 'scope',
+          runId: 'run',
+          taskId: 'task',
+          expectedRevision: 0,
+          expectedTaskAttempt: 1,
+          sourceAttempt: 0,
+          priorReviewId: 'rev-1',
+          originalProducerMemberId: 'member-1',
+          originalProducerUserId: 'user-1',
+          baseSha: 'a'.repeat(40),
+          commitSha: 'b'.repeat(40),
+          treeSha: 'c'.repeat(40),
+          sourceDigest: 'd'.repeat(64),
+          checksDigest: 'e'.repeat(64),
+          policyDigest: 'f'.repeat(64),
+        },
+      ],
     ];
     for (const client of [runnerClient, watcherClient])
       for (const [name, args] of valid) {

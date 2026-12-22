@@ -4,7 +4,15 @@ import {
   type VerificationWaitDiagnostic,
 } from '../../src/contracts/mission-control';
 import {
+  createCapabilityMissingNoticeIntent,
+  createVerificationAlertIntent,
+  deriveCapabilityMissingAlertKey,
+  deriveVerificationAlertKey,
+  formatVerificationAlertMarker,
+  parseVerificationAlertMarker,
+  renderCapabilityMissingNoticeComment,
   renderCapabilityStarvationNotice,
+  renderVerificationAlertComment,
   renderVerificationWaitNotices,
   verificationWaitNoticeKey,
   type VerificationWaitNoticeInput,
@@ -312,5 +320,251 @@ describe('verification wait notice formatting', () => {
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain('QA');
     expect(lines[0]).toContain('ios-arm64');
+  });
+});
+
+describe('verification alert intent helpers', () => {
+  it('derives stable opaque SHA-256 alert keys bound to scope/run/stage/task/attempt/escalation/transition', () => {
+    const base = {
+      scopeId: 'scope-private',
+      runId: 'run-private',
+      stage: 'qa' as const,
+      taskId: 'task-private',
+      attempt: 2,
+      jobId: 'job-private',
+      escalationKind: 'wait_timeout' as const,
+      transitionMarker: '2026-12-22T18:30:00.000Z',
+    };
+    const key1 = deriveVerificationAlertKey(base);
+    const key2 = deriveVerificationAlertKey({ ...base });
+    expect(key1).toMatch(/^[a-f0-9]{64}$/);
+    expect(key1).toBe(key2);
+    expect(key1).not.toContain('scope-private');
+    expect(key1).not.toContain('run-private');
+    expect(key1).not.toContain('task-private');
+    expect(key1).not.toContain('job-private');
+
+    expect(deriveVerificationAlertKey({ ...base, scopeId: 'scope-other' })).not.toBe(key1);
+    expect(deriveVerificationAlertKey({ ...base, runId: 'run-other' })).not.toBe(key1);
+    expect(deriveVerificationAlertKey({ ...base, stage: 'review' })).not.toBe(key1);
+    expect(deriveVerificationAlertKey({ ...base, taskId: 'task-other' })).not.toBe(key1);
+    expect(deriveVerificationAlertKey({ ...base, attempt: 3 })).not.toBe(key1);
+    expect(deriveVerificationAlertKey({ ...base, escalationKind: 'budget_exhausted' })).not.toBe(
+      key1,
+    );
+    expect(
+      deriveVerificationAlertKey({ ...base, transitionMarker: '2026-12-22T19:00:00.000Z' }),
+    ).not.toBe(key1);
+  });
+
+  it('round-trips alert markers and rejects malformed markers', () => {
+    const alertKey = deriveVerificationAlertKey({
+      scopeId: 'scope-a',
+      runId: 'run-a',
+      stage: 'review',
+      jobId: 'job-a',
+      escalationKind: 'suspect',
+      transitionMarker: 'g1',
+    });
+    const marker = formatVerificationAlertMarker(alertKey);
+    expect(marker).toBe(`<!-- postbox-verification-alert:${alertKey} -->`);
+    expect(parseVerificationAlertMarker(`${marker}\n### Verification alert\n`)).toBe(alertKey);
+    expect(parseVerificationAlertMarker('<!-- postbox-verification-alert:not-a-sha -->')).toBe(
+      undefined,
+    );
+    expect(() => formatVerificationAlertMarker('bad-key')).toThrow();
+  });
+
+  it('never renders or creates alert intents for ordinary waiting or invalid diagnostics', () => {
+    const alertKey = deriveVerificationAlertKey({
+      scopeId: 'scope-a',
+      runId: 'run-a',
+      stage: 'qa',
+      jobId: 'job-a',
+      escalationKind: 'wait_timeout',
+      transitionMarker: 't1',
+    });
+    expect(
+      renderVerificationAlertComment(alertKey, {
+        label: 'QA',
+        eventKey: 'RAW_EVENT_KEY',
+        diagnostic: waitingDiagnostic(),
+      }),
+    ).toBeNull();
+    expect(
+      createVerificationAlertIntent({
+        alertKey,
+        desiredRevision: 3,
+        notice: {
+          label: 'QA',
+          diagnostic: waitingDiagnostic(),
+        },
+      }),
+    ).toBeNull();
+    expect(
+      createVerificationAlertIntent({
+        alertKey,
+        desiredRevision: 3,
+        notice: {
+          label: 'QA',
+          diagnostic: waitingDiagnostic({ needsTriage: true }),
+        },
+      }),
+    ).toBeNull();
+  });
+
+  it('creates sanitized verification_alert intents without leaking private labels, checkId, or eventKey', () => {
+    const alertKey = deriveVerificationAlertKey({
+      scopeId: 'scope-secret',
+      runId: 'run-secret',
+      stage: 'qa',
+      taskId: 'task-secret',
+      attempt: 1,
+      jobId: 'job-secret',
+      escalationKind: 'budget_exhausted',
+      transitionMarker: '2026-12-22T18:30:00.000Z',
+    });
+    const intent = createVerificationAlertIntent({
+      alertKey,
+      taskId: 'task-secret',
+      desiredRevision: 7,
+      notice: {
+        label: 'Check /tmp/private/check ghp_secretToken123456',
+        eventKey: 'PRIVATE_EVENT_KEY_CANARY',
+        diagnostic: {
+          stage: 'qa',
+          capability: 'ios-arm64',
+          ageSeconds: 3600,
+          replacementsUsed: 1,
+          maxReplacements: 1,
+          reason: 'replacement_exhausted',
+          attention: 'exhausted',
+          needsTriage: true,
+          escalation: 'replacement_exhausted',
+          nextAction: 'inspect_exhausted_verification',
+        },
+      },
+    });
+    expect(intent).not.toBeNull();
+    expect(intent!.kind).toBe('verification_alert');
+    expect(intent!.key).toBe(`verification_alert:${alertKey}`);
+    expect(intent!.alertKey).toBe(alertKey);
+    expect(intent!.alertStatus).toBe('active');
+    expect(intent!.state).toBe('pending');
+    expect(intent!.desiredRevision).toBe(7);
+    expect(intent!.marker).toBe(`<!-- postbox-verification-alert:${alertKey} -->`);
+    expect(intent!.body).toContain('### Verification alert');
+    expect(intent!.body).toContain('Replacement budget exhausted');
+    expect(intent!.body).toContain('capability: ios-arm64');
+    expect(intent!.body).not.toContain('PRIVATE_EVENT_KEY_CANARY');
+    expect(intent!.body).not.toContain('/tmp/private/check');
+    expect(intent!.body).not.toContain('ghp_secretToken123456');
+    expect(intent!.body).not.toContain('scope-secret');
+    expect(intent!.body).not.toContain('run-secret');
+    expect(intent!.body).not.toContain('task-secret');
+    expect(intent!.body).not.toContain('job-secret');
+  });
+
+  it('derives opaque missing-capability alert keys bound to (scope, run, stage, task, attempt, capability)', () => {
+    const base = {
+      scopeId: 'scope-private',
+      runId: 'run-private',
+      stage: 'qa' as const,
+      taskId: 'task-private',
+      attempt: 1,
+      capability: 'ios-arm64',
+    };
+    const key1 = deriveCapabilityMissingAlertKey(base);
+    const key2 = deriveCapabilityMissingAlertKey({ ...base, capability: '  ios-arm64  ' });
+    expect(key1).toMatch(/^[a-f0-9]{64}$/);
+    expect(key1).toBe(key2);
+    expect(key1).not.toContain('scope-private');
+    expect(key1).not.toContain('run-private');
+    expect(key1).not.toContain('task-private');
+    expect(key1).not.toContain('ios-arm64');
+
+    expect(deriveCapabilityMissingAlertKey({ ...base, scopeId: 'scope-other' })).not.toBe(key1);
+    expect(deriveCapabilityMissingAlertKey({ ...base, runId: 'run-other' })).not.toBe(key1);
+    expect(deriveCapabilityMissingAlertKey({ ...base, stage: 'review' })).not.toBe(key1);
+    expect(deriveCapabilityMissingAlertKey({ ...base, taskId: 'task-other' })).not.toBe(key1);
+    expect(deriveCapabilityMissingAlertKey({ ...base, attempt: 2 })).not.toBe(key1);
+    expect(deriveCapabilityMissingAlertKey({ ...base, capability: 'macos-arm64' })).not.toBe(key1);
+    expect(
+      deriveCapabilityMissingAlertKey({
+        ...base,
+      }),
+    ).not.toBe(
+      deriveVerificationAlertKey({
+        scopeId: base.scopeId,
+        runId: base.runId,
+        stage: base.stage,
+        taskId: base.taskId,
+        attempt: base.attempt,
+        jobId: 'job-1',
+        escalationKind: 'wait_timeout',
+        transitionMarker: 't1',
+      }),
+    );
+  });
+
+  it('renders and builds sanitized non-triage missing-capability notice intents', () => {
+    const alertKey = deriveCapabilityMissingAlertKey({
+      scopeId: 'scope-secret',
+      runId: 'run-secret',
+      stage: 'qa',
+      attempt: 1,
+      capability: 'ios-arm64',
+    });
+    const comment = renderCapabilityMissingNoticeComment(alertKey, {
+      label: 'QA /tmp/private ghp_secretToken123456',
+      stage: 'qa',
+      missingCapability: 'ios-arm64',
+      onlineHostsChecked: 1,
+    });
+    expect(comment).not.toBeNull();
+    expect(comment).toContain(`<!-- postbox-verification-alert:${alertKey} -->`);
+    expect(comment).toContain('Waiting on specialist host (missing: ios-arm64)');
+    expect(comment).not.toContain('/tmp/private');
+    expect(comment).not.toContain('ghp_secretToken123456');
+    expect(comment).not.toContain('scope-secret');
+    expect(comment).not.toContain('run-secret');
+    expect(comment).not.toMatch(
+      /Timed wait escalation|Manual triage|Replacement budget exhausted/i,
+    );
+
+    const sanitizedTokenComment = renderCapabilityMissingNoticeComment(alertKey, {
+      label: 'QA',
+      stage: 'qa',
+      missingCapability: 'ghp_secretCanaryToken1234567890',
+      onlineHostsChecked: 0,
+    });
+    expect(sanitizedTokenComment).toContain(GENERIC_VERIFICATION_CAPABILITY);
+    expect(sanitizedTokenComment).not.toContain('ghp_secretCanaryToken1234567890');
+
+    const intent = createCapabilityMissingNoticeIntent({
+      alertKey,
+      desiredRevision: 4,
+      notice: {
+        label: 'QA',
+        stage: 'qa',
+        missingCapability: 'ios-arm64',
+        onlineHostsChecked: 0,
+      },
+    });
+    expect(intent).not.toBeNull();
+    expect(intent!.kind).toBe('verification_alert');
+    expect(intent!.noticeKind).toBe('missing_capability');
+    expect(intent!.alertKey).toBe(alertKey);
+    expect(intent!.alertStatus).toBe('active');
+    expect(intent!.state).toBe('pending');
+    expect(intent!.desiredRevision).toBe(4);
+    expect(
+      renderCapabilityMissingNoticeComment(alertKey, {
+        label: 'QA',
+        stage: 'qa',
+        missingCapability: '   ',
+        onlineHostsChecked: 0,
+      }),
+    ).toBeNull();
   });
 });

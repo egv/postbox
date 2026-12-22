@@ -1731,12 +1731,15 @@ function paintBoard(board) {
     if (!waves.has(task.waveIndex)) waves.set(task.waveIndex, []);
     waves.get(task.waveIndex).push(task);
   }
+  const boardVw =
+    board.stage !== 'delivered' ? safeVerificationWait(board.waitDiagnostic?.verificationWait) : null;
+  if (boardVw) {
+    target.append(el('p', formatVerificationWaitLine(boardVw), boardVw.needsTriage ? 'tag amber' : 'muted'));
+  }
   if (!waves.size) {
     target.append(board.waitReason === 'waiting_on_operator_triage'
       ? el('p', 'Planning is blocked. Operator attention required.', 'tag amber')
       : el('p', 'Waiting for the task plan.', 'muted'));
-    const boardVw = safeVerificationWait(board.waitDiagnostic?.verificationWait);
-    if (boardVw) target.append(el('p', formatVerificationWaitLine(boardVw), boardVw.needsTriage ? 'tag amber' : 'muted'));
     boardTimelines = timelines;
     return;
   }
