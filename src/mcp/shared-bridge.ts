@@ -8,6 +8,7 @@ import {
   ErrorCode,
 } from '@modelcontextprotocol/sdk/types.js';
 import { validateRunnerConfiguration, type RunnerConfiguration } from '../adapters/shared-runner';
+import { poolInviteContract } from '../contracts/runner-pool';
 import {
   sharedCatalog,
   sharedCorrelationId,
@@ -45,19 +46,49 @@ export function createSharedBridge(config: RunnerConfiguration): Server {
   );
   const shutdown = new AbortController();
   server.onclose = () => shutdown.abort();
-  const tools = new Map(sharedCatalog.map((tool) => [tool.name, tool]));
+  const bundleTools = [
+    poolInviteContract.verificationBundleUpload,
+    poolInviteContract.verificationBundleRead,
+  ];
+  type BridgeTool = {
+    name: string;
+    description: string;
+    path: string;
+    inputSchema: unknown;
+    outputSchema: Parameters<typeof Value.Check>[0];
+    maxRequestBytes: number;
+    maxResponseBytes: number;
+    timeoutMs: number;
+  };
   const errorSchema = sharedDefinition('Error');
-  const outputs = new Map(
-    sharedCatalog.map((tool) => [
-      tool.name,
-      sharedDefinition(tool.outputSchema.$ref.replace('#/$defs/', '')),
-    ]),
-  );
-  server.setRequestHandler(ListToolsRequestSchema, () => ({
-    tools: sharedCatalog.map((tool) => ({
+  const toolList: BridgeTool[] = [
+    ...sharedCatalog.map((tool) => ({
       name: tool.name,
       description: tool.description,
+      path: tool.http.path,
       inputSchema: sharedSchema(tool.name.slice('postbox_shared_'.length) as SharedOperation),
+      outputSchema: sharedDefinition(tool.outputSchema.$ref.replace('#/$defs/', '')),
+      maxRequestBytes: MAX_BYTES,
+      maxResponseBytes: MAX_BYTES,
+      timeoutMs: 10000,
+    })),
+    ...bundleTools.map((tool) => ({
+      name: tool.tool,
+      description: tool.description,
+      path: tool.path,
+      inputSchema: tool.inputSchema,
+      outputSchema: tool.outputSchema,
+      maxRequestBytes: 'bodyLimit' in tool ? tool.bodyLimit : MAX_BYTES,
+      maxResponseBytes: tool.maxResponseBytes,
+      timeoutMs: 30000,
+    })),
+  ];
+  const tools = new Map(toolList.map((tool) => [tool.name, tool]));
+  server.setRequestHandler(ListToolsRequestSchema, () => ({
+    tools: toolList.map((tool) => ({
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.inputSchema,
     })),
   }));
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
@@ -78,12 +109,28 @@ export function createSharedBridge(config: RunnerConfiguration): Server {
       return failure('UNAUTHENTICATED', 'invalid credential');
     }
     try {
-      const response = await fetch(new URL(tool.http.path, config.coordinatorUrl), {
+      const framedRequestBytes = Buffer.byteLength(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: extra.requestId,
+          method: 'tools/call',
+          params: request.params,
+        }),
+        'utf8',
+      );
+      if (framedRequestBytes > tool.maxRequestBytes) {
+        return failure('INVALID_BODY', 'framed MCP request exceeds size limit');
+      }
+      const response = await fetch(new URL(tool.path, config.coordinatorUrl), {
         method: 'POST',
         redirect: 'error',
         headers: { authorization: `Bearer ${bearer}`, 'content-type': 'application/json' },
         body: JSON.stringify(request.params.arguments ?? {}),
-        signal: AbortSignal.any([shutdown.signal, extra.signal, AbortSignal.timeout(10000)]),
+        signal: AbortSignal.any([
+          shutdown.signal,
+          extra.signal,
+          AbortSignal.timeout(tool.timeoutMs),
+        ]),
       });
       const reader = response.body?.getReader();
       if (!reader) throw new Error('invalid coordinator response');
@@ -94,7 +141,7 @@ export function createSharedBridge(config: RunnerConfiguration): Server {
           const next = await reader.read();
           if (next.done) break;
           bytes += next.value.byteLength;
-          if (bytes > MAX_BYTES) throw new Error('invalid coordinator response');
+          if (bytes > tool.maxResponseBytes) throw new Error('invalid coordinator response');
           chunks.push(next.value);
         }
       } finally {
@@ -103,12 +150,24 @@ export function createSharedBridge(config: RunnerConfiguration): Server {
       const value: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       if (!value || typeof value !== 'object' || Array.isArray(value))
         throw new Error('invalid coordinator response');
-      if (!Value.Check(response.ok ? outputs.get(tool.name)! : errorSchema, value))
+      if (!Value.Check(response.ok ? tool.outputSchema : errorSchema, value))
         throw new Error('invalid coordinator response');
-      return {
+      const mcpResult = {
         content: [{ type: 'text' as const, text: JSON.stringify(value) }],
         ...(!response.ok ? { isError: true } : {}),
       };
+      const framedResponseBytes = Buffer.byteLength(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: extra.requestId,
+          result: mcpResult,
+        }),
+        'utf8',
+      );
+      if (framedResponseBytes > tool.maxResponseBytes) {
+        throw new Error('framed MCP response exceeds size limit');
+      }
+      return mcpResult;
     } catch {
       // No HTTP result is known. Keep this a transport failure so supervisors can
       // retry the unchanged idempotency envelope, rather than treating it as a denial.

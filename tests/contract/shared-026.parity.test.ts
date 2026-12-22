@@ -51,6 +51,12 @@ describe.each(['memory', 'sqlite'] as const)('%s current P1+P2 transport contrac
           'postbox_shared_qa_submit',
           'postbox_shared_question_ask',
           'postbox_shared_question_sync',
+          'postbox_shared_verification_inbox',
+          'postbox_shared_verification_claim',
+          'postbox_shared_verification_renew',
+          'postbox_shared_verification_report',
+          'postbox_pool_verification_bundle_read',
+          'postbox_pool_verification_bundle_upload',
         ].sort(),
       );
       expect(catalog.tools).toHaveLength(18);

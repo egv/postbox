@@ -1,4 +1,34 @@
 import { execFileSync } from 'node:child_process';
+import { createHash, generateKeyPairSync, sign as ed25519Sign } from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import { resolveCommittedTreeSha } from '../src/adapters/candidate-preservation';
+import {
+  computeInputsDigest,
+  computeProfileDigest,
+  type ApprovedProfileManifest,
+} from '../src/adapters/verification-profiles';
+import { parseSharedInput } from '../src/contracts/shared';
+import { newId } from '../src/domain/ids';
+import { deriveEffectiveVerificationPolicy } from '../src/domain/placement-rules';
+import {
+  VERIFICATION_JOBS_PROTOCOL_V1,
+  type SharedVerificationGrant,
+  type SharedVerificationJobGeneration,
+  type SharedVerificationJobRecord,
+  type VerificationCheckResult,
+} from '../src/domain/shared';
+import { FakeProjectResolver } from '../src/services/project-resolver';
+import {
+  SHARED_REPO_PATHS_ENV,
+  buildVerificationAttestationPayload,
+  computeVerificationEvidenceDigest,
+  computeVerificationReprobeReceiptDigest,
+} from '../src/services/shared';
+import { FakeSpawner } from '../src/services/spawner';
+import { FakeThreadResolver } from '../src/services/thread-resolver';
+import { canonicalCrewPayload } from '../src/store/store';
+import { FakeWaker } from './helpers';
+
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1953,4 +1983,1738 @@ describe.each(['memory', 'sqlite'] as const)('%s GitHub issue delivery', (kind) 
       );
     });
   }, 15_000);
+});
+
+const C5_SANDBOX_BOUNDARY = 'sandbox-c5-qa-runner';
+const C5_EXECUTOR_REF = 'exec:c5-qa-runner-v1';
+const C5_REPOSITORY_ID = '20';
+const C5_PROBE_DIGEST = createHash('sha256').update('c5-qa-probe-v1').digest('hex');
+
+function c5Sha256(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function makeC5ApprovedManifest(checkId: string): ApprovedProfileManifest {
+  const inputs = { mode: 'synthetic-qa' };
+  const inputsDigest = computeInputsDigest(inputs);
+  const body = {
+    checkId,
+    profileVersion: '1.0.0',
+    inputs,
+    inputsDigest,
+    requiredCapabilities: ['synthetic-qa-runner'],
+    resourceBounds: {
+      timeoutMs: 10_000,
+      memoryMb: 256,
+      cpus: 1,
+      pidsLimit: 32,
+      maxOutputBytes: 16_384,
+    },
+    isolation: {
+      network: 'none' as const,
+      readOnlyInput: true as const,
+      scratchMode: 'disposable_outside_checkout' as const,
+      noGitMetadata: true as const,
+      noHostCredentials: true as const,
+      sandboxBoundary: C5_SANDBOX_BOUNDARY,
+    },
+    expectedEvidence: [{ kind: 'junit', requiredDigests: ['summary'] }],
+    probeRef: 'synthetic-qa-probe:v1',
+    executorRef: C5_EXECUTOR_REF,
+  };
+  return {
+    ...body,
+    profileDigest: computeProfileDigest(body),
+  };
+}
+
+function c5RunGit(cwd: string, args: string[]): string {
+  return execFileSync(
+    'git',
+    [
+      '-c',
+      'user.name=C5Fixture',
+      '-c',
+      'user.email=c5@example.test',
+      '-c',
+      'commit.gpgSign=false',
+      ...args,
+    ],
+    { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+  ).trim();
+}
+
+describe('C5 integrated QA recovery contracts and validation', () => {
+  it('enforces REVIEWER_MODIFIED_TREE before QA_BLOCKED_VERIFICATION in validateQaSubmission', () => {
+    for (const dirty of [
+      { worktreeDirty: true },
+      { observedTreeSha: headSha },
+      { headSha: treeSha },
+    ]) {
+      expect(() =>
+        validateQaSubmission(
+          {
+            ...submission,
+            verdict: 'QA_BLOCKED_VERIFICATION',
+            findings: [],
+            unavailableCheckIds: ['qa-e2e'],
+            ...dirty,
+          } as unknown as Parameters<typeof validateQaSubmission>[0],
+          treeSha,
+        ),
+      ).toThrow(expect.objectContaining({ code: 'REVIEWER_MODIFIED_TREE' }));
+    }
+  });
+
+  it('validates QA_BLOCKED_VERIFICATION and QA_PASS unavailableCheckIds rules on QaSubmitInput', () => {
+    const base = {
+      ...envelope('c5-schema-1'),
+      runId: 'run-one',
+      attempt: 0,
+      reviewedIntegrationSha: headSha,
+      sessionId: 'sess-1',
+      generation: 1,
+      processInstanceId: 'proc-1',
+      assignmentId: 'asgn-1',
+      token: 't'.repeat(43),
+      headSha,
+      observedTreeSha: treeSha,
+      worktreeDirty: false,
+      criteriaChecks: [{ criterion: 'CSV export works', passed: true }],
+      commandEvidence: [],
+    };
+    expect(() =>
+      parseSharedInput('qa_submit', {
+        ...base,
+        verdict: 'QA_BLOCKED_VERIFICATION',
+        findings: [],
+        unavailableCheckIds: ['qa-e2e'],
+      }),
+    ).not.toThrow();
+    expect(() =>
+      parseSharedInput('qa_submit', {
+        ...base,
+        verdict: 'QA_BLOCKED_VERIFICATION',
+        findings: [finding],
+        unavailableCheckIds: ['qa-e2e'],
+      }),
+    ).toThrow();
+    expect(() =>
+      parseSharedInput('qa_submit', {
+        ...base,
+        verdict: 'QA_BLOCKED_VERIFICATION',
+        findings: [],
+      }),
+    ).toThrow();
+    expect(() =>
+      parseSharedInput('qa_submit', {
+        ...base,
+        verdict: 'QA_BLOCKED_VERIFICATION',
+        findings: [],
+        unavailableCheckIds: [],
+      }),
+    ).toThrow();
+    expect(() =>
+      parseSharedInput('qa_submit', {
+        ...base,
+        verdict: 'QA_BLOCKED_VERIFICATION',
+        findings: [],
+        unavailableCheckIds: ['qa-e2e', 'qa-e2e'],
+      }),
+    ).toThrow();
+    expect(() =>
+      parseSharedInput('qa_submit', {
+        ...base,
+        verdict: 'QA_PASS',
+        findings: [],
+        commandEvidence: [{ command: 'npm test', exitCode: 0 }],
+        unavailableCheckIds: ['qa-e2e'],
+      }),
+    ).toThrow();
+  });
+
+  it('blocks deliverVerifiedPullRequest when pinned QA verification checks are missing or stale', async () => {
+    const manifest = makeC5ApprovedManifest('qa-e2e');
+    const policy = deriveEffectiveVerificationPolicy(
+      {
+        policyVersion: 'c5-qa-policy-v1',
+        rules: [],
+        checks: {
+          'qa-e2e': {
+            profileVersion: manifest.profileVersion,
+            profileDigest: manifest.profileDigest,
+            inputsDigest: manifest.inputsDigest,
+            requiredCapabilities: [...manifest.requiredCapabilities],
+          },
+        },
+      },
+      { issueLabels: [], paths: [] },
+    );
+    const { github, input } = deliveryFixture();
+    const run = input.store.getSharedRun(tenant, qa.runId)!;
+    run.effectiveVerificationPolicy = policy;
+    run.qaChecks = ['qa-e2e'];
+    run.qaState = 'passed';
+    run.qaAttempt = qa.attempt;
+    run.reviewedIntegrationSha = headSha;
+    run.reviewedIntegrationTreeSha = treeSha;
+    input.store.putSharedRun(run);
+
+    await expect(deliverVerifiedPullRequest(github, input)).rejects.toMatchObject({
+      code: 'DEPENDENCY_BLOCKED',
+    });
+    expect(github.upsertPullRequest).not.toHaveBeenCalled();
+
+    // qaStage: off with pinned QA checks must stay fail-closed
+    await expect(
+      deliverVerifiedPullRequest(github, { ...input, qaStage: 'off', qaReport: undefined }),
+    ).rejects.toMatchObject({
+      code: 'DEPENDENCY_BLOCKED',
+    });
+    expect(github.upsertPullRequest).not.toHaveBeenCalled();
+  });
+});
+
+interface C5Options {
+  qaChecks?: string[];
+  qaStage?: 'required' | 'off';
+  withPolicy?: boolean;
+  includeChecker?: boolean;
+}
+
+async function withC5Harness(
+  kind: 'memory' | 'sqlite',
+  opts: C5Options,
+  fn: (ctx: Awaited<ReturnType<typeof createC5Harness>>) => Promise<void>,
+) {
+  const ctx = await createC5Harness(kind, opts);
+  try {
+    await fn(ctx);
+  } finally {
+    await ctx.cleanup();
+  }
+}
+
+async function createC5Harness(kind: 'memory' | 'sqlite', opts: C5Options) {
+  const savedRepoPaths = process.env[SHARED_REPO_PATHS_ENV];
+  const tempDirs: string[] = [];
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'postbox-c5-qa-')));
+  tempDirs.push(root);
+  const repo = join(root, 'repo');
+  const remote = join(root, 'remote.git');
+  mkdirSync(repo, { recursive: true });
+  c5RunGit(root, ['init', '--bare', '-b', 'main', remote]);
+  c5RunGit(repo, ['init', '-b', 'main', '--object-format=sha1']);
+  mkdirSync(join(repo, 'plain'), { recursive: true });
+  writeFileSync(join(repo, 'plain/source.ts'), 'export const v = 0;\n', 'utf8');
+  c5RunGit(repo, ['add', 'plain/source.ts']);
+  c5RunGit(repo, ['commit', '-m', 'base']);
+  const baseSha = c5RunGit(repo, ['rev-parse', 'HEAD']);
+  c5RunGit(repo, ['push', remote, 'main']);
+
+  const runId = 'c5-run-1';
+  const headBranch = `postbox/run-${runId}`;
+  c5RunGit(repo, ['checkout', '-B', headBranch, baseSha]);
+  writeFileSync(join(repo, 'plain/source.ts'), 'export const v = 1;\n', 'utf8');
+  c5RunGit(repo, ['add', 'plain/source.ts']);
+  c5RunGit(repo, ['commit', '-m', 'integrated-1']);
+  const integrated1 = c5RunGit(repo, ['rev-parse', 'HEAD']);
+  const tree1 = await resolveCommittedTreeSha(repo, integrated1);
+  c5RunGit(repo, ['push', remote, `${integrated1}:refs/heads/${headBranch}`]);
+
+  const commitIntegrated2 = async () => {
+    c5RunGit(repo, ['checkout', headBranch]);
+    writeFileSync(join(repo, 'plain/source.ts'), 'export const v = 2;\n', 'utf8');
+    c5RunGit(repo, ['add', 'plain/source.ts']);
+    c5RunGit(repo, ['commit', '-m', 'integrated-2']);
+    const sha2 = c5RunGit(repo, ['rev-parse', 'HEAD']);
+    const tree2 = await resolveCommittedTreeSha(repo, sha2);
+    c5RunGit(repo, ['push', '--force', remote, `${sha2}:refs/heads/${headBranch}`]);
+    return { sha2, tree2 };
+  };
+
+  const qaChecks = opts.qaChecks ?? ['qa-e2e'];
+  const withPolicy = opts.withPolicy ?? true;
+  const includeChecker = opts.includeChecker ?? true;
+  const manifests = qaChecks.map((id) => makeC5ApprovedManifest(id));
+  const profileDigests = [...new Set(manifests.map((m) => m.profileDigest))];
+  const verifierKeysPair = generateKeyPairSync('ed25519');
+  const verifierKeyId = 'c5-verifier-key-1';
+  const verifierPublicKeyPem = verifierKeysPair.publicKey
+    .export({ type: 'spki', format: 'pem' })
+    .toString();
+
+  const operatorToken = 'c5-operator-token';
+  const workerToken = 'c5-worker-token';
+  const qaToken1 = 'c5-qa-token-1';
+  const qaToken2 = 'c5-qa-token-2';
+  const checkerToken = 'c5-checker-token';
+
+  const checkerGrant: SharedVerificationGrant = {
+    enabled: true,
+    stages: ['qa'],
+    checkIds: [...qaChecks],
+    profileDigests,
+    allowBundleRead: true,
+    allowBundleUpload: false,
+  };
+
+  const repoRef = { installationId: '10', repositoryId: C5_REPOSITORY_ID };
+  const wsW = { id: 'ws-w', repositoryId: C5_REPOSITORY_ID, isolation: 'isolated' as const };
+  const wsQ1 = { id: 'ws-q1', repositoryId: C5_REPOSITORY_ID, isolation: 'isolated' as const };
+  const wsQ2 = { id: 'ws-q2', repositoryId: C5_REPOSITORY_ID, isolation: 'isolated' as const };
+  const wsC = { id: 'ws-c', repositoryId: C5_REPOSITORY_ID, isolation: 'isolated' as const };
+
+  const credentials: SharedCredential[] = [
+    {
+      id: 'cred-operator',
+      audience: 'shared-v1',
+      tokenHash: c5Sha256(operatorToken),
+      userId: 'operator',
+      poolId: null,
+      scopeIds: ['scope'],
+      permissions: ['operator'],
+      repositories: [repoRef],
+      roles: ['planner', 'worker', 'reviewer', 'qa'],
+      capabilities: ['ts', 'qa', 'synthetic-qa-runner'],
+      workspaces: [wsW, wsQ1, wsQ2, wsC],
+      maxConcurrent: 2,
+      expiresAt: '2099-01-01T00:00:00.000Z',
+      revokedAt: null,
+      verificationGrant: checkerGrant,
+    },
+    {
+      id: 'cred-worker',
+      audience: 'shared-v1',
+      tokenHash: c5Sha256(workerToken),
+      userId: 'worker-user',
+      poolId: 'pool-w',
+      scopeIds: ['scope'],
+      permissions: ['plan', 'contribute'],
+      repositories: [repoRef],
+      roles: ['planner', 'worker'],
+      capabilities: ['ts'],
+      workspaces: [wsW],
+      maxConcurrent: 2,
+      expiresAt: '2099-01-01T00:00:00.000Z',
+      revokedAt: null,
+    },
+    {
+      id: 'cred-qa1',
+      audience: 'shared-v1',
+      tokenHash: c5Sha256(qaToken1),
+      userId: 'qa-user-1',
+      poolId: 'pool-q1',
+      scopeIds: ['scope'],
+      permissions: ['contribute'],
+      repositories: [repoRef],
+      roles: ['qa'],
+      capabilities: ['ts', 'qa'],
+      workspaces: [wsQ1],
+      maxConcurrent: 2,
+      expiresAt: '2099-01-01T00:00:00.000Z',
+      revokedAt: null,
+    },
+    {
+      id: 'cred-qa2',
+      audience: 'shared-v1',
+      tokenHash: c5Sha256(qaToken2),
+      userId: 'qa-user-2',
+      poolId: 'pool-q2',
+      scopeIds: ['scope'],
+      permissions: ['contribute'],
+      repositories: [repoRef],
+      roles: ['qa'],
+      capabilities: ['ts', 'qa'],
+      workspaces: [wsQ2],
+      maxConcurrent: 2,
+      expiresAt: '2099-01-01T00:00:00.000Z',
+      revokedAt: null,
+    },
+    ...(includeChecker
+      ? [
+          {
+            id: 'cred-checker',
+            audience: 'shared-v1' as const,
+            tokenHash: c5Sha256(checkerToken),
+            userId: 'checker-user',
+            poolId: 'pool-c',
+            scopeIds: ['scope'],
+            permissions: ['contribute' as const],
+            repositories: [repoRef],
+            roles: ['worker' as const],
+            capabilities: ['synthetic-qa-runner'],
+            workspaces: [wsC],
+            maxConcurrent: 2,
+            expiresAt: '2099-01-01T00:00:00.000Z',
+            revokedAt: null,
+            verificationGrant: checkerGrant,
+          },
+        ]
+      : []),
+  ];
+
+  const clock = new FakeClock(new Date('2026-12-22T10:00:00.000Z'));
+  const dbDir =
+    kind === 'sqlite' ? realpathSync(mkdtempSync(join(tmpdir(), 'postbox-c5-db-'))) : undefined;
+  if (dbDir) tempDirs.push(dbDir);
+  const store = kind === 'memory' ? new MemoryStore() : new SqliteStore(join(dbDir!, 'test.db'));
+  process.env[SHARED_REPO_PATHS_ENV] = `owner/repo=${repo}`;
+
+  const pullRequests: SharedGitHubPullRequest[] = [];
+  const parentIssue: GitHubIssue = {
+    id: '30',
+    number: 1,
+    title: 'C5 Integrated QA Recovery',
+    body: '## Acceptance Criteria\n- E2E QA verified on exact integrated commit',
+    labels: ['postbox'],
+    state: 'open',
+    pullRequest: false,
+    appCreator: false,
+  };
+  const upsertPullRequest = vi.fn<NonNullable<SharedGitHubExtendedApi['upsertPullRequest']>>(
+    async (_scope, input, authorize) => {
+      authorize?.();
+      const pr: SharedGitHubPullRequest = {
+        number: input.number ?? 77,
+        url: 'https://github.com/owner/repo/pull/77',
+        headBranch: input.headBranch,
+        baseBranch: input.baseBranch,
+        headSha: input.headSha,
+      };
+      pullRequests[0] = pr;
+      return pr;
+    },
+  );
+  const githubApi: Pick<GitHubClient, 'listIssues' | 'getIssue' | 'createIssue' | 'comments'> &
+    SharedGitHubExtendedApi = {
+    async listIssues() {
+      return [parentIssue];
+    },
+    async getIssue(_scope, num) {
+      expect(num).toBe(1);
+      return parentIssue;
+    },
+    async createIssue(_scope, title, body) {
+      return {
+        id: '999',
+        number: 99,
+        title,
+        body,
+        labels: [],
+        state: 'open',
+        pullRequest: false,
+        appCreator: true,
+      };
+    },
+    async comments() {
+      return [];
+    },
+    async syncIssueLabels(_scope, _num, { add, remove }, authorize) {
+      authorize();
+      parentIssue.labels = parentIssue.labels.filter((name) => !remove.includes(name));
+      parentIssue.labels.push(...add);
+    },
+    async getIntegrationRevision(_scope, branch) {
+      return {
+        headSha: c5RunGit(remote, ['rev-parse', `refs/heads/${branch}`]),
+        treeSha: c5RunGit(remote, ['rev-parse', `refs/heads/${branch}^{tree}`]),
+      };
+    },
+    async listPullRequests(_scope, head, base) {
+      return pullRequests.filter((pr) => pr.headBranch === head && pr.baseBranch === base);
+    },
+    upsertPullRequest,
+  };
+
+  const config = {
+    ...loadConfig({ AUTH_MODE: 'local' }),
+    listenerProfile: 'shared' as const,
+    shared: {
+      collaborationId: 'collaboration',
+      keyId: 'c5-replay-key',
+      artifactOrigins: ['https://example.invalid'],
+      replayKey: Buffer.alloc(32, 9),
+      credentials,
+      github: githubApi as unknown as GitHubClient & SharedGitHubExtendedApi,
+      verifierKeys: [
+        {
+          keyId: verifierKeyId,
+          publicKey: verifierPublicKeyPem,
+          tenantId: tenant,
+          scopeId: 'scope',
+          poolId: 'pool-c',
+          hostId: 'host-c',
+          allowedProfileDigests: profileDigests,
+          allowedSandboxBoundaryIds: [C5_SANDBOX_BOUNDARY],
+          expiresAt: '2099-01-01T00:00:00.000Z',
+          revokedAt: null,
+        },
+      ],
+      approvedProfileManifests: manifests,
+      async verifyRepository(identity: {
+        installationId: string;
+        repositoryId: string;
+        owner: string;
+        repository: string;
+      }) {
+        return identity;
+      },
+    },
+  };
+
+  const services = buildServices(
+    config,
+    store,
+    clock,
+    new FakeSpawner(),
+    new FakeWaker(),
+    new FakeThreadResolver(),
+    new FakeProjectResolver(),
+  );
+  const app = buildApp(services);
+  const baseUrl = await app.listen({ port: 0, host: '127.0.0.1' });
+  await services.shared?.webhooks.stop();
+
+  const cleanup = async () => {
+    if (savedRepoPaths === undefined) delete process.env[SHARED_REPO_PATHS_ENV];
+    else process.env[SHARED_REPO_PATHS_ENV] = savedRepoPaths;
+    await app.close();
+    store.close();
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  const urlFor: Record<string, string> = {
+    scope_put: '/v1/shared/scopes/put',
+    grant_put: '/v1/shared/grants/put',
+    host_register: '/v1/shared/hosts/register',
+    inbox: '/v1/shared/inbox',
+    claim: '/v1/shared/claims',
+    qa_submit: '/v1/shared/qa/verdicts',
+    status: '/v1/shared/runs/status',
+    verification_inbox: '/v1/shared/verification/inbox',
+    verification_claim: '/v1/shared/verification/claim',
+    verification_report: '/v1/shared/verification/report',
+  };
+
+  async function request(op: string, body: unknown, bearer: string) {
+    const res = await fetch(baseUrl + urlFor[op]!, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${bearer}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed: Record<string, unknown> = {};
+    try {
+      parsed = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      parsed = { raw: text };
+    }
+    return { status: res.status, body: parsed };
+  }
+
+  const nowIso = new Date(clock.now().getTime()).toISOString();
+  const policyInput = withPolicy
+    ? {
+        policyVersion: 'c5-qa-policy-v1',
+        rules: [],
+        checks: Object.fromEntries(
+          manifests.map((m) => [
+            m.checkId,
+            {
+              profileVersion: m.profileVersion,
+              profileDigest: m.profileDigest,
+              inputsDigest: m.inputsDigest,
+              requiredCapabilities: m.requiredCapabilities,
+            },
+          ]),
+        ),
+      }
+    : undefined;
+  const scopeRes = await request(
+    'scope_put',
+    {
+      ...scopeInput('scope-c5-put'),
+      allowedPoolIds: ['pool-w', 'pool-q1', 'pool-q2', 'pool-c'],
+      plannerPoolIds: ['pool-w'],
+      eligibleLabel: 'postbox',
+      requiredChecks: ['test'],
+      baseBranch: 'main',
+      ...(opts.qaStage ? { qaStage: opts.qaStage } : {}),
+      ...(policyInput ? { verificationPolicy: policyInput } : {}),
+    },
+    operatorToken,
+  );
+  expect(scopeRes.status, JSON.stringify(scopeRes.body)).toBe(200);
+  const nowIso2 = nowIso;
+  void nowIso2;
+  for (const g of [
+    {
+      userId: 'worker-user',
+      roles: ['planner', 'worker'],
+      capabilities: ['ts'],
+      poolId: 'pool-w',
+      ws: wsW,
+    },
+    { userId: 'qa-user-1', roles: ['qa'], capabilities: ['ts', 'qa'], poolId: 'pool-q1', ws: wsQ1 },
+    { userId: 'qa-user-2', roles: ['qa'], capabilities: ['ts', 'qa'], poolId: 'pool-q2', ws: wsQ2 },
+    ...(includeChecker
+      ? [
+          {
+            userId: 'checker-user',
+            roles: ['worker'],
+            capabilities: ['synthetic-qa-runner'],
+            poolId: 'pool-c',
+            ws: wsC,
+            verificationGrant: checkerGrant,
+          },
+        ]
+      : []),
+  ]) {
+    store.putSharedGrant({
+      tenantId: tenant,
+      ownerUserId: g.userId,
+      scopeId: 'scope',
+      poolId: g.poolId,
+      roles: g.roles as never,
+      capabilities: g.capabilities,
+      workspaces: [g.ws],
+      enabled: true,
+      maxConcurrent: 2,
+      revision: 1,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      ...(g.verificationGrant ? { verificationGrant: g.verificationGrant } : {}),
+    });
+  }
+
+  const coordinatorActorId = 'actor-coord-c5';
+  const qaMailboxActorId = 'actor-qa-mailbox-c5';
+  store.insertActor({
+    id: coordinatorActorId,
+    tenantId: tenant,
+    displayName: 'coord',
+    kind: 'agent',
+    createdAt: nowIso,
+  });
+  store.insertActor({
+    id: qaMailboxActorId,
+    tenantId: tenant,
+    displayName: 'qa mailbox',
+    kind: 'agent',
+    createdAt: nowIso,
+  });
+  const scopeRec = store.getSharedScope(tenant, 'scope')!;
+  scopeRec.mailboxes = {
+    worker: coordinatorActorId,
+    reviewer: coordinatorActorId,
+    qa: qaMailboxActorId,
+  };
+  store.putSharedScope(scopeRec);
+
+  const policy = withPolicy
+    ? deriveEffectiveVerificationPolicy(
+        {
+          policyVersion: 'c5-qa-policy-v1',
+          rules: [],
+          checks: Object.fromEntries(
+            manifests.map((m) => [
+              m.checkId,
+              {
+                profileVersion: m.profileVersion,
+                profileDigest: m.profileDigest,
+                inputsDigest: m.inputsDigest,
+                requiredCapabilities: [...m.requiredCapabilities],
+              },
+            ]),
+          ),
+        },
+        { issueLabels: [], paths: [] },
+      )
+    : undefined;
+
+  store.insertCrewRun({
+    id: runId,
+    tenantId: tenant,
+    brief: 'C5 QA Recovery Run',
+    workingContext: { repoPath: repo, isolation: 'shared' },
+    config: {
+      mode: 'autonomous',
+      workerConcurrency: 2,
+      reviewIterationCap: 2,
+      models: {},
+    },
+    state: 'executing',
+    summary: null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+  const intTaskId = 'task-integration-c5';
+  store.insertTask({
+    id: intTaskId,
+    tenantId: tenant,
+    crewRunId: runId,
+    description: 'Integrate work',
+    dependsOn: [],
+    state: 'completed',
+    attempt: 0,
+    claimedBy: 'mem-worker-c5',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+  store.insertCrewMember({
+    id: 'mem-worker-c5',
+    tenantId: tenant,
+    crewRunId: runId,
+    role: 'worker',
+    bbThreadId: null,
+    state: 'finished',
+    lastHeartbeatAt: nowIso,
+    currentActivity: 'completed',
+    createdAt: nowIso,
+  });
+
+  const producerAssignmentId = 'asgn-producer-c5';
+  const reviewAssignmentId = 'asgn-reviewer-c5';
+  const reviewId = 'rev-int-c5';
+  const sourceDigest = c5Sha256('src-c5-int-0');
+  const outcomeEvidenceDigest = c5Sha256('test-pass-c5');
+  const intChecks = [
+    { name: 'test', status: 'pass' as const, evidenceDigest: outcomeEvidenceDigest },
+  ];
+  const checksDigest = c5Sha256(canonicalCrewPayload(intChecks));
+  const reviewEvidenceDigest = c5Sha256(
+    canonicalCrewPayload({ decision: 'SHIP', sourceDigest, checksDigest }),
+  );
+  store.insertCrewMember({
+    id: 'mem-reviewer-c5',
+    tenantId: tenant,
+    crewRunId: runId,
+    role: 'reviewer',
+    bbThreadId: null,
+    state: 'finished',
+    lastHeartbeatAt: nowIso,
+    currentActivity: 'reviewed',
+    createdAt: nowIso,
+  });
+  store.insertReview({
+    id: reviewId,
+    tenantId: tenant,
+    crewRunId: runId,
+    taskId: intTaskId,
+    attempt: 0,
+    reviewerMemberId: 'mem-reviewer-c5',
+    decision: 'SHIP',
+    feedback: 'looks good',
+    findings: [],
+    evidenceDigest: reviewEvidenceDigest,
+    createdAt: nowIso,
+  } as never);
+  const invMsgId = `msg-qa-init-${runId}`;
+  store.insertMessage({
+    id: invMsgId,
+    tenantId: tenant,
+    senderActorId: coordinatorActorId,
+    dest: qaMailboxActorId,
+    destKind: 'actor',
+    type: 'event',
+    body: {
+      scopeId: 'scope',
+      runId,
+      kind: 'qa_available',
+      summary: 'Verify integrated run',
+      createdAt: nowIso,
+      attempt: 0,
+      reviewedIntegrationSha: integrated1,
+      capabilities: ['qa'],
+    },
+    correlationId: 'corr-c5-init',
+    headers: {},
+    idempotencyKey: null,
+    replyDeadline: null,
+    createdAt: nowIso,
+  } as never);
+  store.insertDelivery({
+    id: `del-${invMsgId}`,
+    tenantId: tenant,
+    messageId: invMsgId,
+    recipientActorId: qaMailboxActorId,
+    state: 'pending',
+    createdAt: nowIso,
+    ackedAt: null,
+  });
+
+  store.putSharedRun({
+    tenantId: tenant,
+    runId,
+    scopeId: 'scope',
+    parentIssueId: '30',
+    projection: {
+      parentIssueNumber: 1,
+      tasks: {},
+      intents: [],
+    },
+    planningAttempt: 0,
+    planningState: 'complete',
+    projectionState: 'confirmed',
+    qaStage: opts.qaStage ?? 'required',
+    baseBranch: 'main',
+    ...(policy ? { effectiveVerificationPolicy: policy, qaChecks: [...qaChecks] } : {}),
+    qaAttempt: 0,
+    qaState: 'in_qa',
+    stage: 'in_qa',
+    reviewedIntegrationSha: integrated1,
+    reviewedIntegrationTreeSha: tree1,
+    waitReason: 'waiting_on_qa_slot',
+    taskLabels: {
+      [intTaskId]: {
+        key: 'integration',
+        title: 'Integration task',
+        capabilities: ['ts'],
+        reviewCapabilities: ['ts'],
+        integration: true,
+      },
+    },
+    memberIdentities: [
+      { memberId: 'mem-worker-c5', sessionId: 'sess-worker-c5', role: 'worker', number: 1 },
+    ],
+    coordination: {
+      coordinatorActorId,
+      invitationGeneration: 1,
+      invitations: [
+        {
+          messageId: invMsgId,
+          mailboxActorId: qaMailboxActorId,
+          kind: 'qa',
+          state: 'active',
+          eligibilityGeneration: 1,
+          attempt: 0,
+          reviewedIntegrationSha: integrated1,
+        },
+      ],
+      assignments: [
+        {
+          assignmentId: producerAssignmentId,
+          kind: 'work',
+          runId,
+          scopeId: 'scope',
+          taskId: intTaskId,
+          attempt: 0,
+          credentialId: 'cred-worker',
+          userId: 'worker-user',
+          poolId: 'pool-w',
+          hostId: 'host-w',
+          agentId: 'agent-w',
+          sessionId: 'sess-worker-c5',
+          generation: 1,
+          memberId: 'mem-worker-c5',
+          workspaceId: 'ws-w',
+          tokenHash: c5Sha256('producer-tok'),
+          processInstanceId: 'proc-w',
+          leaseRevision: 0,
+          renewSequence: 0,
+          progressSequence: 0,
+          progressDigest: null,
+          leaseExpiresAt: '2099-01-01T00:00:00.000Z',
+          noProgressDeadlineAt: '2099-01-01T00:00:00.000Z',
+          continuousDeadlineAt: '2099-01-01T00:00:00.000Z',
+          renewBy: '2099-01-01T00:00:00.000Z',
+          state: 'completed',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          requiredChecks: ['test'],
+        } as SharedAssignmentRecord,
+        {
+          assignmentId: reviewAssignmentId,
+          invitationMessageId: 'msg-rev-init-c5',
+          kind: 'review',
+          runId,
+          scopeId: 'scope',
+          taskId: intTaskId,
+          attempt: 0,
+          sourceDigest,
+          credentialId: 'cred-qa2',
+          userId: 'reviewer-user-c5',
+          poolId: 'pool-q2',
+          hostId: 'host-rev',
+          agentId: 'agent-rev',
+          sessionId: 'sess-rev-c5',
+          generation: 1,
+          memberId: 'mem-reviewer-c5',
+          workspaceId: 'ws-q2',
+          tokenHash: c5Sha256('rev-tok'),
+          processInstanceId: 'proc-rev',
+          leaseRevision: 0,
+          renewSequence: 0,
+          progressSequence: 0,
+          progressDigest: null,
+          leaseExpiresAt: '2099-01-01T00:00:00.000Z',
+          noProgressDeadlineAt: '2099-01-01T00:00:00.000Z',
+          continuousDeadlineAt: '2099-01-01T00:00:00.000Z',
+          renewBy: '2099-01-01T00:00:00.000Z',
+          state: 'reviewed',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          requiredChecks: [],
+        } as SharedAssignmentRecord,
+      ],
+      outcomes: [
+        {
+          taskId: intTaskId,
+          attempt: 0,
+          assignmentId: producerAssignmentId,
+          outcome: 'completed',
+          summary: 'integrated',
+          checks: intChecks,
+          artifacts: [
+            {
+              kind: 'source',
+              digest: sourceDigest,
+              uri: `${baseUrl}/fixture/source`,
+              shareWithTaskIds: [intTaskId],
+            },
+            {
+              kind: 'evidence',
+              digest: outcomeEvidenceDigest,
+              uri: `${baseUrl}/fixture/evidence`,
+              shareWithTaskIds: [intTaskId],
+            },
+          ],
+          sourceDigest,
+          evidenceDigest: outcomeEvidenceDigest,
+          checksDigest,
+          createdAt: nowIso,
+        } as never,
+      ],
+      reviewBindings: [
+        {
+          reviewId,
+          assignmentId: reviewAssignmentId,
+          taskId: intTaskId,
+          attempt: 0,
+          sourceDigest,
+          checksDigest,
+          evidenceDigest: reviewEvidenceDigest,
+          reviewerUserId: 'reviewer-user-c5',
+          reviewerMemberId: 'mem-reviewer-c5',
+        },
+      ],
+      quarantines: [],
+      recoveries: [],
+    },
+  });
+  store.upsertRunGitState({
+    tenantId: tenant,
+    crewRunId: runId,
+    baseBranch: 'main',
+    baseSha,
+    integrationBranch: headBranch,
+    integrationSha: integrated1,
+    updatedAt: nowIso,
+  });
+  store.upsertTaskAttemptGit({
+    tenantId: tenant,
+    crewRunId: runId,
+    taskId: intTaskId,
+    attempt: 0,
+    baseSha,
+    reviewedSha: integrated1,
+    integratedSha: integrated1,
+    rescueRef: null,
+    updatedAt: nowIso,
+  });
+
+  async function registerHost(params: {
+    bearer: string;
+    poolId: string;
+    hostId: string;
+    agentId: string;
+    workspaceId: string;
+    roles: string[];
+    capabilities: string[];
+    readyChecks?: string[];
+  }) {
+    const tMs = clock.now().getTime();
+    const readiness = params.readyChecks?.length
+      ? {
+          readiness: manifests
+            .filter((m) => params.readyChecks!.includes(m.checkId))
+            .map((m) => ({
+              scopeId: 'scope',
+              checkId: m.checkId,
+              profileVersion: m.profileVersion,
+              profileDigest: m.profileDigest,
+              inputsDigest: m.inputsDigest,
+              requiredCapabilities: [...m.requiredCapabilities],
+              probedAt: new Date(tMs).toISOString(),
+              expiresAt: new Date(tMs + 300_000).toISOString(),
+              probeDigest: C5_PROBE_DIGEST,
+            })),
+        }
+      : {};
+    const res = await request(
+      'host_register',
+      {
+        ...envelope(`reg-${newId()}`),
+        scopeId: 'scope',
+        hostId: params.hostId,
+        agentId: params.agentId,
+        bootId: `boot-${params.agentId}`,
+        roles: params.roles,
+        capabilities: params.capabilities,
+        workspaceIds: [params.workspaceId],
+        maxConcurrent: 2,
+        runnerType: 'cli',
+        provider: 'fake',
+        protocolCapabilities: [VERIFICATION_JOBS_PROTOCOL_V1],
+        ...readiness,
+      },
+      params.bearer,
+    );
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    return {
+      bearer: params.bearer,
+      poolId: params.poolId,
+      hostId: params.hostId,
+      agentId: params.agentId,
+      sessionId: res.body.sessionId as string,
+      generation: Number(res.body.generation),
+      workspaceId: params.workspaceId,
+    };
+  }
+
+  const qaSession1 = await registerHost({
+    bearer: qaToken1,
+    poolId: 'pool-q1',
+    hostId: 'host-q1',
+    agentId: 'agent-q1',
+    workspaceId: 'ws-q1',
+    roles: ['qa'],
+    capabilities: ['ts', 'qa'],
+  });
+  const qaSession2 = await registerHost({
+    bearer: qaToken2,
+    poolId: 'pool-q2',
+    hostId: 'host-q2',
+    agentId: 'agent-q2',
+    workspaceId: 'ws-q2',
+    roles: ['qa'],
+    capabilities: ['ts', 'qa'],
+  });
+  const checkerSession = includeChecker
+    ? await registerHost({
+        bearer: checkerToken,
+        poolId: 'pool-c',
+        hostId: 'host-c',
+        agentId: 'agent-c',
+        workspaceId: 'ws-c',
+        roles: ['worker'],
+        capabilities: ['synthetic-qa-runner'],
+        readyChecks: qaChecks,
+      })
+    : undefined;
+
+  async function claimQa(
+    session: typeof qaSession1,
+    expectedAttempt = 0,
+    expectedIntegrationSha = integrated1,
+  ) {
+    const inb = await request(
+      'inbox',
+      {
+        contractVersion: '1.0',
+        correlationId: 'correlation',
+        scopeId: 'scope',
+        sessionId: session.sessionId,
+        generation: session.generation,
+        waitMs: 0,
+        limit: 20,
+        role: 'qa',
+      },
+      session.bearer,
+    );
+    expect(inb.status, JSON.stringify(inb.body)).toBe(200);
+    const messages = (inb.body.deliveries ?? []) as Array<Record<string, unknown>>;
+    const invite = messages.find(
+      (m) =>
+        m.kind === 'qa_available' &&
+        m.runId === runId &&
+        m.attempt === expectedAttempt &&
+        m.reviewedIntegrationSha === expectedIntegrationSha,
+    );
+    expect(invite, JSON.stringify(messages)).toBeDefined();
+    const clm = await request(
+      'claim',
+      {
+        ...envelope(`clm-${newId()}`),
+        runId,
+        kind: 'qa',
+        sessionId: session.sessionId,
+        generation: session.generation,
+        processInstanceId: `proc-qa-${newId()}`,
+        invitationMessageId: invite!.messageId as string,
+        expectedAttempt,
+        expectedIntegrationSha,
+      },
+      session.bearer,
+    );
+    expect(clm.status, JSON.stringify(clm.body)).toBe(200);
+    return clm.body as {
+      assignmentId: string;
+      token: string;
+      sessionId: string;
+      generation: number;
+      processInstanceId: string;
+      attempt: number;
+      reviewedIntegrationSha: string;
+    };
+  }
+
+  async function ensureQaBundleOnJob(jobId: string) {
+    const run = store.getSharedRun(tenant, runId)!;
+    const job = run.coordination!.verificationJobs!.find((j) => j.jobId === jobId)!;
+    const transferKey = job.transferKey ?? `transfer-c5-${job.jobId}`;
+    const bundleDigest = c5Sha256(`bundle-bytes-${transferKey}`);
+    job.transferKey = transferKey;
+    run.coordination!.verificationBundles ??= [];
+    if (!run.coordination!.verificationBundles.some((b) => b.transferKey === transferKey)) {
+      run.coordination!.verificationBundles.push({
+        transferKey,
+        bundleDigest,
+        scopeId: 'scope',
+        runId,
+        stage: 'qa',
+        target: job.target,
+        createdAt: new Date(clock.now().getTime()).toISOString(),
+      });
+    }
+    store.putSharedRun(run);
+    return { transferKey, bundleDigest };
+  }
+
+  async function executeQaCheckOnChecker(jobId: string, outcome: 'pass' | 'assertion_failure') {
+    expect(checkerSession).toBeDefined();
+    const { bundleDigest } = await ensureQaBundleOnJob(jobId);
+    const vInbox = await request(
+      'verification_inbox',
+      {
+        ...envelope(`vinbox-${newId()}`),
+        scopeId: 'scope',
+        sessionId: checkerSession!.sessionId,
+        sessionGeneration: checkerSession!.generation,
+      },
+      checkerToken,
+    );
+    expect(vInbox.status, JSON.stringify(vInbox.body)).toBe(200);
+    const items = (vInbox.body.items ?? []) as Array<Record<string, unknown>>;
+    const offered = items.find((j) => j.jobId === jobId);
+    expect(offered, JSON.stringify(items)).toBeDefined();
+    const claimed = await request(
+      'verification_claim',
+      {
+        ...envelope(`vclaim-${newId()}`),
+        runId,
+        scopeId: 'scope',
+        sessionId: checkerSession!.sessionId,
+        sessionGeneration: checkerSession!.generation,
+        processInstanceId: `proc-checker-${newId()}`,
+        jobId,
+        expectedEligibilityGeneration: Number(offered!.eligibilityGeneration),
+      },
+      checkerToken,
+    );
+    expect(claimed.status, JSON.stringify(claimed.body)).toBe(200);
+    const claimBody = claimed.body as {
+      jobId: string;
+      generation: number;
+      leaseId: string;
+      token: string;
+      claimNonce: string;
+      environmentId: string;
+      processInstanceId: string;
+    };
+    const run = store.getSharedRun(tenant, runId)!;
+    const job = run.coordination!.verificationJobs!.find(
+      (j) => j.jobId === jobId,
+    ) as SharedVerificationJobRecord;
+    const gen = job.generations.find(
+      (g) => g.generation === claimBody.generation,
+    ) as SharedVerificationJobGeneration;
+    const evidence = [{ kind: 'junit', digests: { summary: c5Sha256(`ev-${jobId}-${outcome}`) } }];
+    const evidenceDigest = computeVerificationEvidenceDigest(evidence);
+    const nowMs = clock.now().getTime();
+    const issuedAt = new Date(nowMs).toISOString();
+    const reprobeBody = {
+      probeDigest: C5_PROBE_DIGEST,
+      probedAt: issuedAt,
+      expiresAt: new Date(nowMs + 300_000).toISOString(),
+      profileDigest: job.profileDigest,
+      inputsDigest: job.inputsDigest,
+      status: 'ready' as const,
+      outcome: 'pass' as const,
+      reason: 'verified_pass' as const,
+      trusted: true,
+    };
+    const reprobe = {
+      ...reprobeBody,
+      receiptDigest: computeVerificationReprobeReceiptDigest(reprobeBody),
+    };
+    if (job.target.kind !== 'integrated_qa') {
+      throw new Error(`Expected integrated_qa target, got ${job.target.kind}`);
+    }
+    const result: VerificationCheckResult = {
+      checkId: job.checkId,
+      stage: 'qa',
+      target: job.target,
+      profileVersion: job.profileVersion,
+      profileDigest: job.profileDigest,
+      policyDigest: job.policyDigest,
+      inputDigest: job.inputDigest,
+      assignmentGeneration: gen.generation,
+      requiredChecksDigest: job.requiredChecksDigest,
+      outcome,
+      reason: outcome === 'pass' ? 'verified_pass' : 'assertion_failed',
+      evidenceDigest,
+    };
+    const payload = buildVerificationAttestationPayload({
+      jobId: job.jobId,
+      generation: gen.generation,
+      leaseId: claimBody.leaseId,
+      nonce: claimBody.claimNonce,
+      result,
+      inputsDigest: job.inputsDigest,
+      inputBundleDigest: bundleDigest,
+      reprobe,
+      executorRef: C5_EXECUTOR_REF,
+      sandboxBoundaryId: C5_SANDBOX_BOUNDARY,
+      environmentId: claimBody.environmentId,
+      evidenceBundleDigest: evidenceDigest,
+      issuedAt,
+    });
+    const canonicalPayload = canonicalCrewPayload(payload);
+    const attestationDigest = c5Sha256(canonicalPayload);
+    const signature = ed25519Sign(
+      null,
+      Buffer.from(canonicalPayload),
+      verifierKeysPair.privateKey,
+    ).toString('base64');
+
+    const rep = await request(
+      'verification_report',
+      {
+        ...envelope(`vreport-${newId()}`),
+        runId,
+        sessionId: checkerSession!.sessionId,
+        generation: gen.generation,
+        sessionGeneration: checkerSession!.generation,
+        processInstanceId: claimBody.processInstanceId,
+        jobId: job.jobId,
+        leaseId: claimBody.leaseId,
+        token: claimBody.token,
+        result,
+        reprobe,
+        attestation: {
+          keyId: verifierKeyId,
+          algorithm: 'ed25519',
+          nonce: claimBody.claimNonce,
+          issuedAt,
+          executorRef: C5_EXECUTOR_REF,
+          sandboxBoundaryId: C5_SANDBOX_BOUNDARY,
+          environmentId: claimBody.environmentId,
+          inputBundleDigest: bundleDigest,
+          reprobeReceiptDigest: reprobe.receiptDigest,
+          evidenceBundleDigest: evidenceDigest,
+          attestationDigest,
+          signature,
+        },
+        evidence,
+      },
+      checkerToken,
+    );
+    expect(rep.status, JSON.stringify(rep.body)).toBe(200);
+    return { claimBody, rep };
+  }
+
+  return {
+    store,
+    services,
+    clock,
+    runId,
+    intTaskId,
+    baseSha,
+    integrated1,
+    tree1,
+    commitIntegrated2,
+    pullRequests,
+    upsertPullRequest,
+    qaSession1,
+    qaSession2,
+    checkerSession,
+    request,
+    claimQa,
+    executeQaCheckOnChecker,
+    cleanup,
+  };
+}
+
+describe.each(['memory', 'sqlite'] as const)('C5 integrated QA recovery (%s)', (kind) => {
+  it('recovers unavailable QA profile via alternate check runner to independent QA_PASS and single PR', async () => {
+    await withC5Harness(kind, { qaChecks: ['qa-e2e'] }, async (c) => {
+      const a1 = await c.claimQa(c.qaSession1, 0, c.integrated1);
+
+      // Direct QA_PASS before verification checks pass must be blocked
+      const premPass = await c.request(
+        'qa_submit',
+        {
+          ...envelope('c5-prem-pass'),
+          runId: c.runId,
+          sessionId: a1.sessionId,
+          generation: a1.generation,
+          processInstanceId: a1.processInstanceId,
+          assignmentId: a1.assignmentId,
+          token: a1.token,
+          attempt: 0,
+          reviewedIntegrationSha: c.integrated1,
+          headSha: c.integrated1,
+          observedTreeSha: c.tree1,
+          worktreeDirty: false,
+          verdict: 'QA_PASS',
+          criteriaChecks: [{ criterion: 'E2E', passed: true }],
+          commandEvidence: [{ command: 'npm test', exitCode: 0 }],
+          findings: [],
+        },
+        c.qaSession1.bearer,
+      );
+      expect(premPass.status).toBe(409);
+      expect(premPass.body.code).toBe('DEPENDENCY_BLOCKED');
+
+      // Prerequisite-only QA_BLOCKED_VERIFICATION with non-empty findings is rejected
+      const badFindings = await c.request(
+        'qa_submit',
+        {
+          ...envelope('c5-bad-findings'),
+          runId: c.runId,
+          sessionId: a1.sessionId,
+          generation: a1.generation,
+          processInstanceId: a1.processInstanceId,
+          assignmentId: a1.assignmentId,
+          token: a1.token,
+          attempt: 0,
+          reviewedIntegrationSha: c.integrated1,
+          headSha: c.integrated1,
+          observedTreeSha: c.tree1,
+          worktreeDirty: false,
+          verdict: 'QA_BLOCKED_VERIFICATION',
+          criteriaChecks: [],
+          commandEvidence: [],
+          findings: [qaFinding],
+          unavailableCheckIds: ['qa-e2e'],
+        },
+        c.qaSession1.bearer,
+      );
+      expect(badFindings.status).toBe(400);
+
+      // Submit valid prerequisite-only QA_BLOCKED_VERIFICATION
+      const blockPayload = {
+        ...envelope('c5-block-1'),
+        runId: c.runId,
+        sessionId: a1.sessionId,
+        generation: a1.generation,
+        processInstanceId: a1.processInstanceId,
+        assignmentId: a1.assignmentId,
+        token: a1.token,
+        attempt: 0,
+        reviewedIntegrationSha: c.integrated1,
+        headSha: c.integrated1,
+        observedTreeSha: c.tree1,
+        worktreeDirty: false,
+        verdict: 'QA_BLOCKED_VERIFICATION',
+        criteriaChecks: [],
+        commandEvidence: [],
+        findings: [],
+        unavailableCheckIds: ['qa-e2e'],
+      };
+      const blocked = await c.request('qa_submit', blockPayload, c.qaSession1.bearer);
+      expect(blocked.status, JSON.stringify(blocked.body)).toBe(200);
+      expect(blocked.body).toMatchObject({
+        verdict: 'QA_BLOCKED_VERIFICATION',
+        unavailableCheckIds: ['qa-e2e'],
+        findings: [],
+      });
+
+      // Exact lost-response replay returns cached response even though assignment is fenced & token rotated
+      const replayed = await c.request('qa_submit', blockPayload, c.qaSession1.bearer);
+      expect(replayed.status).toBe(200);
+      expect(replayed.body).toEqual(blocked.body);
+
+      // Late write with different requestId using old token fails with STALE_ASSIGNMENT
+      const late = await c.request(
+        'qa_submit',
+        { ...blockPayload, requestId: 'c5-late-after-fence' },
+        c.qaSession1.bearer,
+      );
+      expect(late.status).toBe(409);
+      expect(late.body.code).toBe('STALE_ASSIGNMENT');
+
+      // Run stays in_qa with zero rework, zero qaAttempt burn, zero qaReports, zero quarantines, zero PR
+      const afterBlock = c.store.getSharedRun(tenant, c.runId)!;
+      expect(afterBlock.qaState).toBe('in_qa');
+      expect(afterBlock.qaAttempt).toBe(0);
+      expect(afterBlock.reviewedIntegrationSha).toBe(c.integrated1);
+      expect(afterBlock.reviewedIntegrationTreeSha).toBe(c.tree1);
+      expect(afterBlock.waitReason).toBe('waiting_on_verification_checks');
+      expect(afterBlock.qaReports).toBeUndefined();
+      expect(afterBlock.coordination!.quarantines).toHaveLength(0);
+      expect(c.pullRequests).toHaveLength(0);
+      const fencedAsgn = afterBlock.coordination!.assignments.find(
+        (a) => a.assignmentId === a1.assignmentId,
+      )!;
+      expect(fencedAsgn.state).toBe('fenced');
+      expect(afterBlock.coordination!.verificationJobs).toHaveLength(1);
+      const job = afterBlock.coordination!.verificationJobs![0]!;
+      expect(job).toMatchObject({
+        stage: 'qa',
+        state: 'pending',
+        checkId: 'qa-e2e',
+        target: {
+          kind: 'integrated_qa',
+          qaAttempt: 0,
+          integratedCommitSha: c.integrated1,
+          integratedTreeSha: c.tree1,
+        },
+      });
+
+      // Alternate check runner completes the QA verification job with Ed25519 attestation
+      await c.executeQaCheckOnChecker(job.jobId, 'pass');
+
+      // Passing check alone does NOT waive mandatory QA
+      const afterCheck = c.store.getSharedRun(tenant, c.runId)!;
+      expect(afterCheck.qaState).toBe('in_qa');
+      expect(afterCheck.qaReports).toBeUndefined();
+      expect(c.pullRequests).toHaveLength(0);
+      const recoveredInv = afterCheck.coordination!.invitations.find(
+        (inv) =>
+          inv.kind === 'qa' &&
+          inv.state === 'active' &&
+          inv.stageCheckOutcomeSummary === 'all_passed',
+      );
+      expect(recoveredInv).toBeDefined();
+      expect(recoveredInv!.eligibilityGeneration).toBeGreaterThan(1);
+      expect(recoveredInv!.reviewedIntegrationSha).toBe(c.integrated1);
+      expect(recoveredInv!.reviewedIntegrationTreeSha).toBe(c.tree1);
+      expect(recoveredInv!.verificationJobIds).toEqual([job.jobId]);
+
+      // Independent QA host claims recovered invitation and submits QA_PASS -> single PR delivered
+      const a2 = await c.claimQa(c.qaSession2, 0, c.integrated1);
+      expect(a2.sessionId).not.toBe(a1.sessionId);
+      const passPayload = {
+        ...envelope('c5-pass-after-recovery'),
+        runId: c.runId,
+        sessionId: a2.sessionId,
+        generation: a2.generation,
+        processInstanceId: a2.processInstanceId,
+        assignmentId: a2.assignmentId,
+        token: a2.token,
+        attempt: 0,
+        reviewedIntegrationSha: c.integrated1,
+        headSha: c.integrated1,
+        observedTreeSha: c.tree1,
+        worktreeDirty: false,
+        verdict: 'QA_PASS',
+        criteriaChecks: [{ criterion: 'E2E', passed: true, evidence: 'verified' }],
+        commandEvidence: [{ command: 'qa-e2e', exitCode: 0, evidence: 'ok' }],
+        findings: [],
+      };
+      const passed = await c.request('qa_submit', passPayload, c.qaSession2.bearer);
+      expect(passed.status, JSON.stringify(passed.body)).toBe(200);
+      expect(passed.body).toMatchObject({
+        verdict: 'QA_PASS',
+        deliveryPr: { headSha: c.integrated1 },
+      });
+      expect(c.pullRequests).toHaveLength(1);
+      expect(c.upsertPullRequest).toHaveBeenCalledTimes(1);
+
+      // Replay QA_PASS returns identical response with no duplicate PR
+      const passReplay = await c.request('qa_submit', passPayload, c.qaSession2.bearer);
+      expect(passReplay.status).toBe(200);
+      expect(passReplay.body).toEqual(passed.body);
+      expect(c.upsertPullRequest).toHaveBeenCalledTimes(1);
+    });
+  }, 20_000);
+
+  it('publishes assertion_failed QA recovery invitation, blocks QA_PASS, and reopens rework on QA_FAIL', async () => {
+    await withC5Harness(kind, { qaChecks: ['qa-e2e'] }, async (c) => {
+      const a1 = await c.claimQa(c.qaSession1, 0, c.integrated1);
+      const blocked = await c.request(
+        'qa_submit',
+        {
+          ...envelope('c5-fail-block'),
+          runId: c.runId,
+          sessionId: a1.sessionId,
+          generation: a1.generation,
+          processInstanceId: a1.processInstanceId,
+          assignmentId: a1.assignmentId,
+          token: a1.token,
+          attempt: 0,
+          reviewedIntegrationSha: c.integrated1,
+          headSha: c.integrated1,
+          observedTreeSha: c.tree1,
+          worktreeDirty: false,
+          verdict: 'QA_BLOCKED_VERIFICATION',
+          criteriaChecks: [],
+          commandEvidence: [],
+          findings: [],
+          unavailableCheckIds: ['qa-e2e'],
+        },
+        c.qaSession1.bearer,
+      );
+      expect(blocked.status, JSON.stringify(blocked.body)).toBe(200);
+      const jobId = c.store.getSharedRun(tenant, c.runId)!.coordination!.verificationJobs![0]!
+        .jobId;
+
+      await c.executeQaCheckOnChecker(jobId, 'assertion_failure');
+
+      const afterFail = c.store.getSharedRun(tenant, c.runId)!;
+      expect(afterFail.qaState).toBe('in_qa');
+      expect(afterFail.qaReports).toBeUndefined();
+      expect(c.pullRequests).toHaveLength(0);
+      const failedInv = afterFail.coordination!.invitations.find(
+        (inv) =>
+          inv.kind === 'qa' &&
+          inv.state === 'active' &&
+          inv.stageCheckOutcomeSummary === 'assertion_failed',
+      );
+      expect(failedInv).toBeDefined();
+      expect(failedInv!.failedJobIds).toEqual([jobId]);
+
+      const a2 = await c.claimQa(c.qaSession2, 0, c.integrated1);
+      const passAttempt = await c.request(
+        'qa_submit',
+        {
+          ...envelope('c5-pass-blocked-on-fail'),
+          runId: c.runId,
+          sessionId: a2.sessionId,
+          generation: a2.generation,
+          processInstanceId: a2.processInstanceId,
+          assignmentId: a2.assignmentId,
+          token: a2.token,
+          attempt: 0,
+          reviewedIntegrationSha: c.integrated1,
+          headSha: c.integrated1,
+          observedTreeSha: c.tree1,
+          worktreeDirty: false,
+          verdict: 'QA_PASS',
+          criteriaChecks: [{ criterion: 'E2E', passed: true }],
+          commandEvidence: [{ command: 'qa-e2e', exitCode: 0 }],
+          findings: [],
+        },
+        c.qaSession2.bearer,
+      );
+      expect(passAttempt.status).toBe(409);
+      expect(passAttempt.body.code).toBe('DEPENDENCY_BLOCKED');
+
+      const realFail = await c.request(
+        'qa_submit',
+        {
+          ...envelope('c5-real-qa-fail'),
+          runId: c.runId,
+          sessionId: a2.sessionId,
+          generation: a2.generation,
+          processInstanceId: a2.processInstanceId,
+          assignmentId: a2.assignmentId,
+          token: a2.token,
+          attempt: 0,
+          reviewedIntegrationSha: c.integrated1,
+          headSha: c.integrated1,
+          observedTreeSha: c.tree1,
+          worktreeDirty: false,
+          verdict: 'QA_FAIL',
+          criteriaChecks: [{ criterion: 'E2E', passed: false, evidence: 'failed on checker' }],
+          commandEvidence: [{ command: 'qa-e2e', exitCode: 1, evidence: 'assertion_failed' }],
+          findings: [qaFinding],
+        },
+        c.qaSession2.bearer,
+      );
+      expect(realFail.status, JSON.stringify(realFail.body)).toBe(200);
+      const afterQaFail = c.store.getSharedRun(tenant, c.runId)!;
+      expect(afterQaFail.qaState).toBe('failed');
+      expect(afterQaFail.qaAttempt).toBe(1);
+      expect(afterQaFail.qaReports).toEqual([
+        expect.objectContaining({ verdict: 'QA_FAIL', findings: [qaFinding] }),
+      ]);
+      expect(c.store.getTask(tenant, c.intTaskId)?.state).toBe('ready');
+      expect(c.store.getTask(tenant, c.intTaskId)?.attempt).toBe(1);
+      expect(c.pullRequests).toHaveLength(0);
+    });
+  }, 20_000);
+
+  it('supersedes prior qa jobs and blocks prior pass/evidence when integration commit/tree changes', async () => {
+    await withC5Harness(kind, { qaChecks: ['qa-e2e'] }, async (c) => {
+      const a1 = await c.claimQa(c.qaSession1, 0, c.integrated1);
+      const blocked = await c.request(
+        'qa_submit',
+        {
+          ...envelope('c5-sup-block'),
+          runId: c.runId,
+          sessionId: a1.sessionId,
+          generation: a1.generation,
+          processInstanceId: a1.processInstanceId,
+          assignmentId: a1.assignmentId,
+          token: a1.token,
+          attempt: 0,
+          reviewedIntegrationSha: c.integrated1,
+          headSha: c.integrated1,
+          observedTreeSha: c.tree1,
+          worktreeDirty: false,
+          verdict: 'QA_BLOCKED_VERIFICATION',
+          criteriaChecks: [],
+          commandEvidence: [],
+          findings: [],
+          unavailableCheckIds: ['qa-e2e'],
+        },
+        c.qaSession1.bearer,
+      );
+      expect(blocked.status).toBe(200);
+      const oldJobId = c.store.getSharedRun(tenant, c.runId)!.coordination!.verificationJobs![0]!
+        .jobId;
+      await c.executeQaCheckOnChecker(oldJobId, 'pass');
+
+      // Advance integration branch to a new commit/tree
+      const { sha2, tree2 } = await c.commitIntegrated2();
+      const oldJobBefore = c.store.getSharedRun(tenant, c.runId)!.coordination!
+        .verificationJobs![0]!;
+      const prevEligGen = oldJobBefore.eligibilityGeneration;
+
+      // Update run integration pin to simulate changed integration commit/tree
+      const run = c.store.getSharedRun(tenant, c.runId)!;
+      run.reviewedIntegrationSha = sha2;
+      run.reviewedIntegrationTreeSha = tree2;
+      c.store.putSharedRun(run);
+      c.store.upsertRunGitState({
+        tenantId: tenant,
+        crewRunId: c.runId,
+        baseBranch: 'main',
+        baseSha: c.baseSha,
+        integrationBranch: `postbox/run-${c.runId}`,
+        integrationSha: sha2,
+        updatedAt: new Date(c.clock.now().getTime()).toISOString(),
+      });
+
+      // Attempting to pass QA for the old integration fails closed
+      const staleInb = await c.request(
+        'inbox',
+        {
+          contractVersion: '1.0',
+          correlationId: 'correlation',
+          scopeId: 'scope',
+          sessionId: c.qaSession2.sessionId,
+          generation: c.qaSession2.generation,
+          waitMs: 0,
+          limit: 20,
+          role: 'qa',
+        },
+        c.qaSession2.bearer,
+      );
+      expect(staleInb.status).toBe(200);
+      expect((staleInb.body.deliveries as unknown[]) ?? []).toHaveLength(0);
+
+      // Trigger advanceDelivery via QA_FAIL or direct internal helper check: prior job gets superseded
+      // Reset integration sha on run back to integrated1 then submit remote sha2 change via service reconcile/delivery
+      const resetRun = c.store.getSharedRun(tenant, c.runId)!;
+      resetRun.reviewedIntegrationSha = c.integrated1;
+      resetRun.reviewedIntegrationTreeSha = c.tree1;
+      c.store.putSharedRun(resetRun);
+      await expect(
+        (
+          c.services.shared as unknown as {
+            advanceDelivery: (auth: () => unknown, corr: string, op: string) => Promise<void>;
+            reconcileAuthority: (runId: string) => unknown;
+          }
+        ).advanceDelivery(
+          () => ({
+            scope: c.store.getSharedScope(tenant, 'scope')!,
+            metadata: c.store.getSharedRun(tenant, c.runId)!,
+            run: c.store.getCrewRun(tenant, c.runId)!,
+            coordination: c.store.getSharedRun(tenant, c.runId)!.coordination!,
+          }),
+          'c5-drift',
+          'reconcile',
+        ),
+      ).rejects.toMatchObject({ code: 'STALE_REVISION' });
+      const afterDrift = c.store.getSharedRun(tenant, c.runId)!;
+      const oldJobAfter = afterDrift.coordination!.verificationJobs!.find(
+        (j) => j.jobId === oldJobId,
+      )!;
+      expect(oldJobAfter.state).toBe('superseded');
+      expect(oldJobAfter.eligibilityGeneration).toBeGreaterThan(prevEligGen);
+      expect(c.pullRequests).toHaveLength(0);
+    });
+  }, 20_000);
+
+  it('enforces legacy 403 FORBIDDEN for QA_BLOCKED_VERIFICATION without policy and preserves REVIEWER_MODIFIED_TREE quarantine', async () => {
+    await withC5Harness(kind, { withPolicy: false, includeChecker: false }, async (c) => {
+      const a1 = await c.claimQa(c.qaSession1, 0, c.integrated1);
+      // Dirty QA checkout on QA_BLOCKED_VERIFICATION still fences with REVIEWER_MODIFIED_TREE quarantine
+      const dirty = await c.request(
+        'qa_submit',
+        {
+          ...envelope('c5-legacy-dirty'),
+          runId: c.runId,
+          sessionId: a1.sessionId,
+          generation: a1.generation,
+          processInstanceId: a1.processInstanceId,
+          assignmentId: a1.assignmentId,
+          token: a1.token,
+          attempt: 0,
+          reviewedIntegrationSha: c.integrated1,
+          headSha: c.integrated1,
+          observedTreeSha: c.tree1,
+          worktreeDirty: true,
+          verdict: 'QA_BLOCKED_VERIFICATION',
+          criteriaChecks: [],
+          commandEvidence: [],
+          findings: [],
+          unavailableCheckIds: ['qa-e2e'],
+        },
+        c.qaSession1.bearer,
+      );
+      expect(dirty.status).toBe(409);
+      expect(dirty.body.message).toContain('REVIEWER_MODIFIED_TREE');
+      expect(c.store.getSharedRun(tenant, c.runId)!.coordination!.quarantines).toHaveLength(1);
+
+      // Clean checkout on legacy run without effectiveVerificationPolicy returns 403 FORBIDDEN
+      const a2 = await c.claimQa(c.qaSession2, 1, c.integrated1);
+      const legacyBlock = await c.request(
+        'qa_submit',
+        {
+          ...envelope('c5-legacy-block'),
+          runId: c.runId,
+          sessionId: a2.sessionId,
+          generation: a2.generation,
+          processInstanceId: a2.processInstanceId,
+          assignmentId: a2.assignmentId,
+          token: a2.token,
+          attempt: 1,
+          reviewedIntegrationSha: c.integrated1,
+          headSha: c.integrated1,
+          observedTreeSha: c.tree1,
+          worktreeDirty: false,
+          verdict: 'QA_BLOCKED_VERIFICATION',
+          criteriaChecks: [],
+          commandEvidence: [],
+          findings: [],
+          unavailableCheckIds: ['qa-e2e'],
+        },
+        c.qaSession2.bearer,
+      );
+      expect(legacyBlock.status).toBe(403);
+      expect(legacyBlock.body.code).toBe('FORBIDDEN');
+    });
+  }, 20_000);
 });

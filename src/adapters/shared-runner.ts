@@ -1,6 +1,17 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, readFile, realpath, stat } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import {
+  chmod,
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  realpath,
+  rename,
+  stat,
+  unlink,
+} from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -11,6 +22,8 @@ import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import {
   maxRunCharterBytes,
+  VERIFICATION_BUNDLE_MAX_ENVELOPE_BYTES,
+  VERIFICATION_BUNDLE_MAX_FILE_BYTES,
   poolInviteContract,
   type PoolArtifactUploadInput,
   type PoolGitStateInput,
@@ -31,6 +44,7 @@ import type {
   SharedRole,
   SharedPlanTask,
   SharedVerificationReadinessOffer,
+  VerificationCandidateReceipt,
 } from '../domain/shared';
 import type { ProviderDriverId, SlotProgressPulse, WaitReason } from '../domain/wave1-types';
 import { isDeterministicQuotaFailure, type RoleModelCandidate } from '../domain/model-failover';
@@ -39,6 +53,7 @@ import {
   runGit,
   validSha,
   verifyReviewerTree,
+  verifyWorkerTree,
   type GitAuthentication,
   type GitIntegrationResult,
 } from './git-guards';
@@ -54,15 +69,211 @@ import {
 import { QuotaRamGuard, type QuotaRamGuardOptions } from './quota-ram-guard';
 import { SessionPolicy, verifyCharterPin, type SessionPolicyOptions } from './session-policy';
 import { WorktreeSlotPool, validateWorktreeRemote, type WorktreeSlot } from './worktree-slots';
+import type { VerificationBundleReadOutput } from '../contracts/runner-pool';
+import type { VerificationStage, VerificationTargetIdentity } from '../domain/shared';
 import {
+  executeApprovedVerificationProfile,
   probeVerificationProfile,
   resolveCheckReadinessStatus,
   type ApprovedProbeHandlerRegistry,
   type ApprovedProfileManifest,
   type ProfileProbeResult,
+  type VerificationAttestationSigner,
 } from './verification-profiles';
+import { matchGlob } from '../domain/placement-rules';
+import { isUnavailableVerificationReason } from '../domain/verification';
 import { WorkerCheckError, type WorkerChecks } from './worker-checks';
+import {
+  hasC3ResumeHeader,
+  hasC3WorkChecksHeader,
+  hasValidC3ResumeSemantics,
+  parseC3ResumeContext,
+  parseC3WorkChecksContext,
+  type C3AcceptedCheckProof,
+  type C3ResumeContext,
+} from '../services/shared';
 import { workerFailure } from '../domain/worker-failure';
+
+const PRESERVED_PROVIDER_CHECKS_DIR = 'verification-check-evidence';
+const MAX_PRESERVED_PROVIDER_CHECKS_BYTES = 64 * 1024;
+
+interface PreservedProviderCheckEvidence {
+  scopeId: string;
+  runId: string;
+  taskId: string;
+  workAttempt: number;
+  assignmentId: string;
+  originalProducerMemberId: string;
+  originalProducerUserId: string;
+  baseSha: string;
+  commitSha: string;
+  treeSha: string;
+  sourceDigest: string;
+  checks: Array<{ name: string; status: 'pass' }>;
+}
+
+function preservedProviderCheckKey(
+  input: Pick<
+    PreservedProviderCheckEvidence,
+    'scopeId' | 'runId' | 'taskId' | 'workAttempt' | 'commitSha'
+  >,
+): string {
+  return `${digest(`${input.scopeId}\0${input.runId}\0${input.taskId}\0${input.workAttempt}\0${input.commitSha}`)}.json`;
+}
+
+async function persistPreservedProviderChecks(
+  postboxHome: string,
+  evidence: PreservedProviderCheckEvidence,
+): Promise<void> {
+  const home = await canonicalRoot(postboxHome);
+  const dirPath = join(home, PRESERVED_PROVIDER_CHECKS_DIR);
+  await mkdir(dirPath, { recursive: true, mode: 0o700 });
+  const dirInfo = await lstat(dirPath);
+  ensure(
+    dirInfo.isDirectory() && (await realpath(dirPath)) === dirPath && within(home, dirPath),
+    'verification check evidence directory rejected',
+  );
+  if (process.platform !== 'win32') await chmod(dirPath, 0o700);
+  const filePath = join(dirPath, preservedProviderCheckKey(evidence));
+  try {
+    const existing = await lstat(filePath);
+    ensure(existing.isFile(), 'verification check evidence file is not a regular file');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  const bytes = Buffer.from(canonicalCrewPayload(evidence), 'utf8');
+  ensure(
+    bytes.byteLength <= MAX_PRESERVED_PROVIDER_CHECKS_BYTES,
+    'verification check evidence exceeds limit',
+  );
+  const tmpPath = `${filePath}.${randomUUID()}.tmp`;
+  const handle = await open(
+    tmpPath,
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
+    0o600,
+  );
+  try {
+    await handle.writeFile(bytes);
+    await handle.sync();
+  } catch (error) {
+    await handle.close().catch(() => {});
+    await unlink(tmpPath).catch(() => {});
+    throw error;
+  }
+  await handle.close();
+  try {
+    if (process.platform !== 'win32') await chmod(tmpPath, 0o600);
+    await rename(tmpPath, filePath);
+  } catch (error) {
+    await unlink(tmpPath).catch(() => {});
+    throw error;
+  }
+}
+
+async function readPreservedProviderChecks(
+  postboxHome: string,
+  expected: Omit<PreservedProviderCheckEvidence, 'checks'>,
+): Promise<Array<{ name: string; status: 'pass' }> | null> {
+  const home = await canonicalRoot(postboxHome);
+  const dirPath = join(home, PRESERVED_PROVIDER_CHECKS_DIR);
+  let dirInfo;
+  try {
+    dirInfo = await lstat(dirPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  if (!dirInfo.isDirectory() || (await realpath(dirPath)) !== dirPath || !within(home, dirPath)) {
+    return null;
+  }
+  const filePath = join(dirPath, preservedProviderCheckKey(expected));
+  let handle;
+  try {
+    handle = await open(
+      filePath,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+    );
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ELOOP') return null;
+    throw error;
+  }
+  try {
+    const st = await handle.stat();
+    if (
+      !st.isFile() ||
+      st.size > MAX_PRESERVED_PROVIDER_CHECKS_BYTES ||
+      (process.platform !== 'win32' && (st.mode & 0o077) !== 0) ||
+      (typeof process.getuid === 'function' && st.uid !== process.getuid())
+    ) {
+      return null;
+    }
+    const raw = await handle.readFile('utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    const expectedKeys = [
+      'scopeId',
+      'runId',
+      'taskId',
+      'workAttempt',
+      'assignmentId',
+      'originalProducerMemberId',
+      'originalProducerUserId',
+      'baseSha',
+      'commitSha',
+      'treeSha',
+      'sourceDigest',
+      'checks',
+    ];
+    if (Object.keys(record).some((k) => !expectedKeys.includes(k))) return null;
+    if (
+      record.scopeId !== expected.scopeId ||
+      record.runId !== expected.runId ||
+      record.taskId !== expected.taskId ||
+      record.workAttempt !== expected.workAttempt ||
+      record.assignmentId !== expected.assignmentId ||
+      record.originalProducerMemberId !== expected.originalProducerMemberId ||
+      record.originalProducerUserId !== expected.originalProducerUserId ||
+      record.baseSha !== expected.baseSha ||
+      record.commitSha !== expected.commitSha ||
+      record.treeSha !== expected.treeSha ||
+      record.sourceDigest !== expected.sourceDigest ||
+      !Array.isArray(record.checks)
+    ) {
+      return null;
+    }
+    const checks: Array<{ name: string; status: 'pass' }> = [];
+    for (const entry of record.checks) {
+      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return null;
+      const item = entry as Record<string, unknown>;
+      if (
+        Object.keys(item).length !== 2 ||
+        typeof item.name !== 'string' ||
+        item.name.length === 0 ||
+        item.status !== 'pass'
+      ) {
+        return null;
+      }
+      checks.push({ name: item.name, status: 'pass' });
+    }
+    return checks;
+  } catch {
+    return null;
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
+export class WorkerCheckUnavailableError extends WorkerCheckError {
+  constructor(
+    message: string,
+    readonly unavailableCheckIds: readonly string[],
+  ) {
+    super(message);
+    this.name = 'WorkerCheckUnavailableError';
+  }
+}
 
 const digest = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 const MAX_BYTES = 1024 * 1024;
@@ -76,6 +287,9 @@ function poolOperation(operation: string) {
   if (operation === 'git_state') return poolInviteContract.gitState;
   if (operation === 'run_charter') return poolInviteContract.runCharter;
   if (operation === 'pool_publication') return poolInviteContract.publication;
+  if (operation === 'verification_bundle_upload')
+    return poolInviteContract.verificationBundleUpload;
+  if (operation === 'verification_bundle_read') return poolInviteContract.verificationBundleRead;
   return undefined;
 }
 function ensure(condition: unknown, message: string): asserts condition {
@@ -102,18 +316,34 @@ function matches(schemaValue: unknown, value: unknown): boolean {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
     const fields = value as Record<string, unknown>;
     const properties = (schema.properties ?? {}) as Record<string, unknown>;
+    const patternProperties = (schema.patternProperties ?? {}) as Record<string, unknown>;
+    const patterns = Object.entries(patternProperties).map(
+      ([pattern, child]) => [new RegExp(pattern), child] as const,
+    );
+    if (
+      typeof schema.maxProperties === 'number' &&
+      Object.keys(fields).length > schema.maxProperties
+    )
+      return false;
     if (
       Array.isArray(schema.required) &&
       schema.required.some((key) => typeof key !== 'string' || !(key in fields))
     )
       return false;
-    if (
-      schema.additionalProperties === false &&
-      Object.keys(fields).some((key) => !(key in properties))
-    )
-      return false;
-    for (const [key, child] of Object.entries(properties))
-      if (key in fields && !matches(child, fields[key])) return false;
+    for (const [key, value] of Object.entries(fields)) {
+      let matched = false;
+      if (key in properties) {
+        matched = true;
+        if (!matches(properties[key], value)) return false;
+      }
+      for (const [regex, child] of patterns) {
+        if (regex.test(key)) {
+          matched = true;
+          if (!matches(child, value)) return false;
+        }
+      }
+      if (!matched && schema.additionalProperties === false) return false;
+    }
   }
   if (schema.type === 'array' || (schema.contains && Array.isArray(value))) {
     if (!Array.isArray(value)) return false;
@@ -207,12 +437,28 @@ function safeUrl(value: string): URL {
   );
   return url;
 }
-export function validateRunnerConfiguration(value: unknown, turnkey = false): RunnerConfiguration {
-  const schema = object(definitions.RunnerConfiguration);
-  ensure(
-    matches(turnkey ? { ...schema, allOf: undefined } : schema, value),
-    'invalid RunnerConfiguration',
-  );
+export function validateRunnerConfiguration(
+  value: unknown,
+  turnkey = false,
+  allowEmptyProfiles = false,
+): RunnerConfiguration {
+  const baseSchema = object(definitions.RunnerConfiguration);
+  const schemaProps =
+    allowEmptyProfiles && baseSchema.properties && typeof baseSchema.properties === 'object'
+      ? {
+          ...(baseSchema.properties as Record<string, unknown>),
+          profiles: {
+            ...object((baseSchema.properties as Record<string, unknown>).profiles),
+            minItems: 0,
+          },
+        }
+      : baseSchema.properties;
+  const schema = {
+    ...baseSchema,
+    ...(allowEmptyProfiles ? { properties: schemaProps } : {}),
+    ...(turnkey ? { allOf: undefined } : {}),
+  };
+  ensure(matches(schema, value), 'invalid RunnerConfiguration');
   const config = structuredClone(value as RunnerConfiguration);
   config.capabilities = config.capabilities ?? [];
   safeUrl(config.coordinatorUrl);
@@ -446,6 +692,7 @@ interface Session {
   status: string;
   roles: Array<SharedRole | 'qa'>;
   capabilities?: string[];
+  protocolCapabilities?: string[];
 }
 interface Invitation {
   messageId: string;
@@ -598,6 +845,81 @@ export interface RunnerVerificationReadinessOptions {
   now?: () => Date;
 }
 
+export interface RunnerVerificationExecutorOptions {
+  catalog: ReadonlyMap<string, ApprovedProfileManifest>;
+  registry: ApprovedProbeHandlerRegistry;
+  attestationSigner: VerificationAttestationSigner;
+  ttlMs?: number;
+  scratchBaseDir?: string;
+  checkoutRoots?: readonly string[];
+  now?: () => Date;
+}
+
+const VERIFICATION_CLAIM_LEASE_WINDOW_MS = 60_000;
+const MAX_VERIFICATION_CLAIM_RECONCILE_ATTEMPTS = 3;
+const VERIFICATION_CLAIM_RECONCILE_BACKOFF_MS = 1_000;
+
+interface PendingVerificationClaimRequest {
+  jobId: string;
+  runId: string;
+  checkId: string;
+  profileDigest: string;
+  inputsDigest: string;
+  eligibilityGeneration: number;
+  sessionId: string;
+  sessionGeneration: number;
+  processInstanceId: string;
+  manifest: ApprovedProfileManifest;
+  body: Record<string, unknown>;
+  unresolved: boolean;
+  reconcileAttempts: number;
+  firstSentAtMs: number;
+  lastAttemptAtMs: number;
+  nextAttemptAtMs: number;
+  conservativeExpiresAtMs: number;
+  terminalRejection?: boolean;
+}
+
+interface VerificationJobEntry {
+  jobId: string;
+  runId: string;
+  scopeId: string;
+  generation: number;
+  leaseId: string;
+  token: string;
+  claimNonce: string;
+  stage: VerificationStage;
+  target: VerificationTargetIdentity;
+  policyDigest: string;
+  inputDigest: string;
+  requiredChecksDigest: string;
+  profileDigest: string;
+  inputsDigest: string;
+  environmentId: string;
+  transferKey: string;
+  processInstanceId: string;
+  sessionId: string;
+  sessionGeneration: number;
+  leaseRevision: number;
+  renewSequence: number;
+  leaseExpiresAt?: string;
+  noProgressDeadlineAt?: string;
+  continuousDeadlineAt?: string;
+  renewBy: string;
+  manifest: ApprovedProfileManifest;
+  controller: AbortController;
+  execution?: Promise<void>;
+  pendingReport?: Record<string, unknown>;
+  reportSubmitted?: boolean;
+  unresolvedOwnership?: boolean;
+  possibleLeaseExpiresAtMs?: number;
+  expiryTimer?: ReturnType<typeof setTimeout>;
+  done: boolean;
+  fenced: boolean;
+  authoritativelyClosed?: boolean;
+  live: boolean;
+}
+
 export interface RunnerOptions {
   now?: () => number;
   mcpClient?: Client;
@@ -605,10 +927,16 @@ export interface RunnerOptions {
   turnkey?: TurnkeyRunnerOptions;
   overnight?: OvernightLifecycleOptions;
   verificationReadiness?: RunnerVerificationReadinessOptions;
+  verificationExecutor?: RunnerVerificationExecutorOptions;
 }
 class CoordinatorError extends Error {
   constructor(readonly code: string) {
     super(`coordinator ${code}`);
+  }
+}
+class VerificationExecutionAbortedError extends Error {
+  constructor() {
+    super('verification execution aborted');
   }
 }
 /** Uses our already-spawned minimal-environment process: SDK stdio transport adds inherited env. */
@@ -659,6 +987,8 @@ export class SharedRunner {
   private heartbeatAt = 0;
   private slotWaitReason?: WaitReason;
   private jobs = new Map<string, Job>();
+  private verificationJobs = new Map<string, VerificationJobEntry>();
+  private verificationClaimRequests = new Map<string, PendingVerificationClaimRequest>();
   private claimRequests = new Map<
     string,
     { body: Record<string, unknown>; profile: RunnerProfile; unresolved?: boolean }
@@ -712,7 +1042,11 @@ export class SharedRunner {
     config: unknown,
     private options: RunnerOptions = {},
   ) {
-    this.config = validateRunnerConfiguration(config, options.turnkey !== undefined);
+    this.config = validateRunnerConfiguration(
+      config,
+      options.turnkey !== undefined,
+      options.verificationExecutor !== undefined,
+    );
     this.now = options.now ?? Date.now;
     if (options.verificationReadiness) {
       this.readinessCatalog = new Map(options.verificationReadiness.catalog);
@@ -832,19 +1166,45 @@ export class SharedRunner {
   private async call(
     operation: string,
     body: Record<string, unknown>,
+    maxAttempts = 2,
+    onAmbiguousAttempt?: (attempt: number) => void,
+    beforeAttempt?: (attempt: number) => void,
+    signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
     ensure(!this.stopped, 'runner stopped');
     const pool = poolOperation(operation);
+    const isBundleOp =
+      operation === 'verification_bundle_upload' || operation === 'verification_bundle_read';
+    const maxResponseBytes = isBundleOp ? VERIFICATION_BUNDLE_MAX_ENVELOPE_BYTES : MAX_BYTES;
     // The opt-in coordinator enforces pool claim and review gates at its HTTP routes.
     const poolGated = this.options.turnkey && (operation === 'claim' || operation === 'review');
     // Retrying transport uncertainty uses exactly the same request envelope, never a new claim/result.
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      beforeAttempt?.(attempt);
+      const callSignal = signal
+        ? AbortSignal.any([this.shutdown.signal, signal])
+        : this.shutdown.signal;
       try {
-        if (this.options.mcpClient && !pool && !poolGated) {
+        if (this.options.mcpClient && (!pool || isBundleOp) && !poolGated) {
+          const toolName = isBundleOp && pool ? pool.tool : `postbox_shared_${operation}`;
+          const maxRequestBytes =
+            operation === 'verification_bundle_upload'
+              ? VERIFICATION_BUNDLE_MAX_ENVELOPE_BYTES
+              : MAX_BYTES;
+          const framedRequestBytes = Buffer.byteLength(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: 0,
+              method: 'tools/call',
+              params: { name: toolName, arguments: body },
+            }),
+            'utf8',
+          );
+          ensure(framedRequestBytes <= maxRequestBytes, 'framed MCP request exceeds size limit');
           const response = await this.options.mcpClient.callTool(
-            { name: `postbox_shared_${operation}`, arguments: body },
+            { name: toolName, arguments: body },
             undefined,
-            { timeout: 10000, signal: this.shutdown.signal },
+            { timeout: isBundleOp ? 30000 : 10000, signal: callSignal },
           );
           ensure(!this.stopped, 'runner stopped');
           const content = response.content as Array<{ type: string; text?: string }>;
@@ -852,6 +1212,11 @@ export class SharedRunner {
             content.length === 1 && content[0]?.type === 'text' && content[0].text,
             'invalid coordinator MCP result',
           );
+          const framedResponseBytes = Buffer.byteLength(
+            JSON.stringify({ jsonrpc: '2.0', id: 0, result: response }),
+            'utf8',
+          );
+          ensure(framedResponseBytes <= maxResponseBytes, 'framed MCP response exceeds size limit');
           const value = object(JSON.parse(content[0].text));
           if (response.isError) throw new CoordinatorError(this.errorCode(value));
           this.validateResponse(operation, value);
@@ -863,13 +1228,13 @@ export class SharedRunner {
           method: 'POST',
           redirect: 'error',
           signal: AbortSignal.any([
-            this.shutdown.signal,
+            callSignal,
             AbortSignal.timeout(operation === 'pool_publication' ? 30_000 : 10_000),
           ]),
           headers: { authorization: `Bearer ${this.bearer}`, 'content-type': 'application/json' },
           body: JSON.stringify(body),
         });
-        const text = await boundedText(response);
+        const text = await boundedText(response, maxResponseBytes);
         ensure(!this.stopped, 'runner stopped');
         const value = object(JSON.parse(text));
         if (!response.ok) throw new CoordinatorError(this.errorCode(value));
@@ -877,11 +1242,19 @@ export class SharedRunner {
         return value;
       } catch (error) {
         if (this.stopped) throw new Error('runner stopped');
+        if (error instanceof VerificationExecutionAbortedError) throw error;
+        if (!(error instanceof CoordinatorError)) {
+          onAmbiguousAttempt?.(attempt);
+        }
         // A rejection after a lost response does not establish that the earlier
         // claim failed. Overnight drain needs affirmative evidence of idle.
-        if (attempt > 0 && operation === 'claim' && this.overnight)
+        if (
+          attempt > 0 &&
+          (operation === 'claim' || operation === 'verification_claim') &&
+          this.overnight
+        )
           throw new Error('coordinator response unknown');
-        if (error instanceof CoordinatorError || attempt === 1)
+        if (error instanceof CoordinatorError || attempt === maxAttempts - 1)
           throw error instanceof CoordinatorError
             ? error
             : new Error('coordinator response unknown');
@@ -942,7 +1315,10 @@ export class SharedRunner {
         !within(workspace.root, this.config.credentialFile),
         'credential cannot be inside shared workspace',
       );
-      await verifyWorkspace(workspace);
+      // Verifier-only hosts (profiles: []) execute source-only bundles without local Git checkouts.
+      if (this.config.profiles.length > 0 || !this.options.verificationExecutor) {
+        await verifyWorkspace(workspace);
+      }
     }
     for (const profile of this.config.profiles) {
       const executable = await realpath(profile.executable);
@@ -1336,9 +1712,12 @@ export class SharedRunner {
     const eligibleEntries = this.eligibleReadinessEntries(this.readinessCatalog!, sessionCaps);
     const eligibleCatalog = new Map<string, ApprovedProfileManifest>(eligibleEntries);
     // Always include configured workspace roots so caller checkoutRoots can only augment containment.
+    // Turnkey slot directories do not exist until claimWork creates them, so contain against postboxHome.
     const checkoutRoots = [
       ...new Set([
-        ...this.config.workspaces.map((workspace) => workspace.root),
+        ...(this.options.turnkey
+          ? [this.options.turnkey.postboxHome]
+          : this.config.workspaces.map((workspace) => workspace.root)),
         ...(verification.checkoutRoots ?? []),
       ]),
     ];
@@ -1422,7 +1801,9 @@ export class SharedRunner {
     const verification = this.options.verificationReadiness!;
     const checkoutRoots = [
       ...new Set([
-        ...this.config.workspaces.map((workspace) => workspace.root),
+        ...(this.options.turnkey
+          ? [this.options.turnkey.postboxHome]
+          : this.config.workspaces.map((workspace) => workspace.root)),
         ...(verification.checkoutRoots ?? []),
       ]),
     ];
@@ -1578,11 +1959,18 @@ export class SharedRunner {
           : 'cli',
         provider:
           this.options.turnkey?.driver.id ??
-          this.config.profiles
-            .map((profile) => profile.provider)
-            .join('+')
-            .slice(0, 128),
+          (this.config.profiles.length > 0
+            ? this.config.profiles
+                .map((profile) => profile.provider)
+                .join('+')
+                .slice(0, 128)
+            : this.options.verificationExecutor
+              ? 'verifier'
+              : ''),
         ...(readiness !== undefined ? { readiness } : {}),
+        ...(this.options.verificationExecutor || this.options.verificationReadiness
+          ? { protocolCapabilities: ['verification-jobs-v1'] }
+          : {}),
       };
       this.pendingRegisterBody = { bootId: this.bootId, body };
     }
@@ -1674,6 +2062,13 @@ export class SharedRunner {
           job.fenced = true;
           await this.cancel(job);
         }
+        for (const vJob of this.verificationJobs.values()) {
+          this.clearVerificationExpiryTimer(vJob);
+          vJob.fenced = true;
+          vJob.unresolvedOwnership = false;
+          vJob.pendingReport = undefined;
+          vJob.controller.abort();
+        }
         await this.settle();
         if (this.stopped) return;
         // An authoritative stale session fences every old envelope. It is not proof that
@@ -1682,6 +2077,7 @@ export class SharedRunner {
         this.bootId = randomUUID();
         this.invalidateReadiness(true);
         this.claimRequests.clear();
+        this.verificationClaimRequests.clear();
         this.event('reconnecting', {
           sessionId: oldSession.sessionId,
           generation: oldSession.generation,
@@ -1887,6 +2283,9 @@ export class SharedRunner {
       ![...this.jobs.values()].some((job) => !job.done && !job.fenced)
     )
       publicationsSettled = await this.reconcilePublications();
+    if (this.options.verificationExecutor && !this.stopped) {
+      await this.turnVerificationJobs(session);
+    }
     if (this.stopped) return;
     let hasWork = false;
     let needsDesign = false;
@@ -1942,7 +2341,13 @@ export class SharedRunner {
         }
         if (this.seen.has(invitation.messageId)) continue;
         const active = [...this.jobs.values()].filter((job) => !job.done && !job.fenced);
-        if (active.length >= this.config.maxConcurrent) {
+        const activeChecks = [...this.verificationJobs.values()].filter((job) =>
+          this.isVerificationOwnershipActive(job),
+        );
+        if (
+          active.length + activeChecks.length + this.activeVerificationClaimCount() >=
+          this.config.maxConcurrent
+        ) {
           hasWork = true;
           break;
         }
@@ -2025,12 +2430,188 @@ export class SharedRunner {
     };
   }
 
+  private verificationHardDeadlineMs(vJob: VerificationJobEntry): number {
+    const candidates = [vJob.noProgressDeadlineAt, vJob.continuousDeadlineAt]
+      .filter((value): value is string => typeof value === 'string' && value.length > 0)
+      .map((value) => Date.parse(value))
+      .filter((value) => Number.isFinite(value));
+    return candidates.length > 0 ? Math.min(...candidates) : Number.NaN;
+  }
+
+  private verificationExecutionCutoffMs(vJob: VerificationJobEntry): number {
+    const hardDeadlineMs = this.verificationHardDeadlineMs(vJob);
+    const ackMs =
+      typeof vJob.leaseExpiresAt === 'string' && vJob.leaseExpiresAt.length > 0
+        ? Date.parse(vJob.leaseExpiresAt)
+        : Number.NaN;
+    if (!Number.isFinite(ackMs)) return Number.NaN;
+    return Number.isFinite(hardDeadlineMs) ? Math.min(ackMs, hardDeadlineMs) : ackMs;
+  }
+
+  private isVerificationExecutionExpired(vJob: VerificationJobEntry, nowMs = this.now()): boolean {
+    const cutoffMs = this.verificationExecutionCutoffMs(vJob);
+    // Fail closed if acknowledged lease expiry is missing or invalid.
+    if (!Number.isFinite(cutoffMs)) return true;
+    return nowMs >= cutoffMs;
+  }
+
+  private clearVerificationExpiryTimer(vJob: VerificationJobEntry): void {
+    if (vJob.expiryTimer) {
+      clearTimeout(vJob.expiryTimer);
+      vJob.expiryTimer = undefined;
+    }
+  }
+
+  private abortVerificationExecutionExpired(
+    vJob: VerificationJobEntry,
+    cutoffMs: number,
+    preserveSubmittedReport = false,
+  ): void {
+    const alreadyClosed = vJob.done && vJob.controller.signal.aborted;
+    this.clearVerificationExpiryTimer(vJob);
+    if (vJob.fenced || vJob.authoritativelyClosed) return;
+    vJob.controller.abort();
+    vJob.live = false;
+    vJob.done = true;
+    if (!preserveSubmittedReport && !vJob.reportSubmitted) {
+      vJob.pendingReport = undefined;
+    }
+    vJob.unresolvedOwnership = true;
+    if (!alreadyClosed) {
+      this.event('verification_execution_expired', {
+        jobId: vJob.jobId,
+        generation: vJob.generation,
+        leaseId: vJob.leaseId,
+        leaseExpiresAt: vJob.leaseExpiresAt,
+        ...(Number.isFinite(cutoffMs)
+          ? { executionCutoffAt: new Date(cutoffMs).toISOString() }
+          : {}),
+      });
+    }
+  }
+
+  private armVerificationExpiryTimer(vJob: VerificationJobEntry): void {
+    this.clearVerificationExpiryTimer(vJob);
+    if (
+      this.stopped ||
+      vJob.fenced ||
+      vJob.authoritativelyClosed ||
+      vJob.done ||
+      vJob.controller.signal.aborted
+    )
+      return;
+    const cutoffMs = this.verificationExecutionCutoffMs(vJob);
+    if (!Number.isFinite(cutoffMs) || this.now() >= cutoffMs) {
+      this.abortVerificationExecutionExpired(
+        vJob,
+        cutoffMs,
+        Boolean(vJob.pendingReport && vJob.reportSubmitted),
+      );
+      return;
+    }
+    const delayMs = Math.max(1, Math.min(cutoffMs - this.now(), 0x7fff_ffff));
+    vJob.expiryTimer = setTimeout(() => {
+      vJob.expiryTimer = undefined;
+      if (this.stopped || vJob.fenced || vJob.done || vJob.controller.signal.aborted) return;
+      if (this.isVerificationExecutionExpired(vJob)) {
+        this.abortVerificationExecutionExpired(
+          vJob,
+          this.verificationExecutionCutoffMs(vJob),
+          Boolean(vJob.pendingReport && vJob.reportSubmitted),
+        );
+      } else {
+        this.armVerificationExpiryTimer(vJob);
+      }
+    }, delayMs);
+    vJob.expiryTimer.unref?.();
+  }
+
+  private recordPossibleVerificationLeaseDeadline(
+    vJob: VerificationJobEntry,
+    candidateMs: number,
+    hardDeadlineMs = this.verificationHardDeadlineMs(vJob),
+  ): void {
+    if (vJob.fenced || vJob.authoritativelyClosed) return;
+    if (!Number.isFinite(candidateMs)) return;
+    const boundedMs = Number.isFinite(hardDeadlineMs)
+      ? Math.min(candidateMs, hardDeadlineMs)
+      : candidateMs;
+    const ackMs =
+      typeof vJob.leaseExpiresAt === 'string' && vJob.leaseExpiresAt.length > 0
+        ? Date.parse(vJob.leaseExpiresAt)
+        : Number.NaN;
+    const effectiveMs = Number.isFinite(ackMs) ? Math.max(ackMs, boundedMs) : boundedMs;
+    vJob.possibleLeaseExpiresAtMs =
+      vJob.possibleLeaseExpiresAtMs !== undefined && Number.isFinite(vJob.possibleLeaseExpiresAtMs)
+        ? Math.max(vJob.possibleLeaseExpiresAtMs, effectiveMs)
+        : effectiveMs;
+  }
+
+  private recordPossibleVerificationLeaseExtension(vJob: VerificationJobEntry): void {
+    this.recordPossibleVerificationLeaseDeadline(
+      vJob,
+      this.now() + VERIFICATION_CLAIM_LEASE_WINDOW_MS,
+    );
+  }
+
+  private verificationLeaseDeadlineMs(vJob: VerificationJobEntry): number {
+    const hardDeadlineMs = this.verificationHardDeadlineMs(vJob);
+    const ackMs =
+      typeof vJob.leaseExpiresAt === 'string' && vJob.leaseExpiresAt.length > 0
+        ? Date.parse(vJob.leaseExpiresAt)
+        : Number.NaN;
+    let deadlineMs = Number.isFinite(ackMs)
+      ? Number.isFinite(hardDeadlineMs)
+        ? Math.min(ackMs, hardDeadlineMs)
+        : ackMs
+      : hardDeadlineMs;
+    if (
+      vJob.possibleLeaseExpiresAtMs !== undefined &&
+      Number.isFinite(vJob.possibleLeaseExpiresAtMs)
+    ) {
+      const boundedPossibleMs = Number.isFinite(hardDeadlineMs)
+        ? Math.min(vJob.possibleLeaseExpiresAtMs, hardDeadlineMs)
+        : vJob.possibleLeaseExpiresAtMs;
+      deadlineMs = Number.isFinite(deadlineMs)
+        ? Math.max(deadlineMs, boundedPossibleMs)
+        : boundedPossibleMs;
+    }
+    return deadlineMs;
+  }
+
+  private isVerificationOwnershipActive(vJob: VerificationJobEntry): boolean {
+    if (vJob.fenced || vJob.authoritativelyClosed) return false;
+    if (vJob.live || Boolean(vJob.pendingReport) || !vJob.done) return true;
+    if (!vJob.unresolvedOwnership) return false;
+    const deadlineMs = this.verificationLeaseDeadlineMs(vJob);
+    // Fail closed if expiry metadata is missing/invalid; otherwise hold until bounded expiry.
+    if (!Number.isFinite(deadlineMs)) return true;
+    return this.now() < deadlineMs;
+  }
+
+  private activeVerificationClaimCount(): number {
+    let count = 0;
+    for (const request of this.verificationClaimRequests.values()) {
+      if (request.unresolved) count += 1;
+    }
+    return count;
+  }
+
   private observeOvernight(status: OvernightPoll['status']): void {
     if (!this.overnight) return;
-    const activeLeases = [...this.jobs.values()].filter(
-      (job) => job.starting || job.live || (!job.fenced && (!job.done || !job.acknowledged)),
-    ).length;
-    const uncertain = [...this.claimRequests.values()].some((request) => request.unresolved);
+    const activeLeases =
+      [...this.jobs.values()].filter(
+        (job) => job.starting || job.live || (!job.fenced && (!job.done || !job.acknowledged)),
+      ).length +
+      [...this.verificationJobs.values()].filter((job) => this.isVerificationOwnershipActive(job))
+        .length +
+      this.activeVerificationClaimCount();
+    const uncertain =
+      [...this.claimRequests.values()].some((request) => request.unresolved) ||
+      [...this.verificationClaimRequests.values()].some((request) => request.unresolved) ||
+      [...this.verificationJobs.values()].some(
+        (job) => Boolean(job.unresolvedOwnership) && this.isVerificationOwnershipActive(job),
+      );
     this.overnightReady = this.overnight.observePoll({
       activeLeases,
       status: this.manuallyPaused || uncertain ? 'unavailable' : status,
@@ -2495,6 +3076,35 @@ export class SharedRunner {
       if (!(await this.canStart(job))) return;
       const pinned = await this.loadTurnkeyCharter(job, options);
       const runPin = await this.prepareTurnkeyRun(assignment.runId);
+      const optedInVerificationJobs = Boolean(
+        this.session?.protocolCapabilities?.includes('verification-jobs-v1'),
+      );
+      if (assignment.kind === 'work') {
+        if (hasC3ResumeHeader(assignment.context)) {
+          const c3Resume = parseC3ResumeContext(assignment.context);
+          if (!c3Resume) {
+            throw new WorkerCheckError('invalid or unsupported C3 resume header');
+          }
+          if (!optedInVerificationJobs) {
+            throw new WorkerCheckError(
+              'unsupported C3 resume assignment without verification-jobs-v1',
+            );
+          }
+          const resumed = await this.executeC3Resume(job, c3Resume, target, attempt, options);
+          if (resumed) return;
+          throw new WorkerCheckError('C3 resume did not complete');
+        }
+        if (hasC3WorkChecksHeader(assignment.context)) {
+          if (!optedInVerificationJobs) {
+            throw new WorkerCheckError(
+              'unsupported policy-gated work assignment without verification-jobs-v1',
+            );
+          }
+          if (!parseC3WorkChecksContext(assignment.context)) {
+            throw new WorkerCheckError('invalid or unsupported C3 work checks header');
+          }
+        }
+      }
       let previousReviewedSha: string | undefined;
       if (assignment.kind === 'work' && target.attempt > 0 && !slot) {
         const state = await this.gitState({
@@ -2706,10 +3316,17 @@ export class SharedRunner {
       let outcome: unknown = result.outcome;
       if (assignment.kind === 'work') {
         if (result.outcome.outcome === 'completed') {
-          const completed = await this.publishTurnkeyWork(job, slot, result.outcome, options);
+          const completed = await this.publishTurnkeyWork(
+            job,
+            slot,
+            result.outcome,
+            options,
+            runPin.baseSha,
+            previousReviewedSha,
+          );
           slot = undefined;
           outcome = completed;
-          if (result.sessionId)
+          if (completed.outcome === 'completed' && result.sessionId)
             sessions.rememberWorkerSession(target, runnerId, driver.id, result.sessionId);
         } else {
           ensure(result.outcome.outcome === 'failed', 'invalid turnkey worker outcome');
@@ -2725,16 +3342,33 @@ export class SharedRunner {
       } else if (assignment.kind === 'review') {
         sessions.assertReviewTarget(reviewId!, target);
         job.reviewedSha = review!.reviewedSha;
-        const { decision, feedback, findings } = result.outcome;
+        const { decision, feedback, findings, unavailableCheckIds } = result.outcome;
+        const validUnavailableCheckIds =
+          unavailableCheckIds === undefined ||
+          (Array.isArray(unavailableCheckIds) &&
+            unavailableCheckIds.length > 0 &&
+            unavailableCheckIds.every((id) => typeof id === 'string' && id.length > 0) &&
+            new Set(unavailableCheckIds).size === unavailableCheckIds.length);
         ensure(
-          (decision === 'SHIP' || decision === 'NEEDS_WORK' || decision === 'MAJOR_RETHINK') &&
+          (decision === 'SHIP' ||
+            decision === 'NEEDS_WORK' ||
+            decision === 'MAJOR_RETHINK' ||
+            decision === 'BLOCKED_VERIFICATION') &&
             typeof feedback === 'string' &&
-            (findings === undefined || Array.isArray(findings)),
+            (findings === undefined || Array.isArray(findings)) &&
+            validUnavailableCheckIds &&
+            (decision !== 'BLOCKED_VERIFICATION' ||
+              (Array.isArray(unavailableCheckIds) &&
+                unavailableCheckIds.length > 0 &&
+                (findings === undefined || (Array.isArray(findings) && findings.length === 0)))) &&
+            (decision !== 'SHIP' || unavailableCheckIds === undefined),
           'invalid turnkey review outcome',
         );
         if (decision === 'SHIP') {
           await this.prepareTurnkeyRun(assignment.runId);
           job.stagedReview = { slot, recorded: false, submitted: false };
+        } else if (decision === 'BLOCKED_VERIFICATION') {
+          await pool.release(slot);
         } else {
           await pool.completeReview(slot, decision);
         }
@@ -2743,6 +3377,7 @@ export class SharedRunner {
           decision,
           feedback,
           ...(findings !== undefined ? { findings } : {}),
+          ...(unavailableCheckIds !== undefined ? { unavailableCheckIds } : {}),
         };
         outcome = {
           ...verdict,
@@ -2756,12 +3391,31 @@ export class SharedRunner {
         await verifyReviewerTree(slot.path, assignment.reviewedIntegrationSha!);
         const headSha = (await git(slot.path, ['rev-parse', 'HEAD'])).trim();
         const observedTreeSha = (await git(slot.path, ['rev-parse', 'HEAD^{tree}'])).trim();
-        const { verdict, criteriaChecks, commandEvidence, findings = [] } = result.outcome;
+        const {
+          verdict,
+          criteriaChecks,
+          commandEvidence,
+          findings = [],
+          unavailableCheckIds,
+        } = result.outcome;
+        const validQaUnavailableCheckIds =
+          unavailableCheckIds === undefined ||
+          (Array.isArray(unavailableCheckIds) &&
+            unavailableCheckIds.every((id) => typeof id === 'string' && id.length > 0) &&
+            new Set(unavailableCheckIds).size === unavailableCheckIds.length);
         ensure(
-          (verdict === 'QA_PASS' || verdict === 'QA_FAIL') &&
+          (verdict === 'QA_PASS' ||
+            verdict === 'QA_FAIL' ||
+            verdict === 'QA_BLOCKED_VERIFICATION') &&
             Array.isArray(criteriaChecks) &&
             Array.isArray(commandEvidence) &&
-            Array.isArray(findings),
+            Array.isArray(findings) &&
+            validQaUnavailableCheckIds &&
+            (verdict !== 'QA_BLOCKED_VERIFICATION' ||
+              (Array.isArray(unavailableCheckIds) &&
+                unavailableCheckIds.length > 0 &&
+                findings.length === 0)) &&
+            (verdict !== 'QA_PASS' || unavailableCheckIds === undefined),
           'invalid turnkey QA outcome',
         );
         await pool.release(slot);
@@ -2771,6 +3425,7 @@ export class SharedRunner {
           criteriaChecks,
           commandEvidence,
           findings,
+          ...(unavailableCheckIds !== undefined ? { unavailableCheckIds } : {}),
           headSha,
           observedTreeSha,
           worktreeDirty: false,
@@ -2954,11 +3609,35 @@ export class SharedRunner {
     slot: WorktreeSlot,
     result: Record<string, unknown>,
     options: TurnkeyRunnerOptions,
+    runBaseSha?: string,
+    previousReviewedSha?: string,
   ) {
     const { assignment, workspace } = job;
     const required = assignment.requiredChecks ?? [];
     const managed = options.workerChecks;
-    if (managed && (required.length !== 1 || required[0] !== 'test'))
+    const optedInVerificationJobs = Boolean(
+      this.session?.protocolCapabilities?.includes('verification-jobs-v1'),
+    );
+    if (assignment.kind === 'work') {
+      if (hasC3ResumeHeader(assignment.context)) {
+        throw new WorkerCheckError('C3 resume assignment cannot use initial work delivery path');
+      }
+      if (hasC3WorkChecksHeader(assignment.context)) {
+        if (!optedInVerificationJobs) {
+          throw new WorkerCheckError(
+            'unsupported policy-gated work assignment without verification-jobs-v1',
+          );
+        }
+        if (!parseC3WorkChecksContext(assignment.context)) {
+          throw new WorkerCheckError('invalid or unsupported C3 work checks header');
+        }
+      }
+    }
+    const c3WorkChecks =
+      assignment.kind === 'work' ? parseC3WorkChecksContext(assignment.context) : null;
+    const policyWorkChecks = optedInVerificationJobs && c3WorkChecks ? c3WorkChecks.checkIds : [];
+    let effectivePolicyWorkChecks = policyWorkChecks;
+    if (managed && required.length > 0 && (required.length !== 1 || required[0] !== 'test'))
       throw new WorkerCheckError('verification check set unsupported');
     const checks = required.map((name) => {
       if (managed) return { name, status: 'pass' as const };
@@ -2973,70 +3652,196 @@ export class SharedRunner {
       return { name, status: 'pass' as const };
     });
     let verifiedSha: string | undefined;
-    let preservedReceipt:
-      { candidate: { baseSha: string; commitSha: string; sourceDigest: string } } | undefined;
-    if (managed || result.delivery === 'runner') {
+    let preservedReceipt: VerificationCandidateReceipt | undefined;
+    const isRunnerDelivery = Boolean(managed || result.delivery === 'runner');
+    if (isRunnerDelivery || (optedInVerificationJobs && c3WorkChecks !== null)) {
       await this.pool!.verifySlot(slot);
       try {
-        const paths = [
-          ...(await diffChangedPaths(slot.path, slot.baseSha)),
-          ...(await git(slot.path, ['ls-files', '--others', '--exclude-standard', '-z'])).split(
-            '\0',
-          ),
-        ].filter(Boolean);
-        if (!paths.length) {
+        if (isRunnerDelivery) {
+          const paths = [
+            ...(await diffChangedPaths(slot.path, slot.baseSha)),
+            ...(await git(slot.path, ['ls-files', '--others', '--exclude-standard', '-z'])).split(
+              '\0',
+            ),
+          ].filter(Boolean);
+          if (!paths.length) {
+            if (job.emptyDeliveryCorrectionUsed)
+              throw new WorkerCheckError('worker produced no edits');
+            job.emptyDeliveryCorrectionUsed = true;
+            throw new GitGuardError('NO_COMMITS_PRODUCED', 'Worker reported success without edits');
+          }
+          await collectSourceManifest(slot.path, workspace.repositoryId, slot.baseSha, paths);
+          if (!(await this.canStart(job))) throw new Error('assignment fenced');
+          verifiedSha = await this.pool!.commitEdits(slot);
+        } else {
+          if (result.delivery !== undefined) {
+            throw new WorkerCheckError('unsupported delivery mode for policy-gated work');
+          }
+          const branch = (
+            await runGit(slot.path, ['symbolic-ref', '--quiet', 'HEAD'], { allow: [1] })
+          ).stdout.trim();
+          if (branch !== `refs/heads/${slot.branch}`) {
+            throw new GitGuardError(
+              'NO_COMMITS_PRODUCED',
+              'Worker must commit on the assigned task branch',
+            );
+          }
+          verifiedSha = await verifyWorkerTree(slot.path, {
+            baseSha: slot.baseSha,
+            ...(previousReviewedSha ? { previousReviewedSha } : {}),
+          });
+          if (!(await this.canStart(job))) throw new Error('assignment fenced');
+        }
+        const committedPaths = await diffChangedPaths(slot.path, slot.baseSha);
+        if (!committedPaths.length) {
           if (job.emptyDeliveryCorrectionUsed)
             throw new WorkerCheckError('worker produced no edits');
           job.emptyDeliveryCorrectionUsed = true;
           throw new GitGuardError('NO_COMMITS_PRODUCED', 'Worker reported success without edits');
         }
-        await collectSourceManifest(slot.path, workspace.repositoryId, slot.baseSha, paths);
-        if (!(await this.canStart(job))) throw new Error('assignment fenced');
-        verifiedSha = await this.pool!.commitEdits(slot);
-        const committedPaths = await diffChangedPaths(slot.path, slot.baseSha);
-        const committedManifest = await collectSourceManifest(
-          slot.path,
-          workspace.repositoryId,
-          slot.baseSha,
-          committedPaths,
-        );
-        const preCheckSourceDigest = digest(canonicalCrewPayload(committedManifest));
-        const originalProducerUserId = this.session?.userId;
-        ensure(originalProducerUserId, 'session user identity required to preserve candidate');
-        try {
-          const receipt = await this.pool!.preserveCandidate(slot, {
-            expectedCommitSha: verifiedSha,
-            repositoryId: workspace.repositoryId,
-            originalProducerMemberId: assignment.memberId,
-            originalProducerUserId,
-            sourceDigest: preCheckSourceDigest,
-            preservedAt: new Date(this.now()).toISOString(),
-          });
-          preservedReceipt = receipt;
-          this.event('candidate_preserved', {
-            assignmentId: assignment.assignmentId,
-            runId: receipt.candidate.runId,
-            taskId: receipt.candidate.taskId,
-            attempt: receipt.candidate.workAttempt,
-            commitSha: receipt.candidate.commitSha,
-            treeSha: receipt.candidate.treeSha,
-            sourceDigest: receipt.candidate.sourceDigest,
-            ref: receipt.ref,
-            durability: receipt.durability,
-            receiptDigest: receipt.receiptDigest,
-          });
-        } catch {
-          throw new WorkerCheckError('candidate preservation failed');
+        const policyPaths =
+          runBaseSha && slot.baseSha !== runBaseSha
+            ? [...new Set([...committedPaths, ...(await diffChangedPaths(slot.path, runBaseSha))])]
+            : committedPaths;
+        const matchedPathChecks =
+          optedInVerificationJobs && c3WorkChecks?.pathRules?.length
+            ? [
+                ...new Set(
+                  c3WorkChecks.pathRules.flatMap((rule) =>
+                    rule.paths.some((pattern) =>
+                      policyPaths.some((filePath) => matchGlob(pattern, filePath)),
+                    )
+                      ? rule.checkIds
+                      : [],
+                  ),
+                ),
+              ]
+            : [];
+        if (matchedPathChecks.length > 0) {
+          effectivePolicyWorkChecks = [...new Set([...policyWorkChecks, ...matchedPathChecks])];
+        }
+        if (isRunnerDelivery || effectivePolicyWorkChecks.length > 0) {
+          const committedManifest = await collectSourceManifest(
+            slot.path,
+            workspace.repositoryId,
+            slot.baseSha,
+            committedPaths,
+          );
+          const preCheckSourceDigest = digest(canonicalCrewPayload(committedManifest));
+          const originalProducerUserId = this.session?.userId;
+          ensure(originalProducerUserId, 'session user identity required to preserve candidate');
+          try {
+            const receipt = await this.pool!.preserveCandidate(slot, {
+              expectedCommitSha: verifiedSha,
+              repositoryId: workspace.repositoryId,
+              originalProducerMemberId: assignment.memberId,
+              originalProducerUserId,
+              sourceDigest: preCheckSourceDigest,
+              preservedAt: new Date(this.now()).toISOString(),
+            });
+            preservedReceipt = receipt;
+            this.event('candidate_preserved', {
+              assignmentId: assignment.assignmentId,
+              runId: receipt.candidate.runId,
+              taskId: receipt.candidate.taskId,
+              attempt: receipt.candidate.workAttempt,
+              commitSha: receipt.candidate.commitSha,
+              treeSha: receipt.candidate.treeSha,
+              sourceDigest: receipt.candidate.sourceDigest,
+              ref: receipt.ref,
+              durability: receipt.durability,
+              receiptDigest: receipt.receiptDigest,
+            });
+          } catch {
+            throw new WorkerCheckError('candidate preservation failed');
+          }
         }
       } catch (error) {
         if (error instanceof GitGuardError || error instanceof WorkerCheckError) throw error;
         throw new WorkerCheckError('runner commit failed');
+      }
+      if (optedInVerificationJobs && preservedReceipt && effectivePolicyWorkChecks.length > 0) {
+        const verification = this.options.verificationReadiness;
+        const checkoutRoots = [
+          ...new Set([
+            ...(this.options.turnkey
+              ? [this.options.turnkey.postboxHome]
+              : this.config.workspaces.map((ws) => ws.root)),
+            ...(verification?.checkoutRoots ?? []),
+          ]),
+        ];
+        const unavailableCheckIds: string[] = [];
+        for (const checkId of effectivePolicyWorkChecks) {
+          const manifest = this.readinessCatalog?.get(checkId);
+          if (!manifest || !verification?.registry) {
+            unavailableCheckIds.push(checkId);
+            continue;
+          }
+          let probe: ProfileProbeResult;
+          try {
+            probe = await probeVerificationProfile(manifest, verification.registry, {
+              now: () => this.readinessNow(),
+              ttlMs: verification.ttlMs,
+              scratchBaseDir: verification.scratchBaseDir,
+              checkoutRoots,
+            });
+          } catch {
+            throw new WorkerCheckError(`verification profile probe failed closed for ${checkId}`);
+          }
+          if (probe.status === 'ready' && probe.outcome === 'pass') {
+            // publishTurnkeyWork has no inline policy-check executor/attestor; even a ready
+            // probe must defer to an eligible verification-job worker instead of skipping the check.
+            unavailableCheckIds.push(checkId);
+            continue;
+          }
+          if (probe.outcome === 'unavailable' && isUnavailableVerificationReason(probe.reason)) {
+            unavailableCheckIds.push(checkId);
+            continue;
+          }
+          throw new WorkerCheckError(
+            `verification profile readiness ${probe.outcome} for ${checkId}: ${probe.reason}`,
+          );
+        }
+        if (unavailableCheckIds.length > 0) {
+          if (!managed) {
+            await persistPreservedProviderChecks(options.postboxHome, {
+              scopeId: this.config.scopeId,
+              runId: preservedReceipt.candidate.runId,
+              taskId: preservedReceipt.candidate.taskId,
+              workAttempt: preservedReceipt.candidate.workAttempt,
+              assignmentId: assignment.assignmentId,
+              originalProducerMemberId: preservedReceipt.candidate.originalProducerMemberId,
+              originalProducerUserId: preservedReceipt.candidate.originalProducerUserId,
+              baseSha: preservedReceipt.candidate.baseSha,
+              commitSha: preservedReceipt.candidate.commitSha,
+              treeSha: preservedReceipt.candidate.treeSha,
+              sourceDigest: preservedReceipt.candidate.sourceDigest,
+              checks: [...checks],
+            });
+          }
+          return this.deferPreservedWorkCandidate(job, slot, preservedReceipt, unavailableCheckIds);
+        }
       }
       if (managed) {
         job.outputDigest = digest(verifiedSha);
         try {
           await managed.verify(slot, verifiedSha, assignment.context, job.controller.signal);
         } catch (error) {
+          if (
+            error instanceof WorkerCheckUnavailableError &&
+            preservedReceipt &&
+            optedInVerificationJobs &&
+            effectivePolicyWorkChecks.length > 0 &&
+            error.unavailableCheckIds.length > 0 &&
+            error.unavailableCheckIds.every((id) => effectivePolicyWorkChecks.includes(id))
+          ) {
+            return this.deferPreservedWorkCandidate(
+              job,
+              slot,
+              preservedReceipt,
+              error.unavailableCheckIds,
+            );
+          }
           throw error instanceof WorkerCheckError
             ? error
             : new WorkerCheckError('verification failed');
@@ -3160,6 +3965,498 @@ export class SharedRunner {
     ensure(outcome, 'worker evidence publication missing');
     return outcome;
   }
+  private async executeC3Resume(
+    job: Job,
+    c3Resume: C3ResumeContext,
+    target: { runId: string; taskId: string; attempt: number },
+    attempt: { runId: string; taskId: string; attempt: number; tenantId: string },
+    options: TurnkeyRunnerOptions,
+  ): Promise<boolean> {
+    const { assignment } = job;
+    const pool = this.pool!;
+    ensure(
+      hasValidC3ResumeSemantics(c3Resume, { requireProofsForPass: true }),
+      'invalid or incomplete C3 resume verification coverage',
+    );
+    ensure(
+      c3Resume.originalAssignmentId === assignment.assignmentId,
+      'C3 resume originalAssignmentId mismatch',
+    );
+    const receipt = await pool.readPreservedCandidate({
+      scopeId: this.config.scopeId,
+      runId: target.runId,
+      taskId: target.taskId,
+      workAttempt: target.attempt,
+    });
+    ensure(receipt, 'preserved candidate receipt missing for C3 resume');
+    ensure(
+      receipt.candidate.baseSha === c3Resume.baseSha &&
+        receipt.candidate.commitSha === c3Resume.commitSha &&
+        receipt.candidate.treeSha === c3Resume.treeSha &&
+        receipt.candidate.sourceDigest === c3Resume.sourceDigest &&
+        receipt.candidate.originalProducerMemberId === assignment.memberId &&
+        receipt.candidate.originalProducerUserId === this.session?.userId,
+      'preserved candidate receipt identity mismatch on C3 resume',
+    );
+    if (c3Resume.resumeState === 'checks_failed') {
+      this.event('candidate_resume_failed', {
+        assignmentId: assignment.assignmentId,
+        waitingCandidateId: c3Resume.waitingCandidateId,
+        commitSha: c3Resume.commitSha,
+        failedJobIds: c3Resume.failedJobIds ?? [],
+      });
+      const failedDetail =
+        c3Resume.failedJobIds && c3Resume.failedJobIds.length > 0
+          ? `deferred verification checks failed (${c3Resume.failedJobIds.length})`
+          : 'deferred verification checks failed';
+      const note = workerFailure(failedDetail);
+      const evidenceDigest = digest(
+        canonicalCrewPayload({
+          waitingCandidateId: c3Resume.waitingCandidateId,
+          commitSha: c3Resume.commitSha,
+          treeSha: c3Resume.treeSha,
+          sourceDigest: c3Resume.sourceDigest,
+          failedJobIds: [...(c3Resume.failedJobIds ?? [])].sort(),
+        }),
+      );
+      job.live = false;
+      if (this.executionOpen(job)) {
+        await this.reportResult(job, { outcome: 'failed', note, evidenceDigest }, true);
+      }
+      return true;
+    }
+    let slot: WorktreeSlot | undefined;
+    try {
+      let previousReviewedSha: string | undefined;
+      if (target.attempt > 0) {
+        const state = await this.gitState({
+          ...this.envelope(
+            'git-state-rework',
+            assignment.assignmentId,
+            job.invitation.correlationId,
+          ),
+          scopeId: this.config.scopeId,
+          ...this.identity(assignment),
+          taskId: target.taskId,
+          attempt: target.attempt,
+          action: 'get_rework',
+        });
+        previousReviewedSha = state.previousReviewedSha ?? undefined;
+        if (!previousReviewedSha && state.previousEvidence) {
+          const pin = await this.turnkeyReviewEvidence(
+            { ...target, attempt: target.attempt - 1, ...state.previousEvidence },
+            job.workspace.repositoryId,
+            job.controller.signal,
+          );
+          previousReviewedSha = pin.reviewedSha;
+        }
+      }
+      slot = await pool.claimPreservedWork({
+        ...attempt,
+        ...(previousReviewedSha ? { previousReviewedSha } : {}),
+        expectedBaseSha: c3Resume.baseSha,
+        expectedCommitSha: c3Resume.commitSha,
+        expectedTreeSha: c3Resume.treeSha,
+        expectedRef: receipt.ref,
+      });
+      await canonicalRoot(slot.path);
+      await pool.verifySlot(slot);
+      job.workspace = { ...job.workspace, root: slot.path };
+      ensure(slot.baseSha === c3Resume.baseSha, 'C3 resume baseSha mismatch');
+      ensure(
+        (await git(slot.repositoryPath, ['rev-parse', '--verify', receipt.ref])).trim() ===
+          c3Resume.commitSha,
+        'preserved candidate ref commit mismatch',
+      );
+      ensure(
+        (
+          await git(slot.repositoryPath, ['rev-parse', '--verify', `${c3Resume.commitSha}^{tree}`])
+        ).trim() === c3Resume.treeSha,
+        'preserved candidate tree mismatch',
+      );
+      await git(slot.path, ['reset', '--hard', c3Resume.commitSha]);
+      const completed = await this.publishPreservedWorkCandidate(job, slot, c3Resume, options);
+      slot = undefined;
+      job.live = false;
+      if (this.executionOpen(job)) {
+        await this.reportResult(job, completed, true);
+      }
+      return true;
+    } catch (error) {
+      if (slot && error instanceof WorkerCheckError && this.executionOpen(job)) {
+        await pool.release(slot, { interrupted: true });
+        slot = undefined;
+        if (!(await this.canStart(job))) return true;
+        const note = workerFailure(error.message);
+        job.live = false;
+        await this.reportResult(
+          job,
+          { outcome: 'failed', note, evidenceDigest: digest(note) },
+          true,
+        );
+        return true;
+      }
+      throw error;
+    } finally {
+      if (slot) await this.releaseInterruptedSlot(job, slot);
+    }
+  }
+
+  private async deferPreservedWorkCandidate(
+    job: Job,
+    slot: WorktreeSlot,
+    receipt: VerificationCandidateReceipt,
+    unavailableCheckIds: readonly string[],
+  ): Promise<Record<string, unknown>> {
+    const { assignment, workspace } = job;
+    const { baseSha, commitSha, treeSha, sourceDigest } = receipt.candidate;
+    ensure(
+      unavailableCheckIds.length > 0 &&
+        new Set(unavailableCheckIds).size === unavailableCheckIds.length,
+      'unavailableCheckIds must be non-empty and unique',
+    );
+    await this.pool!.verifySlot(slot);
+    ensure(
+      (await git(slot.path, ['rev-parse', '--verify', 'HEAD'])).trim() === commitSha,
+      'preserved candidate HEAD mismatch before deferral',
+    );
+    ensure(
+      (await git(slot.path, ['rev-parse', '--verify', `${commitSha}^{tree}`])).trim() === treeSha,
+      'preserved candidate tree mismatch before deferral',
+    );
+    ensure(
+      (await git(slot.path, ['status', '--porcelain=v1', '-z', '--untracked-files=all'])) === '',
+      'preserved candidate worktree must be clean before deferral',
+    );
+    const changedPaths = (
+      await git(slot.path, [
+        'diff-tree',
+        '-r',
+        '--no-commit-id',
+        '--no-renames',
+        '--name-only',
+        '-z',
+        baseSha,
+        commitSha,
+        '--',
+      ])
+    )
+      .split('\0')
+      .filter(Boolean)
+      .sort();
+    const manifest = await collectSourceManifest(
+      slot.path,
+      workspace.repositoryId,
+      baseSha,
+      changedPaths,
+    );
+    ensure(
+      digest(canonicalCrewPayload(manifest)) === sourceDigest,
+      'preserved candidate sourceDigest mismatch before deferral',
+    );
+    const files: Array<{ path: string; bytes: string; mode: 'file' | 'executable' }> = [];
+    const deletions: string[] = [];
+    for (const entry of manifest.files) {
+      sourcePath(entry.path);
+      if (entry.mode === 'deleted') {
+        deletions.push(entry.path);
+        continue;
+      }
+      const full = join(slot.path, entry.path);
+      const info = await lstat(full);
+      ensure(
+        info.isFile() && (await realpath(full)) === full,
+        'source symlink/special file rejected for verification bundle',
+      );
+      ensure(
+        info.size <= VERIFICATION_BUNDLE_MAX_FILE_BYTES,
+        'source file exceeds verification bundle limit',
+      );
+      const bytes = await readFile(full);
+      ensure(digest(bytes) === entry.digest, 'source changed while building verification bundle');
+      files.push({
+        path: entry.path,
+        bytes: bytes.toString('base64'),
+        mode: entry.mode,
+      });
+    }
+    ensure(await this.canStart(job), 'assignment fenced before verification bundle upload');
+    const uploaded = await this.call('verification_bundle_upload', {
+      scopeId: this.config.scopeId,
+      runId: assignment.runId,
+      sessionId: assignment.sessionId,
+      generation: assignment.generation,
+      assignmentId: assignment.assignmentId,
+      token: assignment.token,
+      processInstanceId: assignment.processInstanceId,
+      taskId: slot.taskId,
+      attempt: slot.attempt,
+      baseSha,
+      commitSha,
+      treeSha,
+      sourceDigest,
+      files,
+      deletions,
+    });
+    ensure(
+      uploaded.baseSha === baseSha &&
+        uploaded.commitSha === commitSha &&
+        uploaded.treeSha === treeSha &&
+        uploaded.sourceDigest === sourceDigest &&
+        typeof uploaded.transferKey === 'string' &&
+        typeof uploaded.bundleDigest === 'string',
+      'verification bundle upload response identity mismatch',
+    );
+    await this.pool!.release(slot, { interrupted: true });
+    this.event('verification_deferred', {
+      assignmentId: assignment.assignmentId,
+      taskId: slot.taskId,
+      attempt: slot.attempt,
+      baseSha,
+      commitSha,
+      treeSha,
+      sourceDigest,
+      transferKey: uploaded.transferKey,
+      unavailableCheckIds: [...unavailableCheckIds],
+    });
+    return {
+      outcome: 'deferred_verification',
+      baseSha,
+      commitSha,
+      treeSha,
+      sourceDigest,
+      evidenceDigest: uploaded.bundleDigest,
+      transferKey: uploaded.transferKey,
+      unavailableCheckIds: [...unavailableCheckIds],
+    };
+  }
+
+  private async publishPreservedWorkCandidate(
+    job: Job,
+    slot: WorktreeSlot,
+    resume: C3ResumeContext,
+    options: TurnkeyRunnerOptions,
+  ): Promise<Record<string, unknown>> {
+    const { assignment, workspace } = job;
+    if (!hasValidC3ResumeSemantics(resume, { requireProofsForPass: true })) {
+      throw new WorkerCheckError('invalid accepted verification proof in resume context');
+    }
+    const proofsByCheck = new Map<string, C3AcceptedCheckProof>(
+      (resume.acceptedCheckProofs ?? []).map((proof) => [proof.checkId, proof]),
+    );
+    const acceptedCheckProofs: C3AcceptedCheckProof[] = [];
+    for (const checkId of resume.requiredChecks) {
+      const proof = proofsByCheck.get(checkId);
+      if (!proof) {
+        throw new WorkerCheckError(
+          `missing accepted verification proof for resumed check ${checkId}`,
+        );
+      }
+      acceptedCheckProofs.push(proof);
+    }
+    const ordinaryChecks = [...new Set(assignment.requiredChecks ?? [])];
+    if (ordinaryChecks.length > 0) {
+      if (options.workerChecks && ordinaryChecks.length === 1 && ordinaryChecks[0] === 'test') {
+        try {
+          await options.workerChecks.prepare?.(slot);
+          await options.workerChecks.verify(
+            slot,
+            resume.commitSha,
+            assignment.context,
+            job.controller.signal,
+          );
+        } catch (error) {
+          throw error instanceof WorkerCheckError
+            ? error
+            : new WorkerCheckError('ordinary check failed on resumed candidate');
+        }
+      } else if (!options.workerChecks && this.session?.userId) {
+        const persisted = await readPreservedProviderChecks(options.postboxHome, {
+          scopeId: this.config.scopeId,
+          runId: slot.runId,
+          taskId: slot.taskId,
+          workAttempt: slot.attempt,
+          assignmentId: assignment.assignmentId,
+          originalProducerMemberId: assignment.memberId,
+          originalProducerUserId: this.session.userId,
+          baseSha: resume.baseSha,
+          commitSha: resume.commitSha,
+          treeSha: resume.treeSha,
+          sourceDigest: resume.sourceDigest,
+        });
+        const passed = new Set((persisted ?? []).map((entry) => entry.name));
+        const stillMissing = ordinaryChecks.filter((name) => !passed.has(name));
+        if (stillMissing.length > 0) {
+          throw new WorkerCheckError(
+            `missing ordinary check evidence for resumed candidate: ${stillMissing.join(', ')}`,
+          );
+        }
+      } else {
+        throw new WorkerCheckError(
+          `missing ordinary check evidence for resumed candidate: ${ordinaryChecks.join(', ')}`,
+        );
+      }
+    }
+    const checkNames = [
+      ...new Set([...(assignment.requiredChecks ?? []), ...resume.requiredChecks]),
+    ];
+    const checks = checkNames.map((name) => ({ name, status: 'pass' as const }));
+    let outcome: Record<string, unknown> | undefined;
+    await this.pool!.completeWork(slot, async ({ reviewedSha, baseSha }) => {
+      ensure(reviewedSha && slot.branch, 'worker Git result is missing');
+      if (baseSha !== resume.baseSha)
+        throw new WorkerCheckError('preserved candidate base mismatch');
+      if (reviewedSha !== resume.commitSha)
+        throw new WorkerCheckError('preserved candidate revision mismatch');
+      const treeSha = (
+        await git(slot.path, ['rev-parse', '--verify', `${reviewedSha}^{tree}`])
+      ).trim();
+      if (treeSha !== resume.treeSha)
+        throw new WorkerCheckError('preserved candidate tree mismatch');
+      const paths = await diffChangedPaths(slot.path, baseSha);
+      const manifest = await collectSourceManifest(
+        slot.path,
+        workspace.repositoryId,
+        baseSha,
+        paths,
+      );
+      const source = canonicalCrewPayload(manifest);
+      const sourceDigest = digest(source);
+      if (sourceDigest !== resume.sourceDigest)
+        throw new WorkerCheckError('preserved candidate source digest mismatch');
+      const evidence = canonicalCrewPayload({
+        kind: 'postbox-worktree',
+        runId: slot.runId,
+        taskId: slot.taskId,
+        attempt: slot.attempt,
+        repositoryId: workspace.repositoryId,
+        baseSha,
+        reviewedSha,
+        sourceDigest,
+        checks,
+        verificationJobProofs: acceptedCheckProofs,
+      });
+      const evidenceDigest = digest(evidence);
+      const files = new Map<string, Buffer>();
+      for (const file of manifest.files) {
+        if (file.mode === 'deleted') continue;
+        const bytes = await readFile(join(slot.path, file.path));
+        ensure(digest(bytes) === file.digest, 'source changed after collection');
+        files.set(file.path, bytes);
+      }
+      ensure(await this.canStart(job), 'assignment fenced before publication');
+      const published = await options.publishArtifacts!(
+        {
+          runId: slot.runId,
+          taskId: slot.taskId,
+          attempt: slot.attempt,
+          reviewedSha,
+          manifest: source,
+          evidence,
+          files,
+        },
+        {
+          ...this.envelope(
+            'publish-artifacts',
+            assignment.assignmentId,
+            job.invitation.correlationId,
+          ),
+          scopeId: this.config.scopeId,
+          ...this.identity(assignment),
+          taskId: slot.taskId,
+          attempt: slot.attempt,
+        },
+      );
+      const artifacts: SharedArtifact[] = [
+        {
+          kind: 'source',
+          uri: published.sourceUri,
+          digest: sourceDigest,
+          shareWithTaskIds: [slot.taskId],
+        },
+        {
+          kind: 'evidence',
+          uri: published.evidenceUri,
+          digest: evidenceDigest,
+          shareWithTaskIds: [slot.taskId],
+        },
+      ];
+      const proofs = checks.map((check) => ({ ...check, evidenceDigest }));
+      await this.verifyArtifacts(
+        artifacts,
+        sourceDigest,
+        workspace,
+        assignment.requiredChecks,
+        proofs,
+        job.controller.signal,
+      );
+      ensure(await this.canStart(job), 'assignment fenced before Git push');
+      await runGit(
+        slot.repositoryPath,
+        ['push', '--porcelain', 'origin', `${reviewedSha}:refs/heads/${slot.branch}`],
+        { authentication: options.gitAuthentication },
+      );
+      await this.gitState({
+        ...this.identity(assignment),
+        scopeId: this.config.scopeId,
+        action: 'record_attempt',
+        correlationId: randomUUID(),
+        taskId: slot.taskId,
+        attempt: slot.attempt,
+        baseSha,
+        reviewedSha,
+        sourceDigest,
+      });
+      job.commitSha = reviewedSha;
+      outcome = {
+        outcome: 'completed',
+        sourceDigest,
+        evidenceDigest,
+        checks: proofs,
+        artifacts,
+      };
+    });
+    ensure(outcome, 'worker evidence publication missing');
+    return outcome;
+  }
+
+  private validateWorkVerificationHeader(assignment: Assignment): void {
+    if (assignment.kind !== 'work') return;
+    const hasResume = hasC3ResumeHeader(assignment.context);
+    const hasWorkChecks = hasC3WorkChecksHeader(assignment.context);
+    if (!hasResume && !hasWorkChecks) return;
+    const optedInVerificationJobs = Boolean(
+      this.session?.protocolCapabilities?.includes('verification-jobs-v1'),
+    );
+    if (hasResume) {
+      const parsedResume = parseC3ResumeContext(assignment.context);
+      if (!parsedResume) {
+        throw new WorkerCheckError('invalid or unsupported C3 resume header');
+      }
+      if (!optedInVerificationJobs) {
+        throw new WorkerCheckError('unsupported C3 resume assignment without verification-jobs-v1');
+      }
+      if (!this.options.turnkey) {
+        throw new WorkerCheckError('unsupported runner mode for C3 resume assignment');
+      }
+      if (!hasValidC3ResumeSemantics(parsedResume, { requireProofsForPass: true })) {
+        throw new WorkerCheckError('invalid or incomplete C3 resume verification coverage');
+      }
+      return;
+    }
+    if (!optedInVerificationJobs) {
+      throw new WorkerCheckError(
+        'unsupported policy-gated work assignment without verification-jobs-v1',
+      );
+    }
+    if (!parseC3WorkChecksContext(assignment.context)) {
+      throw new WorkerCheckError('invalid or unsupported C3 work checks header');
+    }
+    if (!this.options.turnkey) {
+      throw new WorkerCheckError('unsupported runner mode for policy-gated work assignment');
+    }
+  }
+
   private async execute(job: Job) {
     if (!this.executionOpen(job)) return;
     const assignment = job.assignment;
@@ -3182,6 +4479,7 @@ export class SharedRunner {
         return;
       }
     }
+    this.validateWorkVerificationHeader(assignment);
     if (this.options.turnkey) {
       await this.executeTurnkey(job, this.options.turnkey);
       return;
@@ -3414,6 +4712,13 @@ export class SharedRunner {
             'note',
             'blocker',
             'decisions',
+            'baseSha',
+            'commitSha',
+            'treeSha',
+            'transferKey',
+            'unavailableCheckIds',
+            'policyDigest',
+            'requiredChecksDigest',
           ].includes(key),
         ),
         'provider may not supply assignment authority',
@@ -3455,6 +4760,7 @@ export class SharedRunner {
             'criteriaChecks',
             'commandEvidence',
             'findings',
+            'unavailableCheckIds',
             'headSha',
             'observedTreeSha',
             'worktreeDirty',
@@ -3476,7 +4782,14 @@ export class SharedRunner {
       const result = object(value);
       ensure(
         Object.keys(result).every((key) =>
-          ['sourceDigest', 'evidenceDigest', 'decision', 'feedback', 'findings'].includes(key),
+          [
+            'sourceDigest',
+            'evidenceDigest',
+            'decision',
+            'feedback',
+            'findings',
+            'unavailableCheckIds',
+          ].includes(key),
         ),
         'provider may not supply review authority',
       );
@@ -4067,8 +5380,769 @@ export class SharedRunner {
     })();
     return job.cancellation;
   }
+  private expireVerificationClaimRequests(): void {
+    const now = this.now();
+    for (const [jobId, request] of this.verificationClaimRequests.entries()) {
+      if (now >= request.conservativeExpiresAtMs) {
+        this.verificationClaimRequests.delete(jobId);
+        this.event('verification_claim_ownership_expired', {
+          jobId,
+          processInstanceId: request.processInstanceId,
+          reconcileAttempts: request.reconcileAttempts,
+          conservativeExpiresAtMs: request.conservativeExpiresAtMs,
+        });
+      }
+    }
+  }
+
+  private acceptClaimedVerificationJob(
+    session: Session,
+    request: {
+      jobId: string;
+      runId: string;
+      profileDigest: string;
+      inputsDigest: string;
+      processInstanceId: string;
+      manifest: ApprovedProfileManifest;
+    },
+    claimed: Record<string, unknown>,
+  ): VerificationJobEntry | undefined {
+    if (typeof claimed.transferKey !== 'string' || claimed.transferKey.length === 0) {
+      const generation = Number(claimed.generation);
+      const leaseId = typeof claimed.leaseId === 'string' ? claimed.leaseId : '';
+      this.event('verification_claim_missing_transfer_key', {
+        jobId: request.jobId,
+        generation,
+        leaseId,
+        reason: 'input_unavailable',
+      });
+      this.verificationJobs.set(request.jobId, {
+        jobId: String(claimed.jobId ?? request.jobId),
+        runId: String(claimed.runId ?? request.runId),
+        scopeId: String(claimed.scopeId ?? this.config.scopeId),
+        generation,
+        leaseId,
+        token: typeof claimed.token === 'string' ? claimed.token : '',
+        claimNonce: typeof claimed.claimNonce === 'string' ? claimed.claimNonce : '',
+        stage: claimed.stage as VerificationStage,
+        target: claimed.target as VerificationTargetIdentity,
+        policyDigest: String(claimed.policyDigest ?? ''),
+        inputDigest: String(claimed.inputDigest ?? ''),
+        requiredChecksDigest: String(claimed.requiredChecksDigest ?? ''),
+        profileDigest: String(claimed.profileDigest ?? request.profileDigest),
+        inputsDigest: String(claimed.inputsDigest ?? request.inputsDigest),
+        environmentId: String(claimed.environmentId ?? ''),
+        transferKey: '',
+        processInstanceId: String(claimed.processInstanceId ?? request.processInstanceId),
+        sessionId: session.sessionId,
+        sessionGeneration: session.generation,
+        leaseRevision: Number(claimed.leaseRevision ?? 0),
+        renewSequence: Number(claimed.renewSequence ?? 0),
+        renewBy: String(claimed.renewBy ?? ''),
+        manifest: request.manifest,
+        controller: new AbortController(),
+        done: true,
+        fenced: true,
+        live: false,
+      });
+      return undefined;
+    }
+    const pausedOrStopped = this.stopped || this.manuallyPaused;
+    const controller = new AbortController();
+    if (pausedOrStopped) controller.abort();
+    const vJob: VerificationJobEntry = {
+      jobId: String(claimed.jobId),
+      runId: String(claimed.runId),
+      scopeId: String(claimed.scopeId),
+      generation: Number(claimed.generation),
+      leaseId: String(claimed.leaseId),
+      token: String(claimed.token),
+      claimNonce: String(claimed.claimNonce),
+      stage: claimed.stage as VerificationStage,
+      target: claimed.target as VerificationTargetIdentity,
+      policyDigest: String(claimed.policyDigest),
+      inputDigest: String(claimed.inputDigest),
+      requiredChecksDigest: String(claimed.requiredChecksDigest),
+      profileDigest: String(claimed.profileDigest),
+      inputsDigest: String(claimed.inputsDigest),
+      environmentId: String(claimed.environmentId),
+      transferKey: claimed.transferKey,
+      processInstanceId: String(claimed.processInstanceId),
+      sessionId: session.sessionId,
+      sessionGeneration: session.generation,
+      leaseRevision: Number(claimed.leaseRevision),
+      renewSequence: Number(claimed.renewSequence),
+      ...(typeof claimed.leaseExpiresAt === 'string'
+        ? { leaseExpiresAt: claimed.leaseExpiresAt }
+        : {}),
+      ...(typeof claimed.noProgressDeadlineAt === 'string'
+        ? { noProgressDeadlineAt: claimed.noProgressDeadlineAt }
+        : {}),
+      ...(typeof claimed.continuousDeadlineAt === 'string'
+        ? { continuousDeadlineAt: claimed.continuousDeadlineAt }
+        : {}),
+      renewBy: String(claimed.renewBy),
+      manifest: request.manifest,
+      controller,
+      done: pausedOrStopped,
+      fenced: false,
+      live: !pausedOrStopped,
+      ...(pausedOrStopped ? { unresolvedOwnership: true } : {}),
+    };
+    this.verificationJobs.set(vJob.jobId, vJob);
+    if (!pausedOrStopped) {
+      if (this.isVerificationExecutionExpired(vJob)) {
+        this.abortVerificationExecutionExpired(vJob, this.verificationExecutionCutoffMs(vJob));
+        return undefined;
+      }
+      this.armVerificationExpiryTimer(vJob);
+    }
+    return vJob;
+  }
+
+  private async reconcileVerificationClaims(session: Session): Promise<void> {
+    for (const [jobId, request] of [...this.verificationClaimRequests.entries()]) {
+      if (this.stopped || this.manuallyPaused) break;
+      if (!request.unresolved) continue;
+      if (
+        request.sessionId !== session.sessionId ||
+        request.sessionGeneration !== session.generation
+      ) {
+        this.verificationClaimRequests.delete(jobId);
+        this.event('verification_claim_session_replaced', {
+          jobId,
+          processInstanceId: request.processInstanceId,
+        });
+        continue;
+      }
+      const now = this.now();
+      if (now >= request.conservativeExpiresAtMs) {
+        this.verificationClaimRequests.delete(jobId);
+        this.event('verification_claim_ownership_expired', {
+          jobId,
+          processInstanceId: request.processInstanceId,
+          reconcileAttempts: request.reconcileAttempts,
+          conservativeExpiresAtMs: request.conservativeExpiresAtMs,
+        });
+        continue;
+      }
+      if (
+        request.terminalRejection ||
+        request.reconcileAttempts >= MAX_VERIFICATION_CLAIM_RECONCILE_ATTEMPTS ||
+        now < request.nextAttemptAtMs
+      ) {
+        continue;
+      }
+      try {
+        const claimed = await this.call('verification_claim', request.body, 1);
+        ensure(
+          String(claimed.jobId) === request.jobId &&
+            String(claimed.runId) === request.runId &&
+            String(claimed.scopeId) === this.config.scopeId &&
+            String(claimed.processInstanceId) === request.processInstanceId &&
+            Number(claimed.eligibilityGeneration) === request.eligibilityGeneration,
+          'verification claim identity mismatch',
+        );
+        this.verificationClaimRequests.delete(jobId);
+        const vJob = this.acceptClaimedVerificationJob(session, request, claimed);
+        this.event('verification_claim_reconciled', {
+          jobId,
+          generation: Number(claimed.generation),
+          processInstanceId: request.processInstanceId,
+        });
+        if (vJob && !vJob.done && !this.stopped && !this.manuallyPaused) {
+          vJob.execution = this.executeVerificationJob(vJob);
+        }
+      } catch (error) {
+        if (error instanceof CoordinatorError) {
+          if (error.code === 'STALE_ASSIGNMENT') {
+            this.verificationClaimRequests.delete(jobId);
+            this.event('verification_claim_reconciled_closed', {
+              jobId,
+              code: error.code,
+              processInstanceId: request.processInstanceId,
+            });
+          } else {
+            request.terminalRejection = true;
+            this.event('verification_claim_reconcile_rejected', {
+              jobId,
+              code: error.code,
+              processInstanceId: request.processInstanceId,
+            });
+          }
+          continue;
+        }
+        const errNow = this.now();
+        request.reconcileAttempts += 1;
+        request.lastAttemptAtMs = errNow;
+        request.nextAttemptAtMs =
+          errNow +
+          Math.min(
+            VERIFICATION_CLAIM_RECONCILE_BACKOFF_MS * 2 ** (request.reconcileAttempts - 1),
+            15_000,
+          );
+        request.conservativeExpiresAtMs = Math.max(
+          request.conservativeExpiresAtMs,
+          errNow + VERIFICATION_CLAIM_LEASE_WINDOW_MS,
+        );
+        this.event('verification_claim_reconcile_failed', {
+          jobId,
+          reconcileAttempts: request.reconcileAttempts,
+          processInstanceId: request.processInstanceId,
+        });
+      }
+    }
+  }
+
+  private async turnVerificationJobs(session: Session): Promise<void> {
+    const execOpts = this.options.verificationExecutor;
+    if (!execOpts || this.stopped) return;
+    for (const vJob of this.verificationJobs.values()) {
+      if (vJob.fenced || vJob.authoritativelyClosed) {
+        this.clearVerificationExpiryTimer(vJob);
+        continue;
+      }
+      if (vJob.done && vJob.unresolvedOwnership) {
+        this.clearVerificationExpiryTimer(vJob);
+        const deadlineMs = this.verificationLeaseDeadlineMs(vJob);
+        if (Number.isFinite(deadlineMs) && this.now() >= deadlineMs) {
+          const hadPossibleExtension = vJob.possibleLeaseExpiresAtMs !== undefined;
+          vJob.pendingReport = undefined;
+          vJob.unresolvedOwnership = false;
+          vJob.possibleLeaseExpiresAtMs = undefined;
+          this.event('verification_ownership_expired', {
+            jobId: vJob.jobId,
+            generation: vJob.generation,
+            leaseId: vJob.leaseId,
+            leaseExpiresAt: vJob.leaseExpiresAt,
+            ...(hadPossibleExtension
+              ? { ownershipExpiresAt: new Date(deadlineMs).toISOString() }
+              : {}),
+          });
+        } else if (vJob.pendingReport && vJob.reportSubmitted) {
+          await this.submitVerificationReport(vJob);
+        }
+        continue;
+      }
+      if (vJob.done) {
+        this.clearVerificationExpiryTimer(vJob);
+        continue;
+      }
+      if (this.isVerificationExecutionExpired(vJob)) {
+        const hasSubmittedReport = Boolean(vJob.pendingReport && vJob.reportSubmitted);
+        this.abortVerificationExecutionExpired(
+          vJob,
+          this.verificationExecutionCutoffMs(vJob),
+          hasSubmittedReport,
+        );
+        if (hasSubmittedReport) {
+          await this.submitVerificationReport(vJob);
+        }
+        continue;
+      }
+      if (vJob.pendingReport) {
+        await this.submitVerificationReport(vJob);
+        continue;
+      }
+      if (this.now() >= Date.parse(vJob.renewBy) - 1000) {
+        await this.renewVerificationJob(vJob);
+      }
+    }
+    this.expireVerificationClaimRequests();
+    if (this.stopped || this.manuallyPaused) return;
+    await this.reconcileVerificationClaims(session);
+    if (this.stopped || this.manuallyPaused) return;
+    let busySlots =
+      [...this.jobs.values()].filter((job) => !job.done && !job.fenced).length +
+      [...this.verificationJobs.values()].filter((job) => this.isVerificationOwnershipActive(job))
+        .length +
+      this.activeVerificationClaimCount();
+    if (busySlots >= this.config.maxConcurrent) return;
+
+    const inbox = await this.call('verification_inbox', {
+      ...this.envelope(
+        'verification_inbox',
+        `${session.sessionId}:${session.generation}:${this.now()}`,
+      ),
+      scopeId: this.config.scopeId,
+      sessionId: session.sessionId,
+      sessionGeneration: session.generation,
+    });
+    if (this.stopped || this.manuallyPaused) return;
+    const items = Array.isArray(inbox.items) ? inbox.items : [];
+    for (const raw of items) {
+      if (this.stopped || this.manuallyPaused || busySlots >= this.config.maxConcurrent) break;
+      const item = object(raw);
+      const jobId = typeof item.jobId === 'string' ? item.jobId : '';
+      const runId = typeof item.runId === 'string' ? item.runId : '';
+      const checkId = typeof item.checkId === 'string' ? item.checkId : '';
+      const profileDigest = typeof item.profileDigest === 'string' ? item.profileDigest : '';
+      const inputsDigest = typeof item.inputsDigest === 'string' ? item.inputsDigest : '';
+      const eligibilityGeneration = Number(item.eligibilityGeneration);
+      if (!jobId || !runId || !checkId || !Number.isInteger(eligibilityGeneration)) continue;
+      if (this.verificationClaimRequests.has(jobId)) continue;
+      const existing = this.verificationJobs.get(jobId);
+      if (existing && this.isVerificationOwnershipActive(existing)) continue;
+      const manifest = execOpts.catalog.get(checkId);
+      if (
+        !manifest ||
+        manifest.profileDigest !== profileDigest ||
+        manifest.inputsDigest !== inputsDigest
+      ) {
+        continue;
+      }
+      if (typeof item.transferKey !== 'string' || item.transferKey.length === 0) {
+        this.event('verification_inbox_skipped_missing_transfer_key', {
+          jobId,
+          runId,
+          checkId,
+          reason: 'input_unavailable',
+        });
+        continue;
+      }
+      const processInstanceId = randomUUID();
+      if (this.stopped || this.manuallyPaused) break;
+      const body: Record<string, unknown> = {
+        ...this.envelope(
+          'verification_claim',
+          `${jobId}:${eligibilityGeneration}:${processInstanceId}`,
+        ),
+        runId,
+        scopeId: this.config.scopeId,
+        sessionId: session.sessionId,
+        sessionGeneration: session.generation,
+        processInstanceId,
+        jobId,
+        expectedEligibilityGeneration: eligibilityGeneration,
+        ...(this.config.workspaces[0]?.id ? { workspaceId: this.config.workspaces[0].id } : {}),
+      };
+      const sentAtMs = this.now();
+      const pendingRequest: PendingVerificationClaimRequest = {
+        jobId,
+        runId,
+        checkId,
+        profileDigest,
+        inputsDigest,
+        eligibilityGeneration,
+        sessionId: session.sessionId,
+        sessionGeneration: session.generation,
+        processInstanceId,
+        manifest,
+        body,
+        unresolved: true,
+        reconcileAttempts: 0,
+        firstSentAtMs: sentAtMs,
+        lastAttemptAtMs: sentAtMs,
+        nextAttemptAtMs: sentAtMs,
+        conservativeExpiresAtMs: sentAtMs + VERIFICATION_CLAIM_LEASE_WINDOW_MS,
+      };
+      this.verificationClaimRequests.set(jobId, pendingRequest);
+      let claimed: Record<string, unknown>;
+      try {
+        claimed = await this.call('verification_claim', body);
+        this.verificationClaimRequests.delete(jobId);
+      } catch (error) {
+        if (
+          error instanceof CoordinatorError &&
+          ['CONFLICT', 'NOT_FOUND', 'DEPENDENCY_BLOCKED', 'FORBIDDEN'].includes(error.code)
+        ) {
+          this.verificationClaimRequests.delete(jobId);
+          this.event('verification_claim_skipped', { jobId, code: error.code });
+          continue;
+        }
+        const errNow = this.now();
+        pendingRequest.lastAttemptAtMs = errNow;
+        pendingRequest.conservativeExpiresAtMs = Math.max(
+          pendingRequest.conservativeExpiresAtMs,
+          errNow + VERIFICATION_CLAIM_LEASE_WINDOW_MS,
+        );
+        throw error;
+      }
+      const vJob = this.acceptClaimedVerificationJob(session, pendingRequest, claimed);
+      if (vJob) {
+        busySlots += 1;
+        if (!vJob.done && !this.stopped && !this.manuallyPaused) {
+          vJob.execution = this.executeVerificationJob(vJob);
+        }
+      }
+    }
+  }
+
+  private async executeVerificationJob(vJob: VerificationJobEntry): Promise<void> {
+    const execOpts = this.options.verificationExecutor!;
+    const checkoutRoots = [
+      ...new Set([
+        ...this.config.workspaces.map((workspace) => workspace.root),
+        ...(execOpts.checkoutRoots ?? []),
+      ]),
+    ];
+    try {
+      if (vJob.fenced || vJob.done || vJob.controller.signal.aborted || this.stopped) {
+        this.clearVerificationExpiryTimer(vJob);
+        vJob.live = false;
+        vJob.done = true;
+        return;
+      }
+      if (this.isVerificationExecutionExpired(vJob)) {
+        this.abortVerificationExecutionExpired(vJob, this.verificationExecutionCutoffMs(vJob));
+        return;
+      }
+      const bundleRaw = await this.call(
+        'verification_bundle_read',
+        {
+          scopeId: vJob.scopeId,
+          runId: vJob.runId,
+          sessionId: vJob.sessionId,
+          sessionGeneration: vJob.sessionGeneration,
+          processInstanceId: vJob.processInstanceId,
+          jobId: vJob.jobId,
+          generation: vJob.generation,
+          leaseId: vJob.leaseId,
+          token: vJob.token,
+          transferKey: vJob.transferKey,
+        },
+        2,
+        undefined,
+        undefined,
+        vJob.controller.signal,
+      );
+      if (vJob.fenced || vJob.done || vJob.controller.signal.aborted || this.stopped) {
+        this.clearVerificationExpiryTimer(vJob);
+        vJob.live = false;
+        vJob.done = true;
+        return;
+      }
+      if (this.isVerificationExecutionExpired(vJob)) {
+        this.abortVerificationExecutionExpired(vJob, this.verificationExecutionCutoffMs(vJob));
+        return;
+      }
+      const bundle = bundleRaw as unknown as VerificationBundleReadOutput;
+      const executed = await executeApprovedVerificationProfile({
+        manifest: vJob.manifest,
+        registry: execOpts.registry,
+        job: {
+          jobId: vJob.jobId,
+          generation: vJob.generation,
+          leaseId: vJob.leaseId,
+          token: vJob.token,
+          claimNonce: vJob.claimNonce,
+          stage: vJob.stage,
+          target: vJob.target,
+          policyDigest: vJob.policyDigest,
+          inputDigest: vJob.inputDigest,
+          requiredChecksDigest: vJob.requiredChecksDigest,
+          profileDigest: vJob.profileDigest,
+          inputsDigest: vJob.inputsDigest,
+          environmentId: vJob.environmentId,
+          transferKey: vJob.transferKey,
+        },
+        bundle,
+        attestationSigner: execOpts.attestationSigner,
+        scratchBaseDir: execOpts.scratchBaseDir,
+        checkoutRoots,
+        signal: vJob.controller.signal,
+        beforeExecutorLaunch: () => {
+          if (
+            vJob.fenced ||
+            vJob.authoritativelyClosed ||
+            vJob.done ||
+            vJob.controller.signal.aborted ||
+            this.stopped
+          ) {
+            return false;
+          }
+          if (this.isVerificationExecutionExpired(vJob)) {
+            this.abortVerificationExecutionExpired(vJob, this.verificationExecutionCutoffMs(vJob));
+            return false;
+          }
+          return true;
+        },
+        ttlMs: execOpts.ttlMs,
+        now: execOpts.now,
+      });
+      if (!executed.cleanedUp || executed.diagnosticCode) {
+        this.event('verification_scratch_cleanup_failed', {
+          jobId: vJob.jobId,
+          generation: vJob.generation,
+          diagnosticCode: executed.diagnosticCode ?? 'scratch_cleanup_failed',
+          outcome: executed.envelope.result.outcome,
+          reason: executed.envelope.result.reason,
+        });
+      }
+      if (vJob.fenced || vJob.done || vJob.controller.signal.aborted || this.stopped) {
+        this.clearVerificationExpiryTimer(vJob);
+        vJob.live = false;
+        vJob.done = true;
+        return;
+      }
+      if (this.isVerificationExecutionExpired(vJob)) {
+        this.abortVerificationExecutionExpired(vJob, this.verificationExecutionCutoffMs(vJob));
+        return;
+      }
+      vJob.pendingReport = {
+        ...this.envelope('verification_report', `${vJob.jobId}:${vJob.generation}:${vJob.leaseId}`),
+        runId: vJob.runId,
+        sessionId: vJob.sessionId,
+        sessionGeneration: vJob.sessionGeneration,
+        processInstanceId: vJob.processInstanceId,
+        ...executed.envelope,
+      };
+      await this.submitVerificationReport(vJob);
+    } catch (error) {
+      vJob.live = false;
+      if (!vJob.pendingReport && !vJob.fenced && !vJob.authoritativelyClosed) {
+        this.clearVerificationExpiryTimer(vJob);
+        vJob.done = true;
+        vJob.unresolvedOwnership = true;
+      }
+      this.event('verification_job_error', {
+        jobId: vJob.jobId,
+        code: error instanceof CoordinatorError ? error.code : 'execution_failed',
+      });
+    }
+  }
+
+  private async submitVerificationReport(vJob: VerificationJobEntry): Promise<void> {
+    if (!vJob.pendingReport || vJob.fenced || vJob.authoritativelyClosed || this.stopped) {
+      return;
+    }
+    const isReplayOfSubmitted = Boolean(vJob.reportSubmitted);
+    if (!isReplayOfSubmitted) {
+      if (vJob.done || vJob.controller.signal.aborted) return;
+      if (this.isVerificationExecutionExpired(vJob)) {
+        this.abortVerificationExecutionExpired(vJob, this.verificationExecutionCutoffMs(vJob));
+        return;
+      }
+    } else {
+      const ownershipDeadlineMs = this.verificationLeaseDeadlineMs(vJob);
+      if (Number.isFinite(ownershipDeadlineMs) && this.now() >= ownershipDeadlineMs) {
+        this.clearVerificationExpiryTimer(vJob);
+        vJob.pendingReport = undefined;
+        vJob.done = true;
+        vJob.live = false;
+        return;
+      }
+    }
+    try {
+      await this.call('verification_report', vJob.pendingReport, 2, undefined, (attempt) => {
+        if (vJob.fenced || vJob.authoritativelyClosed || this.stopped) {
+          throw new VerificationExecutionAbortedError();
+        }
+        if (attempt === 0 && !vJob.reportSubmitted) {
+          if (vJob.done || vJob.controller.signal.aborted) {
+            throw new VerificationExecutionAbortedError();
+          }
+          if (this.isVerificationExecutionExpired(vJob)) {
+            this.abortVerificationExecutionExpired(vJob, this.verificationExecutionCutoffMs(vJob));
+            throw new VerificationExecutionAbortedError();
+          }
+          vJob.reportSubmitted = true;
+        }
+      });
+      this.clearVerificationExpiryTimer(vJob);
+      vJob.pendingReport = undefined;
+      vJob.unresolvedOwnership = false;
+      vJob.possibleLeaseExpiresAtMs = undefined;
+      vJob.authoritativelyClosed = true;
+      vJob.done = true;
+      vJob.live = false;
+      this.event('verification_job_reported', {
+        jobId: vJob.jobId,
+        generation: vJob.generation,
+      });
+    } catch (error) {
+      if (error instanceof VerificationExecutionAbortedError) {
+        return;
+      }
+      if (vJob.fenced || vJob.authoritativelyClosed) {
+        this.clearVerificationExpiryTimer(vJob);
+        return;
+      }
+      if (error instanceof CoordinatorError) {
+        this.clearVerificationExpiryTimer(vJob);
+        vJob.pendingReport = undefined;
+        vJob.controller.abort();
+        vJob.done = true;
+        vJob.live = false;
+        if (error.code === 'STALE_ASSIGNMENT') {
+          vJob.fenced = true;
+          vJob.unresolvedOwnership = false;
+          vJob.possibleLeaseExpiresAtMs = undefined;
+        } else {
+          vJob.unresolvedOwnership = true;
+        }
+        this.event('verification_job_rejected', {
+          jobId: vJob.jobId,
+          code: error.code,
+          fenced: vJob.fenced,
+        });
+      }
+      // On unknown transport error, keep pendingReport for retry with identical requestId.
+    }
+  }
+
+  private async renewVerificationJob(vJob: VerificationJobEntry): Promise<void> {
+    if (
+      vJob.fenced ||
+      vJob.authoritativelyClosed ||
+      vJob.done ||
+      vJob.controller.signal.aborted ||
+      this.stopped
+    )
+      return;
+    if (this.isVerificationExecutionExpired(vJob)) {
+      this.abortVerificationExecutionExpired(
+        vJob,
+        this.verificationExecutionCutoffMs(vJob),
+        Boolean(vJob.pendingReport && vJob.reportSubmitted),
+      );
+      return;
+    }
+    const nextSequence = vJob.renewSequence + 1;
+    try {
+      const renewed = await this.call(
+        'verification_renew',
+        {
+          ...this.envelope(
+            'verification_renew',
+            `${vJob.jobId}:${vJob.generation}:${nextSequence}`,
+          ),
+          runId: vJob.runId,
+          sessionId: vJob.sessionId,
+          sessionGeneration: vJob.sessionGeneration,
+          processInstanceId: vJob.processInstanceId,
+          jobId: vJob.jobId,
+          generation: vJob.generation,
+          leaseId: vJob.leaseId,
+          token: vJob.token,
+          expectedLeaseRevision: vJob.leaseRevision,
+          renewSequence: nextSequence,
+        },
+        2,
+        () => {
+          if (vJob.fenced || vJob.authoritativelyClosed) return;
+          this.recordPossibleVerificationLeaseExtension(vJob);
+        },
+        () => {
+          if (
+            vJob.fenced ||
+            vJob.authoritativelyClosed ||
+            vJob.done ||
+            vJob.controller.signal.aborted ||
+            this.stopped
+          ) {
+            throw new VerificationExecutionAbortedError();
+          }
+          if (this.isVerificationExecutionExpired(vJob)) {
+            this.abortVerificationExecutionExpired(
+              vJob,
+              this.verificationExecutionCutoffMs(vJob),
+              Boolean(vJob.pendingReport && vJob.reportSubmitted),
+            );
+            throw new VerificationExecutionAbortedError();
+          }
+        },
+        vJob.controller.signal,
+      );
+      const renewedLeaseMs =
+        typeof renewed.leaseExpiresAt === 'string' && renewed.leaseExpiresAt.length > 0
+          ? Date.parse(renewed.leaseExpiresAt)
+          : Number.NaN;
+      const renewedHardCandidates = [
+        typeof renewed.noProgressDeadlineAt === 'string'
+          ? renewed.noProgressDeadlineAt
+          : vJob.noProgressDeadlineAt,
+        typeof renewed.continuousDeadlineAt === 'string'
+          ? renewed.continuousDeadlineAt
+          : vJob.continuousDeadlineAt,
+      ]
+        .filter((value): value is string => typeof value === 'string' && value.length > 0)
+        .map((value) => Date.parse(value))
+        .filter((value) => Number.isFinite(value));
+      const renewedHardMs =
+        renewedHardCandidates.length > 0 ? Math.min(...renewedHardCandidates) : Number.NaN;
+      const renewedCutoffMs = Number.isFinite(renewedLeaseMs)
+        ? Number.isFinite(renewedHardMs)
+          ? Math.min(renewedLeaseMs, renewedHardMs)
+          : renewedLeaseMs
+        : Number.NaN;
+      if (vJob.fenced || vJob.authoritativelyClosed) {
+        this.clearVerificationExpiryTimer(vJob);
+        return;
+      }
+      const ackNowMs = this.now();
+      if (
+        vJob.done ||
+        vJob.controller.signal.aborted ||
+        this.stopped ||
+        this.isVerificationExecutionExpired(vJob, ackNowMs) ||
+        !Number.isFinite(renewedCutoffMs) ||
+        ackNowMs >= renewedCutoffMs
+      ) {
+        if (Number.isFinite(renewedLeaseMs)) {
+          this.recordPossibleVerificationLeaseDeadline(vJob, renewedLeaseMs, renewedHardMs);
+        }
+        this.abortVerificationExecutionExpired(
+          vJob,
+          this.verificationExecutionCutoffMs(vJob),
+          Boolean(vJob.pendingReport && vJob.reportSubmitted),
+        );
+        this.event('verification_renew_ack_after_expiry', {
+          jobId: vJob.jobId,
+          generation: vJob.generation,
+          leaseId: vJob.leaseId,
+        });
+        return;
+      }
+      vJob.possibleLeaseExpiresAtMs = undefined;
+      vJob.leaseRevision = Number(renewed.leaseRevision);
+      vJob.renewSequence = Number(renewed.renewSequence);
+      if (typeof renewed.leaseExpiresAt === 'string') {
+        vJob.leaseExpiresAt = renewed.leaseExpiresAt;
+      }
+      if (typeof renewed.noProgressDeadlineAt === 'string') {
+        vJob.noProgressDeadlineAt = renewed.noProgressDeadlineAt;
+      }
+      if (typeof renewed.continuousDeadlineAt === 'string') {
+        vJob.continuousDeadlineAt = renewed.continuousDeadlineAt;
+      }
+      vJob.renewBy = String(renewed.renewBy);
+      this.armVerificationExpiryTimer(vJob);
+    } catch (error) {
+      if (error instanceof VerificationExecutionAbortedError) {
+        return;
+      }
+      if (vJob.fenced || vJob.authoritativelyClosed) {
+        this.clearVerificationExpiryTimer(vJob);
+        return;
+      }
+      if (error instanceof CoordinatorError) {
+        this.clearVerificationExpiryTimer(vJob);
+        vJob.pendingReport = undefined;
+        vJob.controller.abort();
+        vJob.done = true;
+        vJob.live = false;
+        if (error.code === 'STALE_ASSIGNMENT') {
+          vJob.fenced = true;
+          vJob.unresolvedOwnership = false;
+          vJob.possibleLeaseExpiresAtMs = undefined;
+        } else {
+          vJob.unresolvedOwnership = true;
+        }
+        this.event('verification_renew_rejected', {
+          jobId: vJob.jobId,
+          code: error.code,
+          fenced: vJob.fenced,
+        });
+      }
+    }
+  }
+
   async settle(): Promise<void> {
-    await Promise.all([...this.jobs.values()].map((job) => job.execution));
+    await Promise.all([
+      ...[...this.jobs.values()].map((job) => job.execution),
+      ...[...this.verificationJobs.values()].map((job) => job.execution),
+    ]);
   }
   async stop(): Promise<void> {
     this.stopped = true;
@@ -4077,9 +6151,17 @@ export class SharedRunner {
     if (!this.stopping)
       this.stopping = (async () => {
         await Promise.all([...this.jobs.values()].map((job) => this.cancel(job)));
+        for (const vJob of this.verificationJobs.values()) {
+          this.clearVerificationExpiryTimer(vJob);
+          vJob.controller.abort();
+        }
         // A claim or workspace preflight may still own the active turn.
         await this.stepping?.catch(() => {});
         await Promise.all([...this.jobs.values()].map((job) => this.cancel(job)));
+        for (const vJob of this.verificationJobs.values()) {
+          this.clearVerificationExpiryTimer(vJob);
+          vJob.controller.abort();
+        }
         await this.settle();
       })();
     await this.stopping;
@@ -4102,13 +6184,13 @@ export class SharedRunner {
     }
   }
 }
-async function boundedText(response: Response): Promise<string> {
-  return (await boundedBytes(response)).toString('utf8');
+async function boundedText(response: Response, maxBytes = MAX_BYTES): Promise<string> {
+  return (await boundedBytes(response, maxBytes)).toString('utf8');
 }
-async function boundedBytes(response: Response): Promise<Buffer> {
+async function boundedBytes(response: Response, maxBytes = MAX_BYTES): Promise<Buffer> {
   ensure(
     !response.headers.get('content-length') ||
-      Number(response.headers.get('content-length')) <= MAX_BYTES,
+      Number(response.headers.get('content-length')) <= maxBytes,
     'response too large',
   );
   ensure(response.body, 'missing response body');
@@ -4119,7 +6201,7 @@ async function boundedBytes(response: Response): Promise<Buffer> {
       const chunk = await reader.read();
       if (chunk.done) break;
       bytes = Buffer.concat([bytes, chunk.value]);
-      ensure(bytes.length <= MAX_BYTES, 'response too large');
+      ensure(bytes.length <= maxBytes, 'response too large');
     }
   } finally {
     await reader.cancel();

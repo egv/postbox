@@ -7,7 +7,20 @@ import {
   sharedDefinition,
   sharedSchemaDefinitions,
 } from '../../src/contracts/shared';
+import { deflateRawSync } from 'node:zlib';
 import { conforms } from '../../src/contracts/validation';
+import {
+  POSTBOX_C3_RESUME_PREFIX,
+  POSTBOX_C3_RESUME_Z_PREFIX,
+  POSTBOX_C3_WORK_CHECKS_PREFIX,
+  POSTBOX_C3_WORK_CHECKS_Z_PREFIX,
+  encodeC3ResumeHeader,
+  encodeC3WorkChecksHeader,
+  hasC3ResumeHeader,
+  hasC3WorkChecksHeader,
+  parseC3ResumeContext,
+  parseC3WorkChecksContext,
+} from '../../src/services/shared';
 import {
   ASSERTION_FAILURE_REASONS,
   PASS_VERIFICATION_REASONS,
@@ -450,8 +463,8 @@ describe('verification shared contracts (A2)', () => {
     }
   });
 
-  it('keeps the 21-tool shared catalog unchanged and defines all A2 schema symbols', () => {
-    expect(sharedCatalog).toHaveLength(21);
+  it('adds only verification_report to the 21-tool shared catalog and defines all A2 schema symbols', () => {
+    expect(sharedCatalog).toHaveLength(25);
     for (const name of [
       'VerificationStage',
       'VerificationCandidateIdentity',
@@ -879,7 +892,7 @@ describe('verification readiness shared contracts (B3a)', () => {
     expect(parseSharedInput('heartbeat', heartbeatBase({ readiness: [offer] }))).toMatchObject({
       readiness: [offer],
     });
-    expect(sharedCatalog).toHaveLength(21);
+    expect(sharedCatalog).toHaveLength(25);
   });
 
   it('rejects malformed readiness offers with BAD_REQUEST on HostRegisterInput and HeartbeatInput', () => {
@@ -926,5 +939,963 @@ describe('verification readiness shared contracts (B3a)', () => {
     expectInvalid('HeartbeatInput', heartbeatBase({ readiness: tooMany }));
     expectInvalid('HostRegisterInput', hostRegisterBase({ readiness: [offer, offer] }));
     expectInvalid('HeartbeatInput', heartbeatBase({ readiness: [offer, offer] }));
+  });
+});
+
+describe('verification job storage and grant contracts (C1b)', () => {
+  function verificationGrant(overrides: Record<string, unknown> = {}) {
+    return {
+      enabled: true,
+      stages: ['work', 'review'],
+      checkIds: ['synthetic.check'],
+      profileDigests: [digest2],
+      allowBundleRead: true,
+      allowBundleUpload: false,
+      ...overrides,
+    };
+  }
+
+  function verificationGeneration(overrides: Record<string, unknown> = {}) {
+    return {
+      generation: 1,
+      leaseId: 'lease-1',
+      credentialId: 'cred-1',
+      userId: 'user-1',
+      poolId: 'pool-1',
+      hostId: 'host-1',
+      agentId: 'agent-1',
+      sessionId: 'session-1',
+      sessionGeneration: 1,
+      processInstanceId: 'proc-1',
+      tokenHash: digest1,
+      claimNonceHash: digest2,
+      leaseRevision: 0,
+      renewSequence: 0,
+      leaseExpiresAt: isoTime,
+      renewBy: isoTime,
+      noProgressDeadlineAt: isoTime,
+      continuousDeadlineAt: isoTime,
+      probeDigest: digest3,
+      environmentId: digest4,
+      attemptFingerprint: digest5,
+      state: 'active',
+      createdAt: isoTime,
+      updatedAt: isoTime,
+      ...overrides,
+    };
+  }
+
+  function verificationJobRecord(overrides: Record<string, unknown> = {}) {
+    return {
+      jobId: digest1,
+      runId: 'run-1',
+      scopeId: 'scope-1',
+      stage: 'work',
+      target: candidateIdentity(),
+      checkId: 'synthetic.check',
+      profileVersion: '1.0.0',
+      profileDigest: digest2,
+      policyDigest: digest3,
+      inputsDigest: digest4,
+      inputDigest: digest5,
+      requiredChecksDigest: digest6,
+      eligibilityGeneration: 1,
+      state: 'pending',
+      latestGeneration: 0,
+      generations: [],
+      recovery: {
+        replacementsUsed: 0,
+        maxReplacements: 1,
+        failedEnvironments: [],
+      },
+      createdAt: isoTime,
+      updatedAt: isoTime,
+      ...overrides,
+    };
+  }
+
+  it('validates C1b job, generation, recovery, and grant schemas while preserving legacy payloads', () => {
+    expectValid('VerificationGrant', verificationGrant());
+    expectInvalid('VerificationGrant', verificationGrant({ checkIds: ['*'] }));
+    expectInvalid('VerificationGrant', verificationGrant({ extra: true }));
+
+    expectValid('VerificationJobGeneration', verificationGeneration());
+    expectInvalid('VerificationJobGeneration', verificationGeneration({ generation: 0 }));
+    expectInvalid('VerificationJobGeneration', verificationGeneration({ state: 'completed' }));
+    expectInvalid('VerificationJobGeneration', verificationGeneration({ claimNonceHash: 'bad' }));
+
+    expectValid('VerificationJobRecord', verificationJobRecord());
+    expectValid(
+      'VerificationJobRecord',
+      verificationJobRecord({
+        stage: 'qa',
+        target: qaIdentity(),
+        latestGeneration: 1,
+        state: 'leased',
+        generations: [verificationGeneration()],
+      }),
+    );
+    expectInvalid(
+      'VerificationJobRecord',
+      verificationJobRecord({ stage: 'qa', target: candidateIdentity() }),
+    );
+    expectInvalid(
+      'VerificationJobRecord',
+      verificationJobRecord({ stage: 'work', target: qaIdentity() }),
+    );
+    expectInvalid('VerificationJobRecord', omit(verificationJobRecord(), 'inputDigest'));
+    expectInvalid('VerificationJobRecord', verificationJobRecord({ extra: true }));
+
+    // Legacy non-opt-in payloads remain unchanged.
+    expectValid('OutcomeInput', outcomeBase());
+    expectValid('ReviewInput', reviewBase());
+    expectValid('QaSubmitInput', qaBase());
+  });
+});
+
+describe('C3 deferred_verification OutcomeInput and waitReason contract', () => {
+  function deferredBase() {
+    return {
+      ...envelope('req-defer'),
+      runId: 'run-1',
+      sessionId: 'session-1',
+      generation: 1,
+      taskId: 'task-1',
+      assignmentId: 'assign-1',
+      attempt: 0,
+      token,
+      processInstanceId: 'proc-1',
+      outcome: 'deferred_verification',
+      baseSha: shaA,
+      commitSha: shaB,
+      treeSha: shaC,
+      sourceDigest: digest1,
+      evidenceDigest: digest2,
+      transferKey: 'vbundle-key-1',
+      unavailableCheckIds: ['synthetic.worker.check'],
+    };
+  }
+
+  it('accepts valid deferred_verification OutcomeInput with optional policyDigest and requiredChecksDigest', () => {
+    expectValid('OutcomeInput', deferredBase());
+    expectValid('OutcomeInput', {
+      ...deferredBase(),
+      policyDigest: digest3,
+      requiredChecksDigest: digest4,
+      note: 'host A missing facility',
+    });
+  });
+
+  it('rejects deferred_verification missing any required field or empty unavailableCheckIds', () => {
+    for (const field of [
+      'baseSha',
+      'commitSha',
+      'treeSha',
+      'sourceDigest',
+      'evidenceDigest',
+      'transferKey',
+      'unavailableCheckIds',
+    ] as const) {
+      const payload = deferredBase() as Record<string, unknown>;
+      delete payload[field];
+      expectInvalid('OutcomeInput', payload);
+    }
+    expectInvalid('OutcomeInput', { ...deferredBase(), unavailableCheckIds: [] });
+    expectInvalid('OutcomeInput', {
+      ...deferredBase(),
+      unavailableCheckIds: ['dup.check', 'dup.check'],
+    });
+    expectInvalid('OutcomeInput', { ...deferredBase(), baseSha: 'not-a-sha' });
+    expectInvalid('OutcomeInput', { ...deferredBase(), commitSha: 'not-a-sha' });
+    expectInvalid('OutcomeInput', { ...deferredBase(), treeSha: 'not-a-sha' });
+  });
+
+  it('rejects cross-variant fields across deferred_verification, completed, and failed', () => {
+    // deferred_verification must reject checks, artifacts, blocker
+    expectInvalid('OutcomeInput', {
+      ...deferredBase(),
+      checks: [{ name: 'test', status: 'pass', evidenceDigest: digest2 }],
+    });
+    expectInvalid('OutcomeInput', {
+      ...deferredBase(),
+      artifacts: [
+        {
+          kind: 'source',
+          uri: 'https://artifacts.example/source',
+          digest: digest1,
+          shareWithTaskIds: ['task-1'],
+        },
+      ],
+    });
+    expectInvalid('OutcomeInput', {
+      ...deferredBase(),
+      blocker: {
+        classification: 'execution_failure',
+        reason: 'nope',
+        affectedTaskIds: ['task-1'],
+        evidenceDigest: digest2,
+      },
+    });
+    // completed and failed must reject deferral-only fields
+    for (const field of [
+      ['baseSha', shaA],
+      ['commitSha', shaB],
+      ['treeSha', shaC],
+      ['transferKey', 'vbundle-key-1'],
+      ['unavailableCheckIds', ['synthetic.worker.check']],
+      ['policyDigest', digest3],
+    ] as const) {
+      expectInvalid('OutcomeInput', { ...outcomeBase(), [field[0]]: field[1] });
+      expectInvalid('OutcomeInput', {
+        ...envelope('req-fail'),
+        runId: 'run-1',
+        sessionId: 'session-1',
+        generation: 1,
+        taskId: 'task-1',
+        assignmentId: 'assign-1',
+        attempt: 0,
+        token,
+        processInstanceId: 'proc-1',
+        outcome: 'failed',
+        note: 'assertion failure',
+        evidenceDigest: digest2,
+        [field[0]]: field[1],
+      });
+    }
+  });
+
+  it('accepts waiting_on_verification_checks on RunView/StatusView waitReason and rejects unknown values', () => {
+    const baseStatus = {
+      runId: 'run-1',
+      scopeId: 'scope-1',
+      parentIssueId: 'issue-1',
+      parentIssueNumber: 1,
+      state: 'executing',
+      revision: 1,
+      planningAttempt: 0,
+      planningState: 'planned',
+      requiredChecks: ['test'],
+      tasks: [],
+      members: [],
+      leases: [],
+      waitReason: 'waiting_on_verification_checks',
+    };
+    const schema = rawAjv.getSchema('urn:test:shared#/$defs/StatusView');
+    expect(schema).toBeDefined();
+    // Validate the waitReason property schema directly so unrelated StatusView fixture fields do not mask it.
+    const waitReasonSchema = (
+      (sharedDefinition('StatusView') as Record<string, unknown>).properties as Record<
+        string,
+        unknown
+      >
+    ).waitReason;
+    expect(Value.Check(waitReasonSchema as never, baseStatus.waitReason)).toBe(true);
+    expect(Value.Check(waitReasonSchema as never, 'waiting_on_bogus')).toBe(false);
+  });
+});
+
+describe('verification receipt and attestation contracts (C2)', () => {
+  function reprobeReceipt(overrides: Record<string, unknown> = {}) {
+    return {
+      probeDigest: digest1,
+      probedAt: isoTime,
+      expiresAt: '2026-12-21T00:05:00.000Z',
+      profileDigest: digest2,
+      inputsDigest: digest3,
+      status: 'ready',
+      outcome: 'pass',
+      reason: 'verified_pass',
+      trusted: true,
+      receiptDigest: digest4,
+      ...overrides,
+    };
+  }
+
+  function attestation(overrides: Record<string, unknown> = {}) {
+    return {
+      keyId: 'verifier-key-1',
+      algorithm: 'ed25519',
+      nonce: 'N'.repeat(43),
+      issuedAt: isoTime,
+      executorRef: 'synthetic-executor:v1',
+      sandboxBoundaryId: 'sandbox-boundary-1',
+      environmentId: digest5,
+      inputBundleDigest: digest1,
+      reprobeReceiptDigest: digest4,
+      evidenceBundleDigest: digest6,
+      attestationDigest: digest2,
+      signature: Buffer.alloc(64, 9).toString('base64'),
+      ...overrides,
+    };
+  }
+
+  function evidenceManifest() {
+    return [{ kind: 'synthetic_log', digests: { output: digest6 } }];
+  }
+
+  function reportEnvelope(overrides: Record<string, unknown> = {}) {
+    return {
+      jobId: digest1,
+      generation: 1,
+      leaseId: 'lease-1',
+      token,
+      result: checkResult(),
+      reprobe: reprobeReceipt(),
+      attestation: attestation(),
+      evidence: evidenceManifest(),
+      ...overrides,
+    };
+  }
+
+  function reportInput(overrides: Record<string, unknown> = {}) {
+    return {
+      ...envelope('req-report'),
+      runId: 'run-1',
+      sessionId: 'session-1',
+      generation: 1,
+      sessionGeneration: 0,
+      processInstanceId: 'proc-1',
+      jobId: digest1,
+      leaseId: 'lease-1',
+      token,
+      result: checkResult(),
+      reprobe: reprobeReceipt(),
+      attestation: attestation(),
+      evidence: evidenceManifest(),
+      ...overrides,
+    };
+  }
+
+  it('validates VerificationReprobeReceipt, VerificationAttestation, VerificationReportEnvelope, and VerificationReportInput', () => {
+    expectValid('VerificationReprobeReceipt', reprobeReceipt());
+    expectValid(
+      'VerificationReprobeReceipt',
+      reprobeReceipt({
+        status: 'unavailable',
+        outcome: 'unavailable',
+        reason: 'dependency_unavailable',
+        trusted: true,
+      }),
+    );
+    expectValid(
+      'VerificationReprobeReceipt',
+      reprobeReceipt({
+        status: 'unknown',
+        outcome: 'unknown',
+        reason: 'untrusted_observation',
+        trusted: false,
+      }),
+    );
+    expectInvalid(
+      'VerificationReprobeReceipt',
+      reprobeReceipt({ status: 'ready', outcome: 'unavailable', reason: 'dependency_unavailable' }),
+    );
+    expectInvalid(
+      'VerificationReprobeReceipt',
+      reprobeReceipt({
+        status: 'unknown',
+        outcome: 'unavailable',
+        reason: 'dependency_unavailable',
+      }),
+    );
+    expectInvalid(
+      'VerificationReprobeReceipt',
+      reprobeReceipt({ status: 'unavailable', outcome: 'pass', reason: 'verified_pass' }),
+    );
+    expectInvalid('VerificationReprobeReceipt', omit(reprobeReceipt(), 'receiptDigest'));
+    expectInvalid('VerificationReprobeReceipt', reprobeReceipt({ extra: true }));
+
+    expectValid('VerificationAttestation', attestation());
+    expectInvalid('VerificationAttestation', attestation({ algorithm: 'hs256' }));
+    expectInvalid('VerificationAttestation', omit(attestation(), 'nonce'));
+    expectInvalid('VerificationAttestation', omit(attestation(), 'signature'));
+    expectInvalid('VerificationAttestation', attestation({ extra: true }));
+
+    expectValid('VerificationReportEnvelope', reportEnvelope());
+    expectInvalid('VerificationReportEnvelope', omit(reportEnvelope(), 'attestation'));
+    expectInvalid('VerificationReportEnvelope', omit(reportEnvelope(), 'reprobe'));
+    expectInvalid('VerificationReportEnvelope', omit(reportEnvelope(), 'evidence'));
+    expectInvalid('VerificationReportEnvelope', reportEnvelope({ extra: true }));
+
+    expectValid('VerificationReportInput', reportInput());
+    expectInvalid('VerificationReportInput', omit(reportInput(), 'sessionGeneration'));
+    expectInvalid('VerificationReportInput', reportInput({ extra: true }));
+    expect(parseSharedInput('verification_report', reportInput())).toMatchObject({
+      jobId: digest1,
+      generation: 1,
+    });
+    expect(() =>
+      parseSharedInput('verification_report', omit(reportInput(), 'attestation')),
+    ).toThrow(expect.objectContaining({ code: 'BAD_REQUEST' }));
+
+    // GrantPutInput and HostRegisterInput support optional C2 fields while legacy payloads validate unchanged.
+    expectValid('GrantPutInput', {
+      ...envelope('req-grant'),
+      scopeId: 'scope-1',
+      poolId: 'pool-1',
+      expectedRevision: 0,
+      roles: ['worker'],
+      capabilities: ['ts'],
+      workspaces: [{ id: 'ws-1', repositoryId: '20', isolation: 'isolated' }],
+      maxConcurrent: 1,
+      enabled: true,
+      verificationGrant: {
+        enabled: true,
+        stages: ['work'],
+        checkIds: ['synthetic.check'],
+        profileDigests: [digest2],
+        allowBundleRead: true,
+        allowBundleUpload: false,
+      },
+    });
+    expectValid('HostRegisterInput', {
+      ...envelope('req-reg'),
+      scopeId: 'scope-1',
+      hostId: 'host-1',
+      agentId: 'agent-1',
+      bootId: 'boot-1',
+      roles: ['worker'],
+      capabilities: ['ts'],
+      workspaceIds: ['ws-1'],
+      maxConcurrent: 1,
+      runnerType: 'cli',
+      provider: 'fake',
+      protocolCapabilities: ['verification-jobs-v1'],
+    });
+    expectValid('OutcomeInput', outcomeBase());
+    expectValid('ReviewInput', reviewBase());
+    expectValid('QaSubmitInput', qaBase());
+  });
+});
+
+describe('C3 attempt8 bounded header codec round-trip', () => {
+  it('rejects oversized 630-path work header, UTF-8 byte-ceiling overflow, and raw >131072 bytes while round-tripping valid plain/compressed headers', () => {
+    const policyDigest = 'a'.repeat(64);
+    const paths630 = [
+      'tracked.txt',
+      ...Array.from({ length: 630 }, (_, i) => 'src/' + 'x'.repeat(210) + i + '.ts'),
+    ];
+    expect(() =>
+      encodeC3WorkChecksHeader({
+        checkIds: [],
+        policyDigest,
+        pathRules: [{ paths: paths630, checkIds: ['synthetic.check'] }],
+      }),
+    ).toThrow(/exceeds maximum/i);
+
+    const paths100 = [
+      'tracked.txt',
+      ...Array.from({ length: 100 }, (_, i) => 'src/' + 'x'.repeat(210) + i + '.ts'),
+    ];
+    const encoded100 = encodeC3WorkChecksHeader({
+      checkIds: [],
+      policyDigest,
+      pathRules: [{ paths: paths100, checkIds: ['synthetic.check'] }],
+    });
+    expect(encoded100.startsWith(POSTBOX_C3_WORK_CHECKS_Z_PREFIX)).toBe(true);
+    expect(Buffer.byteLength(encoded100 + '\n\n', 'utf8')).toBeLessThanOrEqual(8192);
+    expect(parseC3WorkChecksContext(encoded100)).toEqual({
+      checkIds: [],
+      policyDigest,
+      pathRules: [{ paths: paths100, checkIds: ['synthetic.check'] }],
+    });
+
+    // UTF-8 multi-byte plain header: char length <= 8192 but UTF-8 bytes > 8192 must compress (not emit plain >8192 bytes)
+    const multibytePath = 'src/' + 'é'.repeat(4000) + '.ts';
+    const encodedUtf8 = encodeC3WorkChecksHeader({
+      checkIds: ['synthetic.check'],
+      policyDigest,
+      pathRules: [{ paths: [multibytePath], checkIds: ['synthetic.check'] }],
+    });
+    expect(Buffer.byteLength(encodedUtf8 + '\n\n', 'utf8')).toBeLessThanOrEqual(8192);
+    expect(encodedUtf8.startsWith(POSTBOX_C3_WORK_CHECKS_Z_PREFIX)).toBe(true);
+    expect(parseC3WorkChecksContext(encodedUtf8)).toEqual({
+      checkIds: ['synthetic.check'],
+      policyDigest,
+      pathRules: [{ paths: [multibytePath], checkIds: ['synthetic.check'] }],
+    });
+
+    // Exact plain budget edge: header.length + 2 === 8192 uses plain; 8193 compresses
+    const baseCtx = { checkIds: ['c'], policyDigest };
+    const basePlain = POSTBOX_C3_WORK_CHECKS_PREFIX + JSON.stringify(baseCtx);
+    const padNeed =
+      8192 -
+      2 -
+      (basePlain.length +
+        JSON.stringify({ pathRules: [{ paths: [''], checkIds: ['c'] }] }).length -
+        1);
+    const exactPath = 'p'.repeat(padNeed);
+    const exactEncoded = encodeC3WorkChecksHeader({
+      checkIds: ['c'],
+      policyDigest,
+      pathRules: [{ paths: [exactPath], checkIds: ['c'] }],
+    });
+    expect(exactEncoded.startsWith(POSTBOX_C3_WORK_CHECKS_PREFIX)).toBe(true);
+    expect(exactEncoded.length + 2).toBe(8192);
+    expect(parseC3WorkChecksContext(exactEncoded)?.pathRules?.[0]?.paths).toEqual([exactPath]);
+
+    const overByOne = encodeC3WorkChecksHeader({
+      checkIds: ['c'],
+      policyDigest,
+      pathRules: [{ paths: [exactPath + 'q'], checkIds: ['c'] }],
+    });
+    expect(overByOne.startsWith(POSTBOX_C3_WORK_CHECKS_Z_PREFIX)).toBe(true);
+    expect(parseC3WorkChecksContext(overByOne)?.pathRules?.[0]?.paths).toEqual([exactPath + 'q']);
+
+    // Malformed / truncated / inflate-bomb headers parse as null
+    expect(hasC3WorkChecksHeader('Plain task description')).toBe(false);
+    expect(hasC3ResumeHeader('Plain task description')).toBe(false);
+    expect(hasC3WorkChecksHeader(POSTBOX_C3_WORK_CHECKS_PREFIX + '{bad')).toBe(true);
+    expect(hasC3WorkChecksHeader(POSTBOX_C3_WORK_CHECKS_Z_PREFIX + 'AAAA')).toBe(true);
+    expect(hasC3ResumeHeader(POSTBOX_C3_RESUME_PREFIX + '{bad')).toBe(true);
+    expect(hasC3ResumeHeader(POSTBOX_C3_RESUME_Z_PREFIX + 'AAAA')).toBe(true);
+    expect(parseC3WorkChecksContext(POSTBOX_C3_WORK_CHECKS_PREFIX + '{bad')).toBeNull();
+    expect(parseC3WorkChecksContext(POSTBOX_C3_WORK_CHECKS_Z_PREFIX + 'AAAA')).toBeNull();
+    const bomb =
+      POSTBOX_C3_WORK_CHECKS_Z_PREFIX +
+      deflateRawSync(
+        Buffer.from(
+          JSON.stringify({
+            checkIds: [],
+            policyDigest,
+            pathRules: [{ paths: paths630, checkIds: ['c'] }],
+          }),
+          'utf8',
+        ),
+        { level: 9 },
+      ).toString('base64url');
+    expect(parseC3WorkChecksContext(bomb)).toBeNull();
+    expect(parseC3ResumeContext(POSTBOX_C3_RESUME_PREFIX + '{bad')).toBeNull();
+    expect(parseC3ResumeContext(POSTBOX_C3_RESUME_Z_PREFIX + 'AAAA')).toBeNull();
+  });
+
+  it('preserves 31-check compact resume header round-trip and rejects >131072 raw resume payload', () => {
+    const checks = Array.from(
+      { length: 31 },
+      (_, i) => 'synthetic.check.' + String(i).padStart(2, '0'),
+    );
+    const proofs = checks.map((checkId, i) => {
+      const jobId = i.toString(16).padStart(64, '0');
+      const evidenceDigest = (i + 100).toString(16).padStart(64, '0');
+      return {
+        checkId,
+        jobId,
+        generation: 1,
+        evidenceRef: 'vjob-evidence:' + jobId + ':g1:' + evidenceDigest,
+        evidenceDigest,
+      };
+    });
+    const encoded31 = encodeC3ResumeHeader({
+      waitingCandidateId: 'wc-31',
+      originalAssignmentId: 'asgn-31',
+      resumeState: 'checks_passed',
+      baseSha: 'a'.repeat(40),
+      commitSha: 'b'.repeat(40),
+      treeSha: 'c'.repeat(40),
+      sourceDigest: '1'.repeat(64),
+      policyDigest: '2'.repeat(64),
+      requiredChecks: checks,
+      requiredChecksDigest: '3'.repeat(64),
+      verificationJobIds: proofs.map((p) => p.jobId),
+      acceptedCheckProofs: proofs,
+    });
+    expect(Buffer.byteLength(encoded31 + '\n\n', 'utf8')).toBeLessThanOrEqual(8192);
+    const parsed31 = parseC3ResumeContext(encoded31);
+    expect(parsed31).not.toBeNull();
+    expect(parsed31!.acceptedCheckProofs).toHaveLength(31);
+    expect(parsed31!.requiredChecks).toEqual(checks);
+
+    // Oversized resume (>131072 raw bytes) must throw instead of returning null-decoding header
+    const hugeRef = 'r'.repeat(140_000);
+    expect(() =>
+      encodeC3ResumeHeader({
+        waitingCandidateId: 'wc-huge',
+        originalAssignmentId: 'asgn-huge',
+        resumeState: 'checks_passed',
+        baseSha: 'a'.repeat(40),
+        commitSha: 'b'.repeat(40),
+        treeSha: 'c'.repeat(40),
+        sourceDigest: '1'.repeat(64),
+        policyDigest: '2'.repeat(64),
+        requiredChecks: ['c1'],
+        requiredChecksDigest: '3'.repeat(64),
+        verificationJobIds: ['4'.repeat(64)],
+        acceptedCheckProofs: [
+          {
+            checkId: 'c1',
+            jobId: '4'.repeat(64),
+            generation: 1,
+            evidenceRef: hugeRef,
+            evidenceDigest: '5'.repeat(64),
+          },
+        ],
+      }),
+    ).toThrow(/exceeds maximum/i);
+  });
+
+  it('rejects semantically empty work headers, unsupported versions (plain/compressed), and invalid resume shapes while keeping valid path-only headers', () => {
+    const policyDigest = 'a'.repeat(64);
+    const zWork = (obj: unknown) =>
+      POSTBOX_C3_WORK_CHECKS_Z_PREFIX +
+      deflateRawSync(Buffer.from(JSON.stringify(obj), 'utf8'), { level: 9 }).toString('base64url');
+    const zResume = (obj: unknown) =>
+      POSTBOX_C3_RESUME_Z_PREFIX +
+      deflateRawSync(Buffer.from(JSON.stringify(obj), 'utf8'), { level: 9 }).toString('base64url');
+
+    // Semantically empty work payloads (plain & compressed, with or without pathRules: [])
+    const emptyWorkPayloads = [
+      { checkIds: [], policyDigest },
+      { checkIds: [], policyDigest, pathRules: [] },
+      { checkIds: ['synthetic.check'], policyDigest, pathRules: [] },
+    ];
+    for (const payload of emptyWorkPayloads) {
+      expect(
+        parseC3WorkChecksContext(POSTBOX_C3_WORK_CHECKS_PREFIX + JSON.stringify(payload)),
+      ).toBeNull();
+      expect(parseC3WorkChecksContext(zWork(payload))).toBeNull();
+    }
+    expect(() => encodeC3WorkChecksHeader({ checkIds: [], policyDigest })).toThrow();
+    expect(() => encodeC3WorkChecksHeader({ checkIds: [], policyDigest, pathRules: [] })).toThrow();
+
+    // Unsupported version / unknown keys on work payloads (even with nonempty data)
+    const unsupportedWorkPayloads = [
+      { v: 99, checkIds: [], policyDigest, pathRules: [] },
+      {
+        v: 99,
+        checkIds: ['synthetic.check'],
+        policyDigest,
+        pathRules: [{ paths: ['tracked.txt'], checkIds: ['synthetic.check'] }],
+      },
+      { v: 2, checkIds: ['synthetic.check'], policyDigest },
+      { checkIds: ['synthetic.check'], policyDigest, extraField: true },
+      {
+        checkIds: [],
+        policyDigest,
+        pathRules: [{ paths: ['tracked.txt'], checkIds: ['synthetic.check'], v: 99 }],
+      },
+    ];
+    for (const payload of unsupportedWorkPayloads) {
+      expect(
+        parseC3WorkChecksContext(POSTBOX_C3_WORK_CHECKS_PREFIX + JSON.stringify(payload)),
+      ).toBeNull();
+      expect(parseC3WorkChecksContext(zWork(payload))).toBeNull();
+    }
+
+    // Valid path-only work header (checkIds: [] with nonempty pathRules) still round-trips
+    const pathOnlyEncoded = encodeC3WorkChecksHeader({
+      checkIds: [],
+      policyDigest,
+      pathRules: [{ paths: ['tracked.txt'], checkIds: ['synthetic.check'] }],
+    });
+    expect(parseC3WorkChecksContext(pathOnlyEncoded)).toEqual({
+      checkIds: [],
+      policyDigest,
+      pathRules: [{ paths: ['tracked.txt'], checkIds: ['synthetic.check'] }],
+    });
+
+    // Unsupported version / unknown keys / semantically empty resume payloads (plain & compressed)
+    const baseResume = {
+      waitingCandidateId: 'wc-1',
+      originalAssignmentId: 'asgn-1',
+      resumeState: 'checks_passed',
+      baseSha: 'a'.repeat(40),
+      commitSha: 'b'.repeat(40),
+      treeSha: 'c'.repeat(40),
+      sourceDigest: '1'.repeat(64),
+      policyDigest,
+      requiredChecks: ['synthetic.check'],
+      requiredChecksDigest: '2'.repeat(64),
+      verificationJobIds: ['3'.repeat(64)],
+    };
+    const badResumes = [
+      { ...baseResume, v: 99 },
+      { ...baseResume, v: 1 },
+      { ...baseResume, extraField: 'nope' },
+      { ...baseResume, requiredChecks: [], verificationJobIds: [] },
+      {
+        v: 2,
+        w: 'wc-2',
+        a: 'asgn-2',
+        s: 1,
+        b: 'a'.repeat(40),
+        c: 'b'.repeat(40),
+        t: 'c'.repeat(40),
+        sd: Buffer.alloc(32, 1).toString('base64url'),
+        pd: Buffer.alloc(32, 2).toString('base64url'),
+        rd: Buffer.alloc(32, 3).toString('base64url'),
+        p: [],
+        extra: true,
+      },
+    ];
+    for (const payload of badResumes) {
+      expect(parseC3ResumeContext(POSTBOX_C3_RESUME_PREFIX + JSON.stringify(payload))).toBeNull();
+      expect(parseC3ResumeContext(zResume(payload))).toBeNull();
+    }
+    // Valid non-v2 resume still round-trips
+    expect(parseC3ResumeContext(POSTBOX_C3_RESUME_PREFIX + JSON.stringify(baseResume))).toEqual(
+      baseResume,
+    );
+  });
+
+  it('enforces state-dependent semantic consistency on C3 resume headers (V2 and long form, plain and compressed) while preserving legacy proofless parse and valid failure shapes', () => {
+    const policyDigest = 'a'.repeat(64);
+    const job1 = '1'.repeat(64);
+    const job2 = '2'.repeat(64);
+    const job3 = '3'.repeat(64);
+    const ev1 = '4'.repeat(64);
+    const ev2 = '5'.repeat(64);
+    const ev3 = '6'.repeat(64);
+    const sdB64 = Buffer.alloc(32, 0x11).toString('base64url');
+    const pdB64 = Buffer.alloc(32, 0x22).toString('base64url');
+    const rdB64 = Buffer.alloc(32, 0x33).toString('base64url');
+    const j1B64 = Buffer.from(job1, 'hex').toString('base64url');
+    const j2B64 = Buffer.from(job2, 'hex').toString('base64url');
+    const e1B64 = Buffer.from(ev1, 'hex').toString('base64url');
+    const e2B64 = Buffer.from(ev2, 'hex').toString('base64url');
+    const p1 = {
+      checkId: 'check.one',
+      jobId: job1,
+      generation: 1,
+      evidenceRef: 'vjob-evidence:' + job1 + ':g1:' + ev1,
+      evidenceDigest: ev1,
+    };
+    const p2 = {
+      checkId: 'check.two',
+      jobId: job2,
+      generation: 1,
+      evidenceRef: 'vjob-evidence:' + job2 + ':g1:' + ev2,
+      evidenceDigest: ev2,
+    };
+    const p3 = {
+      checkId: 'check.three',
+      jobId: job3,
+      generation: 1,
+      evidenceRef: 'vjob-evidence:' + job3 + ':g1:' + ev3,
+      evidenceDigest: ev3,
+    };
+    const zResume = (obj: unknown) =>
+      POSTBOX_C3_RESUME_Z_PREFIX +
+      deflateRawSync(Buffer.from(JSON.stringify(obj), 'utf8'), { level: 9 }).toString('base64url');
+    const plainResume = (obj: unknown) => POSTBOX_C3_RESUME_PREFIX + JSON.stringify(obj);
+
+    const baseV2 = {
+      v: 2,
+      w: 'wc-v2',
+      a: 'asgn-v2',
+      s: 1,
+      b: 'a'.repeat(40),
+      c: 'b'.repeat(40),
+      t: 'c'.repeat(40),
+      sd: sdB64,
+      pd: pdB64,
+      rd: rdB64,
+      p: [['check.one', j1B64, 1, e1B64]],
+    };
+    const invalidV2 = [
+      // s:1 with empty proofs and failed job IDs
+      { ...baseV2, s: 1, p: [], f: [j1B64] },
+      // s:1 with valid proof AND failed job IDs
+      { ...baseV2, s: 1, f: [j1B64] },
+      // s:1 with empty f array
+      { ...baseV2, s: 1, f: [] },
+      // s:1 with duplicate checkId in p
+      {
+        ...baseV2,
+        s: 1,
+        p: [
+          ['check.one', j1B64, 1, e1B64],
+          ['check.one', j2B64, 1, e2B64],
+        ],
+      },
+      // s:1 with duplicate jobId in p
+      {
+        ...baseV2,
+        s: 1,
+        p: [
+          ['check.one', j1B64, 1, e1B64],
+          ['check.two', j1B64, 1, e2B64],
+        ],
+      },
+      // s:0 with pass proofs and no failed job IDs (state flip)
+      { ...baseV2, s: 0 },
+      // s:0 with contradictory overlap between p and f
+      { ...baseV2, s: 0, f: [j1B64] },
+      // s:0 with empty p and failed job ID
+      { ...baseV2, s: 0, p: [], f: [j1B64] },
+    ];
+    for (const payload of invalidV2) {
+      expect(parseC3ResumeContext(plainResume(payload))).toBeNull();
+      expect(parseC3ResumeContext(zResume(payload))).toBeNull();
+    }
+    // Valid multi-check V2 pass parses cleanly
+    const validV2Multi = {
+      ...baseV2,
+      p: [
+        ['check.one', j1B64, 1, e1B64],
+        ['check.two', j2B64, 1, e2B64],
+      ],
+    };
+    expect(parseC3ResumeContext(plainResume(validV2Multi))?.acceptedCheckProofs).toHaveLength(2);
+    expect(parseC3ResumeContext(zResume(validV2Multi))?.acceptedCheckProofs).toHaveLength(2);
+
+    const baseV1 = {
+      waitingCandidateId: 'wc-v1',
+      originalAssignmentId: 'asgn-v1',
+      resumeState: 'checks_passed' as const,
+      baseSha: 'a'.repeat(40),
+      commitSha: 'b'.repeat(40),
+      treeSha: 'c'.repeat(40),
+      sourceDigest: '1'.repeat(64),
+      policyDigest,
+      requiredChecks: ['check.one', 'check.two'],
+      requiredChecksDigest: '9'.repeat(64),
+      verificationJobIds: [job1, job2],
+    };
+    const invalidV1 = [
+      // checks_passed with failedJobIds (with or without proofs)
+      { ...baseV1, acceptedCheckProofs: [p1, p2], failedJobIds: [job1] },
+      { ...baseV1, failedJobIds: [job1] },
+      { ...baseV1, acceptedCheckProofs: [p1, p2], failedJobIds: [] },
+      // checks_passed with empty proofs
+      { ...baseV1, acceptedCheckProofs: [] },
+      // checks_passed with duplicate requiredChecks / verificationJobIds
+      {
+        ...baseV1,
+        requiredChecks: ['check.one', 'check.one'],
+        acceptedCheckProofs: [p1, { ...p2, checkId: 'check.one' }],
+      },
+      {
+        ...baseV1,
+        verificationJobIds: [job1, job1],
+        acceptedCheckProofs: [p1, { ...p2, jobId: job1 }],
+      },
+      // checks_passed with mismatched check/job cardinality
+      {
+        ...baseV1,
+        requiredChecks: ['check.one'],
+        acceptedCheckProofs: [p1],
+      },
+      // checks_passed with missing proof
+      { ...baseV1, acceptedCheckProofs: [p1] },
+      // checks_passed with extra proof
+      { ...baseV1, acceptedCheckProofs: [p1, p2, p3] },
+      // checks_passed with duplicate proof checkId / jobId
+      { ...baseV1, acceptedCheckProofs: [p1, { ...p2, checkId: 'check.one' }] },
+      { ...baseV1, acceptedCheckProofs: [p1, { ...p2, jobId: job1 }] },
+      // checks_passed with wrong proof checkId / jobId
+      { ...baseV1, acceptedCheckProofs: [p1, { ...p2, checkId: 'check.other' }] },
+      { ...baseV1, acceptedCheckProofs: [p1, { ...p2, jobId: job3 }] },
+      // checks_failed without failedJobIds (including pass-only proofs)
+      { ...baseV1, resumeState: 'checks_failed', acceptedCheckProofs: [p1, p2] },
+      { ...baseV1, resumeState: 'checks_failed' },
+      // checks_failed with empty / duplicate / unknown failedJobIds
+      { ...baseV1, resumeState: 'checks_failed', failedJobIds: [] },
+      { ...baseV1, resumeState: 'checks_failed', failedJobIds: [job1, job1] },
+      { ...baseV1, resumeState: 'checks_failed', failedJobIds: [job3] },
+      // checks_failed with contradictory overlap between acceptedCheckProofs and failedJobIds
+      {
+        ...baseV1,
+        resumeState: 'checks_failed',
+        acceptedCheckProofs: [p1],
+        failedJobIds: [job1],
+      },
+      // checks_failed with empty / duplicate / unknown proofs
+      {
+        ...baseV1,
+        resumeState: 'checks_failed',
+        acceptedCheckProofs: [],
+        failedJobIds: [job1],
+      },
+      {
+        ...baseV1,
+        resumeState: 'checks_failed',
+        requiredChecks: ['check.one', 'check.two', 'check.three'],
+        verificationJobIds: [job1, job2, job3],
+        acceptedCheckProofs: [p1, { ...p2, checkId: 'check.one' }],
+        failedJobIds: [job3],
+      },
+      {
+        ...baseV1,
+        resumeState: 'checks_failed',
+        requiredChecks: ['check.one', 'check.two', 'check.three'],
+        verificationJobIds: [job1, job2, job3],
+        acceptedCheckProofs: [p1, { ...p2, jobId: job1 }],
+        failedJobIds: [job3],
+      },
+      {
+        ...baseV1,
+        resumeState: 'checks_failed',
+        acceptedCheckProofs: [p3],
+        failedJobIds: [job1],
+      },
+      // checks_failed with duplicate requiredChecks / verificationJobIds
+      {
+        ...baseV1,
+        resumeState: 'checks_failed',
+        requiredChecks: ['check.one', 'check.one'],
+        failedJobIds: [job1],
+      },
+      {
+        ...baseV1,
+        resumeState: 'checks_failed',
+        verificationJobIds: [job1, job1],
+        failedJobIds: [job1],
+      },
+    ];
+    for (const payload of invalidV1) {
+      expect(parseC3ResumeContext(plainResume(payload))).toBeNull();
+      expect(parseC3ResumeContext(zResume(payload))).toBeNull();
+    }
+
+    // Valid coordinator subset-failure shape (long form, no pass proofs)
+    const coordSubsetFail = {
+      ...baseV1,
+      resumeState: 'checks_failed' as const,
+      failedJobIds: [job1],
+    };
+    expect(parseC3ResumeContext(plainResume(coordSubsetFail))).toEqual(coordSubsetFail);
+    expect(parseC3ResumeContext(zResume(coordSubsetFail))).toEqual(coordSubsetFail);
+
+    // Valid long-form checks_failed with partial disjoint proof
+    const partialDisjointFail = {
+      ...baseV1,
+      resumeState: 'checks_failed' as const,
+      acceptedCheckProofs: [p1],
+      failedJobIds: [job2],
+    };
+    expect(parseC3ResumeContext(plainResume(partialDisjointFail))).toEqual(partialDisjointFail);
+    expect(parseC3ResumeContext(zResume(partialDisjointFail))).toEqual(partialDisjointFail);
+
+    // Valid long-form checks_passed with full 1-to-1 proofs
+    const validV1Pass = { ...baseV1, acceptedCheckProofs: [p1, p2] };
+    expect(parseC3ResumeContext(plainResume(validV1Pass))).toEqual(validV1Pass);
+    expect(parseC3ResumeContext(zResume(validV1Pass))).toEqual(validV1Pass);
+
+    // Legacy proofless long-form checks_passed continues to parse (never authorized for runner delivery)
+    expect(parseC3ResumeContext(plainResume(baseV1))).toEqual(baseV1);
+    expect(parseC3ResumeContext(zResume(baseV1))).toEqual(baseV1);
+
+    // Encoder rejects inconsistent payloads loudly
+    expect(() =>
+      encodeC3ResumeHeader({ ...baseV1, acceptedCheckProofs: [p1, p2], failedJobIds: [job1] }),
+    ).toThrow(/round-trip/i);
+    expect(() => encodeC3ResumeHeader({ ...baseV1, acceptedCheckProofs: [p1] })).toThrow(
+      /round-trip/i,
+    );
+    expect(() =>
+      encodeC3ResumeHeader({
+        ...baseV1,
+        resumeState: 'checks_failed',
+        acceptedCheckProofs: [p1, p2],
+      }),
+    ).toThrow(/round-trip/i);
+    expect(() =>
+      encodeC3ResumeHeader({
+        ...baseV1,
+        resumeState: 'checks_failed',
+        acceptedCheckProofs: [p1],
+        failedJobIds: [job1],
+      }),
+    ).toThrow(/round-trip/i);
   });
 });

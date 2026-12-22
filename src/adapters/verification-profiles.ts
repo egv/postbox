@@ -1,5 +1,11 @@
 import { execFile, spawn } from 'node:child_process';
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import {
+  createHash,
+  createPrivateKey,
+  randomUUID,
+  sign as ed25519Sign,
+  timingSafeEqual,
+} from 'node:crypto';
 import {
   chmodSync,
   closeSync,
@@ -18,6 +24,23 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 
 import { PostboxError } from '../domain/errors';
+import type {
+  VerificationCandidateReceipt,
+  VerificationCheckResult,
+  VerificationEvidenceManifestEntry,
+  VerificationReportEnvelope,
+  VerificationReprobeReceipt,
+  VerificationStage,
+  VerificationStageTarget,
+  VerificationTargetIdentity,
+} from '../domain/shared';
+import { canonicalCrewPayload } from '../store/store';
+import {
+  assertCrossHostTransferableReceipt,
+  assertSourceBundleBinding,
+  extractVerifiedSourceBundle,
+  type VerificationSourceBundleMaterial,
+} from './candidate-preservation';
 import {
   MAX_CAPABILITY_TAGS,
   isValidCapabilityTag,
@@ -27,6 +50,8 @@ import {
   classifyVerificationObservation,
   isUnavailableVerificationReason,
   type UnavailableVerificationReason,
+  type VerificationOutcome,
+  type VerificationReason,
 } from '../domain/verification';
 
 export const DEFAULT_MANIFEST_MAX_BYTES = 64 * 1024;
@@ -132,6 +157,8 @@ export interface SandboxLaunchSpec {
   readonly executablePath: string;
   readonly args: readonly string[];
   readonly readOnlyFiles?: readonly string[];
+  readonly readOnlyInputDir?: string;
+  readonly signal?: AbortSignal;
   readonly cwd: string;
   readonly env: Readonly<Record<string, string>>;
   readonly stdinJson: string;
@@ -147,6 +174,7 @@ export type SandboxLaunchOutcome =
       readonly stdout: string;
       readonly outputTruncated: boolean;
       readonly timedOut: boolean;
+      readonly aborted?: boolean;
       readonly reaped: boolean;
     }
   | {
@@ -182,6 +210,7 @@ export interface LinuxCgroupBwrapBoundaryOptions {
 export interface ApprovedProbeHandlerRegistry {
   readonly probes: Readonly<Record<string, ApprovedProbeSpec>>;
   readonly executors: ReadonlySet<string>;
+  readonly executorSpecs?: Readonly<Record<string, ApprovedProbeSpec>>;
   readonly sandboxBoundaries: Readonly<Record<string, ApprovedSandboxBoundary>>;
 }
 
@@ -589,6 +618,32 @@ export function createLinuxCgroupBwrapBoundary(
         }
       }
 
+      if (spec.signal?.aborted) {
+        return {
+          kind: 'exited',
+          exitCode: null,
+          signal: null,
+          stdout: '',
+          outputTruncated: false,
+          timedOut: false,
+          aborted: true,
+          reaped: true,
+        };
+      }
+      if (spec.readOnlyInputDir !== undefined) {
+        try {
+          const inputEntry = lstatSync(spec.readOnlyInputDir);
+          if (inputEntry.isSymbolicLink() || !inputEntry.isDirectory()) {
+            return { kind: 'spawn_error', code: 'EACCES', reaped: true };
+          }
+          const resolvedInput = realpathSync(spec.readOnlyInputDir);
+          mountArgs.push('--ro-bind', resolvedInput, '/input');
+        } catch (err) {
+          const code = isErrno(err) && typeof err.code === 'string' ? err.code : 'ENOENT';
+          return { kind: 'spawn_error', code, reaped: true };
+        }
+      }
+
       const rewrittenArgs = spec.args.map((arg) => argMap.get(arg) ?? arg);
       const unitName = `postbox-probe-${randomUUID()}`;
       const timeoutMs = Math.min(spec.resourceBounds.timeoutMs, MAX_PROBE_TIMEOUT_MS);
@@ -660,6 +715,7 @@ export function createLinuxCgroupBwrapBoundary(
       return new Promise<SandboxLaunchOutcome>((resolve) => {
         let settled = false;
         let timedOut = false;
+        let aborted = false;
         let outputTruncated = false;
         let permissionDenied = false;
         let spawnErrorCode: string | undefined;
@@ -691,10 +747,24 @@ export function createLinuxCgroupBwrapBoundary(
           terminate();
         }, timeoutMs);
 
+        const onAbort = (): void => {
+          aborted = true;
+          terminate();
+        };
+        if (spec.signal) {
+          if (spec.signal.aborted) {
+            aborted = true;
+            terminate();
+          } else {
+            spec.signal.addEventListener('abort', onAbort, { once: true });
+          }
+        }
+
         const finish = (outcome: SandboxLaunchOutcome): void => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
+          spec.signal?.removeEventListener('abort', onAbort);
           resolve(outcome);
         };
 
@@ -751,6 +821,7 @@ export function createLinuxCgroupBwrapBoundary(
               stdout: outputTruncated ? '' : Buffer.concat(stdoutChunks).toString('utf8'),
               outputTruncated,
               timedOut,
+              ...(aborted ? { aborted: true } : {}),
               reaped,
             });
           });
@@ -1556,4 +1627,613 @@ export function resolveCheckReadinessStatus(
     waitable: true,
     failClosed: true,
   };
+}
+
+// --- C2b: bounded isolated approved profile execution & Ed25519 attestation ---
+
+export interface ExecuteVerificationProfileJob {
+  readonly jobId: string;
+  readonly generation: number;
+  readonly leaseId: string;
+  readonly token: string;
+  readonly claimNonce: string;
+  readonly stage: VerificationStage;
+  readonly target: VerificationTargetIdentity;
+  readonly policyDigest: string;
+  readonly inputDigest: string;
+  readonly requiredChecksDigest: string;
+  readonly profileDigest: string;
+  readonly inputsDigest: string;
+  readonly environmentId: string;
+  readonly transferKey?: string;
+}
+
+export interface VerificationAttestationSigner {
+  readonly keyId: string;
+  readonly privateKeyPem: string;
+}
+
+export interface ExecuteApprovedVerificationProfileOptions {
+  readonly manifest: ApprovedProfileManifest;
+  readonly registry: ApprovedProbeHandlerRegistry;
+  readonly job: ExecuteVerificationProfileJob;
+  readonly bundle: VerificationSourceBundleMaterial;
+  readonly attestationSigner: VerificationAttestationSigner;
+  /** Optional producer receipt check; any local_only receipt is strictly rejected. */
+  readonly candidateReceipt?: VerificationCandidateReceipt;
+  readonly scratchBaseDir?: string;
+  readonly checkoutRoots?: readonly string[];
+  readonly cleanupDir?: (dir: string) => void;
+  readonly signal?: AbortSignal;
+  /** Optional synchronous guard invoked immediately before launching the bounded executor. */
+  readonly beforeExecutorLaunch?: () => boolean;
+  readonly ttlMs?: number;
+  readonly now?: () => Date;
+}
+
+export interface ExecuteApprovedVerificationProfileResult {
+  readonly envelope: VerificationReportEnvelope;
+  readonly cleanedUp: boolean;
+  readonly probeResult?: ProfileProbeResult;
+  readonly diagnosticCode?: 'scratch_cleanup_failed';
+}
+
+function validateEvidenceManifestAgainstProfile(
+  rawEvidence: unknown,
+  expectedEvidence: readonly ProfileExpectedEvidence[],
+): VerificationEvidenceManifestEntry[] | null {
+  if (
+    !Array.isArray(rawEvidence) ||
+    rawEvidence.length === 0 ||
+    rawEvidence.length > MAX_EXPECTED_EVIDENCE_ITEMS
+  ) {
+    return null;
+  }
+  const normalized: VerificationEvidenceManifestEntry[] = [];
+  for (const item of rawEvidence) {
+    if (!isPlainObject(item) || !isSafeToken(item.kind) || !isPlainObject(item.digests)) {
+      return null;
+    }
+    const digests: Record<string, string> = {};
+    for (const [k, v] of Object.entries(item.digests)) {
+      if (!isSafeToken(k) || !isSha256Hex(v)) return null;
+      digests[k] = v;
+    }
+    normalized.push({ kind: item.kind, digests });
+  }
+  for (const req of expectedEvidence) {
+    const match = normalized.find((entry) => entry.kind === req.kind);
+    if (!match) return null;
+    for (const digestName of req.requiredDigests) {
+      const value = match.digests[digestName];
+      if (!value || !isSha256Hex(value)) return null;
+    }
+  }
+  return normalized;
+}
+
+function signVerificationEnvelope(params: {
+  manifest: ApprovedProfileManifest;
+  job: ExecuteVerificationProfileJob;
+  bundleDigest: string;
+  reprobe: Omit<VerificationReprobeReceipt, 'receiptDigest'>;
+  outcome: VerificationOutcome;
+  reason: VerificationReason;
+  evidence: VerificationEvidenceManifestEntry[];
+  signer: VerificationAttestationSigner;
+  issuedAt: string;
+}): VerificationReportEnvelope {
+  const receiptDigest = sha256Hex(
+    canonicalCrewPayload({
+      probeDigest: params.reprobe.probeDigest,
+      probedAt: params.reprobe.probedAt,
+      expiresAt: params.reprobe.expiresAt,
+      profileDigest: params.reprobe.profileDigest,
+      inputsDigest: params.reprobe.inputsDigest,
+      status: params.reprobe.status,
+      outcome: params.reprobe.outcome,
+      reason: params.reprobe.reason,
+      trusted: params.reprobe.trusted,
+    }),
+  );
+  const reprobe: VerificationReprobeReceipt = { ...params.reprobe, receiptDigest };
+  const evidenceBundleDigest = sha256Hex(canonicalCrewPayload(params.evidence));
+  const stageTarget: VerificationStageTarget =
+    params.job.stage === 'qa' && params.job.target.kind === 'integrated_qa'
+      ? { stage: 'qa', target: params.job.target }
+      : params.job.stage !== 'qa' && params.job.target.kind === 'candidate'
+        ? { stage: params.job.stage, target: params.job.target }
+        : (() => {
+            throw new PostboxError(
+              'INVALID_BODY',
+              'verification job stage does not match target kind',
+            );
+          })();
+  const result: VerificationCheckResult = {
+    ...stageTarget,
+    assignmentGeneration: params.job.generation,
+    checkId: params.manifest.checkId,
+    profileVersion: params.manifest.profileVersion,
+    profileDigest: params.manifest.profileDigest,
+    policyDigest: params.job.policyDigest,
+    inputDigest: params.job.inputDigest,
+    requiredChecksDigest: params.job.requiredChecksDigest,
+    outcome: params.outcome,
+    reason: params.reason,
+    evidenceDigest: evidenceBundleDigest,
+  };
+  const attestationPayload = {
+    jobId: params.job.jobId,
+    generation: params.job.generation,
+    leaseId: params.job.leaseId,
+    nonce: params.job.claimNonce,
+    stage: result.stage,
+    target: result.target,
+    checkId: result.checkId,
+    profileVersion: result.profileVersion,
+    profileDigest: result.profileDigest,
+    policyDigest: result.policyDigest,
+    inputsDigest: params.job.inputsDigest,
+    inputDigest: result.inputDigest,
+    requiredChecksDigest: result.requiredChecksDigest,
+    inputBundleDigest: params.bundleDigest,
+    reprobeReceiptDigest: reprobe.receiptDigest,
+    reprobeProbeDigest: reprobe.probeDigest,
+    reprobeProbedAt: reprobe.probedAt,
+    reprobeExpiresAt: reprobe.expiresAt,
+    reprobeStatus: reprobe.status,
+    reprobeOutcome: reprobe.outcome,
+    reprobeReason: reprobe.reason,
+    reprobeTrusted: reprobe.trusted,
+    executorRef: params.manifest.executorRef,
+    sandboxBoundaryId: params.manifest.isolation.sandboxBoundary,
+    environmentId: params.job.environmentId,
+    resultOutcome: result.outcome,
+    resultReason: result.reason,
+    resultEvidenceDigest: result.evidenceDigest,
+    evidenceBundleDigest,
+    issuedAt: params.issuedAt,
+  };
+  const canonicalPayload = canonicalCrewPayload(attestationPayload);
+  const attestationDigest = sha256Hex(canonicalPayload);
+  const privateKey = createPrivateKey(params.signer.privateKeyPem);
+  if (privateKey.asymmetricKeyType !== 'ed25519') {
+    throw invalid('attestation signer key must be Ed25519');
+  }
+  const signature = ed25519Sign(null, Buffer.from(canonicalPayload), privateKey).toString('base64');
+  return {
+    jobId: params.job.jobId,
+    generation: params.job.generation,
+    leaseId: params.job.leaseId,
+    token: params.job.token,
+    result,
+    reprobe,
+    attestation: {
+      keyId: params.signer.keyId,
+      algorithm: 'ed25519',
+      nonce: params.job.claimNonce,
+      issuedAt: params.issuedAt,
+      executorRef: params.manifest.executorRef,
+      sandboxBoundaryId: params.manifest.isolation.sandboxBoundary,
+      environmentId: params.job.environmentId,
+      inputBundleDigest: params.bundleDigest,
+      reprobeReceiptDigest: reprobe.receiptDigest,
+      evidenceBundleDigest,
+      attestationDigest,
+      signature,
+    },
+    evidence: params.evidence,
+  };
+}
+
+/**
+ * Execute an approved generic verification profile on a fresh verifier host
+ * against a coordinator-verified source-only immutable bundle:
+ * 1. Rejects `local_only` receipts and unapproved executors immediately.
+ * 2. Extracts the verified bundle into an owner-private read-only input directory (zero `.git`).
+ * 3. Reprobes immediately before execution (pin divergence -> `unknown`, never `unavailable`).
+ * 4. Runs ONLY the approved generic executor in bounded isolation with scrubbed env & `AbortSignal`.
+ * 5. Signs a bound Ed25519 `VerificationReportEnvelope` and ALWAYS cleans up scratch + input dirs.
+ */
+export async function executeApprovedVerificationProfile(
+  options: ExecuteApprovedVerificationProfileOptions,
+): Promise<ExecuteApprovedVerificationProfileResult> {
+  if (options.candidateReceipt !== undefined) {
+    assertCrossHostTransferableReceipt(options.candidateReceipt);
+  }
+  const manifest = validateApprovedProfileManifest(options.manifest, options.registry);
+  const executorSpecs = options.registry.executorSpecs;
+  const executorSpec =
+    executorSpecs && Object.hasOwn(executorSpecs, manifest.executorRef)
+      ? executorSpecs[manifest.executorRef]
+      : undefined;
+  if (!executorSpec || !isValidProbeSpec(executorSpec)) {
+    throw forbidden('executor handler spec is not registered in the trusted installed registry');
+  }
+  const boundary =
+    options.registry.sandboxBoundaries &&
+    Object.hasOwn(options.registry.sandboxBoundaries, manifest.isolation.sandboxBoundary)
+      ? options.registry.sandboxBoundaries[manifest.isolation.sandboxBoundary]
+      : undefined;
+  if (!boundary || !boundarySatisfiesManifest(boundary, manifest)) {
+    throw forbidden('approved sandbox boundary is unavailable or does not satisfy manifest');
+  }
+
+  const expectedBundleBinding = {
+    transferKey: options.job.transferKey,
+    stage: options.job.stage,
+    target: options.job.target,
+  };
+  // Fail before creating scratch/input directories if bundle identity does not match the job.
+  assertSourceBundleBinding(options.bundle, expectedBundleBinding);
+
+  const nowFn = options.now ?? (() => new Date());
+  const ttlMs = Math.min(
+    Math.max(1, Math.floor(options.ttlMs ?? DEFAULT_PROBE_TTL_MS)),
+    MAX_PROBE_TTL_MS,
+  );
+  const computeProbeDigest = (probedAt: string): string =>
+    sha256Hex(
+      canonicalCrewPayload({
+        checkId: manifest.checkId,
+        profileVersion: manifest.profileVersion,
+        profileDigest: manifest.profileDigest,
+        inputsDigest: manifest.inputsDigest,
+        probedAt,
+      }),
+    );
+
+  const scratchBase = realpathSync(options.scratchBaseDir ?? tmpdir());
+  for (const root of options.checkoutRoots ?? []) {
+    const canonicalRoot = realpathSync(root);
+    if (isPathInside(canonicalRoot, scratchBase)) {
+      throw forbidden('verification scratch base directory must lie outside checkout roots');
+    }
+  }
+  const cleanupDir =
+    options.cleanupDir ?? ((dir: string) => rmSync(dir, { recursive: true, force: true }));
+
+  let inputDir = '';
+  let scratchDir = '';
+  let cleanupFailed = false;
+  let probeResult: ProfileProbeResult | undefined;
+  let envelope: VerificationReportEnvelope;
+  let recordedReprobe: Omit<VerificationReprobeReceipt, 'receiptDigest'> | undefined;
+  let recordedOutcome: VerificationOutcome | undefined;
+  let recordedReason: VerificationReason | undefined;
+  let recordedEvidence: VerificationEvidenceManifestEntry[] | undefined;
+
+  const emptyEvidence = (tag: string): VerificationEvidenceManifestEntry[] => [
+    { kind: 'execution_diagnostic', digests: { code: sha256Hex(tag) } },
+  ];
+
+  const recordAndSign = (params: {
+    reprobe: Omit<VerificationReprobeReceipt, 'receiptDigest'>;
+    outcome: VerificationOutcome;
+    reason: VerificationReason;
+    evidence: VerificationEvidenceManifestEntry[];
+  }): VerificationReportEnvelope => {
+    recordedReprobe = params.reprobe;
+    recordedOutcome = params.outcome;
+    recordedReason = params.reason;
+    recordedEvidence = params.evidence;
+    return signVerificationEnvelope({
+      manifest,
+      job: options.job,
+      bundleDigest: options.bundle.bundleDigest,
+      reprobe: params.reprobe,
+      outcome: params.outcome,
+      reason: params.reason,
+      evidence: params.evidence,
+      signer: options.attestationSigner,
+      issuedAt: nowFn().toISOString(),
+    });
+  };
+
+  try {
+    inputDir = mkdtempSync(join(scratchBase, 'postbox-c2b-input-'));
+    chmodSync(inputDir, 0o700);
+    scratchDir = mkdtempSync(join(scratchBase, 'postbox-c2b-scratch-'));
+    chmodSync(scratchDir, 0o700);
+
+    // 1. Verify bindings & digests and safely extract strictly regular files (zero .git).
+    await extractVerifiedSourceBundle(inputDir, options.bundle, expectedBundleBinding);
+
+    // 2. Immediate pre-execution reprobe with a live clock (outside sandbox caller).
+    probeResult = await probeVerificationProfile(manifest, options.registry, {
+      scratchBaseDir: scratchBase,
+      checkoutRoots: options.checkoutRoots,
+      cleanupScratch: cleanupDir,
+      ttlMs,
+      now: nowFn,
+    });
+    const probeDigest = computeProbeDigest(probeResult.probedAt);
+    const probedAtMs = Date.parse(probeResult.probedAt);
+    const fallbackExpiresAt = Number.isFinite(probedAtMs)
+      ? new Date(probedAtMs + ttlMs).toISOString()
+      : new Date(nowFn().getTime() + ttlMs).toISOString();
+    const effectiveExpiresAt = probeResult.expiresAt ?? fallbackExpiresAt;
+
+    const pinsDiverged =
+      probeResult.profileDigest !== options.job.profileDigest ||
+      probeResult.inputsDigest !== options.job.inputsDigest;
+
+    if (pinsDiverged) {
+      envelope = recordAndSign({
+        reprobe: {
+          probeDigest,
+          probedAt: probeResult.probedAt,
+          expiresAt: effectiveExpiresAt,
+          profileDigest: probeResult.profileDigest,
+          inputsDigest: probeResult.inputsDigest,
+          status: 'unknown',
+          outcome: 'unknown',
+          reason: 'untrusted_observation',
+          trusted: false,
+        },
+        outcome: 'unknown',
+        reason: 'untrusted_observation',
+        evidence: emptyEvidence('reprobe_pin_divergence'),
+      });
+    } else if (probeResult.status !== 'ready') {
+      const reprobeOutcome = probeResult.outcome === 'unknown' ? 'unknown' : 'unavailable';
+      const reprobeReason = probeResult.reason as VerificationReason;
+      const trusted =
+        reprobeReason !== 'untrusted_observation' && reprobeOutcome === 'unavailable'
+          ? true
+          : reprobeReason === 'contradictory_observation';
+      envelope = recordAndSign({
+        reprobe: {
+          probeDigest,
+          probedAt: probeResult.probedAt,
+          expiresAt: effectiveExpiresAt,
+          profileDigest: probeResult.profileDigest,
+          inputsDigest: probeResult.inputsDigest,
+          status: reprobeOutcome,
+          outcome: reprobeOutcome,
+          reason: reprobeReason,
+          trusted,
+        },
+        outcome: reprobeOutcome,
+        reason: reprobeReason,
+        evidence: emptyEvidence(`reprobe_${reprobeOutcome}_${reprobeReason}`),
+      });
+    } else {
+      const reprobeFields: Omit<VerificationReprobeReceipt, 'receiptDigest'> = {
+        probeDigest,
+        probedAt: probeResult.probedAt,
+        expiresAt: effectiveExpiresAt,
+        profileDigest: probeResult.profileDigest,
+        inputsDigest: probeResult.inputsDigest,
+        status: 'ready',
+        outcome: 'pass',
+        reason: 'verified_pass',
+        trusted: true,
+      };
+      // Recheck freshness immediately before executor launch using live clock.
+      const launchNowMs = nowFn().getTime();
+      const expiresAtMs = Date.parse(effectiveExpiresAt);
+      const reprobeExpired =
+        !Number.isFinite(probedAtMs) ||
+        !Number.isFinite(expiresAtMs) ||
+        probedAtMs > launchNowMs ||
+        launchNowMs >= expiresAtMs;
+
+      if (reprobeExpired) {
+        envelope = recordAndSign({
+          reprobe: reprobeFields,
+          outcome: 'unknown',
+          reason: 'untrusted_observation',
+          evidence: emptyEvidence('reprobe_expired_before_exec'),
+        });
+      } else if (
+        options.signal?.aborted ||
+        (options.beforeExecutorLaunch !== undefined && !options.beforeExecutorLaunch())
+      ) {
+        // Ready reprobe + post-probe abort must never emit retryable unavailable (C2 rejects it).
+        envelope = recordAndSign({
+          reprobe: reprobeFields,
+          outcome: 'unknown',
+          reason: 'unknown_outcome',
+          evidence: emptyEvidence('aborted_before_exec'),
+        });
+      } else {
+        // 3. Execute ONLY the approved generic executor inside bounded isolation.
+        const launch = await boundary.runBounded({
+          executablePath: executorSpec.executablePath,
+          args: executorSpec.args,
+          readOnlyFiles: executorSpec.readOnlyFiles,
+          readOnlyInputDir: inputDir,
+          signal: options.signal,
+          cwd: scratchDir,
+          env: Object.freeze({
+            LANG: 'C.UTF-8',
+            LC_ALL: 'C.UTF-8',
+            HOME: scratchDir,
+            TMPDIR: scratchDir,
+          }),
+          stdinJson: canonicalProfileJson({
+            checkId: manifest.checkId,
+            profileVersion: manifest.profileVersion,
+            profileDigest: manifest.profileDigest,
+            inputs: manifest.inputs,
+            inputsDigest: manifest.inputsDigest,
+            bundleDigest: options.bundle.bundleDigest,
+            sourceTreeManifestDigest: options.bundle.sourceTreeManifestDigest,
+            baseSha: options.bundle.baseSha,
+            commitSha: options.bundle.commitSha,
+            treeSha: options.bundle.treeSha,
+            sourceDigest: options.bundle.sourceDigest,
+          }),
+          resourceBounds: manifest.resourceBounds,
+          isolation: manifest.isolation,
+        });
+
+        const parseStdoutAssertionFailure = (): VerificationEvidenceManifestEntry[] | null => {
+          if (launch.kind !== 'exited') return null;
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(launch.stdout);
+          } catch {
+            return null;
+          }
+          if (!isPlainObject(parsed) || parsed.outcome !== 'assertion_failure') return null;
+          return validateEvidenceManifestAgainstProfile(parsed.evidence, manifest.expectedEvidence);
+        };
+
+        if (!launch.reaped) {
+          envelope = recordAndSign({
+            reprobe: reprobeFields,
+            outcome: 'unknown',
+            reason: 'unknown_outcome',
+            evidence: emptyEvidence('executor_unreaped'),
+          });
+        } else if (launch.kind === 'spawn_error') {
+          envelope = recordAndSign({
+            reprobe: reprobeFields,
+            outcome: 'unknown',
+            reason: 'unknown_outcome',
+            evidence: emptyEvidence(`spawn_error_${launch.code}`),
+          });
+        } else if (launch.aborted || options.signal?.aborted) {
+          envelope = recordAndSign({
+            reprobe: reprobeFields,
+            outcome: 'unknown',
+            reason: 'unknown_outcome',
+            evidence: emptyEvidence('executor_aborted'),
+          });
+        } else if (launch.timedOut) {
+          envelope = recordAndSign({
+            reprobe: reprobeFields,
+            outcome: 'unknown',
+            reason: 'unknown_outcome',
+            evidence: emptyEvidence('executor_timed_out'),
+          });
+        } else if (launch.outputTruncated || launch.signal !== null || launch.exitCode !== 0) {
+          const assertionEvidence =
+            !launch.outputTruncated && launch.signal === null && launch.exitCode !== 0
+              ? parseStdoutAssertionFailure()
+              : null;
+          if (assertionEvidence) {
+            envelope = recordAndSign({
+              reprobe: reprobeFields,
+              outcome: 'assertion_failure',
+              reason: 'assertion_failed',
+              evidence: assertionEvidence,
+            });
+          } else {
+            envelope = recordAndSign({
+              reprobe: reprobeFields,
+              outcome: 'unknown',
+              reason: 'unknown_outcome',
+              evidence: emptyEvidence(
+                `executor_exit_${launch.exitCode ?? launch.signal ?? 'truncated'}`,
+              ),
+            });
+          }
+        } else {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(launch.stdout);
+          } catch {
+            parsed = null;
+          }
+          const evidence = isPlainObject(parsed)
+            ? validateEvidenceManifestAgainstProfile(parsed.evidence, manifest.expectedEvidence)
+            : null;
+          if (!isPlainObject(parsed) || !evidence) {
+            envelope = recordAndSign({
+              reprobe: reprobeFields,
+              outcome: 'unknown',
+              reason: 'untrusted_observation',
+              evidence: emptyEvidence('invalid_executor_output'),
+            });
+          } else if (parsed.outcome === 'pass' && parsed.reason === 'verified_pass') {
+            envelope = recordAndSign({
+              reprobe: reprobeFields,
+              outcome: 'pass',
+              reason: 'verified_pass',
+              evidence,
+            });
+          } else if (parsed.outcome === 'assertion_failure') {
+            envelope = recordAndSign({
+              reprobe: reprobeFields,
+              outcome: 'assertion_failure',
+              reason: 'assertion_failed',
+              evidence,
+            });
+          } else {
+            envelope = recordAndSign({
+              reprobe: reprobeFields,
+              outcome: 'unknown',
+              reason: 'contradictory_observation',
+              evidence,
+            });
+          }
+        }
+      }
+    }
+  } finally {
+    for (const dir of [scratchDir, inputDir]) {
+      if (dir !== '') {
+        try {
+          cleanupDir(dir);
+        } catch {
+          cleanupFailed = true;
+        }
+      }
+    }
+  }
+
+  if (cleanupFailed) {
+    const cleanupDiag = emptyEvidence('scratch_cleanup_failed');
+    const preservedReprobe: Omit<VerificationReprobeReceipt, 'receiptDigest'> =
+      recordedReprobe ??
+      (() => {
+        const observedAt = probeResult?.probedAt ?? nowFn().toISOString();
+        const observedMs = Date.parse(observedAt);
+        const fallbackExp = Number.isFinite(observedMs)
+          ? new Date(observedMs + ttlMs).toISOString()
+          : new Date(nowFn().getTime() + ttlMs).toISOString();
+        return {
+          probeDigest: computeProbeDigest(observedAt),
+          probedAt: observedAt,
+          expiresAt: probeResult?.expiresAt ?? fallbackExp,
+          profileDigest: probeResult?.profileDigest ?? manifest.profileDigest,
+          inputsDigest: probeResult?.inputsDigest ?? manifest.inputsDigest,
+          status: 'unknown',
+          outcome: 'unknown',
+          reason: 'untrusted_observation',
+          trusted: false,
+        };
+      })();
+    const preservedEvidence = recordedEvidence ?? cleanupDiag;
+    const outcomeOnCleanupFailure: VerificationOutcome =
+      recordedOutcome === undefined || recordedOutcome === 'pass' ? 'unknown' : recordedOutcome;
+    const reasonOnCleanupFailure: VerificationReason =
+      recordedOutcome === undefined
+        ? 'untrusted_observation'
+        : recordedOutcome === 'pass'
+          ? 'mixed_observations'
+          : (recordedReason ?? 'unknown_outcome');
+    const failedEnvelope = signVerificationEnvelope({
+      manifest,
+      job: options.job,
+      bundleDigest: options.bundle.bundleDigest,
+      reprobe: preservedReprobe,
+      outcome: outcomeOnCleanupFailure,
+      reason: reasonOnCleanupFailure,
+      evidence: preservedEvidence,
+      signer: options.attestationSigner,
+      issuedAt: nowFn().toISOString(),
+    });
+    return {
+      envelope: failedEnvelope,
+      cleanedUp: false,
+      probeResult,
+      diagnosticCode: 'scratch_cleanup_failed',
+    };
+  }
+
+  return { envelope, cleanedUp: true, probeResult };
 }

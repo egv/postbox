@@ -1,10 +1,22 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { link, lstat, mkdir, open, realpath, unlink } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, open, realpath, rm, unlink } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { Value } from '@sinclair/typebox/value';
 import { sharedDefinition } from '../contracts/shared';
-import type { VerificationCandidateIdentity, VerificationCandidateReceipt } from '../domain/shared';
+import type {
+  VerificationCandidateIdentity,
+  VerificationCandidateReceipt,
+  VerificationQaIdentity,
+  VerificationStage,
+  VerificationTargetIdentity,
+} from '../domain/shared';
+import {
+  buildTrustedActualDiff,
+  parseDiffTreeRawZ,
+  sameTargetIdentity,
+  type TrustedActualDiff,
+} from '../domain/verification-diff';
 import { canonicalCrewPayload } from '../store/store';
 import { gitIsAncestor, optionalGitRef, runGit, runGitBuffer, validSha } from './git-guards';
 
@@ -60,6 +72,222 @@ export interface CommittedSourceManifest {
 }
 
 const sha256 = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex');
+
+const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+const FORBIDDEN_SOURCE_SEGMENTS = new Set([
+  '.git',
+  '.aws',
+  '.ssh',
+  '.gnupg',
+  '.kube',
+  '.azure',
+  '.gcloud',
+  '.docker',
+  '.git-credentials',
+  '.netrc',
+  '.npmrc',
+  '.pypirc',
+  '.pgpass',
+  '.htpasswd',
+  'id_rsa',
+  'id_dsa',
+  'id_ecdsa',
+  'id_ed25519',
+  'credentials',
+  'credentials.json',
+  'secrets.json',
+  'secrets.yaml',
+  'secrets.yml',
+  'service-account.json',
+]);
+const FORBIDDEN_SOURCE_SUFFIX =
+  /\.(?:pem|key|p12|pfx|jks|keystore|kdbx|sqlite|sqlite3|db|db-wal|db-shm|db-journal)$/i;
+const FORBIDDEN_CREDENTIAL_CONTENT = [
+  /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /\bghp_[A-Za-z0-9]{36}\b/,
+  /\bgithub_pat_[A-Za-z0-9_]{22,}\b/,
+  /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/,
+];
+
+/**
+ * Decode raw Git path bytes strictly as UTF-8 and confirm exact byte round-trip.
+ * Rejects invalid UTF-8 sequences and U+FFFD replacement lossy decoding.
+ */
+export function decodeStrictGitPath(bytes: Buffer, label: string): string {
+  let decoded: string;
+  try {
+    decoded = STRICT_UTF8_DECODER.decode(bytes);
+  } catch {
+    throw new Error(`Invalid non-UTF-8 byte sequence in Git ${label}`);
+  }
+  if (!Buffer.from(decoded, 'utf8').equals(bytes)) {
+    throw new Error(`Non-round-tripping UTF-8 byte sequence in Git ${label}`);
+  }
+  return decoded;
+}
+
+/**
+ * Fail-closed check for unambiguous credential / private-key material in a
+ * source-only verification bundle file payload.
+ */
+const APPROVED_SOURCE_BASENAMES = new Set([
+  'Dockerfile',
+  'Containerfile',
+  'Makefile',
+  'GNUmakefile',
+  'Justfile',
+  'Rakefile',
+  'Gemfile',
+  'Podfile',
+  'Procfile',
+  'Brewfile',
+  'Vagrantfile',
+  'LICENSE',
+  'NOTICE',
+  'COPYING',
+  'AUTHORS',
+  'CHANGELOG',
+  'README',
+  'CODEOWNERS',
+  'OWNERS',
+  'BUILD',
+  'WORKSPACE',
+  'Jenkinsfile',
+  'Tiltfile',
+  '.gitignore',
+  '.gitattributes',
+  '.editorconfig',
+  '.dockerignore',
+  '.eslintignore',
+  '.prettierignore',
+  '.npmignore',
+  '.nvmrc',
+  '.node-version',
+  '.python-version',
+  '.ruby-version',
+  '.tool-versions',
+  '.prettierrc',
+  '.eslintrc',
+  '.stylelintrc',
+  '.browserslistrc',
+]);
+
+const APPROVED_SOURCE_EXTENSIONS = new Set([
+  '.ts',
+  '.tsx',
+  '.mts',
+  '.cts',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+  '.json',
+  '.jsonc',
+  '.yaml',
+  '.yml',
+  '.toml',
+  '.ini',
+  '.cfg',
+  '.conf',
+  '.md',
+  '.mdx',
+  '.txt',
+  '.rst',
+  '.adoc',
+  '.py',
+  '.pyi',
+  '.go',
+  '.mod',
+  '.sum',
+  '.rs',
+  '.c',
+  '.h',
+  '.cc',
+  '.cpp',
+  '.cxx',
+  '.hpp',
+  '.hh',
+  '.java',
+  '.kt',
+  '.kts',
+  '.scala',
+  '.swift',
+  '.rb',
+  '.php',
+  '.cs',
+  '.fs',
+  '.fsx',
+  '.dart',
+  '.ex',
+  '.exs',
+  '.erl',
+  '.hrl',
+  '.clj',
+  '.cljs',
+  '.hs',
+  '.ml',
+  '.mli',
+  '.lua',
+  '.zig',
+  '.sh',
+  '.bash',
+  '.zsh',
+  '.fish',
+  '.ps1',
+  '.bat',
+  '.cmd',
+  '.html',
+  '.htm',
+  '.css',
+  '.scss',
+  '.sass',
+  '.less',
+  '.vue',
+  '.svelte',
+  '.astro',
+  '.xml',
+  '.xsd',
+  '.xsl',
+  '.svg',
+  '.graphql',
+  '.gql',
+  '.proto',
+  '.sql',
+  '.hcl',
+  '.tf',
+  '.nix',
+  '.cmake',
+  '.mk',
+  '.gradle',
+  '.groovy',
+  '.sbt',
+  '.cabal',
+  '.lock',
+  '.patch',
+  '.diff',
+  '.snap',
+  '.properties',
+]);
+
+export function assertAllowedSourceOnlyContent(bytes: Buffer, filePath: string): void {
+  if (bytes.includes(0)) {
+    throw new Error(`Binary NUL byte detected in source-only bundle entry: ${filePath}`);
+  }
+  let text: string;
+  try {
+    text = STRICT_UTF8_DECODER.decode(bytes);
+  } catch {
+    throw new Error(`Non-UTF-8 binary payload detected in source-only bundle entry: ${filePath}`);
+  }
+  for (const pattern of FORBIDDEN_CREDENTIAL_CONTENT) {
+    if (pattern.test(text)) {
+      throw new Error(
+        `Forbidden credential material detected in source-only bundle entry: ${filePath}`,
+      );
+    }
+  }
+}
 
 function validateSourcePath(path: string): void {
   if (
@@ -301,6 +529,13 @@ async function withCandidateAttemptLock<T>(
   }
 }
 
+export async function resolveCommittedTreeSha(
+  repositoryPath: string,
+  revision: string,
+): Promise<string> {
+  return resolveGitTree(repositoryPath, revision);
+}
+
 async function resolveGitTree(repositoryPath: string, revision: string): Promise<string> {
   const { stdout } = await runGit(repositoryPath, [
     'rev-parse',
@@ -360,7 +595,7 @@ export async function computeCommittedSourceManifest(
     const meta = stdout.subarray(offset, metaEnd).toString('utf8');
     const pathEnd = stdout.indexOf(0, metaEnd + 1);
     if (pathEnd === -1) throw new Error('Malformed Git diff-tree path');
-    const path = stdout.subarray(metaEnd + 1, pathEnd).toString('utf8');
+    const path = decodeStrictGitPath(stdout.subarray(metaEnd + 1, pathEnd), 'diff-tree path');
     offset = pathEnd + 1;
 
     const match = DIFF_TREE_META.exec(meta);
@@ -739,4 +974,707 @@ export async function verifyCandidateArtifact(
     }
   }
   return receipt;
+}
+
+/**
+ * Read all validated changed paths (including deletions and both sides of
+ * renames/copies) directly from immutable Git objects between two commits.
+ * Caller must supply coordinator-authorized absolute `repositoryPath` and
+ * pinned `baseSha` / `targetSha`.
+ */
+/**
+ * Verify that `candidateSha` lies inclusively on the Git ancestry range
+ * `ancestorSha <= candidateSha <= descendantSha` in a coordinator-authorized
+ * absolute repository path.
+ */
+export async function isCommitOnAncestryRange(
+  repositoryPath: string,
+  ancestorSha: string,
+  candidateSha: string,
+  descendantSha: string,
+): Promise<boolean> {
+  if (
+    typeof repositoryPath !== 'string' ||
+    repositoryPath.trim().length === 0 ||
+    !isAbsolute(repositoryPath)
+  ) {
+    throw new Error('Authorized absolute repository path is required for ancestry range check');
+  }
+  if (!validSha(ancestorSha) || !validSha(candidateSha) || !validSha(descendantSha)) {
+    throw new Error('Invalid commit coordinates for ancestry range check');
+  }
+  return (
+    (await gitIsAncestor(repositoryPath, ancestorSha, candidateSha)) &&
+    (await gitIsAncestor(repositoryPath, candidateSha, descendantSha))
+  );
+}
+
+export async function resolveTrustedDiffPaths(
+  repositoryPath: string,
+  baseSha: string,
+  targetSha: string,
+  options: { allowEmpty?: boolean } = {},
+): Promise<string[]> {
+  if (
+    typeof repositoryPath !== 'string' ||
+    repositoryPath.trim().length === 0 ||
+    !isAbsolute(repositoryPath)
+  ) {
+    throw new Error('Authorized absolute repository path is required for trusted diff paths');
+  }
+  const { actualPaths } = await readRawDiffTreeEntries(repositoryPath, baseSha, targetSha, options);
+  return actualPaths;
+}
+
+async function readRawDiffTreeEntries(
+  repositoryPath: string,
+  baseSha: string,
+  targetSha: string,
+  options: { allowEmpty?: boolean } = {},
+) {
+  if (!validSha(baseSha) || !validSha(targetSha)) {
+    throw new Error('Invalid commit coordinates for trusted actual diff');
+  }
+  if (baseSha === targetSha || !(await gitIsAncestor(repositoryPath, baseSha, targetSha))) {
+    throw new Error('Target commit does not advance its pinned base');
+  }
+  const { stdout } = await runGitBuffer(repositoryPath, [
+    'diff-tree',
+    '-r',
+    '-M',
+    '--no-commit-id',
+    '-z',
+    '--raw',
+    '--no-ext-diff',
+    baseSha,
+    targetSha,
+    '--',
+  ]);
+  const parsed = parseDiffTreeRawZ(stdout);
+  if (!options.allowEmpty && parsed.entries.length === 0) {
+    throw new Error('Trusted actual diff is empty for advancing commit');
+  }
+  return parsed;
+}
+
+/**
+ * Resolve a trusted, complete actual diff (including deletions and both sides of
+ * renames/copies) for an immutable work or review candidate directly from Git objects.
+ * Verifies base ancestry, exact tree SHA, raw blob sourceDigest, and producer coordinates.
+ */
+export async function resolveTrustedCandidateDiff(
+  repositoryPath: string,
+  repositoryId: string,
+  expected: VerificationCandidateIdentity,
+): Promise<TrustedActualDiff> {
+  if (
+    typeof repositoryPath !== 'string' ||
+    repositoryPath.trim().length === 0 ||
+    !isAbsolute(repositoryPath)
+  ) {
+    throw new Error('Authorized absolute repository path is required for trusted candidate diff');
+  }
+  if (typeof repositoryId !== 'string' || repositoryId.length === 0) {
+    throw new Error('Repository ID is required for trusted candidate diff');
+  }
+  if (
+    expected.kind !== 'candidate' ||
+    !expected.scopeId ||
+    !expected.runId ||
+    !expected.taskId ||
+    !Number.isSafeInteger(expected.workAttempt) ||
+    expected.workAttempt < 0 ||
+    !expected.originalProducerMemberId ||
+    !expected.originalProducerUserId
+  ) {
+    throw new Error('Invalid candidate identity coordinates for trusted diff');
+  }
+  if (!validSha(expected.baseSha) || !validSha(expected.commitSha) || !validSha(expected.treeSha)) {
+    throw new Error('Invalid candidate Git coordinates for trusted diff');
+  }
+  const actualTreeSha = await resolveGitTree(repositoryPath, expected.commitSha);
+  if (actualTreeSha !== expected.treeSha) {
+    throw new Error('Candidate tree SHA does not match expected tree identity');
+  }
+  const { entries } = await readRawDiffTreeEntries(
+    repositoryPath,
+    expected.baseSha,
+    expected.commitSha,
+  );
+  const actualSourceDigest = await computeCommittedSourceDigest(
+    repositoryPath,
+    repositoryId,
+    expected.baseSha,
+    expected.commitSha,
+  );
+  if (actualSourceDigest !== expected.sourceDigest) {
+    throw new Error('Candidate source digest does not match committed source manifest');
+  }
+  return buildTrustedActualDiff({
+    target: expected,
+    baseSha: expected.baseSha,
+    commitSha: expected.commitSha,
+    treeSha: actualTreeSha,
+    sourceDigest: actualSourceDigest,
+    entries,
+  });
+}
+
+/**
+ * Resolve a trusted, complete actual diff (including deletions and both sides of
+ * renames/copies) for an integrated QA commit directly from Git objects.
+ * Verifies base ancestry and exact integrated tree SHA.
+ */
+export async function resolveTrustedQaDiff(
+  repositoryPath: string,
+  baseSha: string,
+  expected: VerificationQaIdentity,
+): Promise<TrustedActualDiff> {
+  if (
+    typeof repositoryPath !== 'string' ||
+    repositoryPath.trim().length === 0 ||
+    !isAbsolute(repositoryPath)
+  ) {
+    throw new Error('Authorized absolute repository path is required for trusted QA diff');
+  }
+  if (
+    expected.kind !== 'integrated_qa' ||
+    !expected.scopeId ||
+    !expected.runId ||
+    !Number.isSafeInteger(expected.qaAttempt) ||
+    expected.qaAttempt < 0
+  ) {
+    throw new Error('Invalid integrated QA identity coordinates for trusted diff');
+  }
+  if (
+    !validSha(baseSha) ||
+    !validSha(expected.integratedCommitSha) ||
+    !validSha(expected.integratedTreeSha)
+  ) {
+    throw new Error('Invalid integrated QA Git coordinates for trusted diff');
+  }
+  const actualTreeSha = await resolveGitTree(repositoryPath, expected.integratedCommitSha);
+  if (actualTreeSha !== expected.integratedTreeSha) {
+    throw new Error('Integrated QA tree SHA does not match expected tree identity');
+  }
+  const { entries } = await readRawDiffTreeEntries(
+    repositoryPath,
+    baseSha,
+    expected.integratedCommitSha,
+  );
+  return buildTrustedActualDiff({
+    target: expected,
+    baseSha,
+    commitSha: expected.integratedCommitSha,
+    treeSha: actualTreeSha,
+    entries,
+  });
+}
+
+// --- C2b: source-only cross-host bundle validation, digests & safe extraction ---
+
+export const SOURCE_BUNDLE_MAX_RAW_BYTES = 12 * 1024 * 1024;
+export const SOURCE_BUNDLE_MAX_ENVELOPE_BYTES = 16 * 1024 * 1024;
+
+export interface VerificationSourceBundleEntry {
+  readonly path: string;
+  readonly bytes: string;
+  readonly mode: 'file' | 'executable';
+}
+
+export interface VerificationSourceBundleMaterial {
+  readonly transferKey: string;
+  readonly stage?: VerificationStage;
+  readonly target?: VerificationTargetIdentity;
+  readonly bundleDigest: string;
+  readonly sourceTreeManifestDigest: string;
+  readonly coordinatorSourceAttestationDigest: string;
+  readonly baseSha: string;
+  readonly commitSha: string;
+  readonly treeSha: string;
+  readonly sourceDigest: string;
+  readonly files: readonly VerificationSourceBundleEntry[];
+  readonly deletions: readonly string[];
+}
+
+export interface ExpectedSourceBundleBinding {
+  readonly transferKey?: string;
+  readonly stage: VerificationStage;
+  readonly target: VerificationTargetIdentity;
+  readonly requireTargetMetadata?: boolean;
+}
+
+export function assertSourceBundleBinding(
+  bundle: VerificationSourceBundleMaterial,
+  expected: ExpectedSourceBundleBinding,
+): void {
+  if (expected.transferKey !== undefined && bundle.transferKey !== expected.transferKey) {
+    throw new Error('Source bundle transferKey binding mismatch');
+  }
+  if (
+    expected.requireTargetMetadata &&
+    (bundle.stage === undefined || bundle.target === undefined)
+  ) {
+    throw new Error('Source bundle target and stage binding metadata required');
+  }
+  if (bundle.stage !== undefined && bundle.stage !== expected.stage) {
+    throw new Error('Source bundle stage binding mismatch');
+  }
+  if (bundle.target !== undefined && !sameTargetIdentity(bundle.target, expected.target)) {
+    throw new Error('Source bundle target binding mismatch');
+  }
+  if (expected.target.kind === 'candidate') {
+    if (
+      bundle.baseSha !== expected.target.baseSha ||
+      bundle.commitSha !== expected.target.commitSha ||
+      bundle.treeSha !== expected.target.treeSha ||
+      bundle.sourceDigest !== expected.target.sourceDigest
+    ) {
+      throw new Error('Source bundle Git coordinates binding mismatch with candidate target');
+    }
+  } else {
+    if (
+      bundle.commitSha !== expected.target.integratedCommitSha ||
+      bundle.treeSha !== expected.target.integratedTreeSha
+    ) {
+      throw new Error('Source bundle Git coordinates binding mismatch with integrated_qa target');
+    }
+  }
+}
+
+const PACKFILE_SUFFIX = /\.(pack|idx|rev|bitmap)$/i;
+const CANONICAL_BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+
+/**
+ * Guard ensuring a `local_only` candidate preservation receipt is never
+ * treated as shared or retrievable from another host without authorized
+ * coordinator-verified immutable transfer.
+ */
+export function assertCrossHostTransferableReceipt(
+  receipt: VerificationCandidateReceipt,
+): never | void {
+  if (!receipt || typeof receipt !== 'object') {
+    throw new Error('Candidate receipt is required');
+  }
+  if (receipt.durability === 'local_only') {
+    throw new Error(
+      'local_only candidate preservation receipt is not shared or transferable across hosts without authorized immutable bundle transfer',
+    );
+  }
+  throw new Error(
+    'Candidate receipt does not confer cross-host transfer authority without coordinator-verified immutable bundle',
+  );
+}
+
+/**
+ * Strictly validate a source-only bundle path for both ingress and egress.
+ * Rejects absolute paths, traversal, NUL, backslashes, `.git/**`, `.aws/**`,
+ * `.ssh/**`, `.env*`, and Git pack/index files.
+ */
+export function validateSourceOnlyBundlePath(filePath: string): void {
+  validateSourcePath(filePath);
+  const segments = filePath.split('/');
+  for (const part of segments) {
+    const lower = part.toLowerCase();
+    if (FORBIDDEN_SOURCE_SEGMENTS.has(lower) || lower.startsWith('.env')) {
+      throw new Error(`Forbidden credential or metadata path in source-only bundle: ${part}`);
+    }
+    if (FORBIDDEN_SOURCE_SUFFIX.test(part)) {
+      throw new Error(`Forbidden key or user-data file in source-only bundle: ${part}`);
+    }
+    if (PACKFILE_SUFFIX.test(part)) {
+      throw new Error('Git packfile or index entry is forbidden in source-only bundle');
+    }
+  }
+  if (segments.includes('pack') && segments.includes('objects')) {
+    throw new Error('Git objects/pack entry is forbidden in source-only bundle');
+  }
+  // Layer 2: affirmative default-deny source-only eligibility.
+  const baseName = segments[segments.length - 1]!;
+  if (!APPROVED_SOURCE_BASENAMES.has(baseName)) {
+    const lastDot = baseName.lastIndexOf('.');
+    const ext = lastDot > 0 ? baseName.slice(lastDot).toLowerCase() : '';
+    if (!APPROVED_SOURCE_EXTENSIONS.has(ext)) {
+      throw new Error(`Non-source or unapproved file in source-only bundle: ${filePath}`);
+    }
+  }
+}
+
+/**
+ * Strictly validate regular-file entries and explicit deletions for a source-only
+ * immutable verification bundle at both ingress and egress.
+ */
+export function validateSourceOnlyBundleEntries(
+  files: readonly VerificationSourceBundleEntry[],
+  deletions: readonly string[],
+): {
+  totalRawBytes: number;
+  sortedFiles: VerificationSourceBundleEntry[];
+  sortedDeletions: string[];
+} {
+  if (!Array.isArray(files) || !Array.isArray(deletions)) {
+    throw new Error('Source-only bundle files and deletions must be arrays');
+  }
+  if (files.length + deletions.length === 0 || files.length + deletions.length > MAX_SOURCE_FILES) {
+    throw new Error('Source-only bundle file count out of allowed range');
+  }
+  const seen = new Set<string>();
+  let totalRawBytes = 0;
+  const normalizedFiles: VerificationSourceBundleEntry[] = [];
+  for (const entry of files) {
+    if (!entry || typeof entry !== 'object') {
+      throw new Error('Invalid source-only bundle file entry');
+    }
+    if (entry.mode !== 'file' && entry.mode !== 'executable') {
+      throw new Error('Source-only bundle permits only regular file or executable modes');
+    }
+    if (typeof entry.path !== 'string') {
+      throw new Error('Invalid source-only bundle file path');
+    }
+    validateSourceOnlyBundlePath(entry.path);
+    if (seen.has(entry.path)) {
+      throw new Error('Duplicate path in source-only bundle');
+    }
+    if (typeof entry.bytes !== 'string' || !CANONICAL_BASE64.test(entry.bytes)) {
+      throw new Error('Invalid base64 payload in source-only bundle');
+    }
+    const decoded = Buffer.from(entry.bytes, 'base64');
+    if (decoded.toString('base64') !== entry.bytes) {
+      throw new Error('Non-canonical base64 payload in source-only bundle');
+    }
+    if (decoded.length > MAX_SOURCE_BYTES) {
+      throw new Error('Source-only bundle file exceeds per-file size limit');
+    }
+    totalRawBytes += decoded.length;
+    if (totalRawBytes > SOURCE_BUNDLE_MAX_RAW_BYTES) {
+      throw new Error('Source-only bundle exceeds maximum raw byte limit');
+    }
+    assertAllowedSourceOnlyContent(decoded, entry.path);
+    seen.add(entry.path);
+    normalizedFiles.push({ path: entry.path, bytes: entry.bytes, mode: entry.mode });
+  }
+  const normalizedDeletions: string[] = [];
+  for (const delPath of deletions) {
+    if (typeof delPath !== 'string') {
+      throw new Error('Invalid source-only bundle deletion path');
+    }
+    validateSourceOnlyBundlePath(delPath);
+    if (seen.has(delPath)) {
+      throw new Error('Duplicate or conflicting deletion path in source-only bundle');
+    }
+    seen.add(delPath);
+    normalizedDeletions.push(delPath);
+  }
+  normalizedFiles.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  normalizedDeletions.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return {
+    totalRawBytes,
+    sortedFiles: normalizedFiles,
+    sortedDeletions: normalizedDeletions,
+  };
+}
+
+export function computeSourceTreeManifestDigest(
+  files: readonly VerificationSourceBundleEntry[],
+  deletions: readonly string[],
+): string {
+  const { sortedFiles, sortedDeletions } = validateSourceOnlyBundleEntries(files, deletions);
+  return sha256(
+    canonicalCrewPayload({
+      files: sortedFiles.map((entry) => ({
+        path: entry.path,
+        mode: entry.mode,
+        digest: sha256(Buffer.from(entry.bytes, 'base64')),
+      })),
+      deletions: sortedDeletions,
+    }),
+  );
+}
+
+export function computeSourceBundleDigest(params: {
+  baseSha: string;
+  commitSha: string;
+  treeSha: string;
+  sourceDigest: string;
+  files: readonly VerificationSourceBundleEntry[];
+  deletions: readonly string[];
+}): string {
+  const { sortedFiles, sortedDeletions } = validateSourceOnlyBundleEntries(
+    params.files,
+    params.deletions,
+  );
+  return sha256(
+    canonicalCrewPayload({
+      baseSha: params.baseSha,
+      commitSha: params.commitSha,
+      treeSha: params.treeSha,
+      sourceDigest: params.sourceDigest,
+      files: sortedFiles,
+      deletions: sortedDeletions,
+    }),
+  );
+}
+
+export function computeCoordinatorSourceAttestationDigest(params: {
+  transferKey: string;
+  bundleDigest: string;
+  sourceTreeManifestDigest: string;
+  baseSha: string;
+  commitSha: string;
+  treeSha: string;
+  sourceDigest: string;
+}): string {
+  return sha256(
+    canonicalCrewPayload({
+      transferKey: params.transferKey,
+      bundleDigest: params.bundleDigest,
+      sourceTreeManifestDigest: params.sourceTreeManifestDigest,
+      baseSha: params.baseSha,
+      commitSha: params.commitSha,
+      treeSha: params.treeSha,
+      sourceDigest: params.sourceDigest,
+    }),
+  );
+}
+
+const LS_TREE_META = /^([0-7]{6}) (blob|tree|commit) ([0-9a-f]{40,64})$/;
+
+/**
+ * Construct a complete approved source-only immutable tree bundle strictly from
+ * raw Git blobs at `commitSha` (including unchanged regular base files and
+ * excluding deletions), while keeping `sourceDigest` identical to C1a's
+ * diff-tree delta manifest (`computeCommittedSourceDigest`).
+ */
+export async function buildSourceOnlyBundleFromGit(
+  repositoryPath: string,
+  repositoryId: string,
+  baseSha: string,
+  commitSha: string,
+): Promise<{
+  baseSha: string;
+  commitSha: string;
+  treeSha: string;
+  sourceDigest: string;
+  files: VerificationSourceBundleEntry[];
+  deletions: string[];
+}> {
+  if (typeof repositoryId !== 'string' || repositoryId.length === 0) {
+    throw new Error('Repository ID is required for source-only bundle');
+  }
+  if (!validSha(baseSha) || !validSha(commitSha)) {
+    throw new Error('Invalid commit coordinates for source-only bundle');
+  }
+  if (baseSha === commitSha || !(await gitIsAncestor(repositoryPath, baseSha, commitSha))) {
+    throw new Error('Candidate commit does not advance its pinned base');
+  }
+  const treeSha = await resolveGitTree(repositoryPath, commitSha);
+  const { stdout: diffStdout } = await runGitBuffer(repositoryPath, [
+    'diff-tree',
+    '-r',
+    '--no-commit-id',
+    '--no-renames',
+    '-z',
+    '--raw',
+    '--no-ext-diff',
+    baseSha,
+    commitSha,
+    '--',
+  ]);
+  const deletions: string[] = [];
+  const manifestEntries: CommittedSourceManifest['files'] = [];
+  let diffOffset = 0;
+  while (diffOffset < diffStdout.length) {
+    const metaEnd = diffStdout.indexOf(0, diffOffset);
+    if (metaEnd === -1) throw new Error('Malformed Git diff-tree record');
+    const meta = diffStdout.subarray(diffOffset, metaEnd).toString('utf8');
+    const pathEnd = diffStdout.indexOf(0, metaEnd + 1);
+    if (pathEnd === -1) throw new Error('Malformed Git diff-tree path');
+    const path = decodeStrictGitPath(diffStdout.subarray(metaEnd + 1, pathEnd), 'diff-tree path');
+    diffOffset = pathEnd + 1;
+
+    const match = DIFF_TREE_META.exec(meta);
+    if (!match) throw new Error('Unexpected Git diff-tree entry format');
+    const [, , newMode, , newOid, status] = match;
+    if (!newMode || !newOid || !status) throw new Error('Incomplete Git diff-tree entry');
+    validateSourceOnlyBundlePath(path);
+    if (status === 'D') {
+      deletions.push(path);
+      manifestEntries.push({ path, digest: sha256(''), mode: 'deleted' });
+      continue;
+    }
+    if (newMode !== '100644' && newMode !== '100755') {
+      throw new Error('Source-only bundle forbids symlinks, submodules, and special Git modes');
+    }
+    if (!validSha(newOid)) throw new Error('Invalid committed blob SHA');
+    const { stdout: blob } = await runGitBuffer(repositoryPath, ['cat-file', 'blob', newOid]);
+    if (blob.length > MAX_SOURCE_BYTES) {
+      throw new Error('Source-only bundle file exceeds per-file size limit');
+    }
+    const mode = newMode === '100755' ? 'executable' : 'file';
+    manifestEntries.push({ path, digest: sha256(blob), mode });
+  }
+
+  const { stdout: treeStdout } = await runGitBuffer(repositoryPath, [
+    'ls-tree',
+    '-r',
+    '-z',
+    '--full-tree',
+    commitSha,
+  ]);
+  const files: VerificationSourceBundleEntry[] = [];
+  let totalRawBytes = 0;
+  let treeOffset = 0;
+  while (treeOffset < treeStdout.length) {
+    const recordEnd = treeStdout.indexOf(0, treeOffset);
+    if (recordEnd === -1) throw new Error('Malformed Git ls-tree record');
+    const record = treeStdout.subarray(treeOffset, recordEnd);
+    treeOffset = recordEnd + 1;
+    const tabIdx = record.indexOf(0x09);
+    if (tabIdx === -1) throw new Error('Malformed Git ls-tree tab separator');
+    const meta = record.subarray(0, tabIdx).toString('utf8');
+    const path = decodeStrictGitPath(record.subarray(tabIdx + 1), 'ls-tree path');
+    const match = LS_TREE_META.exec(meta);
+    if (!match) throw new Error('Unexpected Git ls-tree entry format');
+    const [, gitMode, objectType, oid] = match;
+    if (objectType !== 'blob' || (gitMode !== '100644' && gitMode !== '100755')) {
+      throw new Error('Source-only bundle forbids symlinks, submodules, and special Git modes');
+    }
+    if (!oid || !validSha(oid)) throw new Error('Invalid committed tree blob SHA');
+    validateSourceOnlyBundlePath(path);
+    if (files.length + deletions.length >= MAX_SOURCE_FILES) {
+      throw new Error('Source-only bundle file count out of allowed range');
+    }
+    const { stdout: blob } = await runGitBuffer(repositoryPath, ['cat-file', 'blob', oid]);
+    if (blob.length > MAX_SOURCE_BYTES) {
+      throw new Error('Source-only bundle file exceeds per-file size limit');
+    }
+    totalRawBytes += blob.length;
+    if (totalRawBytes > SOURCE_BUNDLE_MAX_RAW_BYTES) {
+      throw new Error('Source-only bundle exceeds maximum raw byte limit');
+    }
+    assertAllowedSourceOnlyContent(blob, path);
+    files.push({
+      path,
+      bytes: blob.toString('base64'),
+      mode: gitMode === '100755' ? 'executable' : 'file',
+    });
+  }
+
+  const validated = validateSourceOnlyBundleEntries(files, deletions);
+  manifestEntries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  const sourceDigest = sha256(
+    canonicalCrewPayload({
+      repositoryId,
+      baseRevision: baseSha,
+      files: manifestEntries,
+    }),
+  );
+  return {
+    baseSha,
+    commitSha,
+    treeSha,
+    sourceDigest,
+    files: validated.sortedFiles,
+    deletions: validated.sortedDeletions,
+  };
+}
+
+/**
+ * Verify a received source-only bundle against pinned digests and extract its
+ * regular files into a private canonical `targetDir` using `lstat`,
+ * `O_NOFOLLOW`, canonical containment, mode checks, and size/count caps.
+ * Never writes `.git`, symlinks, or special files.
+ */
+export async function extractVerifiedSourceBundle(
+  targetDir: string,
+  bundle: VerificationSourceBundleMaterial,
+  expected?: ExpectedSourceBundleBinding,
+): Promise<{
+  bundleDigest: string;
+  sourceTreeManifestDigest: string;
+  coordinatorSourceAttestationDigest: string;
+  extractedFiles: string[];
+}> {
+  if (!isAbsolute(targetDir)) {
+    throw new Error('Source bundle extraction target must be an absolute path');
+  }
+  if (expected !== undefined) {
+    assertSourceBundleBinding(bundle, expected);
+  }
+  const { sortedFiles } = validateSourceOnlyBundleEntries(bundle.files, bundle.deletions);
+  const actualManifestDigest = computeSourceTreeManifestDigest(bundle.files, bundle.deletions);
+  if (actualManifestDigest !== bundle.sourceTreeManifestDigest) {
+    throw new Error('Source bundle tree manifest digest mismatch');
+  }
+  const actualBundleDigest = computeSourceBundleDigest({
+    baseSha: bundle.baseSha,
+    commitSha: bundle.commitSha,
+    treeSha: bundle.treeSha,
+    sourceDigest: bundle.sourceDigest,
+    files: bundle.files,
+    deletions: bundle.deletions,
+  });
+  if (actualBundleDigest !== bundle.bundleDigest) {
+    throw new Error('Source bundle digest mismatch');
+  }
+  const actualAttestationDigest = computeCoordinatorSourceAttestationDigest({
+    transferKey: bundle.transferKey,
+    bundleDigest: actualBundleDigest,
+    sourceTreeManifestDigest: actualManifestDigest,
+    baseSha: bundle.baseSha,
+    commitSha: bundle.commitSha,
+    treeSha: bundle.treeSha,
+    sourceDigest: bundle.sourceDigest,
+  });
+  if (actualAttestationDigest !== bundle.coordinatorSourceAttestationDigest) {
+    throw new Error('Source bundle coordinator attestation digest mismatch');
+  }
+
+  await ensurePrivateDirectory(targetDir, targetDir);
+  const canonicalRoot = await realpath(targetDir);
+  if (canonicalRoot !== targetDir) {
+    throw new Error('Source bundle extraction root must be canonical');
+  }
+  const extractedFiles: string[] = [];
+  const O_NOFOLLOW = constants.O_NOFOLLOW ?? 0;
+  try {
+    for (const entry of sortedFiles) {
+      validateSourceOnlyBundlePath(entry.path);
+      const dest = resolve(canonicalRoot, entry.path);
+      if (!dest.startsWith(canonicalRoot + '/')) {
+        throw new Error('Source bundle path escaped canonical extraction root');
+      }
+      const parentDir = dirname(dest);
+      await ensurePrivateDirectory(parentDir, canonicalRoot);
+      const content = Buffer.from(entry.bytes, 'base64');
+      const mode = entry.mode === 'executable' ? 0o700 : 0o600;
+      const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | O_NOFOLLOW;
+      const handle = await open(dest, flags, mode);
+      try {
+        const st = await handle.stat();
+        if (!st.isFile()) {
+          throw new Error('Source bundle extracted entry must be a regular file');
+        }
+        await handle.writeFile(content);
+      } finally {
+        await handle.close();
+      }
+      const postStat = await lstat(dest);
+      if (postStat.isSymbolicLink() || !postStat.isFile()) {
+        throw new Error('Source bundle extracted entry failed regular-file verification');
+      }
+      // Lock extracted file read-only inside input view.
+      await chmod(dest, entry.mode === 'executable' ? 0o555 : 0o444);
+      extractedFiles.push(entry.path);
+    }
+  } catch (error) {
+    await rm(canonicalRoot, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
+  }
+  return {
+    bundleDigest: actualBundleDigest,
+    sourceTreeManifestDigest: actualManifestDigest,
+    coordinatorSourceAttestationDigest: actualAttestationDigest,
+    extractedFiles,
+  };
 }

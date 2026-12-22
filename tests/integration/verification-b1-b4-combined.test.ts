@@ -744,14 +744,14 @@ describe.each(['memory', 'sqlite'] as const)(
           ).status,
         ).toBe(200);
 
-        // HTTP/MCP parity: 21 tools preserved, rejection parity, AND successful response parity.
+        // HTTP/MCP parity: 25 tools (21 ordinary + 4 verification_* tools: inbox, claim, renew, report), rejection parity, AND successful response parity.
         const mcpA = await h.mcp({
           tenantId: 'default',
           actorId: null,
           sharedBearer: tokens.contributor,
         });
         const listed = await mcpA.listTools();
-        expect(sharedCatalog).toHaveLength(21);
+        expect(sharedCatalog).toHaveLength(25);
         expect(listed.tools.map((t) => t.name).sort()).toEqual(
           sharedCatalog.map((t) => t.name).sort(),
         );
@@ -1208,7 +1208,7 @@ describe.each(['memory', 'sqlite'] as const)(
         )!;
         expect(prereqTask.workChecks).toEqual([pathCheckId]);
 
-        // Legacy & runner-b (unready/denied) CANNOT see t-gated or t-prereq, CAN see t-plain.
+        // Legacy (unnegotiated) CANNOT see t-gated, t-prereq, or even t-plain when dev path rules apply before actual diff.
         const legacyInbox = await coordinator.request(
           'inbox',
           {
@@ -1227,24 +1227,9 @@ describe.each(['memory', 'sqlite'] as const)(
         );
         expect(legacyDeliveries.some((d) => d.taskId === gatedTaskId)).toBe(false);
         expect(legacyDeliveries.some((d) => d.taskId === String(prereqTask.taskId))).toBe(false);
-        const legacyPlainInv = legacyDeliveries.find((d) => d.taskId === plainTaskId)!;
-        expect(legacyPlainInv).toBeDefined();
-        const legacyPlainClaim = await coordinator.request(
-          'claim',
-          {
-            ...envelope('legacy-claim-plain'),
-            runId,
-            ...legacySession,
-            kind: 'work',
-            taskId: plainTaskId,
-            expectedAttempt: legacyPlainInv.attempt,
-            invitationMessageId: legacyPlainInv.messageId,
-            processInstanceId: 'proc-legacy-plain',
-          },
-          tokens.other,
-        );
-        expect(legacyPlainClaim.status).toBe(200);
+        expect(legacyDeliveries.some((d) => d.taskId === plainTaskId)).toBe(false);
 
+        // runner-b (negotiated, unready) CANNOT see t-gated or t-prereq, CAN see and claim t-plain.
         const runnerBInbox = await coordinator.request(
           'inbox',
           {
@@ -1264,6 +1249,43 @@ describe.each(['memory', 'sqlite'] as const)(
         );
         expect(bDeliveries.some((d) => d.taskId === gatedTaskId)).toBe(false);
         expect(bDeliveries.some((d) => d.taskId === String(prereqTask.taskId))).toBe(false);
+        const bPlainInv = bDeliveries.find((d) => d.taskId === plainTaskId)!;
+        expect(bPlainInv).toBeDefined();
+
+        // Direct claim by unnegotiated legacy session using runner-b's t-plain invitation fails closed (403, zero attempt burn).
+        const legacyPlainDenied = await coordinator.request(
+          'claim',
+          {
+            ...envelope('legacy-claim-plain-denied'),
+            runId,
+            ...legacySession,
+            kind: 'work',
+            taskId: plainTaskId,
+            expectedAttempt: bPlainInv.attempt,
+            invitationMessageId: bPlainInv.messageId,
+            processInstanceId: 'proc-legacy-plain-denied',
+          },
+          tokens.other,
+        );
+        expect(legacyPlainDenied.status).toBe(403);
+        expect(coordinator.store.getTask(tenant, plainTaskId)!.attempt).toBe(0);
+
+        const bPlainClaim = await coordinator.request(
+          'claim',
+          {
+            ...envelope('b-claim-plain'),
+            runId,
+            sessionId: sessionBId,
+            generation: sessionBGen,
+            kind: 'work',
+            taskId: plainTaskId,
+            expectedAttempt: bPlainInv.attempt,
+            invitationMessageId: bPlainInv.messageId,
+            processInstanceId: 'proc-b-plain',
+          },
+          tokens.other,
+        );
+        expect(bPlainClaim.status).toBe(200);
 
         // runner-a (healthy ready offer for workCheckId) sees t-gated (without needing pathCheckId!).
         const runnerAInbox = await coordinator.request(
@@ -1402,7 +1424,7 @@ describe.each(['memory', 'sqlite'] as const)(
         ).toBe(true);
 
         await recoveryStepPromise;
-        await runnerA.settle();
+        // Do not call runnerA.settle() here: noopProvider keeps running (setInterval 60s) until finally stop() cancels then settles.
 
         expect(
           coordinator.store.getSharedSession(tenant, sessionAId)?.readiness?.map((o) => o.checkId),
@@ -2249,7 +2271,7 @@ describe.each(['memory', 'sqlite'] as const)(
           ).toBe(true);
 
           await qaPublishStep;
-          await runnerA.settle();
+          // Do not call runnerA.settle() here: noopProvider keeps running (setInterval 60s) until finally stop() cancels then settles.
           if (
             !coordinator.store
               .getSharedRun(tenant, runId)!
@@ -2258,7 +2280,6 @@ describe.each(['memory', 'sqlite'] as const)(
               )
           ) {
             await runnerA.step();
-            await runnerA.settle();
           }
 
           // Peer runner-b remains ineligible.

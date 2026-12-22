@@ -630,3 +630,80 @@ describe.each(['memory', 'sqlite'] as const)(
     });
   },
 );
+
+describe.each(['memory', 'sqlite'] as const)('%s outcome replay fencing', (kind) => {
+  it('preserves valid lost-response replay on a current completed assignment while rejecting conflicts, revoked authority, stale identity, and fenced/superseded attempts', async () => {
+    h = await coordinationHarness(kind);
+    const work = (await h.claim('a', (await h.inbox('a', 'worker'))[0]!))
+      .body as unknown as Assignment;
+    const input = await h.outcomeInput(work, 'replay-fence-outcome');
+    const first = await h.request('outcome', input, tokens.contributor);
+    expect(first.status).toBe(200);
+    expect(first.body.state).toBe('awaiting_review');
+
+    // Identical lost-response replay on still-current completed assignment succeeds with zero duplicates.
+    const replay = await h.request('outcome', input, tokens.contributor);
+    expect(replay).toEqual(first);
+    expect(h.store.getSharedRun(tenant, h.runId)!.coordination!.outcomes).toHaveLength(1);
+    const reviewInvitesBefore = (await h.inbox('b', 'reviewer')).filter(
+      (i) => i.kind === 'review_available' && i.taskId === h!.ids.a,
+    );
+    expect(reviewInvitesBefore).toHaveLength(1);
+
+    // Reused requestId with changed payload on still-current completed assignment fails with CONFLICT.
+    expect(
+      (await h.request('outcome', { ...input, note: 'changed payload' }, tokens.contributor)).body
+        .code,
+    ).toBe('CONFLICT');
+
+    // Wrong token / processInstanceId on still-current completed assignment fails with STALE_ASSIGNMENT before replay.
+    expect(
+      (await h.request('outcome', { ...input, token: 'x'.repeat(43) }, tokens.contributor)).body
+        .code,
+    ).toBe('STALE_ASSIGNMENT');
+    expect(
+      (
+        await h.request(
+          'outcome',
+          { ...input, processInstanceId: 'other-process' },
+          tokens.contributor,
+        )
+      ).body.code,
+    ).toBe('STALE_ASSIGNMENT');
+
+    // Revoked grant and credential fail before cached completed-outcome replay.
+    const grant = h.store.getSharedGrant(tenant, 'scope', 'pool-a')!;
+    h.store.putSharedGrant({ ...grant, enabled: false });
+    expect((await h.request('outcome', input, tokens.contributor)).status).toBe(403);
+    h.store.putSharedGrant(grant);
+    h.shared.credentials[1]!.revokedAt = h.clock.now().toISOString();
+    expect((await h.request('outcome', input, tokens.contributor)).status).toBe(401);
+    h.shared.credentials[1]!.revokedAt = null;
+
+    // NEEDS_WORK fences attempt 0: replaying the completed outcome (exact or changed payload) must return STALE_ASSIGNMENT.
+    const review = (await h.claim('b', reviewInvitesBefore[0]!, 'replay-fence-review'))
+      .body as unknown as Assignment;
+    const needsWork = await h.reviewInput(review, 'NEEDS_WORK', 'replay-fence-nw');
+    expect(await h.request('review', needsWork, tokens.other)).toMatchObject({
+      status: 200,
+      body: { attempt: 1 },
+    });
+    expect((await h.request('outcome', input, tokens.contributor)).body.code).toBe(
+      'STALE_ASSIGNMENT',
+    );
+    expect(
+      (await h.request('outcome', { ...input, note: 'changed payload' }, tokens.contributor)).body
+        .code,
+    ).toBe('STALE_ASSIGNMENT');
+
+    // Superseded attempt after attempt 1 is claimed still rejects attempt 0 replay with STALE_ASSIGNMENT and zero duplicates.
+    const nextInvite = (await h.inbox('a', 'worker')).find((i) => i.taskId === h!.ids.a)!;
+    const nextWork = (await h.claim('a', nextInvite, 'replay-fence-next'))
+      .body as unknown as Assignment;
+    expect(nextWork.attempt).toBe(1);
+    expect((await h.request('outcome', input, tokens.contributor)).body.code).toBe(
+      'STALE_ASSIGNMENT',
+    );
+    expect(h.store.getSharedRun(tenant, h.runId)!.coordination!.outcomes).toHaveLength(1);
+  });
+});
