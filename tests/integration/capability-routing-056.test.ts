@@ -2275,8 +2275,13 @@ describe('B4 readiness-aware placement gating, waits, wake-up, and recovery', ()
           },
         ]);
         await f.reconcile('b4-wait-visible');
-        expect(f.dashboardComment()).toMatch(/synth\\?\.alpha-verify/);
-        expect(f.dashboardComment()).toMatch(/Waiting on verification-ready host/i);
+        const waitDashboard = f.dashboardComment();
+        expect(waitDashboard.split('\n')).toContain(
+          '- QA — Waiting on verification-ready host (1 missing required check)',
+        );
+        expect(waitDashboard).not.toContain(synthCheck);
+        expect(waitDashboard).not.toContain('synth\\.alpha-verify');
+        expect(waitDashboard).not.toMatch(/synth\\?\.alpha-verify/);
 
         // Healthy return via heartbeat automatically signals wakeup and resumes eligibility.
         const waitStartedAt = Date.now();
@@ -2390,8 +2395,13 @@ describe('B4 readiness-aware placement gating, waits, wake-up, and recovery', ()
           },
         ]);
         await f.reconcile('u-dashboard');
-        expect(f.dashboardComment()).toMatch(/synth\\?\.unconfigured-pin/);
-        expect(f.dashboardComment()).toMatch(/unconfigured/i);
+        const unconfiguredDashboard = f.dashboardComment();
+        expect(unconfiguredDashboard.split('\n')).toContain(
+          '- QA — Waiting on approved verification check configuration (1 unconfigured check)',
+        );
+        expect(unconfiguredDashboard).not.toContain(synthMissingCheck);
+        expect(unconfiguredDashboard).not.toContain('synth\\.unconfigured-pin');
+        expect(unconfiguredDashboard).not.toMatch(/synth\\?\.unconfigured-pin/);
         const qaInvId = (
           f.run().coordination as {
             invitations: Array<{ kind: string; messageId: string; attempt: number }>;
