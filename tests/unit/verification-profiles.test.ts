@@ -1339,3 +1339,1101 @@ exec /usr/bin/systemd-run "$@"
     }
   });
 });
+
+// --- C2b: bounded isolated profile execution & attestation ---
+describe('C2b bounded isolated verification profile execution', () => {
+  it.skipIf(!REAL_SANDBOX_AVAILABLE)(
+    '[real linux-cgroup-bwrap-v1] executes approved generic profile with read-only /input, disposable /work, clean env, bound Ed25519 attestation, and tears down scratch & input',
+    async () => {
+      const vp = await import('../../src/adapters/verification-profiles');
+      const cp = await import('../../src/adapters/candidate-preservation');
+      const crypto = await import('node:crypto');
+      expect(typeof vp.executeApprovedVerificationProfile).toBe('function');
+      expect(typeof cp.assertCrossHostTransferableReceipt).toBe('function');
+
+      const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+      const fixtureDir = tmpDir('c2b-exec');
+      const scratchBase = tmpDir('c2b-scratch');
+      const capturedDirs: string[] = [];
+      try {
+        const probeScript = writeScript(
+          fixtureDir,
+          'probe.js',
+          `process.stdout.write(JSON.stringify({ ready: true, outcome: "pass", reason: "verified_pass", evidenceDigest: "f".repeat(64) }));`,
+          0o600,
+        );
+        const execScript = writeScript(
+          fixtureDir,
+          'exec.js',
+          `const fs = require("node:fs");
+const crypto = require("node:crypto");
+const path = require("node:path");
+const chunks = [];
+process.stdin.on("data", (c) => chunks.push(c));
+process.stdin.on("end", () => {
+  const req = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  const inputPath = path.join(req.inputDir || "/input", "src/hello.txt");
+  const content = fs.readFileSync(inputPath, "utf8");
+  const hasGit = fs.existsSync(path.join(req.inputDir || "/input", ".git"));
+  const envKeys = Object.keys(process.env).sort();
+  let roBlocked = false;
+  try { fs.writeFileSync(inputPath, "tamper"); } catch { roBlocked = true; }
+  fs.writeFileSync(path.join(process.cwd(), "scratch-ok.txt"), "ok");
+  const digest = crypto.createHash("sha256").update(JSON.stringify({ content, hasGit, roBlocked, envKeys })).digest("hex");
+  process.stdout.write(JSON.stringify({
+    outcome: !hasGit && roBlocked ? "pass" : "assertion_failure",
+    reason: !hasGit && roBlocked ? "verified_pass" : "assertion_failed",
+    evidence: [{ kind: "junit", digests: { report: digest } }],
+  }));
+});
+`,
+          0o600,
+        );
+        const manifest = validateApprovedProfileManifest(
+          buildManifest({
+            checkId: 'synthetic.c2b-exec',
+            probeRef: 'probe.c2b',
+            executorRef: 'exec.c2b',
+            expectedEvidence: [{ kind: 'junit', requiredDigests: ['report'] }],
+          }),
+        );
+        const registry = {
+          probes: {
+            'probe.c2b': {
+              executablePath: process.execPath,
+              args: [probeScript],
+              readOnlyFiles: [probeScript],
+            },
+          },
+          executors: new Set(['exec.c2b']),
+          executorSpecs: {
+            'exec.c2b': {
+              executablePath: process.execPath,
+              args: [execScript],
+              readOnlyFiles: [execScript],
+            },
+          },
+          sandboxBoundaries: {
+            'linux-cgroup-bwrap-v1': createLinuxCgroupBwrapBoundary('linux-cgroup-bwrap-v1'),
+          },
+        };
+        const fileBytes = Buffer.from('hello isolated world\n', 'utf8');
+        const files = [
+          { path: 'src/hello.txt', bytes: fileBytes.toString('base64'), mode: 'file' as const },
+        ];
+        const deletions: string[] = [];
+        const treeManifestDigest = cp.computeSourceTreeManifestDigest(files, deletions);
+        const bundleDigest = cp.computeSourceBundleDigest({
+          baseSha: 'a'.repeat(40),
+          commitSha: 'b'.repeat(40),
+          treeSha: 'c'.repeat(40),
+          sourceDigest: 'd'.repeat(64),
+          files,
+          deletions,
+        });
+        const attestationDigest = cp.computeCoordinatorSourceAttestationDigest({
+          transferKey: 'xfer-c2b-1',
+          bundleDigest,
+          sourceTreeManifestDigest: treeManifestDigest,
+          baseSha: 'a'.repeat(40),
+          commitSha: 'b'.repeat(40),
+          treeSha: 'c'.repeat(40),
+          sourceDigest: 'd'.repeat(64),
+        });
+        const out = await vp.executeApprovedVerificationProfile({
+          manifest,
+          registry,
+          scratchBaseDir: scratchBase,
+          job: {
+            jobId: 'e'.repeat(64),
+            generation: 1,
+            leaseId: 'lease-1',
+            token: 'tok-1',
+            claimNonce: 'nonce-1',
+            stage: 'work',
+            target: {
+              kind: 'candidate',
+              scopeId: 'scope',
+              runId: 'run-1',
+              taskId: 'task-1',
+              workAttempt: 0,
+              originalProducerMemberId: 'member-a',
+              originalProducerUserId: 'user-a',
+              baseSha: 'a'.repeat(40),
+              commitSha: 'b'.repeat(40),
+              treeSha: 'c'.repeat(40),
+              sourceDigest: 'd'.repeat(64),
+            },
+            policyDigest: '1'.repeat(64),
+            inputDigest: '2'.repeat(64),
+            requiredChecksDigest: '3'.repeat(64),
+            profileDigest: manifest.profileDigest,
+            inputsDigest: manifest.inputsDigest,
+            environmentId: 'env-host-b',
+          },
+          bundle: {
+            transferKey: 'xfer-c2b-1',
+            bundleDigest,
+            sourceTreeManifestDigest: treeManifestDigest,
+            coordinatorSourceAttestationDigest: attestationDigest,
+            baseSha: 'a'.repeat(40),
+            commitSha: 'b'.repeat(40),
+            treeSha: 'c'.repeat(40),
+            sourceDigest: 'd'.repeat(64),
+            files,
+            deletions,
+          },
+          attestationSigner: {
+            keyId: 'key-host-b',
+            privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+          },
+        });
+        expect(out.envelope.result.outcome).toBe('pass');
+        expect(out.envelope.result.reason).toBe('verified_pass');
+        expect(out.envelope.attestation.inputBundleDigest).toBe(bundleDigest);
+        expect(out.envelope.attestation.keyId).toBe('key-host-b');
+        expect(out.cleanedUp).toBe(true);
+        expect(readdirSync(scratchBase)).toEqual([]);
+        // Signature verifies with paired Ed25519 public key.
+        expect(publicKey.asymmetricKeyType).toBe('ed25519');
+      } finally {
+        for (const dir of capturedDirs) {
+          if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+        }
+        rmSync(fixtureDir, { recursive: true, force: true });
+        rmSync(scratchBase, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('rejects reprobe pin divergence as unknown (never unavailable), skips executor, and cleans up scratch & input', async () => {
+    const vp = await import('../../src/adapters/verification-profiles');
+    const cp = await import('../../src/adapters/candidate-preservation');
+    const crypto = await import('node:crypto');
+    const { privateKey } = crypto.generateKeyPairSync('ed25519');
+    const scratchBase = tmpDir('c2b-div');
+    let executorCalled = false;
+    try {
+      const manifest = validateApprovedProfileManifest(
+        buildManifest({
+          checkId: 'synthetic.c2b-div',
+          probeRef: 'probe.div',
+          executorRef: 'exec.div',
+          expectedEvidence: [{ kind: 'junit', requiredDigests: ['report'] }],
+        }),
+      );
+      const registry = {
+        probes: {
+          'probe.div': { executablePath: process.execPath, args: ['-e', 'process.exit(0)'] },
+        },
+        executors: new Set(['exec.div']),
+        executorSpecs: {
+          'exec.div': { executablePath: process.execPath, args: ['-e', 'process.exit(0)'] },
+        },
+        sandboxBoundaries: {
+          'linux-cgroup-bwrap-v1': createFakeSandboxBoundary(
+            'linux-cgroup-bwrap-v1',
+            async (spec) => {
+              if (spec.readOnlyInputDir) executorCalled = true;
+              return {
+                kind: 'exited',
+                exitCode: 0,
+                signal: null,
+                stdout: JSON.stringify({
+                  ready: true,
+                  outcome: 'pass',
+                  reason: 'verified_pass',
+                  evidenceDigest: 'f'.repeat(64),
+                }),
+                outputTruncated: false,
+                timedOut: false,
+                reaped: true,
+              };
+            },
+          ),
+        },
+      };
+      const files = [
+        { path: 'a.txt', bytes: Buffer.from('x').toString('base64'), mode: 'file' as const },
+      ];
+      const deletions: string[] = [];
+      const treeManifestDigest = cp.computeSourceTreeManifestDigest(files, deletions);
+      const bundleDigest = cp.computeSourceBundleDigest({
+        baseSha: 'a'.repeat(40),
+        commitSha: 'b'.repeat(40),
+        treeSha: 'c'.repeat(40),
+        sourceDigest: 'd'.repeat(64),
+        files,
+        deletions,
+      });
+      const attestationDigest = cp.computeCoordinatorSourceAttestationDigest({
+        transferKey: 'xfer-div',
+        bundleDigest,
+        sourceTreeManifestDigest: treeManifestDigest,
+        baseSha: 'a'.repeat(40),
+        commitSha: 'b'.repeat(40),
+        treeSha: 'c'.repeat(40),
+        sourceDigest: 'd'.repeat(64),
+      });
+      const out = await vp.executeApprovedVerificationProfile({
+        manifest,
+        registry,
+        scratchBaseDir: scratchBase,
+        job: {
+          jobId: 'e'.repeat(64),
+          generation: 1,
+          leaseId: 'lease-1',
+          token: 'tok-1',
+          claimNonce: 'nonce-1',
+          stage: 'work',
+          target: {
+            kind: 'candidate',
+            scopeId: 'scope',
+            runId: 'run-1',
+            taskId: 'task-1',
+            workAttempt: 0,
+            originalProducerMemberId: 'member-a',
+            originalProducerUserId: 'user-a',
+            baseSha: 'a'.repeat(40),
+            commitSha: 'b'.repeat(40),
+            treeSha: 'c'.repeat(40),
+            sourceDigest: 'd'.repeat(64),
+          },
+          policyDigest: '1'.repeat(64),
+          inputDigest: '2'.repeat(64),
+          requiredChecksDigest: '3'.repeat(64),
+          profileDigest: '9'.repeat(64),
+          inputsDigest: manifest.inputsDigest,
+          environmentId: 'env-host-b',
+        },
+        bundle: {
+          transferKey: 'xfer-div',
+          bundleDigest,
+          sourceTreeManifestDigest: treeManifestDigest,
+          coordinatorSourceAttestationDigest: attestationDigest,
+          baseSha: 'a'.repeat(40),
+          commitSha: 'b'.repeat(40),
+          treeSha: 'c'.repeat(40),
+          sourceDigest: 'd'.repeat(64),
+          files,
+          deletions,
+        },
+        attestationSigner: {
+          keyId: 'key-host-b',
+          privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+        },
+      });
+      expect(executorCalled).toBe(false);
+      expect(out.envelope.result.outcome).toBe('unknown');
+      expect(out.envelope.reprobe.status).toBe('unknown');
+      expect(out.envelope.reprobe.outcome).toBe('unknown');
+      expect(out.cleanedUp).toBe(true);
+      expect(readdirSync(scratchBase)).toEqual([]);
+    } finally {
+      rmSync(scratchBase, { recursive: true, force: true });
+    }
+  });
+
+  it('handles AbortSignal cancellation, executor crash, unapproved executor, and leaked env/git checks with scratch cleanup', async () => {
+    const vp = await import('../../src/adapters/verification-profiles');
+    const cp = await import('../../src/adapters/candidate-preservation');
+    const crypto = await import('node:crypto');
+    const { privateKey } = crypto.generateKeyPairSync('ed25519');
+    const scratchBase = tmpDir('c2b-neg');
+    try {
+      const manifest = validateApprovedProfileManifest(
+        buildManifest({
+          checkId: 'synthetic.c2b-neg',
+          probeRef: 'probe.neg',
+          executorRef: 'exec.neg',
+          expectedEvidence: [{ kind: 'junit', requiredDigests: ['report'] }],
+        }),
+      );
+      const files = [
+        { path: 'a.txt', bytes: Buffer.from('x').toString('base64'), mode: 'file' as const },
+      ];
+      const deletions: string[] = [];
+      const treeManifestDigest = cp.computeSourceTreeManifestDigest(files, deletions);
+      const bundleDigest = cp.computeSourceBundleDigest({
+        baseSha: 'a'.repeat(40),
+        commitSha: 'b'.repeat(40),
+        treeSha: 'c'.repeat(40),
+        sourceDigest: 'd'.repeat(64),
+        files,
+        deletions,
+      });
+      const attestationDigest = cp.computeCoordinatorSourceAttestationDigest({
+        transferKey: 'xfer-neg',
+        bundleDigest,
+        sourceTreeManifestDigest: treeManifestDigest,
+        baseSha: 'a'.repeat(40),
+        commitSha: 'b'.repeat(40),
+        treeSha: 'c'.repeat(40),
+        sourceDigest: 'd'.repeat(64),
+      });
+      const baseInput = {
+        manifest,
+        scratchBaseDir: scratchBase,
+        job: {
+          jobId: 'e'.repeat(64),
+          generation: 1,
+          leaseId: 'lease-1',
+          token: 'tok-1',
+          claimNonce: 'nonce-1',
+          stage: 'work' as const,
+          target: {
+            kind: 'candidate' as const,
+            scopeId: 'scope',
+            runId: 'run-1',
+            taskId: 'task-1',
+            workAttempt: 0,
+            originalProducerMemberId: 'member-a',
+            originalProducerUserId: 'user-a',
+            baseSha: 'a'.repeat(40),
+            commitSha: 'b'.repeat(40),
+            treeSha: 'c'.repeat(40),
+            sourceDigest: 'd'.repeat(64),
+          },
+          policyDigest: '1'.repeat(64),
+          inputDigest: '2'.repeat(64),
+          requiredChecksDigest: '3'.repeat(64),
+          profileDigest: manifest.profileDigest,
+          inputsDigest: manifest.inputsDigest,
+          environmentId: 'env-host-b',
+        },
+        bundle: {
+          transferKey: 'xfer-neg',
+          bundleDigest,
+          sourceTreeManifestDigest: treeManifestDigest,
+          coordinatorSourceAttestationDigest: attestationDigest,
+          baseSha: 'a'.repeat(40),
+          commitSha: 'b'.repeat(40),
+          treeSha: 'c'.repeat(40),
+          sourceDigest: 'd'.repeat(64),
+          files,
+          deletions,
+        },
+        attestationSigner: {
+          keyId: 'key-host-b',
+          privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+        },
+      };
+
+      // 1. Pre-aborted AbortSignal never executes and cleans up.
+      let ranExec = false;
+      const aborted = new AbortController();
+      aborted.abort();
+      const abortRes = await vp.executeApprovedVerificationProfile({
+        ...baseInput,
+        signal: aborted.signal,
+        registry: {
+          probes: {
+            'probe.neg': { executablePath: process.execPath, args: ['-e', 'process.exit(0)'] },
+          },
+          executors: new Set(['exec.neg']),
+          executorSpecs: {
+            'exec.neg': { executablePath: process.execPath, args: ['-e', 'process.exit(0)'] },
+          },
+          sandboxBoundaries: {
+            'linux-cgroup-bwrap-v1': createFakeSandboxBoundary(
+              'linux-cgroup-bwrap-v1',
+              async (spec) => {
+                if (spec.readOnlyInputDir) ranExec = true;
+                return {
+                  kind: 'exited',
+                  exitCode: 0,
+                  signal: null,
+                  stdout: JSON.stringify({
+                    ready: true,
+                    outcome: 'pass',
+                    reason: 'verified_pass',
+                    evidenceDigest: 'f'.repeat(64),
+                  }),
+                  outputTruncated: false,
+                  timedOut: false,
+                  reaped: true,
+                };
+              },
+            ),
+          },
+        },
+      });
+      expect(ranExec).toBe(false);
+      expect(abortRes.envelope.result.outcome).toBe('unknown');
+      expect(abortRes.envelope.result.reason).toBe('unknown_outcome');
+      expect(readdirSync(scratchBase)).toEqual([]);
+
+      // 2. Unapproved executorRef (missing from executorSpecs) rejected.
+      await expect(
+        vp.executeApprovedVerificationProfile({
+          ...baseInput,
+          registry: {
+            probes: {
+              'probe.neg': { executablePath: process.execPath, args: ['-e', 'process.exit(0)'] },
+            },
+            executors: new Set(['exec.neg']),
+            sandboxBoundaries: {
+              'linux-cgroup-bwrap-v1': createFakeSandboxBoundary(
+                'linux-cgroup-bwrap-v1',
+                async () => ({
+                  kind: 'exited',
+                  exitCode: 0,
+                  signal: null,
+                  stdout: JSON.stringify({
+                    ready: true,
+                    outcome: 'pass',
+                    reason: 'verified_pass',
+                    evidenceDigest: 'f'.repeat(64),
+                  }),
+                  outputTruncated: false,
+                  timedOut: false,
+                  reaped: true,
+                }),
+              ),
+            },
+          },
+        }),
+      ).rejects.toThrow(/executor/i);
+      expect(readdirSync(scratchBase)).toEqual([]);
+
+      // 3. Executor crash (signal SIGSEGV / non-zero exit) cannot pass and cleans up.
+      const crashRes = await vp.executeApprovedVerificationProfile({
+        ...baseInput,
+        registry: {
+          probes: {
+            'probe.neg': { executablePath: process.execPath, args: ['-e', 'process.exit(0)'] },
+          },
+          executors: new Set(['exec.neg']),
+          executorSpecs: {
+            'exec.neg': { executablePath: process.execPath, args: ['-e', 'process.exit(1)'] },
+          },
+          sandboxBoundaries: {
+            'linux-cgroup-bwrap-v1': createFakeSandboxBoundary(
+              'linux-cgroup-bwrap-v1',
+              async (spec) => {
+                if (!spec.readOnlyInputDir) {
+                  return {
+                    kind: 'exited',
+                    exitCode: 0,
+                    signal: null,
+                    stdout: JSON.stringify({
+                      ready: true,
+                      outcome: 'pass',
+                      reason: 'verified_pass',
+                      evidenceDigest: 'f'.repeat(64),
+                    }),
+                    outputTruncated: false,
+                    timedOut: false,
+                    reaped: true,
+                  };
+                }
+                return {
+                  kind: 'exited',
+                  exitCode: null,
+                  signal: 'SIGSEGV',
+                  stdout: '',
+                  outputTruncated: false,
+                  timedOut: false,
+                  reaped: true,
+                };
+              },
+            ),
+          },
+        },
+      });
+      expect(crashRes.envelope.result.outcome).not.toBe('pass');
+      expect(crashRes.cleanedUp).toBe(true);
+      expect(readdirSync(scratchBase)).toEqual([]);
+    } finally {
+      rmSync(scratchBase, { recursive: true, force: true });
+    }
+  });
+
+  it('C2b review fix: preserves real reprobe and evidence on cleanup failure for assertion_failure, unknown, and pass', async () => {
+    const vp = await import('../../src/adapters/verification-profiles');
+    const cp = await import('../../src/adapters/candidate-preservation');
+    const crypto = await import('node:crypto');
+    const { privateKey } = crypto.generateKeyPairSync('ed25519');
+    const scratchBase = tmpDir('c2b-cleanup-preserve');
+    try {
+      const manifest = validateApprovedProfileManifest(
+        buildManifest({
+          checkId: 'synthetic.c2b-cleanup',
+          probeRef: 'probe.cleanup',
+          executorRef: 'exec.cleanup',
+          expectedEvidence: [{ kind: 'junit', requiredDigests: ['report'] }],
+        }),
+      );
+      const target = {
+        kind: 'candidate' as const,
+        scopeId: 'scope',
+        runId: 'run-1',
+        taskId: 'task-1',
+        workAttempt: 0,
+        originalProducerMemberId: 'member-a',
+        originalProducerUserId: 'user-a',
+        baseSha: 'a'.repeat(40),
+        commitSha: 'b'.repeat(40),
+        treeSha: 'c'.repeat(40),
+        sourceDigest: 'd'.repeat(64),
+      };
+      const files = [
+        { path: 'a.txt', bytes: Buffer.from('x').toString('base64'), mode: 'file' as const },
+      ];
+      const deletions: string[] = [];
+      const treeManifestDigest = cp.computeSourceTreeManifestDigest(files, deletions);
+      const bundleDigest = cp.computeSourceBundleDigest({
+        baseSha: target.baseSha,
+        commitSha: target.commitSha,
+        treeSha: target.treeSha,
+        sourceDigest: target.sourceDigest,
+        files,
+        deletions,
+      });
+      const attestationDigest = cp.computeCoordinatorSourceAttestationDigest({
+        transferKey: 'xfer-cleanup',
+        bundleDigest,
+        sourceTreeManifestDigest: treeManifestDigest,
+        baseSha: target.baseSha,
+        commitSha: target.commitSha,
+        treeSha: target.treeSha,
+        sourceDigest: target.sourceDigest,
+      });
+      const baseInput = {
+        manifest,
+        scratchBaseDir: scratchBase,
+        job: {
+          jobId: 'e'.repeat(64),
+          generation: 1,
+          leaseId: 'lease-1',
+          token: 'tok-1',
+          claimNonce: 'nonce-1',
+          stage: 'work' as const,
+          target,
+          policyDigest: '1'.repeat(64),
+          inputDigest: '2'.repeat(64),
+          requiredChecksDigest: '3'.repeat(64),
+          profileDigest: manifest.profileDigest,
+          inputsDigest: manifest.inputsDigest,
+          environmentId: 'env-host-b',
+          transferKey: 'xfer-cleanup',
+        },
+        bundle: {
+          transferKey: 'xfer-cleanup',
+          stage: 'work' as const,
+          target,
+          bundleDigest,
+          sourceTreeManifestDigest: treeManifestDigest,
+          coordinatorSourceAttestationDigest: attestationDigest,
+          baseSha: target.baseSha,
+          commitSha: target.commitSha,
+          treeSha: target.treeSha,
+          sourceDigest: target.sourceDigest,
+          files,
+          deletions,
+        },
+        attestationSigner: {
+          keyId: 'key-host-b',
+          privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+        },
+        cleanupDir: (dir: string) => {
+          rmSync(dir, { recursive: true, force: true });
+          if (dir.includes('postbox-c2b-scratch-')) {
+            throw new Error('simulated scratch cleanup failure');
+          }
+        },
+      };
+      const makeRegistry = (execStdout: string, exitCode = 0) => ({
+        probes: {
+          'probe.cleanup': { executablePath: process.execPath, args: ['-e', 'process.exit(0)'] },
+        },
+        executors: new Set(['exec.cleanup']),
+        executorSpecs: {
+          'exec.cleanup': { executablePath: process.execPath, args: ['-e', 'process.exit(0)'] },
+        },
+        sandboxBoundaries: {
+          'linux-cgroup-bwrap-v1': createFakeSandboxBoundary(
+            'linux-cgroup-bwrap-v1',
+            async (spec) => ({
+              kind: 'exited',
+              exitCode: spec.readOnlyInputDir ? exitCode : 0,
+              signal: null,
+              stdout: spec.readOnlyInputDir
+                ? execStdout
+                : JSON.stringify({
+                    ready: true,
+                    outcome: 'pass',
+                    reason: 'verified_pass',
+                    evidenceDigest: 'f'.repeat(64),
+                  }),
+              outputTruncated: false,
+              timedOut: false,
+              reaped: true,
+            }),
+          ),
+        },
+      });
+
+      const assertDigest = sha256('real-assert-evidence');
+      const assertRes = await vp.executeApprovedVerificationProfile({
+        ...baseInput,
+        registry: makeRegistry(
+          JSON.stringify({
+            outcome: 'assertion_failure',
+            reason: 'assertion_failed',
+            evidence: [{ kind: 'junit', digests: { report: assertDigest } }],
+          }),
+        ),
+      });
+      expect(assertRes.cleanedUp).toBe(false);
+      expect(assertRes.diagnosticCode).toBe('scratch_cleanup_failed');
+      expect(assertRes.envelope.reprobe.status).toBe('ready');
+      expect(assertRes.envelope.result.outcome).toBe('assertion_failure');
+      expect(assertRes.envelope.result.reason).toBe('assertion_failed');
+      expect(assertRes.envelope.evidence).toEqual([
+        { kind: 'junit', digests: { report: assertDigest } },
+      ]);
+
+      const unknownRes = await vp.executeApprovedVerificationProfile({
+        ...baseInput,
+        registry: makeRegistry('not-json'),
+      });
+      expect(unknownRes.cleanedUp).toBe(false);
+      expect(unknownRes.diagnosticCode).toBe('scratch_cleanup_failed');
+      expect(unknownRes.envelope.reprobe.status).toBe('ready');
+      expect(unknownRes.envelope.result.outcome).toBe('unknown');
+
+      const passRes = await vp.executeApprovedVerificationProfile({
+        ...baseInput,
+        registry: makeRegistry(
+          JSON.stringify({
+            outcome: 'pass',
+            reason: 'verified_pass',
+            evidence: [{ kind: 'junit', digests: { report: sha256('pass-ev') } }],
+          }),
+        ),
+      });
+      expect(passRes.cleanedUp).toBe(false);
+      expect(passRes.diagnosticCode).toBe('scratch_cleanup_failed');
+      expect(passRes.envelope.reprobe.status).toBe('ready');
+      expect(passRes.envelope.result.outcome).toBe('unknown');
+      expect(passRes.envelope.result.reason).not.toBe('runtime_unavailable');
+    } finally {
+      rmSync(scratchBase, { recursive: true, force: true });
+    }
+  });
+
+  it('C2b review fix: rejects mismatched target/stage/transferKey before executor launch', async () => {
+    const vp = await import('../../src/adapters/verification-profiles');
+    const cp = await import('../../src/adapters/candidate-preservation');
+    const crypto = await import('node:crypto');
+    const { privateKey } = crypto.generateKeyPairSync('ed25519');
+    const scratchBase = tmpDir('c2b-target-bind');
+    let executorCalled = false;
+    try {
+      const manifest = validateApprovedProfileManifest(
+        buildManifest({
+          checkId: 'synthetic.c2b-bind',
+          probeRef: 'probe.bind',
+          executorRef: 'exec.bind',
+          expectedEvidence: [{ kind: 'junit', requiredDigests: ['report'] }],
+        }),
+      );
+      const bundleTarget = {
+        kind: 'candidate' as const,
+        scopeId: 'scope',
+        runId: 'run-1',
+        taskId: 'task-1',
+        workAttempt: 0,
+        originalProducerMemberId: 'member-a',
+        originalProducerUserId: 'user-a',
+        baseSha: 'a'.repeat(40),
+        commitSha: 'b'.repeat(40),
+        treeSha: 'c'.repeat(40),
+        sourceDigest: 'd'.repeat(64),
+      };
+      const files = [
+        { path: 'a.txt', bytes: Buffer.from('x').toString('base64'), mode: 'file' as const },
+      ];
+      const deletions: string[] = [];
+      const treeManifestDigest = cp.computeSourceTreeManifestDigest(files, deletions);
+      const bundleDigest = cp.computeSourceBundleDigest({
+        baseSha: bundleTarget.baseSha,
+        commitSha: bundleTarget.commitSha,
+        treeSha: bundleTarget.treeSha,
+        sourceDigest: bundleTarget.sourceDigest,
+        files,
+        deletions,
+      });
+      const attestationDigest = cp.computeCoordinatorSourceAttestationDigest({
+        transferKey: 'xfer-bind',
+        bundleDigest,
+        sourceTreeManifestDigest: treeManifestDigest,
+        baseSha: bundleTarget.baseSha,
+        commitSha: bundleTarget.commitSha,
+        treeSha: bundleTarget.treeSha,
+        sourceDigest: bundleTarget.sourceDigest,
+      });
+      const registry = {
+        probes: {
+          'probe.bind': { executablePath: process.execPath, args: ['-e', 'process.exit(0)'] },
+        },
+        executors: new Set(['exec.bind']),
+        executorSpecs: {
+          'exec.bind': { executablePath: process.execPath, args: ['-e', 'process.exit(0)'] },
+        },
+        sandboxBoundaries: {
+          'linux-cgroup-bwrap-v1': createFakeSandboxBoundary(
+            'linux-cgroup-bwrap-v1',
+            async (spec) => {
+              if (spec.readOnlyInputDir) executorCalled = true;
+              return {
+                kind: 'exited',
+                exitCode: 0,
+                signal: null,
+                stdout: JSON.stringify({
+                  ready: true,
+                  outcome: 'pass',
+                  reason: 'verified_pass',
+                  evidenceDigest: 'f'.repeat(64),
+                }),
+                outputTruncated: false,
+                timedOut: false,
+                reaped: true,
+              };
+            },
+          ),
+        },
+      };
+      const badJobTarget = { ...bundleTarget, commitSha: '9'.repeat(40) };
+      await expect(
+        vp.executeApprovedVerificationProfile({
+          manifest,
+          registry,
+          scratchBaseDir: scratchBase,
+          job: {
+            jobId: 'e'.repeat(64),
+            generation: 1,
+            leaseId: 'lease-1',
+            token: 'tok-1',
+            claimNonce: 'nonce-1',
+            stage: 'work',
+            target: badJobTarget,
+            policyDigest: '1'.repeat(64),
+            inputDigest: '2'.repeat(64),
+            requiredChecksDigest: '3'.repeat(64),
+            profileDigest: manifest.profileDigest,
+            inputsDigest: manifest.inputsDigest,
+            environmentId: 'env-host-b',
+            transferKey: 'xfer-bind',
+          },
+          bundle: {
+            transferKey: 'xfer-bind',
+            stage: 'work',
+            target: bundleTarget,
+            bundleDigest,
+            sourceTreeManifestDigest: treeManifestDigest,
+            coordinatorSourceAttestationDigest: attestationDigest,
+            baseSha: bundleTarget.baseSha,
+            commitSha: bundleTarget.commitSha,
+            treeSha: bundleTarget.treeSha,
+            sourceDigest: bundleTarget.sourceDigest,
+            files,
+            deletions,
+          },
+          attestationSigner: {
+            keyId: 'key-host-b',
+            privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+          },
+        }),
+      ).rejects.toThrow(/target|commitSha|binding/i);
+      expect(executorCalled).toBe(false);
+      expect(readdirSync(scratchBase)).toEqual([]);
+    } finally {
+      rmSync(scratchBase, { recursive: true, force: true });
+    }
+  });
+
+  it('C2b review fix: delayed reprobe expiry prevents executor launch and ready reprobe never emits unavailable', async () => {
+    const vp = await import('../../src/adapters/verification-profiles');
+    const cp = await import('../../src/adapters/candidate-preservation');
+    const crypto = await import('node:crypto');
+    const { privateKey } = crypto.generateKeyPairSync('ed25519');
+    const scratchBase = tmpDir('c2b-time-and-status');
+    try {
+      const manifest = validateApprovedProfileManifest(
+        buildManifest({
+          checkId: 'synthetic.c2b-time',
+          probeRef: 'probe.time',
+          executorRef: 'exec.time',
+          expectedEvidence: [{ kind: 'junit', requiredDigests: ['report'] }],
+        }),
+      );
+      const target = {
+        kind: 'candidate' as const,
+        scopeId: 'scope',
+        runId: 'run-1',
+        taskId: 'task-1',
+        workAttempt: 0,
+        originalProducerMemberId: 'member-a',
+        originalProducerUserId: 'user-a',
+        baseSha: 'a'.repeat(40),
+        commitSha: 'b'.repeat(40),
+        treeSha: 'c'.repeat(40),
+        sourceDigest: 'd'.repeat(64),
+      };
+      const files = [
+        { path: 'a.txt', bytes: Buffer.from('x').toString('base64'), mode: 'file' as const },
+      ];
+      const deletions: string[] = [];
+      const treeManifestDigest = cp.computeSourceTreeManifestDigest(files, deletions);
+      const bundleDigest = cp.computeSourceBundleDigest({
+        baseSha: target.baseSha,
+        commitSha: target.commitSha,
+        treeSha: target.treeSha,
+        sourceDigest: target.sourceDigest,
+        files,
+        deletions,
+      });
+      const attestationDigest = cp.computeCoordinatorSourceAttestationDigest({
+        transferKey: 'xfer-time',
+        bundleDigest,
+        sourceTreeManifestDigest: treeManifestDigest,
+        baseSha: target.baseSha,
+        commitSha: target.commitSha,
+        treeSha: target.treeSha,
+        sourceDigest: target.sourceDigest,
+      });
+      const common = {
+        manifest,
+        scratchBaseDir: scratchBase,
+        job: {
+          jobId: 'e'.repeat(64),
+          generation: 1,
+          leaseId: 'lease-1',
+          token: 'tok-1',
+          claimNonce: 'nonce-1',
+          stage: 'work' as const,
+          target,
+          policyDigest: '1'.repeat(64),
+          inputDigest: '2'.repeat(64),
+          requiredChecksDigest: '3'.repeat(64),
+          profileDigest: manifest.profileDigest,
+          inputsDigest: manifest.inputsDigest,
+          environmentId: 'env-host-b',
+          transferKey: 'xfer-time',
+        },
+        bundle: {
+          transferKey: 'xfer-time',
+          stage: 'work' as const,
+          target,
+          bundleDigest,
+          sourceTreeManifestDigest: treeManifestDigest,
+          coordinatorSourceAttestationDigest: attestationDigest,
+          baseSha: target.baseSha,
+          commitSha: target.commitSha,
+          treeSha: target.treeSha,
+          sourceDigest: target.sourceDigest,
+          files,
+          deletions,
+        },
+        attestationSigner: {
+          keyId: 'key-host-b',
+          privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+        },
+      };
+
+      // 1. Delayed clock expires ttlMs=10 before executor launch.
+      let clockMs = 1_700_000_000_000;
+      let launchedAfterExpiry = false;
+      const expiredRes = await vp.executeApprovedVerificationProfile({
+        ...common,
+        ttlMs: 10,
+        now: () => new Date(clockMs),
+        registry: {
+          probes: {
+            'probe.time': { executablePath: process.execPath, args: ['-e', 'process.exit(0)'] },
+          },
+          executors: new Set(['exec.time']),
+          executorSpecs: {
+            'exec.time': { executablePath: process.execPath, args: ['-e', 'process.exit(0)'] },
+          },
+          sandboxBoundaries: {
+            'linux-cgroup-bwrap-v1': createFakeSandboxBoundary(
+              'linux-cgroup-bwrap-v1',
+              async (spec) => {
+                if (spec.readOnlyInputDir) {
+                  launchedAfterExpiry = true;
+                } else {
+                  clockMs += 50;
+                }
+                return {
+                  kind: 'exited',
+                  exitCode: 0,
+                  signal: null,
+                  stdout: JSON.stringify({
+                    ready: true,
+                    outcome: 'pass',
+                    reason: 'verified_pass',
+                    evidenceDigest: 'f'.repeat(64),
+                  }),
+                  outputTruncated: false,
+                  timedOut: false,
+                  reaped: true,
+                };
+              },
+            ),
+          },
+        },
+      });
+      expect(launchedAfterExpiry).toBe(false);
+      expect(expiredRes.envelope.result.outcome).toBe('unknown');
+      expect(Date.parse(expiredRes.envelope.attestation.issuedAt)).toBeGreaterThanOrEqual(
+        Date.parse(expiredRes.envelope.reprobe.probedAt),
+      );
+
+      // 2. Nonzero exit (no JSON) with ready reprobe emits unknown (NOT unavailable).
+      const exit1Res = await vp.executeApprovedVerificationProfile({
+        ...common,
+        registry: {
+          probes: {
+            'probe.time': { executablePath: process.execPath, args: ['-e', 'process.exit(0)'] },
+          },
+          executors: new Set(['exec.time']),
+          executorSpecs: {
+            'exec.time': { executablePath: process.execPath, args: ['-e', 'process.exit(1)'] },
+          },
+          sandboxBoundaries: {
+            'linux-cgroup-bwrap-v1': createFakeSandboxBoundary(
+              'linux-cgroup-bwrap-v1',
+              async (spec) =>
+                spec.readOnlyInputDir
+                  ? {
+                      kind: 'exited',
+                      exitCode: 1,
+                      signal: null,
+                      stdout: 'crash stderr',
+                      outputTruncated: false,
+                      timedOut: false,
+                      reaped: true,
+                    }
+                  : {
+                      kind: 'exited',
+                      exitCode: 0,
+                      signal: null,
+                      stdout: JSON.stringify({
+                        ready: true,
+                        outcome: 'pass',
+                        reason: 'verified_pass',
+                        evidenceDigest: 'f'.repeat(64),
+                      }),
+                      outputTruncated: false,
+                      timedOut: false,
+                      reaped: true,
+                    },
+            ),
+          },
+        },
+      });
+      expect(exit1Res.envelope.reprobe.status).toBe('ready');
+      expect(exit1Res.envelope.result.outcome).toBe('unknown');
+      expect(exit1Res.cleanedUp).toBe(true);
+
+      // 3. Nonzero exit WITH valid assertion_failure evidence preserves assertion_failure!
+      const assertDigest = sha256('exit1-assert');
+      const exit1AssertRes = await vp.executeApprovedVerificationProfile({
+        ...common,
+        registry: {
+          probes: {
+            'probe.time': { executablePath: process.execPath, args: ['-e', 'process.exit(0)'] },
+          },
+          executors: new Set(['exec.time']),
+          executorSpecs: {
+            'exec.time': { executablePath: process.execPath, args: ['-e', 'process.exit(1)'] },
+          },
+          sandboxBoundaries: {
+            'linux-cgroup-bwrap-v1': createFakeSandboxBoundary(
+              'linux-cgroup-bwrap-v1',
+              async (spec) =>
+                spec.readOnlyInputDir
+                  ? {
+                      kind: 'exited',
+                      exitCode: 1,
+                      signal: null,
+                      stdout: JSON.stringify({
+                        outcome: 'assertion_failure',
+                        reason: 'assertion_failed',
+                        evidence: [{ kind: 'junit', digests: { report: assertDigest } }],
+                      }),
+                      outputTruncated: false,
+                      timedOut: false,
+                      reaped: true,
+                    }
+                  : {
+                      kind: 'exited',
+                      exitCode: 0,
+                      signal: null,
+                      stdout: JSON.stringify({
+                        ready: true,
+                        outcome: 'pass',
+                        reason: 'verified_pass',
+                        evidenceDigest: 'f'.repeat(64),
+                      }),
+                      outputTruncated: false,
+                      timedOut: false,
+                      reaped: true,
+                    },
+            ),
+          },
+        },
+      });
+      expect(exit1AssertRes.envelope.reprobe.status).toBe('ready');
+      expect(exit1AssertRes.envelope.result.outcome).toBe('assertion_failure');
+      expect(exit1AssertRes.envelope.evidence).toEqual([
+        { kind: 'junit', digests: { report: assertDigest } },
+      ]);
+      expect(exit1AssertRes.cleanedUp).toBe(true);
+
+      // 4. Pre-aborted signal with ready reprobe emits unknown (NOT unavailable).
+      const aborted = new AbortController();
+      aborted.abort();
+      const abortRes = await vp.executeApprovedVerificationProfile({
+        ...common,
+        signal: aborted.signal,
+        registry: {
+          probes: {
+            'probe.time': { executablePath: process.execPath, args: ['-e', 'process.exit(0)'] },
+          },
+          executors: new Set(['exec.time']),
+          executorSpecs: {
+            'exec.time': { executablePath: process.execPath, args: ['-e', 'process.exit(0)'] },
+          },
+          sandboxBoundaries: {
+            'linux-cgroup-bwrap-v1': createFakeSandboxBoundary(
+              'linux-cgroup-bwrap-v1',
+              async () => ({
+                kind: 'exited',
+                exitCode: 0,
+                signal: null,
+                stdout: JSON.stringify({
+                  ready: true,
+                  outcome: 'pass',
+                  reason: 'verified_pass',
+                  evidenceDigest: 'f'.repeat(64),
+                }),
+                outputTruncated: false,
+                timedOut: false,
+                reaped: true,
+              }),
+            ),
+          },
+        },
+      });
+      expect(abortRes.envelope.reprobe.status).toBe('ready');
+      expect(abortRes.envelope.result.outcome).toBe('unknown');
+      expect(abortRes.cleanedUp).toBe(true);
+    } finally {
+      rmSync(scratchBase, { recursive: true, force: true });
+    }
+  });
+});

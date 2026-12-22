@@ -33,6 +33,7 @@ export class AutomaticParentIneligible extends PostboxError {
 }
 interface DelegatedOperations {
   observe(): void;
+  sweepVerificationRecovery?(): void;
   authorize(
     bearer: string,
     scopeId: string,
@@ -246,6 +247,14 @@ export class SharedReconciler {
     clearTimeout(this.timer);
     await this.pending;
   }
+  /** Runs a fresh bounded verification recovery sweep (delegated to SharedService). */
+  sweepVerificationRecovery() {
+    if (this.delegated.sweepVerificationRecovery) {
+      this.delegated.sweepVerificationRecovery();
+      return;
+    }
+    this.delegated.observe();
+  }
   async runOnce() {
     this.delegated.observe();
     const credentialFile = this.config.automationCredentialFile;
@@ -328,6 +337,8 @@ export class SharedReconciler {
                 authorize();
                 await this.delegated.project(bearer, run.runId, authorize);
               }
+              authorize();
+              this.delegated.sweepVerificationRecovery?.();
             }
           }
           if (!authorized)

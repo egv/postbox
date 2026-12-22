@@ -932,6 +932,113 @@ export class WorktreeSlotPool {
     });
   }
 
+  /**
+   * Allocate a work slot pinned to an independently verified preserved C3 candidate's exact baseSha
+   * without reselecting a mutable integration tip, rebasing, or weakening ancestry invariants.
+   */
+  claimPreservedWork(
+    input: WorkerClaim & {
+      expectedBaseSha: string;
+      expectedCommitSha: string;
+      expectedTreeSha: string;
+      expectedRef: string;
+    },
+  ): Promise<WorktreeSlot> {
+    return this.serial(async () => {
+      const { expectedBaseSha, expectedCommitSha, expectedTreeSha, expectedRef } = input;
+      if (
+        !validSha(expectedBaseSha) ||
+        !validSha(expectedCommitSha) ||
+        !validSha(expectedTreeSha) ||
+        expectedBaseSha === expectedCommitSha ||
+        typeof expectedRef !== 'string' ||
+        !expectedRef.startsWith('refs/postbox/')
+      ) {
+        throw new Error('Invalid preserved candidate pins for C3 resume');
+      }
+      const branch = taskBranch(input);
+      const { repo } = this.requireRun(input);
+      const existing = this.store.getAttempt(input);
+      if (existing?.reviewedSha) {
+        throw new Error('Task attempt already has a reviewed SHA');
+      }
+      if (existing && existing.baseSha !== expectedBaseSha) {
+        throw new Error('Task attempt baseSha conflicts with preserved candidate');
+      }
+      if ((existing?.integratedSha ?? null) !== null) {
+        throw new Error('Task attempt is already integrated');
+      }
+      if ((await optionalGitRef(repo.repositoryPath, expectedRef)) !== expectedCommitSha) {
+        throw new Error('Preserved candidate ref commit mismatch');
+      }
+      const resolvedTree = (
+        await runGit(repo.repositoryPath, [
+          'rev-parse',
+          '--verify',
+          '--end-of-options',
+          `${expectedCommitSha}^{tree}`,
+        ])
+      ).stdout.trim();
+      if (resolvedTree !== expectedTreeSha) {
+        throw new Error('Preserved candidate tree mismatch');
+      }
+      const baseAnc = await runGit(
+        repo.repositoryPath,
+        ['merge-base', '--is-ancestor', expectedBaseSha, expectedCommitSha],
+        { allow: [1] },
+      );
+      if (baseAnc.code !== 0) {
+        throw new Error('Preserved candidate does not descend from authorized baseSha');
+      }
+      const previous =
+        input.attempt > 0
+          ? (input.previousReviewedSha ??
+            this.store.getAttempt({ ...input, attempt: input.attempt - 1 })?.reviewedSha ??
+            null)
+          : null;
+      if (previous !== null) {
+        if (!validSha(previous)) throw new Error('Invalid previously reviewed SHA');
+        const prevAnc = await runGit(
+          repo.repositoryPath,
+          ['merge-base', '--is-ancestor', previous, expectedCommitSha],
+          { allow: [1] },
+        );
+        if (prevAnc.code !== 0 && expectedBaseSha !== previous) {
+          throw new Error(
+            'Preserved candidate does not preserve previously reviewed rework ancestry',
+          );
+        }
+      }
+      const slot = await this.allocate(
+        {
+          tenantId: input.tenantId,
+          runId: input.runId,
+          taskId: input.taskId,
+          attempt: input.attempt,
+          branch,
+          baseSha: expectedBaseSha,
+          reviewedSha: null,
+          role: 'worker',
+          repositoryPath: repo.repositoryPath,
+        },
+        repo,
+        previous,
+      );
+      this.store.saveAttempt({
+        crewRunId: input.runId,
+        tenantId: input.tenantId,
+        taskId: input.taskId,
+        attempt: input.attempt,
+        baseSha: expectedBaseSha,
+        reviewedSha: null,
+        integratedSha: null,
+        rescueRef: existing?.rescueRef ?? null,
+        updatedAt: now(),
+      });
+      return slot;
+    });
+  }
+
   claimReview(input: ReviewClaim): Promise<WorktreeSlot> {
     return this.serial(async () => {
       const branch = taskBranch(input);

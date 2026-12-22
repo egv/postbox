@@ -279,7 +279,7 @@ async function policyFixture(
     baseUrl = nextUrl;
   };
 
-  const setupGrantAndPlanner = async () => {
+  const setupGrantAndPlanner = async (options?: { protocolCapabilities?: string[] }) => {
     await put(
       'grant_put',
       {
@@ -304,6 +304,9 @@ async function policyFixture(
         capabilities: ['linux', 'gpu'],
         workspaceIds: ['ws-a', 'ws-a2', 'ws-a3', 'ws-a4', 'ws-a5', 'ws-a6'],
         maxConcurrent: 8,
+        ...(options?.protocolCapabilities
+          ? { protocolCapabilities: options.protocolCapabilities }
+          : {}),
       },
       tokens.contributor,
     );
@@ -1427,7 +1430,9 @@ describe.each(['memory', 'sqlite'] as const)('%s verification policy pinning (B1
           ],
         },
       });
-      const planner = await f.setupGrantAndPlanner();
+      const planner = await f.setupGrantAndPlanner({
+        protocolCapabilities: ['verification-jobs-v1'],
+      });
       const reviewer = await f.setupOtherAgent();
       const design = hDesign(f.h);
 
@@ -1863,7 +1868,9 @@ describe.each(['memory', 'sqlite'] as const)(
             ],
           },
         });
-        const planner = await f.setupGrantAndPlanner();
+        const planner = await f.setupGrantAndPlanner({
+          protocolCapabilities: ['verification-jobs-v1'],
+        });
         const reviewer = await f.setupOtherAgent();
         const design = hDesign(f.h);
         const runWork = String(
@@ -2590,9 +2597,18 @@ describe.each(['memory', 'sqlite'] as const)(
     it('keeps legacy payloads identical for non-opted-in scopes and preserves HTTP/MCP parity on scope_put, status, plan, and change_amend', async () => {
       const h = await e2eHarness(kind);
       try {
-        expect(sharedCatalog).toHaveLength(21);
+        // 21 ordinary shared tools + 4 verification_* tools (inbox, claim, renew, report).
+        expect(sharedCatalog).toHaveLength(25);
         const listed = await h.operator.listTools();
-        expect(listed.tools).toHaveLength(21);
+        // Operator bridge also exposes the 2 pool bundle tools (matching shared-026.parity.test.ts).
+        expect(listed.tools).toHaveLength(27);
+        expect(listed.tools.map((t) => t.name).sort()).toEqual(
+          [
+            ...sharedCatalog.map((t) => t.name),
+            'postbox_pool_verification_bundle_read',
+            'postbox_pool_verification_bundle_upload',
+          ].sort(),
+        );
         for (const tool of listed.tools) {
           expect(JSON.stringify(tool.inputSchema)).not.toContain('"$ref"');
         }

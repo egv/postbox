@@ -1,3 +1,4 @@
+import { createPublicKey } from 'node:crypto';
 import { FormatRegistry, Type, type TSchema } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
 import catalog from '../../specs/026-github-crosshost-crews/contracts/mcp.schema.json';
@@ -10,6 +11,7 @@ import {
   sharedOperations,
   sharedSchemaDefinitions,
 } from './shared-schema';
+import { validateApprovedProfileManifest } from '../adapters/verification-profiles';
 import { conforms } from './validation';
 
 export { sharedCatalog, sharedOperations, sharedSchemaDefinitions };
@@ -244,6 +246,7 @@ const credentialSchema = Type.Object(
     maxConcurrent: Type.Integer({ minimum: 1, maximum: 32 }),
     expiresAt: Type.String(),
     revokedAt: Type.Union([Type.String(), Type.Null()]),
+    verificationGrant: Type.Optional(sharedDefinition('VerificationGrant')),
   },
   { additionalProperties: false },
 );
@@ -335,5 +338,50 @@ export function validateSharedCoordinationConfiguration(
     const value = config.leasePolicy?.[name];
     if (value !== undefined && (!Number.isSafeInteger(value) || value < min || value > max))
       throw new Error('invalid private lease policy');
+  }
+  if (config.verifierKeys !== undefined) {
+    if (!Array.isArray(config.verifierKeys)) {
+      throw new Error('invalid private verifier key registry');
+    }
+    const seenKeyIds = new Set<string>();
+    for (const entry of config.verifierKeys) {
+      if (
+        !Value.Check(sharedDefinition('VerifierKeyRecord'), entry) ||
+        !Number.isFinite(Date.parse(entry.expiresAt)) ||
+        (entry.revokedAt !== null && !Number.isFinite(Date.parse(entry.revokedAt))) ||
+        seenKeyIds.has(entry.keyId)
+      ) {
+        throw new Error('invalid private verifier key registry');
+      }
+      let publicKey;
+      try {
+        publicKey = createPublicKey(entry.publicKey);
+      } catch {
+        throw new Error('invalid private verifier key registry');
+      }
+      if (publicKey.asymmetricKeyType !== 'ed25519') {
+        throw new Error('invalid private verifier key registry');
+      }
+      seenKeyIds.add(entry.keyId);
+    }
+  }
+  if (config.approvedProfileManifests !== undefined) {
+    if (!Array.isArray(config.approvedProfileManifests)) {
+      throw new Error('invalid private approved profile manifests');
+    }
+    const seenPins = new Set<string>();
+    for (const entry of config.approvedProfileManifests) {
+      let manifest;
+      try {
+        manifest = validateApprovedProfileManifest(entry);
+      } catch {
+        throw new Error('invalid private approved profile manifests');
+      }
+      const pinKey = `${manifest.checkId}@${manifest.profileVersion}@${manifest.profileDigest}`;
+      if (seenPins.has(pinKey)) {
+        throw new Error('invalid private approved profile manifests');
+      }
+      seenPins.add(pinKey);
+    }
   }
 }

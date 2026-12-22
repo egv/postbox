@@ -444,6 +444,131 @@ const joinedSchema = Type.Object(
   closed,
 );
 
+export const VERIFICATION_BUNDLE_MAX_RAW_BYTES = 12 * 1024 * 1024;
+export const VERIFICATION_BUNDLE_MAX_ENVELOPE_BYTES = 16 * 1024 * 1024;
+export const VERIFICATION_BUNDLE_MAX_FILE_BYTES = 1024 * 1024;
+export const VERIFICATION_BUNDLE_MAX_FILES = 10_000;
+
+const bundleToken = Type.String({ minLength: 1, maxLength: 512, pattern: '^\\S+$' });
+const bundleDigestHex = Type.String({ pattern: '^[0-9a-f]{64}$' });
+const bundlePath = Type.String({ minLength: 1, maxLength: 1024 });
+const bundleFileEntry = Type.Object(
+  {
+    path: bundlePath,
+    bytes: Type.String({ maxLength: 1_398_104, pattern: '^[A-Za-z0-9+/]*={0,2}$' }),
+    mode: Type.Union([Type.Literal('file'), Type.Literal('executable')]),
+  },
+  closed,
+);
+const verificationStageSchema = Type.Union([
+  Type.Literal('work'),
+  Type.Literal('review'),
+  Type.Literal('qa'),
+]);
+const verificationCandidateTargetSchema = Type.Object(
+  {
+    kind: Type.Literal('candidate'),
+    scopeId: id,
+    runId: id,
+    taskId: id,
+    workAttempt: Type.Integer({ minimum: 0 }),
+    originalProducerMemberId: id,
+    originalProducerUserId: id,
+    baseSha: gitSha,
+    commitSha: gitSha,
+    treeSha: gitSha,
+    sourceDigest: bundleDigestHex,
+  },
+  closed,
+);
+const verificationQaTargetSchema = Type.Object(
+  {
+    kind: Type.Literal('integrated_qa'),
+    scopeId: id,
+    runId: id,
+    qaAttempt: Type.Integer({ minimum: 0 }),
+    integratedCommitSha: gitSha,
+    integratedTreeSha: gitSha,
+  },
+  closed,
+);
+const verificationTargetSchema = Type.Union([
+  verificationCandidateTargetSchema,
+  verificationQaTargetSchema,
+]);
+
+export const verificationBundleUploadInput = Type.Object(
+  {
+    scopeId: id,
+    runId: id,
+    sessionId: id,
+    generation: Type.Integer({ minimum: 0 }),
+    assignmentId: id,
+    token: bundleToken,
+    processInstanceId: id,
+    taskId: id,
+    attempt: Type.Integer({ minimum: 0 }),
+    baseSha: gitSha,
+    commitSha: gitSha,
+    treeSha: gitSha,
+    sourceDigest: bundleDigestHex,
+    files: Type.Array(bundleFileEntry, { maxItems: VERIFICATION_BUNDLE_MAX_FILES }),
+    deletions: Type.Array(bundlePath, { maxItems: VERIFICATION_BUNDLE_MAX_FILES }),
+  },
+  closed,
+);
+export const verificationBundleUploadOutput = Type.Object(
+  {
+    transferKey: id,
+    bundleDigest: bundleDigestHex,
+    sourceTreeManifestDigest: bundleDigestHex,
+    coordinatorSourceAttestationDigest: bundleDigestHex,
+    baseSha: gitSha,
+    commitSha: gitSha,
+    treeSha: gitSha,
+    sourceDigest: bundleDigestHex,
+    createdAt: Type.String(),
+  },
+  closed,
+);
+export const verificationBundleReadInput = Type.Object(
+  {
+    scopeId: id,
+    runId: id,
+    sessionId: id,
+    sessionGeneration: Type.Integer({ minimum: 0 }),
+    processInstanceId: id,
+    jobId: bundleDigestHex,
+    generation: Type.Integer({ minimum: 1 }),
+    leaseId: id,
+    token: bundleToken,
+    transferKey: id,
+  },
+  closed,
+);
+export const verificationBundleReadOutput = Type.Object(
+  {
+    transferKey: id,
+    bundleDigest: bundleDigestHex,
+    sourceTreeManifestDigest: bundleDigestHex,
+    coordinatorSourceAttestationDigest: bundleDigestHex,
+    stage: verificationStageSchema,
+    target: verificationTargetSchema,
+    baseSha: gitSha,
+    commitSha: gitSha,
+    treeSha: gitSha,
+    sourceDigest: bundleDigestHex,
+    files: Type.Array(bundleFileEntry, { maxItems: VERIFICATION_BUNDLE_MAX_FILES }),
+    deletions: Type.Array(bundlePath, { maxItems: VERIFICATION_BUNDLE_MAX_FILES }),
+    createdAt: Type.String(),
+  },
+  closed,
+);
+export type VerificationBundleUploadInput = Static<typeof verificationBundleUploadInput>;
+export type VerificationBundleUploadOutput = Static<typeof verificationBundleUploadOutput>;
+export type VerificationBundleReadInput = Static<typeof verificationBundleReadInput>;
+export type VerificationBundleReadOutput = Static<typeof verificationBundleReadOutput>;
+
 export const poolInviteContract = {
   create: {
     method: 'POST',
@@ -516,6 +641,27 @@ export const poolInviteContract = {
     path: '/v1/shared/pool-artifacts/:key/*',
     inputSchema: Type.Object({ key: inviteCodeSchema, '*': artifactName }, closed),
     contentType: 'application/octet-stream',
+  },
+  verificationBundleUpload: {
+    method: 'POST',
+    path: '/v1/shared/verification-bundles',
+    tool: 'postbox_pool_verification_bundle_upload',
+    description:
+      'Upload a source-only immutable verification delta bundle bound to an active work lease.',
+    inputSchema: verificationBundleUploadInput,
+    outputSchema: verificationBundleUploadOutput,
+    bodyLimit: VERIFICATION_BUNDLE_MAX_ENVELOPE_BYTES,
+    maxResponseBytes: VERIFICATION_BUNDLE_MAX_ENVELOPE_BYTES,
+  },
+  verificationBundleRead: {
+    method: 'POST',
+    path: '/v1/shared/verification-bundles/read',
+    tool: 'postbox_pool_verification_bundle_read',
+    description:
+      'Read a coordinator-verified source-only verification bundle under an active check-job lease.',
+    inputSchema: verificationBundleReadInput,
+    outputSchema: verificationBundleReadOutput,
+    maxResponseBytes: VERIFICATION_BUNDLE_MAX_ENVELOPE_BYTES,
   },
   installer: {
     method: 'GET',

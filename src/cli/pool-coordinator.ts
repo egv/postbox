@@ -26,6 +26,7 @@ import { buildServices } from '../services/container';
 import type { KeyVaultService } from '../services/key-vault';
 import { PoolInvitesService } from '../services/pool-invites';
 import { PortalAuthService } from '../services/portal-auth';
+import { SHARED_REPO_PATHS_ENV, parseSharedRepoPaths } from '../services/shared';
 import { SqliteStore } from '../store/sqlite/sqlite-store';
 import { isCoordinatorInitCommand, runCoordinatorCli } from './coordinator-init';
 import { poolHttpUrl, readPoolJson } from './pool-network';
@@ -318,6 +319,7 @@ export async function startPoolCoordinator(
   let stopWatching: (() => void) | undefined;
   let claudexor: ClaudexorManager | undefined;
   try {
+    const verificationBundleRepoPaths = parseSharedRepoPaths(env[SHARED_REPO_PATHS_ENV]);
     const services = buildServices(config, store);
     const invites = new PoolInvitesService({
       coordinatorUrl,
@@ -331,6 +333,15 @@ export async function startPoolCoordinator(
       publicationBaseBranch: env.POSTBOX_POOL_BASE_BRANCH,
       githubClientId: env.POSTBOX_GITHUB_CLIENT_ID,
       artifactDirectory: resolve(env.POSTBOX_POOL_ARTIFACT_DIR ?? `${config.dbPath}.artifacts`),
+      ...(env.POSTBOX_POOL_VERIFICATION_BUNDLE_DIR
+        ? { verificationBundleDirectory: resolve(env.POSTBOX_POOL_VERIFICATION_BUNDLE_DIR) }
+        : {}),
+      ...(verificationBundleRepoPaths.size > 0
+        ? {
+            verificationBundleRepoPath: ({ owner, repository }) =>
+              verificationBundleRepoPaths.get(`${owner}/${repository}`.toLowerCase()) ?? '',
+          }
+        : {}),
       bus: services.bus,
       wakeup: services.wakeup,
     });

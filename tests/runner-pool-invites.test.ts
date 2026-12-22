@@ -1,4 +1,16 @@
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
+import {
+  computeInputsDigest,
+  computeProfileDigest,
+  type ApprovedProfileManifest,
+} from '../src/adapters/verification-profiles';
+import { deriveEffectiveVerificationPolicy } from '../src/domain/placement-rules';
+import { canonicalCrewPayload } from '../src/store/store';
+import {
+  computeCommittedSourceDigest,
+  resolveCommittedTreeSha,
+} from '../src/adapters/candidate-preservation';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -1251,3 +1263,960 @@ it('enrolls through real coordinator and MCP entrypoints and authenticates the r
   });
   expect(used.status, await used.text()).toBe(409);
 }, 35_000);
+
+describe.each(['memory', 'sqlite'] as const)('%s C2a scoped check dispatch transport', (kind) => {
+  const c2aSha256 = (s: string) => createHash('sha256').update(s).digest('hex');
+
+  async function createC2aSyntheticFixture() {
+    const repo = await realpath(await mkdtemp(pathJoin(tmpdir(), 'postbox-c2a-repo-')));
+    const git = (args: string[]) =>
+      execFileSync(
+        'git',
+        [
+          '-C',
+          repo,
+          '-c',
+          'user.name=Test',
+          '-c',
+          'user.email=test@example.invalid',
+          '-c',
+          'core.hooksPath=/dev/null',
+          ...args,
+        ],
+        { encoding: 'utf8' },
+      ).trim();
+    git(['init', '-b', 'main']);
+    await mkdir(pathJoin(repo, 'src'), { recursive: true });
+    await writeFile(pathJoin(repo, 'src/base.ts'), 'export const base = 1;\n', 'utf8');
+    git(['add', '.']);
+    git(['commit', '-m', 'base']);
+    const baseSha = git(['rev-parse', 'HEAD']);
+    git(['checkout', '-B', 'cand-1', baseSha]);
+    await writeFile(pathJoin(repo, 'src/a.ts'), 'export const a = 1;\n', 'utf8');
+    git(['add', 'src/a.ts']);
+    git(['commit', '-m', 'cand-1']);
+    const commitSha1 = git(['rev-parse', 'HEAD']);
+    const treeSha1 = await resolveCommittedTreeSha(repo, commitSha1);
+    const sourceDigest1 = await computeCommittedSourceDigest(repo, '20', baseSha, commitSha1);
+    return {
+      repo,
+      baseSha,
+      commitSha1,
+      treeSha1,
+      sourceDigest1,
+      cleanup: () => rm(repo, { recursive: true, force: true }),
+    };
+  }
+  async function openC2aDispatchHarness(storeKind: 'memory' | 'sqlite') {
+    const fx = await createC2aSyntheticFixture();
+    const savedRepoPaths = process.env.POSTBOX_SHARED_REPO_PATHS;
+    process.env.POSTBOX_SHARED_REPO_PATHS = `owner/repo=${fx.repo}`;
+    const dir = await mkdtemp(pathJoin(tmpdir(), 'postbox-c2a-'));
+    const dbPath = pathJoin(dir, 'state.sqlite');
+    const store = storeKind === 'memory' ? new MemoryStore() : new SqliteStore(dbPath);
+    const clock = new FakeClock();
+    const tenantId = 'shared:c2a-dispatch';
+    const keyPairA = generateKeyPairSync('ed25519');
+    const keyPairB = generateKeyPairSync('ed25519');
+    const pubA = keyPairA.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const pubB = keyPairB.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+
+    const inputs = { mode: 'synthetic' };
+    const baseManifest = {
+      checkId: 'synthetic.check',
+      profileVersion: '1.0.0',
+      inputs,
+      inputsDigest: computeInputsDigest(inputs),
+      requiredCapabilities: ['typescript'],
+      resourceBounds: {
+        timeoutMs: 30_000,
+        memoryMb: 512,
+        cpus: 1,
+        pidsLimit: 64,
+        maxOutputBytes: 65_536,
+      },
+      isolation: {
+        network: 'none' as const,
+        readOnlyInput: true as const,
+        scratchMode: 'disposable_outside_checkout' as const,
+        noGitMetadata: true as const,
+        noHostCredentials: true as const,
+        sandboxBoundary: 'sandbox-boundary-1',
+      },
+      expectedEvidence: [{ kind: 'synthetic_output', requiredDigests: ['log'] }],
+      probeRef: 'synthetic-probe:v1',
+      executorRef: 'synthetic-executor:v1',
+    };
+    const manifest: ApprovedProfileManifest = {
+      ...baseManifest,
+      profileDigest: computeProfileDigest(baseManifest),
+    };
+    const policyConfig = {
+      policyVersion: '1.0',
+      checks: {
+        'synthetic.check': {
+          profileVersion: manifest.profileVersion,
+          profileDigest: manifest.profileDigest,
+          inputsDigest: manifest.inputsDigest,
+        },
+      },
+      rules: [
+        {
+          id: 'base-work',
+          match: { labels: ['synthetic'], roles: ['dev' as const] },
+          requireChecks: ['synthetic.check'],
+        },
+      ],
+    };
+    const policy = deriveEffectiveVerificationPolicy(policyConfig, { issueLabels: ['synthetic'] });
+
+    const operatorTok = 'c2a-op-tok';
+    const runnerATok = 'c2a-runner-a';
+    const runnerBTok = 'c2a-runner-b';
+    const legacyTok = 'c2a-legacy';
+    const wrongScopeTok = 'c2a-wrong-scope';
+    const wrongStageTok = 'c2a-wrong-stage';
+    const expiredTok = 'c2a-expired';
+    const baseRepo = { installationId: '10', repositoryId: '20' };
+    const grantFull = {
+      enabled: true,
+      stages: ['work', 'review', 'qa'] as const,
+      checkIds: ['synthetic.check'],
+      profileDigests: [manifest.profileDigest],
+      allowBundleRead: true,
+      allowBundleUpload: true,
+    };
+    const credentials: SharedCredential[] = [
+      {
+        id: 'cred-op',
+        audience: 'shared-v1',
+        tokenHash: c2aSha256(operatorTok),
+        userId: 'user-op',
+        poolId: 'pool-op',
+        scopeIds: ['scope'],
+        permissions: ['operator'],
+        repositories: [baseRepo],
+        roles: ['planner'],
+        capabilities: ['typescript'],
+        workspaces: [],
+        maxConcurrent: 4,
+        expiresAt: '2099-01-01T00:00:00.000Z',
+        revokedAt: null,
+      },
+      {
+        id: 'cred-a',
+        audience: 'shared-v1',
+        tokenHash: c2aSha256(runnerATok),
+        userId: 'user-a',
+        poolId: 'pool-a',
+        scopeIds: ['scope'],
+        permissions: ['contribute', 'plan'],
+        repositories: [baseRepo],
+        roles: ['planner', 'worker'],
+        capabilities: ['typescript'],
+        workspaces: [{ id: 'ws-a', repositoryId: '20', isolation: 'isolated' }],
+        maxConcurrent: 2,
+        expiresAt: '2099-01-01T00:00:00.000Z',
+        revokedAt: null,
+        verificationGrant: { ...grantFull, stages: [...grantFull.stages] },
+      },
+      {
+        id: 'cred-b',
+        audience: 'shared-v1',
+        tokenHash: c2aSha256(runnerBTok),
+        userId: 'user-b',
+        poolId: 'pool-b',
+        scopeIds: ['scope'],
+        permissions: ['contribute'],
+        repositories: [baseRepo],
+        roles: ['worker'],
+        capabilities: ['typescript'],
+        workspaces: [{ id: 'ws-b', repositoryId: '20', isolation: 'isolated' }],
+        maxConcurrent: 2,
+        expiresAt: '2099-01-01T00:00:00.000Z',
+        revokedAt: null,
+        verificationGrant: { ...grantFull, stages: [...grantFull.stages] },
+      },
+      {
+        id: 'cred-legacy',
+        audience: 'shared-v1',
+        tokenHash: c2aSha256(legacyTok),
+        userId: 'user-l',
+        poolId: 'pool-l',
+        scopeIds: ['scope'],
+        permissions: ['contribute'],
+        repositories: [baseRepo],
+        roles: ['worker'],
+        capabilities: ['typescript'],
+        workspaces: [{ id: 'ws-l', repositoryId: '20', isolation: 'isolated' }],
+        maxConcurrent: 2,
+        expiresAt: '2099-01-01T00:00:00.000Z',
+        revokedAt: null,
+        verificationGrant: { ...grantFull, stages: [...grantFull.stages] },
+      },
+      {
+        id: 'cred-wrong-scope',
+        audience: 'shared-v1',
+        tokenHash: c2aSha256(wrongScopeTok),
+        userId: 'user-ws',
+        poolId: 'pool-ws',
+        scopeIds: ['other-scope'],
+        permissions: ['contribute'],
+        repositories: [baseRepo],
+        roles: ['worker'],
+        capabilities: ['typescript'],
+        workspaces: [{ id: 'ws-ws', repositoryId: '20', isolation: 'isolated' }],
+        maxConcurrent: 2,
+        expiresAt: '2099-01-01T00:00:00.000Z',
+        revokedAt: null,
+        verificationGrant: { ...grantFull, stages: [...grantFull.stages] },
+      },
+      {
+        id: 'cred-wrong-stage',
+        audience: 'shared-v1',
+        tokenHash: c2aSha256(wrongStageTok),
+        userId: 'user-wst',
+        poolId: 'pool-wst',
+        scopeIds: ['scope'],
+        permissions: ['contribute'],
+        repositories: [baseRepo],
+        roles: ['qa'],
+        capabilities: ['typescript'],
+        workspaces: [{ id: 'ws-wst', repositoryId: '20', isolation: 'isolated' }],
+        maxConcurrent: 2,
+        expiresAt: '2099-01-01T00:00:00.000Z',
+        revokedAt: null,
+        verificationGrant: { ...grantFull, stages: ['qa'] },
+      },
+      {
+        id: 'cred-expired',
+        audience: 'shared-v1',
+        tokenHash: c2aSha256(expiredTok),
+        userId: 'user-ex',
+        poolId: 'pool-a',
+        scopeIds: ['scope'],
+        permissions: ['contribute'],
+        repositories: [baseRepo],
+        roles: ['worker'],
+        capabilities: ['typescript'],
+        workspaces: [{ id: 'ws-a', repositoryId: '20', isolation: 'isolated' }],
+        maxConcurrent: 2,
+        expiresAt: '2000-01-01T00:00:00.000Z',
+        revokedAt: null,
+        verificationGrant: { ...grantFull, stages: [...grantFull.stages] },
+      },
+    ];
+    const sharedConfig: SharedConfiguration = {
+      collaborationId: 'c2a-dispatch',
+      keyId: 'c2a-replay-key',
+      artifactOrigins: ['https://example.invalid'],
+      replayKey: Buffer.alloc(32, 9),
+      async verifyRepository(identity) {
+        return identity;
+      },
+      credentials,
+      approvedProfileManifests: [manifest],
+      verifierKeys: [
+        {
+          keyId: 'vk-a',
+          publicKey: pubA,
+          tenantId,
+          scopeId: 'scope',
+          poolId: 'pool-a',
+          hostId: 'host-a',
+          allowedProfileDigests: [manifest.profileDigest],
+          allowedSandboxBoundaryIds: ['sandbox-boundary-1'],
+          expiresAt: '2099-01-01T00:00:00.000Z',
+          revokedAt: null,
+        },
+        {
+          keyId: 'vk-b',
+          publicKey: pubB,
+          tenantId,
+          scopeId: 'scope',
+          poolId: 'pool-b',
+          hostId: 'host-b',
+          allowedProfileDigests: [manifest.profileDigest],
+          allowedSandboxBoundaryIds: ['sandbox-boundary-1'],
+          expiresAt: '2099-01-01T00:00:00.000Z',
+          revokedAt: null,
+        },
+        {
+          keyId: 'vk-l',
+          publicKey: pubA,
+          tenantId,
+          scopeId: 'scope',
+          poolId: 'pool-l',
+          hostId: 'host-l',
+          allowedProfileDigests: [manifest.profileDigest],
+          allowedSandboxBoundaryIds: ['sandbox-boundary-1'],
+          expiresAt: '2099-01-01T00:00:00.000Z',
+          revokedAt: null,
+        },
+        {
+          keyId: 'vk-wst',
+          publicKey: pubA,
+          tenantId,
+          scopeId: 'scope',
+          poolId: 'pool-wst',
+          hostId: 'host-wst',
+          allowedProfileDigests: [manifest.profileDigest],
+          allowedSandboxBoundaryIds: ['sandbox-boundary-1'],
+          expiresAt: '2099-01-01T00:00:00.000Z',
+          revokedAt: null,
+        },
+      ],
+    };
+    const services = buildServices(
+      {
+        ...loadConfig({ AUTH_MODE: 'local' }),
+        listenerProfile: 'shared' as const,
+        shared: sharedConfig,
+      },
+      store,
+      clock,
+    );
+    const app = buildApp(services);
+    registerPoolJoinRoutes(
+      app,
+      new PoolInvitesService({
+        coordinatorUrl: 'http://127.0.0.1',
+        binaryBaseUrl: 'https://artifacts.example/releases',
+        verifyGitHubIdentity: async () => null,
+        shared: sharedConfig,
+        clock,
+        store,
+      }),
+    );
+    await app.ready();
+    const post = async (url: string, bearer: string, body: Record<string, unknown>) => {
+      const res = await app.inject({
+        method: 'POST',
+        url,
+        headers: { authorization: `Bearer ${bearer}` },
+        payload: body,
+      });
+      return { status: res.statusCode, body: res.json() as Record<string, unknown> };
+    };
+
+    const scopePut = await post('/v1/shared/scopes/put', operatorTok, {
+      ...scopeInput('c2a-scope'),
+      allowedPoolIds: ['pool-a', 'pool-b', 'pool-l', 'pool-wst'],
+      plannerPoolIds: ['pool-a'],
+      requiredChecks: ['synthetic.check'],
+      qaStage: 'required',
+      verificationPolicy: policyConfig,
+    });
+    expect(scopePut.status, JSON.stringify(scopePut.body)).toBe(200);
+
+    const makeOffer = (nowMs: number, overrides: Record<string, unknown> = {}) => ({
+      scopeId: 'scope',
+      checkId: manifest.checkId,
+      profileVersion: manifest.profileVersion,
+      profileDigest: manifest.profileDigest,
+      inputsDigest: manifest.inputsDigest,
+      requiredCapabilities: ['typescript'],
+      probeDigest: c2aSha256('probe-c2a'),
+      probedAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(nowMs + 120_000).toISOString(),
+      ...overrides,
+    });
+
+    const registerRunner = async (
+      tok: string,
+      opts: {
+        reqId: string;
+        poolId: string;
+        hostId: string;
+        agentId: string;
+        wsId: string;
+        roles: string[];
+        upgraded: boolean;
+        readiness?: Array<Record<string, unknown>>;
+        grantStages?: string[];
+      },
+    ) => {
+      const gp = await post('/v1/shared/grants/put', tok, {
+        ...envelope(opts.reqId + '-g'),
+        scopeId: 'scope',
+        poolId: opts.poolId,
+        expectedRevision: 0,
+        roles: opts.roles,
+        capabilities: ['typescript'],
+        workspaces: [{ id: opts.wsId, repositoryId: '20', isolation: 'isolated' }],
+        maxConcurrent: 2,
+        enabled: true,
+        verificationGrant: {
+          ...grantFull,
+          stages: opts.grantStages ?? [...grantFull.stages],
+        },
+      });
+      expect(gp.status, JSON.stringify(gp.body)).toBe(200);
+      const reg = await post('/v1/shared/hosts/register', tok, {
+        ...envelope(opts.reqId + '-r'),
+        scopeId: 'scope',
+        hostId: opts.hostId,
+        agentId: opts.agentId,
+        bootId: 'boot-' + opts.hostId,
+        roles: opts.roles,
+        capabilities: ['typescript'],
+        workspaceIds: [opts.wsId],
+        maxConcurrent: 2,
+        runnerType: 'cli',
+        provider: 'fake',
+        ...(opts.upgraded ? { protocolCapabilities: ['verification-jobs-v1'] } : {}),
+        ...(opts.readiness !== undefined ? { readiness: opts.readiness } : {}),
+      });
+      expect(reg.status, JSON.stringify(reg.body)).toBe(200);
+      return reg.body as { sessionId: string; generation: number };
+    };
+
+    const seedPendingJob = async () => {
+      const nowIso = clock.now().toISOString();
+      store.insertCrewRun({
+        id: 'run-c2a',
+        tenantId,
+        brief: 'C2a dispatch run',
+        workingContext: { repoPath: fx.repo, isolation: 'shared' },
+        config: { mode: 'autonomous', workerConcurrency: 1, reviewIterationCap: 3, models: {} },
+        state: 'executing',
+        summary: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      store.upsertRunGitState({
+        crewRunId: 'run-c2a',
+        tenantId,
+        baseBranch: 'main',
+        baseSha: fx.baseSha,
+        integrationBranch: 'postbox/run-c2a',
+        integrationSha: fx.baseSha,
+        updatedAt: nowIso,
+      });
+      store.insertTask({
+        id: 'task-1',
+        tenantId,
+        crewRunId: 'run-c2a',
+        description: 'Synthetic task',
+        dependsOn: [],
+        state: 'claimed',
+        attempt: 0,
+        claimedBy: 'member-producer',
+        workerEnvironmentId: null,
+        reviewFindings: [],
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      } as never);
+      store.putSharedSession({
+        tenantId,
+        scopeId: 'scope',
+        sessionId: 'session-producer',
+        generation: 1,
+        credentialId: 'cred-producer',
+        userId: 'user-producer',
+        poolId: 'pool-producer',
+        hostId: 'host-producer',
+        agentId: 'agent-producer',
+        bootId: 'boot-producer',
+        roles: ['worker'],
+        capabilities: ['typescript'],
+        workspaceIds: ['ws-prod'],
+        maxConcurrent: 2,
+        runnerType: 'cli',
+        provider: 'fake',
+        actorId: 'actor-producer',
+        activity: 'working',
+        status: 'active',
+        expiresAt: new Date(clock.now().getTime() + 600_000).toISOString(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      store.putSharedRun({
+        tenantId,
+        runId: 'run-c2a',
+        scopeId: 'scope',
+        repositoryId: '20',
+        issueNumber: 77,
+        issueUrl: 'https://github.com/owner/repo/issues/77',
+        baseSha: fx.baseSha,
+        planningState: 'planned',
+        deliveryState: 'working',
+        qaState: 'not_started',
+        qaAttempt: 0,
+        reviewedIntegrationSha: null,
+        taskLabels: {
+          'task-1': {
+            roles: ['dev'],
+            capabilities: ['typescript'],
+            reviewCapabilities: ['typescript'],
+            plannedPaths: ['src/a.ts'],
+          },
+        },
+        memberIdentities: [],
+        effectiveVerificationPolicy: policy,
+        coordination: {
+          coordinatorActorId: 'actor-coord',
+          invitations: [],
+          assignments: [
+            {
+              assignmentId: 'assign-work-0',
+              kind: 'work',
+              runId: 'run-c2a',
+              scopeId: 'scope',
+              taskId: 'task-1',
+              attempt: 0,
+              credentialId: 'cred-producer',
+              userId: 'user-producer',
+              poolId: 'pool-producer',
+              hostId: 'host-producer',
+              agentId: 'agent-producer',
+              sessionId: 'session-producer',
+              generation: 1,
+              memberId: 'member-producer',
+              workspaceId: 'ws-prod',
+              tokenHash: c2aSha256('P'.repeat(43)),
+              processInstanceId: 'proc-prod',
+              leaseRevision: 0,
+              renewSequence: 0,
+              progressSequence: 0,
+              progressDigest: null,
+              leaseExpiresAt: new Date(clock.now().getTime() + 600_000).toISOString(),
+              renewBy: new Date(clock.now().getTime() + 300_000).toISOString(),
+              noProgressDeadlineAt: new Date(clock.now().getTime() + 600_000).toISOString(),
+              continuousDeadlineAt: new Date(clock.now().getTime() + 900_000).toISOString(),
+              state: 'active',
+              requiredChecks: ['synthetic.check'],
+              sourceDigest: fx.sourceDigest1,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+              invitationMessageId: 'inv-work-0',
+            },
+          ],
+          outcomes: [],
+          reviewBindings: [],
+          quarantines: [],
+          recoveries: [],
+          invitationGeneration: 1,
+          verificationBundles: [],
+        },
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      } as never);
+      const target = {
+        kind: 'candidate' as const,
+        scopeId: 'scope',
+        runId: 'run-c2a',
+        taskId: 'task-1',
+        workAttempt: 0,
+        originalProducerMemberId: 'member-producer',
+        originalProducerUserId: 'user-producer',
+        baseSha: fx.baseSha,
+        commitSha: fx.commitSha1,
+        treeSha: fx.treeSha1,
+        sourceDigest: fx.sourceDigest1,
+      };
+      const reqPin = c2aSha256(
+        canonicalCrewPayload([
+          {
+            checkId: manifest.checkId,
+            stage: 'work',
+            profileVersion: manifest.profileVersion,
+            profileDigest: manifest.profileDigest,
+          },
+        ]),
+      );
+      const created = await services.shared!.ensurePendingVerificationJob({
+        scopeId: 'scope',
+        runId: 'run-c2a',
+        stage: 'work',
+        target,
+        checkId: manifest.checkId,
+        profileVersion: manifest.profileVersion,
+        profileDigest: manifest.profileDigest,
+        policyDigest: policy.policyDigest,
+        inputsDigest: manifest.inputsDigest,
+        requiredChecksDigest: reqPin,
+        transferKey: 'bundle-c2a-1',
+      });
+      return created.job;
+    };
+
+    const close = async () => {
+      await app.close();
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+      await fx.cleanup();
+      if (savedRepoPaths === undefined) delete process.env.POSTBOX_SHARED_REPO_PATHS;
+      else process.env.POSTBOX_SHARED_REPO_PATHS = savedRepoPaths;
+    };
+
+    return {
+      services,
+      store,
+      clock,
+      post,
+      makeOffer,
+      registerRunner,
+      seedPendingJob,
+      close,
+      runnerATok,
+      runnerBTok,
+      legacyTok,
+      wrongScopeTok,
+      wrongStageTok,
+      expiredTok,
+      manifest,
+    };
+  }
+
+  it('dispatches once to upgraded ready runner, denies second concurrent claim, and rejects legacy/unready/wrong-scope/wrong-stage/expired/check-only escalation', async () => {
+    const ctx = await openC2aDispatchHarness(kind);
+    try {
+      const t0 = ctx.clock.now().getTime();
+      const job = await ctx.seedPendingJob();
+
+      const sessA = await ctx.registerRunner(ctx.runnerATok, {
+        reqId: 'c2a-a',
+        poolId: 'pool-a',
+        hostId: 'host-a',
+        agentId: 'agent-a',
+        wsId: 'ws-a',
+        roles: ['worker'],
+        upgraded: true,
+        readiness: [ctx.makeOffer(t0)],
+      });
+      const sessB = await ctx.registerRunner(ctx.runnerBTok, {
+        reqId: 'c2a-b',
+        poolId: 'pool-b',
+        hostId: 'host-b',
+        agentId: 'agent-b',
+        wsId: 'ws-b',
+        roles: ['worker'],
+        upgraded: true,
+        readiness: [ctx.makeOffer(t0)],
+      });
+      const sessLegacy = await ctx.registerRunner(ctx.legacyTok, {
+        reqId: 'c2a-l',
+        poolId: 'pool-l',
+        hostId: 'host-l',
+        agentId: 'agent-l',
+        wsId: 'ws-l',
+        roles: ['worker'],
+        upgraded: false,
+        readiness: [ctx.makeOffer(t0)],
+      });
+      const sessWrongStage = await ctx.registerRunner(ctx.wrongStageTok, {
+        reqId: 'c2a-wst',
+        poolId: 'pool-wst',
+        hostId: 'host-wst',
+        agentId: 'agent-wst',
+        wsId: 'ws-wst',
+        roles: ['qa'],
+        upgraded: true,
+        grantStages: ['qa'],
+        readiness: [ctx.makeOffer(t0)],
+      });
+
+      // Legacy runner (no protocol opt-in) fails closed on inbox & claim.
+      const legacyInbox = await ctx.post('/v1/shared/verification/inbox', ctx.legacyTok, {
+        ...envelope('l-inbox'),
+        scopeId: 'scope',
+        sessionId: sessLegacy.sessionId,
+        sessionGeneration: sessLegacy.generation,
+      });
+      expect(legacyInbox.status).toBe(403);
+      const legacyClaim = await ctx.post('/v1/shared/verification/claim', ctx.legacyTok, {
+        ...envelope('l-claim'),
+        runId: 'run-c2a',
+        scopeId: 'scope',
+        sessionId: sessLegacy.sessionId,
+        sessionGeneration: sessLegacy.generation,
+        processInstanceId: 'proc-l',
+        jobId: job.jobId,
+        expectedEligibilityGeneration: job.eligibilityGeneration,
+      });
+      expect(legacyClaim.status).toBe(403);
+
+      // Cross-scope and expired credentials fail closed.
+      const wrongScopeInbox = await ctx.post('/v1/shared/verification/inbox', ctx.wrongScopeTok, {
+        ...envelope('ws-inbox'),
+        scopeId: 'scope',
+        sessionId: sessA.sessionId,
+        sessionGeneration: sessA.generation,
+      });
+      expect([401, 403]).toContain(wrongScopeInbox.status);
+      const expiredInbox = await ctx.post('/v1/shared/verification/inbox', ctx.expiredTok, {
+        ...envelope('ex-inbox'),
+        scopeId: 'scope',
+        sessionId: sessA.sessionId,
+        sessionGeneration: sessA.generation,
+      });
+      expect([401, 403]).toContain(expiredInbox.status);
+
+      // Wrong role/stage (qa-only grant) never sees and cannot claim work check.
+      const wrongStageInbox = await ctx.post('/v1/shared/verification/inbox', ctx.wrongStageTok, {
+        ...envelope('wst-inbox'),
+        scopeId: 'scope',
+        sessionId: sessWrongStage.sessionId,
+        sessionGeneration: sessWrongStage.generation,
+      });
+      expect(wrongStageInbox.status).toBe(200);
+      expect(wrongStageInbox.body.items).toEqual([]);
+      const wrongStageClaim = await ctx.post('/v1/shared/verification/claim', ctx.wrongStageTok, {
+        ...envelope('wst-claim'),
+        runId: 'run-c2a',
+        scopeId: 'scope',
+        sessionId: sessWrongStage.sessionId,
+        sessionGeneration: sessWrongStage.generation,
+        processInstanceId: 'proc-wst',
+        jobId: job.jobId,
+        expectedEligibilityGeneration: job.eligibilityGeneration,
+      });
+      expect(wrongStageClaim.status).toBe(403);
+
+      // Eligible upgraded runner A sees the job and claims concurrently against eligible runner B — exactly one wins.
+      const inboxA = await ctx.post('/v1/shared/verification/inbox', ctx.runnerATok, {
+        ...envelope('a-inbox'),
+        scopeId: 'scope',
+        sessionId: sessA.sessionId,
+        sessionGeneration: sessA.generation,
+      });
+      expect(inboxA.status).toBe(200);
+      expect((inboxA.body.items as Array<{ jobId: string }>).map((i) => i.jobId)).toEqual([
+        job.jobId,
+      ]);
+
+      const [claimA, claimB] = await Promise.all([
+        ctx.post('/v1/shared/verification/claim', ctx.runnerATok, {
+          ...envelope('a-claim'),
+          runId: 'run-c2a',
+          scopeId: 'scope',
+          sessionId: sessA.sessionId,
+          sessionGeneration: sessA.generation,
+          processInstanceId: 'proc-a',
+          jobId: job.jobId,
+          expectedEligibilityGeneration: job.eligibilityGeneration,
+        }),
+        ctx.post('/v1/shared/verification/claim', ctx.runnerBTok, {
+          ...envelope('b-claim'),
+          runId: 'run-c2a',
+          scopeId: 'scope',
+          sessionId: sessB.sessionId,
+          sessionGeneration: sessB.generation,
+          processInstanceId: 'proc-b',
+          jobId: job.jobId,
+          expectedEligibilityGeneration: job.eligibilityGeneration,
+        }),
+      ]);
+      const statuses = [claimA.status, claimB.status].sort((x, y) => x - y);
+      expect(statuses).toEqual([200, 409]);
+      const winner =
+        claimA.status === 200
+          ? { body: claimA.body, tok: ctx.runnerATok, sess: sessA, proc: 'proc-a' }
+          : { body: claimB.body, tok: ctx.runnerBTok, sess: sessB, proc: 'proc-b' };
+
+      // Check-only lease authority: schema-valid ordinary outcome/review/qa_submit/git-state/publication calls hit real authority rejections (never 400).
+      const leaseToken = winner.body.token as string;
+      const leaseId = winner.body.leaseId as string;
+      const badOutcome = await ctx.post('/v1/shared/outcomes', winner.tok, {
+        ...envelope('bad-out'),
+        runId: 'run-c2a',
+        sessionId: winner.sess.sessionId,
+        generation: winner.sess.generation,
+        processInstanceId: winner.proc,
+        taskId: 'task-1',
+        assignmentId: leaseId,
+        attempt: 0,
+        token: leaseToken,
+        outcome: 'completed',
+        sourceDigest: c2aSha256('src'),
+        evidenceDigest: c2aSha256('ev'),
+        checks: [{ name: 'synthetic.check', status: 'pass', evidenceDigest: c2aSha256('chk') }],
+        artifacts: [
+          {
+            uri: 'https://example.invalid/ev',
+            digest: c2aSha256('art'),
+            shareWithTaskIds: [],
+            kind: 'evidence',
+          },
+        ],
+      });
+      expect([403, 409], JSON.stringify(badOutcome.body)).toContain(badOutcome.status);
+      const badReview = await ctx.post('/v1/shared/reviews', winner.tok, {
+        ...envelope('bad-rev'),
+        runId: 'run-c2a',
+        sessionId: winner.sess.sessionId,
+        generation: winner.sess.generation,
+        processInstanceId: winner.proc,
+        taskId: 'task-1',
+        assignmentId: leaseId,
+        attempt: 0,
+        token: leaseToken,
+        sourceDigest: c2aSha256('src'),
+        evidenceDigest: c2aSha256('ev'),
+        decision: 'SHIP',
+        feedback: 'no',
+      });
+      expect([403, 409], JSON.stringify(badReview.body)).toContain(badReview.status);
+      const badQa = await ctx.post('/v1/shared/qa/verdicts', winner.tok, {
+        ...envelope('bad-qa'),
+        runId: 'run-c2a',
+        sessionId: winner.sess.sessionId,
+        generation: winner.sess.generation,
+        processInstanceId: winner.proc,
+        assignmentId: leaseId,
+        token: leaseToken,
+        attempt: 0,
+        reviewedIntegrationSha: 'a'.repeat(40),
+        headSha: 'a'.repeat(40),
+        observedTreeSha: 'b'.repeat(40),
+        worktreeDirty: false,
+        verdict: 'QA_PASS',
+        criteriaChecks: [],
+        commandEvidence: [],
+        findings: [],
+      });
+      expect([403, 409], JSON.stringify(badQa.body)).toContain(badQa.status);
+      const badGitState = await ctx.post('/v1/shared/git-state', winner.tok, {
+        ...envelope('bad-gs'),
+        scopeId: 'scope',
+        runId: 'run-c2a',
+        sessionId: winner.sess.sessionId,
+        generation: winner.sess.generation,
+        assignmentId: leaseId,
+        processInstanceId: winner.proc,
+        token: leaseToken,
+        action: 'record_attempt',
+        taskId: 'task-1',
+        attempt: 0,
+        baseSha: 'a'.repeat(40),
+        sourceDigest: c2aSha256('src'),
+        reviewedSha: 'b'.repeat(40),
+      });
+      expect([403, 409], JSON.stringify(badGitState.body)).toContain(badGitState.status);
+      const badPub = await ctx.post('/v1/shared/pool-publication', winner.tok, {
+        ...envelope('bad-pub'),
+        scopeId: 'scope',
+        runId: 'run-c2a',
+        sessionId: winner.sess.sessionId,
+        generation: winner.sess.generation,
+        assignmentId: leaseId,
+        processInstanceId: winner.proc,
+        token: leaseToken,
+        action: 'intent',
+        taskId: 'task-1',
+        attempt: 0,
+        baseSha: 'a'.repeat(40),
+        sourceDigest: c2aSha256('src'),
+        reviewedSha: 'b'.repeat(40),
+      });
+      expect([403, 409], JSON.stringify(badPub.body)).toContain(badPub.status);
+      const runAfterNeg = ctx.store.getSharedRun('shared:c2a-dispatch', 'run-c2a')!;
+      expect(runAfterNeg.coordination!.outcomes).toHaveLength(0);
+      expect(runAfterNeg.coordination!.reviewBindings).toHaveLength(0);
+      expect(runAfterNeg.qaReports ?? []).toHaveLength(0);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('keeps verification authority strictly in verificationGrant.stages (isolated from ordinary roles) and grants zero ordinary verdict/publication rights', async () => {
+    const ctx = await openC2aDispatchHarness(kind);
+    try {
+      const t0 = ctx.clock.now().getTime();
+      const job = await ctx.seedPendingJob();
+
+      // Worker role WITH qa-only verificationGrant -> hidden and 403 on work check.
+      const sessWorkerQaGrant = await ctx.registerRunner(ctx.runnerBTok, {
+        reqId: 'c2a-iso-wqa',
+        poolId: 'pool-b',
+        hostId: 'host-b',
+        agentId: 'agent-b',
+        wsId: 'ws-b',
+        roles: ['worker'],
+        upgraded: true,
+        grantStages: ['qa'],
+        readiness: [ctx.makeOffer(t0)],
+      });
+      const wqaInbox = await ctx.post('/v1/shared/verification/inbox', ctx.runnerBTok, {
+        ...envelope('wqa-in'),
+        scopeId: 'scope',
+        sessionId: sessWorkerQaGrant.sessionId,
+        sessionGeneration: sessWorkerQaGrant.generation,
+      });
+      expect(wqaInbox.status).toBe(200);
+      expect(wqaInbox.body.items).toEqual([]);
+      const wqaClaim = await ctx.post('/v1/shared/verification/claim', ctx.runnerBTok, {
+        ...envelope('wqa-cl'),
+        runId: 'run-c2a',
+        scopeId: 'scope',
+        sessionId: sessWorkerQaGrant.sessionId,
+        sessionGeneration: sessWorkerQaGrant.generation,
+        processInstanceId: 'proc-wqa',
+        jobId: job.jobId,
+        expectedEligibilityGeneration: job.eligibilityGeneration,
+      });
+      expect(wqaClaim.status).toBe(403);
+
+      // Planner-only role WITH explicit work verificationGrant -> can see/claim work check, zero ordinary outcome/publication rights.
+      const sessPlannerWorkGrant = await ctx.registerRunner(ctx.runnerATok, {
+        reqId: 'c2a-iso-pw',
+        poolId: 'pool-a',
+        hostId: 'host-a',
+        agentId: 'agent-a',
+        wsId: 'ws-a',
+        roles: ['planner'],
+        upgraded: true,
+        grantStages: ['work'],
+        readiness: [ctx.makeOffer(t0)],
+      });
+      const pwInbox = await ctx.post('/v1/shared/verification/inbox', ctx.runnerATok, {
+        ...envelope('pw-in'),
+        scopeId: 'scope',
+        sessionId: sessPlannerWorkGrant.sessionId,
+        sessionGeneration: sessPlannerWorkGrant.generation,
+      });
+      expect(pwInbox.status).toBe(200);
+      expect((pwInbox.body.items as Array<{ jobId: string }>).map((i) => i.jobId)).toEqual([
+        job.jobId,
+      ]);
+      const pwClaim = await ctx.post('/v1/shared/verification/claim', ctx.runnerATok, {
+        ...envelope('pw-cl'),
+        runId: 'run-c2a',
+        scopeId: 'scope',
+        sessionId: sessPlannerWorkGrant.sessionId,
+        sessionGeneration: sessPlannerWorkGrant.generation,
+        processInstanceId: 'proc-pw',
+        jobId: job.jobId,
+        expectedEligibilityGeneration: job.eligibilityGeneration,
+      });
+      expect(pwClaim.status, JSON.stringify(pwClaim.body)).toBe(200);
+      const pwOutcome = await ctx.post('/v1/shared/outcomes', ctx.runnerATok, {
+        ...envelope('pw-out'),
+        runId: 'run-c2a',
+        sessionId: sessPlannerWorkGrant.sessionId,
+        generation: sessPlannerWorkGrant.generation,
+        processInstanceId: 'proc-pw',
+        taskId: 'task-1',
+        assignmentId: pwClaim.body.leaseId,
+        attempt: 0,
+        token: pwClaim.body.token,
+        outcome: 'completed',
+        sourceDigest: c2aSha256('src'),
+        evidenceDigest: c2aSha256('ev'),
+        checks: [{ name: 'synthetic.check', status: 'pass', evidenceDigest: c2aSha256('chk') }],
+        artifacts: [
+          {
+            uri: 'https://example.invalid/ev',
+            digest: c2aSha256('art'),
+            shareWithTaskIds: [],
+            kind: 'evidence',
+          },
+        ],
+      });
+      expect([403, 409], JSON.stringify(pwOutcome.body)).toContain(pwOutcome.status);
+    } finally {
+      await ctx.close();
+    }
+  });
+});
