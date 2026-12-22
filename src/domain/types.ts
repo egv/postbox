@@ -332,6 +332,7 @@ export interface CrewChangeRecord {
     | 'review_recovery_dispatch'
     | 'stepback'
     | 'quality_report'
+    | 'child_result'
     | 'embedded_capacity';
   key: string;
   payload: Record<string, unknown>;
