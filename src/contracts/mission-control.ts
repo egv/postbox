@@ -1,4 +1,12 @@
 import { Type, type Static, type TSchema } from '@sinclair/typebox';
+import { Value } from '@sinclair/typebox/value';
+import { VERIFICATION_STAGES, isValidCapabilityTag } from '../domain/placement-rules';
+import {
+  ASSERTION_FAILURE_REASONS,
+  UNAVAILABLE_VERIFICATION_REASONS,
+  UNKNOWN_VERIFICATION_REASONS,
+  isAssertionFailureReason,
+} from '../domain/verification';
 import type { PipelineStage, SanitizedStepCategory, WaitReason } from '../domain/wave1-types';
 import { MAX_RECENT_STEPS } from '../domain/step-telemetry';
 
@@ -17,6 +25,169 @@ function literals<const T extends string>(values: readonly T[]) {
 const nullable = <T extends TSchema>(schema: T) => Type.Union([schema, Type.Null()]);
 const count = Type.Integer({ minimum: 0 });
 const stage = literals(pipelineStages);
+
+export const GENERIC_VERIFICATION_CAPABILITY = 'required verification capability';
+export const MAX_VERIFICATION_WAIT_AGE_SECONDS = 31_536_000;
+export const MAX_VERIFICATION_REPLACEMENTS = 100;
+export const VERIFICATION_WAIT_REASONS = [
+  ...ASSERTION_FAILURE_REASONS,
+  ...UNAVAILABLE_VERIFICATION_REASONS,
+  ...UNKNOWN_VERIFICATION_REASONS,
+  'awaiting_verification',
+  'suspect_lease',
+  'replacement_exhausted',
+] as const;
+export const VERIFICATION_WAIT_ATTENTION = [
+  'waiting',
+  'timed_escalation',
+  'exhausted',
+  'suspect_ownership',
+  'assertion_failed',
+] as const;
+export const VERIFICATION_WAIT_ESCALATIONS = [
+  'none',
+  'timed_wait',
+  'replacement_exhausted',
+  'manual_triage',
+] as const;
+export const VERIFICATION_WAIT_NEXT_ACTIONS = [
+  'wait_for_capable_runner',
+  'inspect_timed_wait',
+  'inspect_exhausted_verification',
+  'inspect_suspect_ownership',
+  'review_assertion_failure',
+] as const;
+
+export type VerificationWaitReason = (typeof VERIFICATION_WAIT_REASONS)[number];
+export type VerificationWaitAttention = (typeof VERIFICATION_WAIT_ATTENTION)[number];
+export type VerificationWaitEscalation = (typeof VERIFICATION_WAIT_ESCALATIONS)[number];
+export type VerificationWaitNextAction = (typeof VERIFICATION_WAIT_NEXT_ACTIONS)[number];
+
+export const VerificationWaitDiagnosticSchema = Type.Object(
+  {
+    stage: literals(VERIFICATION_STAGES),
+    capability: Type.String({ minLength: 1, maxLength: 64 }),
+    ageSeconds: Type.Optional(
+      Type.Integer({ minimum: 0, maximum: MAX_VERIFICATION_WAIT_AGE_SECONDS }),
+    ),
+    replacementsUsed: Type.Optional(
+      Type.Integer({ minimum: 0, maximum: MAX_VERIFICATION_REPLACEMENTS }),
+    ),
+    maxReplacements: Type.Optional(
+      Type.Integer({ minimum: 0, maximum: MAX_VERIFICATION_REPLACEMENTS }),
+    ),
+    reason: literals(VERIFICATION_WAIT_REASONS),
+    attention: literals(VERIFICATION_WAIT_ATTENTION),
+    needsTriage: Type.Boolean(),
+    escalation: literals(VERIFICATION_WAIT_ESCALATIONS),
+    nextAction: literals(VERIFICATION_WAIT_NEXT_ACTIONS),
+  },
+  { additionalProperties: false },
+);
+export type VerificationWaitDiagnostic = Static<typeof VerificationWaitDiagnosticSchema>;
+
+const SENSITIVE_CAPABILITY_PATTERN =
+  /(?:bearer|password|secret|credential|tok_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|akia)/i;
+const SK_SECRET_PREFIX_PATTERN = /(?:^|[:._-])sk-/i;
+const OPAQUE_TOKEN_SEGMENT_PATTERN = /[A-Za-z0-9_-]{24,}/;
+
+function hasWhitespaceOrControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return true;
+  }
+  return /\s/.test(value);
+}
+
+export function isSafeVerificationCapabilityDisplay(value: unknown): value is string {
+  if (value === GENERIC_VERIFICATION_CAPABILITY) return true;
+  if (!isValidCapabilityTag(value)) return false;
+  if (
+    value.includes('/') ||
+    value.includes('..') ||
+    value.includes('://') ||
+    hasWhitespaceOrControlChar(value) ||
+    SENSITIVE_CAPABILITY_PATTERN.test(value) ||
+    SK_SECRET_PREFIX_PATTERN.test(value) ||
+    OPAQUE_TOKEN_SEGMENT_PATTERN.test(value)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function isValidVerificationWaitDiagnostic(
+  value: unknown,
+): value is VerificationWaitDiagnostic {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  if (!Value.Check(VerificationWaitDiagnosticSchema, value)) return false;
+  if (!isSafeVerificationCapabilityDisplay(value.capability)) return false;
+
+  const { replacementsUsed, maxReplacements } = value;
+  if (
+    replacementsUsed !== undefined &&
+    maxReplacements !== undefined &&
+    replacementsUsed > maxReplacements
+  ) {
+    return false;
+  }
+
+  const assertionFailure = isAssertionFailureReason(value.reason);
+  switch (value.attention) {
+    case 'waiting':
+      return (
+        value.needsTriage === false &&
+        value.escalation === 'none' &&
+        value.nextAction === 'wait_for_capable_runner' &&
+        !assertionFailure &&
+        value.reason !== 'suspect_lease' &&
+        value.reason !== 'replacement_exhausted'
+      );
+    case 'timed_escalation':
+      return (
+        value.needsTriage === true &&
+        value.escalation === 'timed_wait' &&
+        value.nextAction === 'inspect_timed_wait' &&
+        !assertionFailure &&
+        value.reason !== 'suspect_lease'
+      );
+    case 'exhausted':
+      if (
+        value.needsTriage !== true ||
+        (value.escalation !== 'replacement_exhausted' && value.escalation !== 'manual_triage') ||
+        value.nextAction !== 'inspect_exhausted_verification' ||
+        assertionFailure ||
+        value.reason === 'suspect_lease'
+      ) {
+        return false;
+      }
+      if (
+        value.escalation === 'replacement_exhausted' &&
+        replacementsUsed !== undefined &&
+        maxReplacements !== undefined &&
+        replacementsUsed !== maxReplacements
+      ) {
+        return false;
+      }
+      return true;
+    case 'suspect_ownership':
+      return (
+        value.needsTriage === true &&
+        value.escalation === 'none' &&
+        value.nextAction === 'inspect_suspect_ownership' &&
+        !assertionFailure &&
+        value.reason !== 'replacement_exhausted'
+      );
+    case 'assertion_failed':
+      return (
+        value.needsTriage === true &&
+        value.escalation === 'none' &&
+        value.nextAction === 'review_assertion_failure' &&
+        assertionFailure
+      );
+  }
+}
+
 const waitReasons = [
   'none',
   'waiting_on_planner',
@@ -66,6 +237,7 @@ const waitDiagnostic = Type.Object({
   dependencyIds: Type.Optional(Type.Array(Type.String())),
   preferredActorId: Type.Optional(Type.String()),
   remainingSeconds: Type.Optional(count),
+  verificationWait: Type.Optional(VerificationWaitDiagnosticSchema),
 });
 export type WaitDiagnostic = Static<typeof waitDiagnostic>;
 

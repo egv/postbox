@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
 import { GitHubFailure, type GitHubClient } from '../adapters/github';
+import {
+  isValidVerificationWaitDiagnostic,
+  type VerificationWaitDiagnostic,
+} from '../contracts/mission-control';
 import { PostboxError } from '../domain/errors';
 import { newId } from '../domain/ids';
 import type { Clock } from '../domain/clock';
@@ -13,6 +17,14 @@ import {
   type SharedScopeRecord,
   type SharedProjectionIntent,
 } from '../domain/shared';
+import {
+  VERIFICATION_WAIT_ATTENTION_LABELS,
+  VERIFICATION_WAIT_ESCALATION_LABELS,
+  VERIFICATION_WAIT_NEXT_ACTION_LABELS,
+  VERIFICATION_WAIT_REASON_LABELS,
+  VERIFICATION_WAIT_STAGE_LABELS,
+  formatVerificationWaitAge,
+} from '../domain/verification-wait';
 import type { PipelineStage } from '../domain/wave1-types';
 import {
   formatCapabilityStarvationDetail,
@@ -147,6 +159,126 @@ export function renderCapabilityStarvationNotice(
     });
     return label ? `- ${escapeMarkdown(label)} — ${detail}` : `- ${detail}`;
   });
+}
+
+/** One validated verification wait diagnostic prepared for pure notice formatting. */
+export interface VerificationWaitNoticeInput {
+  readonly label?: string;
+  readonly diagnostic: VerificationWaitDiagnostic;
+  readonly eventKey?: string;
+}
+
+const MAX_WAIT_NOTICE_LABEL_LENGTH = 120;
+const SENSITIVE_NOTICE_LABEL_PATTERN =
+  /(?:bearer|password|secret|credential|tok_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|akia)/i;
+const SK_SECRET_LABEL_PREFIX_PATTERN = /(?:^|[\s:._-])sk-/i;
+const OPAQUE_NOTICE_TOKEN_PATTERN = /[A-Za-z0-9_-]{24,}/;
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function sanitizeNoticeLabel(label: unknown): string | undefined {
+  if (typeof label !== 'string' || hasControlChar(label)) return undefined;
+  const trimmed = label.trim().replace(/\s+/g, ' ');
+  if (trimmed.length === 0 || trimmed.length > MAX_WAIT_NOTICE_LABEL_LENGTH) return undefined;
+  if (
+    trimmed.includes('~/') ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('..') ||
+    trimmed.includes('://') ||
+    SENSITIVE_NOTICE_LABEL_PATTERN.test(trimmed) ||
+    SK_SECRET_LABEL_PREFIX_PATTERN.test(trimmed) ||
+    OPAQUE_NOTICE_TOKEN_PATTERN.test(trimmed)
+  ) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+/**
+ * Pure within-event deduplication key for a validated verification wait notice.
+ * Returns `null` when the diagnostic fails contract validation. Excludes `ageSeconds`
+ * so repeated alerts for the same event do not duplicate solely from elapsed time.
+ * Never echoes `eventKey` into rendered output. Cross-snapshot durable emission,
+ * projector wiring, and transition binding are deferred to later integration.
+ */
+export function verificationWaitNoticeKey(notice: VerificationWaitNoticeInput): string | null {
+  if (
+    !notice ||
+    typeof notice !== 'object' ||
+    !isValidVerificationWaitDiagnostic(notice.diagnostic)
+  )
+    return null;
+  const d = notice.diagnostic;
+  const safeLabel = sanitizeNoticeLabel(notice.label) ?? '';
+  const eventKey = typeof notice.eventKey === 'string' ? notice.eventKey.trim() : '';
+  return JSON.stringify([
+    safeLabel,
+    eventKey,
+    d.stage,
+    d.attention,
+    d.escalation,
+    d.reason,
+    d.capability,
+    d.replacementsUsed ?? null,
+    d.maxReplacements ?? null,
+    d.nextAction,
+  ]);
+}
+
+/**
+ * Pure, side-effect-free formatter for safe verification wait notice lines.
+ * Performs no I/O, no GitHub sends, no store writes, and no `SharedProjectionIntent`
+ * creation. Invalid/contradictory diagnostics are skipped, duplicate notices within
+ * the same event emit at most once in first-seen order, and `eventKey` is never
+ * echoed. Cross-snapshot durable emission, projector wiring, and transition binding
+ * are deferred to later integration.
+ */
+export function renderVerificationWaitNotices(
+  notices: readonly VerificationWaitNoticeInput[],
+): string[] {
+  if (!notices.length) return [];
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  for (const notice of notices) {
+    const key = verificationWaitNoticeKey(notice);
+    if (key === null || seen.has(key)) continue;
+    seen.add(key);
+
+    const d = notice.diagnostic;
+    const safeLabel = sanitizeNoticeLabel(notice.label);
+    const parts = [
+      VERIFICATION_WAIT_STAGE_LABELS[d.stage],
+      VERIFICATION_WAIT_ATTENTION_LABELS[d.attention],
+      VERIFICATION_WAIT_REASON_LABELS[d.reason],
+      `capability: ${escapeMarkdown(d.capability)}`,
+    ];
+
+    if (d.ageSeconds !== undefined) {
+      parts.push(`age: ${formatVerificationWaitAge(d.ageSeconds)}`);
+    }
+    if (d.replacementsUsed !== undefined && d.maxReplacements !== undefined) {
+      parts.push(`replacements: ${d.replacementsUsed}/${d.maxReplacements}`);
+    } else if (d.replacementsUsed !== undefined) {
+      parts.push(`replacements used: ${d.replacementsUsed}`);
+    } else if (d.maxReplacements !== undefined) {
+      parts.push(`max replacements: ${d.maxReplacements}`);
+    }
+    if (d.escalation !== 'none') {
+      parts.push(`escalation: ${VERIFICATION_WAIT_ESCALATION_LABELS[d.escalation]}`);
+    }
+    parts.push(`next: ${VERIFICATION_WAIT_NEXT_ACTION_LABELS[d.nextAction]}`);
+
+    const summary = parts.join(' | ');
+    lines.push(safeLabel ? `- ${escapeMarkdown(safeLabel)} — ${summary}` : `- ${summary}`);
+  }
+  return lines;
 }
 
 const stageLabels: Record<PipelineStage, CanonicalGitHubStageLabel> = {

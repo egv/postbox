@@ -7,7 +7,9 @@ import {
   MissionControlQuerySchema,
   MissionControlSnapshotSchema,
   RunBoardProjectionSchema,
+  isValidVerificationWaitDiagnostic,
   type CrewBoardResponse,
+  type VerificationWaitDiagnostic,
   type WaitDiagnostic,
 } from '../../contracts/mission-control';
 import { PostboxError } from '../../domain/errors';
@@ -293,12 +295,39 @@ const waitLabels: Record<WaitDiagnostic['code'], string> = {
   awaiting_owner_input: 'Waiting for author input',
 };
 
+function projectVerificationWait(value: unknown): VerificationWaitDiagnostic | undefined {
+  if (!isValidVerificationWaitDiagnostic(value)) return undefined;
+  const projected: VerificationWaitDiagnostic = {
+    stage: value.stage,
+    capability: value.capability,
+    reason: value.reason,
+    attention: value.attention,
+    needsTriage: value.needsTriage,
+    escalation: value.escalation,
+    nextAction: value.nextAction,
+  };
+  if (value.ageSeconds !== undefined) projected.ageSeconds = value.ageSeconds;
+  if (value.replacementsUsed !== undefined) projected.replacementsUsed = value.replacementsUsed;
+  if (value.maxReplacements !== undefined) projected.maxReplacements = value.maxReplacements;
+  return projected;
+}
+
+/** Sanitize a wait diagnostic for public projection, withholding invalid verificationWait data. */
+export function sanitizePublicWaitDiagnostic(
+  wait: WaitDiagnostic,
+  labels: ReadonlyMap<string, string> = new Map(),
+): WaitDiagnostic {
+  return publicWait(wait, labels);
+}
+
 function publicWait(wait: WaitDiagnostic, labels: ReadonlyMap<string, string>): WaitDiagnostic {
+  const verificationWait = projectVerificationWait(wait.verificationWait);
   return {
     code: wait.code,
     detail: waitLabels[wait.code],
     ...(wait.dependencyIds ? { dependencyIds: safeTasks(wait.dependencyIds, labels) } : {}),
     ...(wait.remainingSeconds === undefined ? {} : { remainingSeconds: wait.remainingSeconds }),
+    ...(verificationWait ? { verificationWait } : {}),
   };
 }
 
@@ -1175,6 +1204,165 @@ function addAttention(target, item, compact = false) {
     if (!compact) target.append(el('span', detail, 'muted'));
   }
 }
+const vwGenericCapability = 'required verification capability';
+const vwMaxAgeSeconds = 31536000;
+const vwMaxReplacements = 100;
+const vwStageLabels = { work: 'Work', review: 'Review', qa: 'QA' };
+const vwAttentionLabels = {
+  waiting: 'Waiting (non-triage)',
+  timed_escalation: 'Timed escalation',
+  exhausted: 'Verification exhausted',
+  suspect_ownership: 'Suspect ownership',
+  assertion_failed: 'Assertion failed',
+};
+const vwEscalationLabels = {
+  none: 'None',
+  timed_wait: 'Timed wait escalation',
+  replacement_exhausted: 'Replacement budget exhausted',
+  manual_triage: 'Manual triage required',
+};
+const vwReasonLabels = {
+  assertion_failed: 'Assertion failed',
+  build_or_validation_failed: 'Build or validation failed',
+  contract_or_output_mismatch: 'Contract or output mismatch',
+  profile_unavailable: 'Verification profile unavailable',
+  dependency_unavailable: 'Verification dependency unavailable',
+  runtime_unavailable: 'Verification runtime unavailable',
+  sandbox_denied: 'Verification sandbox denied',
+  fixture_unavailable: 'Verification fixture unavailable',
+  execution_interrupted: 'Verification execution interrupted',
+  execution_timed_out: 'Verification execution timed out',
+  input_unavailable: 'Verification input unavailable',
+  unknown_outcome: 'Unknown verification outcome',
+  unknown_reason: 'Unknown verification reason',
+  untrusted_observation: 'Untrusted verification observation',
+  missing_evidence: 'Missing verification evidence',
+  contradictory_observation: 'Contradictory verification observation',
+  mixed_observations: 'Mixed verification observations',
+  awaiting_verification: 'Awaiting verification',
+  suspect_lease: 'Suspect verification lease',
+  replacement_exhausted: 'Verification replacement budget exhausted',
+};
+const vwNextActionLabels = {
+  wait_for_capable_runner: 'Wait for a capable verification runner',
+  inspect_timed_wait: 'Inspect timed verification wait',
+  inspect_exhausted_verification: 'Inspect exhausted verification',
+  inspect_suspect_ownership: 'Inspect suspect lease ownership',
+  review_assertion_failure: 'Review verification assertion failure',
+};
+const vwAssertionReasons = new Set([
+  'assertion_failed',
+  'build_or_validation_failed',
+  'contract_or_output_mismatch',
+]);
+const vwCapRe = /^[A-Za-z0-9._:-]{1,64}$/;
+const vwSensitiveCapRe = /(?:bearer|password|secret|credential|tok_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|akia)/i;
+const vwSkCapRe = /(?:^|[:._-])sk-/i;
+const vwOpaqueCapRe = /[A-Za-z0-9_-]{24,}/;
+function isSafeVwCapability(value) {
+  if (value === vwGenericCapability) return true;
+  if (typeof value !== 'string' || !vwCapRe.test(value)) return false;
+  if (value.toLowerCase() === 'qa') return false;
+  if (value.includes('..') || value.includes('://')) return false;
+  if (vwSensitiveCapRe.test(value) || vwSkCapRe.test(value) || vwOpaqueCapRe.test(value)) return false;
+  return true;
+}
+function isBoundedInt(value, max) {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= max;
+}
+function safeVerificationWait(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (!Object.hasOwn(vwStageLabels, raw.stage)) return null;
+  if (!Object.hasOwn(vwAttentionLabels, raw.attention)) return null;
+  if (!Object.hasOwn(vwEscalationLabels, raw.escalation)) return null;
+  if (!Object.hasOwn(vwReasonLabels, raw.reason)) return null;
+  if (!Object.hasOwn(vwNextActionLabels, raw.nextAction)) return null;
+  if (typeof raw.needsTriage !== 'boolean') return null;
+  if (!isSafeVwCapability(raw.capability)) return null;
+  const ageSeconds = raw.ageSeconds;
+  const replacementsUsed = raw.replacementsUsed;
+  const maxReplacements = raw.maxReplacements;
+  if (ageSeconds !== undefined && !isBoundedInt(ageSeconds, vwMaxAgeSeconds)) return null;
+  if (replacementsUsed !== undefined && !isBoundedInt(replacementsUsed, vwMaxReplacements)) return null;
+  if (maxReplacements !== undefined && !isBoundedInt(maxReplacements, vwMaxReplacements)) return null;
+  if (replacementsUsed !== undefined && maxReplacements !== undefined && replacementsUsed > maxReplacements) return null;
+  const isAssertion = vwAssertionReasons.has(raw.reason);
+  if (raw.attention === 'waiting') {
+    if (raw.needsTriage !== false || raw.escalation !== 'none' || raw.nextAction !== 'wait_for_capable_runner' || isAssertion || raw.reason === 'suspect_lease' || raw.reason === 'replacement_exhausted') return null;
+  } else if (raw.attention === 'timed_escalation') {
+    if (raw.needsTriage !== true || raw.escalation !== 'timed_wait' || raw.nextAction !== 'inspect_timed_wait' || isAssertion || raw.reason === 'suspect_lease') return null;
+  } else if (raw.attention === 'exhausted') {
+    if (raw.needsTriage !== true || (raw.escalation !== 'replacement_exhausted' && raw.escalation !== 'manual_triage') || raw.nextAction !== 'inspect_exhausted_verification' || isAssertion || raw.reason === 'suspect_lease') return null;
+    if (raw.escalation === 'replacement_exhausted' && replacementsUsed !== undefined && maxReplacements !== undefined && replacementsUsed !== maxReplacements) return null;
+  } else if (raw.attention === 'suspect_ownership') {
+    if (raw.needsTriage !== true || raw.escalation !== 'none' || raw.nextAction !== 'inspect_suspect_ownership' || isAssertion || raw.reason === 'replacement_exhausted') return null;
+  } else if (raw.attention === 'assertion_failed') {
+    if (raw.needsTriage !== true || raw.escalation !== 'none' || raw.nextAction !== 'review_assertion_failure' || !isAssertion) return null;
+  }
+  const clean = {
+    stage: raw.stage,
+    capability: raw.capability,
+    reason: raw.reason,
+    attention: raw.attention,
+    needsTriage: raw.needsTriage,
+    escalation: raw.escalation,
+    nextAction: raw.nextAction,
+  };
+  if (ageSeconds !== undefined) clean.ageSeconds = ageSeconds;
+  if (replacementsUsed !== undefined) clean.replacementsUsed = replacementsUsed;
+  if (maxReplacements !== undefined) clean.maxReplacements = maxReplacements;
+  return clean;
+}
+function formatVwAge(seconds) {
+  if (seconds < 60) return seconds + 's';
+  if (seconds < 3600) {
+    const mins = Math.floor(seconds / 60);
+    const secs = seconds % 60;
+    return secs === 0 ? mins + 'm' : mins + 'm ' + secs + 's';
+  }
+  if (seconds < 86400) {
+    const hrs = Math.floor(seconds / 3600);
+    const mins = Math.floor((seconds % 3600) / 60);
+    return mins === 0 ? hrs + 'h' : hrs + 'h ' + mins + 'm';
+  }
+  const days = Math.floor(seconds / 86400);
+  const hrs = Math.floor((seconds % 86400) / 3600);
+  return hrs === 0 ? days + 'd' : days + 'd ' + hrs + 'h';
+}
+function formatVwReplacements(vw) {
+  if (vw.replacementsUsed !== undefined && vw.maxReplacements !== undefined) return 'Replacements: ' + vw.replacementsUsed + '/' + vw.maxReplacements;
+  if (vw.replacementsUsed !== undefined) return 'Replacements used: ' + vw.replacementsUsed;
+  if (vw.maxReplacements !== undefined) return 'Max replacements: ' + vw.maxReplacements;
+  return null;
+}
+function formatVerificationWaitLine(vw) {
+  const parts = [
+    vwStageLabels[vw.stage],
+    vwAttentionLabels[vw.attention],
+    vwReasonLabels[vw.reason],
+    vw.capability,
+  ];
+  if (vw.escalation !== 'none') parts.push(vwEscalationLabels[vw.escalation]);
+  if (vw.ageSeconds !== undefined) parts.push(formatVwAge(vw.ageSeconds));
+  const rep = formatVwReplacements(vw);
+  if (rep) parts.push(rep);
+  parts.push('Next: ' + vwNextActionLabels[vw.nextAction]);
+  return parts.join(' · ');
+}
+function appendVerificationWaitBox(target, vw) {
+  const box = el('div', undefined, 'insp-box');
+  box.append(el('div', 'Verification Wait Diagnostic', 'insp-kicker'));
+  const status = [vwStageLabels[vw.stage], vwAttentionLabels[vw.attention]];
+  if (vw.escalation !== 'none') status.push(vwEscalationLabels[vw.escalation]);
+  box.append(el('p', status.join(' · '), vw.needsTriage ? 'tag amber' : 'muted'));
+  box.append(el('p', 'Capability: ' + vw.capability, 'muted'));
+  box.append(el('p', 'Reason: ' + vwReasonLabels[vw.reason], 'muted'));
+  if (vw.ageSeconds !== undefined) box.append(el('p', 'Wait age: ' + formatVwAge(vw.ageSeconds), 'muted'));
+  const rep = formatVwReplacements(vw);
+  if (rep) box.append(el('p', rep, 'muted'));
+  box.append(el('p', 'Next action: ' + vwNextActionLabels[vw.nextAction], 'muted'));
+  target.append(box);
+}
 const silence = (pulse) => 'Silent ' + Math.floor(pulse.silentSeconds / 60) + 'm';
 const tokens = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 });
 const cost = new Intl.NumberFormat('en-US', { maximumFractionDigits: 6, useGrouping: false });
@@ -1547,6 +1735,8 @@ function paintBoard(board) {
     target.append(board.waitReason === 'waiting_on_operator_triage'
       ? el('p', 'Planning is blocked. Operator attention required.', 'tag amber')
       : el('p', 'Waiting for the task plan.', 'muted'));
+    const boardVw = safeVerificationWait(board.waitDiagnostic?.verificationWait);
+    if (boardVw) target.append(el('p', formatVerificationWaitLine(boardVw), boardVw.needsTriage ? 'tag amber' : 'muted'));
     boardTimelines = timelines;
     return;
   }
@@ -1636,6 +1826,8 @@ function paintBoard(board) {
         } else if (!task.attention?.length && task.waitDiagnostic && task.stage !== 'delivered') {
           card.append(el('p', scrub(task.waitDiagnostic.detail), 'muted'));
         }
+        const taskVw = task.stage !== 'delivered' ? safeVerificationWait(task.waitDiagnostic?.verificationWait) : null;
+        if (taskVw) card.append(el('p', formatVerificationWaitLine(taskVw), taskVw.needsTriage ? 'tag amber' : 'muted'));
 
         const pills = el('div', undefined, 'pills');
         addAttention(pills, task);
@@ -1848,6 +2040,9 @@ function paintInspector(board, detail) {
     );
   }
   insp.append(stepBox);
+
+  const inspVw = task.stage !== 'delivered' ? safeVerificationWait(task.waitDiagnostic?.verificationWait) : null;
+  if (inspVw) appendVerificationWaitBox(insp, inspVw);
 
   const fullDesc = scrub(rawTask?.description || task.description || task.title || '');
   if (fullDesc) {
