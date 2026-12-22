@@ -947,9 +947,21 @@ export interface SharedGitHubProjection {
 }
 
 export type SharedBlocker = NonNullable<SharedOutcomeInput['blocker']>;
+export interface SharedChildResultBinding {
+  sessionId: string;
+  generation: number;
+  planningAttempt: number;
+  planningAssignmentId: string;
+  noticeMessageId: string;
+  taskId: string;
+  attempt: number;
+  assignmentId: string;
+  evidenceDigest: string;
+}
 export interface SharedChangeRequestInput extends SharedEnvelope {
   runId: string;
   blocker: SharedBlocker;
+  childResult?: SharedChildResultBinding;
 }
 export interface SharedChangeView {
   requestId: string;

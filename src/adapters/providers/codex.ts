@@ -121,6 +121,16 @@ async function plannerArgs(args: string[], allowNoAction = false) {
             required: ['action'],
             properties: { action: { const: 'no_action' } },
           },
+          {
+            type: 'object',
+            additionalProperties: false,
+            required: ['action', 'classification', 'reason'],
+            properties: {
+              action: { const: 'request_change' },
+              classification: { const: 'in_scope_prerequisite' },
+              reason: text,
+            },
+          },
         ],
       }
     : planSchema;

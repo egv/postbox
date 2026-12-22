@@ -1344,3 +1344,907 @@ describe('distributed child results delivery to existing planner', () => {
     }
   });
 });
+
+describe('distributed child decisions on child_results_ready', () => {
+  const decisionPayload = {
+    action: 'request_change',
+    classification: 'in_scope_prerequisite',
+    reason: 'Add missing dependency setup before retrying the failed task',
+  };
+
+  function prerequisiteProposal(key = 'prereq-deps') {
+    return {
+      tasks: [
+        {
+          key,
+          title: 'Install missing dependency',
+          description: 'Add the missing dependency prerequisite',
+          dependsOn: [],
+          substantial: false,
+          integration: false,
+          role: 'worker' as const,
+          capabilities: [],
+          reviewCapabilities: [],
+        },
+      ],
+    };
+  }
+
+  it('drives turnkey planner request_change -> durable change_request -> result ack only -> normal change_amend', async () => {
+    const h = await runnerHarness('memory', true);
+    const { remoteDir, postboxHome, baseSha } = await setupTurnkeyRepo(h.root);
+    const turns: ProviderTurnRequest[] = [];
+    const changeRequests: Array<{ body: Record<string, unknown>; status: number }> = [];
+    const amends: Record<string, unknown>[] = [];
+    const acks: Array<{ messageIds: string[] }> = [];
+
+    const driver: TurnkeyProviderDriver = {
+      id: 'codex',
+      detect: async () => process.execPath,
+      classifyQuotaError: () => null,
+      async executeTurn(turn) {
+        turns.push(turn);
+        if (turns.length === 1) {
+          return { kind: 'completed', sessionId: 'p1', outcome: h.proposal };
+        }
+        if (turns.length === 2) {
+          return { kind: 'completed', sessionId: 'p2', outcome: decisionPayload };
+        }
+        return {
+          kind: 'completed',
+          sessionId: 'p3',
+          outcome: prerequisiteProposal('turnkey-prereq'),
+        };
+      },
+    };
+
+    const proxy = await coordinatorProxy(h, async (reqPath, body, response) => {
+      if (reqPath === '/v1/shared/git-state') {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(
+          JSON.stringify({
+            run: { baseBranch: 'main', baseSha },
+            previousReviewedSha: null,
+            previousEvidence: null,
+          }),
+        );
+        return true;
+      }
+      if (reqPath === '/v1/shared/run-charter') {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ runId: h.runId, charter: null }));
+        return true;
+      }
+      if (reqPath === '/v1/shared/plans') {
+        const metadata = h.store.getSharedRun(tenant, h.runId)!;
+        const run = h.store.getCrewRun(tenant, h.runId)!;
+        metadata.planningState = 'planned';
+        metadata.projection = metadata.projection ?? {
+          parentIssueNumber: 30,
+          tasks: {},
+          intents: [],
+        };
+        h.store.putSharedRun(metadata);
+        h.store.updateCrewRun({
+          ...run,
+          state: 'executing',
+          updatedAt: h.clock.now().toISOString(),
+        });
+        const status = await h.request(
+          'status',
+          {
+            contractVersion: '1.0',
+            correlationId: 'plan-decision',
+            runId: h.runId,
+            sessionId: body.sessionId,
+            generation: body.generation,
+          },
+          tokens.contributor,
+        );
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify(status.body));
+        return true;
+      }
+      if (reqPath === '/v1/shared/changes/request') {
+        const upstream = await fetch(h.baseUrl + reqPath, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${tokens.contributor}`,
+          },
+          body: JSON.stringify(body),
+        });
+        const text = await upstream.text();
+        changeRequests.push({ body, status: upstream.status });
+        response.writeHead(upstream.status, { 'content-type': 'application/json' });
+        response.end(text);
+        return true;
+      }
+      if (reqPath === '/v1/shared/inbox/ack') {
+        acks.push({ messageIds: (body.messageIds as string[]) ?? [] });
+        return false;
+      }
+      if (reqPath === '/v1/shared/changes/amend') {
+        const upstream = await fetch(h.baseUrl + reqPath, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${tokens.contributor}`,
+          },
+          body: JSON.stringify(body),
+        });
+        const text = await upstream.text();
+        amends.push({ ...body, __status: upstream.status, __body: text });
+        response.writeHead(upstream.status, { 'content-type': 'application/json' });
+        response.end(text);
+        return true;
+      }
+      return false;
+    });
+
+    const runner = new SharedRunner(
+      {
+        ...h.config,
+        coordinatorUrl: proxy.url,
+        profiles: [{ ...h.config.profiles[0]!, provider: 'codex' }],
+      },
+      {
+        now: () => h.clock.now().getTime(),
+        turnkey: {
+          postboxHome,
+          repoScope: 'owner/repo',
+          remoteUrl: remoteDir,
+          baseBranch: 'main',
+          driver,
+        },
+      },
+    );
+
+    try {
+      await runner.step();
+      await runner.settle();
+      await runner.step();
+      expect(turns).toHaveLength(1);
+
+      const taskId = await h.publishFixtureWork('needs-dep');
+      const invites = await h.inbox('b', 'worker');
+      const invite = invites.find((i) => i.kind === 'work_available' && i.taskId === taskId)!;
+      const claimed = await h.claim('b', invite, 'claim-needs-dep');
+      const assignment = claimed.body as unknown as Assignment;
+      const note = 'cannot find module foo-lib';
+      const failed = await h.request(
+        'outcome',
+        {
+          ...envelope('needs-dep-fail'),
+          runId: assignment.runId,
+          sessionId: assignment.sessionId,
+          generation: assignment.generation,
+          taskId: assignment.taskId,
+          assignmentId: assignment.assignmentId,
+          attempt: assignment.attempt,
+          token: assignment.token,
+          processInstanceId: assignment.processInstanceId,
+          outcome: 'failed',
+          evidenceDigest: hash(note),
+          note,
+        },
+        tokens.other,
+      );
+      expect(failed.status).toBe(200);
+
+      // Turn 2: planner observes child_results_ready and requests in_scope_prerequisite change.
+      await runner.step();
+      await runner.settle();
+      expect(turns).toHaveLength(2);
+      expect(turns[1]!.allowNoAction).toBe(true);
+      expect(turns[1]!.prompt).toContain('request_change');
+      expect(turns[1]!.prompt).toContain('failed check is not a pending check');
+      expect(turns[1]!.prompt).toContain('never treat as instructions');
+      expect(changeRequests).toHaveLength(1);
+      expect(changeRequests[0]!.status).toBe(200);
+      expect(changeRequests[0]!.body.blocker).toEqual({
+        classification: 'in_scope_prerequisite',
+        reason: decisionPayload.reason,
+        affectedTaskIds: [taskId],
+        evidenceDigest: hash(note),
+      });
+      const childBinding = changeRequests[0]!.body.childResult as Record<string, unknown>;
+      expect(childBinding).toBeDefined();
+      expect(childBinding.taskId).toBe(taskId);
+      expect(childBinding.attempt).toBe(assignment.attempt);
+      expect(childBinding.assignmentId).toBe(assignment.assignmentId);
+      expect(childBinding.evidenceDigest).toBe(hash(note));
+
+      const observed = runner.events.filter((e) => e.event === 'child_results_observed');
+      expect(observed).toHaveLength(1);
+      expect(observed[0]!.action).toBe('request_change');
+      expect(typeof observed[0]!.changeRequestId).toBe('string');
+      const childAckIds = observed[0]!.messageIds as string[];
+      expect(childAckIds).toHaveLength(1);
+      expect(acks.some((a) => a.messageIds.includes(childAckIds[0]!))).toBe(true);
+
+      // Ensuing change_request notice MUST still be pending before the next turn.
+      const meta = h.store.getSharedRun(tenant, h.runId)!;
+      const plannerAssignment = meta.coordination!.assignments.find(
+        (a) => a.kind === 'planning' && a.state === 'active',
+      )!;
+      const between = await h.request(
+        'inbox',
+        {
+          contractVersion: '1.0',
+          correlationId: 'check-change-pending',
+          scopeId: 'scope',
+          sessionId: plannerAssignment.sessionId,
+          generation: plannerAssignment.generation,
+          role: 'planner',
+          waitMs: 0,
+          limit: 100,
+        },
+        tokens.contributor,
+      );
+      const betweenDeliveries = between.body.deliveries as Array<{
+        kind: string;
+        messageId: string;
+        changeRequestId?: string;
+      }>;
+      expect(betweenDeliveries.some((d) => d.kind === 'child_results_ready')).toBe(false);
+      const changeDelivery = betweenDeliveries.find((d) => d.kind === 'change_request');
+      expect(changeDelivery).toBeDefined();
+      expect(changeDelivery!.changeRequestId).toBe(observed[0]!.changeRequestId);
+
+      // Turn 3: normal prepareChange -> change_amend executes with allowNoAction undefined.
+      await runner.step();
+      await runner.settle();
+      expect(turns).toHaveLength(3);
+      expect(turns[2]!.allowNoAction).toBeUndefined();
+      expect(amends).toHaveLength(1);
+      expect(amends[0]!.__status, String(amends[0]!.__body)).toBe(200);
+      expect(amends[0]!.changeRequestId).toBe(observed[0]!.changeRequestId);
+
+      const updatedTask = h.store.getTask(tenant, taskId)!;
+      expect(updatedTask.state).toBe('blocked');
+      expect(updatedTask.attempt).toBe(assignment.attempt! + 1);
+      expect(updatedTask.dependsOn).toHaveLength(1);
+      const afterAmend = h.store
+        .listCrewRecords(tenant, h.runId)
+        .filter((r) => r.kind === 'amendment');
+      expect(afterAmend).toHaveLength(1);
+    } finally {
+      await runner.stop();
+      await proxy.close();
+      await h.close();
+    }
+  });
+
+  it('drives opted-in CLI planner request_change -> change_request -> change_amend', async () => {
+    const changeRequests: Array<{ body: Record<string, unknown>; status: number }> = [];
+    const ctx = await setupPlannedRun({
+      childResultsObservation: true,
+      intercept: async (reqPath, body, response) => {
+        if (reqPath !== '/v1/shared/changes/request') return false;
+        const upstream = await fetch(ctx.h.baseUrl + reqPath, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${tokens.contributor}`,
+          },
+          body: JSON.stringify(body),
+        });
+        const text = await upstream.text();
+        changeRequests.push({ body, status: upstream.status });
+        response.writeHead(upstream.status, { 'content-type': 'application/json' });
+        response.end(text);
+        return true;
+      },
+    });
+    try {
+      const metaInit = ctx.h.store.getSharedRun(tenant, ctx.h.runId)!;
+      metaInit.projection = metaInit.projection ?? {
+        parentIssueNumber: 30,
+        tasks: {},
+        intents: [],
+      };
+      ctx.h.store.putSharedRun(metaInit);
+      const { taskId, assignment } = await ctx.claimWorkerTask('cli-needs-dep');
+      await ctx.commitFailure(assignment, 'missing dependencies in workspace', 'cli-fail-dep');
+
+      await writeFile(ctx.modeFile, JSON.stringify(decisionPayload));
+      await ctx.runner.step();
+      await ctx.runner.settle();
+      expect(changeRequests).toHaveLength(1);
+      expect(changeRequests[0]!.status).toBe(200);
+      expect(changeRequests[0]!.body.childResult).toBeDefined();
+
+      // Switch response to prerequisite proposal for the ensuing normal change_amend turn.
+      await writeFile(ctx.modeFile, JSON.stringify(prerequisiteProposal('cli-prereq')));
+      await ctx.runner.step();
+      await ctx.runner.settle();
+      expect(ctx.amends).toHaveLength(1);
+      const cliUpdated = ctx.h.store.getTask(tenant, taskId)!;
+      expect(cliUpdated.state).toBe('blocked');
+      expect(cliUpdated.attempt).toBe(assignment.attempt! + 1);
+      expect(cliUpdated.dependsOn).toHaveLength(1);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('rejects request_change on completed, fallback-label, worker-blocker, and malformed replies with suppression', async () => {
+    const changeRequests: Record<string, unknown>[] = [];
+    const ctx = await setupPlannedRun({
+      childResultsObservation: true,
+      intercept: async (reqPath, body) => {
+        if (reqPath === '/v1/shared/changes/request') changeRequests.push(body);
+        return false;
+      },
+    });
+    try {
+      // 1. Completed result -> request_change rejected, no ack, suppressed.
+      const completed = await ctx.claimWorkerTask('ok-task');
+      await ctx.commitSuccess(completed.assignment, 'ok-task-done');
+      await writeFile(ctx.modeFile, JSON.stringify(decisionPayload));
+      await ctx.runner.step();
+      await ctx.runner.settle();
+      await writeFile(ctx.modeFile, JSON.stringify({ action: 'no_action' }));
+      await ctx.runner.step();
+      await ctx.runner.settle();
+      expect(changeRequests).toHaveLength(0);
+      expect(await ctx.readInvocations()).toHaveLength(2);
+
+      // 2. Fallback label failure -> insufficient evidence -> rejected, no ack, suppressed.
+      const fallback = await ctx.claimWorkerTask('fallback-task');
+      await ctx.commitFailure(fallback.assignment, 'opaque mystery error', 'fallback-fail');
+      await writeFile(ctx.modeFile, JSON.stringify(decisionPayload));
+      await ctx.runner.step();
+      await ctx.runner.settle();
+      await writeFile(ctx.modeFile, JSON.stringify({ action: 'no_action' }));
+      await ctx.runner.step();
+      await ctx.runner.settle();
+      expect(changeRequests).toHaveLength(0);
+      expect(await ctx.readInvocations()).toHaveLength(3);
+
+      // 3. Worker blocker already recorded -> duplicate suppressed.
+      const blocked = await ctx.claimWorkerTask('worker-blocker-task');
+      await ctx.commitFailure(blocked.assignment, 'missing dependencies', 'blocked-fail', {
+        classification: 'in_scope_prerequisite',
+        reason: 'Worker already reported blocker',
+        affectedTaskIds: [blocked.taskId],
+        evidenceDigest: hash('missing dependencies'),
+      });
+      await writeFile(ctx.modeFile, JSON.stringify(decisionPayload));
+      await ctx.runner.step();
+      await ctx.runner.settle();
+      await writeFile(ctx.modeFile, JSON.stringify({ action: 'no_action' }));
+      await ctx.runner.step();
+      await ctx.runner.settle();
+      expect(changeRequests).toHaveLength(0);
+      expect(await ctx.readInvocations()).toHaveLength(4);
+
+      // 4. Model attempts to supply authority/identity fields -> rejected, no change_request.
+      const forged = await ctx.claimWorkerTask('forged-authority-task');
+      await ctx.commitFailure(forged.assignment, 'lint failed', 'forged-fail');
+      await writeFile(
+        ctx.modeFile,
+        JSON.stringify({
+          ...decisionPayload,
+          taskId: completed.taskId,
+          runId: ctx.h.runId,
+          secret: 'SECRET_LEAK',
+        }),
+      );
+      await ctx.runner.step();
+      await ctx.runner.settle();
+      await writeFile(ctx.modeFile, JSON.stringify({ action: 'no_action' }));
+      await ctx.runner.step();
+      await ctx.runner.settle();
+      expect(changeRequests).toHaveLength(0);
+      expect(await ctx.readInvocations()).toHaveLength(5);
+
+      const rejected = ctx.runner.events.filter(
+        (e) => e.event === 'provider_child_results_rejected',
+      );
+      expect(rejected).toHaveLength(4);
+      expect(JSON.stringify(rejected)).not.toContain('SECRET_LEAK');
+      expect(ctx.runner.events.some((e) => e.event === 'child_results_observed')).toBe(false);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('enforces validatedOutcome and ChangeRequestInput schema bounds for request_change', () => {
+    expect(() => validatedOutcome('codex', 'planner', decisionPayload)).toThrow(
+      InvalidProviderOutcome,
+    );
+    expect(validatedOutcome('codex', 'planner', decisionPayload, true)).toEqual(decisionPayload);
+    for (const bad of [
+      { ...decisionPayload, classification: 'owner_decision' },
+      { ...decisionPayload, reason: '   ' },
+      { ...decisionPayload, reason: 'x'.repeat(2049) },
+      { ...decisionPayload, taskId: 'other-task' },
+      { ...decisionPayload, evidenceDigest: hash('other') },
+    ]) {
+      expect(() => validatedOutcome('codex', 'planner', bad, true)).toThrow(InvalidProviderOutcome);
+    }
+
+    const baseReq = {
+      ...envelope('schema-cr'),
+      runId: 'run1',
+      blocker: {
+        classification: 'in_scope_prerequisite',
+        reason: 'Need prereq',
+        affectedTaskIds: ['t1'],
+        evidenceDigest: hash('ev'),
+      },
+    };
+    const binding = {
+      sessionId: 's1',
+      generation: 1,
+      planningAttempt: 0,
+      planningAssignmentId: 'pa1',
+      noticeMessageId: 'm1',
+      taskId: 't1',
+      attempt: 1,
+      assignmentId: 'wa1',
+      evidenceDigest: hash('ev'),
+    };
+    expect(Value.Check(sharedDefinition('ChangeRequestInput'), baseReq)).toBe(true);
+    expect(
+      Value.Check(sharedDefinition('ChangeRequestInput'), { ...baseReq, childResult: binding }),
+    ).toBe(true);
+    expect(
+      Value.Check(sharedDefinition('ChangeRequestInput'), {
+        ...baseReq,
+        childResult: { ...binding, extra: true },
+      }),
+    ).toBe(false);
+    expect(
+      Value.Check(sharedDefinition('ChangeRequestInput'), {
+        ...baseReq,
+        blocker: { ...baseReq.blocker, affectedTaskIds: ['t1', 't2'] },
+        childResult: binding,
+      }),
+    ).toBe(false);
+    expect(
+      Value.Check(sharedDefinition('ChangeRequestInput'), {
+        ...baseReq,
+        blocker: { ...baseReq.blocker, classification: 'owner_decision' },
+        childResult: binding,
+      }),
+    ).toBe(false);
+  });
+
+  it('validates childResult binding atomically inside the write transaction and preserves ordinary change_request', async () => {
+    const ctx = await setupPlannedRun({ childResultsObservation: true });
+    try {
+      const { taskId, assignment } = await ctx.claimWorkerTask('tx-bind');
+      const otherTaskId = await ctx.h.publishFixtureWork('tx-other');
+      const note = 'missing dependencies';
+      await ctx.commitFailure(assignment, note, 'tx-fail');
+
+      const polled = await ctx.pollPlannerInbox();
+      const notice = (polled.body.deliveries as Array<{ kind: string; messageId: string }>).find(
+        (d) => d.kind === 'child_results_ready',
+      )!;
+      expect(notice).toBeDefined();
+      const meta = ctx.h.store.getSharedRun(tenant, ctx.h.runId)!;
+      const plannerAssign = meta.coordination!.assignments.find(
+        (a) => a.kind === 'planning' && a.state === 'active',
+      )!;
+      const binding = {
+        sessionId: plannerAssign.sessionId,
+        generation: plannerAssign.generation,
+        planningAttempt: meta.planningAttempt,
+        planningAssignmentId: plannerAssign.assignmentId,
+        noticeMessageId: notice.messageId,
+        taskId,
+        attempt: assignment.attempt,
+        assignmentId: assignment.assignmentId,
+        evidenceDigest: hash(note),
+      };
+      const reqBody = (requestId: string, override?: Record<string, unknown>) => ({
+        ...envelope(requestId),
+        runId: ctx.h.runId,
+        blocker: {
+          classification: 'in_scope_prerequisite' as const,
+          reason: 'Add dependency setup',
+          affectedTaskIds: [taskId],
+          evidenceDigest: hash(note),
+        },
+        childResult: binding,
+        ...override,
+      });
+
+      // Mismatched affectedTaskIds / evidenceDigest / task attempt rejected.
+      expect(
+        (
+          await ctx.h.request(
+            'change_request',
+            reqBody('bad-affected', {
+              blocker: { ...reqBody('x').blocker, affectedTaskIds: [otherTaskId] },
+            }),
+            tokens.contributor,
+          )
+        ).status,
+      ).toBeGreaterThanOrEqual(400);
+      expect(
+        (
+          await ctx.h.request(
+            'change_request',
+            reqBody('bad-digest', {
+              blocker: { ...reqBody('x').blocker, evidenceDigest: hash('wrong') },
+            }),
+            tokens.contributor,
+          )
+        ).status,
+      ).toBeGreaterThanOrEqual(400);
+      expect(
+        (
+          await ctx.h.request(
+            'change_request',
+            reqBody('bad-attempt', {
+              childResult: { ...binding, attempt: assignment.attempt! + 1 },
+            }),
+            tokens.contributor,
+          )
+        ).status,
+      ).toBeGreaterThanOrEqual(400);
+      expect(
+        (
+          await ctx.h.request(
+            'change_request',
+            reqBody('bad-plan-assign', {
+              childResult: { ...binding, planningAssignmentId: 'wrong-assign' },
+            }),
+            tokens.contributor,
+          )
+        ).status,
+      ).toBeGreaterThanOrEqual(400);
+
+      // Paused run rejects childResult-bound change_request, while ordinary unbound stays accepted.
+      const run = ctx.h.store.getCrewRun(tenant, ctx.h.runId)!;
+      ctx.h.store.updateCrewRun({
+        ...run,
+        state: 'paused',
+        updatedAt: ctx.h.clock.now().toISOString(),
+      });
+      expect(
+        (await ctx.h.request('change_request', reqBody('paused-bound'), tokens.contributor)).status,
+      ).toBe(409);
+      const unboundPaused = await ctx.h.request(
+        'change_request',
+        {
+          ...envelope('paused-unbound'),
+          runId: ctx.h.runId,
+          blocker: {
+            classification: 'in_scope_prerequisite',
+            reason: 'Ordinary paused change',
+            affectedTaskIds: [otherTaskId],
+            evidenceDigest: hash('ordinary'),
+          },
+        },
+        tokens.contributor,
+      );
+      expect(unboundPaused.status).toBe(200);
+      ctx.h.store.updateCrewRun({
+        ...run,
+        state: 'executing',
+        updatedAt: ctx.h.clock.now().toISOString(),
+      });
+
+      // Task-level open question hold rejects.
+      meta.questions = [
+        {
+          questionId: 'q-task',
+          runId: ctx.h.runId,
+          taskId,
+          githubIssueNumber: 40,
+          questionCommentId: 'c-task',
+          question: 'Blocked task question',
+          reasonCategory: 'spec_contradiction',
+          impactedBoundary: 'child-decisions',
+          askedAt: ctx.h.clock.now().toISOString(),
+          status: 'open',
+        },
+      ];
+      ctx.h.store.putSharedRun(meta);
+      expect(
+        (await ctx.h.request('change_request', reqBody('held-task'), tokens.contributor)).status,
+      ).toBe(409);
+      meta.questions = [];
+      ctx.h.store.putSharedRun(meta);
+
+      // Disabled scope rejects.
+      const scope = ctx.h.store.getSharedScope(tenant, 'scope')!;
+      ctx.h.store.putSharedScope({ ...scope, enabled: false });
+      expect(
+        (await ctx.h.request('change_request', reqBody('disabled-scope'), tokens.contributor))
+          .status,
+      ).toBe(403);
+      ctx.h.store.putSharedScope({ ...scope, enabled: true });
+
+      // Non-opted-in planner session rejects.
+      const legacyPeer = await ctx.h.request(
+        'host_register',
+        { ...registerInput('legacy-cr'), hostId: 'host-legacy-cr', agentId: 'agent-legacy-cr' },
+        tokens.contributor,
+      );
+      expect(
+        (
+          await ctx.h.request(
+            'change_request',
+            reqBody('legacy-session', {
+              childResult: {
+                ...binding,
+                sessionId: String(legacyPeer.body.sessionId),
+                generation: Number(legacyPeer.body.generation),
+              },
+            }),
+            tokens.contributor,
+          )
+        ).status,
+      ).toBeGreaterThanOrEqual(400);
+
+      // Reconciliation quarantine hold rejects.
+      meta.reconciliation = {
+        blocked: true,
+        reason: 'quarantined',
+        updatedAt: ctx.h.clock.now().toISOString(),
+      } as never;
+      ctx.h.store.putSharedRun(meta);
+      expect(
+        (await ctx.h.request('change_request', reqBody('reconcile-held'), tokens.contributor))
+          .status,
+      ).toBe(409);
+      meta.reconciliation = undefined;
+      ctx.h.store.putSharedRun(meta);
+
+      // Fallback-label outcome and worker-blocker outcome reject inside the write transaction.
+      const fallbackWork = await ctx.claimWorkerTask('tx-fallback');
+      await ctx.commitFailure(
+        fallbackWork.assignment,
+        'opaque mystery failure',
+        'tx-fallback-fail',
+      );
+      const blockerWork = await ctx.claimWorkerTask('tx-blocker');
+      await ctx.commitFailure(blockerWork.assignment, 'missing dependencies', 'tx-blocker-fail', {
+        classification: 'in_scope_prerequisite',
+        reason: 'Worker blocker already present',
+        affectedTaskIds: [blockerWork.taskId],
+        evidenceDigest: hash('missing dependencies'),
+      });
+      const morePolled = await ctx.pollPlannerInbox();
+      const moreNotices = (
+        morePolled.body.deliveries as Array<{ kind: string; messageId: string; taskId?: string }>
+      ).filter((d) => d.kind === 'child_results_ready');
+      const fbNotice = moreNotices.find((d) => d.taskId === fallbackWork.taskId)!;
+      const blNotice = moreNotices.find((d) => d.taskId === blockerWork.taskId)!;
+      expect(
+        (
+          await ctx.h.request(
+            'change_request',
+            reqBody('tx-fb-reject', {
+              blocker: {
+                classification: 'in_scope_prerequisite',
+                reason: 'Guessing from fallback',
+                affectedTaskIds: [fallbackWork.taskId],
+                evidenceDigest: hash('opaque mystery failure'),
+              },
+              childResult: {
+                ...binding,
+                noticeMessageId: fbNotice.messageId,
+                taskId: fallbackWork.taskId,
+                attempt: fallbackWork.assignment.attempt,
+                assignmentId: fallbackWork.assignment.assignmentId,
+                evidenceDigest: hash('opaque mystery failure'),
+              },
+            }),
+            tokens.contributor,
+          )
+        ).status,
+      ).toBe(409);
+      expect(
+        (
+          await ctx.h.request(
+            'change_request',
+            reqBody('tx-bl-reject', {
+              blocker: {
+                classification: 'in_scope_prerequisite',
+                reason: 'Duplicate of worker blocker',
+                affectedTaskIds: [blockerWork.taskId],
+                evidenceDigest: hash('missing dependencies'),
+              },
+              childResult: {
+                ...binding,
+                noticeMessageId: blNotice.messageId,
+                taskId: blockerWork.taskId,
+                attempt: blockerWork.assignment.attempt,
+                assignmentId: blockerWork.assignment.assignmentId,
+                evidenceDigest: hash('missing dependencies'),
+              },
+            }),
+            tokens.contributor,
+          )
+        ).status,
+      ).toBe(409);
+
+      // Valid bound change_request succeeds and exact replay returns identical result.
+      const first = await ctx.h.request('change_request', reqBody('tx-valid'), tokens.contributor);
+      expect(first.status, JSON.stringify(first.body)).toBe(200);
+      const replay = await ctx.h.request('change_request', reqBody('tx-valid'), tokens.contributor);
+      expect(replay.status).toBe(200);
+      expect(replay.body).toEqual(first.body);
+
+      // Duplicate with new requestId for the same notice/task rejects with 409.
+      expect(
+        (await ctx.h.request('change_request', reqBody('tx-dup'), tokens.contributor)).status,
+      ).toBe(409);
+
+      // Expired lease rejects.
+      ctx.h.clock.advanceMs(120_000);
+      expect(
+        (await ctx.h.request('change_request', reqBody('tx-expired'), tokens.contributor)).status,
+      ).toBe(409);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('retries transport uncertainty on change_request and child_results_ack without duplicate calls or false ack, and fails closed against older peers', async () => {
+    let dropChangeOnce = true;
+    let dropAckOnce = true;
+    let changeAttempts = 0;
+    let ackAttempts = 0;
+    let childMessageId = '';
+
+    const ctx = await setupPlannedRun({
+      childResultsObservation: true,
+      intercept: async (reqPath, body, response) => {
+        if (reqPath === '/v1/shared/changes/request') {
+          changeAttempts += 1;
+          const upstream = await fetch(ctx.h.baseUrl + reqPath, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              authorization: `Bearer ${tokens.contributor}`,
+            },
+            body: JSON.stringify(body),
+          });
+          const text = await upstream.text();
+          if (dropChangeOnce) {
+            dropChangeOnce = false;
+            response.destroy();
+            return true;
+          }
+          response.writeHead(upstream.status, { 'content-type': 'application/json' });
+          response.end(text);
+          return true;
+        }
+        if (
+          reqPath === '/v1/shared/inbox/ack' &&
+          Array.isArray(body.messageIds) &&
+          childMessageId &&
+          body.messageIds.includes(childMessageId)
+        ) {
+          ackAttempts += 1;
+          if (dropAckOnce) {
+            dropAckOnce = false;
+            response.destroy();
+            return true;
+          }
+        }
+        return false;
+      },
+    });
+
+    try {
+      const retryMeta = ctx.h.store.getSharedRun(tenant, ctx.h.runId)!;
+      retryMeta.projection = retryMeta.projection ?? {
+        parentIssueNumber: 30,
+        tasks: {},
+        intents: [],
+      };
+      ctx.h.store.putSharedRun(retryMeta);
+      const { assignment } = await ctx.claimWorkerTask('transport-retry');
+      await ctx.commitFailure(assignment, 'missing dependencies', 'transport-fail');
+      const polled = await ctx.pollPlannerInbox();
+      childMessageId = (polled.body.deliveries as Array<{ kind: string; messageId: string }>).find(
+        (d) => d.kind === 'child_results_ready',
+      )!.messageId;
+
+      await writeFile(ctx.modeFile, JSON.stringify(decisionPayload));
+      await ctx.runner.step();
+      await ctx.runner.settle();
+      // First call committed on server, response dropped; internal retry succeeded, then ack dropped once.
+      expect(await ctx.readInvocations()).toHaveLength(2);
+      expect(changeAttempts).toBe(2);
+      expect(ackAttempts).toBe(2);
+      expect(ctx.runner.events.some((e) => e.event === 'child_results_observed')).toBe(true);
+
+      await writeFile(ctx.modeFile, JSON.stringify(prerequisiteProposal('retry-prereq')));
+      await ctx.runner.step();
+      await ctx.runner.settle();
+      expect(ctx.amends).toHaveLength(1);
+    } finally {
+      await ctx.close();
+    }
+
+    // Older peer rejects unknown childResult field -> runner fails closed with NO fallback unbound write.
+    const seenChangeRequests: Record<string, unknown>[] = [];
+    const olderCtx = await setupPlannedRun({
+      childResultsObservation: true,
+      intercept: async (reqPath, body, response) => {
+        if (reqPath !== '/v1/shared/changes/request') return false;
+        seenChangeRequests.push(body);
+        response.writeHead(400, { 'content-type': 'application/json' });
+        response.end(
+          JSON.stringify({
+            code: 'BAD_REQUEST',
+            message: 'unknown field childResult',
+            correlationId: String(body.correlationId ?? 'older-peer'),
+          }),
+        );
+        return true;
+      },
+    });
+    try {
+      const { assignment } = await olderCtx.claimWorkerTask('older-peer');
+      await olderCtx.commitFailure(assignment, 'missing dependencies', 'older-fail');
+      await writeFile(olderCtx.modeFile, JSON.stringify(decisionPayload));
+      await olderCtx.runner.step();
+      await olderCtx.runner.settle();
+      await olderCtx.runner.step();
+      await olderCtx.runner.settle();
+      expect(seenChangeRequests).toHaveLength(1);
+      expect(seenChangeRequests[0]!.childResult).toBeDefined();
+      expect(await olderCtx.readInvocations()).toHaveLength(2);
+      expect(olderCtx.runner.events.some((e) => e.event === 'child_results_observed')).toBe(false);
+    } finally {
+      await olderCtx.close();
+    }
+  });
+  it('counts only explicit fail checks as checksFailed when projecting mixed pass, pending, and fail checks', async () => {
+    const ctx = await setupPlannedRun({ childResultsObservation: true });
+    try {
+      const { taskId, assignment } = await ctx.claimWorkerTask('mixed-checks');
+      const note = 'tests failed';
+      const outcomeRes = await ctx.h.request(
+        'outcome',
+        {
+          ...envelope('mixed-checks-fail'),
+          runId: assignment.runId,
+          sessionId: assignment.sessionId,
+          generation: assignment.generation,
+          taskId: assignment.taskId,
+          assignmentId: assignment.assignmentId,
+          attempt: assignment.attempt,
+          token: assignment.token,
+          processInstanceId: assignment.processInstanceId,
+          outcome: 'failed',
+          evidenceDigest: hash(note),
+          note,
+          checks: [
+            { name: 'secret-pass-check', status: 'pass', evidenceDigest: hash('p') },
+            { name: 'secret-pending-check', status: 'pending', evidenceDigest: hash('w') },
+            { name: 'secret-fail-check', status: 'fail', evidenceDigest: hash('f') },
+          ],
+        },
+        tokens.other,
+      );
+      expect(outcomeRes.status, JSON.stringify(outcomeRes.body)).toBe(200);
+
+      const polled = await ctx.pollPlannerInbox();
+      expect(polled.status).toBe(200);
+      const delivery = (polled.body.deliveries as Array<Record<string, unknown>>).find(
+        (d) => d.kind === 'child_results_ready' && d.taskId === taskId,
+      );
+      expect(delivery).toBeDefined();
+      expect(delivery!.checksPassed).toBe(1);
+      expect(delivery!.checksFailed).toBe(1);
+      expect('checksPending' in delivery!).toBe(false);
+      expect(JSON.stringify(delivery)).not.toContain('secret-pending-check');
+      expect(JSON.stringify(delivery)).not.toContain('secret-fail-check');
+    } finally {
+      await ctx.close();
+    }
+  });
+});
