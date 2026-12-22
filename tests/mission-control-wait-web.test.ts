@@ -1,13 +1,47 @@
 import { createHash } from 'node:crypto';
 import { runInNewContext } from 'node:vm';
-import { afterEach, describe, expect, it } from 'vitest';
-import type {
-  CrewBoardResponse,
-  VerificationWaitDiagnostic,
-  WaitDiagnostic,
+import Fastify from 'fastify';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { loadConfig } from '../src/config/config';
+import {
+  VerificationWaitDiagnosticSchema,
+  isSafeVerificationCapabilityDisplay,
+  isValidVerificationWaitDiagnostic,
+  type CrewBoardResponse,
+  type VerificationWaitDiagnostic,
+  type WaitDiagnostic,
 } from '../src/contracts/mission-control';
-import { sanitizePublicWaitDiagnostic } from '../src/http/routes/mission-control-web';
+import { PostboxError, httpStatusForCode } from '../src/domain/errors';
+import type { EffectiveVerificationPolicy, VerificationStage } from '../src/domain/placement-rules';
+import type {
+  SharedCoordinationState,
+  SharedVerificationJobRecord,
+  VerificationQaIdentity,
+  VerificationRequiredCheck,
+} from '../src/domain/shared';
+import {
+  GENERIC_VERIFICATION_CAPABILITY,
+  MAX_WAIT_AGE_SECONDS,
+  MAX_WAIT_REPLACEMENTS,
+  VERIFICATION_WAIT_ATTENTION_LABELS,
+  VERIFICATION_WAIT_ESCALATION_LABELS,
+  VERIFICATION_WAIT_NEXT_ACTION_LABELS,
+  VERIFICATION_WAIT_REASON_LABELS,
+  VERIFICATION_WAIT_STAGE_LABELS,
+  formatVerificationWaitAge,
+  formatVerificationWaitSummary,
+  resolveSafeVerificationCapability,
+} from '../src/domain/verification-wait';
+import { PORTAL_SESSION_COOKIE, createPortalSessionGuard } from '../src/http/routes/factory-portal';
+import {
+  registerMissionControlWebRoutes,
+  sanitizePublicWaitDiagnostic,
+} from '../src/http/routes/mission-control-web';
+import { PortalAuthService } from '../src/services/portal-auth';
+import { canonicalCrewPayload } from '../src/store/store';
 import { makeHarness, type TestHarness } from './helpers';
+import { envelope, tenant, tokens } from './helpers/shared-026';
+import { githubHarness } from './helpers/shared-026.github';
 
 let h: TestHarness | undefined;
 afterEach(async () => {
@@ -650,5 +684,646 @@ describe('mission control web verification wait diagnostics (D2 web)', () => {
     waveButtons[0]!.listeners.get('click')![0]!();
     expect(node('board').text).toContain('Wave Two Task');
     expect(node('board').text).not.toContain('Wave One Task');
+  });
+
+  it('renders board-level verificationWait when waves exist (QA-stage and escalated) and hides it once delivered', async () => {
+    const qaBoard = makeBoard({
+      tasks: [
+        {
+          ...makeBoard().tasks[0]!,
+          taskId: 'task-1',
+          title: 'Active Wave Task',
+          waveIndex: 1,
+          stage: 'in_qa',
+        },
+      ],
+      totalWaves: 1,
+      waitDiagnostic: {
+        code: 'waiting_on_qa_slot',
+        detail: 'Waiting for checks',
+        verificationWait: {
+          stage: 'qa',
+          capability: 'macos-arm64',
+          ageSeconds: 185,
+          replacementsUsed: 0,
+          maxReplacements: 2,
+          reason: 'runtime_unavailable',
+          attention: 'waiting',
+          needsTriage: false,
+          escalation: 'none',
+          nextAction: 'wait_for_capable_runner',
+        },
+      },
+    });
+    const qaRender = await renderHeaderless(makeSnapshot(qaBoard, 'observer'));
+    expect(qaRender.node('board').text).toContain('Active Wave Task');
+    expect(qaRender.node('board').text).toContain('Waiting (non-triage)');
+    expect(qaRender.node('board').text).toContain('macos-arm64');
+    expect(qaRender.node('board').text).toContain('3m 5s');
+    expect(qaRender.node('board').text).toContain('Replacements: 0/2');
+    expect(qaRender.node('board').text).toContain('Wait for a capable verification runner');
+
+    const escalatedBoard = makeBoard({
+      bucket: 'needs_attention',
+      waitDiagnostic: {
+        code: 'waiting_on_qa_slot',
+        detail: 'Waiting for checks',
+        verificationWait: {
+          stage: 'qa',
+          capability: 'linux-x64',
+          reason: 'replacement_exhausted',
+          attention: 'exhausted',
+          needsTriage: true,
+          escalation: 'replacement_exhausted',
+          nextAction: 'inspect_exhausted_verification',
+          replacementsUsed: 1,
+          maxReplacements: 1,
+        },
+      },
+    });
+    const escRender = await renderHeaderless(makeSnapshot(escalatedBoard));
+    expect(escRender.node('board').text).toContain('Verification exhausted');
+    expect(escRender.node('board').text).toContain('Replacement budget exhausted');
+    expect(escRender.node('board').text).toContain('linux-x64');
+    const controls = escRender
+      .node('board')
+      .allDescendants()
+      .filter((el) => ['button', 'input', 'form', 'select', 'textarea'].includes(el.tagName));
+    expect(controls).toHaveLength(0);
+
+    const deliveredBoard = makeBoard({
+      stage: 'delivered',
+      state: 'done',
+      bucket: 'recent_completed',
+      waitDiagnostic: qaBoard.waitDiagnostic,
+    });
+    const deliveredRender = await renderHeaderless(makeSnapshot(deliveredBoard));
+    expect(deliveredRender.node('board').text).not.toContain('Waiting (non-triage)');
+  });
+
+  it('enforces whole-map vocabulary, label, age, replacement, validator, and capability-rule parity across layers', async () => {
+    if (!h) h = await makeHarness();
+    const page = await h.app.inject('/mission-control');
+    expect(page.statusCode).toBe(200);
+    const scriptSource = page.body.match(/<script>([\s\S]*?)<\/script>/)?.[1];
+    expect(scriptSource).toBeTruthy();
+
+    // Extract the browser script's pure verification-wait declarations without running DOM boot.
+    const startIdx = scriptSource!.indexOf('const vwGenericCapability =');
+    const endIdx = scriptSource!.indexOf('const silence =');
+    expect(startIdx).toBeGreaterThan(-1);
+    expect(endIdx).toBeGreaterThan(startIdx);
+    const vwSnippet = scriptSource!.slice(startIdx, endIdx);
+
+    const browser = runInNewContext(
+      `${vwSnippet}; ({
+        vwGenericCapability,
+        vwMaxAgeSeconds,
+        vwMaxReplacements,
+        vwStageLabels,
+        vwAttentionLabels,
+        vwEscalationLabels,
+        vwReasonLabels,
+        vwNextActionLabels,
+        isSafeVwCapability,
+        safeVerificationWait,
+        formatVwAge,
+        formatVwReplacements,
+        formatVerificationWaitLine,
+      });`,
+      {},
+    ) as {
+      vwGenericCapability: string;
+      vwMaxAgeSeconds: number;
+      vwMaxReplacements: number;
+      vwStageLabels: Record<string, string>;
+      vwAttentionLabels: Record<string, string>;
+      vwEscalationLabels: Record<string, string>;
+      vwReasonLabels: Record<string, string>;
+      vwNextActionLabels: Record<string, string>;
+      isSafeVwCapability: (v: unknown) => boolean;
+      safeVerificationWait: (v: unknown) => VerificationWaitDiagnostic | null;
+      formatVwAge: (s: number) => string;
+      formatVwReplacements: (v: {
+        replacementsUsed?: number;
+        maxReplacements?: number;
+      }) => string | null;
+      formatVerificationWaitLine: (v: VerificationWaitDiagnostic) => string;
+    };
+
+    expect(browser.vwGenericCapability).toBe(GENERIC_VERIFICATION_CAPABILITY);
+    expect(browser.vwMaxAgeSeconds).toBe(MAX_WAIT_AGE_SECONDS);
+    expect(browser.vwMaxReplacements).toBe(MAX_WAIT_REPLACEMENTS);
+
+    const schemaEnumKeys = (prop: { anyOf?: Array<{ const?: string }> }): string[] =>
+      (prop.anyOf ?? []).map((entry) => String(entry.const)).sort();
+
+    const props = VerificationWaitDiagnosticSchema.properties;
+    const maps: Array<{
+      name: string;
+      schemaKeys: string[];
+      browserMap: Record<string, string>;
+      domainMap: Readonly<Record<string, string>>;
+      overrides?: Record<string, string>;
+    }> = [
+      {
+        name: 'stage',
+        schemaKeys: schemaEnumKeys(props.stage as { anyOf?: Array<{ const?: string }> }),
+        browserMap: browser.vwStageLabels,
+        domainMap: VERIFICATION_WAIT_STAGE_LABELS,
+      },
+      {
+        name: 'attention',
+        schemaKeys: schemaEnumKeys(props.attention as { anyOf?: Array<{ const?: string }> }),
+        browserMap: browser.vwAttentionLabels,
+        domainMap: VERIFICATION_WAIT_ATTENTION_LABELS,
+        overrides: { waiting: 'Waiting (non-triage)' },
+      },
+      {
+        name: 'escalation',
+        schemaKeys: schemaEnumKeys(props.escalation as { anyOf?: Array<{ const?: string }> }),
+        browserMap: browser.vwEscalationLabels,
+        domainMap: VERIFICATION_WAIT_ESCALATION_LABELS,
+      },
+      {
+        name: 'reason',
+        schemaKeys: schemaEnumKeys(props.reason as { anyOf?: Array<{ const?: string }> }),
+        browserMap: browser.vwReasonLabels,
+        domainMap: VERIFICATION_WAIT_REASON_LABELS,
+      },
+      {
+        name: 'nextAction',
+        schemaKeys: schemaEnumKeys(props.nextAction as { anyOf?: Array<{ const?: string }> }),
+        browserMap: browser.vwNextActionLabels,
+        domainMap: VERIFICATION_WAIT_NEXT_ACTION_LABELS,
+      },
+    ];
+
+    for (const m of maps) {
+      expect(Object.keys(m.browserMap).sort(), `${m.name} browser keys`).toEqual(m.schemaKeys);
+      expect(Object.keys(m.domainMap).sort(), `${m.name} domain keys`).toEqual(m.schemaKeys);
+      for (const key of m.schemaKeys) {
+        const label = m.browserMap[key];
+        expect(typeof label, `${m.name}.${key} type`).toBe('string');
+        expect(label!.trim().length, `${m.name}.${key} non-empty`).toBeGreaterThan(0);
+        expect(label, `${m.name}.${key} no html`).not.toMatch(/[<>]/);
+        expect(label, `${m.name}.${key} exact label`).toBe(m.overrides?.[key] ?? m.domainMap[key]!);
+      }
+    }
+
+    // Capability validation parity across domain, contract, and browser script.
+    const ghpCanary = ['ghp', 'syntheticCanary12345'].join('_');
+    const skCanary = ['prefix:sk', '12345678'].join('-');
+    const tokCanary = ['tok', 'abcdef12'].join('_');
+    const capabilities: unknown[] = [
+      GENERIC_VERIFICATION_CAPABILITY,
+      'macos-arm64',
+      'linux:x64',
+      'go_1.23',
+      'a'.repeat(23),
+      'a'.repeat(24),
+      'a.b.'.repeat(16).slice(0, 64),
+      'a.b.'.repeat(17).slice(0, 65),
+      'qa',
+      'QA',
+      '',
+      ' macos-arm64',
+      'macos arm64',
+      'foo\nbar',
+      '/tmp/private/path',
+      'foo..bar',
+      'https://example.test/cap',
+      '<script>alert(1)</script>',
+      'bearer-token',
+      'my-secret',
+      'password-cap',
+      'credential-x',
+      tokCanary,
+      ghpCanary,
+      skCanary,
+      'AKIAIOSFODNN7EXAMPLE',
+      123,
+      null,
+      undefined,
+    ];
+    for (const cap of capabilities) {
+      const contractOk = isSafeVerificationCapabilityDisplay(cap);
+      const browserOk = browser.isSafeVwCapability(cap);
+      const domainSafe =
+        cap === GENERIC_VERIFICATION_CAPABILITY ||
+        (resolveSafeVerificationCapability(cap) === cap &&
+          resolveSafeVerificationCapability(cap) !== GENERIC_VERIFICATION_CAPABILITY);
+      expect(browserOk, `browser vs contract for ${String(cap)}`).toBe(contractOk);
+      expect(domainSafe, `domain vs contract for ${String(cap)}`).toBe(contractOk);
+    }
+
+    // Age & replacement formatting parity with domain helpers.
+    for (const seconds of [
+      0,
+      1,
+      59,
+      60,
+      61,
+      185,
+      3599,
+      3600,
+      3660,
+      86399,
+      86400,
+      90000,
+      MAX_WAIT_AGE_SECONDS,
+    ]) {
+      expect(browser.formatVwAge(seconds), `age ${seconds}`).toBe(
+        formatVerificationWaitAge(seconds),
+      );
+    }
+    const sampleDisplay: VerificationWaitDiagnostic = {
+      stage: 'qa',
+      capability: 'macos-arm64',
+      ageSeconds: 125,
+      replacementsUsed: 1,
+      maxReplacements: 2,
+      reason: 'runtime_unavailable',
+      attention: 'timed_escalation',
+      needsTriage: true,
+      escalation: 'timed_wait',
+      nextAction: 'inspect_timed_wait',
+    };
+    expect(formatVerificationWaitSummary(sampleDisplay)).toContain('age: 2m 5s');
+    expect(formatVerificationWaitSummary(sampleDisplay)).toContain('replacements: 1/2');
+    expect(browser.formatVerificationWaitLine(sampleDisplay)).toContain('2m 5s');
+    expect(browser.formatVerificationWaitLine(sampleDisplay)).toContain('Replacements: 1/2');
+    expect(browser.formatVwReplacements({ replacementsUsed: 1 })).toBe('Replacements used: 1');
+    expect(browser.formatVwReplacements({ maxReplacements: 3 })).toBe('Max replacements: 3');
+    expect(browser.formatVwReplacements({})).toBeNull();
+
+    // Validator parity across valid & contradictory states.
+    const validatorCases: unknown[] = [
+      sampleDisplay,
+      {
+        ...sampleDisplay,
+        attention: 'waiting',
+        needsTriage: false,
+        escalation: 'none',
+        nextAction: 'wait_for_capable_runner',
+      },
+      {
+        ...sampleDisplay,
+        attention: 'waiting',
+        needsTriage: true,
+        escalation: 'none',
+        nextAction: 'wait_for_capable_runner',
+      },
+      { ...sampleDisplay, replacementsUsed: 3, maxReplacements: 2 },
+      { ...sampleDisplay, ageSeconds: MAX_WAIT_AGE_SECONDS + 1 },
+      { ...sampleDisplay, stage: 'unknown_stage' },
+      { ...sampleDisplay, reason: 'assertion_failed' },
+      {
+        stage: 'qa',
+        capability: 'macos-arm64',
+        reason: 'replacement_exhausted',
+        attention: 'exhausted',
+        needsTriage: true,
+        escalation: 'replacement_exhausted',
+        nextAction: 'inspect_exhausted_verification',
+        replacementsUsed: 0,
+        maxReplacements: 1,
+      },
+    ];
+    for (const candidate of validatorCases) {
+      expect(browser.safeVerificationWait(candidate) !== null).toBe(
+        isValidVerificationWaitDiagnostic(candidate),
+      );
+    }
+  });
+
+  it('rejects hostile verificationWait field injections and runs legacy payloads with zero console errors', async () => {
+    const hostileVariants: Array<Record<string, unknown>> = [
+      { stage: '<img src=x onerror=alert(1)>' },
+      { attention: '<script>x</script>' },
+      { escalation: 'javascript:alert(1)' },
+      { reason: '__proto__' },
+      { nextAction: 'constructor' },
+      { capability: '<img src=x onerror=alert(1)>' },
+      { capability: '/etc/passwd' },
+      { capability: ['ghp', 'secretCanary987654321'].join('_') },
+      { ageSeconds: '100' },
+      { replacementsUsed: -1 },
+      { maxReplacements: 101 },
+    ];
+    const baseValid: VerificationWaitDiagnostic = {
+      stage: 'qa',
+      capability: 'macos-arm64',
+      reason: 'runtime_unavailable',
+      attention: 'waiting',
+      needsTriage: false,
+      escalation: 'none',
+      nextAction: 'wait_for_capable_runner',
+    };
+    for (const patch of hostileVariants) {
+      const sanitized = sanitizePublicWaitDiagnostic({
+        code: 'waiting_on_qa_slot',
+        detail: '<script>bad</script>',
+        verificationWait: { ...baseValid, ...patch } as unknown as VerificationWaitDiagnostic,
+      });
+      expect(sanitized).not.toHaveProperty('verificationWait');
+      expect(sanitized.detail).toBe('Waiting for checks');
+    }
+
+    if (!h) h = await makeHarness();
+    const page = await h.app.inject('/mission-control');
+    const scriptSource = page.body.match(/<script>([\s\S]*?)<\/script>/)![1]!;
+    const nodes = new Map<string, ElementFixture>();
+    const node = (id: string) => {
+      if (!nodes.has(id)) nodes.set(id, new ElementFixture('div'));
+      return nodes.get(id)!;
+    };
+    const consoleErrors: unknown[] = [];
+    const legacyBoard = makeBoard({
+      waitDiagnostic: undefined,
+      tasks: [{ ...makeBoard().tasks[0]!, waitDiagnostic: undefined }],
+    });
+    await new Promise<number>((done) => {
+      runInNewContext(scriptSource, {
+        URLSearchParams,
+        console: {
+          error: (...args: unknown[]) => consoleErrors.push(args),
+          warn: (...args: unknown[]) => consoleErrors.push(args),
+        },
+        location: { pathname: '/mission-control', search: `?run=${RUN_ID}` },
+        document: {
+          getElementById: node,
+          createElement: (tagName: string) => new ElementFixture(tagName),
+        },
+        clearTimeout: () => undefined,
+        setTimeout: (_poll: unknown, interval: number) => done(interval),
+        fetch: async () => ({ ok: true, status: 200, json: () => makeSnapshot(legacyBoard) }),
+      });
+    });
+    expect(consoleErrors).toHaveLength(0);
+    expect(node('board').text).not.toContain('Verification Wait Diagnostic');
+  });
+
+  it('flows live D1 SharedRunRecord verification waits through web routes with portal observer and scope isolation', async () => {
+    const shared = await githubHarness();
+    const portalApp = Fastify({ logger: false });
+    portalApp.setErrorHandler((error, _request, reply) => {
+      if (error instanceof PostboxError) {
+        void reply.status(httpStatusForCode[error.code]).send({
+          code: error.code,
+          message: error.message,
+        });
+        return;
+      }
+      void reply.status(500).send({ code: 'INTERNAL', message: 'unexpected error' });
+    });
+    try {
+      await shared.bootstrap();
+      const sha = (v: string) => createHash('sha256').update(v).digest('hex');
+      const rawCheckId = 'SECRET_CHECK:/tmp/private/provider-d2a';
+      const ghpCanary = ['ghp', 'd2aCanaryToken123456'].join('_');
+      const profileDigest = sha('d2a-profile');
+      const inputsDigest = sha('d2a-inputs');
+      const policyDigest = sha('d2a-policy');
+      const intSha = 'd'.repeat(40);
+      const intTreeSha = 'e'.repeat(40);
+      const nowIso = shared.clock.now().toISOString();
+      const policy: EffectiveVerificationPolicy = {
+        policyVersion: '1',
+        policyDigest,
+        checks: {
+          [rawCheckId]: {
+            profileVersion: 'v1',
+            profileDigest,
+            inputsDigest,
+            requiredCapabilities: ['macos-d2a', ghpCanary],
+          },
+        },
+        stageChecks: { work: [], review: [], qa: [rawCheckId] },
+        rules: [],
+      };
+      const reqEntries: VerificationRequiredCheck[] = [
+        {
+          checkId: rawCheckId,
+          stage: 'qa' as VerificationStage,
+          profileVersion: 'v1',
+          profileDigest,
+        },
+      ];
+      const requiredChecksDigest = sha(canonicalCrewPayload(reqEntries));
+
+      const { runId: allowedRunId } = (await shared.services.shared!.execute(
+        'admit',
+        tokens.operator,
+        {
+          ...envelope('d2a-allowed'),
+          scopeId: 'scope',
+          parentIssueId: '30',
+          parentIssueNumber: 1,
+        },
+      )) as { runId: string };
+      const scope = shared.store.getSharedScope(tenant, 'scope')!;
+      shared.store.putSharedScope({ ...scope, scopeId: 'private-scope' });
+
+      const seedQaRun = (runId: string, scopeId: string) => {
+        const run = shared.store.getCrewRun(tenant, runId)!;
+        shared.store.updateCrewRun({ ...run, state: 'executing', updatedAt: nowIso });
+        shared.store.insertTask({
+          id: `${runId}:t1`,
+          tenantId: tenant,
+          crewRunId: runId,
+          description: 'Private raw task description',
+          role: 'worker',
+          state: 'completed',
+          dependsOn: [],
+          attempt: 1,
+          claimedBy: null,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+        shared.store.insertReview({
+          id: `${runId}:rev1`,
+          tenantId: tenant,
+          crewRunId: runId,
+          taskId: `${runId}:t1`,
+          attempt: 1,
+          decision: 'SHIP',
+          feedback: 'ok',
+          createdAt: nowIso,
+        });
+        const meta = shared.store.getSharedRun(tenant, runId)!;
+        const qaTarget: VerificationQaIdentity = {
+          kind: 'integrated_qa',
+          scopeId,
+          runId,
+          qaAttempt: 1,
+          integratedCommitSha: intSha,
+          integratedTreeSha: intTreeSha,
+        };
+        const qaJob: SharedVerificationJobRecord = {
+          jobId: `${runId}:qa-job`,
+          scopeId,
+          runId,
+          stage: 'qa',
+          target: qaTarget,
+          checkId: rawCheckId,
+          profileVersion: 'v1',
+          profileDigest,
+          policyDigest,
+          inputsDigest,
+          inputDigest: sha(`input-${runId}`),
+          requiredChecksDigest,
+          eligibilityGeneration: 1,
+          transferKey: 'tk-private',
+          state: 'waiting_unavailable',
+          latestGeneration: 0,
+          generations: [],
+          recovery: {
+            waitingSince: new Date(shared.clock.now().getTime() - 120_000).toISOString(),
+            replacementsUsed: 0,
+            maxReplacements: 1,
+            failedEnvironments: [],
+            lastOutcome: 'unavailable',
+            lastReason: 'runtime_unavailable',
+          },
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        const coordination: SharedCoordinationState = {
+          ...(meta.coordination ?? {
+            coordinatorActorId: 'coord-d2a',
+            invitations: [],
+            assignments: [],
+            outcomes: [],
+            reviewBindings: [],
+            quarantines: [],
+            recoveries: [],
+            invitationGeneration: 0,
+            events: [],
+          }),
+          invitations: [],
+          verificationJobs: [qaJob],
+        };
+        shared.store.putSharedRun({
+          ...meta,
+          scopeId,
+          effectiveVerificationPolicy: policy,
+          qaState: 'in_qa',
+          qaAttempt: 1,
+          reviewedIntegrationSha: intSha,
+          reviewedIntegrationTreeSha: intTreeSha,
+          qaChecks: [rawCheckId],
+          coordination,
+        });
+      };
+
+      seedQaRun(allowedRunId, 'scope');
+      const hiddenRunId = '01ARZ3NDEKTSV4RRFFQ69G5FBV';
+      const baseRun = shared.store.getCrewRun(tenant, allowedRunId)!;
+      const baseMeta = shared.store.getSharedRun(tenant, allowedRunId)!;
+      shared.store.insertCrewRun({ ...baseRun, id: hiddenRunId });
+      shared.store.putSharedRun({ ...baseMeta, runId: hiddenRunId, scopeId: 'private-scope' });
+      seedQaRun(hiddenRunId, 'private-scope');
+
+      shared.services.config.missionControlPublicScopes = loadConfig({
+        POSTBOX_MISSION_CONTROL_PUBLIC_SCOPES: 'scope',
+      }).missionControlPublicScopes;
+
+      // 1. Public web dashboard routes expose only allowed scope with sanitized D1 wait and zero canaries.
+      const dataRes = await shared.app.inject('/mission-control/data?projectPath=owner/repo');
+      expect(dataRes.statusCode, dataRes.body).toBe(200);
+      expect(dataRes.body).not.toContain(hiddenRunId);
+      expect(dataRes.body).not.toContain(rawCheckId);
+      expect(dataRes.body).not.toContain(ghpCanary);
+      expect(dataRes.body).not.toContain('/tmp/private');
+      expect(dataRes.body).not.toContain('tk-private');
+      expect(dataRes.body).not.toContain('Private raw task description');
+
+      const dataJson = dataRes.json();
+      expect(dataJson.buckets.active).toHaveLength(1);
+      expect(dataJson.buckets.active[0].waitDiagnostic?.verificationWait).toMatchObject({
+        stage: 'qa',
+        capability: 'macos-d2a',
+        reason: 'runtime_unavailable',
+        attention: 'waiting',
+        needsTriage: false,
+        escalation: 'none',
+        nextAction: 'wait_for_capable_runner',
+      });
+
+      const allowedBoardRes = await shared.app.inject(
+        `/mission-control/runs/${allowedRunId}/board`,
+      );
+      expect(allowedBoardRes.statusCode).toBe(200);
+      expect(
+        (await shared.app.inject(`/mission-control/runs/${hiddenRunId}/board`)).statusCode,
+      ).toBe(404);
+
+      // 2. Render live D1 board payload in browser script (with tasks/waves present!).
+      const liveRender = await renderHeaderless(dataJson, `?run=${allowedRunId}`);
+      expect(liveRender.node('board').text).toContain('Waiting (non-triage)');
+      expect(liveRender.node('board').text).toContain('macos-d2a');
+      expect(liveRender.node('board').text).not.toContain(rawCheckId);
+      expect(liveRender.node('board').text).not.toContain(ghpCanary);
+
+      // 3. Portal observer session sees only authorized scope and zero private data.
+      const portalAuth = new PortalAuthService({
+        store: shared.store,
+        shared: shared.services.config.shared!,
+        coordinatorUrl: 'https://coord.example',
+        clock: shared.clock,
+        portal: {
+          githubClientId: 'synthetic-client',
+          sessionSigningKey: new Uint8Array(32),
+        },
+      });
+      const authSpy = vi.spyOn(portalAuth, 'authenticateSession');
+      authSpy.mockResolvedValue({
+        session: {
+          sessionId: 'sess-d2a-observer',
+          githubUserId: '2',
+          githubLogin: 'observer',
+          role: 'operator',
+          authorizedScopeIds: ['scope'],
+          createdAt: nowIso,
+          expiresAt: new Date(shared.clock.now().getTime() + 3600_000).toISOString(),
+          verifiedAt: nowIso,
+        },
+        csrfToken: 'csrf-d2a',
+        scopes: [],
+      });
+      registerMissionControlWebRoutes(
+        portalApp,
+        shared.services,
+        createPortalSessionGuard(portalAuth),
+      );
+      const cookie = `${PORTAL_SESSION_COOKIE}=synthetic-d2a-token`;
+      const portalRes = await portalApp.inject({
+        url: '/mission-control/data',
+        headers: { cookie },
+      });
+      expect(portalRes.statusCode).toBe(200);
+      expect(portalRes.json().portalAccess).toBe('observer');
+      expect(portalRes.body).not.toContain(hiddenRunId);
+      expect(portalRes.body).not.toContain(rawCheckId);
+      expect(portalRes.body).not.toContain(ghpCanary);
+      expect(portalRes.json().buckets.active[0].waitDiagnostic?.verificationWait).toMatchObject({
+        stage: 'qa',
+        capability: 'macos-d2a',
+        attention: 'waiting',
+        needsTriage: false,
+      });
+      expect(
+        (
+          await portalApp.inject({
+            url: `/mission-control/runs/${hiddenRunId}/board`,
+            headers: { cookie },
+          })
+        ).statusCode,
+      ).toBe(404);
+    } finally {
+      await portalApp.close();
+      await shared.close();
+    }
   });
 });

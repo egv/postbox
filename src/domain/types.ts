@@ -333,7 +333,8 @@ export interface CrewChangeRecord {
     | 'stepback'
     | 'quality_report'
     | 'child_result'
-    | 'embedded_capacity';
+    | 'embedded_capacity'
+    | 'verification_recheck';
   key: string;
   payload: Record<string, unknown>;
   result: Record<string, unknown>;

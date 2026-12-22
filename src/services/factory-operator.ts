@@ -1,9 +1,15 @@
 import { createHash } from 'node:crypto';
+import { isAbsolute } from 'node:path';
+import {
+  isCommitOnAncestryRange,
+  resolveTrustedCandidateDiff,
+} from '../adapters/candidate-preservation';
 import { Value } from '@sinclair/typebox/value';
 import { monotonicFactory } from 'ulid';
 import { sharedServiceAccess } from './shared-access';
 import {
   FactoryAccountSchema,
+  FactoryAuditEventSchema,
   FactoryKeySchema,
   containsSecretField,
   factoryOperatorCatalog,
@@ -37,18 +43,36 @@ import {
   normalizeSharedRole,
   type SharedCredential,
   type SharedInvitationRecord,
+  type SharedLegacyVerificationRecheckRecord,
   type SharedPrincipal,
   type SharedReconcileLease,
+  type SharedRepositoryIdentity,
   requiresLeaseRecovery,
   type SharedRunRecord,
   type SharedScopeInput,
   type SharedScopeRecord,
   type SharedSessionRecord,
+  type SharedVerificationBundleRecord,
+  type VerificationCandidateIdentity,
+  type VerificationRequiredCheck,
 } from '../domain/shared';
+import {
+  canonicalLegacyRecheckFingerprint,
+  evaluateLegacyVerificationRecheckEligibility,
+  formatLegacyRecheckNextAction,
+  type LegacyRecheckDenialReason,
+} from '../domain/factory-legacy-recovery';
+import { evaluateStageRequiredChecks } from '../domain/placement-rules';
 import { isCurrentAttemptShipped } from '../domain/taskgraph';
 import type { CrewActivityEvent, CrewRun, Review, Task } from '../domain/types';
 import type { PipelineStage, QuotaWindowState } from '../domain/wave1-types';
-import type { Store } from '../store/store';
+import { canonicalCrewPayload, type Store } from '../store/store';
+import {
+  VerificationAuthorityUnavailableError,
+  VerificationGitResolutionError,
+  deriveVerificationJobIdentity,
+  resolveAuthoritativeWorkInputsDigest,
+} from './shared';
 import { logger } from '../obs/logger';
 import type { Services } from './container';
 import type { PoolInvitesService } from './pool-invites';
@@ -301,6 +325,10 @@ export class FactoryOperatorService {
   private readonly startedAtMs: number;
   private readonly invites?: FactoryInviteAdapter;
   private readonly runnerCredentials?: RunnerCredentialAuthority;
+  private readonly verificationBundleRepoPath?: (
+    scope: SharedRepositoryIdentity,
+  ) => string | undefined;
+  private readonly materializeVerificationBundle?: PoolInvitesService['materializeVerificationBundleFromCoordinatorGit'];
   private readonly nextActivityId = monotonicFactory();
   private readonly audit: FactoryAuditEvent[] = [];
   private auditSequence = 0;
@@ -328,6 +356,18 @@ export class FactoryOperatorService {
       pool &&
       typeof (pool as Partial<RunnerCredentialAuthority>).revokeRunnerCredential === 'function'
         ? (pool as RunnerCredentialAuthority)
+        : undefined;
+    this.verificationBundleRepoPath =
+      pool &&
+      typeof (pool as Partial<PoolInvitesService>).getVerificationBundleRepoPath === 'function'
+        ? (scope) => (pool as PoolInvitesService).getVerificationBundleRepoPath(scope)
+        : undefined;
+    this.materializeVerificationBundle =
+      pool &&
+      typeof (pool as Partial<PoolInvitesService>)
+        .materializeVerificationBundleFromCoordinatorGit === 'function'
+        ? (params) =>
+            (pool as PoolInvitesService).materializeVerificationBundleFromCoordinatorGit(params)
         : undefined;
   }
 
@@ -595,6 +635,13 @@ export class FactoryOperatorService {
       }
       case 'factory_audit_tail':
         return this.auditTail(credential, input as FactoryOperatorInputs['factory_audit_tail']);
+      case 'factory_verification_recheck':
+        return this.verificationRecheck(
+          credential,
+          token,
+          correlation,
+          input as FactoryOperatorInputs['factory_verification_recheck'],
+        );
     }
   }
 
@@ -675,14 +722,39 @@ export class FactoryOperatorService {
     );
   }
 
-  /** Newest first; scope-bound events stay bound to the scopes this operator may see. */
+  /** Newest first; merges in-memory trail with durable sanitized verification_recheck records across authorized scopes. */
   private auditTail(
     credential: SharedCredential,
     input: FactoryOperatorInputs['factory_audit_tail'],
   ) {
     const authorized = this.authorizedScopeIds(credential);
-    const events = this.audit.filter(
-      (event) => !event.detail?.scopeId || authorized.has(event.detail.scopeId),
+    const byEventId = new Map<string, FactoryAuditEvent>();
+    for (const event of this.audit) {
+      if (!event.detail?.scopeId || authorized.has(event.detail.scopeId)) {
+        byEventId.set(event.eventId, event);
+      }
+    }
+    for (const { run, metadata } of this.sharedRuns()) {
+      if (!authorized.has(metadata.scopeId)) continue;
+      for (const record of this.store.listCrewRecords(this.tenantId, run.id)) {
+        if (record.kind !== 'verification_recheck') continue;
+        const candidate = record.payload?.auditEvent;
+        if (
+          !candidate ||
+          !Value.Check(FactoryAuditEventSchema, candidate) ||
+          containsSecretField(candidate) ||
+          containsSecretValue(candidate)
+        ) {
+          continue;
+        }
+        if (candidate.detail?.scopeId !== metadata.scopeId) continue;
+        if (!byEventId.has(candidate.eventId)) {
+          byEventId.set(candidate.eventId, candidate);
+        }
+      }
+    }
+    const events = [...byEventId.values()].sort(
+      (a, b) => b.at.localeCompare(a.at) || b.sequence - a.sequence,
     );
     return { events: events.slice(0, input.limit ?? 50).map((event) => ({ ...event })) };
   }
@@ -2374,6 +2446,900 @@ export class FactoryOperatorService {
    * quote vault material. Configuration and projection errors are this service's and
    * keep their message.
    */
+  private async verificationRecheck(
+    credential: SharedCredential,
+    token: string,
+    correlation: string,
+    input: FactoryOperatorInputs['factory_verification_recheck'],
+  ): Promise<FactoryOperatorOutputs['factory_verification_recheck']> {
+    const scope = this.authorizeRead(credential, input.scopeId);
+    const { run, metadata } = this.requireSharedRun(credential, input.runId);
+    if (metadata.scopeId !== scope.scopeId) {
+      throw new PostboxError('NOT_FOUND', 'run not found');
+    }
+    const task = this.store.getTask(this.tenantId, input.taskId);
+    if (!task || task.crewRunId !== run.id) {
+      throw new PostboxError('NOT_FOUND', 'task not found');
+    }
+
+    if (!input.dryRun) {
+      return this.executeLegacyVerificationRecheck(
+        credential,
+        token,
+        correlation,
+        scope,
+        run,
+        task,
+        input,
+      );
+    }
+
+    const snapshot = this.store.transaction(() => {
+      const revision = this.store.getCrewRevision(this.tenantId, run.id);
+      const reviews = this.store
+        .listReviewsForTask(task.id)
+        .filter((review) => review.tenantId === this.tenantId && review.crewRunId === run.id);
+      const hasPendingRequest = this.pendingRequests(run).length > 0;
+      const runGitState = this.store.getRunGitState(this.tenantId, run.id);
+      const taskAttemptGit = this.store.getTaskAttemptGit(
+        this.tenantId,
+        run.id,
+        task.id,
+        input.sourceAttempt,
+      );
+      const rawIssueLabels = (metadata as { issueLabels?: readonly string[] }).issueLabels;
+      const issueLabels = Array.isArray(rawIssueLabels) ? rawIssueLabels : [];
+      const eligibility = evaluateLegacyVerificationRecheckEligibility({
+        input,
+        scope,
+        run,
+        metadata,
+        task,
+        revision,
+        reviews,
+        hasPendingRequest,
+        runGitState,
+        taskAttemptGit,
+        issueLabels,
+      });
+      return { revision, runGitState, issueLabels, eligibility };
+    });
+
+    const requiresIntegratedQa = (metadata.qaStage ?? scope.qaStage ?? 'required') !== 'off';
+    const deniedDryRun = (
+      denialCode: NonNullable<FactoryOperatorOutputs['factory_verification_recheck']['denialCode']>,
+      denialReason: LegacyRecheckDenialReason,
+      nextAction = formatLegacyRecheckNextAction(false, denialReason),
+    ): FactoryOperatorOutputs['factory_verification_recheck'] => {
+      this.recordAudit(
+        'operator',
+        {
+          action: 'verification_recheck',
+          targetType: 'run',
+          targetId: run.id,
+          detail: {
+            scopeId: scope.scopeId,
+            taskId: task.id,
+            action: 'dry_run',
+            revision: snapshot.revision,
+            attempt: task.attempt,
+          },
+        },
+        'denied',
+        credential.userId,
+        correlation,
+        denialReason,
+      );
+      return {
+        mode: 'dry_run',
+        eligible: false,
+        outcome: 'denied',
+        replayed: false,
+        scopeId: scope.scopeId,
+        runId: run.id,
+        taskId: task.id,
+        sourceAttempt: input.sourceAttempt,
+        expectedTaskAttempt: input.expectedTaskAttempt,
+        priorReviewId: input.priorReviewId,
+        revision: snapshot.revision,
+        recheckId: null,
+        bundleTransferKey: null,
+        requiredCheckCount: 0,
+        verificationJobIds: [],
+        denialCode,
+        denialReason,
+        requiresFreshIndependentReview: true,
+        requiresIntegratedQa,
+        nextAction: clamp(nextAction, 256),
+        auditEventId: null,
+      };
+    };
+
+    if (!snapshot.eligibility.eligible) {
+      return deniedDryRun(
+        snapshot.eligibility.denialCode,
+        snapshot.eligibility.denialReason,
+        snapshot.eligibility.nextAction,
+      );
+    }
+
+    // Async independent coordinator Git verification runs OUTSIDE any store transaction.
+    const repoIdentity: SharedRepositoryIdentity = {
+      owner: scope.owner,
+      repository: scope.repository,
+      installationId: scope.installationId,
+      repositoryId: scope.repositoryId,
+    };
+    const repoPath =
+      this.services.shared?.getSharedRepoPath(scope) ??
+      this.verificationBundleRepoPath?.(repoIdentity);
+    if (typeof repoPath !== 'string' || repoPath.trim().length === 0 || !isAbsolute(repoPath)) {
+      return deniedDryRun('DEPENDENCY_BLOCKED', 'trusted_source_unavailable');
+    }
+
+    const candidateTarget: VerificationCandidateIdentity = {
+      kind: 'candidate',
+      scopeId: scope.scopeId,
+      runId: run.id,
+      taskId: task.id,
+      workAttempt: input.sourceAttempt,
+      originalProducerMemberId: snapshot.eligibility.producer.memberId,
+      originalProducerUserId: snapshot.eligibility.producer.userId,
+      baseSha: input.baseSha,
+      commitSha: input.commitSha,
+      treeSha: input.treeSha,
+      sourceDigest: input.sourceDigest,
+    };
+
+    if (snapshot.runGitState && snapshot.runGitState.baseSha !== input.baseSha) {
+      try {
+        const onRange = await isCommitOnAncestryRange(
+          repoPath,
+          snapshot.runGitState.baseSha,
+          input.baseSha,
+          input.commitSha,
+        );
+        if (!onRange) {
+          return deniedDryRun('CONFLICT', 'candidate_binding_mismatch');
+        }
+      } catch {
+        return deniedDryRun('DEPENDENCY_BLOCKED', 'trusted_source_unavailable');
+      }
+    }
+
+    let trustedActualPaths: readonly string[];
+    try {
+      const trustedDiff = await resolveTrustedCandidateDiff(
+        repoPath,
+        scope.repositoryId,
+        candidateTarget,
+      );
+      trustedActualPaths = trustedDiff.actualPaths;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (/tree SHA|source digest|does not advance|actual diff is empty/i.test(message)) {
+        return deniedDryRun('CONFLICT', 'candidate_binding_mismatch');
+      }
+      return deniedDryRun('DEPENDENCY_BLOCKED', 'trusted_source_unavailable');
+    }
+
+    const policy = snapshot.eligibility.policy;
+    const requiredChecks = [
+      ...new Set(
+        evaluateStageRequiredChecks(policy, {
+          stage: 'review',
+          issueLabels: [...snapshot.issueLabels],
+          plannedPaths: [],
+          actualPaths: trustedActualPaths,
+        }),
+      ),
+    ].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    if (requiredChecks.length === 0 || requiredChecks.some((checkId) => !policy.checks[checkId])) {
+      return deniedDryRun('CONFLICT', 'no_required_review_checks');
+    }
+
+    const expectedEntries: VerificationRequiredCheck[] = requiredChecks.map((checkId) => {
+      const pin = policy.checks[checkId]!;
+      return {
+        checkId,
+        stage: 'review',
+        profileVersion: pin.profileVersion,
+        profileDigest: pin.profileDigest,
+      };
+    });
+    const requiredChecksDigest = sha256(canonicalCrewPayload(expectedEntries));
+
+    const existingBundle = (metadata.coordination?.verificationBundles ?? []).find(
+      (bundle) =>
+        bundle.scopeId === scope.scopeId &&
+        bundle.runId === run.id &&
+        bundle.stage === 'review' &&
+        bundle.target.kind === 'candidate' &&
+        bundle.target.taskId === task.id &&
+        bundle.target.workAttempt === input.sourceAttempt &&
+        bundle.target.baseSha === input.baseSha &&
+        bundle.target.commitSha === input.commitSha &&
+        bundle.target.treeSha === input.treeSha &&
+        bundle.target.sourceDigest === input.sourceDigest,
+    );
+
+    const verificationJobIds: string[] = [];
+    const sharedConfig = this.services.config.shared!;
+    for (const checkId of requiredChecks) {
+      const pin = policy.checks[checkId]!;
+      let inputsDigest: string;
+      try {
+        inputsDigest = resolveAuthoritativeWorkInputsDigest(sharedConfig, pin, checkId);
+      } catch (error) {
+        if (error instanceof PostboxError && error.code === 'DEPENDENCY_BLOCKED') {
+          return deniedDryRun('DEPENDENCY_BLOCKED', 'trusted_source_unavailable');
+        }
+        return deniedDryRun('CONFLICT', 'policy_drift');
+      }
+      const derived = deriveVerificationJobIdentity({
+        scopeId: scope.scopeId,
+        runId: run.id,
+        stage: 'review',
+        target: candidateTarget,
+        checkId,
+        profileVersion: pin.profileVersion,
+        profileDigest: pin.profileDigest,
+        policyDigest: policy.policyDigest,
+        inputsDigest,
+        requiredChecksDigest,
+        ...(existingBundle ? { transferKey: existingBundle.transferKey } : {}),
+      });
+      verificationJobIds.push(derived.jobId);
+    }
+
+    this.recordAudit(
+      'operator',
+      {
+        action: 'verification_recheck',
+        targetType: 'run',
+        targetId: run.id,
+        detail: {
+          scopeId: scope.scopeId,
+          taskId: task.id,
+          action: 'dry_run',
+          revision: snapshot.revision,
+          attempt: task.attempt,
+          count: verificationJobIds.length,
+        },
+      },
+      'applied',
+      credential.userId,
+      correlation,
+    );
+
+    return {
+      mode: 'dry_run',
+      eligible: true,
+      outcome: 'eligible',
+      replayed: false,
+      scopeId: scope.scopeId,
+      runId: run.id,
+      taskId: task.id,
+      sourceAttempt: input.sourceAttempt,
+      expectedTaskAttempt: input.expectedTaskAttempt,
+      priorReviewId: input.priorReviewId,
+      revision: snapshot.revision,
+      recheckId: null,
+      bundleTransferKey: existingBundle?.transferKey ?? null,
+      requiredCheckCount: requiredChecks.length,
+      verificationJobIds,
+      denialCode: null,
+      denialReason: null,
+      requiresFreshIndependentReview: true,
+      requiresIntegratedQa: snapshot.eligibility.requiresIntegratedQa,
+      nextAction: formatLegacyRecheckNextAction(true, null),
+      auditEventId: null,
+    };
+  }
+
+  /**
+   * 4-phase D3b execute for explicit authorized legacy verification-only recheck:
+   *  (a) fast precheck (durable replay first, then eligibility)
+   *  (b) async independent Git verification + snapshot resolution + deferred bundle staging OUTSIDE store tx
+   *  (c) atomic TOCTOU revalidation + state/job/audit/activity commit inside withCrewTransaction
+   *  (d) post-commit telemetry invalidation + notify
+   */
+  private async executeLegacyVerificationRecheck(
+    credential: SharedCredential,
+    token: string,
+    correlation: string,
+    scope: SharedScopeRecord,
+    run: CrewRun,
+    task: Task,
+    input: FactoryOperatorInputs['factory_verification_recheck'],
+  ): Promise<FactoryOperatorOutputs['factory_verification_recheck']> {
+    const fingerprint = canonicalLegacyRecheckFingerprint(input);
+    const replayOrThrow = (
+      actorCredential: SharedCredential,
+    ): FactoryOperatorOutputs['factory_verification_recheck'] | null => {
+      const existing = this.store.getCrewRecord(
+        this.tenantId,
+        run.id,
+        'verification_recheck',
+        input.requestId,
+      );
+      if (!existing) return null;
+      if (
+        existing.payload.fingerprint !== fingerprint ||
+        existing.payload.credentialId !== actorCredential.id
+      ) {
+        this.recordAudit(
+          'operator',
+          {
+            action: 'verification_recheck',
+            targetType: 'run',
+            targetId: run.id,
+            detail: { scopeId: scope.scopeId, taskId: task.id, action: 'execute' },
+          },
+          'denied',
+          actorCredential.userId,
+          correlation,
+          'idempotency_payload_conflict',
+        );
+        throw new PostboxError(
+          'CONFLICT',
+          'idempotency_payload_conflict: requestId is already bound to a different payload or credential',
+        );
+      }
+      const sealed = existing.result as FactoryOperatorOutputs['factory_verification_recheck'];
+      return {
+        ...sealed,
+        replayed: true,
+        outcome: 'replayed',
+        nextAction: clamp(formatLegacyRecheckNextAction(true, null, 'execute', true), 256),
+      };
+    };
+
+    const denyExecute: (
+      denialCode: PostboxError['code'],
+      denialReason: LegacyRecheckDenialReason,
+      revision: number,
+      attempt: number,
+      nextAction?: string,
+    ) => never = (
+      denialCode,
+      denialReason,
+      revision,
+      attempt,
+      nextAction = formatLegacyRecheckNextAction(false, denialReason),
+    ) => {
+      this.recordAudit(
+        'operator',
+        {
+          action: 'verification_recheck',
+          targetType: 'run',
+          targetId: run.id,
+          detail: {
+            scopeId: scope.scopeId,
+            taskId: task.id,
+            action: 'execute',
+            revision,
+            attempt,
+          },
+        },
+        'denied',
+        credential.userId,
+        correlation,
+        denialReason,
+      );
+      throw new PostboxError(denialCode, `${denialReason}: ${nextAction}`);
+    };
+
+    // Phase (a): fast precheck (durable replay check first).
+    const precheck = this.store.transaction(() => {
+      const replayed = replayOrThrow(credential);
+      if (replayed) return { replayed, revision: replayed.revision } as const;
+
+      const freshScope = this.store.getSharedScope(this.tenantId, scope.scopeId) ?? scope;
+      const freshRun = this.store.getCrewRun(this.tenantId, run.id) ?? run;
+      const freshMetadata = this.store.getSharedRun(this.tenantId, run.id)!;
+      const freshTask = this.store.getTask(this.tenantId, task.id) ?? task;
+      const revision = this.store.getCrewRevision(this.tenantId, run.id);
+      const reviews = this.store
+        .listReviewsForTask(freshTask.id)
+        .filter((review) => review.tenantId === this.tenantId && review.crewRunId === run.id);
+      const hasPendingRequest = this.pendingRequests(freshRun).length > 0;
+      const runGitState = this.store.getRunGitState(this.tenantId, run.id);
+      const taskAttemptGit = this.store.getTaskAttemptGit(
+        this.tenantId,
+        run.id,
+        freshTask.id,
+        input.sourceAttempt,
+      );
+      const rawIssueLabels = (freshMetadata as { issueLabels?: readonly string[] }).issueLabels;
+      const issueLabels = Array.isArray(rawIssueLabels) ? rawIssueLabels : [];
+      const eligibility = evaluateLegacyVerificationRecheckEligibility({
+        input,
+        scope: freshScope,
+        run: freshRun,
+        metadata: freshMetadata,
+        task: freshTask,
+        revision,
+        reviews,
+        hasPendingRequest,
+        runGitState,
+        taskAttemptGit,
+        issueLabels,
+      });
+      return {
+        replayed: null,
+        revision,
+        attempt: freshTask.attempt,
+        runGitState,
+        metadata: freshMetadata,
+        eligibility,
+      } as const;
+    });
+
+    if (precheck.replayed) return precheck.replayed;
+    if (!precheck.eligibility.eligible) {
+      denyExecute(
+        precheck.eligibility.denialCode,
+        precheck.eligibility.denialReason,
+        precheck.revision,
+        precheck.attempt,
+        precheck.eligibility.nextAction,
+      );
+    }
+
+    const eligible = precheck.eligibility;
+    const policy = eligible.policy;
+
+    // Phase (b): async independent Git verification, snapshot resolution & deferred bundle staging.
+    const repoIdentity: SharedRepositoryIdentity = {
+      owner: scope.owner,
+      repository: scope.repository,
+      installationId: scope.installationId,
+      repositoryId: scope.repositoryId,
+    };
+    const repoPath =
+      this.services.shared?.getSharedRepoPath(scope) ??
+      this.verificationBundleRepoPath?.(repoIdentity);
+    if (
+      typeof repoPath !== 'string' ||
+      repoPath.trim().length === 0 ||
+      !isAbsolute(repoPath) ||
+      !this.materializeVerificationBundle ||
+      !this.services.shared
+    ) {
+      denyExecute(
+        'DEPENDENCY_BLOCKED',
+        'trusted_source_unavailable',
+        precheck.revision,
+        precheck.attempt,
+      );
+    }
+
+    const candidateTarget: VerificationCandidateIdentity = {
+      kind: 'candidate',
+      scopeId: scope.scopeId,
+      runId: run.id,
+      taskId: task.id,
+      workAttempt: input.sourceAttempt,
+      originalProducerMemberId: eligible.producer.memberId,
+      originalProducerUserId: eligible.producer.userId,
+      baseSha: input.baseSha,
+      commitSha: input.commitSha,
+      treeSha: input.treeSha,
+      sourceDigest: input.sourceDigest,
+    };
+
+    if (precheck.runGitState && precheck.runGitState.baseSha !== input.baseSha) {
+      try {
+        const onRange = await isCommitOnAncestryRange(
+          repoPath,
+          precheck.runGitState.baseSha,
+          input.baseSha,
+          input.commitSha,
+        );
+        if (!onRange) {
+          denyExecute(
+            'CONFLICT',
+            'candidate_binding_mismatch',
+            precheck.revision,
+            precheck.attempt,
+          );
+        }
+      } catch (error) {
+        if (error instanceof PostboxError) throw error;
+        denyExecute(
+          'DEPENDENCY_BLOCKED',
+          'trusted_source_unavailable',
+          precheck.revision,
+          precheck.attempt,
+        );
+      }
+    }
+
+    try {
+      await resolveTrustedCandidateDiff(repoPath, scope.repositoryId, candidateTarget);
+    } catch (error) {
+      if (error instanceof PostboxError) throw error;
+      const message = error instanceof Error ? error.message : '';
+      if (/tree SHA|source digest|does not advance|actual diff is empty/i.test(message)) {
+        denyExecute('CONFLICT', 'candidate_binding_mismatch', precheck.revision, precheck.attempt);
+      }
+      denyExecute(
+        'DEPENDENCY_BLOCKED',
+        'trusted_source_unavailable',
+        precheck.revision,
+        precheck.attempt,
+      );
+    }
+
+    let stageSnapshot: Awaited<
+      ReturnType<NonNullable<Services['shared']>['resolveLegacyRecheckStageSnapshot']>
+    >;
+    try {
+      stageSnapshot = await this.services.shared.resolveLegacyRecheckStageSnapshot({
+        scopeId: scope.scopeId,
+        runId: run.id,
+        target: candidateTarget,
+        policyDigest: policy.policyDigest,
+        recheckSourceAttempt: input.sourceAttempt,
+        recheckProducerAssignmentId: eligible.producer.assignmentId,
+      });
+    } catch (error) {
+      if (error instanceof PostboxError) throw error;
+      if (
+        error instanceof VerificationAuthorityUnavailableError ||
+        error instanceof VerificationGitResolutionError
+      ) {
+        denyExecute(
+          'DEPENDENCY_BLOCKED',
+          'trusted_source_unavailable',
+          precheck.revision,
+          precheck.attempt,
+        );
+      }
+      denyExecute('CONFLICT', 'candidate_binding_mismatch', precheck.revision, precheck.attempt);
+    }
+
+    const requiredChecks = [...new Set(stageSnapshot.resolved.requiredChecks)].sort((a, b) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
+    if (requiredChecks.length === 0 || requiredChecks.some((checkId) => !policy.checks[checkId])) {
+      denyExecute('CONFLICT', 'no_required_review_checks', precheck.revision, precheck.attempt);
+    }
+
+    const existingBundle = (precheck.metadata.coordination?.verificationBundles ?? []).find(
+      (bundle) =>
+        bundle.scopeId === scope.scopeId &&
+        bundle.runId === run.id &&
+        bundle.stage === 'review' &&
+        bundle.target.kind === 'candidate' &&
+        bundle.target.taskId === task.id &&
+        bundle.target.workAttempt === input.sourceAttempt &&
+        bundle.target.baseSha === input.baseSha &&
+        bundle.target.commitSha === input.commitSha &&
+        bundle.target.treeSha === input.treeSha &&
+        bundle.target.sourceDigest === input.sourceDigest,
+    );
+
+    let deferredBundleRecord: SharedVerificationBundleRecord | undefined;
+    let rollbackBundleFile: (() => void) | undefined;
+    let materializedTransferKey: string;
+    try {
+      const materialized = await this.materializeVerificationBundle({
+        scopeId: scope.scopeId,
+        runId: run.id,
+        stage: 'review',
+        target: candidateTarget,
+        ...(existingBundle ? { transferKey: existingBundle.transferKey } : {}),
+        allowLegacyVerificationRecheck: {
+          expectedTaskAttempt: input.expectedTaskAttempt,
+          priorProducerAssignmentId: eligible.producer.assignmentId,
+          policyDigest: policy.policyDigest,
+        },
+        onDeferredRecord: (record, rollbackFile) => {
+          deferredBundleRecord = record;
+          rollbackBundleFile = rollbackFile;
+        },
+      });
+      materializedTransferKey = materialized.transferKey;
+    } catch (error) {
+      rollbackBundleFile?.();
+      if (error instanceof PostboxError) throw error;
+      denyExecute(
+        'DEPENDENCY_BLOCKED',
+        'trusted_source_unavailable',
+        precheck.revision,
+        precheck.attempt,
+      );
+    }
+
+    try {
+      const expectedEntries: VerificationRequiredCheck[] = requiredChecks.map((checkId) => {
+        const pin = policy.checks[checkId]!;
+        return {
+          checkId,
+          stage: 'review',
+          profileVersion: pin.profileVersion,
+          profileDigest: pin.profileDigest,
+        };
+      });
+      const requiredChecksDigest = sha256(canonicalCrewPayload(expectedEntries));
+      const sharedConfig = this.services.config.shared!;
+      const derivedJobs = requiredChecks.map((checkId) => {
+        const pin = policy.checks[checkId]!;
+        let inputsDigest: string;
+        try {
+          inputsDigest = resolveAuthoritativeWorkInputsDigest(sharedConfig, pin, checkId);
+        } catch (error) {
+          if (error instanceof PostboxError && error.code === 'DEPENDENCY_BLOCKED') {
+            denyExecute(
+              'DEPENDENCY_BLOCKED',
+              'trusted_source_unavailable',
+              precheck.revision,
+              precheck.attempt,
+            );
+          }
+          denyExecute('CONFLICT', 'policy_drift', precheck.revision, precheck.attempt);
+        }
+        return deriveVerificationJobIdentity({
+          scopeId: scope.scopeId,
+          runId: run.id,
+          stage: 'review',
+          target: candidateTarget,
+          checkId,
+          profileVersion: pin.profileVersion,
+          profileDigest: pin.profileDigest,
+          policyDigest: policy.policyDigest,
+          inputsDigest,
+          requiredChecksDigest,
+          transferKey: materializedTransferKey,
+        });
+      });
+
+      // Phase (c): atomic TOCTOU revalidation + commit inside withCrewTransaction.
+      // Pass null for expectedRevision so replayOrThrow runs first inside the atomic tx
+      // (same-requestId concurrent winner returns sealed replay; any other drift fails via
+      // evaluateLegacyVerificationRecheckEligibility with STALE_REVISION / CONFLICT).
+      const txResult = this.store.withCrewTransaction(this.tenantId, run.id, null, () => {
+        const freshCredential = this.authenticate(token);
+        if (freshCredential.id !== credential.id) {
+          throw new PostboxError('UNAUTHENTICATED', 'operator credential changed during recheck');
+        }
+        const freshScope = this.authorizeRead(freshCredential, input.scopeId);
+
+        const raced = replayOrThrow(freshCredential);
+        if (raced) {
+          return { committed: false as const, response: raced };
+        }
+
+        const freshRun = this.store.getCrewRun(this.tenantId, run.id);
+        const freshMetadata = this.store.getSharedRun(this.tenantId, run.id);
+        const freshTask = this.store.getTask(this.tenantId, task.id);
+        if (!freshRun || !freshMetadata || freshMetadata.scopeId !== freshScope.scopeId) {
+          throw new PostboxError('NOT_FOUND', 'run not found');
+        }
+        if (!freshTask || freshTask.crewRunId !== freshRun.id) {
+          throw new PostboxError('NOT_FOUND', 'task not found');
+        }
+
+        const freshRevision = this.store.getCrewRevision(this.tenantId, freshRun.id);
+        const freshReviews = this.store
+          .listReviewsForTask(freshTask.id)
+          .filter(
+            (review) => review.tenantId === this.tenantId && review.crewRunId === freshRun.id,
+          );
+        const freshHasPendingRequest = this.pendingRequests(freshRun).length > 0;
+        const freshRunGitState = this.store.getRunGitState(this.tenantId, freshRun.id);
+        const freshTaskAttemptGit = this.store.getTaskAttemptGit(
+          this.tenantId,
+          freshRun.id,
+          freshTask.id,
+          input.sourceAttempt,
+        );
+        const freshRawLabels = (freshMetadata as { issueLabels?: readonly string[] }).issueLabels;
+        const freshIssueLabels = Array.isArray(freshRawLabels) ? freshRawLabels : [];
+
+        const freshEligibility = evaluateLegacyVerificationRecheckEligibility({
+          input,
+          scope: freshScope,
+          run: freshRun,
+          metadata: freshMetadata,
+          task: freshTask,
+          revision: freshRevision,
+          reviews: freshReviews,
+          hasPendingRequest: freshHasPendingRequest,
+          runGitState: freshRunGitState,
+          taskAttemptGit: freshTaskAttemptGit,
+          issueLabels: freshIssueLabels,
+        });
+        if (!freshEligibility.eligible) {
+          denyExecute(
+            freshEligibility.denialCode,
+            freshEligibility.denialReason,
+            freshRevision,
+            freshTask.attempt,
+            freshEligibility.nextAction,
+          );
+        }
+
+        const now = this.clock.now().toISOString();
+        const coordination = freshMetadata.coordination!;
+
+        // Retire any unclaimed active rework invitations at N+1 so workers never race this recheck.
+        for (const inv of coordination.invitations) {
+          if (
+            inv.kind === 'work' &&
+            inv.taskId === freshTask.id &&
+            inv.attempt === freshTask.attempt &&
+            inv.state === 'active'
+          ) {
+            inv.state = 'retired';
+            inv.retirementReason = 'superseded_by_verification_recheck';
+          }
+        }
+
+        // Atomically persist deferred bundle metadata if newly staged in phase (b).
+        if (deferredBundleRecord) {
+          const bundles = (coordination.verificationBundles ??= []);
+          if (!bundles.some((b) => b.transferKey === deferredBundleRecord!.transferKey)) {
+            bundles.push(deferredBundleRecord);
+          }
+        }
+
+        const recheckId = newId();
+        const verificationJobIds = derivedJobs.map((job) => job.jobId);
+        const recheckRecord: SharedLegacyVerificationRecheckRecord = {
+          recheckId,
+          requestId: input.requestId,
+          scopeId: freshScope.scopeId,
+          runId: freshRun.id,
+          taskId: freshTask.id,
+          sourceAttempt: input.sourceAttempt,
+          currentTaskAttempt: freshTask.attempt,
+          priorReviewId: input.priorReviewId,
+          priorProducerAssignmentId: freshEligibility.producer.assignmentId,
+          originalProducerMemberId: freshEligibility.producer.memberId,
+          originalProducerUserId: freshEligibility.producer.userId,
+          baseSha: input.baseSha,
+          commitSha: input.commitSha,
+          treeSha: input.treeSha,
+          sourceDigest: input.sourceDigest,
+          checksDigest: input.checksDigest,
+          policyDigest: freshEligibility.policy.policyDigest,
+          requiredChecksDigest,
+          requiredChecks,
+          transferKey: materializedTransferKey,
+          verificationJobIds,
+          state: 'checking',
+          confirmedByUserId: freshCredential.userId,
+          confirmedByCredentialId: freshCredential.id,
+          confirmVerificationOnly: true,
+          createdAt: now,
+          updatedAt: now,
+        };
+        (coordination.legacyVerificationRechecks ??= []).push(recheckRecord);
+
+        // Validate resolved snapshot against live tx state and create deterministic pending review jobs.
+        this.services.shared!.upsertLegacyRecheckPendingJobsInTx(
+          freshMetadata,
+          freshScope,
+          derivedJobs,
+          stageSnapshot,
+          now,
+        );
+
+        freshMetadata.waitReason = 'waiting_on_verification_checks';
+        this.store.putSharedRun(freshMetadata);
+
+        const nextRevision = freshRevision + 1;
+        const safe = (value: string) => redact(value, 128);
+        const auditEvent: FactoryAuditEvent = {
+          eventId: newId(),
+          sequence: ++this.auditSequence,
+          at: now,
+          source: 'operator',
+          action: 'verification_recheck',
+          targetType: 'run',
+          targetId: safe(freshRun.id),
+          actorUserId: safe(freshCredential.userId),
+          outcome: 'applied',
+          correlationId: safe(correlation),
+          detail: {
+            scopeId: safe(freshScope.scopeId),
+            taskId: safe(freshTask.id),
+            action: 'execute',
+            revision: nextRevision,
+            attempt: freshTask.attempt,
+            count: verificationJobIds.length,
+          },
+        };
+
+        const response: FactoryOperatorOutputs['factory_verification_recheck'] = {
+          mode: 'execute',
+          eligible: true,
+          outcome: 'scheduled',
+          replayed: false,
+          scopeId: freshScope.scopeId,
+          runId: freshRun.id,
+          taskId: freshTask.id,
+          sourceAttempt: input.sourceAttempt,
+          expectedTaskAttempt: input.expectedTaskAttempt,
+          priorReviewId: input.priorReviewId,
+          revision: nextRevision,
+          recheckId,
+          bundleTransferKey: materializedTransferKey,
+          requiredCheckCount: requiredChecks.length,
+          verificationJobIds,
+          denialCode: null,
+          denialReason: null,
+          requiresFreshIndependentReview: true,
+          requiresIntegratedQa: freshEligibility.requiresIntegratedQa,
+          nextAction: clamp(formatLegacyRecheckNextAction(true, null, 'execute', false), 256),
+          auditEventId: auditEvent.eventId,
+        };
+
+        this.store.putCrewRecord({
+          tenantId: this.tenantId,
+          crewRunId: freshRun.id,
+          kind: 'verification_recheck',
+          key: input.requestId,
+          payload: {
+            fingerprint,
+            credentialId: freshCredential.id,
+            recheckId,
+            auditEvent,
+          },
+          result: response,
+        });
+
+        const committedRevision = this.store.getCrewRevision(this.tenantId, freshRun.id);
+        if (committedRevision !== nextRevision) {
+          throw new PostboxError('CONFLICT', 'unexpected crew revision mismatch during recheck');
+        }
+
+        this.activity(
+          freshRun,
+          'guidance',
+          `Verification recheck scheduled for ${safe(freshTask.id)} (attempt ${freshTask.attempt})`,
+          freshCredential,
+          safe(correlation),
+          freshTask.id,
+          `recheck ${recheckId} checks=${verificationJobIds.length} by ${safe(freshCredential.id)}`,
+        );
+
+        return { committed: true as const, response, auditEvent };
+      });
+
+      if (!txResult.committed) {
+        rollbackBundleFile?.();
+        return txResult.response;
+      }
+
+      // Phase (d): post-commit in-memory audit, structured log, telemetry invalidation & notify.
+      this.audit.unshift(txResult.auditEvent);
+      if (this.audit.length > MAX_AUDIT_EVENTS) this.audit.length = MAX_AUDIT_EVENTS;
+      logger.info(
+        {
+          correlationId: txResult.auditEvent.correlationId,
+          source: txResult.auditEvent.source,
+          action: txResult.auditEvent.action,
+          targetType: txResult.auditEvent.targetType,
+          targetId: txResult.auditEvent.targetId,
+          actorUserId: txResult.auditEvent.actorUserId,
+          outcome: txResult.auditEvent.outcome,
+          ...txResult.auditEvent.detail,
+        },
+        'factory operator audit',
+      );
+      this.services.missionControl?.invalidateStageTelemetry(this.tenantId);
+      this.notify(scope.scopeId);
+      return txResult.response;
+    } catch (error) {
+      rollbackBundleFile?.();
+      throw error;
+    }
+  }
+
   private async poolCall<T>(
     context: FactoryAdapterContext,
     call: (pool: FactoryCredentialPoolAdapter) => MaybePromise<T>,
