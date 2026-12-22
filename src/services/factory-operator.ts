@@ -930,6 +930,15 @@ export class FactoryOperatorService {
       ...(scope.qaStage === undefined ? {} : { qaStage: scope.qaStage }),
       ...(scope.baseBranch === undefined ? {} : { baseBranch: scope.baseBranch }),
       ...(gate === undefined ? {} : { strictIssueSections: gate }),
+      ...(scope.reviewIndependence === undefined
+        ? {}
+        : { reviewIndependence: scope.reviewIndependence }),
+      ...(scope.evidenceOnlyPolicy === undefined
+        ? {}
+        : { evidenceOnlyPolicy: structuredClone(scope.evidenceOnlyPolicy) }),
+      ...(scope.verificationPolicy === undefined
+        ? {}
+        : { verificationPolicy: structuredClone(scope.verificationPolicy) }),
     };
   }
 
