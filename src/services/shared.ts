@@ -9550,7 +9550,7 @@ export class SharedService {
                   'current coordinator design required',
                 );
               const checksPassed = record.checks.filter((c) => c.status === 'pass').length;
-              const checksFailed = record.checks.filter((c) => c.status !== 'pass').length;
+              const checksFailed = record.checks.filter((c) => c.status === 'fail').length;
               result.push({
                 ...common,
                 summary: 'Child outcome ready',
@@ -13432,30 +13432,92 @@ export class SharedService {
     input: Coordination.SharedChangeRequestInput,
   ) {
     const context = this.boundRun(credential, input.runId);
-    reject(
-      ['executing', 'reviewing', 'paused'].includes(context.run.state),
-      'run is not accepting changes',
-    );
-    const operator = credential.permissions.includes('operator');
+    const binding = input.childResult;
+    if (binding) {
+      reject(
+        credential.permissions.includes('plan'),
+        'child-result change request requires active planner',
+      );
+      if (
+        !this.childResultsDeliveryOpen(context.metadata) ||
+        this.questionBlocks(context.metadata, binding.taskId)
+      )
+        throw new PostboxError('CONFLICT', 'run is not open for child-result changes');
+      if (
+        input.blocker.classification !== 'in_scope_prerequisite' ||
+        input.blocker.affectedTaskIds.length !== 1 ||
+        input.blocker.affectedTaskIds[0] !== binding.taskId ||
+        input.blocker.evidenceDigest !== binding.evidenceDigest ||
+        !input.blocker.reason.trim()
+      )
+        throw new PostboxError('BAD_REQUEST', 'invalid child-result change request binding');
+      if (binding.planningAttempt !== context.metadata.planningAttempt)
+        throw new PostboxError('STALE_ASSIGNMENT', 'child-result planning attempt is stale');
+      const session = this.currentSession(
+        credential,
+        context.scope.scopeId,
+        binding.sessionId,
+        binding.generation,
+      );
+      if (
+        !hasRole(session, 'planner') ||
+        !session.protocolCapabilities?.includes(CHILD_RESULTS_PROTOCOL_V1)
+      )
+        throw new PostboxError('FORBIDDEN', 'child-results-v1 planner capability required');
+      const planningAssignment = context.coordination.assignments.find(
+        (a) =>
+          a.assignmentId === binding.planningAssignmentId &&
+          a.kind === 'planning' &&
+          a.credentialId === credential.id &&
+          a.userId === credential.userId &&
+          a.poolId === credential.poolId &&
+          a.sessionId === session.sessionId &&
+          a.generation === session.generation &&
+          a.state === 'active' &&
+          a.planningAttempt === context.metadata.planningAttempt &&
+          !this.leaseExpired(a),
+      );
+      if (!planningAssignment)
+        throw new PostboxError('STALE_ASSIGNMENT', 'active planner assignment required');
+      if (!planningAssignment.designAuthorization)
+        throw new PostboxError('DESIGN_NOT_ACCEPTED', 'current coordinator design required');
+      const design = this.designAuthorization(
+        context.scope,
+        context.metadata.runId,
+        planningAssignment.designAuthorization.receiptId,
+      );
+      if (
+        canonicalCrewPayload(design) !==
+        canonicalCrewPayload(planningAssignment.designAuthorization)
+      )
+        throw new PostboxError('DESIGN_NOT_ACCEPTED', 'current coordinator design required');
+    } else {
+      reject(
+        ['executing', 'reviewing', 'paused'].includes(context.run.state),
+        'run is not accepting changes',
+      );
+    }
+    const operator = !binding && credential.permissions.includes('operator');
     const owned = context.coordination.assignments.filter(
       (a) =>
         a.credentialId === credential.id &&
         a.userId === credential.userId &&
         a.poolId === credential.poolId,
     );
-    const planner =
-      credential.permissions.includes('plan') &&
-      owned.some(
-        (a) =>
-          a.kind === 'planning' &&
-          a.state === 'active' &&
-          !this.leaseExpired(a) &&
-          a.planningAttempt === context.metadata.planningAttempt &&
-          hasRole(
-            this.currentSession(credential, context.scope.scopeId, a.sessionId, a.generation),
-            'planner',
-          ),
-      );
+    const planner = binding
+      ? true
+      : credential.permissions.includes('plan') &&
+        owned.some(
+          (a) =>
+            a.kind === 'planning' &&
+            a.state === 'active' &&
+            !this.leaseExpired(a) &&
+            a.planningAttempt === context.metadata.planningAttempt &&
+            hasRole(
+              this.currentSession(credential, context.scope.scopeId, a.sessionId, a.generation),
+              'planner',
+            ),
+        );
     if (!operator && !planner) {
       reject(
         credential.permissions.includes('contribute') && input.blocker.affectedTaskIds.length > 0,
@@ -13495,6 +13557,106 @@ export class SharedService {
       () => {
         if (!input.blocker.affectedTaskIds.length)
           throw new PostboxError('BAD_REQUEST', 'affected tasks required');
+        if (binding) {
+          const notice = context.coordination.childResultNotices?.find(
+            (n) =>
+              n.messageId === binding.noticeMessageId &&
+              n.planningAttempt === context.metadata.planningAttempt &&
+              n.taskId === binding.taskId &&
+              n.attempt === binding.attempt &&
+              n.assignmentId === binding.assignmentId,
+          );
+          const body = this.store.getMessage(this.tenantId, binding.noticeMessageId)?.body as
+            Record<string, unknown> | undefined;
+          const delivery = this.store.getDeliveryForMessageAndRecipient(
+            this.tenantId,
+            binding.noticeMessageId,
+            context.coordination.coordinatorActorId,
+          );
+          if (
+            !notice ||
+            body?.kind !== 'child_results_ready' ||
+            body.scopeId !== context.scope.scopeId ||
+            body.runId !== input.runId ||
+            body.planningAttempt !== context.metadata.planningAttempt ||
+            body.taskId !== binding.taskId ||
+            body.attempt !== binding.attempt ||
+            body.assignmentId !== binding.assignmentId ||
+            delivery?.state !== 'pending'
+          )
+            throw new PostboxError('CONFLICT', 'pending child result notice required');
+          const task = this.store.getTask(this.tenantId, binding.taskId);
+          if (!task || task.crewRunId !== input.runId)
+            throw new PostboxError('NOT_FOUND', 'affected task not found');
+          if (
+            task.attempt !== binding.attempt ||
+            task.state !== 'failed' ||
+            context.coordination.assignments.some(
+              (a) => a.taskId === binding.taskId && this.held(a),
+            )
+          )
+            throw new PostboxError(
+              'CONFLICT',
+              'child result task is not a released failed attempt',
+            );
+          const workerAssignment = context.coordination.assignments.find(
+            (a) =>
+              a.assignmentId === binding.assignmentId &&
+              a.kind === 'work' &&
+              a.taskId === binding.taskId &&
+              a.attempt === binding.attempt &&
+              a.state === 'completed',
+          );
+          if (!workerAssignment)
+            throw new PostboxError('CONFLICT', 'released worker assignment required');
+          const outcome = context.coordination.outcomes.find(
+            (o) =>
+              o.assignmentId === binding.assignmentId &&
+              o.taskId === binding.taskId &&
+              o.attempt === binding.attempt,
+          );
+          if (
+            !outcome ||
+            outcome.outcome !== 'failed' ||
+            outcome.evidenceDigest !== binding.evidenceDigest
+          )
+            throw new PostboxError('CONFLICT', 'matching failed child outcome required');
+          if (outcome.blocker)
+            throw new PostboxError('CONFLICT', 'worker blocker already recorded for outcome');
+          if (workerFailure(outcome.note) === 'Provider reported incomplete work')
+            throw new PostboxError(
+              'CONFLICT',
+              'insufficient bounded failure evidence for child decision',
+            );
+          const existingChanges = this.changes(input.runId);
+          if (
+            existingChanges.some(
+              (c) =>
+                (c.view.state !== 'declined' &&
+                  c.view.state !== 'applied' &&
+                  c.blocker.affectedTaskIds.includes(binding.taskId)) ||
+                (c.record.payload.role === 'worker' &&
+                  c.blocker.affectedTaskIds.includes(binding.taskId) &&
+                  c.blocker.evidenceDigest === binding.evidenceDigest),
+            )
+          )
+            throw new PostboxError('CONFLICT', 'change request already exists for task');
+          if (
+            this.store.listCrewRecords(this.tenantId, input.runId).some((r) => {
+              if (r.kind !== 'request' || r.payload.shared !== true) return false;
+              const existing = r.payload.childResult as
+                Coordination.SharedChildResultBinding | undefined;
+              return (
+                existing !== undefined &&
+                (existing.noticeMessageId === binding.noticeMessageId ||
+                  (existing.taskId === binding.taskId &&
+                    existing.attempt === binding.attempt &&
+                    existing.assignmentId === binding.assignmentId))
+              );
+            })
+          )
+            throw new PostboxError('CONFLICT', 'change request already recorded for child result');
+        }
         for (const id of input.blocker.affectedTaskIds) {
           const task = this.store.getTask(this.tenantId, id);
           if (!task || task.crewRunId !== input.runId)
@@ -13543,6 +13705,7 @@ export class SharedService {
             requesterCredentialId: credential.id,
             role: operator ? 'operator' : planner ? 'planner' : 'worker',
             correlationId: input.correlationId,
+            ...(binding ? { childResult: binding } : {}),
           },
           result: { ...view },
         });

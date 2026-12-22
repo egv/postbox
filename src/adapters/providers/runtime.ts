@@ -432,8 +432,13 @@ export function validatedOutcome(
     (role === 'planner'
       ? (Array.isArray(outcome.tasks) && outcome.tasks.length > 0) ||
         (allowNoAction === true &&
-          Object.keys(outcome).length === 1 &&
-          outcome.action === 'no_action')
+          ((Object.keys(outcome).length === 1 && outcome.action === 'no_action') ||
+            (Object.keys(outcome).length === 3 &&
+              outcome.action === 'request_change' &&
+              outcome.classification === 'in_scope_prerequisite' &&
+              typeof outcome.reason === 'string' &&
+              outcome.reason.trim().length > 0 &&
+              outcome.reason.length <= 2048)))
       : role === 'worker'
         ? outcome.outcome === 'completed' || outcome.outcome === 'failed'
         : // A QA turn reports a verdict on the integrated run (shared-runner's

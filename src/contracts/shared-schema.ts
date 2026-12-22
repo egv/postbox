@@ -858,6 +858,52 @@ const extendedDefinitions: Record<string, unknown> = {
   AssignmentView: { oneOf: [...legacy.AssignmentView.oneOf, ref('QaAssignment')] },
   RunView: statusView,
   StatusView: statusView,
+  ChildResultBinding: object(
+    {
+      sessionId: ref('Id'),
+      generation: count,
+      planningAttempt: count,
+      planningAssignmentId: ref('Id'),
+      noticeMessageId: ref('Id'),
+      taskId: ref('Id'),
+      attempt: count,
+      assignmentId: ref('Id'),
+      evidenceDigest: ref('Digest'),
+    },
+    [
+      'sessionId',
+      'generation',
+      'planningAttempt',
+      'planningAssignmentId',
+      'noticeMessageId',
+      'taskId',
+      'attempt',
+      'assignmentId',
+      'evidenceDigest',
+    ],
+  ),
+  ChangeRequestInput: {
+    ...legacy.ChangeRequestInput,
+    properties: {
+      ...legacy.ChangeRequestInput.properties,
+      childResult: ref('ChildResultBinding'),
+    },
+    allOf: [
+      {
+        if: { required: ['childResult'] },
+        then: {
+          properties: {
+            blocker: {
+              properties: {
+                classification: { const: 'in_scope_prerequisite' },
+                affectedTaskIds: { type: 'array', items: ref('Id'), minItems: 1, maxItems: 1 },
+              },
+            },
+          },
+        },
+      },
+    ],
+  },
   ChildResultsReadyBusEnvelope: {
     ...object(
       {
