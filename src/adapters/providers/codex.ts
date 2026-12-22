@@ -84,7 +84,7 @@ function readCodexTurn() {
 
 // Constrain the wire shape only. The runner still checks the full proposal
 // contract and DAG before submitting it. Keep this in the standalone bundle.
-async function plannerArgs(args: string[]) {
+async function plannerArgs(args: string[], allowNoAction = false) {
   const text = { type: 'string' };
   const list = { type: 'array', items: text };
   const flag = { type: 'boolean' };
@@ -105,12 +105,25 @@ async function plannerArgs(args: string[]) {
     properties: fields,
     required: Object.keys(fields),
   };
-  const schema = {
+  const planSchema = {
     type: 'object',
     additionalProperties: false,
     required: ['tasks'],
     properties: { tasks: { type: 'array', items: task, minItems: 1, maxItems: 100 } },
   };
+  const schema = allowNoAction
+    ? {
+        anyOf: [
+          planSchema,
+          {
+            type: 'object',
+            additionalProperties: false,
+            required: ['action'],
+            properties: { action: { const: 'no_action' } },
+          },
+        ],
+      }
+    : planSchema;
   const dir = await mkdtemp(join(tmpdir(), 'postbox-plan-'));
   const path = join(dir, 'schema.json');
   const cleanup = () => rm(dir, { recursive: true, force: true });
@@ -150,7 +163,7 @@ export class CodexDriver extends StreamingDriver {
             isReview(turn) ? 'read-only' : 'workspace-write',
           ];
           if (turn.role !== 'worker') args.push('--ephemeral');
-          return turn.role === 'planner' ? plannerArgs(args) : [...args, '-'];
+          return turn.role === 'planner' ? plannerArgs(args, turn.allowNoAction) : [...args, '-'];
         },
         read: readCodexTurn,
       },

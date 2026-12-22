@@ -14,8 +14,22 @@ const reasons = [
   [/permission denied|operation not permitted|EACCES/i, 'permission denied'],
 ] as const;
 
+const defaultFailureLabel = 'Provider reported incomplete work';
+const allowedLabels = new Set<string>([defaultFailureLabel, ...reasons.map(([, label]) => label)]);
+
 export function workerFailure(note: unknown): string {
   const text = typeof note === 'string' ? note.slice(0, 4096) : '';
   const matches = reasons.filter(([pattern]) => pattern.test(text)).map(([, reason]) => reason);
-  return matches.length ? matches.join('; ') : 'Provider reported incomplete work';
+  return matches.length ? matches.join('; ') : defaultFailureLabel;
+}
+
+/** Accept only exact fixed labels emitted by workerFailure(), rejecting arbitrary wire text. */
+export function allowedFailureCause(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const labels = raw
+    .split('; ')
+    .map((part) => part.trim())
+    .filter((part) => allowedLabels.has(part));
+  const unique = [...new Set(labels)];
+  return unique.length ? unique.join('; ') : undefined;
 }

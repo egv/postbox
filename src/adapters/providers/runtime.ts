@@ -408,6 +408,7 @@ export function validatedOutcome(
   provider: ProviderDriverId,
   role: ProviderTurnRequest['role'],
   value: unknown,
+  allowNoAction = false,
 ) {
   if (typeof value === 'string') {
     const text = value.trim();
@@ -429,7 +430,10 @@ export function validatedOutcome(
   const valid =
     outcome &&
     (role === 'planner'
-      ? Array.isArray(outcome.tasks) && outcome.tasks.length > 0
+      ? (Array.isArray(outcome.tasks) && outcome.tasks.length > 0) ||
+        (allowNoAction === true &&
+          Object.keys(outcome).length === 1 &&
+          outcome.action === 'no_action')
       : role === 'worker'
         ? outcome.outcome === 'completed' || outcome.outcome === 'failed'
         : // A QA turn reports a verdict on the integrated run (shared-runner's
@@ -565,7 +569,7 @@ export class StreamingDriver implements ProviderDriver {
         return {
           kind: 'completed',
           sessionId: session,
-          outcome: validatedOutcome(this.id, turn.role, outcome),
+          outcome: validatedOutcome(this.id, turn.role, outcome, turn.allowNoAction),
           ...(progress.tokenUsage ? { tokenUsage: progress.tokenUsage } : {}),
         };
       }
