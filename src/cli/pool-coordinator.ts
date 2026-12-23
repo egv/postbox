@@ -334,6 +334,27 @@ export async function startPoolCoordinator(
   shared.artifactOrigins = [
     ...new Set([...(shared.artifactOrigins ?? []), poolHttpUrl(coordinatorUrl).origin]),
   ];
+  const envFlagOn = (value: string | undefined) => value !== 'false' && value !== '0';
+  if (env.POSTBOX_DISCOVERY_SCAN_INTERVAL_MS !== undefined) {
+    shared.discoveryScanIntervalMs = Number(env.POSTBOX_DISCOVERY_SCAN_INTERVAL_MS);
+  } else {
+    shared.discoveryScanIntervalMs ??= 60_000;
+  }
+  shared.singleTaskQaFastTrack =
+    env.POSTBOX_SINGLE_TASK_QA_FAST_TRACK !== undefined
+      ? envFlagOn(env.POSTBOX_SINGLE_TASK_QA_FAST_TRACK)
+      : (shared.singleTaskQaFastTrack ?? true);
+  shared.autoMergePullRequests =
+    env.POSTBOX_AUTO_MERGE_PRS !== undefined
+      ? envFlagOn(env.POSTBOX_AUTO_MERGE_PRS)
+      : (shared.autoMergePullRequests ?? true);
+  const sharedBootstrap = shared as SharedConfiguration & {
+    deterministicPeerSequencing?: boolean;
+  };
+  sharedBootstrap.deterministicPeerSequencing =
+    env.POSTBOX_DETERMINISTIC_PEER_SEQUENCING !== undefined
+      ? envFlagOn(env.POSTBOX_DETERMINISTIC_PEER_SEQUENCING)
+      : (sharedBootstrap.deterministicPeerSequencing ?? true);
   // File-backed registry keys, captured before PoolInvitesService restores SQLite-backed runner
   // credentials into the same arrays; the hot-sync then never drops an enrolled runner.
   const fileBacked = registryBacking(shared);

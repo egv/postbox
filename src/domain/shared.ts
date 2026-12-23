@@ -93,6 +93,8 @@ export interface DeliveryPullRequest {
   headSha: string;
   baseBranch: string;
   updatedAt: string;
+  mergedAt?: string;
+  mergeCommitSha?: string;
 }
 export interface FollowUpIssueRecord {
   findingId: string;
@@ -160,6 +162,37 @@ export interface SharedGitHubExtendedApi {
     input: SharedGitHubPullRequestInput,
     authorize?: () => void,
   ): Promise<SharedGitHubPullRequest>;
+  scanEligibleIssues?(
+    scope: SharedRepositoryIdentity,
+    eligibleLabel: string,
+    firstPage?: number,
+    authorize?: () => void,
+  ): Promise<{ issues: GitHubIssue[]; nextPage?: number }>;
+  getPullRequestStatus?(
+    scope: SharedRepositoryIdentity,
+    prNumber: number,
+  ): Promise<SharedGitHubPullRequestStatus>;
+  mergePullRequestIfReady?(
+    scope: SharedRepositoryIdentity,
+    input: {
+      prNumber: number;
+      expectedHeadSha: string;
+      mergeMethod?: 'squash' | 'merge' | 'rebase';
+    },
+    authorize?: () => void,
+  ): Promise<SharedGitHubMergeResult>;
+}
+export interface SharedGitHubPullRequestStatus extends SharedGitHubPullRequest {
+  state: 'open' | 'closed';
+  merged: boolean;
+  mergeCommitSha?: string;
+  mergeable?: boolean | null;
+  mergeableState?: string;
+}
+export interface SharedGitHubMergeResult {
+  merged: boolean;
+  sha?: string;
+  reason?: 'checks_pending' | 'checks_failed' | 'not_mergeable';
 }
 export type SharedPermission = 'operator' | 'contribute' | 'plan' | 'watch' | 'audit' | 'reconcile';
 export interface SharedWorkspace {
@@ -209,6 +242,14 @@ export interface SharedConfiguration {
   acceptedDesigns?: SharedAcceptedDesign[];
   artifactOrigins?: string[];
   leasePolicy?: { noProgressMs?: number; continuousMs?: number };
+  /** Minimum interval (ms) between full fallback GitHub discovery scans when no webhook hint is queued. */
+  discoveryScanIntervalMs?: number;
+  /** Skip redundant integrated QA LLM turn on single-task runs without pinned QA verification checks. */
+  singleTaskQaFastTrack?: boolean;
+  /** Automatically merge delivered pull requests once GitHub reports green checks and mergeability. */
+  autoMergePullRequests?: boolean;
+  /** Automatically sequence unresolved cross-crew territory overlaps behind older active/unmerged runs. */
+  deterministicPeerSequencing?: boolean;
   /** Trusted host dependency. S3 supplies the scoped GitHub App/REST implementation. */
   verifyRepository(identity: SharedRepositoryIdentity): Promise<SharedRepositoryIdentity>;
 }

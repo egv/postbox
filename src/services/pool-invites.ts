@@ -3083,7 +3083,11 @@ export class PoolInvitesService {
     args: string[],
     env: Record<string, string>,
     stdin?: Buffer,
-    limits?: { maxStdoutBytes?: number; timeoutMs?: number },
+    limits?: {
+      maxStdoutBytes?: number;
+      timeoutMs?: number;
+      onStdoutLimitExceeded?: (partialStdout: Buffer) => Error | undefined;
+    },
   ): Promise<Buffer> {
     const maxStdoutBytes = limits?.maxStdoutBytes ?? VERIFICATION_BUNDLE_MAX_ENVELOPE_BYTES;
     const timeoutMs = limits?.timeoutMs ?? VBUNDLE_GIT_TIMEOUT_MS;
@@ -3135,9 +3139,16 @@ export class PoolInvitesService {
       }, timeoutMs);
       child.stdout.on('data', (c: Buffer) => {
         if (settled) return;
+        const prevBytes = outBytes;
         outBytes += c.length;
         if (outBytes > maxStdoutBytes) {
-          fail(new PostboxError('BAD_REQUEST', 'source-only git output exceeds limit'));
+          let limitErr: Error | undefined;
+          if (limits?.onStdoutLimitExceeded) {
+            const keep = Math.max(0, maxStdoutBytes + 1 - prevBytes);
+            if (keep > 0) out.push(c.subarray(0, keep));
+            limitErr = limits.onStdoutLimitExceeded(Buffer.concat(out, prevBytes + keep));
+          }
+          fail(limitErr ?? new PostboxError('BAD_REQUEST', 'source-only git output exceeds limit'));
           return;
         }
         out.push(c);
@@ -3984,8 +3995,11 @@ export class PoolInvitesService {
       undefined,
       { maxStdoutBytes: SOURCE_BUNDLE_MAX_RAW_BYTES },
     );
-    const files: VerificationSourceBundleEntry[] = [];
-    let totalRawBytes = 0;
+    const parsedEntries: Array<{
+      filePath: string;
+      gitMode: '100644' | '100755';
+      oid: string;
+    }> = [];
     let offset = 0;
     while (offset < rawTree.length) {
       const recordEnd = rawTree.indexOf(0, offset);
@@ -4024,35 +4038,112 @@ export class PoolInvitesService {
           error instanceof Error ? error.message : 'forbidden source-only path',
         );
       }
-      if (files.length + deletions.length >= VBUNDLE_MAX_FILES) {
+      if (parsedEntries.length + deletions.length >= VBUNDLE_MAX_FILES) {
         throw new PostboxError('BAD_REQUEST', 'source-only bundle file count exceeds limit');
       }
-      const blob = await this.runEphemeralGit(cwd, ['cat-file', 'blob', oid], env, undefined, {
-        maxStdoutBytes: VBUNDLE_MAX_FILE_BYTES,
+      parsedEntries.push({
+        filePath,
+        gitMode,
+        oid,
       });
-      if (blob.length > VBUNDLE_MAX_FILE_BYTES) {
-        throw new PostboxError(
-          'BAD_REQUEST',
-          'source-only bundle file exceeds per-file size limit',
-        );
-      }
-      totalRawBytes += blob.length;
-      if (totalRawBytes > SOURCE_BUNDLE_MAX_RAW_BYTES) {
-        throw new PostboxError('BAD_REQUEST', 'source-only bundle exceeds maximum raw byte limit');
-      }
-      try {
-        assertAllowedSourceOnlyContent(blob, filePath);
-      } catch (error) {
-        throw new PostboxError(
-          'BAD_REQUEST',
-          error instanceof Error ? error.message : 'forbidden content in source-only bundle',
-        );
-      }
-      files.push({
-        path: filePath,
-        bytes: blob.toString('base64'),
-        mode: gitMode === '100755' ? 'executable' : 'file',
+    }
+
+    let files: VerificationSourceBundleEntry[] = [];
+    if (parsedEntries.length > 0) {
+      const parseBatchOutput = (rawBatch: Buffer): VerificationSourceBundleEntry[] => {
+        const parsedFiles: VerificationSourceBundleEntry[] = [];
+        let totalRawBytes = 0;
+        let batchOffset = 0;
+        for (const entry of parsedEntries) {
+          const headerWindow = rawBatch.subarray(
+            batchOffset,
+            Math.min(rawBatch.length, batchOffset + 257),
+          );
+          const headerRelEnd = headerWindow.indexOf(0x0a);
+          if (headerRelEnd === -1) {
+            throw new PostboxError('CONFLICT', 'malformed cat-file --batch header');
+          }
+          const header = headerWindow.subarray(0, headerRelEnd).toString('utf8');
+          batchOffset += headerRelEnd + 1;
+          const firstSpace = header.indexOf(' ');
+          const secondSpace = firstSpace === -1 ? -1 : header.indexOf(' ', firstSpace + 1);
+          if (
+            firstSpace === -1 ||
+            secondSpace === -1 ||
+            header.indexOf(' ', secondSpace + 1) !== -1
+          ) {
+            throw new PostboxError('CONFLICT', 'unexpected cat-file --batch header');
+          }
+          const batchOid = header.slice(0, firstSpace);
+          const batchType = header.slice(firstSpace + 1, secondSpace);
+          const sizeText = header.slice(secondSpace + 1);
+          if (
+            batchOid !== entry.oid ||
+            batchType !== 'blob' ||
+            !/^(?:0|[1-9][0-9]*)$/.test(sizeText)
+          ) {
+            throw new PostboxError('CONFLICT', 'unexpected cat-file --batch object metadata');
+          }
+          const blobSize = Number(sizeText);
+          if (!Number.isSafeInteger(blobSize) || blobSize < 0) {
+            throw new PostboxError('CONFLICT', 'invalid cat-file --batch blob size');
+          }
+          if (blobSize > VBUNDLE_MAX_FILE_BYTES) {
+            throw new PostboxError(
+              'BAD_REQUEST',
+              'source-only bundle file exceeds per-file size limit',
+            );
+          }
+          totalRawBytes += blobSize;
+          if (totalRawBytes > SOURCE_BUNDLE_MAX_RAW_BYTES) {
+            throw new PostboxError(
+              'BAD_REQUEST',
+              'source-only bundle exceeds maximum raw byte limit',
+            );
+          }
+          if (batchOffset + blobSize >= rawBatch.length) {
+            throw new PostboxError('CONFLICT', 'truncated cat-file --batch blob payload');
+          }
+          const blob = rawBatch.subarray(batchOffset, batchOffset + blobSize);
+          if (rawBatch[batchOffset + blobSize] !== 0x0a) {
+            throw new PostboxError('CONFLICT', 'missing cat-file --batch record terminator');
+          }
+          batchOffset += blobSize + 1;
+          try {
+            assertAllowedSourceOnlyContent(blob, entry.filePath);
+          } catch (error) {
+            throw new PostboxError(
+              'BAD_REQUEST',
+              error instanceof Error ? error.message : 'forbidden content in source-only bundle',
+            );
+          }
+          parsedFiles.push({
+            path: entry.filePath,
+            bytes: blob.toString('base64'),
+            mode: entry.gitMode === '100755' ? 'executable' : 'file',
+          });
+        }
+        if (batchOffset !== rawBatch.length) {
+          throw new PostboxError('CONFLICT', 'unexpected trailing cat-file --batch output');
+        }
+        return parsedFiles;
+      };
+
+      const stdinBuf = Buffer.from(parsedEntries.map((entry) => `${entry.oid}\n`).join(''), 'utf8');
+      const rawBatch = await this.runEphemeralGit(cwd, ['cat-file', '--batch'], env, stdinBuf, {
+        maxStdoutBytes: SOURCE_BUNDLE_MAX_RAW_BYTES + parsedEntries.length * 128 + 1024,
+        onStdoutLimitExceeded: (partialStdout) => {
+          try {
+            parseBatchOutput(partialStdout);
+          } catch (error) {
+            if (error instanceof PostboxError && error.code === 'BAD_REQUEST') {
+              return error;
+            }
+          }
+          return undefined;
+        },
       });
+      files = parseBatchOutput(rawBatch);
     }
     try {
       const validated = validateSourceOnlyBundleEntries(files, deletions);

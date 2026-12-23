@@ -119,7 +119,18 @@ function projectBlackboardRun(source: BlackboardRunSource): BlackboardRunEntry |
     }))
     .filter((decision) => jsonBytes(decision) <= 4096)
     .slice(0, 20);
-  const deliveryPr = source.deliveryPr?.runId === source.runId ? source.deliveryPr : undefined;
+  const rawDeliveryPr = source.deliveryPr?.runId === source.runId ? source.deliveryPr : undefined;
+  const deliveryPr = rawDeliveryPr
+    ? {
+        runId: rawDeliveryPr.runId,
+        prNumber: rawDeliveryPr.prNumber,
+        prUrl: rawDeliveryPr.prUrl,
+        headBranch: rawDeliveryPr.headBranch,
+        headSha: rawDeliveryPr.headSha,
+        baseBranch: rawDeliveryPr.baseBranch,
+        updatedAt: rawDeliveryPr.updatedAt,
+      }
+    : undefined;
   // A partial pin is still its own source; never pair it with another revision.
   const useDelivery = source.integrationBranch === undefined && source.integrationSha === undefined;
   const integrationBranch = useDelivery ? deliveryPr?.headBranch : source.integrationBranch;
@@ -135,7 +146,7 @@ function projectBlackboardRun(source: BlackboardRunSource): BlackboardRunEntry |
     decisions,
     ...(integrationBranch && jsonBytes(integrationBranch) <= 1024 ? { integrationBranch } : {}),
     ...(integrationSha && jsonBytes(integrationSha) <= 1024 ? { integrationSha } : {}),
-    ...(deliveryPr && jsonBytes(deliveryPr) <= 2048 ? { deliveryPr: { ...deliveryPr } } : {}),
+    ...(deliveryPr && jsonBytes(deliveryPr) <= 2048 ? { deliveryPr } : {}),
     createdAt: source.createdAt,
     updatedAt: source.updatedAt,
   };
@@ -345,12 +356,27 @@ function preservesOverlap(
   );
 }
 
-/** Unresolved active overlap belongs to the later negotiation policy. */
-function requireResolvedOverlap(
+function isPeerActiveOrUnmerged(peer: BlackboardRunEntry, waitForUnmergedPr: boolean): boolean {
+  if (!['done', 'stopped', 'failed'].includes(peer.state)) return true;
+  return (
+    waitForUnmergedPr &&
+    peer.state === 'done' &&
+    Boolean(peer.deliveryPr && !peer.deliveryPr.mergedAt)
+  );
+}
+
+interface UnresolvedPeerOverlap {
+  peer: BlackboardRunEntry;
+  taskKeys: string[];
+  wholeRun: boolean;
+}
+
+function collectUnresolvedPeerOverlaps(
   context: CrossCrewPlanContext,
   relations: readonly PeerRelationDeclaration[],
   acceptedPacts: readonly PlanPact[],
-): void {
+  deterministicOverlapSequencing: boolean,
+): UnresolvedPeerOverlap[] {
   const { plan } = context;
   const localIds = new Map(
     context.blackboard.entries
@@ -359,8 +385,12 @@ function requireResolvedOverlap(
   );
   const localTaskIds = new Set(localIds.values());
   const previousTasks = new Map(context.previousTasks?.map((task) => [task.taskId, task]));
+  const unresolved: UnresolvedPeerOverlap[] = [];
   for (const peer of context.blackboard.entries) {
-    if (peer.runId === context.runId || ['done', 'stopped', 'failed'].includes(peer.state))
+    if (
+      peer.runId === context.runId ||
+      !isPeerActiveOrUnmerged(peer, deterministicOverlapSequencing)
+    )
       continue;
     // The coordination consumer resolves omitted peer task declarations through the run.
     // A summary is only a separate subject until there are tasks to define its scope.
@@ -370,6 +400,8 @@ function requireResolvedOverlap(
     const subjects = plan.tasks.length
       ? plan.tasks
       : [{ key: undefined, territory: plan.territory, contracts: plan.contracts }];
+    const taskKeys: string[] = [];
+    let wholeRun = false;
     for (const task of subjects) {
       // Task declarations refine the run summary; omitted fields inherit its scope.
       const territory = task.territory ?? plan.territory ?? [];
@@ -379,6 +411,7 @@ function requireResolvedOverlap(
           territoryOverlap(territory, subject.territory).length > 0 ||
           contracts.some((contract) => subject.contracts.includes(contract)),
       );
+      if (!overlappingPeerSubjects.length) continue;
       const taskId = task.key === undefined ? undefined : localIds.get(task.key);
       const previous = taskId === undefined ? undefined : previousTasks.get(taskId);
       const resolved =
@@ -421,26 +454,94 @@ function requireResolvedOverlap(
               ),
           ),
         );
-      if (overlappingPeerSubjects.length && !resolved)
-        unsupported(`unresolved overlap with ${peer.runId}`);
+      if (!resolved) {
+        if (task.key === undefined) wholeRun = true;
+        else if (
+          deterministicOverlapSequencing &&
+          previous !== undefined &&
+          ['claimed', 'in_progress', 'completed'].includes(previous.state) &&
+          overlappingPeerSubjects.every((subject) =>
+            preservesOverlap(previous, territory, contracts, subject),
+          )
+        ) {
+          // Immutable work already executing with unchanged territory keeps running.
+          continue;
+        } else {
+          taskKeys.push(task.key);
+        }
+      }
+    }
+    if (wholeRun || taskKeys.length > 0) {
+      unresolved.push({ peer, taskKeys, wholeRun });
     }
   }
+  return unresolved;
+}
+
+/** Unresolved active overlap belongs to the later negotiation policy. */
+function requireResolvedOverlap(
+  context: CrossCrewPlanContext,
+  relations: readonly PeerRelationDeclaration[],
+  acceptedPacts: readonly PlanPact[],
+  deterministicOverlapSequencing: boolean,
+): void {
+  const localAge = { runId: context.runId, createdAt: context.runCreatedAt };
+  for (const overlap of collectUnresolvedPeerOverlaps(
+    context,
+    relations,
+    acceptedPacts,
+    deterministicOverlapSequencing,
+  )) {
+    if (deterministicOverlapSequencing && compareAge(overlap.peer, localAge) > 0) {
+      // Older-run-wins: the older local run proceeds ahead of a younger overlapping peer.
+      continue;
+    }
+    unsupported(`unresolved overlap with ${overlap.peer.runId}`);
+  }
+}
+
+export interface HybridPeerArbiterOptions {
+  /**
+   * When enabled, unnegotiated overlap with an active (or unmerged-PR) older peer
+   * deterministically synthesizes older-run-wins `sequence` (`wait_only`) dependencies
+   * instead of failing on unimplemented bilateral pact negotiation.
+   */
+  readonly deterministicOverlapSequencing?: boolean;
 }
 
 /** Pure synchronous Class B policy. The coordinator owns persistence and dependency fulfillment. */
 export class HybridPeerArbiter implements CrossCrewArbiter {
   readonly mode = 'hybrid';
+  private readonly deterministicOverlapSequencing: boolean;
+
+  constructor(options: HybridPeerArbiterOptions = {}) {
+    this.deterministicOverlapSequencing = options.deterministicOverlapSequencing === true;
+  }
 
   evaluatePlan(context: CrossCrewPlanContext): ArbiterDirective {
     if (context.blackboard.scopeId !== context.scopeId) {
       throw new PostboxError('BAD_REQUEST', 'Cross-crew blackboard scope does not match');
     }
-    const relations = [
+    const explicitRelations = [
       ...(context.plan.peerRelations ?? []),
       ...context.plan.tasks.flatMap((task) => task.peerRelations ?? []),
     ];
     const persistedTerms = existingDependencyTerms(context);
     const existingPacts = acceptedPlanPacts(context, persistedTerms);
+    const localAge = { runId: context.runId, createdAt: context.runCreatedAt };
+    const synthesizedRelations: PeerRelationDeclaration[] = this.deterministicOverlapSequencing
+      ? collectUnresolvedPeerOverlaps(context, explicitRelations, existingPacts, true)
+          .filter(({ peer }) => compareAge(peer, localAge) < 0)
+          .sort((left, right) => compareAge(left.peer, right.peer))
+          .map(({ peer, taskKeys, wholeRun }): PeerRelationDeclaration => ({
+            kind: 'sequence',
+            targetRunId: peer.runId,
+            ...(wholeRun ? {} : { taskKeys }),
+            gitMode: 'wait_only',
+            reason: `Deterministic older-run-wins wait-for-merge behind peer ${peer.runId}`,
+          }))
+      : [];
+    const relations = [...explicitRelations, ...synthesizedRelations];
     const accepted = relations.map((relation) => {
       if (relation.kind !== 'sequence' && relation.kind !== 'deduplicate') {
         unsupported(relation.kind);
@@ -449,7 +550,7 @@ export class HybridPeerArbiter implements CrossCrewArbiter {
       if (!peer || peer.runId === context.runId) {
         throw new PostboxError('BAD_REQUEST', 'Cross-crew relation requires a known peer run');
       }
-      if (compareAge(peer, { runId: context.runId, createdAt: context.runCreatedAt }) >= 0) {
+      if (compareAge(peer, localAge) >= 0) {
         throw new PostboxError(
           'CONFLICT',
           'Unilateral cross-crew relations must target an older run',
@@ -517,7 +618,7 @@ export class HybridPeerArbiter implements CrossCrewArbiter {
       };
       return { peer, pact, dependencyTerms };
     });
-    requireResolvedOverlap(context, relations, existingPacts);
+    requireResolvedOverlap(context, relations, existingPacts, this.deterministicOverlapSequencing);
     if (!accepted.length) return { kind: 'allow' };
 
     accepted.sort(

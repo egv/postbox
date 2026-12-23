@@ -854,6 +854,7 @@ button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visibl
 }
 .mc-center {
   padding: 14px 16px;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -912,6 +913,8 @@ button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visibl
 .wave {
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
+  min-width: 0;
   gap: 8px;
 }
 .wave + .wave {
@@ -923,6 +926,8 @@ button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visibl
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
   font: 600 11px var(--mono);
   text-transform: uppercase;
   letter-spacing: 0.08em;
@@ -930,15 +935,20 @@ button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visibl
 }
 .stages {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(154px, 1fr));
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(154px, 1fr);
   gap: 9px;
   align-items: start;
+  min-width: 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
 }
 .stage {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 10px;
   padding: 9px;
+  min-width: 0;
   min-height: 96px;
   display: flex;
   flex-direction: column;
@@ -946,7 +956,7 @@ button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visibl
 }
 .stage-done-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
   gap: 8px;
 }
 .stage-head {
@@ -961,8 +971,12 @@ button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visibl
   text-transform: uppercase;
   color: var(--muted);
 }
+.stage-head h4 { min-width: 0; overflow-wrap: anywhere; }
+.stage-head > span { flex-shrink: 0; }
 .card {
   width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
   text-align: left;
   border: 1px solid var(--border-strong);
   background: var(--card);
@@ -974,6 +988,7 @@ button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visibl
   cursor: pointer;
   transition: border-color 0.14s ease;
 }
+.card .tag { max-width: 100%; }
 .card:hover { border-color: var(--blue); }
 .card[aria-selected='true'] {
   background: var(--card-sel);
@@ -1172,10 +1187,13 @@ let operatorMode = false;
 let operatorChecked = false;
 let bearerToken = '';
 let lastBoard = null;
+let lastPaintedBoardSignature = null;
 let lastRunDetail = null;
 let lastSnapshot = null;
 let poolTimelines = new Map();
 let boardTimelines = new Map();
+const waveScrollPositions = new Map();
+const waveScrollers = new Map();
 
 if (hasWindow) {
   try {
@@ -1458,8 +1476,42 @@ function syncUrl() {
   window.history.replaceState(null, '', url);
 }
 
+function boardChildCount(node) {
+  return node.childNodes ? node.childNodes.length : (node.childElementCount || 0);
+}
+
+function boardSignature(board) {
+  return JSON.stringify([board, selectedTaskId, selectedWave, operatorMode], (_, value) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.keys(value)
+          .sort()
+          .reduce((acc, key) => {
+            acc[key] = value[key];
+            return acc;
+          }, {})
+      : value,
+  );
+}
+
+function rememberWaveScrollPositions() {
+  for (const [key, columns] of waveScrollers) {
+    // Hidden views have no scroll bounds; keep their last visible positions.
+    if (columns.clientWidth > 0) waveScrollPositions.set(key, columns.scrollLeft);
+  }
+}
+
+function restoreWaveScrollPositions() {
+  for (const [key, columns] of waveScrollers) {
+    // Restore after insertion so the browser clamps to the current content width.
+    if (columns.clientWidth > 0) columns.scrollLeft = waveScrollPositions.get(key) || 0;
+  }
+}
+
 function selectRun(id) {
   if (id === selected) return;
+  rememberWaveScrollPositions();
+  waveScrollers.clear();
+  lastPaintedBoardSignature = null;
   selected = id;
   selectedTaskId = null;
   selectedWave = 'all';
@@ -1480,6 +1532,7 @@ function selectTask(taskId) {
 }
 
 function setView(view) {
+  rememberWaveScrollPositions();
   activeView = view;
   const views = [
     ['kanban', 'tab-kanban', 'view-kanban'],
@@ -1492,6 +1545,7 @@ function setView(view) {
     if (tab) tab.setAttribute('aria-selected', String(name === view));
     if (panel) panel.hidden = name !== view;
   }
+  if (view === 'kanban') restoreWaveScrollPositions();
 }
 
 function showNotice(msg, isErr) {
@@ -1649,8 +1703,17 @@ function chooseDefaultTask(board) {
 function paintBoard(board) {
   const target = byId('board');
   if (!target) return;
+  const hasChildren = boardChildCount(target) > 0;
+  if (!hasChildren) lastPaintedBoardSignature = null;
   lastBoard = board;
   selectedTaskId = chooseDefaultTask(board);
+  const signature = boardSignature(board);
+  if (hasChildren && signature === lastPaintedBoardSignature) {
+    rememberWaveScrollPositions();
+    return;
+  }
+  rememberWaveScrollPositions();
+  waveScrollers.clear();
   const timelines = new Map();
 
   const head = el('div', undefined, 'board-head');
@@ -1742,6 +1805,7 @@ function paintBoard(board) {
     target.append(board.waitReason === 'waiting_on_operator_triage'
       ? el('p', 'Planning is blocked. Operator attention required.', 'tag amber')
       : el('p', 'Waiting for the task plan.', 'muted'));
+    lastPaintedBoardSignature = signature;
     boardTimelines = timelines;
     return;
   }
@@ -1776,6 +1840,7 @@ function paintBoard(board) {
       el('span', waveShipped + '/' + tasks.length + ' delivered'),
     );
     const columns = el('div', undefined, 'stages');
+    waveScrollers.set(JSON.stringify([board.runId, wave]), columns);
     waveSection.append(waveHead, columns);
 
     const waveComplete = tasks.length > 0 && waveShipped === tasks.length && board.totalWaves > 1 && selectedWave === 'all';
@@ -1860,6 +1925,8 @@ function paintBoard(board) {
     }
     target.append(waveSection);
   }
+  restoreWaveScrollPositions();
+  lastPaintedBoardSignature = signature;
   boardTimelines = timelines;
 }
 
@@ -2253,6 +2320,9 @@ async function refresh() {
         paintDecisionsView(board, detail);
       }
     } else {
+      lastBoard = null;
+      lastPaintedBoardSignature = null;
+      waveScrollers.clear();
       const message = snapshot.portalAccess === 'signed-out' && !visible.length
         ? 'Sign in via the Factory Portal to view private runs.' : 'Select a run to inspect its pipeline.';
       byId('board')?.replaceChildren(el('p', message, 'status'));
@@ -2263,6 +2333,8 @@ async function refresh() {
     if (error.message === '404') {
       lastBoard = null;
       lastRunDetail = null;
+      lastPaintedBoardSignature = null;
+      waveScrollers.clear();
       paintInspector(null, null);
       paintDecisionsView(null, null);
       const message = lastSnapshot?.portalAccess === 'signed-out'
