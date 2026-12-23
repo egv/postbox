@@ -7,6 +7,7 @@ import type {
   SharedOutcomeRecord,
   SharedRunRecord,
   SharedScopeRecord,
+  VerificationCandidateIdentity,
 } from './shared';
 import type { CrewRun, Review, Task } from './types';
 import type { RunGitState, TaskAttemptGitRecord } from './wave1-types';
@@ -209,16 +210,146 @@ export function activeRecheckForTask(
   task: Pick<Task, 'id' | 'attempt'>,
 ): SharedLegacyVerificationRecheckRecord | undefined {
   const policyDigest = metadata.effectiveVerificationPolicy?.policyDigest;
-  if (!policyDigest) return undefined;
+  if (!policyDigest || !Number.isSafeInteger(task.attempt) || task.attempt < 1) return undefined;
   return readExistingRechecks(metadata).find(
     (entry) =>
       entry.scopeId === metadata.scopeId &&
       entry.runId === metadata.runId &&
       entry.taskId === task.id &&
       entry.currentTaskAttempt === task.attempt &&
+      Number.isSafeInteger(entry.sourceAttempt) &&
+      entry.sourceAttempt >= 0 &&
+      entry.sourceAttempt === task.attempt - 1 &&
       entry.policyDigest === policyDigest &&
       (entry.state === 'checking' || entry.state === 'review_ready'),
   );
+}
+
+/**
+ * Derive and strictly validate a persisted active legacy verification recheck
+ * binding for a review-stage candidate verification job. Never accepts caller input.
+ */
+export function boundActiveRecheckForCandidate(params: {
+  metadata: SharedRunRecord;
+  task: Pick<Task, 'id' | 'attempt' | 'state' | 'crewRunId'>;
+  target: VerificationCandidateIdentity;
+  policyDigest: string;
+  job?: {
+    jobId?: string;
+    policyDigest: string;
+    requiredChecksDigest: string;
+    transferKey?: string;
+  };
+}): SharedLegacyVerificationRecheckRecord | undefined {
+  const { metadata, task, target, policyDigest, job } = params;
+  if (task.crewRunId !== metadata.runId) return undefined;
+  if (task.state !== 'blocked' && task.state !== 'needs_human') return undefined;
+  if (!Number.isSafeInteger(task.attempt) || task.attempt < 1) return undefined;
+  const activeMatches = readExistingRechecks(metadata).filter(
+    (entry) =>
+      entry.scopeId === metadata.scopeId &&
+      entry.runId === metadata.runId &&
+      entry.taskId === task.id &&
+      entry.currentTaskAttempt === task.attempt &&
+      Number.isSafeInteger(entry.sourceAttempt) &&
+      entry.sourceAttempt >= 0 &&
+      entry.sourceAttempt === task.attempt - 1 &&
+      entry.policyDigest === policyDigest &&
+      (entry.state === 'checking' || entry.state === 'review_ready'),
+  );
+  if (activeMatches.length !== 1) return undefined;
+  const recheck = activeMatches[0]!;
+  if (metadata.effectiveVerificationPolicy?.policyDigest !== policyDigest) return undefined;
+  if (
+    target.kind !== 'candidate' ||
+    target.scopeId !== recheck.scopeId ||
+    target.runId !== recheck.runId ||
+    target.taskId !== recheck.taskId ||
+    target.workAttempt !== recheck.sourceAttempt ||
+    target.baseSha !== recheck.baseSha ||
+    target.commitSha !== recheck.commitSha ||
+    target.treeSha !== recheck.treeSha ||
+    target.sourceDigest !== recheck.sourceDigest ||
+    target.originalProducerMemberId !== recheck.originalProducerMemberId ||
+    target.originalProducerUserId !== recheck.originalProducerUserId
+  ) {
+    return undefined;
+  }
+  if (
+    job &&
+    (job.policyDigest !== recheck.policyDigest ||
+      job.requiredChecksDigest !== recheck.requiredChecksDigest ||
+      (job.transferKey !== undefined && job.transferKey !== recheck.transferKey) ||
+      (job.jobId !== undefined && !recheck.verificationJobIds.includes(job.jobId)))
+  ) {
+    return undefined;
+  }
+  const coordination = metadata.coordination;
+  if (!coordination) return undefined;
+  if (
+    coordination.outcomes.some(
+      (entry) => entry.taskId === task.id && entry.attempt === task.attempt,
+    )
+  ) {
+    return undefined;
+  }
+  const sourceOutcomes = coordination.outcomes.filter(
+    (entry) =>
+      entry.taskId === task.id &&
+      entry.attempt === recheck.sourceAttempt &&
+      entry.outcome === 'completed',
+  );
+  if (sourceOutcomes.length !== 1) return undefined;
+  const outcome = sourceOutcomes[0]!;
+  if (
+    outcome.assignmentId !== recheck.priorProducerAssignmentId ||
+    outcome.sourceDigest !== recheck.sourceDigest ||
+    outcome.checksDigest !== recheck.checksDigest
+  ) {
+    return undefined;
+  }
+  const producer = coordination.assignments.find(
+    (entry) => entry.assignmentId === recheck.priorProducerAssignmentId,
+  );
+  if (
+    !producer ||
+    producer.kind !== 'work' ||
+    producer.scopeId !== recheck.scopeId ||
+    producer.runId !== recheck.runId ||
+    producer.taskId !== recheck.taskId ||
+    producer.attempt !== recheck.sourceAttempt ||
+    producer.memberId !== recheck.originalProducerMemberId ||
+    producer.userId !== recheck.originalProducerUserId ||
+    producer.state !== 'fenced'
+  ) {
+    return undefined;
+  }
+  const taskAssignmentIds = new Set(
+    coordination.assignments
+      .filter((entry) => entry.taskId === task.id)
+      .map((entry) => entry.assignmentId),
+  );
+  if (
+    coordination.quarantines.some(
+      (entry) =>
+        entry.assignmentId === producer.assignmentId || taskAssignmentIds.has(entry.assignmentId),
+    )
+  ) {
+    return undefined;
+  }
+  const sourceReviewBindings = coordination.reviewBindings.filter(
+    (entry) => entry.taskId === task.id && entry.attempt === recheck.sourceAttempt,
+  );
+  const latestReviewBinding = sourceReviewBindings[sourceReviewBindings.length - 1];
+  if (
+    !latestReviewBinding ||
+    latestReviewBinding.reviewId !== recheck.priorReviewId ||
+    latestReviewBinding.sourceDigest !== recheck.sourceDigest ||
+    latestReviewBinding.checksDigest !== recheck.checksDigest
+  ) {
+    return undefined;
+  }
+  return recheck;
 }
 
 /** Match an active or freshly cleared legacy recheck pinned to this exact task attempt and policy. */
@@ -227,16 +358,214 @@ export function activeOrClearedRecheckForTask(
   task: Pick<Task, 'id' | 'attempt'>,
 ): SharedLegacyVerificationRecheckRecord | undefined {
   const policyDigest = metadata.effectiveVerificationPolicy?.policyDigest;
-  if (!policyDigest) return undefined;
+  if (!policyDigest || !Number.isSafeInteger(task.attempt) || task.attempt < 1) return undefined;
   return readExistingRechecks(metadata).find(
     (entry) =>
       entry.scopeId === metadata.scopeId &&
       entry.runId === metadata.runId &&
       entry.taskId === task.id &&
       entry.currentTaskAttempt === task.attempt &&
+      Number.isSafeInteger(entry.sourceAttempt) &&
+      entry.sourceAttempt >= 0 &&
+      entry.sourceAttempt === task.attempt - 1 &&
       entry.policyDigest === policyDigest &&
       (entry.state === 'checking' || entry.state === 'review_ready' || entry.state === 'cleared'),
   );
+}
+
+/**
+ * Derive and strictly validate a persisted legacy verification recheck binding
+ * for review-stage assignment, publication, or dependency acceptance.
+ * Never accepts caller-supplied sourceAttempt.
+ */
+export function boundRecheckForTaskReview(params: {
+  metadata: SharedRunRecord;
+  task: Pick<Task, 'id' | 'attempt' | 'state' | 'crewRunId'>;
+  mode: 'review_ready' | 'cleared';
+}): SharedLegacyVerificationRecheckRecord | undefined {
+  const { metadata, task, mode } = params;
+  const policyDigest = metadata.effectiveVerificationPolicy?.policyDigest;
+  if (!policyDigest) return undefined;
+  if (task.crewRunId !== metadata.runId) return undefined;
+  if (!Number.isSafeInteger(task.attempt) || task.attempt < 1) return undefined;
+  if (
+    mode === 'review_ready'
+      ? task.state !== 'blocked' && task.state !== 'needs_human'
+      : task.state !== 'completed'
+  ) {
+    return undefined;
+  }
+  const matches = readExistingRechecks(metadata).filter(
+    (entry) =>
+      entry.scopeId === metadata.scopeId &&
+      entry.runId === metadata.runId &&
+      entry.taskId === task.id &&
+      entry.currentTaskAttempt === task.attempt &&
+      Number.isSafeInteger(entry.sourceAttempt) &&
+      entry.sourceAttempt >= 0 &&
+      entry.sourceAttempt === task.attempt - 1 &&
+      entry.policyDigest === policyDigest &&
+      entry.state === mode,
+  );
+  if (matches.length !== 1) return undefined;
+  const recheck = matches[0]!;
+  if (mode === 'cleared' && !recheck.clearedByReviewId) return undefined;
+  const coordination = metadata.coordination;
+  if (!coordination) return undefined;
+  if (
+    coordination.outcomes.some(
+      (entry) => entry.taskId === task.id && entry.attempt === task.attempt,
+    )
+  ) {
+    return undefined;
+  }
+  const sourceOutcomes = coordination.outcomes.filter(
+    (entry) =>
+      entry.taskId === task.id &&
+      entry.attempt === recheck.sourceAttempt &&
+      entry.outcome === 'completed',
+  );
+  if (sourceOutcomes.length !== 1) return undefined;
+  const outcome = sourceOutcomes[0]!;
+  if (
+    outcome.assignmentId !== recheck.priorProducerAssignmentId ||
+    outcome.sourceDigest !== recheck.sourceDigest ||
+    outcome.checksDigest !== recheck.checksDigest
+  ) {
+    return undefined;
+  }
+  const producer = coordination.assignments.find(
+    (entry) => entry.assignmentId === recheck.priorProducerAssignmentId,
+  );
+  if (
+    !producer ||
+    producer.kind !== 'work' ||
+    producer.scopeId !== recheck.scopeId ||
+    producer.runId !== recheck.runId ||
+    producer.taskId !== recheck.taskId ||
+    producer.attempt !== recheck.sourceAttempt ||
+    producer.memberId !== recheck.originalProducerMemberId ||
+    producer.userId !== recheck.originalProducerUserId ||
+    producer.state !== 'fenced'
+  ) {
+    return undefined;
+  }
+  const taskAssignmentIds = new Set(
+    coordination.assignments
+      .filter((entry) => entry.taskId === task.id)
+      .map((entry) => entry.assignmentId),
+  );
+  if (
+    coordination.quarantines.some(
+      (entry) =>
+        entry.assignmentId === producer.assignmentId || taskAssignmentIds.has(entry.assignmentId),
+    )
+  ) {
+    return undefined;
+  }
+  const sourceReviewBindings = coordination.reviewBindings.filter(
+    (entry) => entry.taskId === task.id && entry.attempt === recheck.sourceAttempt,
+  );
+  const latestReviewBinding = sourceReviewBindings[sourceReviewBindings.length - 1];
+  if (
+    !latestReviewBinding ||
+    latestReviewBinding.reviewId !== recheck.priorReviewId ||
+    latestReviewBinding.sourceDigest !== recheck.sourceDigest ||
+    latestReviewBinding.checksDigest !== recheck.checksDigest
+  ) {
+    return undefined;
+  }
+  const jobIds = Array.isArray(recheck.verificationJobIds) ? recheck.verificationJobIds : [];
+  if (jobIds.length === 0 || new Set(jobIds).size !== jobIds.length) return undefined;
+  const allJobs = Array.isArray(coordination.verificationJobs) ? coordination.verificationJobs : [];
+  const matchedJobs = [];
+  for (const jobId of jobIds) {
+    const job = allJobs.find((entry) => entry.jobId === jobId);
+    if (
+      !job ||
+      job.stage !== 'review' ||
+      job.scopeId !== recheck.scopeId ||
+      job.runId !== recheck.runId ||
+      job.policyDigest !== recheck.policyDigest ||
+      job.requiredChecksDigest !== recheck.requiredChecksDigest ||
+      (job.transferKey !== undefined && job.transferKey !== recheck.transferKey) ||
+      job.target.kind !== 'candidate' ||
+      job.target.scopeId !== recheck.scopeId ||
+      job.target.runId !== recheck.runId ||
+      job.target.taskId !== recheck.taskId ||
+      job.target.workAttempt !== recheck.sourceAttempt ||
+      job.target.baseSha !== recheck.baseSha ||
+      job.target.commitSha !== recheck.commitSha ||
+      job.target.treeSha !== recheck.treeSha ||
+      job.target.sourceDigest !== recheck.sourceDigest ||
+      job.target.originalProducerMemberId !== recheck.originalProducerMemberId ||
+      job.target.originalProducerUserId !== recheck.originalProducerUserId
+    ) {
+      return undefined;
+    }
+    const policyPin = metadata.effectiveVerificationPolicy?.checks[job.checkId];
+    if (
+      !policyPin ||
+      policyPin.profileVersion !== job.profileVersion ||
+      policyPin.profileDigest !== job.profileDigest ||
+      (policyPin.inputsDigest !== undefined && policyPin.inputsDigest !== job.inputsDigest)
+    ) {
+      return undefined;
+    }
+    if (mode === 'cleared' && job.state !== 'passed') return undefined;
+    matchedJobs.push(job);
+  }
+  const sortedJobCheckIds = matchedJobs.map((job) => job.checkId).sort();
+  const sortedRecheckChecks = Array.isArray(recheck.requiredChecks)
+    ? [...recheck.requiredChecks].sort()
+    : [];
+  if (
+    sortedRecheckChecks.length !== sortedJobCheckIds.length ||
+    sortedRecheckChecks.some((checkId, index) => checkId !== sortedJobCheckIds[index])
+  ) {
+    return undefined;
+  }
+  const requiredEntries = [...matchedJobs]
+    .sort((a, b) => (a.checkId < b.checkId ? -1 : a.checkId > b.checkId ? 1 : 0))
+    .map((job) => ({
+      checkId: job.checkId,
+      stage: 'review' as const,
+      profileVersion: job.profileVersion,
+      profileDigest: job.profileDigest,
+    }));
+  const recomputedRequiredChecksDigest = createHash('sha256')
+    .update(stableCanonicalJson(requiredEntries))
+    .digest('hex');
+  if (recomputedRequiredChecksDigest !== recheck.requiredChecksDigest) return undefined;
+  const allBundles = Array.isArray(coordination.verificationBundles)
+    ? coordination.verificationBundles
+    : [];
+  const matchingBundles = allBundles.filter(
+    (entry) =>
+      entry.transferKey === recheck.transferKey &&
+      entry.scopeId === recheck.scopeId &&
+      entry.runId === recheck.runId &&
+      entry.stage === 'review',
+  );
+  if (mode === 'cleared' && matchingBundles.length === 0) return undefined;
+  for (const bundle of matchingBundles) {
+    if (
+      bundle.target.kind !== 'candidate' ||
+      bundle.target.scopeId !== recheck.scopeId ||
+      bundle.target.runId !== recheck.runId ||
+      bundle.target.taskId !== recheck.taskId ||
+      bundle.target.workAttempt !== recheck.sourceAttempt ||
+      bundle.target.baseSha !== recheck.baseSha ||
+      bundle.target.commitSha !== recheck.commitSha ||
+      bundle.target.treeSha !== recheck.treeSha ||
+      bundle.target.sourceDigest !== recheck.sourceDigest ||
+      bundle.target.originalProducerMemberId !== recheck.originalProducerMemberId ||
+      bundle.target.originalProducerUserId !== recheck.originalProducerUserId
+    ) {
+      return undefined;
+    }
+  }
+  return recheck;
 }
 
 function deny(
