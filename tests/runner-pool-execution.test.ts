@@ -13881,6 +13881,18 @@ it('integrated QA full-suite precheck: pass evidence replaces prompt, keeps role
       `Each listed runner command exited 0 at ${qaSha}; cite those commands as runner evidence in commandEvidence and do not rerun them in this read-only checkout.`,
     );
     expect(passPrompt).toContain('Inspect the source, exact diff, and requirements independently.');
+    expect(passPrompt).toContain(
+      'Limit QA criteria strictly to actual issue/run acceptance requirements; optional verification must not become an invented gate.',
+    );
+    expect(passPrompt).toContain(
+      'For each requirement, inspect code and tests read-only against it using runner execution evidence.',
+    );
+    expect(passPrompt).toContain(
+      'Do not launch supplemental ad hoc runtime scripts, heredocs, or extra tests in the read-only checkout.',
+    );
+    expect(passPrompt).toContain(
+      'Preserve substantive findings, genuine failures, and missing required evidence; passing runner checks never mandate QA_PASS or suppress failures.',
+    );
 
     const off = await seedQaTurnkeyFixture(offF);
     let offPrompt = '';
