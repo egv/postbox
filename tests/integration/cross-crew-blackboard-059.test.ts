@@ -557,6 +557,9 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew blackboard acceptanc
         }),
       ).toEqual(view);
       expect((await h.status(runA)).pacts).toEqual(view.pacts);
+      expect(view.ownerNeeded).not.toBe(true);
+      expect(view).not.toHaveProperty('questions');
+      expect(h.store.listInput('question', { tenantId: tenant, runId: runB })).toEqual([]);
       expect(h.store.getSharedRun(tenant, runA)).toEqual(peerBefore);
       expect(h.store.getSharedRun(tenant, runB)!.coordination!.invitations).toContainEqual(
         expect.objectContaining({ kind: 'work', taskId: unrelated, state: 'active' }),
@@ -746,6 +749,9 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew blackboard acceptanc
       });
       for (const [id, label] of Object.entries(existing))
         expect(h.store.getSharedRun(tenant, runB)!.taskLabels[id]).toEqual(label);
+      expect(view.ownerNeeded).not.toBe(true);
+      expect(view).not.toHaveProperty('questions');
+      expect(h.store.listInput('question', { tenantId: tenant, runId: runB })).toEqual([]);
       expect(h.store.getSharedRun(tenant, runA)).toEqual(peerBefore);
       expect(h.store.listCrewRecords(tenant, runB)).toContainEqual(
         expect.objectContaining({

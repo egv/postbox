@@ -21,7 +21,7 @@ afterEach(async () => {
 });
 describe.each(['memory', 'sqlite'] as const)('%s shared transactions', (kind) => {
   it('serializes scope CAS/idempotency, rejects changed replay and remote identity mismatch', async () => {
-    h = await sharedHarness(kind);
+    h = await sharedHarness(kind, { inProcess: true });
     const [a, b] = await Promise.all([
       h.request('scope_put', scopeInput('a')),
       h.request('scope_put', scopeInput('b')),
@@ -43,7 +43,7 @@ describe.each(['memory', 'sqlite'] as const)('%s shared transactions', (kind) =>
     ).toBe(403);
   });
   it('rolls back scope plus replay/tenant after a forced persistence error; retry succeeds once', async () => {
-    h = await sharedHarness(kind);
+    h = await sharedHarness(kind, { inProcess: true });
     const insert = vi.spyOn(h.store, 'insertTenant').mockImplementationOnce(() => {
       throw new Error('causal tenant failure');
     });
@@ -54,7 +54,7 @@ describe.each(['memory', 'sqlite'] as const)('%s shared transactions', (kind) =>
     expect((await h.request('scope_put', scopeInput())).body.revision).toBe(1);
   });
   it('keeps heartbeat replay expiry stable and rejects stale session generation/current grants', async () => {
-    h = await sharedHarness(kind);
+    h = await sharedHarness(kind, { inProcess: true });
     expect((await h.request('scope_put', scopeInput())).status).toBe(200);
     expect((await h.request('grant_put', grantInput(), tokens.contributor)).status).toBe(200);
     const first = (await h.request('host_register', registerInput(), tokens.contributor)).body;
@@ -95,7 +95,7 @@ describe.each(['memory', 'sqlite'] as const)('%s shared transactions', (kind) =>
   });
 });
 it('reopens disposable SQLite without losing scope/grant/session/replay state', async () => {
-  h = await sharedHarness('sqlite');
+  h = await sharedHarness('sqlite', { inProcess: true });
   expect((await h.request('scope_put', scopeInput())).status).toBe(200);
   expect((await h.request('grant_put', grantInput(), tokens.contributor)).status).toBe(200);
   const session = await h.request('host_register', registerInput(), tokens.contributor);
@@ -103,7 +103,7 @@ it('reopens disposable SQLite without losing scope/grant/session/replay state', 
   const reopened = new SqliteStore(h.dbPath);
   const restartedServices = buildServices(h.services.config, reopened, h.clock, new FakeSpawner());
   const restartedApp = buildApp(restartedServices);
-  const reopenedUrl = await restartedApp.listen({ port: 0, host: '127.0.0.1' });
+  await restartedApp.ready();
   try {
     const sharedReader = reopened as unknown as {
       listSharedSessions(tenantId: string, scopeId: string): Array<{ sessionId: string }>;
@@ -121,13 +121,14 @@ it('reopens disposable SQLite without losing scope/grant/session/replay state', 
       ],
       ['/v1/shared/hosts/register', registerInput(), tokens.contributor, session.body],
     ] as const) {
-      const response = await fetch(reopenedUrl + path, {
+      const response = await restartedApp.inject({
         method: 'POST',
+        url: path,
         headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-        body: JSON.stringify(input),
+        payload: input,
       });
-      expect(response.status).toBe(200);
-      expect(await response.json()).toMatchObject(expected);
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject(expected);
     }
   } finally {
     await restartedApp.close();
@@ -137,7 +138,7 @@ it('reopens disposable SQLite without losing scope/grant/session/replay state', 
 
 describe.each(['memory', 'sqlite'] as const)('%s status foundation', (kind) => {
   it('projects native shared run state without private roots and enforces observer/participant scopes', async () => {
-    h = await sharedHarness(kind);
+    h = await sharedHarness(kind, { inProcess: true });
     expect((await h.request('scope_put', scopeInput())).status).toBe(200);
     const now = h.clock.now().toISOString();
     h.store.insertCrewRun({
@@ -169,6 +170,8 @@ describe.each(['memory', 'sqlite'] as const)('%s status foundation', (kind) => {
       body: {
         runId: 'shared-run',
         scopeId: 'scope',
+        coordinationMode: 'hybrid',
+        pactTimeoutSeconds: 600,
         revision: 0,
         state: 'planning',
         parentIssueId: '30',
@@ -194,7 +197,7 @@ describe.each(['memory', 'sqlite'] as const)('%s status foundation', (kind) => {
 
 describe.each(['memory', 'sqlite'] as const)('%s audit and session fencing', (kind) => {
   it('persists authenticated audit/correlation identity and rolls back registration actor/session/presence/replay together', async () => {
-    h = await sharedHarness(kind);
+    h = await sharedHarness(kind, { inProcess: true });
     expect((await h.request('scope_put', scopeInput())).status).toBe(200);
     expect(
       h.store.getSharedRequest('shared:collaboration', 'operator', 'scope_put', 'scope'),
@@ -220,7 +223,7 @@ describe.each(['memory', 'sqlite'] as const)('%s audit and session fencing', (ki
     ).toBe(0);
   });
   it('fences previous generations across scopes for the same user/pool/host/agent tuple', async () => {
-    h = await sharedHarness(kind);
+    h = await sharedHarness(kind, { inProcess: true });
     for (const credential of h.shared.credentials) credential.scopeIds.push('scope-b');
     expect((await h.request('scope_put', scopeInput())).status).toBe(200);
     expect(
