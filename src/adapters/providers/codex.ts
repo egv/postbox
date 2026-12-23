@@ -19,6 +19,9 @@ const endedAgentStates = new Set(['interrupted', 'completed', 'errored', 'shutdo
 const CODEX_OBSERVATION_ENVELOPE_DIRECTIVE =
   'Codex structured output envelope: for this child-result observation turn, return ONLY a single JSON object wrapping your decision as {"decision":{"action":"no_action"}} or {"decision":{"action":"request_change","classification":"in_scope_prerequisite","reason":"<concise reason grounded only in bounded facts>"}}. Do not return a flat decision object, do not return a plan, and do not add extra keys outside or inside "decision". Follow the observation decision and evidence rules below:';
 
+const CODEX_QA_REPORT_DIRECTIVE =
+  'Codex structured output directive: for this QA turn, return ONLY a single closed JSON object with exact keys "verdict" ("QA_PASS" or "QA_FAIL"), "criteriaChecks", "commandEvidence", and "findings" — no surrounding prose and no extra or authority keys. Every criteriaChecks item must include "criterion" (string), "passed" (boolean), and "evidence" (string). Every commandEvidence item must include "command" (string), "exitCode" (integer), and "evidence" (string). Every findings item must include "id" (string), "severity" ("P1"|"P2"|"P3"), "filePath" (string or null), "line" (integer >= 1 or null), "inDiff" (boolean), "title" (string), and "detail" (string), even for QA_FAIL. Preserve the genuine verdict, failed commands/criteria, and substantive findings intact, grounded strictly in real evidence — no defaults, invented evidence, dropped failures, pass coercion, provider-supplied authority fields, or retries.';
+
 function isCodexChildObservation(turn: ProviderTurnRequest): boolean {
   return turn.role === 'planner' && turn.allowNoAction === true;
 }
@@ -27,10 +30,25 @@ function codexObservationPrompt(prompt: string): string {
   return `${CODEX_OBSERVATION_ENVELOPE_DIRECTIVE}\n\n${prompt}`;
 }
 
+function codexQaPrompt(prompt: string): string {
+  return `${CODEX_QA_REPORT_DIRECTIVE}\n\n${prompt}`;
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const proto: unknown = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
+}
+
+function hasExactKeys(obj: Record<string, unknown>, expected: readonly string[]): boolean {
+  const keys = Object.keys(obj);
+  return keys.length === expected.length && expected.every((key) => Object.hasOwn(obj, key));
+}
+
+function isNonBlankString(value: unknown, maxLength: number): value is string {
+  return (
+    typeof value === 'string' && value.length >= 1 && value.length <= maxLength && /\S/.test(value)
+  );
 }
 
 function unwrapCodexObservationOutcome(value: unknown): Record<string, unknown> {
@@ -70,6 +88,60 @@ function unwrapCodexObservationOutcome(value: unknown): Record<string, unknown> 
     };
   }
   throw invalid();
+}
+
+function validateCodexQaOutcome(value: unknown): Record<string, unknown> {
+  const invalid = () => new InvalidProviderOutcome('codex did not return a structured qa outcome');
+  const parsed = parseOutcomeJson(value);
+  if (!isPlainObject(parsed)) throw invalid();
+  if (!hasExactKeys(parsed, ['verdict', 'criteriaChecks', 'commandEvidence', 'findings']))
+    throw invalid();
+  const { verdict, criteriaChecks, commandEvidence, findings } = parsed;
+  if (verdict !== 'QA_PASS' && verdict !== 'QA_FAIL') throw invalid();
+  if (!Array.isArray(criteriaChecks) || criteriaChecks.length > 100) throw invalid();
+  if (!Array.isArray(commandEvidence) || commandEvidence.length > 32) throw invalid();
+  if (!Array.isArray(findings) || findings.length > 100) throw invalid();
+
+  for (const item of criteriaChecks) {
+    if (
+      !isPlainObject(item) ||
+      !hasExactKeys(item, ['criterion', 'passed', 'evidence']) ||
+      !isNonBlankString(item.criterion, 2048) ||
+      typeof item.passed !== 'boolean' ||
+      !isNonBlankString(item.evidence, 8192)
+    ) {
+      throw invalid();
+    }
+  }
+  for (const item of commandEvidence) {
+    if (
+      !isPlainObject(item) ||
+      !hasExactKeys(item, ['command', 'exitCode', 'evidence']) ||
+      !isNonBlankString(item.command, 2048) ||
+      typeof item.exitCode !== 'number' ||
+      !Number.isInteger(item.exitCode) ||
+      !isNonBlankString(item.evidence, 8192)
+    ) {
+      throw invalid();
+    }
+  }
+  for (const item of findings) {
+    if (
+      !isPlainObject(item) ||
+      !hasExactKeys(item, ['id', 'severity', 'filePath', 'line', 'inDiff', 'title', 'detail']) ||
+      !isNonBlankString(item.id, 128) ||
+      (item.severity !== 'P1' && item.severity !== 'P2' && item.severity !== 'P3') ||
+      (item.filePath !== null && !isNonBlankString(item.filePath, 4096)) ||
+      (item.line !== null &&
+        (typeof item.line !== 'number' || !Number.isInteger(item.line) || item.line < 1)) ||
+      typeof item.inDiff !== 'boolean' ||
+      !isNonBlankString(item.title, 200) ||
+      !isNonBlankString(item.detail, 8192)
+    ) {
+      throw invalid();
+    }
+  }
+  return validatedOutcome('codex', 'qa', parsed, false);
 }
 
 function readCodexTurn() {
@@ -147,9 +219,22 @@ function readCodexTurn() {
   };
 }
 
+async function writeOutputSchemaArgs(args: string[], prefix: string, schema: unknown) {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  const path = join(dir, 'schema.json');
+  const cleanup = () => rm(dir, { recursive: true, force: true });
+  try {
+    await writeFile(path, JSON.stringify(schema), { flag: 'wx', mode: 0o600 });
+    return { args: [...args, '--output-schema', path, '-'], cleanup };
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
+}
+
 // Constrain the wire shape only. The runner still checks the full proposal
 // contract and DAG before submitting it. Keep this in the standalone bundle.
-async function plannerArgs(args: string[], allowNoAction = false) {
+function plannerArgs(args: string[], allowNoAction = false) {
   const text = { type: 'string' };
   const list = { type: 'array', items: text };
   const flag = { type: 'boolean' };
@@ -204,16 +289,47 @@ async function plannerArgs(args: string[], allowNoAction = false) {
     },
   };
   const schema = allowNoAction ? observationSchema : planSchema;
-  const dir = await mkdtemp(join(tmpdir(), 'postbox-plan-'));
-  const path = join(dir, 'schema.json');
-  const cleanup = () => rm(dir, { recursive: true, force: true });
-  try {
-    await writeFile(path, JSON.stringify(schema), { flag: 'wx', mode: 0o600 });
-    return { args: [...args, '--output-schema', path, '-'], cleanup };
-  } catch (error) {
-    await cleanup();
-    throw error;
-  }
+  return writeOutputSchemaArgs(args, 'postbox-plan-', schema);
+}
+
+// Constrain the QA wire shape to a closed object matching shared-schema.ts's
+// required report fields without provider-supplied authority fields.
+function qaArgs(args: string[]) {
+  const text = { type: 'string' };
+  const flag = { type: 'boolean' };
+  const closed = (properties: Record<string, unknown>) => ({
+    type: 'object',
+    additionalProperties: false,
+    required: Object.keys(properties),
+    properties,
+  });
+  const schema = closed({
+    verdict: { type: 'string', enum: ['QA_PASS', 'QA_FAIL'] },
+    criteriaChecks: {
+      type: 'array',
+      items: closed({ criterion: text, passed: flag, evidence: text }),
+      maxItems: 100,
+    },
+    commandEvidence: {
+      type: 'array',
+      items: closed({ command: text, exitCode: { type: 'integer' }, evidence: text }),
+      maxItems: 32,
+    },
+    findings: {
+      type: 'array',
+      items: closed({
+        id: text,
+        severity: { type: 'string', enum: ['P1', 'P2', 'P3'] },
+        filePath: { anyOf: [text, { type: 'null' }] },
+        line: { anyOf: [{ type: 'integer', minimum: 1 }, { type: 'null' }] },
+        inDiff: flag,
+        title: text,
+        detail: text,
+      }),
+      maxItems: 100,
+    },
+  });
+  return writeOutputSchemaArgs(args, 'postbox-qa-', schema);
 }
 
 export class CodexDriver extends StreamingDriver {
@@ -245,14 +361,22 @@ export class CodexDriver extends StreamingDriver {
           if (turn.role !== 'worker') args.push('--ephemeral');
           return turn.role === 'planner'
             ? plannerArgs(args, isCodexChildObservation(turn))
-            : [...args, '-'];
+            : turn.role === 'qa'
+              ? qaArgs(args)
+              : [...args, '-'];
         },
         prompt: (turn) =>
-          isCodexChildObservation(turn) ? codexObservationPrompt(turn.prompt) : turn.prompt,
+          isCodexChildObservation(turn)
+            ? codexObservationPrompt(turn.prompt)
+            : turn.role === 'qa'
+              ? codexQaPrompt(turn.prompt)
+              : turn.prompt,
         validateOutcome: (turn, value) =>
           isCodexChildObservation(turn)
             ? validatedOutcome('codex', 'planner', unwrapCodexObservationOutcome(value), true)
-            : validatedOutcome('codex', turn.role, value, turn.allowNoAction),
+            : turn.role === 'qa'
+              ? validateCodexQaOutcome(value)
+              : validatedOutcome('codex', turn.role, value, turn.allowNoAction),
         read: readCodexTurn,
       },
       options,
