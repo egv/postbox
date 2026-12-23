@@ -702,23 +702,7 @@ async function assembleRunner(
   return {
     runner: new SharedRunner(runnerConfig, {
       turnkey,
-      onEvent(event) {
-        turns?.note(event);
-        if (event.event === 'charter_rejected')
-          context.io.stderr.write('Run charter could not be verified. Assignment did not start.\n');
-        else if (event.event === 'provider_result_rejected') {
-          const detail = [event.code, event.reason]
-            .filter((part): part is string => typeof part === 'string' && part.length > 0)
-            .join(': ');
-          context.io.stderr.write(
-            `Provider result rejected${typeof event.assignmentId === 'string' ? ` (${event.assignmentId})` : ''}${detail ? `: ${detail}` : ''}.\n`,
-          );
-        } else if (event.event === 'report_unknown_or_rejected') {
-          context.io.stderr.write(
-            `Coordinator rejected report${typeof event.assignmentId === 'string' ? ` (${event.assignmentId})` : ''}${typeof event.code === 'string' ? `: ${event.code}` : ''}.\n`,
-          );
-        }
-      },
+      onEvent: createRunnerEventHandler(context.io.stderr, turns),
     }),
     gitAuthentication: turnkey.gitAuthentication,
     providers,
@@ -794,6 +778,78 @@ const DRAIN_GRACE_MS = 240_000;
  * Guard rejections the runner retries by itself (`guardRetry`), so the turn is
  * still live; every other rejected result can neither run nor publish again.
  */
+const CHILD_OBSERVATION_CODES = new Set([
+  'SLOT_RELEASE_UNSETTLED',
+  'SLOT_RELEASE_STALE',
+  'SLOT_RELEASE_CANCELLED',
+  'SLOT_RELEASE_FAILED',
+  'INVALID_OBSERVATION_RESPONSE',
+  'CONFLICT',
+  'BAD_REQUEST',
+  'NOT_FOUND',
+]);
+const CHILD_OBSERVATION_PHASES = new Set(['slot_release', 'observation_response', 'report_or_ack']);
+const CHILD_OBSERVATION_GUARDS = new Set([
+  'provider_unsettled',
+  'stale_lease',
+  'cancelled',
+  'lease_expired',
+  'fenced',
+  'release_error',
+  'invalid_response',
+]);
+
+export function createRunnerEventHandler(
+  stderr: { write(chunk: string): unknown },
+  turns?: HeldTurns,
+) {
+  return (event: Readonly<Record<string, unknown>>) => {
+    turns?.note(event);
+    if (event.event === 'charter_rejected')
+      stderr.write('Run charter could not be verified. Assignment did not start.\n');
+    else if (event.event === 'provider_result_rejected') {
+      const detail = [event.code, event.reason]
+        .filter((part): part is string => typeof part === 'string' && part.length > 0)
+        .join(': ');
+      stderr.write(
+        `Provider result rejected${typeof event.assignmentId === 'string' ? ` (${event.assignmentId})` : ''}${detail ? `: ${detail}` : ''}.\n`,
+      );
+    } else if (event.event === 'provider_child_results_rejected') {
+      const code =
+        typeof event.code === 'string' && CHILD_OBSERVATION_CODES.has(event.code)
+          ? event.code
+          : undefined;
+      const phase =
+        typeof event.phase === 'string' && CHILD_OBSERVATION_PHASES.has(event.phase)
+          ? event.phase
+          : undefined;
+      const guard =
+        typeof event.guard === 'string' && CHILD_OBSERVATION_GUARDS.has(event.guard)
+          ? event.guard
+          : undefined;
+      const detail = [
+        code,
+        phase ? `phase=${phase}` : undefined,
+        guard ? `guard=${guard}` : undefined,
+      ]
+        .filter((part): part is string => part !== undefined)
+        .join(' ');
+      const id =
+        typeof event.assignmentId === 'string' &&
+        /^[A-Za-z0-9_.:-]{1,128}$/.test(event.assignmentId)
+          ? event.assignmentId
+          : undefined;
+      stderr.write(
+        `Child observation rejected${id ? ` (${id})` : ''}${detail ? `: ${detail}` : ''}.\n`,
+      );
+    } else if (event.event === 'report_unknown_or_rejected') {
+      stderr.write(
+        `Coordinator rejected report${typeof event.assignmentId === 'string' ? ` (${event.assignmentId})` : ''}${typeof event.code === 'string' ? `: ${event.code}` : ''}.\n`,
+      );
+    }
+  };
+}
+
 const RETRIABLE_REJECTIONS = new Set([
   'INVALID_INITIAL_PLAN',
   'DIRTY_WORKTREE',
@@ -809,7 +865,7 @@ const RETRIABLE_REJECTIONS = new Set([
  * hold a SIGTERM drain open for the whole grace. Read from the runner's own
  * events, by assignment, so the drain waits only for work that can still finish.
  */
-function heldTurns() {
+export function heldTurns() {
   /** Claimed assignments believed neither done nor fenced, and whether they are inert. */
   const assignments = new Map<string, { planning: boolean; inert: boolean }>();
   return {
@@ -833,6 +889,13 @@ function heldTurns() {
           return;
         case 'provider_result_rejected':
           turn.inert = !(typeof event.code === 'string' && RETRIABLE_REJECTIONS.has(event.code));
+          return;
+        case 'provider_child_results_rejected':
+          if (typeof event.code === 'string' && event.code.startsWith('SLOT_RELEASE_')) {
+            assignments.delete(id);
+            return;
+          }
+          turn.inert = false;
           return;
         // A reported planner waits for a change request; every other kind is done.
         case 'reported':
