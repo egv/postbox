@@ -20,6 +20,7 @@ import { ClaudeCodeDriver } from '../src/adapters/providers/claude-code';
 import { CodexDriver } from '../src/adapters/providers/codex';
 import { InvalidProviderOutcome, validatedOutcome } from '../src/adapters/providers/runtime';
 import type { ProviderTurnRequest } from '../src/adapters/providers/types';
+import { parseSharedInput } from '../src/contracts/shared';
 import type { SlotProgressPulse } from '../src/domain/wave1-types';
 
 let root: string;
@@ -491,6 +492,230 @@ emit({ type: 'turn.completed' });`,
     await expect(
       driver.executeTurn({ cwd, role: 'planner', prompt: 'Ordinary planning prompt' }),
     ).rejects.toBeInstanceOf(InvalidProviderOutcome);
+  });
+
+  it('constrains Codex QA turns with a closed report schema and fail-closed validation', async () => {
+    const responsePath = join(root, 'codex-qa-response.txt');
+    const capturePath = join(root, 'codex-qa-captures.jsonl');
+    const path = await executable(
+      'codex-qa',
+      `${emit}
+${input}
+const fs = require('node:fs');
+const schemaIdx = args.indexOf('--output-schema');
+const schema = schemaIdx === -1 ? null : args[schemaIdx + 1];
+const shape = schema ? JSON.parse(fs.readFileSync(schema, 'utf8')) : null;
+const mode = schema ? fs.statSync(schema).mode & 0o777 : null;
+fs.appendFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ args, schema, shape, mode, prompt }) + '\\n');
+const text = fs.readFileSync(${JSON.stringify(responsePath)}, 'utf8');
+emit({ type: 'thread.started', thread_id: 'qa-session' });
+emit({ type: 'item.completed', item: { type: 'agent_message', text } });
+emit({ type: 'turn.completed' });`,
+    );
+    const driver = new CodexDriver({ executable: path });
+    const qaPrompt = 'Verify the integrated run at abc123 without modifying files.';
+    const readCaptures = async () =>
+      (await readFile(capturePath, 'utf8'))
+        .trim()
+        .split('\n')
+        .map(
+          (line) =>
+            JSON.parse(line) as {
+              args: string[];
+              schema: string | null;
+              shape: Record<string, unknown> | null;
+              mode: number | null;
+              prompt: string;
+            },
+        );
+    const assertClosed = (node: unknown) => {
+      if (!node || typeof node !== 'object' || Array.isArray(node)) return;
+      const obj = node as Record<string, unknown>;
+      expect('const' in obj).toBe(false);
+      if (obj.type === 'object') {
+        expect(obj.additionalProperties).toBe(false);
+        const props = Object.keys((obj.properties ?? {}) as Record<string, unknown>).sort();
+        expect([...((obj.required as string[]) ?? [])].sort()).toEqual(props);
+      }
+      for (const value of Object.values(obj)) {
+        if (Array.isArray(value)) value.forEach(assertClosed);
+        else assertClosed(value);
+      }
+    };
+
+    const passReport = {
+      verdict: 'QA_PASS',
+      criteriaChecks: [{ criterion: 'Tests pass', passed: true, evidence: 'vitest exit 0' }],
+      commandEvidence: [{ command: 'npx vitest run', exitCode: 0, evidence: '12 passed' }],
+      findings: [],
+    };
+    await writeFile(responsePath, JSON.stringify(passReport));
+    const passResult = await driver.executeTurn({ cwd, role: 'qa', prompt: qaPrompt });
+
+    const first = (await readCaptures())[0]!;
+    expect(first.args).toEqual([
+      'exec',
+      '--json',
+      '--sandbox',
+      'read-only',
+      '--ephemeral',
+      '--output-schema',
+      first.schema,
+      '-',
+    ]);
+    expect(first.schema).not.toBeNull();
+    expect(first.schema!.startsWith(cwd)).toBe(false);
+    expect(first.mode).toBe(0o600);
+    await expect(readFile(first.schema!)).rejects.toHaveProperty('code', 'ENOENT');
+    assertClosed(first.shape);
+    const serialized = JSON.stringify(first.shape);
+    for (const forbidden of [
+      'QA_BLOCKED_VERIFICATION',
+      'runId',
+      'attempt',
+      'reviewedIntegrationSha',
+      'sessionId',
+      'generation',
+      'processInstanceId',
+      'assignmentId',
+      'token',
+      'headSha',
+      'observedTreeSha',
+      'worktreeDirty',
+      'unavailableCheckIds',
+      'contractVersion',
+      'correlationId',
+      'requestId',
+    ]) {
+      expect(serialized).not.toContain(`"${forbidden}"`);
+    }
+    const props = first.shape!.properties as {
+      verdict: unknown;
+      findings: { items: { properties: Record<string, unknown> } };
+    };
+    expect(props.verdict).toEqual({ type: 'string', enum: ['QA_PASS', 'QA_FAIL'] });
+    expect(props.findings.items.properties.severity).toEqual({
+      type: 'string',
+      enum: ['P1', 'P2', 'P3'],
+    });
+    expect(props.findings.items.properties.filePath).toEqual({
+      anyOf: [{ type: 'string' }, { type: 'null' }],
+    });
+    expect(props.findings.items.properties.line).toEqual({
+      anyOf: [{ type: 'integer', minimum: 1 }, { type: 'null' }],
+    });
+    expect(first.prompt).toContain('QA_PASS');
+    expect(first.prompt).toContain('QA_FAIL');
+    expect(first.prompt).toContain('findings');
+    expect(first.prompt.endsWith(qaPrompt)).toBe(true);
+    expect(passResult).toEqual({ kind: 'completed', sessionId: 'qa-session', outcome: passReport });
+
+    const sha = 'a'.repeat(40);
+    const envelope = {
+      contractVersion: '1.0',
+      correlationId: 'corr-1',
+      requestId: 'req-1',
+      runId: 'run-1',
+      attempt: 0,
+      reviewedIntegrationSha: sha,
+      sessionId: 'sess-1',
+      generation: 1,
+      processInstanceId: 'proc-1',
+      assignmentId: 'asgn-1',
+      token: 't'.repeat(43),
+      headSha: sha,
+      observedTreeSha: 'b'.repeat(40),
+      worktreeDirty: false,
+    };
+    expect(() => {
+      if (passResult.kind !== 'completed') throw new Error('expected completed');
+      parseSharedInput('qa_submit', { ...passResult.outcome, ...envelope });
+    }).not.toThrow();
+
+    const failReport = {
+      verdict: 'QA_FAIL',
+      criteriaChecks: [
+        { criterion: 'Exit code is 0', passed: false, evidence: 'Command exited with 1' },
+      ],
+      commandEvidence: [{ command: 'npm run typecheck', exitCode: 1, evidence: 'TS2322 error' }],
+      findings: [
+        {
+          id: 'f-1',
+          severity: 'P1',
+          filePath: 'src/app.ts',
+          line: 42,
+          inDiff: true,
+          title: 'Type mismatch',
+          detail: 'Expected string but received number.',
+        },
+        {
+          id: 'f-2',
+          severity: 'P2',
+          filePath: null,
+          line: null,
+          inDiff: false,
+          title: 'Missing doc note',
+          detail: 'Repository-level behavior mismatch.',
+        },
+      ],
+    };
+    await writeFile(responsePath, JSON.stringify(failReport));
+    const failResult = await driver.executeTurn({ cwd, role: 'qa', prompt: qaPrompt });
+    expect(failResult).toEqual({ kind: 'completed', sessionId: 'qa-session', outcome: failReport });
+    expect(() => {
+      if (failResult.kind !== 'completed') throw new Error('expected completed');
+      parseSharedInput('qa_submit', { ...failResult.outcome, ...envelope });
+    }).not.toThrow();
+
+    const secret = 'QA_SECRET_LEAK';
+    const validFinding = failReport.findings[0]!;
+    const invalidReplies = [
+      JSON.stringify({ ...passReport, extra: true, secret }),
+      JSON.stringify({ ...passReport, runId: 'forged', secret }),
+      JSON.stringify({ ...passReport, headSha: sha, secret }),
+      JSON.stringify({ ...passReport, unavailableCheckIds: ['check-1'] }),
+      JSON.stringify({ ...passReport, verdict: 'QA_BLOCKED_VERIFICATION' }),
+      JSON.stringify({ verdict: 'QA_PASS', criteriaChecks: [], commandEvidence: [] }),
+      JSON.stringify({
+        ...passReport,
+        criteriaChecks: [{ criterion: 'Only two', passed: true }],
+      }),
+      JSON.stringify({
+        ...passReport,
+        criteriaChecks: [{ criterion: 'Extra', passed: true, evidence: 'ok', extra: 1 }],
+      }),
+      JSON.stringify({ ...passReport, commandEvidence: [{ command: 'ls', exitCode: 0 }] }),
+      JSON.stringify({
+        ...passReport,
+        commandEvidence: [{ command: 'ls', exitCode: 0.5, evidence: 'bad exit code' }],
+      }),
+      JSON.stringify({
+        ...failReport,
+        findings: [{ id: 'f-1', severity: 'P1', title: 'Short', detail: 'Missing location' }],
+      }),
+      JSON.stringify({ ...failReport, findings: [{ ...validFinding, line: 0 }] }),
+      JSON.stringify({ ...failReport, findings: [{ ...validFinding, line: 1.5 }] }),
+      JSON.stringify({ ...failReport, findings: [{ ...validFinding, severity: 'P0' }] }),
+      JSON.stringify({ ...failReport, findings: [{ ...validFinding, extra: true, secret }] }),
+      JSON.stringify({ ...failReport, findings: [{ ...validFinding, detail: '   ' }] }),
+      `{"__proto__":{"polluted":true},"verdict":"QA_PASS","criteriaChecks":[],"commandEvidence":[],"findings":[]}`,
+      'null',
+      `{malformed ${secret}`,
+      `plain prose ${secret}`,
+    ];
+    for (const bad of invalidReplies) {
+      await writeFile(responsePath, bad);
+      await expect(driver.executeTurn({ cwd, role: 'qa', prompt: qaPrompt })).rejects.toSatisfy(
+        (error: unknown) => {
+          expect(error).toBeInstanceOf(InvalidProviderOutcome);
+          expect((error as Error).message).toBe('codex did not return a structured qa outcome');
+          expect((error as Error).message).not.toContain(secret);
+          return true;
+        },
+      );
+      const capture = (await readCaptures()).at(-1)!;
+      await expect(readFile(capture.schema!)).rejects.toHaveProperty('code', 'ENOENT');
+    }
   });
 
   it('uses a fresh Codex review session and extracts the final JSONL verdict', async () => {
