@@ -100,7 +100,7 @@ placement:
     - id: ios-xcode
       match:
         labels: [ios]
-        paths: ["ios/**"]
+        paths: ['ios/**']
         roles: [dev, qa]
       requireCapabilities: [macos, xcode, ios-sim]
     - id: custom-gpu
@@ -185,14 +185,14 @@ The runner copies matching preinstalled root and plugin dependencies into fresh 
 
 ## Capabilities
 
-| Area | HTTP | MCP / CLI |
-| --- | --- | --- |
-| Factory Portal & Operator Control | `GET /factory`, `/v1/factory/*` | `postbox factory-mcp` (20 `factory_*` tools) |
-| Key Vault & LLM Gateway | `/v1/llm/:provider/*`, `/v1/factory/credentials*` | `postbox key add`, `factory_key_*`, `factory_account_*` |
-| Mission Control & Pulse | `GET /mission-control`, `/v1/crew/now`, `/runs/:id/board` | `crew_status` / BB plugin RPCs |
-| Crew Orchestration & Decisions | `/crew/runs*`, `/crew/runs/preflight` | `postbox_crew_*` (Class A/B/C, `P1/P2/P3`, Step-Back) |
-| Shared GitHub Pipeline & Verification | `/v1/shared/*` (`questions/*`, `verification/*`, `invites`) | `postbox_shared_*`, `postbox_pool_*`, `postbox up --verification-config` |
-| Direct Messaging, Topics & Leases | `/messages`, `/inbox`, `/topics/*`, `/requests`, `/reservations*` | `postbox_send`, `_subscribe`, `_request`, `_reserve`, `_heartbeat` |
+| Area                                  | HTTP                                                              | MCP / CLI                                                                |
+| ------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| Factory Portal & Operator Control     | `GET /factory`, `/v1/factory/*`                                   | `postbox factory-mcp` (20 `factory_*` tools)                             |
+| Key Vault & LLM Gateway               | `/v1/llm/:provider/*`, `/v1/factory/credentials*`                 | `postbox key add`, `factory_key_*`, `factory_account_*`                  |
+| Mission Control & Pulse               | `GET /mission-control`, `/v1/crew/now`, `/runs/:id/board`         | `crew_status` / BB plugin RPCs                                           |
+| Crew Orchestration & Decisions        | `/crew/runs*`, `/crew/runs/preflight`                             | `postbox_crew_*` (Class A/B/C, `P1/P2/P3`, Step-Back)                    |
+| Shared GitHub Pipeline & Verification | `/v1/shared/*` (`questions/*`, `verification/*`, `invites`)       | `postbox_shared_*`, `postbox_pool_*`, `postbox up --verification-config` |
+| Direct Messaging, Topics & Leases     | `/messages`, `/inbox`, `/topics/*`, `/requests`, `/reservations*` | `postbox_send`, `_subscribe`, `_request`, `_reserve`, `_heartbeat`       |
 
 ## Develop
 

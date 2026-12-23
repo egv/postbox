@@ -13865,6 +13865,22 @@ it('integrated QA full-suite precheck: pass evidence replaces prompt, keeps role
     expect(passPrompt).toContain(QA_FULL_COMMANDS.join(' && '));
     expect(passPrompt).not.toContain('changed/task-named test files');
     expect(passPrompt).toContain('Required checks:');
+    expect(passPrompt).toContain(
+      'QA_PASS requires non-empty criteriaChecks and non-empty commandEvidence, every criterion passed: true, every command exitCode: 0, and no blocking findings.',
+    );
+    expect(passPrompt).toContain(
+      'QA_FAIL requires at least one failed criterion or blocking finding; a nonzero command exitCode alone does not suffice.',
+    );
+    expect(passPrompt).toContain(
+      'P1 always blocks and P2 with inDiff: true blocks (explicitly blocking P2 is also recognized where supported; do not add fields outside the closed QA schema).',
+    );
+    expect(passPrompt).toContain(
+      'Preserve real failures including nonzero command results; never suppress failures, invent commands or evidence, or coerce a verdict.',
+    );
+    expect(passPrompt).toContain(
+      `Each listed runner command exited 0 at ${qaSha}; cite those commands as runner evidence in commandEvidence and do not rerun them in this read-only checkout.`,
+    );
+    expect(passPrompt).toContain('Inspect the source, exact diff, and requirements independently.');
 
     const off = await seedQaTurnkeyFixture(offF);
     let offPrompt = '';
@@ -13884,6 +13900,11 @@ it('integrated QA full-suite precheck: pass evidence replaces prompt, keeps role
     expect(verify.mock.calls[2]![1]).toBe(off.qaSha);
     expect(offPrompt).toContain(`Independent runner verification passed on ${off.qaSha}`);
     expect(offPrompt).toContain('changed/task-named test files');
+    expect(offPrompt).toContain(
+      'QA_PASS requires non-empty criteriaChecks and non-empty commandEvidence',
+    );
+    expect(offPrompt).toContain('do not add fields outside the closed QA schema');
+    expect(offPrompt).not.toContain('Each listed runner command exited 0');
   } finally {
     await Promise.all([f.close(), qaF.close(), offF.close()]);
   }
