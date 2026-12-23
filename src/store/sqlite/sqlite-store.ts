@@ -791,6 +791,43 @@ export class SqliteStore implements Store {
       this.db.exec('ALTER TABLE crew_member ADD COLUMN environment_id TEXT');
     }
     this.rescopeHeldReservationIndex();
+    this.migrateSharedProjections();
+  }
+
+  private migrateSharedProjections(): void {
+    // Shared records are stored in payload; projections must follow that JSON,
+    // including NULL for fields absent from older records (such as updatedAt).
+    const projections = {
+      shared_run: {
+        scope_id: 'scopeId',
+        parent_issue_id: 'parentIssueId',
+        updated_at: 'updatedAt',
+      },
+      shared_session: { scope_id: 'scopeId', expires_at: 'expiresAt' },
+      shared_webhook: { state: 'state', received_at: 'receivedAt' },
+    };
+    for (const [table, fields] of Object.entries(projections)) {
+      const columns = new Set(
+        (this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(
+          (column) => column.name,
+        ),
+      );
+      const missing = Object.entries(fields).filter(([column]) => !columns.has(column));
+      if (!missing.length) continue;
+      for (const [column] of missing)
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
+      this.db.exec(
+        `UPDATE ${table} SET ${missing
+          .map(([column, field]) => `${column} = json_extract(payload, '$.${field}')`)
+          .join(', ')}`,
+      );
+    }
+    // SCHEMA_SQL runs before migration, so indexes on added columns belong here.
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS ix_shared_run_scope ON shared_run(tenant_id, scope_id, run_id);
+      CREATE INDEX IF NOT EXISTS ix_shared_session_scope_expires ON shared_session(tenant_id, scope_id, expires_at);
+      CREATE INDEX IF NOT EXISTS ix_shared_webhook_queue ON shared_webhook(tenant_id, integration_id, state, received_at, delivery_id);
+    `);
   }
 
   /**
@@ -938,12 +975,20 @@ export class SqliteStore implements Store {
   putSharedWebhook(record: SharedWebhookRecord): void {
     assertCrewMutationAllowed();
     this.stmt(
-      'INSERT INTO shared_webhook (tenant_id, integration_id, delivery_id, payload) VALUES (?, ?, ?, ?) ON CONFLICT (tenant_id, integration_id, delivery_id) DO UPDATE SET payload = excluded.payload',
-    ).run(record.tenantId, record.integrationId, record.deliveryId, JSON.stringify(record));
+      `INSERT INTO shared_webhook (tenant_id, integration_id, delivery_id, payload, state, received_at)
+       VALUES (@tenantId, @integrationId, @deliveryId, @payload, json_extract(@payload, '$.state'), json_extract(@payload, '$.receivedAt'))
+       ON CONFLICT (tenant_id, integration_id, delivery_id) DO UPDATE SET
+         payload = excluded.payload, state = excluded.state, received_at = excluded.received_at`,
+    ).run({
+      tenantId: record.tenantId,
+      integrationId: record.integrationId,
+      deliveryId: record.deliveryId,
+      payload: JSON.stringify(record),
+    });
   }
   listSharedWebhooks(tenantId: string, integrationId: string): SharedWebhookRecord[] {
     const rows = this.stmt(
-      "SELECT payload FROM shared_webhook WHERE tenant_id = ? AND integration_id = ? AND json_extract(payload, '$.state') = 'queued' ORDER BY rowid LIMIT 100",
+      "SELECT payload FROM shared_webhook WHERE tenant_id = ? AND integration_id = ? AND state = 'queued' ORDER BY rowid LIMIT 100",
     ).all(tenantId, integrationId) as Array<{ payload: string }>;
     return rows.map((r) => JSON.parse(r.payload) as SharedWebhookRecord);
   }
@@ -974,8 +1019,15 @@ export class SqliteStore implements Store {
   putSharedSession(record: SharedSessionRecord): void {
     assertCrewMutationAllowed();
     this.stmt(
-      'INSERT INTO shared_session (tenant_id, session_id, payload) VALUES (?, ?, ?) ON CONFLICT (tenant_id, session_id) DO UPDATE SET payload = excluded.payload',
-    ).run(record.tenantId, record.sessionId, JSON.stringify(record));
+      `INSERT INTO shared_session (tenant_id, session_id, payload, scope_id, expires_at)
+       VALUES (@tenantId, @sessionId, @payload, json_extract(@payload, '$.scopeId'), json_extract(@payload, '$.expiresAt'))
+       ON CONFLICT (tenant_id, session_id) DO UPDATE SET
+         payload = excluded.payload, scope_id = excluded.scope_id, expires_at = excluded.expires_at`,
+    ).run({
+      tenantId: record.tenantId,
+      sessionId: record.sessionId,
+      payload: JSON.stringify(record),
+    });
   }
   getSharedRequest(
     tenantId: string,
@@ -1006,6 +1058,12 @@ export class SqliteStore implements Store {
     ) as Array<{ payload: string }>;
     return rows.map((row) => JSON.parse(row.payload) as SharedRunRecord);
   }
+  listSharedRunsByScope(tenantId: string, scopeId: string): SharedRunRecord[] {
+    const rows = this.stmt(
+      'SELECT payload FROM shared_run WHERE tenant_id = ? AND scope_id = ? ORDER BY run_id',
+    ).all(tenantId, scopeId) as Array<{ payload: string }>;
+    return rows.map((row) => JSON.parse(row.payload) as SharedRunRecord);
+  }
   getSharedRun(tenantId: string, runId: string): SharedRunRecord | undefined {
     const row = this.stmt('SELECT payload FROM shared_run WHERE tenant_id = ? AND run_id = ?').get(
       tenantId,
@@ -1016,8 +1074,12 @@ export class SqliteStore implements Store {
   putSharedRun(record: SharedRunRecord): void {
     assertCrewMutationAllowed();
     this.stmt(
-      'INSERT INTO shared_run (tenant_id, run_id, payload) VALUES (?, ?, ?) ON CONFLICT (tenant_id, run_id) DO UPDATE SET payload = excluded.payload',
-    ).run(record.tenantId, record.runId, JSON.stringify(record));
+      `INSERT INTO shared_run (tenant_id, run_id, payload, scope_id, parent_issue_id, updated_at)
+       VALUES (@tenantId, @runId, @payload, json_extract(@payload, '$.scopeId'), json_extract(@payload, '$.parentIssueId'), json_extract(@payload, '$.updatedAt'))
+       ON CONFLICT (tenant_id, run_id) DO UPDATE SET
+         payload = excluded.payload, scope_id = excluded.scope_id,
+         parent_issue_id = excluded.parent_issue_id, updated_at = excluded.updated_at`,
+    ).run({ tenantId: record.tenantId, runId: record.runId, payload: JSON.stringify(record) });
   }
   getCrossCrewPact(tenantId: string, scopeId: string, pactId: string): CrossCrewPact | undefined {
     const row = this.stmt(
@@ -1169,12 +1231,24 @@ export class SqliteStore implements Store {
       .filter((row) => row.scopeId === scopeId);
   }
   listSharedSessions(tenantId: string, scopeId?: string): SharedSessionRecord[] {
-    const rows = this.stmt('SELECT payload FROM shared_session WHERE tenant_id = ?').all(
-      tenantId,
-    ) as Array<{ payload: string }>;
+    const rows = this.stmt(
+      'SELECT payload FROM shared_session WHERE tenant_id = ? ORDER BY session_id',
+    ).all(tenantId) as Array<{ payload: string }>;
     return rows
       .map((row) => JSON.parse(row.payload) as SharedSessionRecord)
       .filter((row) => scopeId === undefined || row.scopeId === scopeId);
+  }
+  listActiveSharedSessions(tenantId: string, nowIso: string): SharedSessionRecord[] {
+    const nowMs = Date.parse(nowIso);
+    const rows = this.stmt(
+      'SELECT payload, expires_at FROM shared_session WHERE tenant_id = ? ORDER BY session_id',
+    ).all(tenantId) as Array<{ payload: string; expires_at: string | null }>;
+    // Keep Date.parse's ISO offset and fractional-second semantics while skipping
+    // JSON parsing for expired sessions. SQLite date functions round milliseconds.
+    return rows
+      .filter((row) => row.expires_at !== null && Date.parse(row.expires_at) > nowMs)
+      .map((row) => JSON.parse(row.payload) as SharedSessionRecord)
+      .filter((row) => row.status === 'active');
   }
 
   getTenant(id: string): Tenant | undefined {
