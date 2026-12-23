@@ -630,6 +630,12 @@ async function publishReviewedCommit(
   }
 }
 
+export class UnsettledWorktreeSlotError extends GitGuardError {
+  constructor() {
+    super('STALE_WORKTREE_SLOT', 'Worktree lease provider has not settled');
+  }
+}
+
 export class WorktreeSlotPool {
   private readonly home: string;
   private readonly maxSlots: number;
@@ -1148,7 +1154,7 @@ export class WorktreeSlotPool {
   private async held(slot: WorktreeSlot, role?: WorktreeSlot['role']) {
     const { occupied, lease } = this.slotLease(slot, role);
     if (providerProcessActive(lease) || bbDispatchActive(lease))
-      throw new GitGuardError('STALE_WORKTREE_SLOT', 'Worktree lease provider has not settled');
+      throw new UnsettledWorktreeSlotError();
     try {
       if (
         (await worktreeGitDir(occupied.slot.path, occupied.slot.repositoryPath)) !== occupied.gitDir

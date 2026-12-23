@@ -68,7 +68,12 @@ import {
 } from './overnight-lifecycle';
 import { QuotaRamGuard, type QuotaRamGuardOptions } from './quota-ram-guard';
 import { SessionPolicy, verifyCharterPin, type SessionPolicyOptions } from './session-policy';
-import { WorktreeSlotPool, validateWorktreeRemote, type WorktreeSlot } from './worktree-slots';
+import {
+  UnsettledWorktreeSlotError,
+  WorktreeSlotPool,
+  validateWorktreeRemote,
+  type WorktreeSlot,
+} from './worktree-slots';
 import type { VerificationBundleReadOutput } from '../contracts/runner-pool';
 import type { VerificationStage, VerificationTargetIdentity } from '../domain/shared';
 import {
@@ -739,6 +744,34 @@ interface Assignment {
   designAuthorization?: SharedDesignAuthorization;
 }
 type CorrectionCode = GitGuardError['code'] | 'INVALID_INITIAL_PLAN';
+const CHILD_OBSERVATION_SETTLE_TIMEOUT_MS = 5_000;
+const CHILD_OBSERVATION_SETTLE_POLL_MS = 50;
+type ChildObservationReleaseCode =
+  | 'SLOT_RELEASE_UNSETTLED'
+  | 'SLOT_RELEASE_STALE'
+  | 'SLOT_RELEASE_CANCELLED'
+  | 'SLOT_RELEASE_FAILED';
+type ChildObservationGuard =
+  | 'provider_unsettled'
+  | 'stale_lease'
+  | 'cancelled'
+  | 'lease_expired'
+  | 'fenced'
+  | 'release_error'
+  | 'invalid_response';
+type ChildObservationAbortGuard = Extract<
+  ChildObservationGuard,
+  'cancelled' | 'lease_expired' | 'fenced'
+>;
+class ChildObservationSlotError extends Error {
+  constructor(
+    readonly code: ChildObservationReleaseCode,
+    readonly phase: 'slot_release',
+    readonly guard: Exclude<ChildObservationGuard, 'invalid_response'>,
+  ) {
+    super(code);
+  }
+}
 interface ChildResultObservation {
   taskId: string;
   attempt: number;
@@ -2966,6 +2999,25 @@ export class SharedRunner {
           this.event('provider_change_rejected', { changeRequestId: job.change.requestId });
           return;
         }
+        if (error instanceof ChildObservationSlotError) {
+          const messageIds = [...(job.childResultMessageIds ?? [])];
+          job.childResults = undefined;
+          job.childResultMessageIds = undefined;
+          job.live = false;
+          job.waiting = false;
+          job.done = false;
+          job.acknowledged = true;
+          job.fenced = true;
+          job.controller.abort();
+          this.event('provider_child_results_rejected', {
+            assignmentId: job.assignment.assignmentId,
+            messageIds,
+            code: error.code,
+            phase: error.phase,
+            guard: error.guard,
+          });
+          return;
+        }
         if (
           job.childResults &&
           job.pending?.operation !== 'child_results_ack' &&
@@ -2980,6 +3032,8 @@ export class SharedRunner {
             assignmentId: job.assignment.assignmentId,
             messageIds,
             code: 'INVALID_OBSERVATION_RESPONSE',
+            phase: 'observation_response',
+            guard: 'invalid_response',
           });
           return;
         }
@@ -3533,6 +3587,10 @@ export class SharedRunner {
           observedTreeSha,
           worktreeDirty: false,
         };
+      } else if (job.childResults && !job.change) {
+        const releasedSlot = slot;
+        slot = undefined;
+        await this.releaseChildObservationSlot(job, releasedSlot);
       } else {
         await pool.release(slot);
         slot = undefined;
@@ -3619,6 +3677,89 @@ export class SharedRunner {
       assignmentId: job.assignment.assignmentId,
       code: job.guardRetry.code,
     });
+  }
+  private childObservationAbortGuard(
+    job: Job,
+    leaseExpiresAt: number,
+  ): ChildObservationAbortGuard | null {
+    if (this.stopped) return 'cancelled';
+    if (!Number.isFinite(leaseExpiresAt) || this.now() >= leaseExpiresAt) return 'lease_expired';
+    if (job.fenced) return 'fenced';
+    if (job.controller.signal.aborted) return 'cancelled';
+    return null;
+  }
+  private async releaseChildObservationSlot(job: Job, slot: WorktreeSlot): Promise<void> {
+    const pool = this.pool!;
+    const deadlineMs = Date.now() + CHILD_OBSERVATION_SETTLE_TIMEOUT_MS;
+    let retried = false;
+    while (true) {
+      const abortGuard = this.childObservationAbortGuard(
+        job,
+        Date.parse(job.assignment.leaseExpiresAt),
+      );
+      if (abortGuard) {
+        throw new ChildObservationSlotError('SLOT_RELEASE_CANCELLED', 'slot_release', abortGuard);
+      }
+      try {
+        await pool.release(slot);
+        break;
+      } catch (error) {
+        if (error instanceof UnsettledWorktreeSlotError) {
+          retried = true;
+          const postErrorGuard = this.childObservationAbortGuard(
+            job,
+            Date.parse(job.assignment.leaseExpiresAt),
+          );
+          if (postErrorGuard) {
+            throw new ChildObservationSlotError(
+              'SLOT_RELEASE_CANCELLED',
+              'slot_release',
+              postErrorGuard,
+            );
+          }
+          const remainingMs = deadlineMs - Date.now();
+          if (remainingMs <= 0) {
+            throw new ChildObservationSlotError(
+              'SLOT_RELEASE_UNSETTLED',
+              'slot_release',
+              'provider_unsettled',
+            );
+          }
+          const signal = AbortSignal.any([job.controller.signal, this.shutdown.signal]);
+          try {
+            await delay(Math.min(CHILD_OBSERVATION_SETTLE_POLL_MS, remainingMs), undefined, {
+              signal,
+            });
+          } catch {
+            const guard =
+              this.childObservationAbortGuard(job, Date.parse(job.assignment.leaseExpiresAt)) ??
+              'cancelled';
+            throw new ChildObservationSlotError('SLOT_RELEASE_CANCELLED', 'slot_release', guard);
+          }
+          continue;
+        }
+        if (error instanceof GitGuardError && error.code === 'STALE_WORKTREE_SLOT') {
+          throw new ChildObservationSlotError('SLOT_RELEASE_STALE', 'slot_release', 'stale_lease');
+        }
+        throw new ChildObservationSlotError('SLOT_RELEASE_FAILED', 'slot_release', 'release_error');
+      }
+    }
+    const postReleaseGuard = this.childObservationAbortGuard(
+      job,
+      Date.parse(job.assignment.leaseExpiresAt),
+    );
+    if (postReleaseGuard) {
+      throw new ChildObservationSlotError(
+        'SLOT_RELEASE_CANCELLED',
+        'slot_release',
+        postReleaseGuard,
+      );
+    }
+    if (retried && !(await this.canStart(job))) {
+      const guard =
+        this.childObservationAbortGuard(job, Date.parse(job.assignment.leaseExpiresAt)) ?? 'fenced';
+      throw new ChildObservationSlotError('SLOT_RELEASE_CANCELLED', 'slot_release', guard);
+    }
   }
   private async releaseInterruptedSlot(job: Job, slot: WorktreeSlot) {
     try {
