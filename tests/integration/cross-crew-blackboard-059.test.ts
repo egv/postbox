@@ -1,6 +1,9 @@
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SharedRunner, type RunnerConfiguration } from '../../src/adapters/shared-runner';
 import { loadConfig } from '../../src/config/config';
 import { sharedDefinition } from '../../src/contracts/shared';
@@ -14,6 +17,7 @@ import type {
 } from '../../src/domain/shared';
 import { buildApp } from '../../src/http/app';
 import { createMcpServer } from '../../src/mcp/server';
+import { createSharedBridge } from '../../src/mcp/shared-bridge';
 import { buildServices } from '../../src/services/container';
 import { MemoryStore } from '../../src/store/memory';
 import { SqliteStore } from '../../src/store/sqlite/sqlite-store';
@@ -143,9 +147,10 @@ async function harness(store: Store) {
   await server.connect(serverTransport);
   const client = new Client({ name: 'blackboard-acceptance-059', version: '1.0' });
   await client.connect(clientTransport);
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'blackboard-059-')));
   const config: RunnerConfiguration = {
     coordinatorUrl: 'http://127.0.0.1:1',
-    credentialFile: '/tmp/blackboard-059/token',
+    credentialFile: join(root, 'token'),
     scopeId: 'scope',
     hostId: 'host-a',
     agentId: 'agent-a',
@@ -167,7 +172,33 @@ async function harness(store: Store) {
     ],
     artifactOrigins: [],
   };
-  const runner = new SharedRunner(config, { mcpClient: client, now: () => clock.now().getTime() });
+  // Keep the deployed MCP-to-HTTP bridge in the runner path, including its response
+  // validation, while forwarding HTTP in process instead of opening a listener.
+  await writeFile(config.credentialFile, tokens.contributor, { mode: 0o600 });
+  const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const url = new URL(String(input));
+    expect(url.origin).toBe(config.coordinatorUrl);
+    expect(init?.method).toBe('POST');
+    const response = await app.inject({
+      method: 'POST',
+      url: url.pathname,
+      headers: Object.fromEntries(new Headers(init?.headers)),
+      payload: init?.body as string,
+    });
+    return new Response(response.body, {
+      status: response.statusCode,
+      headers: { 'content-type': 'application/json' },
+    });
+  });
+  const bridge = createSharedBridge(config);
+  const bridgeClient = new Client({ name: 'blackboard-runner-059', version: '1.0' });
+  const [bridgeClientTransport, bridgeServerTransport] = InMemoryTransport.createLinkedPair();
+  await bridge.connect(bridgeServerTransport);
+  await bridgeClient.connect(bridgeClientTransport);
+  const runner = new SharedRunner(config, {
+    mcpClient: bridgeClient,
+    now: () => clock.now().getTime(),
+  });
   runner['session'] = registered;
 
   async function pair(operation: string, body: Record<string, unknown>, status = 200) {
@@ -178,9 +209,11 @@ async function harness(store: Store) {
       payload: body,
     });
     const mcp = await mcpResult(client, operation, body);
+    const bridged = await mcpResult(bridgeClient, operation, body);
     expect(response.statusCode, response.body).toBe(status);
     expect(mcp.isError).toBe(status !== 200);
     expect(mcp.body).toEqual(response.json());
+    expect(bridged).toEqual(mcp);
     return mcp.body;
   }
   async function admit(number: number) {
@@ -288,6 +321,15 @@ async function harness(store: Store) {
     nativeId,
     status,
     change,
+    bridgeResponse(operation: string, body: Record<string, unknown>, value: unknown, status = 200) {
+      fetch.mockResolvedValueOnce(
+        new Response(JSON.stringify(value), {
+          status,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      return mcpResult(bridgeClient, operation, body);
+    },
     snapshot(operation: 'plan' | 'change_amend', requestId: string) {
       const runs = store.listCrewRuns(tenant);
       return structuredClone({
@@ -352,10 +394,14 @@ async function harness(store: Store) {
     },
     async close() {
       await runner.stop();
+      await bridgeClient.close();
+      await bridge.close();
+      fetch.mockRestore();
       await client.close();
       await server.close();
       await app.close();
       store.close();
+      await rm(root, { recursive: true, force: true });
     },
   };
 }
@@ -710,6 +756,46 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew blackboard acceptanc
     expect(h.store.getSharedScope(tenant, 'scope')).toEqual(scopeBeforeStatus);
     expect(h.store.listCrossCrewPacts(tenant, 'scope')).toEqual([]);
     expect(h.store.listCrossCrewDependencies(tenant, 'scope')).toEqual([]);
+  });
+
+  it('keeps bridge response validation fail-closed at Unicode and format boundaries', async () => {
+    const runId = await h.admit(30);
+    const job = await h.claim(runId);
+    await h.runner['reportResult'](job, independentPlan());
+    const before = await h.status(runId);
+    const view = structuredClone(before);
+    const tasks = view.tasks as Record<string, unknown>[];
+    tasks[0]!.title = '🔧'.repeat(200);
+    const artifact = {
+      kind: 'evidence',
+      uri: 'https://artifacts.example/evidence',
+      digest: hash('evidence'),
+      shareWithTaskIds: [tasks[0]!.taskId],
+    };
+    tasks[0]!.artifacts = [artifact];
+    const body = { contractVersion: '1.0', correlationId: 'acceptance-059', ...h.session, runId };
+    expect(await h.bridgeResponse('status', body, view)).toEqual({ isError: false, body: view });
+    for (const patch of [
+      { tasks: [{ ...tasks[0], title: '🔧'.repeat(201) }, ...tasks.slice(1)] },
+      { tasks: [{ ...tasks[0], title: 42 }, ...tasks.slice(1)] },
+      {
+        tasks: [{ ...tasks[0], artifacts: [{ ...artifact, uri: 'not-a-uri' }] }, ...tasks.slice(1)],
+      },
+      { updatedAt: 'not-a-timestamp' },
+      { unexpected: 'field' },
+    ])
+      await expect(h.bridgeResponse('status', body, { ...view, ...patch })).rejects.toThrow(
+        'coordinator response unknown',
+      );
+    await expect(
+      h.bridgeResponse(
+        'status',
+        body,
+        { code: 'BAD_REQUEST', correlationId: 'acceptance-059' },
+        400,
+      ),
+    ).rejects.toThrow('coordinator response unknown');
+    expect(await h.status(runId)).toEqual(before);
   });
 
   describe.each(['plan', 'change_amend'] as const)('%s fail-closed acceptance', (operation) => {
