@@ -88,6 +88,8 @@ npm ci && npm ci --prefix bb-plugin-postbox
 podman build -t localhost/postbox-checks:node22 -f scripts/postbox-checks.Containerfile .
 export POSTBOX_CHECK_IMAGE=$(podman image inspect --format '{{.Id}}' localhost/postbox-checks:node22)
 export POSTBOX_CHECK_DEPS_ROOT="$PWD"
+# Optional: enable full-suite offline precheck for integrated QA assignments only (default OFF).
+# export POSTBOX_QA_FULL_SUITE=1
 postbox up
 ```
 

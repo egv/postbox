@@ -13669,3 +13669,393 @@ it.each([
   },
   60_000,
 );
+
+const QA_FULL_COMMANDS = [
+  'npm run build:plugin-engine',
+  'npm run lint',
+  'npm run typecheck',
+  'npm run build:client',
+  'npm test -- --minWorkers=1 --maxWorkers=2',
+] as const;
+
+const qaPassResult = (sha: string) => ({
+  status: 'pass' as const,
+  reviewedIntegrationSha: sha,
+  commands: [...QA_FULL_COMMANDS],
+});
+
+const qaOutcome = (
+  verdict: 'QA_PASS' | 'QA_FAIL' | 'QA_BLOCKED_VERIFICATION',
+  opts: { passed?: boolean; exitCode?: number; unavailable?: string[] } = {},
+) => ({
+  kind: 'completed' as const,
+  sessionId: null,
+  outcome: {
+    verdict,
+    criteriaChecks: [
+      {
+        criterion: 'tests/integration/shared-026.store.test.ts',
+        passed: opts.passed ?? verdict === 'QA_PASS',
+        evidence: 'checked',
+      },
+    ],
+    commandEvidence: [
+      {
+        command: 'npm test -- --minWorkers=1 --maxWorkers=2',
+        exitCode: opts.exitCode ?? (verdict === 'QA_PASS' ? 0 : 1),
+        evidence: 'checked',
+      },
+    ],
+    findings: [],
+    ...(opts.unavailable ? { unavailableCheckIds: opts.unavailable } : {}),
+  },
+});
+
+async function seedQaTurnkeyFixture(f: Awaited<ReturnType<typeof fixture>>) {
+  const { h } = f;
+  const work = join(h.root, `qa-candidate-${Date.now()}`);
+  await git(h.root, 'clone', f.remoteUrl, work);
+  await writeFile(join(work, 'qa-file.txt'), 'integrated\n');
+  await git(work, 'add', 'qa-file.txt');
+  await git(work, 'commit', '-m', 'Integrated candidate');
+  const qaSha = await git(work, 'rev-parse', 'HEAD');
+  const qaTreeSha = await git(work, 'rev-parse', 'HEAD^{tree}');
+  await git(work, 'push', '--force', 'origin', `HEAD:refs/heads/postbox/run-${h.runId}`);
+  const baseSha = await git(f.remoteUrl, 'rev-parse', 'refs/heads/main');
+  const now = h.clock.now().toISOString();
+  const qaMailbox = `qa-mailbox-${h.runId}`;
+  h.store.insertActor({
+    id: qaMailbox,
+    tenantId: tenant,
+    displayName: 'shared qa discovery',
+    kind: 'agent',
+    createdAt: now,
+  });
+  const scope = h.store.getSharedScope(tenant, 'scope')!;
+  h.store.putSharedScope({
+    ...scope,
+    qaStage: 'required',
+    mailboxes: { ...scope.mailboxes!, qa: qaMailbox },
+  });
+  const grant = h.store.getSharedGrant(tenant, 'scope', 'pool-b')!;
+  h.store.putSharedGrant({
+    ...grant,
+    roles: [...new Set([...grant.roles, 'qa' as const])],
+    capabilities: [...new Set([...grant.capabilities, 'qa'])],
+  });
+  const otherCred = h.shared.credentials.find((c) => c.tokenHash === hash(tokens.other))!;
+  otherCred.roles = [...new Set([...otherCred.roles, 'qa' as const])];
+  otherCred.capabilities = [...new Set([...otherCred.capabilities, 'qa'])];
+  h.store.upsertRunGitState({
+    tenantId: tenant,
+    crewRunId: h.runId,
+    baseBranch: 'main',
+    baseSha,
+    integrationBranch: `postbox/run-${h.runId}`,
+    integrationSha: qaSha,
+    updatedAt: now,
+  });
+  const meta = h.store.getSharedRun(tenant, h.runId)!;
+  Object.assign(meta, {
+    qaStage: 'required',
+    qaState: 'in_qa',
+    qaAttempt: 0,
+    reviewedIntegrationSha: qaSha,
+    reviewedIntegrationTreeSha: qaTreeSha,
+  });
+  const { sharedServiceAccess } = await import('../src/services/shared-access');
+  const sent = sharedServiceAccess(
+    { credentialId: 'operator', userId: 'user-operator', poolId: null, tenantId: tenant },
+    'scope',
+    'scope_put',
+  )(() =>
+    h.services.bus.send(
+      { tenantId: tenant, actorId: meta.coordination!.coordinatorActorId },
+      {
+        destKind: 'actor',
+        dest: qaMailbox,
+        type: 'event',
+        correlationId: `qa-corr-${h.runId}`,
+        body: {
+          scopeId: 'scope',
+          runId: h.runId,
+          kind: 'qa_available',
+          summary: 'Verify integrated run',
+          createdAt: now,
+          attempt: 0,
+          reviewedIntegrationSha: qaSha,
+          capabilities: [],
+        },
+      },
+    ),
+  );
+  meta.coordination!.invitations.push({
+    messageId: sent.messageId,
+    mailboxActorId: qaMailbox,
+    kind: 'qa',
+    state: 'active',
+    eligibilityGeneration: ++meta.coordination!.invitationGeneration,
+    attempt: 0,
+    reviewedIntegrationSha: qaSha,
+    reviewedIntegrationTreeSha: qaTreeSha,
+  });
+  h.store.putSharedRun(meta);
+  return { qaSha, qaTreeSha };
+}
+
+it('integrated QA full-suite precheck: pass evidence replaces prompt, keeps role isolation and off-path unchanged', async () => {
+  const f = await fixture();
+  const qaF = await fixture();
+  const offF = await fixture();
+  try {
+    const verifyQaFullSuite = vi.fn(async (_slot: unknown, sha: string) => qaPassResult(sha));
+    const verify = vi.fn(async (_slot: unknown, _sha: string) => {});
+    const prepare = vi.fn(async () => {});
+    const worker = await f.runner(
+      'alice',
+      fakeDriver('codex', async ({ cwd }) => {
+        await writeFile(join(cwd, 'tracked.txt'), 'edited\n');
+        return {
+          kind: 'completed',
+          sessionId: null,
+          outcome: { outcome: 'completed', delivery: 'runner' },
+        };
+      }),
+      { workerChecks: { prepare, verify, verifyQaFullSuite } },
+    );
+    await worker.step();
+    await worker.settle();
+    const reviewer = await f.runner(
+      'bob',
+      fakeDriver('codex', async ({ prompt }) => {
+        expect(prompt).toContain('Independent runner verification passed');
+        expect(prompt).not.toContain('full-suite QA verification');
+        return {
+          kind: 'completed',
+          sessionId: null,
+          outcome: { decision: 'SHIP', feedback: 'ok' },
+        };
+      }),
+      { workerChecks: { prepare, verify, verifyQaFullSuite } },
+    );
+    await reviewer.step();
+    await reviewer.settle();
+    expect(verifyQaFullSuite).not.toHaveBeenCalled();
+    expect(verify).toHaveBeenCalledTimes(2);
+
+    const { qaSha } = await seedQaTurnkeyFixture(qaF);
+    let passPrompt = '';
+    const qaRunner = await qaF.runner(
+      'bob',
+      fakeDriver('codex', async ({ prompt }) => {
+        passPrompt = prompt;
+        return qaOutcome('QA_PASS');
+      }),
+      { workerChecks: { prepare, verify, verifyQaFullSuite } },
+      ['qa'],
+      { maxSlots: 1, capabilities: ['typescript', 'qa'] },
+    );
+    await qaRunner.step();
+    await qaRunner.settle();
+    expect(verifyQaFullSuite).toHaveBeenCalledOnce();
+    expect(verifyQaFullSuite.mock.calls[0]![1]).toBe(qaSha);
+    expect(passPrompt).toContain(
+      `Independent runner full-suite QA verification passed on ${qaSha}`,
+    );
+    expect(passPrompt).toContain(QA_FULL_COMMANDS.join(' && '));
+    expect(passPrompt).not.toContain('changed/task-named test files');
+    expect(passPrompt).toContain('Required checks:');
+
+    const off = await seedQaTurnkeyFixture(offF);
+    let offPrompt = '';
+    const offRunner = await offF.runner(
+      'bob',
+      fakeDriver('codex', async ({ prompt }) => {
+        offPrompt = prompt;
+        return qaOutcome('QA_PASS');
+      }),
+      { workerChecks: { prepare, verify } },
+      ['qa'],
+      { maxSlots: 1, capabilities: ['typescript', 'qa'] },
+    );
+    await offRunner.step();
+    await offRunner.settle();
+    expect(verify).toHaveBeenCalledTimes(3);
+    expect(verify.mock.calls[2]![1]).toBe(off.qaSha);
+    expect(offPrompt).toContain(`Independent runner verification passed on ${off.qaSha}`);
+    expect(offPrompt).toContain('changed/task-named test files');
+  } finally {
+    await Promise.all([f.close(), qaF.close(), offF.close()]);
+  }
+}, 30_000);
+
+it('integrated QA full-suite precheck: real postboxChecks failure parses into SharedRunner, asks for path in criterion/finding, enforces QA_FAIL vs QA_PASS/zero-exit/blocked', async () => {
+  const { postboxChecks } = await import('../src/adapters/worker-checks');
+  const cases = [
+    { name: 'qa_pass', resp: qaOutcome('QA_PASS'), accepted: false },
+    {
+      name: 'zero_exit_fail',
+      resp: qaOutcome('QA_FAIL', { passed: false, exitCode: 0 }),
+      accepted: false,
+    },
+    {
+      name: 'blocked_test',
+      resp: qaOutcome('QA_BLOCKED_VERIFICATION', { unavailable: ['test'] }),
+      accepted: false,
+    },
+    {
+      name: 'valid_qa_fail',
+      resp: qaOutcome('QA_FAIL', { passed: false, exitCode: 1 }),
+      accepted: true,
+    },
+  ] as const;
+  for (const c of cases) {
+    const f = await fixture();
+    const prevPath = process.env.PATH;
+    try {
+      const { qaSha } = await seedQaTurnkeyFixture(f);
+      const binDir = join(f.h.root, 'fake-podman');
+      await mkdir(binDir, { recursive: true });
+      const podman = join(binDir, 'podman');
+      await writeFile(
+        podman,
+        `#!${process.execPath}
+process.stdin.resume();
+process.stdin.on("end", () => {
+  process.stderr.write("\\x1b[31mFAIL\\x1b[39m  ./tests//integration/./shared-026.store.test.ts > s\\n");
+  process.stdout.write(" Test Files  1 failed | 11 passed | 1 skipped (13)\\n      Tests  2 failed | 97 passed | 2 skipped (101)\\n");
+  process.exit(26);
+});
+`,
+      );
+      await chmod(podman, 0o755);
+      process.env.PATH = `${binDir}:${prevPath ?? ''}`;
+      const checks = postboxChecks(join(f.h.root, 'deps'), 'd'.repeat(64), { qaFullSuite: true });
+      let capturedPrompt = '';
+      const qaRunner = await f.runner(
+        'bob',
+        fakeDriver('codex', async ({ prompt }) => {
+          capturedPrompt = prompt;
+          return c.resp;
+        }),
+        { workerChecks: { ...checks, prepare: vi.fn(async () => {}) } },
+        ['qa'],
+        { maxSlots: 1, capabilities: ['typescript', 'qa'] },
+      );
+      await qaRunner.step();
+      await qaRunner.settle();
+      expect(capturedPrompt).toContain(`completed Vitest assertion failures on ${qaSha}`);
+      expect(capturedPrompt).toContain('tests/integration/shared-026.store.test.ts');
+      expect(capturedPrompt).toContain('failed criterion name or finding detail');
+      expect(capturedPrompt).not.toContain('changed/task-named test files');
+      const runRecord = f.h.store.getSharedRun(tenant, f.h.runId)!;
+      if (c.accepted) {
+        expect(runRecord.qaReports?.at(-1)?.verdict).toBe('QA_FAIL');
+      } else {
+        expect(runRecord.qaState).toBe('in_qa');
+        expect(qaRunner.events.some((e) => e.event === 'provider_result_rejected')).toBe(true);
+      }
+    } finally {
+      process.env.PATH = prevPath;
+      await f.close();
+    }
+  }
+}, 30_000);
+
+it('integrated QA full-suite precheck: output digest advances renew progressSequence while silence/fenced jobs do not, and errors/mismatches skip provider', async () => {
+  const f = await fixture();
+  const errF = await fixture();
+  try {
+    const { qaSha } = await seedQaTurnkeyFixture(f);
+    let emitDigest: ((digest: string) => void) | undefined;
+    let aborted = false;
+    const verifyQaFullSuite = vi.fn(
+      async (
+        _slot: unknown,
+        sha: string,
+        signal: AbortSignal,
+        opts?: { onOutputDigest?: (d: string) => void },
+      ) => {
+        emitDigest = opts?.onOutputDigest;
+        await new Promise<void>((resolve) => {
+          signal.addEventListener(
+            'abort',
+            () => {
+              aborted = true;
+              resolve();
+            },
+            { once: true },
+          );
+        });
+        return qaPassResult(sha);
+      },
+    );
+    const qaRunner = await f.runner(
+      'bob',
+      fakeDriver('codex', async () => qaOutcome('QA_PASS')),
+      {
+        workerChecks: {
+          prepare: vi.fn(async () => {}),
+          verify: vi.fn(async () => {}),
+          verifyQaFullSuite,
+        },
+      },
+      ['qa'],
+      { maxSlots: 1, capabilities: ['typescript', 'qa'] },
+    );
+    await qaRunner.step();
+    for (let i = 0; i < 40 && !emitDigest; i++) await new Promise((r) => setTimeout(r, 15));
+    expect(emitDigest).toBeDefined();
+
+    f.h.clock.advanceMs(19_500);
+    await qaRunner.step();
+    const qaLease = () =>
+      f.h.store
+        .getSharedRun(tenant, f.h.runId)!
+        .coordination!.assignments.find((a) => a.kind === 'qa')!;
+    expect(qaLease().progressSequence).toBe(0);
+    const beforeDeadline = Date.parse(qaLease().noProgressDeadlineAt);
+
+    emitDigest!(hash('chunk-1'));
+    f.h.clock.advanceMs(19_500);
+    await qaRunner.step();
+    expect(qaLease().progressSequence).toBe(1);
+    expect(Date.parse(qaLease().noProgressDeadlineAt)).toBeGreaterThan(beforeDeadline);
+
+    f.h.clock.advanceMs(900_001);
+    await qaRunner.step();
+    const fencedSeq = qaLease().progressSequence;
+    emitDigest!(hash('late-chunk'));
+    f.h.clock.advanceMs(19_500);
+    await qaRunner.step();
+    expect(qaLease().progressSequence).toBe(fencedSeq);
+    await qaRunner.settle();
+    expect(aborted).toBe(true);
+    expect(verifyQaFullSuite.mock.calls[0]![1]).toBe(qaSha);
+
+    // Mismatched SHA returned by precheck rejects before starting provider.
+    await seedQaTurnkeyFixture(errF);
+    const badShaCheck = vi.fn(async () => qaPassResult('f'.repeat(40)));
+    const provider = vi.fn();
+    const errRunner = await errF.runner(
+      'bob',
+      fakeDriver('codex', provider),
+      {
+        workerChecks: {
+          prepare: vi.fn(async () => {}),
+          verify: vi.fn(async () => {}),
+          verifyQaFullSuite: badShaCheck,
+        },
+      },
+      ['qa'],
+      { maxSlots: 1, capabilities: ['typescript', 'qa'] },
+    );
+    await errRunner.step();
+    await errRunner.settle();
+    expect(badShaCheck).toHaveBeenCalledOnce();
+    expect(provider).not.toHaveBeenCalled();
+    expect(errRunner.events.some((e) => e.event === 'provider_result_rejected')).toBe(true);
+  } finally {
+    await Promise.all([f.close(), errF.close()]);
+  }
+}, 30_000);
