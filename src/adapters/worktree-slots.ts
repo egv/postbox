@@ -15,6 +15,13 @@ import { link, lstat, mkdir, open, readdir, realpath, unlink } from 'node:fs/pro
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { RunGitState, TaskAttemptGitRecord } from '../domain/wave1-types';
+import type { VerificationCandidateIdentity, VerificationCandidateReceipt } from '../domain/shared';
+import {
+  preserveCommittedCandidate,
+  readCandidateReceipt,
+  verifyCandidateArtifact,
+  type CandidateAttemptLookup,
+} from './candidate-preservation';
 import {
   GitGuardError,
   gitIsAncestor,
@@ -59,6 +66,7 @@ interface ReviewClaim extends AttemptIdentity {
   // A different host may receive the immutable coordinates from the coordinator.
   baseSha?: string;
   reviewedSha?: string;
+  sourceAttempt?: number;
 }
 
 export type WorktreeSlot = Readonly<
@@ -70,8 +78,25 @@ export type WorktreeSlot = Readonly<
     branch: string | null;
     baseSha: string;
     reviewedSha: string | null;
+    sourceAttempt?: number;
   }
 >;
+
+function expectedGitAttempt(input: { attempt: number; sourceAttempt?: number }): number {
+  if (input.sourceAttempt === undefined) return input.attempt;
+  if (
+    !Number.isSafeInteger(input.attempt) ||
+    input.attempt < 1 ||
+    !Number.isSafeInteger(input.sourceAttempt) ||
+    input.sourceAttempt < 0 ||
+    input.sourceAttempt !== input.attempt - 1
+  ) {
+    throw new Error(
+      'Review sourceAttempt must be the immediately preceding non-negative integer attempt',
+    );
+  }
+  return input.sourceAttempt;
+}
 
 export interface WorktreeStateStore {
   getRun(identity: RunIdentity): RunGitState | undefined;
@@ -623,6 +648,12 @@ async function publishReviewedCommit(
   }
 }
 
+export class UnsettledWorktreeSlotError extends GitGuardError {
+  constructor() {
+    super('STALE_WORKTREE_SLOT', 'Worktree lease provider has not settled');
+  }
+}
+
 export class WorktreeSlotPool {
   private readonly home: string;
   private readonly maxSlots: number;
@@ -925,11 +956,125 @@ export class WorktreeSlotPool {
     });
   }
 
-  claimReview(input: ReviewClaim): Promise<WorktreeSlot> {
+  /**
+   * Allocate a work slot pinned to an independently verified preserved C3 candidate's exact baseSha
+   * without reselecting a mutable integration tip, rebasing, or weakening ancestry invariants.
+   */
+  claimPreservedWork(
+    input: WorkerClaim & {
+      expectedBaseSha: string;
+      expectedCommitSha: string;
+      expectedTreeSha: string;
+      expectedRef: string;
+    },
+  ): Promise<WorktreeSlot> {
     return this.serial(async () => {
+      const { expectedBaseSha, expectedCommitSha, expectedTreeSha, expectedRef } = input;
+      if (
+        !validSha(expectedBaseSha) ||
+        !validSha(expectedCommitSha) ||
+        !validSha(expectedTreeSha) ||
+        expectedBaseSha === expectedCommitSha ||
+        typeof expectedRef !== 'string' ||
+        !expectedRef.startsWith('refs/postbox/')
+      ) {
+        throw new Error('Invalid preserved candidate pins for C3 resume');
+      }
       const branch = taskBranch(input);
       const { repo } = this.requireRun(input);
       const existing = this.store.getAttempt(input);
+      if (existing?.reviewedSha) {
+        throw new Error('Task attempt already has a reviewed SHA');
+      }
+      if (existing && existing.baseSha !== expectedBaseSha) {
+        throw new Error('Task attempt baseSha conflicts with preserved candidate');
+      }
+      if ((existing?.integratedSha ?? null) !== null) {
+        throw new Error('Task attempt is already integrated');
+      }
+      if ((await optionalGitRef(repo.repositoryPath, expectedRef)) !== expectedCommitSha) {
+        throw new Error('Preserved candidate ref commit mismatch');
+      }
+      const resolvedTree = (
+        await runGit(repo.repositoryPath, [
+          'rev-parse',
+          '--verify',
+          '--end-of-options',
+          `${expectedCommitSha}^{tree}`,
+        ])
+      ).stdout.trim();
+      if (resolvedTree !== expectedTreeSha) {
+        throw new Error('Preserved candidate tree mismatch');
+      }
+      const baseAnc = await runGit(
+        repo.repositoryPath,
+        ['merge-base', '--is-ancestor', expectedBaseSha, expectedCommitSha],
+        { allow: [1] },
+      );
+      if (baseAnc.code !== 0) {
+        throw new Error('Preserved candidate does not descend from authorized baseSha');
+      }
+      const previous =
+        input.attempt > 0
+          ? (input.previousReviewedSha ??
+            this.store.getAttempt({ ...input, attempt: input.attempt - 1 })?.reviewedSha ??
+            null)
+          : null;
+      if (previous !== null) {
+        if (!validSha(previous)) throw new Error('Invalid previously reviewed SHA');
+        const prevAnc = await runGit(
+          repo.repositoryPath,
+          ['merge-base', '--is-ancestor', previous, expectedCommitSha],
+          { allow: [1] },
+        );
+        if (prevAnc.code !== 0 && expectedBaseSha !== previous) {
+          throw new Error(
+            'Preserved candidate does not preserve previously reviewed rework ancestry',
+          );
+        }
+      }
+      const slot = await this.allocate(
+        {
+          tenantId: input.tenantId,
+          runId: input.runId,
+          taskId: input.taskId,
+          attempt: input.attempt,
+          branch,
+          baseSha: expectedBaseSha,
+          reviewedSha: null,
+          role: 'worker',
+          repositoryPath: repo.repositoryPath,
+        },
+        repo,
+        previous,
+      );
+      this.store.saveAttempt({
+        crewRunId: input.runId,
+        tenantId: input.tenantId,
+        taskId: input.taskId,
+        attempt: input.attempt,
+        baseSha: expectedBaseSha,
+        reviewedSha: null,
+        integratedSha: null,
+        rescueRef: existing?.rescueRef ?? null,
+        updatedAt: now(),
+      });
+      return slot;
+    });
+  }
+
+  claimReview(input: ReviewClaim): Promise<WorktreeSlot> {
+    return this.serial(async () => {
+      const gitAttempt = expectedGitAttempt(input);
+      const gitIdentity = {
+        tenantId: input.tenantId,
+        runId: input.runId,
+        taskId: input.taskId,
+        attempt: gitAttempt,
+      };
+      const branch = taskBranch(gitIdentity);
+      const { repo } = this.requireRun(input);
+      const existing = this.store.getAttempt(gitIdentity);
       const baseSha = existing?.baseSha ?? input.baseSha;
       const reviewedSha = existing?.reviewedSha ?? input.reviewedSha;
       if (
@@ -958,7 +1103,7 @@ export class WorktreeSlotPool {
           crewRunId: input.runId,
           tenantId: input.tenantId,
           taskId: input.taskId,
-          attempt: input.attempt,
+          attempt: gitAttempt,
           baseSha,
           reviewedSha,
           integratedSha: null,
@@ -967,7 +1112,11 @@ export class WorktreeSlotPool {
         });
       return this.allocate(
         {
-          ...input,
+          tenantId: input.tenantId,
+          runId: input.runId,
+          taskId: input.taskId,
+          attempt: input.attempt,
+          ...(input.sourceAttempt !== undefined ? { sourceAttempt: input.sourceAttempt } : {}),
           branch: null,
           baseSha,
           reviewedSha,
@@ -1034,7 +1183,7 @@ export class WorktreeSlotPool {
   private async held(slot: WorktreeSlot, role?: WorktreeSlot['role']) {
     const { occupied, lease } = this.slotLease(slot, role);
     if (providerProcessActive(lease) || bbDispatchActive(lease))
-      throw new GitGuardError('STALE_WORKTREE_SLOT', 'Worktree lease provider has not settled');
+      throw new UnsettledWorktreeSlotError();
     try {
       if (
         (await worktreeGitDir(occupied.slot.path, occupied.slot.repositoryPath)) !== occupied.gitDir
@@ -1062,6 +1211,122 @@ export class WorktreeSlotPool {
     ]);
     await unlink(leasePath);
     this.slots.delete(slot.leaseId);
+  }
+
+  /** Only an operator-pinned local source for this task on the unchanged base. */
+  restoreRescue(input: WorktreeSlot, pin: string): Promise<boolean> {
+    return this.serial(async () => {
+      const { slot, previousReviewedSha } = await this.held(input, 'worker');
+      if (!slot.attempt || previousReviewedSha || !validSha(pin)) return false;
+      const ref = `refs/postbox/rescue/${slot.runId}/${taskRefSegment(slot.taskId)}/${slot.attempt - 1}`;
+      if ((await optionalGitRef(slot.repositoryPath, ref)) !== pin) {
+        // A capped review advances once to needs_human and the explicit operator
+        // retry advances again. Restore only edits; no checks or verdict carry over.
+        if (slot.attempt < 2) return false;
+        const prior = taskBranch({ ...slot, attempt: slot.attempt - 2 });
+        if ((await optionalGitRef(slot.repositoryPath, `refs/heads/${prior}`)) !== pin)
+          return false;
+      }
+      if ((await resolveGitCommit(slot.path, `${pin}^`)) !== slot.baseSha)
+        throw new Error('Rescue base mismatch');
+      await runGit(slot.path, ['restore', '--source', pin, '--worktree', '--', '.']);
+      return true;
+    });
+  }
+
+  /**
+   * Preserve the exact committed candidate on a held clean worker slot BEFORE checks run.
+   * Uses an immutable non-integrated local Git ref (zero old-OID update-ref) and an
+   * owner-private durable local receipt (durability: 'local_only').
+   */
+  preserveCandidate(
+    input: WorktreeSlot,
+    metadata: {
+      expectedCommitSha: string;
+      repositoryId: string;
+      originalProducerMemberId: string;
+      originalProducerUserId: string;
+      sourceDigest?: string;
+      preservedAt?: string;
+    },
+  ): Promise<VerificationCandidateReceipt> {
+    return this.serial(async () => {
+      if (!validSha(metadata.expectedCommitSha)) {
+        throw new Error('Invalid expected commit SHA for candidate preservation');
+      }
+      const { slot } = await this.held(input, 'worker');
+      const branch = await runGit(slot.path, ['symbolic-ref', '--quiet', 'HEAD'], { allow: [1] });
+      if (branch.stdout.trim() !== `refs/heads/${slot.branch}`)
+        throw new GitGuardError(
+          'NO_COMMITS_PRODUCED',
+          'Worker must commit on the assigned task branch',
+        );
+      const commitSha = await verifyWorkerTree(slot.path, { baseSha: slot.baseSha });
+      if (commitSha !== metadata.expectedCommitSha) {
+        throw new Error('Candidate HEAD does not match expected commit SHA');
+      }
+      return preserveCommittedCandidate(this.home, slot.repositoryPath, {
+        scopeId: slot.tenantId,
+        runId: slot.runId,
+        taskId: slot.taskId,
+        workAttempt: slot.attempt,
+        originalProducerMemberId: metadata.originalProducerMemberId,
+        originalProducerUserId: metadata.originalProducerUserId,
+        baseSha: slot.baseSha,
+        commitSha,
+        repositoryId: metadata.repositoryId,
+        expectedSourceDigest: metadata.sourceDigest,
+        preservedAt: metadata.preservedAt,
+      });
+    });
+  }
+
+  readPreservedCandidate(
+    lookup: CandidateAttemptLookup,
+  ): Promise<VerificationCandidateReceipt | null> {
+    return readCandidateReceipt(this.home, lookup);
+  }
+
+  verifyPreservedCandidate(input: {
+    expected: VerificationCandidateIdentity;
+    repoScope?: string;
+    repositoryPath?: string;
+    repositoryId?: string;
+  }): Promise<VerificationCandidateReceipt> {
+    const repositoryPath =
+      input.repositoryPath ??
+      this.runs.get(runKey({ tenantId: input.expected.scopeId, runId: input.expected.runId }))
+        ?.repositoryPath ??
+      (input.repoScope ? join(this.home, 'repos', ...scopeParts(input.repoScope)) : undefined);
+    if (!repositoryPath) {
+      throw new Error('Repository path or scope required to verify preserved candidate');
+    }
+    return verifyCandidateArtifact(
+      this.home,
+      repositoryPath,
+      input.expected,
+      input.repositoryId ? { repositoryId: input.repositoryId } : undefined,
+    );
+  }
+
+  /** The provider has settled. Never commit a switched branch or silently include a provider commit. */
+  commitEdits(input: WorktreeSlot): Promise<string> {
+    return this.serial(async () => {
+      const { slot } = await this.held(input, 'worker');
+      const branch = (await runGit(slot.path, ['symbolic-ref', 'HEAD'])).stdout.trim();
+      if (
+        branch !== `refs/heads/${slot.branch}` ||
+        (await resolveGitCommit(slot.path, 'HEAD')) !== slot.baseSha
+      )
+        throw new Error('Worker changed the assigned branch or base');
+      await runGit(slot.path, ['add', '--all', '--', '.']);
+      await runGit(slot.path, [
+        'commit',
+        '-m',
+        `Postbox task ${slot.taskId} attempt ${slot.attempt}`,
+      ]);
+      return resolveGitCommit(slot.path, 'HEAD');
+    });
   }
 
   completeWork(
@@ -1109,7 +1374,13 @@ export class WorktreeSlotPool {
     return this.serial(async () => {
       const occupied = await this.held(input, 'reviewer');
       const { slot } = occupied;
-      const existing = this.store.getAttempt(slot);
+      const gitAttempt = expectedGitAttempt(slot);
+      const existing = this.store.getAttempt({
+        tenantId: slot.tenantId,
+        runId: slot.runId,
+        taskId: slot.taskId,
+        attempt: gitAttempt,
+      });
       if (!existing || !slot.reviewedSha || existing.reviewedSha !== slot.reviewedSha)
         throw new Error('Review slot is stale for this attempt');
       try {

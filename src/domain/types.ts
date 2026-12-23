@@ -1,11 +1,16 @@
 import type { ConsultationConfig } from '../../specs/031-advisor-council/schemas';
 import type { RoleModelCandidate } from './model-failover';
 import type {
+  ApprovedVerificationCheckPin,
   CapabilityStarvationDiagnostic,
+  EffectivePolicyContext,
+  EffectiveVerificationPolicy,
   PlacementConfig,
   PlacementMatch,
   PlacementRole,
   PlacementRule,
+  StageCheckEvaluationInput,
+  VerificationStage,
 } from './placement-rules';
 import type { ReviewFinding } from './wave1-types';
 /**
@@ -15,11 +20,16 @@ import type { ReviewFinding } from './wave1-types';
  */
 
 export {
+  type ApprovedVerificationCheckPin,
   type CapabilityStarvationDiagnostic,
+  type EffectivePolicyContext,
+  type EffectiveVerificationPolicy,
   type PlacementConfig,
   type PlacementMatch,
   type PlacementRole,
   type PlacementRule,
+  type StageCheckEvaluationInput,
+  type VerificationStage,
 };
 
 export const DEFAULT_TENANT = 'default';
@@ -322,7 +332,9 @@ export interface CrewChangeRecord {
     | 'review_recovery_dispatch'
     | 'stepback'
     | 'quality_report'
-    | 'embedded_capacity';
+    | 'child_result'
+    | 'embedded_capacity'
+    | 'verification_recheck';
   key: string;
   payload: Record<string, unknown>;
   result: Record<string, unknown>;

@@ -119,6 +119,31 @@ export function registerPoolJoinRoutes(app: FastifyInstance, service: PoolInvite
       return service.uploadArtifacts(readBearer(request), request.body);
     },
   );
+  const verificationBundleUpload = poolInviteContract.verificationBundleUpload;
+  app.post(
+    verificationBundleUpload.path,
+    {
+      ...privateResponse,
+      bodyLimit: verificationBundleUpload.bodyLimit,
+      schema: { response: { 200: verificationBundleUpload.outputSchema } },
+    },
+    async (request) => {
+      readCorrelation(request);
+      return service.uploadVerificationBundle(readBearer(request), request.body);
+    },
+  );
+  const verificationBundleRead = poolInviteContract.verificationBundleRead;
+  app.post(
+    verificationBundleRead.path,
+    {
+      ...privateResponse,
+      schema: { response: { 200: verificationBundleRead.outputSchema } },
+    },
+    async (request) => {
+      readCorrelation(request);
+      return service.readVerificationBundle(readBearer(request), request.body);
+    },
+  );
   const artifact = poolInviteContract.artifactRead;
   app.get(artifact.path, privateResponse, async (request, reply) =>
     reply
@@ -148,6 +173,8 @@ export function createPoolJoinTools(service: PoolInvitesService): ToolDef[] {
     runCharter,
     publication,
     artifactUpload,
+    verificationBundleUpload,
+    verificationBundleRead,
   } = poolInviteContract;
   return [
     {
@@ -197,6 +224,18 @@ export function createPoolJoinTools(service: PoolInvitesService): ToolDef[] {
       description: artifactUpload.description,
       inputSchema: artifactUpload.inputSchema,
       handler: (_services, ctx, args) => service.uploadArtifacts(ctx.sharedBearer, args),
+    },
+    {
+      name: verificationBundleUpload.tool,
+      description: verificationBundleUpload.description,
+      inputSchema: verificationBundleUpload.inputSchema,
+      handler: (_services, ctx, args) => service.uploadVerificationBundle(ctx.sharedBearer, args),
+    },
+    {
+      name: verificationBundleRead.tool,
+      description: verificationBundleRead.description,
+      inputSchema: verificationBundleRead.inputSchema,
+      handler: (_services, ctx, args) => service.readVerificationBundle(ctx.sharedBearer, args),
     },
   ];
 }

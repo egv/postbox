@@ -77,6 +77,15 @@ it('makes the GitHub dashboard link visible to a watcher without exposing anothe
       headers: { authorization },
     });
     expect(board.json().github).toMatchObject({ repo: 'owner/repo', issueNumber: 1 });
+    shared.store.putSharedRun({
+      ...shared.store.getSharedRun(tenant, runId)!,
+      planningState: 'suspect',
+    });
+    const held = await app.inject({ url: '/v1/crew/now', headers: { authorization } });
+    expect(held.json().buckets.needsAttention).toMatchObject([
+      { runId, waitReason: 'waiting_on_operator_triage' },
+    ]);
+    expect(held.json().buckets.active).toHaveLength(0);
     expect(
       (await app.inject({ url: '/v1/crew/runs/private-run/board', headers: { authorization } }))
         .statusCode,

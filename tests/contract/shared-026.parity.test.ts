@@ -36,6 +36,10 @@ const currentToolNames = [
   'postbox_shared_qa_submit',
   'postbox_shared_question_ask',
   'postbox_shared_question_sync',
+  'postbox_shared_verification_inbox',
+  'postbox_shared_verification_claim',
+  'postbox_shared_verification_renew',
+  'postbox_shared_verification_report',
   'postbox_shared_blackboard',
 ].sort();
 
@@ -45,7 +49,7 @@ it('keeps current catalog, schemas and MCP tools in parity without transport lis
   expect(sharedOperations.map((operation) => `postbox_shared_${operation}`).sort()).toEqual(
     currentToolNames,
   );
-  expect(new Set(sharedCatalog.map((tool) => tool.http.path)).size).toBe(22);
+  expect(new Set(sharedCatalog.map((tool) => tool.http.path)).size).toBe(26);
   expect(sharedCatalog.find((tool) => tool.name === 'postbox_shared_blackboard')).toMatchObject({
     http: { method: 'POST', path: '/v1/shared/blackboard' },
     deliveryPhase: '059',
@@ -63,7 +67,7 @@ it('keeps current catalog, schemas and MCP tools in parity without transport lis
 });
 
 describe.each(['memory', 'sqlite'] as const)('%s current P1+P2 transport contract', (kind) => {
-  it('publishes 22 resolved pairs while retaining the 15 P1 tools and rejects wire schema errors before effects', async () => {
+  it('publishes 26 resolved pairs while retaining the 15 P1 tools and rejects wire schema errors before effects', async () => {
     const h = await e2eHarness(kind);
     try {
       const client = h.operator;
@@ -82,7 +86,13 @@ describe.each(['memory', 'sqlite'] as const)('%s current P1+P2 transport contrac
       const pipelineClient = await h.bridge(configPath);
       const listed = await client.listTools();
       expect(p1).toHaveLength(15);
-      expect(listed.tools.map((tool) => tool.name).sort()).toEqual(currentToolNames);
+      expect(listed.tools.map((tool) => tool.name).sort()).toEqual(
+        [
+          ...currentToolNames,
+          'postbox_pool_verification_bundle_read',
+          'postbox_pool_verification_bundle_upload',
+        ].sort(),
+      );
       expect(catalog.tools).toHaveLength(18);
       for (const tool of sharedCatalog) {
         const operation = tool.name.replace('postbox_shared_', '');

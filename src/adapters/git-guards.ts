@@ -41,7 +41,7 @@ export interface GitAuthentication {
   token(): Promise<string>;
 }
 
-export async function runGit(cwd: string, args: string[], options: GitOptions = {}) {
+export async function runGitBuffer(cwd: string, args: string[], options: GitOptions = {}) {
   const windows = process.platform === 'win32';
   const path = (process.env.PATH ?? (windows ? '' : '/usr/bin:/bin'))
     .split(delimiter)
@@ -64,7 +64,7 @@ export async function runGit(cwd: string, args: string[], options: GitOptions = 
       GIT_CONFIG_VALUE_1: 'false',
     };
   }
-  return new Promise<{ stdout: string; code: number }>((resolve, reject) => {
+  return new Promise<{ stdout: Buffer; code: number }>((resolve, reject) => {
     const child = execFile(
       'git',
       [
@@ -87,6 +87,7 @@ export async function runGit(cwd: string, args: string[], options: GitOptions = 
       {
         cwd,
         shell: false,
+        encoding: 'buffer',
         timeout: options.timeoutMs ?? 15_000,
         killSignal: 'SIGKILL',
         maxBuffer: 8 * 1024 * 1024,
@@ -121,6 +122,11 @@ export async function runGit(cwd: string, args: string[], options: GitOptions = 
     });
     child.stdin?.end(options.input);
   });
+}
+
+export async function runGit(cwd: string, args: string[], options: GitOptions = {}) {
+  const { stdout, code } = await runGitBuffer(cwd, args, options);
+  return { stdout: stdout.toString('utf8'), code };
 }
 
 export function validSha(sha: string): boolean {

@@ -220,4 +220,96 @@ describe.each(['memory', 'sqlite'] as const)('%s review and bounded progress lea
       1,
     );
   });
+  it('keeps an idle planned standby planner alive past noProgressMs when renewing as waiting', async () => {
+    h = await coordinationHarness(kind, true);
+    Object.assign(h.shared, { leasePolicy: { noProgressMs: 60_000, continuousMs: 600_000 } });
+    const planner = (await h.claim('a', (await h.inbox('a', 'planner'))[0]!, 'planner'))
+      .body as unknown as Assignment;
+    const run = h.store.getSharedRun(tenant, h.runId)!;
+    run.projection = {
+      parentIssueNumber: 30,
+      tasks: {},
+      intents: [
+        {
+          key: 'dashboard',
+          kind: 'dashboard',
+          marker: '<!-- postbox -->',
+          state: 'confirmed',
+          generation: 0,
+          retries: 0,
+          desiredRevision: 0,
+          payloadHash: hash('dashboard'),
+        },
+      ],
+    };
+    h.store.putSharedRun(run);
+    const planned = await h.request(
+      'plan',
+      {
+        ...envelope('plan-commit'),
+        runId: h.runId,
+        expectedRevision: 0,
+        sessionId: planner.sessionId,
+        generation: planner.generation,
+        assignmentId: planner.assignmentId,
+        token: planner.token,
+        processInstanceId: planner.processInstanceId,
+        planningAttempt: planner.planningAttempt,
+        designReviewReceiptId: planner.designAuthorization!.receiptId,
+        designManifestDigest: planner.designAuthorization!.manifestDigest,
+        expectedDesignRegistryRevision: planner.designAuthorization!.registryRevision,
+        tasks: [
+          {
+            key: 'a',
+            title: 'Task A',
+            description: 'Do A',
+            role: 'worker',
+            dependsOn: [],
+            capabilities: ['typescript'],
+            reviewCapabilities: ['typescript'],
+            substantial: true,
+            integration: false,
+          },
+        ],
+      },
+      tokens.contributor,
+    );
+    expect(planned.status).toBe(200);
+    for (let i = 0; i < 6; i++) {
+      h.clock.advanceMs(15_000);
+      expect(
+        (
+          await h.request(
+            'heartbeat',
+            {
+              ...envelope('planner-hb-' + i),
+              scopeId: 'scope',
+              sessionId: h.a.sessionId,
+              generation: 0,
+              activity: 'supervising',
+            },
+            tokens.contributor,
+          )
+        ).status,
+      ).toBe(200);
+      const renewed = await h.request(
+        'lease_renew',
+        {
+          ...renewal(planner, 'planner-wait-' + i, i, i + 1),
+          processState: 'waiting',
+        },
+        tokens.contributor,
+      );
+      expect(renewed.status).toBe(200);
+    }
+    const status = await h.request('status', {
+      contractVersion: '1.0',
+      correlationId: 'planner-alive',
+      runId: h.runId,
+    });
+    expect(status.body.planningState).toBe('planned');
+    expect(status.body.leases).toMatchObject([
+      { assignmentId: planner.assignmentId, state: 'active' },
+    ]);
+  });
 });

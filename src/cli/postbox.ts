@@ -9,7 +9,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import type { Static, TSchema } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
-import { runGit } from '../adapters/git-guards';
+import { runGit, validSha } from '../adapters/git-guards';
+import { postboxChecks } from '../adapters/worker-checks';
 import { BbDriver } from '../adapters/providers/bb';
 import { ClaudeCodeDriver } from '../adapters/providers/claude-code';
 import {
@@ -57,6 +58,10 @@ import {
   readSkills,
   writePrivate,
 } from './postbox-files';
+import {
+  loadVerificationInstallation,
+  type LoadedVerificationInstallation,
+} from '../config/verification-installation';
 import { poolHttpUrl, readPoolJson } from './pool-network';
 import { ClaudexorManager, type ClaudexorRuntimeOptions } from '../services/claudexor-manager';
 import { runFactoryMcp } from './factory-mcp';
@@ -74,7 +79,7 @@ const USAGE = `Usage
   postbox invite create --repo org/repo [--roles dev,reviewer,qa] [--capabilities tag1,tag2] [--max-slots N] [--coordinator URL]
   postbox join URL --invite CODE [--yes] [--slots N] [--capabilities tag1,tag2]
   postbox key add --provider glm|kimi [--label ...] [--daily-budget-usd N] [--rpm-cap N] [--coordinator URL]
-  postbox up
+  postbox up [--verification-config PATH]
   postbox status [--json]
   postbox pause
   postbox resume
@@ -586,12 +591,52 @@ async function joinPool(context: Context, args: string[], signal: AbortSignal) {
 }
 
 /** A built runner, plus the claudexord it may own: the caller stops that daemon on exit. */
+interface MakeRunnerOptions {
+  turns?: HeldTurns;
+  purpose: 'up' | 'preflight';
+  verificationConfigFile?: string;
+}
+
+function parseUpArgs(args: string[]): { verificationConfigFile?: string } {
+  const { positionals, tokens, values } = parseArgs({
+    args,
+    strict: true,
+    allowPositionals: true,
+    tokens: true,
+    options: { 'verification-config': { type: 'string' } },
+  });
+  if (positionals.length > 0) throw new Error(USAGE);
+  const flagTokens = tokens.filter(
+    (token) => token.kind === 'option' && token.name === 'verification-config',
+  );
+  if (flagTokens.length > 1) throw new Error('--verification-config may only be specified once');
+  const raw = values['verification-config'];
+  if (raw !== undefined && raw.trim().length === 0)
+    throw new Error('--verification-config requires a file path');
+  return raw === undefined ? {} : { verificationConfigFile: raw };
+}
+
+function resolveVerificationConfigFile(
+  env: NodeJS.ProcessEnv,
+  flagPath: string | undefined,
+): string | undefined {
+  const envPath = env.POSTBOX_VERIFICATION_CONFIG_FILE;
+  if (envPath !== undefined && envPath.trim().length === 0)
+    throw new Error('POSTBOX_VERIFICATION_CONFIG_FILE must not be empty');
+  if (envPath !== undefined && flagPath !== undefined && envPath !== flagPath)
+    throw new Error(
+      'Conflicting verification config sources: --verification-config differs from POSTBOX_VERIFICATION_CONFIG_FILE',
+    );
+  return flagPath ?? envPath;
+}
+
 interface BuiltRunner {
   runner: SharedRunner;
   gitAuthentication: TurnkeyRunnerOptions['gitAuthentication'];
   /** Every provider this host could run, as detected for this runner. */
   providers: Array<{ id: ProviderDriverId; executable: string }>;
   claudexor?: ClaudexorRuntime;
+  verification?: LoadedVerificationInstallation;
 }
 
 /**
@@ -602,11 +647,11 @@ async function makeRunner(
   context: Context,
   settings: PoolJoinConfig,
   signal: AbortSignal,
-  turns?: HeldTurns,
+  options: MakeRunnerOptions,
 ): Promise<BuiltRunner> {
   const claudexor = claudexorConfig(context);
   try {
-    return await assembleRunner(context, settings, signal, claudexor, turns);
+    return await assembleRunner(context, settings, signal, claudexor, options);
   } catch (error) {
     await claudexor?.manager?.stopAll();
     throw error;
@@ -618,7 +663,7 @@ async function assembleRunner(
   settings: PoolJoinConfig,
   signal: AbortSignal,
   claudexor: ClaudexorRuntime | undefined,
-  turns?: HeldTurns,
+  options: MakeRunnerOptions,
 ): Promise<BuiltRunner> {
   const coordinator = origin(settings.coordinatorUrl);
   const credentialFile = scopeCredential(context, settings.scopeId);
@@ -664,8 +709,52 @@ async function assembleRunner(
     artifactOrigins: settings.artifactOrigins ?? [coordinator.origin],
   };
   await bearer(credentialFile);
+  const verificationConfigFile =
+    options.purpose === 'up'
+      ? resolveVerificationConfigFile(context.env, options.verificationConfigFile)
+      : undefined;
+  const verification = verificationConfigFile
+    ? loadVerificationInstallation(verificationConfigFile, {
+        scopeId: settings.scopeId,
+        hostId: settings.hostId,
+        credentialFile,
+        hasProviderProfiles: true,
+        checkoutRoots: [
+          context.home,
+          ...runnerConfig.workspaces.map((workspace) => workspace.root),
+        ],
+      })
+    : undefined;
+  if (verification && verification.mode !== 'producer_defer') {
+    verification.dispose();
+    throw new Error('verification installation: postbox up only supports producer_defer mode');
+  }
+  const image = context.env.POSTBOX_CHECK_IMAGE;
+  const depsRoot = context.env.POSTBOX_CHECK_DEPS_ROOT;
+  const qaFullSuiteRaw = context.env.POSTBOX_QA_FULL_SUITE;
+  const rescueSha = context.env.POSTBOX_RESCUE_SHA;
+  if ((image || depsRoot) && (!image || !depsRoot || settings.repoScope !== 'egv/postbox'))
+    throw new Error('Configure both Postbox check settings for egv/postbox only');
+  if (qaFullSuiteRaw !== undefined && qaFullSuiteRaw !== '' && qaFullSuiteRaw !== '1')
+    throw new Error('Invalid POSTBOX_QA_FULL_SUITE value; expected "1" or unset');
+  const qaFullSuite = qaFullSuiteRaw === '1';
+  if (qaFullSuite && (!image || !depsRoot || settings.repoScope !== 'egv/postbox'))
+    throw new Error(
+      'POSTBOX_QA_FULL_SUITE=1 requires POSTBOX_CHECK_IMAGE, POSTBOX_CHECK_DEPS_ROOT, and egv/postbox',
+    );
+  if (rescueSha && !validSha(rescueSha)) throw new Error('Invalid Postbox rescue SHA');
   const turnkey: TurnkeyRunnerOptions = {
     driver,
+    ...(image && depsRoot
+      ? {
+          workerChecks: postboxChecks(
+            depsRoot,
+            image,
+            qaFullSuite ? { qaFullSuite: true } : undefined,
+          ),
+        }
+      : {}),
+    rescueSha,
     postboxHome: context.home,
     repoScope: settings.repoScope,
     remoteUrl,
@@ -690,18 +779,24 @@ async function assembleRunner(
       );
     },
   };
-  return {
-    runner: new SharedRunner(runnerConfig, {
+  const { turns } = options;
+  let runner: SharedRunner;
+  try {
+    runner = new SharedRunner(runnerConfig, {
       turnkey,
-      onEvent(event) {
-        turns?.note(event);
-        if (event.event === 'charter_rejected')
-          context.io.stderr.write('Run charter could not be verified. Assignment did not start.\n');
-      },
-    }),
+      ...(verification ? { verificationReadiness: verification.verificationReadiness } : {}),
+      onEvent: createRunnerEventHandler(context.io.stderr, turns),
+    });
+  } catch (error) {
+    verification?.dispose();
+    throw error;
+  }
+  return {
+    runner,
     gitAuthentication: turnkey.gitAuthentication,
     providers,
     claudexor,
+    verification,
   };
 }
 
@@ -773,7 +868,80 @@ const DRAIN_GRACE_MS = 240_000;
  * Guard rejections the runner retries by itself (`guardRetry`), so the turn is
  * still live; every other rejected result can neither run nor publish again.
  */
+const CHILD_OBSERVATION_CODES = new Set([
+  'SLOT_RELEASE_UNSETTLED',
+  'SLOT_RELEASE_STALE',
+  'SLOT_RELEASE_CANCELLED',
+  'SLOT_RELEASE_FAILED',
+  'INVALID_OBSERVATION_RESPONSE',
+  'CONFLICT',
+  'BAD_REQUEST',
+  'NOT_FOUND',
+]);
+const CHILD_OBSERVATION_PHASES = new Set(['slot_release', 'observation_response', 'report_or_ack']);
+const CHILD_OBSERVATION_GUARDS = new Set([
+  'provider_unsettled',
+  'stale_lease',
+  'cancelled',
+  'lease_expired',
+  'fenced',
+  'release_error',
+  'invalid_response',
+]);
+
+export function createRunnerEventHandler(
+  stderr: { write(chunk: string): unknown },
+  turns?: HeldTurns,
+) {
+  return (event: Readonly<Record<string, unknown>>) => {
+    turns?.note(event);
+    if (event.event === 'charter_rejected')
+      stderr.write('Run charter could not be verified. Assignment did not start.\n');
+    else if (event.event === 'provider_result_rejected') {
+      const detail = [event.code, event.reason]
+        .filter((part): part is string => typeof part === 'string' && part.length > 0)
+        .join(': ');
+      stderr.write(
+        `Provider result rejected${typeof event.assignmentId === 'string' ? ` (${event.assignmentId})` : ''}${detail ? `: ${detail}` : ''}.\n`,
+      );
+    } else if (event.event === 'provider_child_results_rejected') {
+      const code =
+        typeof event.code === 'string' && CHILD_OBSERVATION_CODES.has(event.code)
+          ? event.code
+          : undefined;
+      const phase =
+        typeof event.phase === 'string' && CHILD_OBSERVATION_PHASES.has(event.phase)
+          ? event.phase
+          : undefined;
+      const guard =
+        typeof event.guard === 'string' && CHILD_OBSERVATION_GUARDS.has(event.guard)
+          ? event.guard
+          : undefined;
+      const detail = [
+        code,
+        phase ? `phase=${phase}` : undefined,
+        guard ? `guard=${guard}` : undefined,
+      ]
+        .filter((part): part is string => part !== undefined)
+        .join(' ');
+      const id =
+        typeof event.assignmentId === 'string' &&
+        /^[A-Za-z0-9_.:-]{1,128}$/.test(event.assignmentId)
+          ? event.assignmentId
+          : undefined;
+      stderr.write(
+        `Child observation rejected${id ? ` (${id})` : ''}${detail ? `: ${detail}` : ''}.\n`,
+      );
+    } else if (event.event === 'report_unknown_or_rejected') {
+      stderr.write(
+        `Coordinator rejected report${typeof event.assignmentId === 'string' ? ` (${event.assignmentId})` : ''}${typeof event.code === 'string' ? `: ${event.code}` : ''}.\n`,
+      );
+    }
+  };
+}
+
 const RETRIABLE_REJECTIONS = new Set([
+  'INVALID_INITIAL_PLAN',
   'DIRTY_WORKTREE',
   'NO_COMMITS_PRODUCED',
   'NO_REWORK_COMMIT',
@@ -787,7 +955,7 @@ const RETRIABLE_REJECTIONS = new Set([
  * hold a SIGTERM drain open for the whole grace. Read from the runner's own
  * events, by assignment, so the drain waits only for work that can still finish.
  */
-function heldTurns() {
+export function heldTurns() {
   /** Claimed assignments believed neither done nor fenced, and whether they are inert. */
   const assignments = new Map<string, { planning: boolean; inert: boolean }>();
   return {
@@ -811,6 +979,13 @@ function heldTurns() {
           return;
         case 'provider_result_rejected':
           turn.inert = !(typeof event.code === 'string' && RETRIABLE_REJECTIONS.has(event.code));
+          return;
+        case 'provider_child_results_rejected':
+          if (typeof event.code === 'string' && event.code.startsWith('SLOT_RELEASE_')) {
+            assignments.delete(id);
+            return;
+          }
+          turn.inert = false;
           return;
         // A reported planner waits for a change request; every other kind is done.
         case 'reported':
@@ -866,11 +1041,16 @@ export function drainDeadline(now: () => number = Date.now, graceMs = DRAIN_GRAC
   };
 }
 
-async function up(context: Context, shutdown: Shutdown) {
+async function up(
+  context: Context,
+  shutdown: Shutdown,
+  options?: { verificationConfigFile?: string },
+) {
   const { cancel, drain } = shutdown;
   let runner: SharedRunner | undefined;
   // A managed claudexord lives exactly as long as this runner.
   let claudexor: ClaudexorRuntime | undefined;
+  let verification: LoadedVerificationInstallation | undefined;
   // Only a second signal cancels active turns; the first one starts a drain.
   const stop = () => void runner?.stop().catch(() => {});
   // Intake closes the moment a drain is requested, inside the signal handler, so
@@ -881,7 +1061,11 @@ async function up(context: Context, shutdown: Shutdown) {
   try {
     const settings = await config(context);
     const turns = heldTurns();
-    ({ runner, claudexor } = await makeRunner(context, settings, cancel, turns));
+    ({ runner, claudexor, verification } = await makeRunner(context, settings, cancel, {
+      turns,
+      purpose: 'up',
+      verificationConfigFile: options?.verificationConfigFile,
+    }));
     if (cancel.aborted) return;
     let displayed = '';
     let started = false;
@@ -946,6 +1130,7 @@ async function up(context: Context, shutdown: Shutdown) {
     cancel.removeEventListener('abort', stop);
     drain.removeEventListener('abort', closeIntake);
     await runner?.stop();
+    verification?.dispose();
     await claudexor?.manager?.stopAll();
     if (runner) await writePrivate(statePath(context), JSON.stringify({ online: false }));
   }
@@ -953,7 +1138,9 @@ async function up(context: Context, shutdown: Shutdown) {
 
 async function preflight(context: Context, signal: AbortSignal) {
   const settings = await config(context);
-  const { gitAuthentication, providers, claudexor } = await makeRunner(context, settings, signal);
+  const { gitAuthentication, providers, claudexor } = await makeRunner(context, settings, signal, {
+    purpose: 'preflight',
+  });
   try {
     await runGit(context.home, ['--version']);
     if (gitAuthentication) await gitAuthentication.token();
@@ -1172,12 +1359,21 @@ export async function runPostbox(
     };
     if (command === 'invite' && rest[0] === 'create') await inviteCreate(context, rest.slice(1));
     else if (command === 'key' && rest[0] === 'add') await keyAdd(context, rest.slice(1));
-    else if (command === 'join' || (command === 'up' && !rest.length)) {
+    else if (command === 'join' || command === 'up') {
+      const upOptions =
+        command === 'up'
+          ? {
+              verificationConfigFile: resolveVerificationConfigFile(
+                env,
+                parseUpArgs(rest).verificationConfigFile,
+              ),
+            }
+          : undefined;
       const release = await lockHome(context.home);
       try {
         if (command === 'join')
           await joinPool(context, rest, AbortSignal.any([controller.signal, draining.signal]));
-        else await up(context, { cancel: controller.signal, drain: draining.signal });
+        else await up(context, { cancel: controller.signal, drain: draining.signal }, upOptions);
       } finally {
         await release();
       }

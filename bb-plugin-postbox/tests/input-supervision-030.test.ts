@@ -2207,6 +2207,166 @@ for (const backend of ['memory', 'sqlite'] as const) {
       { native: true },
     ));
 
+  it.each([false, true])(
+    `${backend}: a native Step-Back starts without competing steers (pending change: %s)`,
+    (withChange) =>
+      fixture(
+        backend,
+        async (h) => {
+          const runId = await ownerStart(h);
+          const { store, crew } = h.services;
+          const run = store.getCrewRun(caller.tenantId, runId)!;
+          store.updateCrewRun({ ...run, config: { ...run.config, reviewIterationCap: 1 } });
+          const original = member(h, runId, 'planner');
+          await native(
+            h,
+            'crew_submit_plan',
+            {
+              tasks: [
+                { id: 'cap', description: 'work' },
+                { id: 'later', description: 'dependent', dependsOn: ['cap'] },
+                { id: 'sibling', description: 'sibling', dependsOn: ['cap'] },
+              ],
+            },
+            original.bbThreadId!,
+          );
+          crew.handleActorDead(original.id, caller.tenantId);
+          let concurrentChange: Promise<unknown> | undefined;
+          if (withChange) {
+            const spawn = h.spawner.spawn.bind(h.spawner);
+            vi.spyOn(h.spawner, 'spawn').mockImplementationOnce(async (request) => {
+              concurrentChange = crew.requestChange(
+                caller,
+                runId,
+                graphRequest('independent', `${runId}:later`),
+              );
+              return spawn(request);
+            });
+          }
+          const worker = member(h, runId, 'worker');
+          const reviewer = member(h, runId, 'reviewer');
+          const task = crew.claimTask({ ...caller, actorId: worker.id }, runId)!;
+          await native(
+            h,
+            'crew_report_outcome',
+            { taskId: task.id, outcome: 'completed', expectedAttempt: 0 },
+            worker.bbThreadId!,
+          );
+          await native(
+            h,
+            'crew_submit_review',
+            {
+              taskId: task.id,
+              decision: 'NEEDS_WORK',
+              feedback: 'missing check',
+              expectedAttempt: 0,
+            },
+            reviewer.bbThreadId!,
+          );
+          await crew.reconcileReviewRecoveries();
+          await concurrentChange;
+          await new Promise(setImmediate);
+          const planner = store
+            .listCrewMembers(runId)
+            .find((m) => m.role === 'planner' && m.id !== original.id)!;
+          const initial = h.spawner.requests.find((r) => r.memberActorId === planner.id)!;
+          expect.soft(initial.promptTemplate).toContain('The plan already exists');
+          expect
+            .soft(initial.promptTemplate)
+            .toContain('A review needs Step-Back. Call crew_status');
+          const joins = () => h.wakes.filter((w) => w.threadId === planner.bbThreadId);
+          const reminders = () => h.waker.wakes.filter((w) => w.bbThreadId === planner.bbThreadId);
+          const tick = async (ms: number) => {
+            h.clock.advanceMs(ms);
+            crew.input.delivery.tick();
+            await new Promise(setImmediate);
+            await crew.reconcileReviewRecoveries();
+          };
+          await tick(59_999);
+          expect.soft(joins()).toHaveLength(0);
+          expect.soft(reminders()).toHaveLength(0);
+          expect(
+            await h.services.bus.fetch({ ...caller, actorId: planner.id }, 0, 100),
+          ).toHaveLength(1);
+          await tick(1);
+          if (withChange) {
+            expect(reminders()).toHaveLength(1);
+            expect(reminders()[0]?.reason).toContain('A dependency change request is pending');
+            expect(joins()).toHaveLength(0);
+            await tick(60_000);
+            expect(joins()).toHaveLength(1);
+            expect(reminders()).toHaveLength(1);
+            return;
+          }
+          expect(joins()).toHaveLength(1);
+          expect(joins()[0]?.text).toContain('membership');
+          expect(reminders()).toHaveLength(0);
+          await tick(60_000);
+          expect(joins()).toHaveLength(2);
+          expect(reminders()).toHaveLength(0);
+          await tick(60_000);
+          expect(reminders()).toHaveLength(1);
+          expect(reminders()[0]?.reason).toContain('A review needs Step-Back');
+          expect(h.spawner.requests.filter((r) => r.role === 'planner')).toHaveLength(2);
+          const recovery = store
+            .listCrewRecords(caller.tenantId, runId)
+            .find((row) => row.kind === 'review_recovery')!;
+          expect(
+            json(
+              await native(
+                h,
+                'crew_recover_review',
+                {
+                  taskId: task.id,
+                  key: 'resolve-cap',
+                  expectedRevision: revision(h, runId),
+                  reviewId: recovery.key,
+                  action: 'retry',
+                  guidance: 'add the missing check',
+                },
+                planner.bbThreadId!,
+              ),
+            ),
+          ).toMatchObject({ state: 'ready', attempt: 2 });
+          // A and B arrive during the cooldown. Resolving A must not discard B's cue.
+          const later = `${runId}:later`;
+          await crew.requestChange(caller, runId, graphRequest('a', later));
+          await crew.requestChange(caller, runId, graphRequest('b', `${runId}:sibling`));
+          await crew.amendGraph(
+            { ...caller, actorId: planner.id },
+            runId,
+            graphAmendment('resolve-a', 'a', revision(h, runId), later, `${runId}:extra`),
+          );
+          expect(reminders()).toHaveLength(1);
+          await tick(60_000);
+          expect(reminders()).toHaveLength(2);
+          expect(reminders()[1]?.reason).toContain('A dependency change request is pending');
+          // Another change call is deferred too, but no cue is due if all are resolved.
+          await crew.requestChange(caller, runId, graphRequest('c', `${runId}:extra`));
+          for (const [key, affected] of [
+            ['b', 'sibling'],
+            ['c', 'extra'],
+          ] as const) {
+            await crew.amendGraph(
+              { ...caller, actorId: planner.id },
+              runId,
+              graphAmendment(
+                `resolve-${key}`,
+                key,
+                revision(h, runId),
+                `${runId}:${affected}`,
+                `${runId}:extra-${key}`,
+              ),
+            );
+          }
+          await tick(300_000);
+          expect(joins()).toHaveLength(2);
+          expect(reminders()).toHaveLength(2);
+        },
+        { native: true },
+      ),
+  );
+
   it(`${backend}: IR0-03 native capped review keeps bounded per-review dispatch after planner retirement`, () =>
     fixture(
       backend,

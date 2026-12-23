@@ -1,8 +1,10 @@
+import { createPublicKey } from 'node:crypto';
 import { FormatRegistry, Type, type TSchema } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
 import catalog from '../../specs/026-github-crosshost-crews/contracts/mcp.schema.json';
 import type { CrossCrewDeclarations } from '../domain/cross-crew';
 import { PostboxError } from '../domain/errors';
+import { isValidCheckId } from '../domain/placement-rules';
 import type { SharedInputs, SharedOperation, SharedTacticalDecisionInput } from '../domain/shared';
 import { normalizeTerritory } from '../domain/territory';
 import {
@@ -11,6 +13,7 @@ import {
   sharedOperations,
   sharedSchemaDefinitions,
 } from './shared-schema';
+import { validateApprovedProfileManifest } from '../adapters/verification-profiles';
 import { conforms } from './validation';
 
 export { sharedCatalog, sharedOperations, sharedSchemaDefinitions };
@@ -66,7 +69,32 @@ function toTypeBox(value: unknown, inherited: Record<string, unknown> = {}): TSc
         return [key, required.includes(key) ? field : Type.Optional(field)];
       }),
     );
-    base = Type.Object(fields, { additionalProperties: schema.additionalProperties !== false });
+    const objectBounds: Record<string, unknown> = {};
+    if (typeof schema.minProperties === 'number') objectBounds.minProperties = schema.minProperties;
+    if (typeof schema.maxProperties === 'number') objectBounds.maxProperties = schema.maxProperties;
+    if (schema.propertyNames !== undefined)
+      objectBounds.propertyNames = toTypeBox(schema.propertyNames, context);
+    const patternEntries =
+      schema.patternProperties &&
+      typeof schema.patternProperties === 'object' &&
+      !Array.isArray(schema.patternProperties)
+        ? Object.entries(schema.patternProperties as Record<string, unknown>)
+        : [];
+    if (keys.size === 0 && patternEntries.length === 1 && schema.additionalProperties === false) {
+      const [pattern, valueSchema] = patternEntries[0]!;
+      base = Type.Record(Type.String({ pattern }), toTypeBox(valueSchema, context), {
+        additionalProperties: false,
+        ...objectBounds,
+      });
+    } else {
+      const additionalProperties =
+        schema.additionalProperties === undefined
+          ? true
+          : typeof schema.additionalProperties === 'boolean'
+            ? schema.additionalProperties
+            : toTypeBox(schema.additionalProperties, context);
+      base = Type.Object(fields, { additionalProperties, ...objectBounds });
+    }
   } else if (type === 'array')
     base = Type.Array(toTypeBox(schema.items ?? inherited.items), {
       ...schema,
@@ -146,6 +174,21 @@ function normalizedDeclarations<T extends CrossCrewDeclarations>(input: T): T {
     : { ...normalized, peerRelations: input.peerRelations.map(normalizedTerritory) };
 }
 
+const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function hasValidVerificationPolicyKeys(input: unknown): boolean {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return true;
+  const policy = (input as Record<string, unknown>).verificationPolicy;
+  if (!policy || typeof policy !== 'object' || Array.isArray(policy)) return true;
+  const checks = (policy as Record<string, unknown>).checks;
+  if (checks === undefined) return true;
+  if (!checks || typeof checks !== 'object' || Array.isArray(checks)) return false;
+  for (const key of Object.getOwnPropertyNames(checks)) {
+    if (UNSAFE_OBJECT_KEYS.has(key) || !isValidCheckId(key)) return false;
+  }
+  return true;
+}
+
 export function parseSharedInput<K extends SharedOperation>(
   operation: K,
   input: unknown,
@@ -177,7 +220,7 @@ export function parseSharedInput<K extends SharedOperation>(
     operation === 'plan' || operation === 'change_amend'
       ? conforms(sharedSchema(operation), input)
       : Value.Check(sharedSchema(operation), input);
-  if (!valid) {
+  if (!valid || (operation === 'scope_put' && !hasValidVerificationPolicyKeys(input))) {
     const message =
       operation === 'question_ask'
         ? 'Invalid GitHub question. Provide a Class C reason and impacted boundary. Record tactical choices as Class B decisions.'
@@ -235,6 +278,7 @@ const credentialSchema = Type.Object(
     maxConcurrent: Type.Integer({ minimum: 1, maximum: 32 }),
     expiresAt: Type.String(),
     revokedAt: Type.Union([Type.String(), Type.Null()]),
+    verificationGrant: Type.Optional(sharedDefinition('VerificationGrant')),
   },
   { additionalProperties: false },
 );
@@ -326,5 +370,50 @@ export function validateSharedCoordinationConfiguration(
     const value = config.leasePolicy?.[name];
     if (value !== undefined && (!Number.isSafeInteger(value) || value < min || value > max))
       throw new Error('invalid private lease policy');
+  }
+  if (config.verifierKeys !== undefined) {
+    if (!Array.isArray(config.verifierKeys)) {
+      throw new Error('invalid private verifier key registry');
+    }
+    const seenKeyIds = new Set<string>();
+    for (const entry of config.verifierKeys) {
+      if (
+        !Value.Check(sharedDefinition('VerifierKeyRecord'), entry) ||
+        !Number.isFinite(Date.parse(entry.expiresAt)) ||
+        (entry.revokedAt !== null && !Number.isFinite(Date.parse(entry.revokedAt))) ||
+        seenKeyIds.has(entry.keyId)
+      ) {
+        throw new Error('invalid private verifier key registry');
+      }
+      let publicKey;
+      try {
+        publicKey = createPublicKey(entry.publicKey);
+      } catch {
+        throw new Error('invalid private verifier key registry');
+      }
+      if (publicKey.asymmetricKeyType !== 'ed25519') {
+        throw new Error('invalid private verifier key registry');
+      }
+      seenKeyIds.add(entry.keyId);
+    }
+  }
+  if (config.approvedProfileManifests !== undefined) {
+    if (!Array.isArray(config.approvedProfileManifests)) {
+      throw new Error('invalid private approved profile manifests');
+    }
+    const seenPins = new Set<string>();
+    for (const entry of config.approvedProfileManifests) {
+      let manifest;
+      try {
+        manifest = validateApprovedProfileManifest(entry);
+      } catch {
+        throw new Error('invalid private approved profile manifests');
+      }
+      const pinKey = `${manifest.checkId}@${manifest.profileVersion}@${manifest.profileDigest}`;
+      if (seenPins.has(pinKey)) {
+        throw new Error('invalid private approved profile manifests');
+      }
+      seenPins.add(pinKey);
+    }
   }
 }

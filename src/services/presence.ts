@@ -16,7 +16,7 @@ export interface PresenceView {
 export class PresenceService {
   private readonly pulses = new Map<
     string,
-    Pick<SlotProgressPulse, 'phase' | 'summary'> & { lastProgressAt: string }
+    Pick<SlotProgressPulse, 'phase' | 'summary'> & { lastProgressAt: string; reported: boolean }
   >();
 
   constructor(
@@ -71,6 +71,7 @@ export class PresenceService {
         this.pulses.set(key, {
           phase: 'idle',
           summary: legacySummary,
+          reported: legacyChanged,
           lastProgressAt: legacyChanged
             ? heartbeatAt
             : (previousPresence?.lastHeartbeatAt ??
@@ -86,15 +87,18 @@ export class PresenceService {
       summary ?? (legacyChanged ? legacySummary : (previous?.summary ?? legacySummary));
     const progressAt = new Date(Math.min(reportedMs, now.getTime())).toISOString();
     if (previous && progressAt < previous.lastProgressAt) return;
-    if (
-      previous &&
-      !legacyChanged &&
-      lastProgressAt === undefined &&
-      nextPhase === previous.phase &&
-      nextSummary === previous.summary
-    )
-      return;
-    this.pulses.set(key, { phase: nextPhase, summary: nextSummary, lastProgressAt: progressAt });
+    const reported =
+      lastProgressAt !== undefined ||
+      legacyChanged ||
+      nextPhase !== (previous?.phase ?? 'idle') ||
+      nextSummary !== (previous ? previous.summary : legacySummary);
+    if (previous && !reported) return;
+    this.pulses.set(key, {
+      phase: nextPhase,
+      summary: nextSummary,
+      lastProgressAt: progressAt,
+      reported,
+    });
   }
 
   private writePresence(
@@ -114,6 +118,13 @@ export class PresenceService {
       updatedAt: heartbeatAt,
     });
     return { activity, previousPresence };
+  }
+
+  /** Only reported progress, not the dashboard's fallback to ordinary tool-call liveness. */
+  reportedProgressAt(tenantId: string, actorId: string): string | null {
+    assertLegacyAccess(this.store, tenantId, actorId);
+    const pulse = this.pulses.get(JSON.stringify([tenantId, actorId]));
+    return pulse?.reported ? pulse.lastProgressAt : null;
   }
 
   getPulse(

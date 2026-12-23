@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { makeHarness, type TestHarness } from '../helpers';
 import { DEFAULT_TENANT, type Caller, type CrewRole } from '../../src/domain/types';
 
@@ -49,6 +49,42 @@ describe('message-wake: the engine wakes the right member at each transition', (
     h.waker.wakes.length = 0;
     await h.services.crew.submitReview(caller(reviewer), run.id, taskA.id, 'SHIP', 'lgtm');
     expect(h.waker.wakes.map((w) => w.bbThreadId)).toContain(workerThread);
+  });
+
+  it('queues completion cues so a second review survives the first reviewer turn', async () => {
+    h = await makeHarness();
+    const { crew } = h.services;
+    const run = await crew.start(op, {
+      brief: 'parallel tasks',
+      workingContext: { repoPath: '/tmp/s', isolation: 'shared' },
+      config: { workerConcurrency: 2, reviewIterationCap: 3 },
+    });
+    await crew.submitPlan(caller(byRole(run.id, 'planner')[0]!), run.id, [
+      { id: 'a', description: 'first' },
+      { id: 'b', description: 'second' },
+    ]);
+    const reviewer = byRole(run.id, 'reviewer')[0]!;
+    const thread = threadOf(run.id, reviewer);
+    const wake = vi.spyOn(h.waker, 'wake');
+    const tasks = byRole(run.id, 'worker').map((id) => crew.claimTask(caller(id), run.id)!);
+    expect(tasks).toHaveLength(2);
+    for (const task of tasks)
+      await crew.reportOutcome(caller(task.claimedBy!), run.id, task.id, 'completed');
+    const cues = () => wake.mock.calls.filter(([target]) => target === thread);
+    expect(cues()).toEqual([
+      [thread, expect.stringContaining('crew_status'), 'queue'],
+      [thread, expect.stringContaining('crew_status'), 'queue'],
+    ]);
+    await crew.submitReview(caller(reviewer), run.id, tasks[0]!.id, 'SHIP', 'first reviewed', 0);
+    expect(
+      crew
+        .getRunDetail(op, run.id)
+        .tasks.filter((t) => t.awaitingReview)
+        .map((t) => t.id),
+    ).toEqual([tasks[1]!.id]);
+    await crew.submitReview(caller(reviewer), run.id, tasks[1]!.id, 'SHIP', 'second reviewed', 0);
+    expect(crew.getRunDetail(op, run.id).run.state).toBe('done');
+    expect(cues()).toHaveLength(2);
   });
 
   it('does not wake anyone for a non-autonomous run', async () => {

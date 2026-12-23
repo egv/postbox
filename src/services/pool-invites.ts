@@ -1,13 +1,37 @@
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { lstatSync, realpathSync } from 'node:fs';
-import { link, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  linkSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+  unlinkSync,
+} from 'node:fs';
+import { link, mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { resolveTrustedDiffPaths } from '../adapters/candidate-preservation';
 import { isAbsolute, join } from 'node:path';
 import { Value } from '@sinclair/typebox/value';
 import type Database from 'better-sqlite3';
-import { gitIsAncestor, resolveGitCommit, runGit } from '../adapters/git-guards';
+import {
+  SOURCE_BUNDLE_MAX_RAW_BYTES,
+  assertAllowedSourceOnlyContent,
+  computeCoordinatorSourceAttestationDigest,
+  decodeStrictGitPath,
+  computeSourceBundleDigest,
+  computeSourceTreeManifestDigest,
+  validateSourceOnlyBundleEntries,
+  validateSourceOnlyBundlePath,
+  type VerificationSourceBundleEntry,
+} from '../adapters/candidate-preservation';
+import { gitIsAncestor, resolveGitCommit, runGit, validSha } from '../adapters/git-guards';
 import type { FactoryInvite } from '../contracts/factory-operator';
 import {
+  VERIFICATION_BUNDLE_MAX_ENVELOPE_BYTES,
   maxRunCharterBytes,
   parsePoolInviteInput,
   poolInviteContract,
@@ -22,10 +46,17 @@ import {
   type PoolQuotaReleaseInput,
   type PoolQuotaReleaseResult,
   type PoolRunCharterResult,
+  type VerificationBundleReadOutput,
+  type VerificationBundleUploadOutput,
 } from '../contracts/runner-pool';
 import { parseSharedInput, sharedDefinition } from '../contracts/shared';
 import { systemClock, type Clock } from '../domain/clock';
 import { PostboxError } from '../domain/errors';
+import {
+  activeOrClearedRecheckForTask,
+  boundActiveRecheckForCandidate,
+  boundRecheckForTaskReview,
+} from '../domain/factory-legacy-recovery';
 import { newCorrelationId, newId } from '../domain/ids';
 import {
   normalizeSharedRole,
@@ -37,9 +68,14 @@ import {
   type SharedCredential,
   type SharedDesignAuthorization,
   type SharedGrantRecord,
+  type SharedLegacyVerificationRecheckRecord,
   type SharedRepositoryIdentity,
   type SharedRole,
+  type SharedRunRecord,
   type SharedScopeRecord,
+  type SharedVerificationBundleRecord,
+  type SharedWaitingCandidateRecord,
+  type VerificationTargetIdentity,
 } from '../domain/shared';
 import type { Task } from '../domain/types';
 import type {
@@ -50,9 +86,26 @@ import type {
 } from '../domain/wave1-types';
 import { hashToken } from '../http/auth';
 import { logger } from '../obs/logger';
+import {
+  computeVerifiedDiffDigest,
+  parseDiffTreeRawZ,
+  sameTargetIdentity,
+  type VerifiedDiffEntry,
+} from '../domain/verification-diff';
 import { canonicalCrewPayload, type Store } from '../store/store';
 import type { BusService } from './bus';
 import { sharedServiceAccess } from './shared-access';
+import {
+  computeWaitingCandidateProofDigest,
+  deriveStageChecksWithActualPaths,
+  evaluateWaitingCandidateBaseAuthoritySync,
+  hasConflictingWaitingCandidateTaskAttemptGit,
+  isDeliveryEnabled,
+  pinnedStageChecks,
+  validateWaitingCandidateAcceptedProofs,
+  verifyWaitingCandidateBaseAuthority,
+  type WaitingCandidateBaseAuthorityParams,
+} from './shared';
 import type { WakeupRegistry } from './wakeup';
 
 type VerifiedIdentity = { githubUserId: string; githubLogin: string };
@@ -78,6 +131,10 @@ export interface PoolInvitesOptions {
   githubClientId?: string;
   /** Private directory for lease-authorized source and evidence snapshots. */
   artifactDirectory?: string;
+  /** Private directory for coordinator-verified source-only verification bundles. */
+  verificationBundleDirectory?: string;
+  /** Coordinator-authorized local/bare Git repository path for source-only tree verification. */
+  verificationBundleRepoPath?(scope: SharedRepositoryIdentity): string;
   /** Verify the authenticated GitHub user and their access to the scoped repository. */
   verifyGitHubIdentity(
     token: string,
@@ -157,6 +214,14 @@ function githubPublicationRemote({ owner, repository }: SharedRepositoryIdentity
   return `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}.git`;
 }
 
+const TERMINAL_RUN_STATES = new Set(['done', 'failed', 'stopped']);
+const VBUNDLE_GIT_TIMEOUT_MS = 15_000;
+const VBUNDLE_GIT_MAX_STDERR_BYTES = 64 * 1024;
+const VBUNDLE_MAX_FILE_BYTES = 1024 * 1024;
+const VBUNDLE_MAX_FILES = 10_000;
+const VBUNDLE_LS_TREE_META = /^([0-7]{6}) (blob|tree|commit) ([0-9a-f]{40,64})$/;
+const VBUNDLE_DIFF_META = /^:([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40,64}) ([0-9a-f]{40,64}) ([A-Z])$/;
+
 function privateGitConfig(path: string): string {
   const stat = lstatSync(path);
   if (
@@ -168,6 +233,95 @@ function privateGitConfig(path: string): string {
   )
     throw new Error('pool publication Git config must be a canonical owner-private file');
   return path;
+}
+
+function assertPrivateRegularFileDescriptor(
+  stat: { isFile(): boolean; mode: number; uid: number; size: number },
+  maxBytes: number,
+  label: string,
+): void {
+  if (
+    !stat.isFile() ||
+    (stat.mode & 0o077) !== 0 ||
+    (process.getuid && stat.uid !== process.getuid())
+  ) {
+    throw new PostboxError('FORBIDDEN', `${label} must be an owner-private regular file`);
+  }
+  if (stat.size > maxBytes) {
+    throw new PostboxError('CONFLICT', `${label} exceeds size limit`);
+  }
+}
+
+function readPrivateFileBoundedSync(
+  path: string,
+  maxBytes: number,
+  label = 'stored verification bundle',
+): string {
+  if (!isAbsolute(path)) {
+    throw new PostboxError('FORBIDDEN', `${label} path must be absolute`);
+  }
+  const oNoFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const fd = openSync(path, fsConstants.O_RDONLY | oNoFollow);
+  try {
+    const stat = fstatSync(fd);
+    assertPrivateRegularFileDescriptor(stat, maxBytes, label);
+    if (realpathSync(path) !== path) {
+      throw new PostboxError('FORBIDDEN', `${label} path must be canonical`);
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const scratch = Buffer.allocUnsafe(Math.min(64 * 1024, maxBytes + 1));
+    for (;;) {
+      const remaining = maxBytes + 1 - total;
+      const toRead = Math.min(scratch.length, remaining);
+      const n = readSync(fd, scratch, 0, toRead, total);
+      if (n === 0) break;
+      total += n;
+      if (total > maxBytes) {
+        throw new PostboxError('CONFLICT', `${label} exceeds size limit`);
+      }
+      chunks.push(Buffer.from(scratch.subarray(0, n)));
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+async function readPrivateFileBounded(
+  path: string,
+  maxBytes: number,
+  label = 'stored verification bundle',
+): Promise<string> {
+  if (!isAbsolute(path)) {
+    throw new PostboxError('FORBIDDEN', `${label} path must be absolute`);
+  }
+  const oNoFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const handle = await open(path, fsConstants.O_RDONLY | oNoFollow);
+  try {
+    const stat = await handle.stat();
+    assertPrivateRegularFileDescriptor(stat, maxBytes, label);
+    if (realpathSync(path) !== path) {
+      throw new PostboxError('FORBIDDEN', `${label} path must be canonical`);
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const scratch = Buffer.allocUnsafe(Math.min(64 * 1024, maxBytes + 1));
+    for (;;) {
+      const remaining = maxBytes + 1 - total;
+      const toRead = Math.min(scratch.length, remaining);
+      const { bytesRead } = await handle.read(scratch, 0, toRead, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) {
+        throw new PostboxError('CONFLICT', `${label} exceeds size limit`);
+      }
+      chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  } finally {
+    await handle.close();
+  }
 }
 
 async function verifyRemoteRunBase(
@@ -291,35 +445,71 @@ function leaseCurrent(assignment: SharedAssignmentRecord, now: number): boolean 
   );
 }
 
-function currentOutcome(coordination: SharedCoordinationState, task: Task) {
+function currentOutcome(
+  coordination: SharedCoordinationState,
+  task: Task,
+  attempt: number = task.attempt,
+) {
   return coordination.outcomes.find(
     (outcome) =>
-      outcome.taskId === task.id &&
-      outcome.attempt === task.attempt &&
-      outcome.outcome === 'completed',
+      outcome.taskId === task.id && outcome.attempt === attempt && outcome.outcome === 'completed',
   );
 }
 
-function dependencyAccepted(
+function acceptedTaskOutcome(
   store: Store,
   coordination: SharedCoordinationState,
   task: Task,
   requiredChecks: string[],
   assignmentId?: string,
-): boolean {
-  if (task.state !== 'completed') return false;
-  const outcome = currentOutcome(coordination, task);
+  reviewIndependence: SharedScopeRecord['reviewIndependence'] = 'distinct_user',
+  metadata?: SharedRunRecord,
+) {
+  if (task.state !== 'completed') return undefined;
+  const anyRecheck = metadata ? activeOrClearedRecheckForTask(metadata, task) : undefined;
+  const clearedRecheck =
+    metadata && anyRecheck
+      ? boundRecheckForTaskReview({ metadata, task, mode: 'cleared' })
+      : undefined;
+  if (anyRecheck && !clearedRecheck) return undefined;
+  const sourceAttempt = clearedRecheck?.sourceAttempt;
+  if (clearedRecheck) {
+    const attemptGit = store.getTaskAttemptGit(
+      task.tenantId,
+      task.crewRunId,
+      task.id,
+      clearedRecheck.sourceAttempt,
+    );
+    if (
+      !attemptGit ||
+      attemptGit.baseSha !== clearedRecheck.baseSha ||
+      attemptGit.reviewedSha !== clearedRecheck.commitSha
+    ) {
+      return undefined;
+    }
+  }
+  const outcome = currentOutcome(coordination, task, sourceAttempt);
   if (
     !outcome?.sourceDigest ||
+    (clearedRecheck &&
+      (outcome.assignmentId !== clearedRecheck.priorProducerAssignmentId ||
+        outcome.sourceDigest !== clearedRecheck.sourceDigest ||
+        outcome.checksDigest !== clearedRecheck.checksDigest)) ||
     !requiredChecks.every((name) =>
       outcome.checks.some((check) => check.name === name && check.status === 'pass'),
     )
   )
-    return false;
+    return undefined;
   const producer = coordination.assignments.find(
     (assignment) => assignment.assignmentId === outcome.assignmentId,
   );
-  if (producer?.kind !== 'work' || producer.state !== 'completed') return false;
+  const producerAccepted =
+    producer?.kind === 'work' &&
+    (clearedRecheck
+      ? producer.state === 'fenced' &&
+        producer.assignmentId === clearedRecheck.priorProducerAssignmentId
+      : producer.state === 'completed');
+  if (!producer || !producerAccepted) return undefined;
   const artifacts = outcome.artifacts.filter((artifact) =>
     artifact.shareWithTaskIds.includes(task.id),
   );
@@ -332,13 +522,14 @@ function dependencyAccepted(
         artifacts.some((artifact) => artifact.kind === 'evidence' && artifact.digest === digest),
     )
   )
-    return false;
-  return store
+    return undefined;
+  const accepted = store
     .listReviewsForTask(task.id)
     .some(
       (review) =>
         review.attempt === task.attempt &&
         review.decision === 'SHIP' &&
+        (!clearedRecheck || review.id === clearedRecheck.clearedByReviewId) &&
         coordination.reviewBindings.some(
           (binding) =>
             binding.reviewId === review.id &&
@@ -347,7 +538,8 @@ function dependencyAccepted(
             binding.sourceDigest === outcome.sourceDigest &&
             binding.checksDigest === outcome.checksDigest &&
             (assignmentId === undefined || binding.assignmentId === assignmentId) &&
-            binding.reviewerUserId !== producer.userId &&
+            (reviewIndependence === 'distinct_member' ||
+              binding.reviewerUserId !== producer.userId) &&
             binding.reviewerMemberId !== producer.memberId &&
             coordination.assignments.some(
               (assignment) =>
@@ -360,6 +552,35 @@ function dependencyAccepted(
             ),
         ),
     );
+  return accepted
+    ? {
+        outcome,
+        ...(sourceAttempt !== undefined ? { sourceAttempt } : {}),
+        ...(clearedRecheck ? { clearedRecheck } : {}),
+      }
+    : undefined;
+}
+
+function dependencyAccepted(
+  store: Store,
+  coordination: SharedCoordinationState,
+  task: Task,
+  requiredChecks: string[],
+  assignmentId?: string,
+  reviewIndependence: SharedScopeRecord['reviewIndependence'] = 'distinct_user',
+  metadata?: SharedRunRecord,
+): boolean {
+  return Boolean(
+    acceptedTaskOutcome(
+      store,
+      coordination,
+      task,
+      requiredChecks,
+      assignmentId,
+      reviewIndependence,
+      metadata,
+    ),
+  );
 }
 
 function memoryInviteStorage(): InviteStorage {
@@ -619,6 +840,11 @@ const publicationKey = ({ runId, taskId, attempt }: PublicationTarget) =>
 
 export class PoolInvitesService {
   private readonly tenantId: string;
+
+  /** Read-only lookup for coordinator-authorized source-only verification bundle repository path. */
+  getVerificationBundleRepoPath(scope: SharedRepositoryIdentity): string | undefined {
+    return this.options.verificationBundleRepoPath?.(scope);
+  }
   private readonly storage: InviteStorage;
   private readonly coordinatorUrl: string;
   private readonly binaryBaseUrl: string;
@@ -1150,11 +1376,32 @@ export class PoolInvitesService {
           .some((review) => review.id === binding.reviewId && review.decision === input.decision)
       )
         return;
-      this.savePublication({
-        ...intent,
-        state: 'retired',
-        updatedAt: this.clock.now().toISOString(),
-      });
+      const policyDigest = metadata.effectiveVerificationPolicy?.policyDigest;
+      const failedRecheck =
+        policyDigest && Number.isSafeInteger(input.attempt) && input.attempt >= 1
+          ? metadata.coordination.legacyVerificationRechecks?.find(
+              (entry) =>
+                entry.scopeId === metadata.scopeId &&
+                entry.runId === metadata.runId &&
+                entry.taskId === input.taskId &&
+                entry.currentTaskAttempt === input.attempt &&
+                Number.isSafeInteger(entry.sourceAttempt) &&
+                entry.sourceAttempt >= 0 &&
+                entry.sourceAttempt === input.attempt - 1 &&
+                entry.policyDigest === policyDigest &&
+                entry.sourceDigest === input.sourceDigest &&
+                entry.state === 'failed' &&
+                entry.failedByReviewId === binding.reviewId,
+            )
+          : undefined;
+      this.savePublication(
+        {
+          ...intent,
+          state: 'retired',
+          updatedAt: this.clock.now().toISOString(),
+        },
+        failedRecheck?.sourceAttempt,
+      );
     });
   }
 
@@ -1275,6 +1522,294 @@ export class PoolInvitesService {
         credential = this.credential(bearer);
       }
     }
+    const canonicalList = (values: readonly string[]) =>
+      [...new Set(values)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const validateC3RecordAttempt = (
+      currentCred: SharedCredential,
+      nowMs: number,
+      snapshotRequiredChecks?: readonly string[],
+    ):
+      | {
+          kind: 'waiting_candidate';
+          repoPath: string;
+          repositoryId: string;
+          runGitBaseSha: string;
+          metadata: NonNullable<ReturnType<typeof store.getSharedRun>>;
+          waitingCandidate: SharedWaitingCandidateRecord;
+          proofDigest: string;
+          issueLabels: string[];
+          pinnedChecks: string[];
+          policy: NonNullable<ReturnType<typeof store.getSharedRun>>['effectiveVerificationPolicy'];
+          baseAuthParams: WaitingCandidateBaseAuthorityParams;
+          snapshot: string;
+        }
+      | {
+          kind: 'opted_in_early';
+          repoPath: string;
+          baseSha: string;
+          reviewedSha: string;
+        }
+      | undefined => {
+      if (input.action !== 'record_attempt') return undefined;
+      const { scope, assignment, metadata, coordination } = this.currentAssignment(
+        currentCred,
+        input,
+        nowMs,
+      );
+      if (assignment.kind !== 'work') throw staleAssignment();
+      const repoPath = this.options.verificationBundleRepoPath?.({
+        owner: scope.owner,
+        repository: scope.repository,
+        installationId: scope.installationId,
+        repositoryId: scope.repositoryId,
+      });
+      const wc = coordination.waitingCandidates?.find(
+        (entry) =>
+          entry.originalAssignmentId === assignment.assignmentId ||
+          (entry.taskId === input.taskId && entry.workAttempt === input.attempt),
+      );
+      if (!wc) {
+        if (
+          metadata.effectiveVerificationPolicy &&
+          typeof repoPath === 'string' &&
+          repoPath.trim().length > 0 &&
+          isAbsolute(repoPath)
+        ) {
+          return {
+            kind: 'opted_in_early',
+            repoPath,
+            baseSha: input.baseSha,
+            reviewedSha: input.reviewedSha,
+          };
+        }
+        return undefined;
+      }
+      if (
+        wc.originalAssignmentId !== assignment.assignmentId ||
+        wc.taskId !== input.taskId ||
+        wc.workAttempt !== input.attempt ||
+        wc.originalProducerMemberId !== (assignment.memberId ?? assignment.userId) ||
+        wc.originalProducerUserId !== assignment.userId
+      ) {
+        throw new PostboxError(
+          'CONFLICT',
+          'record_attempt does not match preserved waiting candidate identity',
+        );
+      }
+      if (wc.resumeState !== 'checks_passed') {
+        throw new PostboxError(
+          'CONFLICT',
+          `cannot record_attempt while waiting candidate is in state ${wc.resumeState}`,
+        );
+      }
+      if (
+        input.baseSha !== wc.baseSha ||
+        input.reviewedSha !== wc.commitSha ||
+        input.sourceDigest !== wc.sourceDigest
+      ) {
+        throw new PostboxError(
+          'CONFLICT',
+          'record_attempt coordinates do not match preserved waiting candidate',
+        );
+      }
+      const policy = metadata.effectiveVerificationPolicy;
+      if (!policy || policy.policyDigest !== wc.policyDigest) {
+        throw new PostboxError('CONFLICT', 'verification policy drifted since candidate deferral');
+      }
+      const runGit = this.getRunPin(input.runId);
+      if (!runGit) {
+        throw new PostboxError('BAD_REQUEST', 'pinned run and advancing work commit required');
+      }
+      if (typeof repoPath !== 'string' || repoPath.trim().length === 0 || !isAbsolute(repoPath)) {
+        throw new PostboxError(
+          'FORBIDDEN',
+          'coordinator repository authority required to verify resumed candidate',
+        );
+      }
+      const pinnedChecks = canonicalList(pinnedStageChecks(metadata, 'work', wc.taskId));
+      const issueLabels = canonicalList((metadata as { issueLabels?: string[] }).issueLabels ?? []);
+      if (snapshotRequiredChecks) {
+        validateWaitingCandidateAcceptedProofs({
+          config: this.options.shared,
+          scope,
+          metadata,
+          wc,
+          snapshotRequiredChecks,
+          nowMs,
+        });
+      }
+      if (
+        !wc.resumedAt ||
+        !wc.resumeIncarnationId ||
+        wc.resumedTokenHash !== assignment.tokenHash ||
+        wc.resumedProcessInstanceId !== assignment.processInstanceId ||
+        wc.resumedSessionId !== assignment.sessionId ||
+        wc.resumedGeneration !== assignment.generation
+      ) {
+        throw new PostboxError(
+          'CONFLICT',
+          'waiting candidate must be resumed in current authenticated incarnation before record_attempt',
+        );
+      }
+      const existingTaskGit = store.getTaskAttemptGit(
+        this.tenantId,
+        input.runId,
+        input.taskId,
+        input.attempt,
+      );
+      if (hasConflictingWaitingCandidateTaskAttemptGit(wc, existingTaskGit)) {
+        throw new PostboxError(
+          'CONFLICT',
+          'existing task attempt Git pins conflict with preserved waiting candidate',
+        );
+      }
+      const previousTaskAttemptGit =
+        wc.workAttempt > 0
+          ? store.getTaskAttemptGit(this.tenantId, input.runId, wc.taskId, wc.workAttempt - 1)
+          : undefined;
+      const baseAuthParams: WaitingCandidateBaseAuthorityParams = {
+        tenantId: this.tenantId,
+        scope: structuredClone(scope),
+        metadata: structuredClone(metadata),
+        wc: structuredClone(wc),
+        runGitState: structuredClone(runGit),
+        taskAttemptGit: existingTaskGit ? structuredClone(existingTaskGit) : undefined,
+        previousTaskAttemptGit: previousTaskAttemptGit
+          ? structuredClone(previousTaskAttemptGit)
+          : undefined,
+      };
+      if (evaluateWaitingCandidateBaseAuthoritySync(baseAuthParams) === 'unauthorized') {
+        throw new PostboxError(
+          'CONFLICT',
+          'preserved waiting candidate base SHA is no longer authorized',
+        );
+      }
+      const existingAttemptGit = this.getAttemptSource(input);
+      if (
+        existingAttemptGit &&
+        (existingAttemptGit.assignmentId !== input.assignmentId ||
+          existingAttemptGit.reviewedSha !== input.reviewedSha ||
+          existingAttemptGit.sourceDigest !== input.sourceDigest)
+      ) {
+        throw new PostboxError(
+          'CONFLICT',
+          'existing attempt source binding conflicts with preserved waiting candidate',
+        );
+      }
+      const proofDigest = computeWaitingCandidateProofDigest(metadata, wc);
+      return {
+        kind: 'waiting_candidate',
+        repoPath,
+        repositoryId: scope.repositoryId,
+        runGitBaseSha: runGit.baseSha,
+        metadata,
+        waitingCandidate: wc,
+        proofDigest,
+        issueLabels,
+        pinnedChecks,
+        policy,
+        baseAuthParams,
+        snapshot: JSON.stringify({
+          scopeRevision: scope.revision,
+          resumeIncarnationId: wc.resumeIncarnationId,
+          resumedTokenHash: assignment.tokenHash,
+          resumedProcessInstanceId: assignment.processInstanceId,
+          resumedSessionId: assignment.sessionId,
+          resumedGeneration: assignment.generation,
+          runGitBaseSha: runGit.baseSha,
+          runGitIntegrationSha: runGit.integrationSha ?? null,
+          policyDigest: policy.policyDigest,
+          pinnedChecks,
+          issueLabels,
+          qaStage: metadata.qaStage ?? scope.qaStage ?? null,
+          deliveryEnabled: isDeliveryEnabled(metadata, scope, false),
+          existingTaskGit: existingTaskGit
+            ? {
+                baseSha: existingTaskGit.baseSha,
+                reviewedSha: existingTaskGit.reviewedSha,
+                integratedSha: existingTaskGit.integratedSha,
+              }
+            : null,
+          previousTaskAttemptGit: previousTaskAttemptGit
+            ? {
+                baseSha: previousTaskAttemptGit.baseSha,
+                reviewedSha: previousTaskAttemptGit.reviewedSha,
+                integratedSha: previousTaskAttemptGit.integratedSha,
+              }
+            : null,
+          existingAttemptGit: existingAttemptGit
+            ? {
+                assignmentId: existingAttemptGit.assignmentId,
+                reviewedSha: existingAttemptGit.reviewedSha,
+                sourceDigest: existingAttemptGit.sourceDigest,
+              }
+            : null,
+          proofDigest,
+        }),
+      };
+    };
+    let c3AttemptSnapshot: string | undefined;
+    let c3DerivedChecks: string[] | undefined;
+    if (input.action === 'record_attempt') {
+      const pre = store.transaction(() =>
+        validateC3RecordAttempt(credential, this.clock.now().getTime()),
+      );
+      if (pre?.kind === 'opted_in_early') {
+        if (
+          !validSha(pre.baseSha) ||
+          !validSha(pre.reviewedSha) ||
+          pre.baseSha === pre.reviewedSha ||
+          !(await gitIsAncestor(pre.repoPath, pre.baseSha, pre.reviewedSha))
+        ) {
+          throw new PostboxError(
+            'CONFLICT',
+            'record_attempt commit does not exist on coordinator repository advancing base',
+          );
+        }
+        credential = this.credential(bearer);
+      } else if (pre?.kind === 'waiting_candidate') {
+        const baseAuthorized = await verifyWaitingCandidateBaseAuthority({
+          ...pre.baseAuthParams,
+          repositoryPath: pre.repoPath,
+        });
+        if (!baseAuthorized) {
+          throw new PostboxError(
+            'CONFLICT',
+            'preserved waiting candidate base SHA is no longer authorized',
+          );
+        }
+        const verifiedBundle = await this.readVerifiedCoordinatorCommitBundle(
+          pre.repoPath,
+          pre.repositoryId,
+          pre.waitingCandidate.baseSha,
+          pre.waitingCandidate.commitSha,
+          pre.waitingCandidate.treeSha,
+          pre.waitingCandidate.sourceDigest,
+        );
+        const diffPaths = canonicalList([
+          ...verifiedBundle.sortedFiles.map((f) => f.path),
+          ...verifiedBundle.sortedDeletions,
+        ]);
+        const runPolicyPaths =
+          pre.waitingCandidate.baseSha !== pre.runGitBaseSha
+            ? await resolveTrustedDiffPaths(
+                pre.repoPath,
+                pre.runGitBaseSha,
+                pre.waitingCandidate.commitSha,
+                { allowEmpty: true },
+              )
+            : [];
+        const actualPaths = canonicalList([...diffPaths, ...runPolicyPaths]);
+        c3DerivedChecks = deriveStageChecksWithActualPaths(pre.policy!, {
+          issueLabels: pre.issueLabels,
+          actualPaths,
+          currentChecks: pre.pinnedChecks,
+          stage: 'work',
+        });
+        c3AttemptSnapshot = pre.snapshot;
+        credential = this.credential(bearer);
+      }
+    }
 
     return store.transaction(() => {
       const now = this.clock.now();
@@ -1328,7 +1863,33 @@ export class PoolInvitesService {
         if (assignment.kind !== 'work') throw staleAssignment();
         if (!pin || input.baseSha === input.reviewedSha)
           throw new PostboxError('BAD_REQUEST', 'pinned run and advancing work commit required');
+        const currentC3 = validateC3RecordAttempt(credential, now.getTime(), c3DerivedChecks);
+        if (c3AttemptSnapshot !== undefined || currentC3?.kind === 'waiting_candidate') {
+          if (
+            currentC3?.kind !== 'waiting_candidate' ||
+            currentC3.snapshot !== c3AttemptSnapshot ||
+            !c3DerivedChecks
+          ) {
+            throw new PostboxError(
+              'CONFLICT',
+              'waiting candidate state drifted during record_attempt verification',
+            );
+          }
+        }
         this.recordAttemptSource(input, now.toISOString());
+        if (currentC3?.kind === 'waiting_candidate') {
+          const updatedMeta = structuredClone(currentC3.metadata);
+          const targetWc = updatedMeta.coordination?.waitingCandidates?.find(
+            (entry) => entry.waitingCandidateId === currentC3.waitingCandidate.waitingCandidateId,
+          );
+          if (targetWc) {
+            targetWc.recordedResumeIncarnationId = targetWc.resumeIncarnationId;
+            delete targetWc.recordedLeaseRevision;
+            targetWc.recordedAt = now.toISOString();
+            targetWc.recordedProofDigest = currentC3.proofDigest;
+            store.putSharedRun(updatedMeta);
+          }
+        }
       }
       if (input.action === 'get_rework') {
         const { assignment, task, coordination } = this.currentAssignment(
@@ -1459,10 +2020,13 @@ export class PoolInvitesService {
                 runId,
                 taskId,
                 attempt,
+                ...(acceptance.sourceAttempt !== undefined
+                  ? { sourceAttempt: acceptance.sourceAttempt }
+                  : {}),
                 sourceDigest,
                 baseSha,
                 reviewedSha,
-                artifacts: acceptance.artifacts.filter((artifact) =>
+                artifacts: acceptance.outcome.artifacts.filter((artifact) =>
                   artifact.shareWithTaskIds.includes(taskId),
                 ),
               },
@@ -1472,7 +2036,7 @@ export class PoolInvitesService {
       }
       if (input.action === 'intent') return this.recordIntent(credential, input, now);
 
-      const intent = this.requireAcceptedPublication(input, scope);
+      const { intent, sourceAttempt } = this.requireAcceptedPublication(input, scope);
       if (intent.state === 'published')
         throw new PostboxError('CONFLICT', 'publication already confirmed');
       const metadata = store.getSharedRun(this.tenantId, intent.runId)!;
@@ -1481,7 +2045,7 @@ export class PoolInvitesService {
         `Git publication conflict: ${input.conflictingPaths.join(', ')}`.slice(0, 4096);
       store.putSharedRun(metadata);
       const conflict = { ...intent, state: 'conflict' as const, updatedAt: now.toISOString() };
-      this.savePublication(conflict);
+      this.savePublication(conflict, sourceAttempt);
       return this.publicationView(conflict);
     });
   }
@@ -1506,9 +2070,10 @@ export class PoolInvitesService {
       intent.sourceDigest !== input.sourceDigest
     )
       throw new PostboxError('STALE_ASSIGNMENT', 'matching publication intent required');
-    if (!this.acceptedPublication(intent, scope))
+    const acceptance = this.acceptedPublication(intent, scope);
+    if (!acceptance)
       throw new PostboxError('STALE_ASSIGNMENT', 'durable SHIP for that publication is required');
-    return intent;
+    return { intent, sourceAttempt: acceptance.sourceAttempt };
   }
 
   private publicationHistory(runId: string) {
@@ -1551,8 +2116,8 @@ export class PoolInvitesService {
     const read = () => {
       const now = this.clock.now();
       const scope = this.publicationScope(this.credential(bearer), input, now.getTime());
-      const intent = this.requireAcceptedPublication(input, scope);
-      return { scope, intent, now, tips: this.publicationHistory(intent.runId) };
+      const { intent, sourceAttempt } = this.requireAcceptedPublication(input, scope);
+      return { scope, intent, sourceAttempt, now, tips: this.publicationHistory(intent.runId) };
     };
     for (let attempt = 0; attempt < 2; attempt++) {
       const before = store.transaction(read);
@@ -1565,13 +2130,14 @@ export class PoolInvitesService {
         this.options.publicationGitConfig,
       );
       const result = store.transaction(() => {
-        const { scope, intent, now, tips } = read();
+        const { scope, intent, sourceAttempt, now, tips } = read();
         // A concurrent confirmation may have observed a more recent branch tip.
         // Recheck the evidence against current authority before persisting it.
         if (
           scope.revision !== before.scope.revision ||
           intent.assignmentId !== before.intent.assignmentId ||
           intent.integratedSha !== before.intent.integratedSha ||
+          sourceAttempt !== before.sourceAttempt ||
           canonicalCrewPayload(tips) !== canonicalCrewPayload(before.tips)
         )
           return;
@@ -1602,7 +2168,7 @@ export class PoolInvitesService {
           integratedSha: input.integratedSha,
           updatedAt: at,
         };
-        this.savePublication(published);
+        this.savePublication(published, sourceAttempt);
         if (intent.state === 'conflict') {
           const metadata = store.getSharedRun(this.tenantId, intent.runId)!;
           if (metadata.reconciliation) {
@@ -1628,7 +2194,7 @@ export class PoolInvitesService {
     input: Extract<PoolPublicationInput, { action: 'intent' }>,
     now: Date,
   ) {
-    const { assignment, task, coordination, scope } = this.currentAssignment(
+    const { assignment, task, coordination, scope, sourceAttempt } = this.currentAssignment(
       credential,
       input,
       now.getTime(),
@@ -1636,11 +2202,28 @@ export class PoolInvitesService {
     if (
       assignment.kind !== 'review' ||
       !task ||
-      currentOutcome(coordination, task)?.sourceDigest !== input.sourceDigest
+      currentOutcome(coordination, task, sourceAttempt)?.sourceDigest !== input.sourceDigest
     )
       throw new PostboxError('STALE_ASSIGNMENT', 'current review and matching source required');
     if (input.baseSha === input.reviewedSha)
       throw new PostboxError('BAD_REQUEST', 'reviewed commit must differ from its base');
+    if (sourceAttempt !== undefined) {
+      const attemptGit = this.options.store.getTaskAttemptGit(
+        this.tenantId,
+        input.runId,
+        task.id,
+        sourceAttempt,
+      );
+      if (
+        !attemptGit ||
+        attemptGit.baseSha !== input.baseSha ||
+        attemptGit.reviewedSha !== input.reviewedSha
+      )
+        throw new PostboxError(
+          'STALE_ASSIGNMENT',
+          'publication intent does not match pinned recheck git evidence',
+        );
+    }
     const { scopeId, runId, taskId, attempt, assignmentId, sourceDigest, baseSha, reviewedSha } =
       input;
     const prior = this.getPublication(input);
@@ -1682,7 +2265,7 @@ export class PoolInvitesService {
       integratedSha: null,
       updatedAt: now.toISOString(),
     };
-    this.savePublication(record);
+    this.savePublication(record, sourceAttempt);
     return this.publicationView(record);
   }
 
@@ -1699,17 +2282,34 @@ export class PoolInvitesService {
       task.attempt !== intent.attempt
     )
       return undefined;
-    const outcome = currentOutcome(metadata.coordination, task);
-    return outcome?.sourceDigest === intent.sourceDigest &&
-      dependencyAccepted(
-        store,
-        metadata.coordination,
-        task,
-        metadata.requiredChecks ?? scope.requiredChecks,
-        intent.assignmentId,
+    const accepted = acceptedTaskOutcome(
+      store,
+      metadata.coordination,
+      task,
+      metadata.requiredChecks ?? scope.requiredChecks,
+      intent.assignmentId,
+      scope.reviewIndependence,
+      metadata,
+    );
+    if (!accepted || accepted.outcome.sourceDigest !== intent.sourceDigest) return undefined;
+    if (accepted.sourceAttempt !== undefined) {
+      const attemptGit = store.getTaskAttemptGit(
+        this.tenantId,
+        intent.runId,
+        intent.taskId,
+        accepted.sourceAttempt,
+      );
+      if (
+        !attemptGit ||
+        attemptGit.baseSha !== intent.baseSha ||
+        attemptGit.reviewedSha !== intent.reviewedSha ||
+        (accepted.clearedRecheck &&
+          (intent.baseSha !== accepted.clearedRecheck.baseSha ||
+            intent.reviewedSha !== accepted.clearedRecheck.commitSha))
       )
-      ? outcome
-      : undefined;
+        return undefined;
+    }
+    return accepted;
   }
 
   private publicationView(
@@ -1748,23 +2348,35 @@ export class PoolInvitesService {
         );
   }
 
-  private savePublication(record: PublicationRecord): void {
+  private savePublication(record: PublicationRecord, sourceAttempt?: number): void {
     const { database, store } = this.options;
+    const isRecheck = sourceAttempt !== undefined;
+    if (
+      isRecheck &&
+      (!Number.isSafeInteger(sourceAttempt) ||
+        sourceAttempt < 0 ||
+        !Number.isSafeInteger(record.attempt) ||
+        record.attempt < 1 ||
+        sourceAttempt !== record.attempt - 1)
+    )
+      throw new PostboxError('CONFLICT', 'invalid recheck sourceAttempt for publication');
+    const gitAttempt = isRecheck ? sourceAttempt : record.attempt;
     if (!database) {
-      const { runId, taskId, attempt, baseSha, reviewedSha, integratedSha, updatedAt } = record;
-      const existing = store.getTaskAttemptGit(this.tenantId, runId, taskId, attempt);
+      const { runId, taskId, baseSha, reviewedSha, integratedSha, updatedAt } = record;
+      const existing = store.getTaskAttemptGit(this.tenantId, runId, taskId, gitAttempt);
       if (
-        existing &&
-        (existing.baseSha !== baseSha ||
-          (existing.reviewedSha !== null && existing.reviewedSha !== reviewedSha) ||
-          (existing.integratedSha !== null && existing.integratedSha !== integratedSha))
+        (isRecheck && !existing) ||
+        (existing &&
+          (existing.baseSha !== baseSha ||
+            (existing.reviewedSha !== null && existing.reviewedSha !== reviewedSha) ||
+            (existing.integratedSha !== null && existing.integratedSha !== integratedSha)))
       )
         throw new PostboxError('CONFLICT', 'publication does not match existing Git evidence');
       store.upsertTaskAttemptGit({
         tenantId: this.tenantId,
         crewRunId: runId,
         taskId,
-        attempt,
+        attempt: gitAttempt,
         baseSha,
         reviewedSha,
         integratedSha,
@@ -1774,19 +2386,30 @@ export class PoolInvitesService {
       store.afterCommit(() => this.publications.set(publicationKey(record), record));
       return;
     }
-    const row = { ...record, tenantId: this.tenantId };
-    const updated = database
-      .prepare(
-        `INSERT INTO task_attempt_git
-        (tenant_id, crew_run_id, task_id, attempt, base_sha, reviewed_sha, integrated_sha, updated_at)
-        VALUES (@tenantId, @runId, @taskId, @attempt, @baseSha, @reviewedSha, @integratedSha, @updatedAt)
-        ON CONFLICT(tenant_id, crew_run_id, task_id, attempt) DO UPDATE
-          SET reviewed_sha = excluded.reviewed_sha, integrated_sha = excluded.integrated_sha, updated_at = excluded.updated_at
-        WHERE task_attempt_git.base_sha = excluded.base_sha
-          AND (task_attempt_git.reviewed_sha IS NULL OR task_attempt_git.reviewed_sha = excluded.reviewed_sha)
-          AND (task_attempt_git.integrated_sha IS NULL OR task_attempt_git.integrated_sha = excluded.integrated_sha)`,
-      )
-      .run(row);
+    const row = { ...record, tenantId: this.tenantId, gitAttempt };
+    const updated = isRecheck
+      ? database
+          .prepare(
+            `UPDATE task_attempt_git
+            SET reviewed_sha = @reviewedSha, integrated_sha = @integratedSha, updated_at = @updatedAt
+            WHERE tenant_id = @tenantId AND crew_run_id = @runId AND task_id = @taskId AND attempt = @gitAttempt
+              AND base_sha = @baseSha
+              AND (reviewed_sha IS NULL OR reviewed_sha = @reviewedSha)
+              AND (integrated_sha IS NULL OR integrated_sha = @integratedSha)`,
+          )
+          .run(row)
+      : database
+          .prepare(
+            `INSERT INTO task_attempt_git
+            (tenant_id, crew_run_id, task_id, attempt, base_sha, reviewed_sha, integrated_sha, updated_at)
+            VALUES (@tenantId, @runId, @taskId, @attempt, @baseSha, @reviewedSha, @integratedSha, @updatedAt)
+            ON CONFLICT(tenant_id, crew_run_id, task_id, attempt) DO UPDATE
+              SET reviewed_sha = excluded.reviewed_sha, integrated_sha = excluded.integrated_sha, updated_at = excluded.updated_at
+            WHERE task_attempt_git.base_sha = excluded.base_sha
+              AND (task_attempt_git.reviewed_sha IS NULL OR task_attempt_git.reviewed_sha = excluded.reviewed_sha)
+              AND (task_attempt_git.integrated_sha IS NULL OR task_attempt_git.integrated_sha = excluded.integrated_sha)`,
+          )
+          .run(row);
     if (!updated.changes)
       throw new PostboxError('CONFLICT', 'publication does not match existing Git evidence');
     database
@@ -1826,6 +2449,7 @@ export class PoolInvitesService {
             metadata.taskLabels[task.id]!.integration,
             coordination,
             metadata.requiredChecks ?? scope.requiredChecks,
+            scope.reviewIndependence,
           )
           ? 'ready'
           : 'blocked'
@@ -2179,21 +2803,59 @@ export class PoolInvitesService {
       invitation.attempt !== task.attempt
     )
       throw staleAssignment();
+    let sourceAttempt: number | undefined;
     if (assignment.kind === 'work') {
       if (task.state !== 'claimed' || task.claimedBy !== member.id) throw staleAssignment();
     } else {
-      const outcome = currentOutcome(coordination, task);
-      if (
-        task.state !== 'completed' ||
-        !outcome?.sourceDigest ||
-        outcome.sourceDigest !== assignment.sourceDigest ||
-        outcome.checksDigest !== assignment.checksDigest ||
-        invitation.sourceDigest !== outcome.sourceDigest ||
-        invitation.checksDigest !== outcome.checksDigest
-      )
-        throw staleAssignment();
+      const anyRecheck = activeOrClearedRecheckForTask(metadata, task);
+      if (anyRecheck) {
+        const boundRecheck = boundRecheckForTaskReview({ metadata, task, mode: 'review_ready' });
+        if (!boundRecheck) throw staleAssignment();
+        const outcome = currentOutcome(coordination, task, boundRecheck.sourceAttempt);
+        const attemptGit = store.getTaskAttemptGit(
+          this.tenantId,
+          run.id,
+          task.id,
+          boundRecheck.sourceAttempt,
+        );
+        if (
+          !outcome?.sourceDigest ||
+          outcome.sourceDigest !== boundRecheck.sourceDigest ||
+          outcome.checksDigest !== boundRecheck.checksDigest ||
+          outcome.sourceDigest !== assignment.sourceDigest ||
+          outcome.checksDigest !== assignment.checksDigest ||
+          invitation.sourceDigest !== outcome.sourceDigest ||
+          invitation.checksDigest !== outcome.checksDigest ||
+          !attemptGit ||
+          attemptGit.baseSha !== boundRecheck.baseSha ||
+          attemptGit.reviewedSha !== boundRecheck.commitSha
+        )
+          throw staleAssignment();
+        sourceAttempt = boundRecheck.sourceAttempt;
+      } else {
+        const outcome = currentOutcome(coordination, task);
+        if (
+          task.state !== 'completed' ||
+          !outcome?.sourceDigest ||
+          outcome.sourceDigest !== assignment.sourceDigest ||
+          outcome.checksDigest !== assignment.checksDigest ||
+          invitation.sourceDigest !== outcome.sourceDigest ||
+          invitation.checksDigest !== outcome.checksDigest
+        )
+          throw staleAssignment();
+      }
     }
-    return { scope, session, metadata, coordination, assignment, task, member, invitation };
+    return {
+      scope,
+      session,
+      metadata,
+      coordination,
+      assignment,
+      task,
+      member,
+      invitation,
+      sourceAttempt,
+    };
   }
 
   private currentPlanningAuthorization(
@@ -2250,6 +2912,7 @@ export class PoolInvitesService {
     integration: boolean,
     coordination: SharedCoordinationState,
     requiredChecks: string[],
+    reviewIndependence?: SharedScopeRecord['reviewIndependence'],
   ): boolean {
     const { store } = this.options;
     const revisions = store.listCrewRecords(this.tenantId, task.crewRunId);
@@ -2274,6 +2937,7 @@ export class PoolInvitesService {
       })
     )
       return false;
+    const metadata = store.getSharedRun(this.tenantId, task.crewRunId);
     const tasks = store.listTasks(task.crewRunId);
     const dependencies = integration
       ? tasks.filter((entry) => entry.id !== task.id).map((entry) => entry.id)
@@ -2282,7 +2946,15 @@ export class PoolInvitesService {
       const dependency = tasks.find((entry) => entry.id === id);
       return (
         dependency !== undefined &&
-        dependencyAccepted(store, coordination, dependency, requiredChecks)
+        dependencyAccepted(
+          store,
+          coordination,
+          dependency,
+          requiredChecks,
+          undefined,
+          reviewIndependence,
+          metadata,
+        )
       );
     });
   }
@@ -2383,6 +3055,2396 @@ export class PoolInvitesService {
     const bytes = (snapshot as Record<string, unknown>)[name];
     if (typeof bytes !== 'string') throw missing();
     return Buffer.from(bytes, 'base64');
+  }
+
+  private async verificationBundleDir(): Promise<string> {
+    const directory =
+      this.options.verificationBundleDirectory ??
+      (this.options.artifactDirectory
+        ? join(this.options.artifactDirectory, 'verification-bundles')
+        : undefined);
+    if (!directory)
+      throw new PostboxError('NOT_FOUND', 'verification bundle storage is unavailable');
+    if (!isAbsolute(directory)) throw new Error('verification bundle directory must be absolute');
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    const stat = lstatSync(directory);
+    if (
+      !stat.isDirectory() ||
+      realpathSync(directory) !== directory ||
+      (stat.mode & 0o077) !== 0 ||
+      (process.getuid && stat.uid !== process.getuid())
+    )
+      throw new Error('verification bundle directory must be canonical and owner-private');
+    return directory;
+  }
+
+  private async runEphemeralGit(
+    cwd: string,
+    args: string[],
+    env: Record<string, string>,
+    stdin?: Buffer,
+    limits?: { maxStdoutBytes?: number; timeoutMs?: number },
+  ): Promise<Buffer> {
+    const maxStdoutBytes = limits?.maxStdoutBytes ?? VERIFICATION_BUNDLE_MAX_ENVELOPE_BYTES;
+    const timeoutMs = limits?.timeoutMs ?? VBUNDLE_GIT_TIMEOUT_MS;
+    const nullFile = process.platform === 'win32' ? 'NUL' : '/dev/null';
+    return new Promise<Buffer>((resolve, reject) => {
+      const child = spawn(
+        'git',
+        [
+          '-c',
+          `core.hooksPath=${nullFile}`,
+          '-c',
+          'core.fsmonitor=false',
+          '-c',
+          'core.untrackedCache=false',
+          '-c',
+          'commit.gpgSign=false',
+          '-c',
+          'protocol.ext.allow=never',
+          ...args,
+        ],
+        {
+          cwd,
+          shell: false,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          env: {
+            PATH: process.env.PATH ?? '/usr/bin:/bin',
+            GIT_TERMINAL_PROMPT: '0',
+            GIT_CONFIG_NOSYSTEM: '1',
+            GIT_CONFIG_GLOBAL: nullFile,
+            ...env,
+          },
+        },
+      );
+      const out: Buffer[] = [];
+      let outBytes = 0;
+      let errBytes = 0;
+      let settled = false;
+      const fail = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+        }
+        reject(err);
+      };
+      const timer = setTimeout(() => {
+        fail(new PostboxError('EXTERNAL_UNAVAILABLE', 'source-only tree verification timed out'));
+      }, timeoutMs);
+      child.stdout.on('data', (c: Buffer) => {
+        if (settled) return;
+        outBytes += c.length;
+        if (outBytes > maxStdoutBytes) {
+          fail(new PostboxError('BAD_REQUEST', 'source-only git output exceeds limit'));
+          return;
+        }
+        out.push(c);
+      });
+      child.stderr.on('data', (c: Buffer) => {
+        if (errBytes >= VBUNDLE_GIT_MAX_STDERR_BYTES) return;
+        errBytes += c.length;
+      });
+      child.on('error', (err) => fail(err));
+      child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (code === 0) resolve(Buffer.concat(out, outBytes));
+        else
+          reject(
+            new PostboxError(
+              'CONFLICT',
+              `source-only tree verification failed (${code ?? 'signal'})`,
+            ),
+          );
+      });
+      child.stdin.on('error', () => undefined);
+      if (stdin !== undefined) child.stdin.end(stdin);
+      else child.stdin.end();
+    });
+  }
+
+  private async isCommitOnAncestryRange(
+    repoPath: string,
+    rangeStart: string,
+    candidate: string,
+    rangeEnd: string,
+  ): Promise<boolean> {
+    if (!validSha(rangeStart) || !validSha(candidate) || !validSha(rangeEnd)) return false;
+    try {
+      const shallow = (
+        await this.runEphemeralGit(
+          repoPath,
+          ['rev-parse', '--is-shallow-repository'],
+          {},
+          undefined,
+          {
+            maxStdoutBytes: 1024,
+          },
+        )
+      )
+        .toString('utf8')
+        .trim();
+      if (shallow !== 'false') return false;
+      const startOk =
+        rangeStart === candidate || (await gitIsAncestor(repoPath, rangeStart, candidate));
+      if (!startOk) return false;
+      return candidate === rangeEnd || (await gitIsAncestor(repoPath, candidate, rangeEnd));
+    } catch {
+      return false;
+    }
+  }
+
+  private async isAuthorizedVerificationBase(
+    repoPath: string,
+    pin: { baseSha: string; integrationSha?: string | null },
+    baseSha: string,
+    taskAttemptBaseSha?: string,
+    previousReviewedSha?: string,
+  ): Promise<boolean> {
+    if (baseSha === pin.baseSha) return true;
+    if (
+      pin.integrationSha &&
+      pin.integrationSha !== pin.baseSha &&
+      baseSha === pin.integrationSha
+    ) {
+      return true;
+    }
+    if (previousReviewedSha && baseSha === previousReviewedSha) return true;
+    if (
+      taskAttemptBaseSha &&
+      taskAttemptBaseSha === baseSha &&
+      pin.integrationSha &&
+      pin.integrationSha !== pin.baseSha
+    ) {
+      return this.isCommitOnAncestryRange(repoPath, pin.baseSha, baseSha, pin.integrationSha);
+    }
+    return false;
+  }
+
+  /**
+   * Resolve and validate current C1a-equivalent stage authority and return a
+   * canonical snapshot string used to detect drift between pre-I/O check,
+   * commit, and post-I/O release.
+   */
+  private resolveVerificationStageSnapshot(params: {
+    scopeId: string;
+    runId: string;
+    stage: 'work' | 'review' | 'qa';
+    target: VerificationTargetIdentity;
+    workAssignmentId?: string;
+    requireActiveWorkAssignment?: boolean;
+    allowWaitingVerificationWorkAssignment?: boolean;
+    waitingJobId?: string;
+    waitingTransferKey?: string;
+    allowLegacyVerificationRecheck?: {
+      expectedTaskAttempt: number;
+      priorProducerAssignmentId: string;
+      policyDigest: string;
+      recheckId?: string;
+      recheckState?: SharedLegacyVerificationRecheckRecord['state'];
+      sourceAttempt?: number;
+      requiredChecksDigest?: string;
+      transferKey?: string;
+      jobId?: string;
+    };
+    job?: {
+      checkId: string;
+      profileVersion: string;
+      profileDigest: string;
+      policyDigest: string;
+      inputsDigest: string;
+      requiredChecksDigest: string;
+    };
+  }): {
+    scope: ReturnType<PoolInvitesService['options']['store']['getSharedScope']> & object;
+    metadata: ReturnType<PoolInvitesService['options']['store']['getSharedRun']> & object;
+    pin: NonNullable<ReturnType<PoolInvitesService['getRunPin']>>;
+    repoPath: string;
+    policy: NonNullable<
+      NonNullable<
+        ReturnType<PoolInvitesService['options']['store']['getSharedRun']>
+      >['effectiveVerificationPolicy']
+    >;
+    pinnedChecks: string[];
+    issueLabels: string[];
+    qaStage: string | null;
+    deliveryEnabled: boolean;
+    taskAttemptGit?: ReturnType<PoolInvitesService['options']['store']['getTaskAttemptGit']>;
+    previousAttemptGit?: ReturnType<PoolInvitesService['options']['store']['getTaskAttemptGit']>;
+    waitingCandidate?: SharedWaitingCandidateRecord;
+    snapshot: string;
+  } {
+    const scope = this.options.store.getSharedScope(this.tenantId, params.scopeId);
+    if (!scope?.enabled) {
+      throw new PostboxError('FORBIDDEN', 'repository scope is unavailable');
+    }
+    const metadata = this.options.store.getSharedRun(this.tenantId, params.runId);
+    if (!metadata?.coordination || metadata.scopeId !== scope.scopeId) {
+      throw new PostboxError('NOT_FOUND', 'shared run not found for verification bundle');
+    }
+    if (metadata.reconciliation?.blocked) {
+      throw new PostboxError('FORBIDDEN', 'repository execution is quarantined');
+    }
+    const run = this.options.store.getCrewRun(this.tenantId, params.runId);
+    if (!run || TERMINAL_RUN_STATES.has(run.state)) {
+      throw staleAssignment();
+    }
+    if (
+      params.target.kind === 'candidate' &&
+      metadata.taskLabels[params.target.taskId]?.deliveryMode === 'evidence_only'
+    ) {
+      throw new PostboxError(
+        'FORBIDDEN',
+        'evidence_only tasks remain disabled for verification bundles',
+      );
+    }
+    const policy = metadata.effectiveVerificationPolicy;
+    if (!policy) {
+      throw new PostboxError(
+        'FORBIDDEN',
+        'verification bundles require an admission-pinned effectiveVerificationPolicy',
+      );
+    }
+    const pin = this.getRunPin(params.runId);
+    if (!pin) {
+      throw new PostboxError(
+        'CONFLICT',
+        'coordinator run Git pin required for verification bundle',
+      );
+    }
+    const resolvedRepoPath = this.options.verificationBundleRepoPath?.({
+      owner: scope.owner,
+      repository: scope.repository,
+      installationId: scope.installationId,
+      repositoryId: scope.repositoryId,
+    });
+    if (
+      typeof resolvedRepoPath !== 'string' ||
+      resolvedRepoPath.trim().length === 0 ||
+      !isAbsolute(resolvedRepoPath)
+    ) {
+      throw new PostboxError(
+        'FORBIDDEN',
+        'coordinator repository authority required for verification bundle',
+      );
+    }
+    const canonicalList = (values: readonly string[]) =>
+      [...new Set(values)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const pinnedChecks = canonicalList(
+      pinnedStageChecks(
+        metadata,
+        params.stage,
+        params.target.kind === 'candidate' ? params.target.taskId : undefined,
+      ),
+    );
+    const issueLabels = canonicalList(
+      (metadata as { issueLabels?: readonly string[] }).issueLabels ?? [],
+    );
+    const qaStage = metadata.qaStage ?? scope.qaStage ?? null;
+    const deliveryEnabled = isDeliveryEnabled(metadata, scope, false);
+    if (params.stage === 'qa' && qaStage === 'off') {
+      throw new PostboxError('FORBIDDEN', 'qaStage is off; QA verification bundle is unavailable');
+    }
+    if (params.stage === 'qa' && !deliveryEnabled && pinnedChecks.length > 0) {
+      throw new PostboxError(
+        'DEPENDENCY_BLOCKED',
+        'delivery is disabled for required QA verification checks',
+      );
+    }
+    if (params.job) {
+      if (policy.policyDigest !== params.job.policyDigest) {
+        throw new PostboxError(
+          'CONFLICT',
+          'verification job policyDigest does not match pinned effectiveVerificationPolicy',
+        );
+      }
+      const checkPin = policy.checks[params.job.checkId];
+      if (!checkPin) {
+        throw new PostboxError(
+          'FORBIDDEN',
+          'verification job checkId has no pinned profile in effectiveVerificationPolicy',
+        );
+      }
+      if (checkPin.profileVersion !== params.job.profileVersion) {
+        throw new PostboxError(
+          'CONFLICT',
+          'verification job profileVersion does not match pinned check profile',
+        );
+      }
+      if (checkPin.profileDigest !== params.job.profileDigest) {
+        throw new PostboxError(
+          'CONFLICT',
+          'verification job profileDigest does not match pinned check profile',
+        );
+      }
+      if (
+        checkPin.inputsDigest !== undefined &&
+        checkPin.inputsDigest !== params.job.inputsDigest
+      ) {
+        throw new PostboxError(
+          'CONFLICT',
+          'verification job inputsDigest does not match pinned check inputs',
+        );
+      }
+    }
+    const policyDigest = policy.policyDigest;
+    const assignments = metadata.coordination.assignments ?? [];
+    const outcomes = metadata.coordination.outcomes ?? [];
+
+    if (params.stage === 'work') {
+      if (
+        params.target.kind !== 'candidate' ||
+        params.target.scopeId !== scope.scopeId ||
+        params.target.runId !== params.runId
+      ) {
+        throw new PostboxError('CONFLICT', 'work bundle target identity mismatch');
+      }
+      const target = params.target;
+      const task = this.options.store.getTask(this.tenantId, target.taskId);
+      if (!task || task.crewRunId !== params.runId || task.attempt !== target.workAttempt) {
+        throw new PostboxError(
+          'CONFLICT',
+          'work bundle target does not match current task attempt',
+        );
+      }
+      const taskAttemptGit = this.options.store.getTaskAttemptGit(
+        this.tenantId,
+        params.runId,
+        target.taskId,
+        target.workAttempt,
+      );
+      const previousAttemptGit =
+        target.workAttempt > 0
+          ? this.options.store.getTaskAttemptGit(
+              this.tenantId,
+              params.runId,
+              target.taskId,
+              target.workAttempt - 1,
+            )
+          : undefined;
+      if (taskAttemptGit) {
+        if (taskAttemptGit.baseSha !== target.baseSha) {
+          throw new PostboxError('CONFLICT', 'work target baseSha disagrees with taskAttemptGit');
+        }
+        if (taskAttemptGit.reviewedSha && taskAttemptGit.reviewedSha !== target.commitSha) {
+          throw new PostboxError('CONFLICT', 'work target commitSha disagrees with taskAttemptGit');
+        }
+      }
+      const waitingCandidate = params.allowWaitingVerificationWorkAssignment
+        ? metadata.coordination.waitingCandidates?.find(
+            (entry) =>
+              entry.taskId === target.taskId &&
+              entry.workAttempt === target.workAttempt &&
+              entry.baseSha === target.baseSha &&
+              entry.commitSha === target.commitSha &&
+              entry.treeSha === target.treeSha &&
+              entry.sourceDigest === target.sourceDigest &&
+              entry.originalProducerMemberId === target.originalProducerMemberId &&
+              entry.originalProducerUserId === target.originalProducerUserId &&
+              entry.policyDigest === policyDigest &&
+              (params.waitingTransferKey === undefined ||
+                entry.transferKey === params.waitingTransferKey) &&
+              (params.waitingJobId === undefined ||
+                entry.verificationJobIds.includes(params.waitingJobId)),
+          )
+        : undefined;
+      const workAssignment = assignments.find(
+        (entry) =>
+          entry.kind === 'work' &&
+          entry.scopeId === scope.scopeId &&
+          entry.runId === params.runId &&
+          entry.taskId === target.taskId &&
+          entry.attempt === target.workAttempt &&
+          (entry.state === 'active' ||
+            (entry.state === 'waiting_verification' &&
+              waitingCandidate?.originalAssignmentId === entry.assignmentId)) &&
+          (params.workAssignmentId === undefined || entry.assignmentId === params.workAssignmentId),
+      );
+      if (params.requireActiveWorkAssignment !== false && !workAssignment) {
+        throw new PostboxError('DEPENDENCY_BLOCKED', 'active work assignment pin is required');
+      }
+      if (workAssignment) {
+        if (
+          target.originalProducerMemberId !== workAssignment.memberId ||
+          target.originalProducerUserId !== workAssignment.userId
+        ) {
+          throw new PostboxError(
+            'CONFLICT',
+            'work target producer does not match active assignment',
+          );
+        }
+        if (
+          workAssignment.sourceDigest !== undefined &&
+          target.sourceDigest !== workAssignment.sourceDigest
+        ) {
+          throw new PostboxError(
+            'CONFLICT',
+            'work target sourceDigest disagrees with active assignment',
+          );
+        }
+      }
+      const snapshot = canonicalCrewPayload({
+        stage: 'work',
+        target,
+        repoPath: resolvedRepoPath,
+        policyDigest,
+        pinnedChecks,
+        issueLabels,
+        qaStage,
+        deliveryEnabled,
+        pinBaseSha: pin.baseSha,
+        pinIntegrationSha: pin.integrationSha ?? null,
+        taskAttempt: task.attempt,
+        workAssignmentId: workAssignment?.assignmentId ?? null,
+        workAssignmentState: workAssignment?.state ?? null,
+        workAssignmentSourceDigest: workAssignment?.sourceDigest ?? null,
+        waitingCandidateId: waitingCandidate?.waitingCandidateId ?? null,
+        waitingCandidateResumeState: waitingCandidate?.resumeState ?? null,
+        taskAttemptBaseSha: taskAttemptGit?.baseSha ?? null,
+        taskAttemptReviewedSha: taskAttemptGit?.reviewedSha ?? null,
+        prevReviewedSha: previousAttemptGit?.reviewedSha ?? null,
+      });
+      return {
+        scope,
+        metadata,
+        pin,
+        repoPath: resolvedRepoPath,
+        policy,
+        pinnedChecks,
+        issueLabels,
+        qaStage,
+        deliveryEnabled,
+        taskAttemptGit,
+        previousAttemptGit,
+        waitingCandidate,
+        snapshot,
+      };
+    }
+
+    if (params.stage === 'review') {
+      if (
+        params.target.kind !== 'candidate' ||
+        params.target.scopeId !== scope.scopeId ||
+        params.target.runId !== params.runId
+      ) {
+        throw new PostboxError('BAD_REQUEST', 'review bundle requires matching candidate target');
+      }
+      const target = params.target;
+      const task = this.options.store.getTask(this.tenantId, target.taskId);
+      const legacyRecheck = params.allowLegacyVerificationRecheck;
+      const persistedRecheck =
+        legacyRecheck?.recheckId !== undefined && task
+          ? boundActiveRecheckForCandidate({
+              metadata,
+              task,
+              target,
+              policyDigest,
+              job: {
+                ...(legacyRecheck.jobId !== undefined ? { jobId: legacyRecheck.jobId } : {}),
+                policyDigest: params.job?.policyDigest ?? legacyRecheck.policyDigest,
+                requiredChecksDigest:
+                  params.job?.requiredChecksDigest ?? legacyRecheck.requiredChecksDigest ?? '',
+                ...(legacyRecheck.transferKey !== undefined
+                  ? { transferKey: legacyRecheck.transferKey }
+                  : {}),
+              },
+            })
+          : undefined;
+      const taskAssignmentIds =
+        legacyRecheck && task
+          ? new Set(
+              assignments
+                .filter((entry) => entry.taskId === task.id)
+                .map((entry) => entry.assignmentId),
+            )
+          : new Set<string>();
+      const hasLegacyRecheckConflict = Boolean(
+        legacyRecheck &&
+        task &&
+        (outcomes.some((entry) => entry.taskId === task.id && entry.attempt === task.attempt) ||
+          metadata.coordination.quarantines.some(
+            (entry) =>
+              entry.assignmentId === legacyRecheck.priorProducerAssignmentId ||
+              taskAssignmentIds.has(entry.assignmentId),
+          )),
+      );
+      const recheckMatched = Boolean(
+        legacyRecheck &&
+        task &&
+        task.crewRunId === params.runId &&
+        (task.state === 'blocked' || task.state === 'needs_human') &&
+        Number.isSafeInteger(task.attempt) &&
+        task.attempt >= 1 &&
+        Number.isSafeInteger(legacyRecheck.expectedTaskAttempt) &&
+        task.attempt === legacyRecheck.expectedTaskAttempt &&
+        Number.isSafeInteger(target.workAttempt) &&
+        target.workAttempt >= 0 &&
+        target.workAttempt === task.attempt - 1 &&
+        policyDigest === legacyRecheck.policyDigest &&
+        !hasLegacyRecheckConflict &&
+        (legacyRecheck.recheckId === undefined ||
+          (persistedRecheck !== undefined &&
+            persistedRecheck.recheckId === legacyRecheck.recheckId &&
+            persistedRecheck.state === legacyRecheck.recheckState &&
+            persistedRecheck.priorProducerAssignmentId ===
+              legacyRecheck.priorProducerAssignmentId &&
+            persistedRecheck.sourceAttempt === target.workAttempt &&
+            persistedRecheck.requiredChecksDigest === legacyRecheck.requiredChecksDigest &&
+            persistedRecheck.transferKey === legacyRecheck.transferKey)),
+      );
+      if (
+        !task ||
+        task.crewRunId !== params.runId ||
+        (!recheckMatched && task.attempt !== target.workAttempt)
+      ) {
+        throw new PostboxError(
+          'CONFLICT',
+          'review bundle target does not match current task attempt',
+        );
+      }
+      const outcome = outcomes.find(
+        (entry) =>
+          entry.taskId === target.taskId &&
+          entry.attempt === target.workAttempt &&
+          entry.outcome === 'completed',
+      );
+      if (!outcome || !outcome.sourceDigest) {
+        throw new PostboxError(
+          'DEPENDENCY_BLOCKED',
+          'current completed work outcome with sourceDigest pin is required for review bundle',
+        );
+      }
+      if (outcome.sourceDigest !== target.sourceDigest) {
+        throw new PostboxError(
+          'CONFLICT',
+          'review target sourceDigest disagrees with completed outcome',
+        );
+      }
+      const workAssignment = assignments.find(
+        (entry) =>
+          entry.assignmentId === outcome.assignmentId &&
+          entry.kind === 'work' &&
+          entry.scopeId === scope.scopeId &&
+          entry.runId === params.runId &&
+          entry.taskId === target.taskId &&
+          entry.attempt === target.workAttempt &&
+          (entry.state === 'completed' ||
+            (recheckMatched &&
+              legacyRecheck &&
+              entry.assignmentId === legacyRecheck.priorProducerAssignmentId &&
+              entry.state === 'fenced')),
+      );
+      if (!workAssignment) {
+        throw new PostboxError(
+          'DEPENDENCY_BLOCKED',
+          'completed work assignment referenced by outcome is required for review bundle',
+        );
+      }
+      if (
+        target.originalProducerMemberId !== workAssignment.memberId ||
+        target.originalProducerUserId !== workAssignment.userId
+      ) {
+        throw new PostboxError(
+          'CONFLICT',
+          'review target producer disagrees with completed work assignment',
+        );
+      }
+      const taskAttemptGit = this.options.store.getTaskAttemptGit(
+        this.tenantId,
+        params.runId,
+        target.taskId,
+        target.workAttempt,
+      );
+      if (!taskAttemptGit || !taskAttemptGit.reviewedSha || !validSha(taskAttemptGit.reviewedSha)) {
+        throw new PostboxError(
+          'DEPENDENCY_BLOCKED',
+          'pinned taskAttemptGit with reviewedSha is required for review bundle',
+        );
+      }
+      if (taskAttemptGit.baseSha !== target.baseSha) {
+        throw new PostboxError('CONFLICT', 'review target baseSha disagrees with taskAttemptGit');
+      }
+      if (taskAttemptGit.reviewedSha !== target.commitSha) {
+        throw new PostboxError(
+          'CONFLICT',
+          'review target commitSha disagrees with pinned reviewedSha',
+        );
+      }
+      const previousAttemptGit =
+        target.workAttempt > 0
+          ? this.options.store.getTaskAttemptGit(
+              this.tenantId,
+              params.runId,
+              target.taskId,
+              target.workAttempt - 1,
+            )
+          : undefined;
+      const snapshot = canonicalCrewPayload({
+        stage: 'review',
+        target,
+        repoPath: resolvedRepoPath,
+        policyDigest,
+        pinnedChecks,
+        issueLabels,
+        qaStage,
+        deliveryEnabled,
+        pinBaseSha: pin.baseSha,
+        pinIntegrationSha: pin.integrationSha ?? null,
+        taskAttempt: task.attempt,
+        outcomeAssignmentId: outcome.assignmentId,
+        outcomeSourceDigest: outcome.sourceDigest,
+        workAssignmentMemberId: workAssignment.memberId,
+        workAssignmentUserId: workAssignment.userId,
+        taskAttemptBaseSha: taskAttemptGit.baseSha,
+        taskAttemptReviewedSha: taskAttemptGit.reviewedSha,
+        prevReviewedSha: previousAttemptGit?.reviewedSha ?? null,
+        legacyRecheckMatched: recheckMatched,
+        legacyRecheckId: recheckMatched ? (persistedRecheck?.recheckId ?? null) : null,
+        legacyRecheckState: recheckMatched ? (persistedRecheck?.state ?? null) : null,
+        legacyRecheckProducerAssignmentId: recheckMatched
+          ? (legacyRecheck?.priorProducerAssignmentId ?? null)
+          : null,
+        legacyRecheckRequiredChecksDigest: recheckMatched
+          ? (persistedRecheck?.requiredChecksDigest ?? null)
+          : null,
+        legacyRecheckTransferKey: recheckMatched ? (persistedRecheck?.transferKey ?? null) : null,
+      });
+      return {
+        scope,
+        metadata,
+        pin,
+        repoPath: resolvedRepoPath,
+        policy,
+        pinnedChecks,
+        issueLabels,
+        qaStage,
+        deliveryEnabled,
+        taskAttemptGit,
+        previousAttemptGit,
+        snapshot,
+      };
+    }
+
+    // stage === 'qa'
+    if (
+      params.target.kind !== 'integrated_qa' ||
+      params.target.scopeId !== scope.scopeId ||
+      params.target.runId !== params.runId
+    ) {
+      throw new PostboxError('BAD_REQUEST', 'qa bundle requires matching integrated_qa target');
+    }
+    if (metadata.qaState !== 'in_qa') {
+      throw new PostboxError('CONFLICT', 'run qaState is not in_qa for QA verification bundle');
+    }
+    if (
+      !metadata.reviewedIntegrationSha ||
+      !validSha(metadata.reviewedIntegrationSha) ||
+      !metadata.reviewedIntegrationTreeSha ||
+      !validSha(metadata.reviewedIntegrationTreeSha) ||
+      typeof metadata.qaAttempt !== 'number' ||
+      !Number.isSafeInteger(metadata.qaAttempt) ||
+      metadata.qaAttempt < 0
+    ) {
+      throw new PostboxError(
+        'DEPENDENCY_BLOCKED',
+        'complete current QA integration pins are required for qa bundle',
+      );
+    }
+    if (
+      !pin.integrationSha ||
+      !validSha(pin.integrationSha) ||
+      pin.integrationSha === pin.baseSha ||
+      pin.integrationSha !== metadata.reviewedIntegrationSha
+    ) {
+      throw new PostboxError(
+        'CONFLICT',
+        'reviewed integration commit does not match pinned run Git integration SHA',
+      );
+    }
+    if (
+      params.target.qaAttempt !== metadata.qaAttempt ||
+      params.target.integratedCommitSha !== metadata.reviewedIntegrationSha ||
+      params.target.integratedTreeSha !== metadata.reviewedIntegrationTreeSha
+    ) {
+      throw new PostboxError('CONFLICT', 'qa target coordinates do not match current QA pins');
+    }
+    const snapshot = canonicalCrewPayload({
+      stage: 'qa',
+      target: params.target,
+      repoPath: resolvedRepoPath,
+      policyDigest,
+      pinnedChecks,
+      issueLabels,
+      qaStage,
+      deliveryEnabled,
+      pinBaseSha: pin.baseSha,
+      pinIntegrationSha: pin.integrationSha,
+      qaState: metadata.qaState,
+      qaAttempt: metadata.qaAttempt,
+      reviewedIntegrationSha: metadata.reviewedIntegrationSha,
+      reviewedIntegrationTreeSha: metadata.reviewedIntegrationTreeSha,
+    });
+    return {
+      scope,
+      metadata,
+      pin,
+      repoPath: resolvedRepoPath,
+      policy,
+      pinnedChecks,
+      issueLabels,
+      qaStage,
+      deliveryEnabled,
+      snapshot,
+    };
+  }
+
+  private assertJobRequiredChecksMatch(params: {
+    stage: 'work' | 'review' | 'qa';
+    policy: NonNullable<
+      NonNullable<
+        ReturnType<PoolInvitesService['options']['store']['getSharedRun']>
+      >['effectiveVerificationPolicy']
+    >;
+    pinnedChecks: readonly string[];
+    issueLabels: readonly string[];
+    qaStage: string | null;
+    deliveryEnabled: boolean;
+    actualPaths: readonly string[];
+    job: {
+      checkId: string;
+      profileVersion: string;
+      profileDigest: string;
+      policyDigest: string;
+      inputsDigest: string;
+      requiredChecksDigest: string;
+    };
+  }): void {
+    const requiredChecks = deriveStageChecksWithActualPaths(params.policy, {
+      issueLabels: params.issueLabels,
+      actualPaths: params.actualPaths,
+      currentChecks: params.pinnedChecks,
+      stage: params.stage,
+    });
+    if (!params.pinnedChecks.every((checkId) => requiredChecks.includes(checkId))) {
+      throw new PostboxError('CONFLICT', 'stage verification policy violated monotonicity');
+    }
+    if (
+      params.stage === 'qa' &&
+      (params.qaStage === 'off' || !params.deliveryEnabled) &&
+      requiredChecks.length > 0
+    ) {
+      throw new PostboxError(
+        'DEPENDENCY_BLOCKED',
+        'delivery is disabled or qaStage is off for required QA verification checks',
+      );
+    }
+    if (requiredChecks.length === 0 || !requiredChecks.includes(params.job.checkId)) {
+      throw new PostboxError(
+        'FORBIDDEN',
+        'verification check is not in the coordinator-resolved stage check set',
+      );
+    }
+    const uniqueSortedChecks = [...new Set(requiredChecks)].sort((a, b) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
+    const expectedEntries = uniqueSortedChecks.map((id) => {
+      const checkPin = params.policy.checks[id];
+      if (!checkPin) {
+        throw new PostboxError(
+          'CONFLICT',
+          'resolved stage check is missing profile pin in effectiveVerificationPolicy',
+        );
+      }
+      return {
+        checkId: id,
+        stage: params.stage,
+        profileVersion: checkPin.profileVersion,
+        profileDigest: checkPin.profileDigest,
+      };
+    });
+    const expectedDigest = createHash('sha256')
+      .update(canonicalCrewPayload(expectedEntries))
+      .digest('hex');
+    if (params.job.requiredChecksDigest !== expectedDigest) {
+      throw new PostboxError(
+        'CONFLICT',
+        'verification job requiredChecksDigest does not match complete resolved stage checks',
+      );
+    }
+  }
+
+  private async resolveActualDiffPathsFromRepo(
+    repoPath: string,
+    baseSha: string,
+    commitSha: string,
+  ): Promise<string[]> {
+    const rawDiff = await this.runEphemeralGit(
+      repoPath,
+      [
+        'diff-tree',
+        '-r',
+        '--no-commit-id',
+        '--no-renames',
+        '-z',
+        '--raw',
+        '--no-ext-diff',
+        baseSha,
+        commitSha,
+        '--',
+      ],
+      {},
+    );
+    const paths: string[] = [];
+    let offset = 0;
+    while (offset < rawDiff.length) {
+      const metaEnd = rawDiff.indexOf(0, offset);
+      if (metaEnd === -1) throw new PostboxError('CONFLICT', 'malformed diff-tree record');
+      const pathEnd = rawDiff.indexOf(0, metaEnd + 1);
+      if (pathEnd === -1) throw new PostboxError('CONFLICT', 'malformed diff-tree path');
+      paths.push(decodeStrictGitPath(rawDiff.subarray(metaEnd + 1, pathEnd), 'diff-tree path'));
+      offset = pathEnd + 1;
+    }
+    return [...new Set(paths)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  }
+
+  private async resolveActualDiffPathsFromTreeBundle(
+    repoPath: string,
+    baseSha: string,
+    files: readonly VerificationSourceBundleEntry[],
+    deletions: readonly string[],
+  ): Promise<string[]> {
+    const rawTree = await this.runEphemeralGit(
+      repoPath,
+      ['ls-tree', '-r', '-z', '--full-tree', `${baseSha}^{tree}`],
+      {},
+      undefined,
+      { maxStdoutBytes: SOURCE_BUNDLE_MAX_RAW_BYTES },
+    );
+    const baseEntries = new Map<string, { gitMode: string; oid: string }>();
+    let offset = 0;
+    while (offset < rawTree.length) {
+      const recordEnd = rawTree.indexOf(0, offset);
+      if (recordEnd === -1) throw new PostboxError('CONFLICT', 'malformed ls-tree record');
+      const record = rawTree.subarray(offset, recordEnd);
+      offset = recordEnd + 1;
+      const tabIdx = record.indexOf(0x09);
+      if (tabIdx === -1) throw new PostboxError('CONFLICT', 'malformed ls-tree path separator');
+      const meta = record.subarray(0, tabIdx).toString('utf8');
+      const filePath = decodeStrictGitPath(record.subarray(tabIdx + 1), 'ls-tree path');
+      const match = VBUNDLE_LS_TREE_META.exec(meta);
+      if (!match) throw new PostboxError('CONFLICT', 'unexpected ls-tree format');
+      const [, gitMode, objectType, oid] = match;
+      if (objectType === 'blob' && gitMode && oid) {
+        baseEntries.set(filePath, { gitMode, oid });
+      }
+    }
+    const changed = new Set<string>(deletions);
+    const sampleOid = baseEntries.values().next().value?.oid;
+    const hashAlgo = sampleOid && sampleOid.length === 64 ? 'sha256' : 'sha1';
+    const seen = new Set<string>();
+    for (const entry of files) {
+      seen.add(entry.path);
+      const prev = baseEntries.get(entry.path);
+      const gitMode = entry.mode === 'executable' ? '100755' : '100644';
+      if (!prev || prev.gitMode !== gitMode) {
+        changed.add(entry.path);
+        continue;
+      }
+      const bytes = Buffer.from(entry.bytes, 'base64');
+      const blobOid = createHash(hashAlgo)
+        .update(Buffer.from(`blob ${bytes.length}\0`, 'utf8'))
+        .update(bytes)
+        .digest('hex');
+      if (blobOid !== prev.oid) {
+        changed.add(entry.path);
+      }
+    }
+    for (const basePath of baseEntries.keys()) {
+      if (!seen.has(basePath)) changed.add(basePath);
+    }
+    return [...changed].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  }
+
+  private async materializeFullTreeFromGitTree(
+    cwd: string,
+    treeSha: string,
+    env: Record<string, string>,
+    deletions: readonly string[],
+  ): Promise<{
+    sortedFiles: VerificationSourceBundleEntry[];
+    sortedDeletions: string[];
+  }> {
+    const rawTree = await this.runEphemeralGit(
+      cwd,
+      ['ls-tree', '-r', '-z', '--full-tree', treeSha],
+      env,
+      undefined,
+      { maxStdoutBytes: SOURCE_BUNDLE_MAX_RAW_BYTES },
+    );
+    const files: VerificationSourceBundleEntry[] = [];
+    let totalRawBytes = 0;
+    let offset = 0;
+    while (offset < rawTree.length) {
+      const recordEnd = rawTree.indexOf(0, offset);
+      if (recordEnd === -1) throw new PostboxError('CONFLICT', 'malformed ls-tree record');
+      const record = rawTree.subarray(offset, recordEnd);
+      offset = recordEnd + 1;
+      const tabIdx = record.indexOf(0x09);
+      if (tabIdx === -1) throw new PostboxError('CONFLICT', 'malformed ls-tree path separator');
+      const meta = record.subarray(0, tabIdx).toString('utf8');
+      let filePath: string;
+      try {
+        filePath = decodeStrictGitPath(record.subarray(tabIdx + 1), 'ls-tree path');
+      } catch (error) {
+        throw new PostboxError(
+          'BAD_REQUEST',
+          error instanceof Error ? error.message : 'invalid UTF-8 path in Git tree',
+        );
+      }
+      const match = VBUNDLE_LS_TREE_META.exec(meta);
+      if (!match) throw new PostboxError('CONFLICT', 'unexpected ls-tree format');
+      const [, gitMode, objectType, oid] = match;
+      if (objectType !== 'blob' || (gitMode !== '100644' && gitMode !== '100755')) {
+        throw new PostboxError(
+          'BAD_REQUEST',
+          'source-only bundle forbids symlinks, submodules, and special Git modes',
+        );
+      }
+      if (!oid || !validSha(oid)) {
+        throw new PostboxError('CONFLICT', 'invalid committed tree blob SHA');
+      }
+      try {
+        validateSourceOnlyBundlePath(filePath);
+      } catch (error) {
+        throw new PostboxError(
+          'BAD_REQUEST',
+          error instanceof Error ? error.message : 'forbidden source-only path',
+        );
+      }
+      if (files.length + deletions.length >= VBUNDLE_MAX_FILES) {
+        throw new PostboxError('BAD_REQUEST', 'source-only bundle file count exceeds limit');
+      }
+      const blob = await this.runEphemeralGit(cwd, ['cat-file', 'blob', oid], env, undefined, {
+        maxStdoutBytes: VBUNDLE_MAX_FILE_BYTES,
+      });
+      if (blob.length > VBUNDLE_MAX_FILE_BYTES) {
+        throw new PostboxError(
+          'BAD_REQUEST',
+          'source-only bundle file exceeds per-file size limit',
+        );
+      }
+      totalRawBytes += blob.length;
+      if (totalRawBytes > SOURCE_BUNDLE_MAX_RAW_BYTES) {
+        throw new PostboxError('BAD_REQUEST', 'source-only bundle exceeds maximum raw byte limit');
+      }
+      try {
+        assertAllowedSourceOnlyContent(blob, filePath);
+      } catch (error) {
+        throw new PostboxError(
+          'BAD_REQUEST',
+          error instanceof Error ? error.message : 'forbidden content in source-only bundle',
+        );
+      }
+      files.push({
+        path: filePath,
+        bytes: blob.toString('base64'),
+        mode: gitMode === '100755' ? 'executable' : 'file',
+      });
+    }
+    try {
+      const validated = validateSourceOnlyBundleEntries(files, deletions);
+      return {
+        sortedFiles: validated.sortedFiles,
+        sortedDeletions: validated.sortedDeletions,
+      };
+    } catch (error) {
+      throw new PostboxError(
+        'BAD_REQUEST',
+        error instanceof Error ? error.message : 'invalid source-only tree bundle',
+      );
+    }
+  }
+
+  private async verifySourceOnlyDeltaAgainstBase(
+    repoPath: string,
+    repositoryId: string,
+    baseSha: string,
+    commitSha: string,
+    target: VerificationTargetIdentity,
+    claimedTreeSha: string,
+    claimedSourceDigest: string,
+    files: readonly VerificationSourceBundleEntry[],
+    deletions: readonly string[],
+  ): Promise<{
+    sortedFiles: VerificationSourceBundleEntry[];
+    sortedDeletions: string[];
+    diffEntries: VerifiedDiffEntry[];
+    actualPaths: string[];
+    diffDigest: string;
+  }> {
+    if (!isAbsolute(repoPath)) {
+      throw new PostboxError('FORBIDDEN', 'authorized absolute repository path is required');
+    }
+    if (!validSha(baseSha) || !validSha(claimedTreeSha)) {
+      throw new PostboxError('BAD_REQUEST', 'invalid Git SHA coordinates');
+    }
+    const repoGitDir = (await runGit(repoPath, ['rev-parse', '--absolute-git-dir'])).stdout.trim();
+    const repoObjectsDir = (
+      await runGit(repoPath, ['rev-parse', '--path-format=absolute', '--git-path', 'objects'])
+    ).stdout.trim();
+    const scratch = await mkdtemp(join(tmpdir(), 'postbox-vbundle-idx-'));
+    const tempObjects = join(scratch, 'objects');
+    const indexFile = join(scratch, 'index');
+    try {
+      await mkdir(tempObjects, { mode: 0o700 });
+      const env = {
+        GIT_DIR: repoGitDir,
+        GIT_INDEX_FILE: indexFile,
+        GIT_OBJECT_DIRECTORY: tempObjects,
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: repoObjectsDir,
+      };
+      // Start strictly from coordinator-authorized baseSha^{tree}.
+      await this.runEphemeralGit(scratch, ['read-tree', `${baseSha}^{tree}`], env);
+      const indexUpdates: Buffer[] = [];
+      for (const entry of files) {
+        const blobOid = (
+          await this.runEphemeralGit(
+            scratch,
+            ['hash-object', '-w', '--stdin'],
+            env,
+            Buffer.from(entry.bytes, 'base64'),
+            { maxStdoutBytes: 1024 },
+          )
+        )
+          .toString('utf8')
+          .trim();
+        const gitMode = entry.mode === 'executable' ? '100755' : '100644';
+        indexUpdates.push(Buffer.from(`${gitMode} ${blobOid}\t${entry.path}\0`, 'utf8'));
+      }
+      for (const delPath of deletions) {
+        indexUpdates.push(Buffer.from(`0 ${'0'.repeat(40)}\t${delPath}\0`, 'utf8'));
+      }
+      if (indexUpdates.length > 0) {
+        await this.runEphemeralGit(
+          scratch,
+          ['update-index', '-z', '--index-info'],
+          env,
+          Buffer.concat(indexUpdates),
+          { maxStdoutBytes: 1024 },
+        );
+      }
+      const computedTreeSha = (
+        await this.runEphemeralGit(scratch, ['write-tree'], env, undefined, {
+          maxStdoutBytes: 1024,
+        })
+      )
+        .toString('utf8')
+        .trim();
+      if (computedTreeSha !== claimedTreeSha) {
+        throw new PostboxError(
+          'CONFLICT',
+          'computed source tree SHA does not match claimed treeSha',
+        );
+      }
+      const rawDiff = await this.runEphemeralGit(
+        scratch,
+        [
+          'diff-tree',
+          '-r',
+          '--no-commit-id',
+          '--no-renames',
+          '-z',
+          '--raw',
+          '--no-ext-diff',
+          baseSha,
+          computedTreeSha,
+          '--',
+        ],
+        env,
+      );
+      const manifestFiles: Array<{
+        path: string;
+        digest: string;
+        mode: 'file' | 'executable' | 'deleted';
+      }> = [];
+      const diffDeletions: string[] = [];
+      let offset = 0;
+      while (offset < rawDiff.length) {
+        const metaEnd = rawDiff.indexOf(0, offset);
+        if (metaEnd === -1) throw new PostboxError('CONFLICT', 'malformed diff-tree record');
+        const meta = rawDiff.subarray(offset, metaEnd).toString('utf8');
+        const pathEnd = rawDiff.indexOf(0, metaEnd + 1);
+        if (pathEnd === -1) throw new PostboxError('CONFLICT', 'malformed diff-tree path');
+        let filePath: string;
+        try {
+          filePath = decodeStrictGitPath(rawDiff.subarray(metaEnd + 1, pathEnd), 'diff-tree path');
+        } catch (error) {
+          throw new PostboxError(
+            'BAD_REQUEST',
+            error instanceof Error ? error.message : 'invalid UTF-8 path in Git diff-tree',
+          );
+        }
+        offset = pathEnd + 1;
+        const match = VBUNDLE_DIFF_META.exec(meta);
+        if (!match) throw new PostboxError('CONFLICT', 'unexpected diff-tree format');
+        const [, , newMode, , newOid, status] = match;
+        if (status === 'D') {
+          diffDeletions.push(filePath);
+          manifestFiles.push({
+            path: filePath,
+            digest: createHash('sha256').update('').digest('hex'),
+            mode: 'deleted',
+          });
+          continue;
+        }
+        if (newMode !== '100644' && newMode !== '100755') {
+          throw new PostboxError(
+            'BAD_REQUEST',
+            'source-only bundle cannot introduce symlink, submodule, or special mode',
+          );
+        }
+        const blob = await this.runEphemeralGit(
+          scratch,
+          ['cat-file', 'blob', newOid!],
+          env,
+          undefined,
+          {
+            maxStdoutBytes: VBUNDLE_MAX_FILE_BYTES,
+          },
+        );
+        manifestFiles.push({
+          path: filePath,
+          digest: createHash('sha256').update(blob).digest('hex'),
+          mode: newMode === '100755' ? 'executable' : 'file',
+        });
+      }
+      manifestFiles.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+      const computedSourceDigest = createHash('sha256')
+        .update(
+          canonicalCrewPayload({
+            repositoryId,
+            baseRevision: baseSha,
+            files: manifestFiles,
+          }),
+        )
+        .digest('hex');
+      if (computedSourceDigest !== claimedSourceDigest) {
+        throw new PostboxError(
+          'CONFLICT',
+          'computed sourceDigest does not match claimed sourceDigest',
+        );
+      }
+      const renameDiffRaw = await this.runEphemeralGit(
+        scratch,
+        ['diff-tree', '-r', '-M', '-z', '--raw', '--no-ext-diff', baseSha, computedTreeSha, '--'],
+        env,
+      );
+      let parsedDiff: ReturnType<typeof parseDiffTreeRawZ>;
+      try {
+        parsedDiff = parseDiffTreeRawZ(renameDiffRaw);
+      } catch (error) {
+        throw new PostboxError(
+          'BAD_REQUEST',
+          error instanceof Error ? error.message : 'invalid source-only diff-tree',
+        );
+      }
+      const diffDigest = computeVerifiedDiffDigest({
+        target,
+        baseSha,
+        commitSha,
+        treeSha: computedTreeSha,
+        sourceDigest: computedSourceDigest,
+        entries: parsedDiff.entries,
+        actualPaths: parsedDiff.actualPaths,
+      });
+      // Materialize the complete approved source-only tree from computedTreeSha (not delta only).
+      const fullTree = await this.materializeFullTreeFromGitTree(scratch, computedTreeSha, env, [
+        ...new Set([...deletions, ...diffDeletions]),
+      ]);
+      return {
+        ...fullTree,
+        diffEntries: parsedDiff.entries,
+        actualPaths: parsedDiff.actualPaths,
+        diffDigest,
+      };
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
+  }
+
+  private async readVerifiedCoordinatorCommitBundle(
+    repoPath: string,
+    repositoryId: string,
+    baseSha: string,
+    commitSha: string,
+    expectedTreeSha: string,
+    expectedSourceDigest?: string,
+  ): Promise<{
+    baseSha: string;
+    commitSha: string;
+    treeSha: string;
+    sourceDigest: string;
+    sortedFiles: VerificationSourceBundleEntry[];
+    sortedDeletions: string[];
+  }> {
+    if (!isAbsolute(repoPath)) {
+      throw new PostboxError('FORBIDDEN', 'authorized absolute repository path is required');
+    }
+    if (!validSha(baseSha) || !validSha(commitSha) || !validSha(expectedTreeSha)) {
+      throw new PostboxError('BAD_REQUEST', 'invalid Git SHA coordinates');
+    }
+    if (baseSha !== commitSha && !(await gitIsAncestor(repoPath, baseSha, commitSha))) {
+      throw new PostboxError('CONFLICT', 'commit does not advance authorized base');
+    }
+    const treeSha = (
+      await this.runEphemeralGit(
+        repoPath,
+        ['rev-parse', '--verify', `${commitSha}^{tree}`],
+        {},
+        undefined,
+        {
+          maxStdoutBytes: 1024,
+        },
+      )
+    )
+      .toString('utf8')
+      .trim();
+    if (treeSha !== expectedTreeSha) {
+      throw new PostboxError('CONFLICT', 'coordinator tree SHA does not match target treeSha');
+    }
+    const rawDiff = await this.runEphemeralGit(
+      repoPath,
+      [
+        'diff-tree',
+        '-r',
+        '--no-commit-id',
+        '--no-renames',
+        '-z',
+        '--raw',
+        '--no-ext-diff',
+        baseSha,
+        commitSha,
+        '--',
+      ],
+      {},
+    );
+    const deletions: string[] = [];
+    const manifestFiles: Array<{
+      path: string;
+      digest: string;
+      mode: 'file' | 'executable' | 'deleted';
+    }> = [];
+    let offset = 0;
+    while (offset < rawDiff.length) {
+      const metaEnd = rawDiff.indexOf(0, offset);
+      if (metaEnd === -1) throw new PostboxError('CONFLICT', 'malformed diff-tree record');
+      const meta = rawDiff.subarray(offset, metaEnd).toString('utf8');
+      const pathEnd = rawDiff.indexOf(0, metaEnd + 1);
+      if (pathEnd === -1) throw new PostboxError('CONFLICT', 'malformed diff-tree path');
+      let filePath: string;
+      try {
+        filePath = decodeStrictGitPath(rawDiff.subarray(metaEnd + 1, pathEnd), 'diff-tree path');
+      } catch (error) {
+        throw new PostboxError(
+          'BAD_REQUEST',
+          error instanceof Error ? error.message : 'invalid UTF-8 path in Git diff-tree',
+        );
+      }
+      offset = pathEnd + 1;
+      const match = VBUNDLE_DIFF_META.exec(meta);
+      if (!match) throw new PostboxError('CONFLICT', 'unexpected diff-tree format');
+      const [, , newMode, , newOid, status] = match;
+      try {
+        validateSourceOnlyBundlePath(filePath);
+      } catch (error) {
+        throw new PostboxError(
+          'BAD_REQUEST',
+          error instanceof Error ? error.message : 'forbidden source-only path',
+        );
+      }
+      if (status === 'D') {
+        deletions.push(filePath);
+        manifestFiles.push({
+          path: filePath,
+          digest: createHash('sha256').update('').digest('hex'),
+          mode: 'deleted',
+        });
+        continue;
+      }
+      if (newMode !== '100644' && newMode !== '100755') {
+        throw new PostboxError(
+          'BAD_REQUEST',
+          'source-only bundle cannot introduce symlink, submodule, or special mode',
+        );
+      }
+      const blob = await this.runEphemeralGit(
+        repoPath,
+        ['cat-file', 'blob', newOid!],
+        {},
+        undefined,
+        {
+          maxStdoutBytes: VBUNDLE_MAX_FILE_BYTES,
+        },
+      );
+      manifestFiles.push({
+        path: filePath,
+        digest: createHash('sha256').update(blob).digest('hex'),
+        mode: newMode === '100755' ? 'executable' : 'file',
+      });
+    }
+    manifestFiles.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    const sourceDigest = createHash('sha256')
+      .update(
+        canonicalCrewPayload({
+          repositoryId,
+          baseRevision: baseSha,
+          files: manifestFiles,
+        }),
+      )
+      .digest('hex');
+    if (expectedSourceDigest !== undefined && sourceDigest !== expectedSourceDigest) {
+      throw new PostboxError(
+        'CONFLICT',
+        'coordinator sourceDigest does not match target sourceDigest',
+      );
+    }
+    const { sortedFiles, sortedDeletions } = await this.materializeFullTreeFromGitTree(
+      repoPath,
+      treeSha,
+      {},
+      deletions,
+    );
+    return {
+      baseSha,
+      commitSha,
+      treeSha,
+      sourceDigest,
+      sortedFiles,
+      sortedDeletions,
+    };
+  }
+
+  private async persistVerificationBundle(params: {
+    scopeId: string;
+    runId: string;
+    stage: 'work' | 'review' | 'qa';
+    target: VerificationTargetIdentity;
+    transferKey: string;
+    baseSha: string;
+    commitSha: string;
+    treeSha: string;
+    sourceDigest: string;
+    sortedFiles: VerificationSourceBundleEntry[];
+    sortedDeletions: string[];
+    diffEntries?: readonly VerifiedDiffEntry[];
+    actualPaths?: readonly string[];
+    diffDigest?: string;
+    authorizeBeforeCommit: () => void;
+    onDeferredRecord?: (record: SharedVerificationBundleRecord, rollbackFile: () => void) => void;
+  }): Promise<VerificationBundleUploadOutput> {
+    const bundleDigest = computeSourceBundleDigest({
+      baseSha: params.baseSha,
+      commitSha: params.commitSha,
+      treeSha: params.treeSha,
+      sourceDigest: params.sourceDigest,
+      files: params.sortedFiles,
+      deletions: params.sortedDeletions,
+    });
+    const sourceTreeManifestDigest = computeSourceTreeManifestDigest(
+      params.sortedFiles,
+      params.sortedDeletions,
+    );
+    const createdAt = this.clock.now().toISOString();
+    const coordinatorSourceAttestationDigest = computeCoordinatorSourceAttestationDigest({
+      transferKey: params.transferKey,
+      bundleDigest,
+      sourceTreeManifestDigest,
+      baseSha: params.baseSha,
+      commitSha: params.commitSha,
+      treeSha: params.treeSha,
+      sourceDigest: params.sourceDigest,
+    });
+    const storedPayload = JSON.stringify({
+      transferKey: params.transferKey,
+      bundleDigest,
+      sourceTreeManifestDigest,
+      coordinatorSourceAttestationDigest,
+      stage: params.stage,
+      target: params.target,
+      baseSha: params.baseSha,
+      commitSha: params.commitSha,
+      treeSha: params.treeSha,
+      sourceDigest: params.sourceDigest,
+      files: params.sortedFiles,
+      deletions: params.sortedDeletions,
+      createdAt,
+    });
+    if (Buffer.byteLength(storedPayload) > VERIFICATION_BUNDLE_MAX_ENVELOPE_BYTES) {
+      throw new PostboxError('BAD_REQUEST', 'verification bundle exceeds envelope size limit');
+    }
+    const directory = await this.verificationBundleDir();
+    const dest = join(directory, `${params.transferKey}.json`);
+    const staging = join(directory, `.vbundle-${randomBytes(16).toString('hex')}`);
+    try {
+      const handle = await open(staging, 'wx', 0o600);
+      try {
+        await handle.writeFile(storedPayload, 'utf8');
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      let weLinked = false;
+      this.options.store.transaction(() => {
+        params.authorizeBeforeCommit();
+        const metadata = this.options.store.getSharedRun(this.tenantId, params.runId);
+        if (!metadata?.coordination) throw staleAssignment();
+        if (metadata.reconciliation?.blocked) {
+          throw new PostboxError('FORBIDDEN', 'repository execution is quarantined');
+        }
+        const run = this.options.store.getCrewRun(this.tenantId, params.runId);
+        if (!run || TERMINAL_RUN_STATES.has(run.state)) throw staleAssignment();
+
+        try {
+          linkSync(staging, dest);
+          weLinked = true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+          const existingText = readPrivateFileBoundedSync(
+            dest,
+            VERIFICATION_BUNDLE_MAX_ENVELOPE_BYTES,
+          );
+          const existing = JSON.parse(existingText) as {
+            bundleDigest?: unknown;
+            sourceTreeManifestDigest?: unknown;
+            coordinatorSourceAttestationDigest?: unknown;
+            stage?: unknown;
+            target?: unknown;
+          };
+          if (
+            existing.bundleDigest !== bundleDigest ||
+            existing.sourceTreeManifestDigest !== sourceTreeManifestDigest ||
+            existing.coordinatorSourceAttestationDigest !== coordinatorSourceAttestationDigest ||
+            existing.stage !== params.stage ||
+            !existing.target ||
+            !sameTargetIdentity(existing.target as VerificationTargetIdentity, params.target)
+          ) {
+            throw new PostboxError(
+              'CONFLICT',
+              'transferKey already stores a different verification bundle',
+            );
+          }
+        }
+        try {
+          const bundles = metadata.coordination.verificationBundles ?? [];
+          const prior = bundles.find((entry) => entry.transferKey === params.transferKey);
+          if (prior) {
+            if (
+              prior.bundleDigest !== bundleDigest ||
+              prior.scopeId !== params.scopeId ||
+              prior.runId !== params.runId ||
+              prior.stage !== params.stage ||
+              !sameTargetIdentity(prior.target, params.target) ||
+              (params.diffDigest !== undefined &&
+                prior.diffDigest !== undefined &&
+                prior.diffDigest !== params.diffDigest) ||
+              (params.actualPaths !== undefined &&
+                prior.actualPaths !== undefined &&
+                JSON.stringify(prior.actualPaths) !== JSON.stringify(params.actualPaths))
+            ) {
+              throw new PostboxError(
+                'CONFLICT',
+                'coordinator bundle record conflicts with uploaded digest',
+              );
+            }
+            return;
+          }
+          const record: SharedVerificationBundleRecord = {
+            transferKey: params.transferKey,
+            bundleDigest,
+            scopeId: params.scopeId,
+            runId: params.runId,
+            stage: params.stage,
+            target: params.target,
+            ...(params.diffEntries !== undefined ? { diffEntries: [...params.diffEntries] } : {}),
+            ...(params.actualPaths !== undefined ? { actualPaths: [...params.actualPaths] } : {}),
+            ...(params.diffDigest !== undefined ? { diffDigest: params.diffDigest } : {}),
+            createdAt,
+          };
+          if (params.onDeferredRecord) {
+            const rollbackFile = () => {
+              if (!weLinked) return;
+              try {
+                unlinkSync(dest);
+              } catch (unlinkErr) {
+                const code = (unlinkErr as NodeJS.ErrnoException)?.code;
+                logger.warn(
+                  {
+                    event: 'verification_bundle_rollback_unlink_failed',
+                    transferKey: params.transferKey,
+                    code: typeof code === 'string' ? code : 'unknown',
+                  },
+                  'failed to unlink staged verification bundle during deferred rollback',
+                );
+              }
+            };
+            params.onDeferredRecord(record, rollbackFile);
+          } else {
+            (metadata.coordination.verificationBundles ??= []).push(record);
+            this.options.store.putSharedRun(metadata);
+          }
+        } catch (txErr) {
+          if (weLinked) {
+            try {
+              unlinkSync(dest);
+            } catch (unlinkErr) {
+              const code = (unlinkErr as NodeJS.ErrnoException)?.code;
+              logger.warn(
+                {
+                  event: 'verification_bundle_rollback_unlink_failed',
+                  transferKey: params.transferKey,
+                  code: typeof code === 'string' ? code : 'unknown',
+                },
+                'failed to unlink staged verification bundle during transaction rollback',
+              );
+            }
+          }
+          throw txErr;
+        }
+      });
+    } finally {
+      await rm(staging, { force: true });
+    }
+    return {
+      transferKey: params.transferKey,
+      bundleDigest,
+      sourceTreeManifestDigest,
+      coordinatorSourceAttestationDigest,
+      baseSha: params.baseSha,
+      commitSha: params.commitSha,
+      treeSha: params.treeSha,
+      sourceDigest: params.sourceDigest,
+      createdAt,
+    };
+  }
+
+  async uploadVerificationBundle(
+    bearer: string | undefined,
+    raw: unknown,
+  ): Promise<VerificationBundleUploadOutput> {
+    const input = parsePoolInviteInput(
+      poolInviteContract.verificationBundleUpload.inputSchema,
+      raw,
+    );
+    const envelopeBytes = Buffer.byteLength(JSON.stringify(input));
+    if (envelopeBytes > VERIFICATION_BUNDLE_MAX_ENVELOPE_BYTES) {
+      throw new PostboxError('BAD_REQUEST', 'verification bundle exceeds envelope size limit');
+    }
+    let validated: ReturnType<typeof validateSourceOnlyBundleEntries>;
+    try {
+      validated = validateSourceOnlyBundleEntries(input.files, input.deletions);
+    } catch (error) {
+      throw new PostboxError(
+        'BAD_REQUEST',
+        error instanceof Error ? error.message : 'invalid source-only bundle',
+      );
+    }
+
+    const authorize = () =>
+      this.options.store.transaction(() => {
+        const credential = this.credential(bearer);
+        const now = this.clock.now().getTime();
+        const { assignment, scope } = this.currentAssignment(credential, input, now);
+        const grant = credential.poolId
+          ? this.options.store.getSharedGrant(this.tenantId, scope.scopeId, credential.poolId)
+          : undefined;
+        if (assignment.kind !== 'work') throw staleAssignment();
+        const metadata = this.options.store.getSharedRun(this.tenantId, input.runId);
+        if (!metadata?.coordination) throw staleAssignment();
+        if (metadata.reconciliation?.blocked) {
+          throw new PostboxError('FORBIDDEN', 'repository execution is quarantined');
+        }
+        const run = this.options.store.getCrewRun(this.tenantId, input.runId);
+        if (!run || TERMINAL_RUN_STATES.has(run.state)) throw staleAssignment();
+        if (
+          !credential.verificationGrant?.enabled ||
+          !credential.verificationGrant.allowBundleUpload ||
+          !credential.verificationGrant.stages.includes('work') ||
+          !grant?.verificationGrant?.enabled ||
+          !grant.verificationGrant.allowBundleUpload ||
+          !grant.verificationGrant.stages.includes('work')
+        ) {
+          throw new PostboxError('FORBIDDEN', 'positive verification bundle upload grant required');
+        }
+        const pin = this.getRunPin(input.runId);
+        if (!pin) {
+          throw new PostboxError(
+            'CONFLICT',
+            'verification bundle baseSha does not match coordinator-pinned run base',
+          );
+        }
+        const taskAttemptGit = this.options.store.getTaskAttemptGit(
+          this.tenantId,
+          input.runId,
+          input.taskId,
+          input.attempt,
+        );
+        const previousAttemptGit =
+          input.attempt > 0
+            ? this.options.store.getTaskAttemptGit(
+                this.tenantId,
+                input.runId,
+                input.taskId,
+                input.attempt - 1,
+              )
+            : undefined;
+        if (taskAttemptGit && taskAttemptGit.baseSha !== input.baseSha) {
+          throw new PostboxError(
+            'CONFLICT',
+            'verification bundle baseSha does not match pinned task attempt base',
+          );
+        }
+        if (taskAttemptGit?.reviewedSha && taskAttemptGit.reviewedSha !== input.commitSha) {
+          throw new PostboxError(
+            'CONFLICT',
+            'verification bundle commitSha does not match pinned task attempt commit',
+          );
+        }
+        const target: VerificationTargetIdentity = {
+          kind: 'candidate',
+          scopeId: input.scopeId,
+          runId: input.runId,
+          taskId: input.taskId,
+          workAttempt: input.attempt,
+          originalProducerMemberId: assignment.memberId ?? assignment.userId,
+          originalProducerUserId: assignment.userId,
+          baseSha: input.baseSha,
+          commitSha: input.commitSha,
+          treeSha: input.treeSha,
+          sourceDigest: input.sourceDigest,
+        };
+        const preUploadSnapshot = this.resolveVerificationStageSnapshot({
+          scopeId: input.scopeId,
+          runId: input.runId,
+          stage: 'work',
+          target,
+          workAssignmentId: assignment.assignmentId,
+        });
+        return {
+          credential,
+          assignment,
+          scope,
+          pin,
+          taskAttemptGit,
+          previousAttemptGit,
+          target,
+          preUploadSnapshot,
+        };
+      });
+
+    const initial = authorize();
+    const { scope, pin, taskAttemptGit, previousAttemptGit, target, preUploadSnapshot } = initial;
+    const repoPath = preUploadSnapshot.repoPath;
+    const baseAuthorized = await this.isAuthorizedVerificationBase(
+      repoPath,
+      pin,
+      input.baseSha,
+      taskAttemptGit?.baseSha,
+      previousAttemptGit?.reviewedSha ?? undefined,
+    );
+    if (!baseAuthorized) {
+      throw new PostboxError(
+        'CONFLICT',
+        'verification bundle baseSha does not match coordinator-pinned run base or authorized ancestry',
+      );
+    }
+
+    const fullTree = await this.verifySourceOnlyDeltaAgainstBase(
+      repoPath,
+      scope.repositoryId,
+      input.baseSha,
+      input.commitSha,
+      target,
+      input.treeSha,
+      input.sourceDigest,
+      validated.sortedFiles,
+      validated.sortedDeletions,
+    );
+
+    const transferKey = createHmac('sha256', this.options.shared.replayKey)
+      .update(
+        `postbox/verification-bundle/v1\0${input.scopeId}\0${input.runId}\0${input.taskId}\0${input.attempt}\0${input.commitSha}\0${input.treeSha}\0${input.sourceDigest}`,
+      )
+      .digest('base64url');
+
+    return this.persistVerificationBundle({
+      scopeId: input.scopeId,
+      runId: input.runId,
+      stage: 'work',
+      target,
+      transferKey,
+      baseSha: input.baseSha,
+      commitSha: input.commitSha,
+      treeSha: input.treeSha,
+      sourceDigest: input.sourceDigest,
+      sortedFiles: fullTree.sortedFiles,
+      sortedDeletions: fullTree.sortedDeletions,
+      diffEntries: fullTree.diffEntries,
+      actualPaths: fullTree.actualPaths,
+      diffDigest: fullTree.diffDigest,
+      authorizeBeforeCommit: () => {
+        const reauth = authorize();
+        if (reauth.preUploadSnapshot.snapshot !== preUploadSnapshot.snapshot) {
+          throw new PostboxError(
+            'CONFLICT',
+            'work verification stage authority drifted during bundle upload',
+          );
+        }
+      },
+    });
+  }
+
+  /**
+   * Coordinator-only materialization of verified `review` or `qa` full-tree
+   * source-only bundles directly from authorized coordinator Git. Callers are
+   * never granted upload authority for `review` or `qa`.
+   */
+  async materializeVerificationBundleFromCoordinatorGit(params: {
+    scopeId: string;
+    runId: string;
+    stage: 'review' | 'qa';
+    target: VerificationTargetIdentity;
+    transferKey?: string;
+    baseSha?: string;
+    allowLegacyVerificationRecheck?: {
+      expectedTaskAttempt: number;
+      priorProducerAssignmentId: string;
+      policyDigest: string;
+      recheckId?: string;
+      recheckState?: SharedLegacyVerificationRecheckRecord['state'];
+      sourceAttempt?: number;
+      requiredChecksDigest?: string;
+      transferKey?: string;
+      jobId?: string;
+    };
+    onDeferredRecord?: (record: SharedVerificationBundleRecord, rollbackFile: () => void) => void;
+  }): Promise<VerificationBundleUploadOutput> {
+    const checkState = () =>
+      this.options.store.transaction(() =>
+        this.resolveVerificationStageSnapshot({
+          scopeId: params.scopeId,
+          runId: params.runId,
+          stage: params.stage,
+          target: params.target,
+          ...(params.allowLegacyVerificationRecheck
+            ? { allowLegacyVerificationRecheck: params.allowLegacyVerificationRecheck }
+            : {}),
+        }),
+      );
+
+    const initialAuth = checkState();
+    const { scope, pin, repoPath } = initialAuth;
+
+    let baseSha: string;
+    let commitSha: string;
+    let expectedTreeSha: string;
+    let expectedSourceDigest: string | undefined;
+    let transferKey: string;
+
+    if (params.stage === 'review') {
+      if (
+        params.target.kind !== 'candidate' ||
+        params.target.scopeId !== params.scopeId ||
+        params.target.runId !== params.runId
+      ) {
+        throw new PostboxError('BAD_REQUEST', 'review bundle requires matching candidate target');
+      }
+      const taskAttemptGit = this.options.store.getTaskAttemptGit(
+        this.tenantId,
+        params.runId,
+        params.target.taskId,
+        params.target.workAttempt,
+      );
+      const previousAttemptGit =
+        params.target.workAttempt > 0
+          ? this.options.store.getTaskAttemptGit(
+              this.tenantId,
+              params.runId,
+              params.target.taskId,
+              params.target.workAttempt - 1,
+            )
+          : undefined;
+      if (taskAttemptGit) {
+        if (taskAttemptGit.baseSha !== params.target.baseSha) {
+          throw new PostboxError('CONFLICT', 'review target baseSha disagrees with taskAttemptGit');
+        }
+        if (taskAttemptGit.reviewedSha && taskAttemptGit.reviewedSha !== params.target.commitSha) {
+          throw new PostboxError(
+            'CONFLICT',
+            'review target commitSha disagrees with taskAttemptGit',
+          );
+        }
+      }
+      const baseOk = await this.isAuthorizedVerificationBase(
+        repoPath,
+        pin,
+        params.target.baseSha,
+        taskAttemptGit?.baseSha,
+        previousAttemptGit?.reviewedSha ?? undefined,
+      );
+      if (!baseOk) {
+        throw new PostboxError('CONFLICT', 'review target baseSha is not authorized');
+      }
+      baseSha = params.target.baseSha;
+      commitSha = params.target.commitSha;
+      expectedTreeSha = params.target.treeSha;
+      expectedSourceDigest = params.target.sourceDigest;
+      transferKey =
+        params.transferKey ??
+        createHmac('sha256', this.options.shared.replayKey)
+          .update(
+            `postbox/verification-bundle/v1\0review\0${params.scopeId}\0${params.runId}\0${params.target.taskId}\0${params.target.workAttempt}\0${commitSha}\0${expectedTreeSha}\0${expectedSourceDigest}`,
+          )
+          .digest('base64url');
+    } else {
+      if (
+        params.target.kind !== 'integrated_qa' ||
+        params.target.scopeId !== params.scopeId ||
+        params.target.runId !== params.runId
+      ) {
+        throw new PostboxError('BAD_REQUEST', 'qa bundle requires matching integrated_qa target');
+      }
+      baseSha = params.baseSha ?? pin.baseSha;
+      const baseOk = await this.isAuthorizedVerificationBase(repoPath, pin, baseSha);
+      if (!baseOk) {
+        throw new PostboxError('CONFLICT', 'qa bundle baseSha is not authorized');
+      }
+      if (
+        pin.integrationSha &&
+        params.target.integratedCommitSha !== pin.integrationSha &&
+        !(await gitIsAncestor(repoPath, params.target.integratedCommitSha, pin.integrationSha))
+      ) {
+        throw new PostboxError(
+          'CONFLICT',
+          'qa target integratedCommitSha is not on coordinator integration ancestry',
+        );
+      }
+      commitSha = params.target.integratedCommitSha;
+      expectedTreeSha = params.target.integratedTreeSha;
+      transferKey =
+        params.transferKey ??
+        createHmac('sha256', this.options.shared.replayKey)
+          .update(
+            `postbox/verification-bundle/v1\0qa\0${params.scopeId}\0${params.runId}\0${params.target.qaAttempt}\0${commitSha}\0${expectedTreeSha}`,
+          )
+          .digest('base64url');
+    }
+
+    const materialized = await this.readVerifiedCoordinatorCommitBundle(
+      repoPath,
+      scope.repositoryId,
+      baseSha,
+      commitSha,
+      expectedTreeSha,
+      expectedSourceDigest,
+    );
+
+    return this.persistVerificationBundle({
+      scopeId: params.scopeId,
+      runId: params.runId,
+      stage: params.stage,
+      target: params.target,
+      transferKey,
+      baseSha: materialized.baseSha,
+      commitSha: materialized.commitSha,
+      treeSha: materialized.treeSha,
+      sourceDigest: materialized.sourceDigest,
+      sortedFiles: materialized.sortedFiles,
+      sortedDeletions: materialized.sortedDeletions,
+      authorizeBeforeCommit: () => {
+        const currentAuth = checkState();
+        if (currentAuth.snapshot !== initialAuth.snapshot) {
+          throw new PostboxError(
+            'CONFLICT',
+            'verification stage authority drifted during coordinator bundle materialization',
+          );
+        }
+      },
+      ...(params.onDeferredRecord ? { onDeferredRecord: params.onDeferredRecord } : {}),
+    });
+  }
+
+  async readVerificationBundle(
+    bearer: string | undefined,
+    raw: unknown,
+  ): Promise<VerificationBundleReadOutput> {
+    const input = parsePoolInviteInput(poolInviteContract.verificationBundleRead.inputSchema, raw);
+    const authorizeRead = (allowMissingForCoordinatorStage: boolean) =>
+      this.options.store.transaction(() => {
+        const credential = this.credential(bearer);
+        const now = this.clock.now().getTime();
+        const { scope, session, grant } = this.contributorSession(
+          credential,
+          {
+            scopeId: input.scopeId,
+            sessionId: input.sessionId,
+            generation: input.sessionGeneration,
+          },
+          now,
+        );
+        if (
+          !session.protocolCapabilities?.includes('verification-jobs-v1') ||
+          !credential.verificationGrant?.enabled ||
+          !credential.verificationGrant.allowBundleRead ||
+          !grant.verificationGrant?.enabled ||
+          !grant.verificationGrant.allowBundleRead
+        ) {
+          throw new PostboxError(
+            'FORBIDDEN',
+            'upgraded session and positive verification bundle read grant required',
+          );
+        }
+        const metadata = this.options.store.getSharedRun(this.tenantId, input.runId);
+        if (!metadata?.coordination) throw staleAssignment();
+        if (metadata.reconciliation?.blocked) {
+          throw new PostboxError('FORBIDDEN', 'repository execution is quarantined');
+        }
+        const run = this.options.store.getCrewRun(this.tenantId, input.runId);
+        if (!run || TERMINAL_RUN_STATES.has(run.state)) {
+          throw staleAssignment();
+        }
+        const job = metadata.coordination.verificationJobs?.find(
+          (entry) => entry.jobId === input.jobId && entry.scopeId === scope.scopeId,
+        );
+        if (
+          !job ||
+          job.state !== 'leased' ||
+          job.latestGeneration !== input.generation ||
+          job.transferKey !== input.transferKey
+        ) {
+          throw staleAssignment();
+        }
+        if (
+          !credential.verificationGrant.stages.includes(job.stage) ||
+          !credential.verificationGrant.checkIds.includes(job.checkId) ||
+          !credential.verificationGrant.profileDigests.includes(job.profileDigest) ||
+          !grant.verificationGrant.stages.includes(job.stage) ||
+          !grant.verificationGrant.checkIds.includes(job.checkId) ||
+          !grant.verificationGrant.profileDigests.includes(job.profileDigest)
+        ) {
+          throw new PostboxError(
+            'FORBIDDEN',
+            'verification bundle read grant does not cover check job',
+          );
+        }
+        const gen = job.generations.find((entry) => entry.generation === input.generation);
+        const tokenHash = createHash('sha256').update(input.token).digest('hex');
+        if (
+          !gen ||
+          gen.state !== 'active' ||
+          gen.leaseId !== input.leaseId ||
+          gen.sessionId !== input.sessionId ||
+          gen.sessionGeneration !== input.sessionGeneration ||
+          gen.processInstanceId !== input.processInstanceId ||
+          gen.credentialId !== credential.id ||
+          gen.userId !== credential.userId ||
+          gen.poolId !== session.poolId ||
+          gen.hostId !== session.hostId ||
+          gen.agentId !== session.agentId ||
+          !(Date.parse(gen.leaseExpiresAt) > now) ||
+          !(Date.parse(gen.noProgressDeadlineAt) > now) ||
+          !(Date.parse(gen.continuousDeadlineAt) > now) ||
+          !timingSafeEqual(Buffer.from(tokenHash, 'hex'), Buffer.from(gen.tokenHash, 'hex'))
+        ) {
+          throw staleAssignment();
+        }
+        const record = metadata.coordination.verificationBundles?.find(
+          (entry) =>
+            entry.transferKey === input.transferKey &&
+            entry.scopeId === scope.scopeId &&
+            entry.runId === input.runId &&
+            entry.stage === job.stage &&
+            sameTargetIdentity(entry.target, job.target),
+        );
+        const jobPin = {
+          checkId: job.checkId,
+          profileVersion: job.profileVersion,
+          profileDigest: job.profileDigest,
+          policyDigest: job.policyDigest,
+          inputsDigest: job.inputsDigest,
+          requiredChecksDigest: job.requiredChecksDigest,
+        };
+        const persistedRecheck =
+          job.stage === 'review' &&
+          job.target.kind === 'candidate' &&
+          metadata.effectiveVerificationPolicy?.policyDigest
+            ? (() => {
+                const candidateTask = this.options.store.getTask(this.tenantId, job.target.taskId);
+                return candidateTask
+                  ? boundActiveRecheckForCandidate({
+                      metadata,
+                      task: candidateTask,
+                      target: job.target,
+                      policyDigest: metadata.effectiveVerificationPolicy.policyDigest,
+                      job: {
+                        jobId: job.jobId,
+                        policyDigest: job.policyDigest,
+                        requiredChecksDigest: job.requiredChecksDigest,
+                        ...(job.transferKey !== undefined ? { transferKey: job.transferKey } : {}),
+                      },
+                    })
+                  : undefined;
+              })()
+            : undefined;
+        const allowLegacyVerificationRecheck = persistedRecheck
+          ? {
+              expectedTaskAttempt: persistedRecheck.currentTaskAttempt,
+              priorProducerAssignmentId: persistedRecheck.priorProducerAssignmentId,
+              policyDigest: persistedRecheck.policyDigest,
+              recheckId: persistedRecheck.recheckId,
+              recheckState: persistedRecheck.state,
+              sourceAttempt: persistedRecheck.sourceAttempt,
+              requiredChecksDigest: persistedRecheck.requiredChecksDigest,
+              transferKey: persistedRecheck.transferKey,
+              jobId: job.jobId,
+            }
+          : undefined;
+        if (!record) {
+          if (
+            allowMissingForCoordinatorStage &&
+            (job.stage === 'review' || job.stage === 'qa') &&
+            job.transferKey
+          ) {
+            const stageAuth = this.resolveVerificationStageSnapshot({
+              scopeId: scope.scopeId,
+              runId: input.runId,
+              stage: job.stage,
+              target: job.target,
+              requireActiveWorkAssignment: false,
+              ...(allowLegacyVerificationRecheck ? { allowLegacyVerificationRecheck } : {}),
+              job: jobPin,
+            });
+            return {
+              needsMaterialize: true as const,
+              jobStage: job.stage,
+              jobTarget: job.target,
+              jobPin,
+              stageAuth,
+              transferKey: job.transferKey,
+              scopeId: scope.scopeId,
+              runId: input.runId,
+              ...(allowLegacyVerificationRecheck ? { allowLegacyVerificationRecheck } : {}),
+            };
+          }
+          throw new PostboxError('NOT_FOUND', 'coordinator-verified verification bundle not found');
+        }
+        const stageAuth = this.resolveVerificationStageSnapshot({
+          scopeId: scope.scopeId,
+          runId: input.runId,
+          stage: job.stage,
+          target: job.target,
+          requireActiveWorkAssignment: job.stage === 'work',
+          allowWaitingVerificationWorkAssignment: job.stage === 'work',
+          waitingJobId: job.jobId,
+          waitingTransferKey: job.transferKey,
+          ...(allowLegacyVerificationRecheck ? { allowLegacyVerificationRecheck } : {}),
+          job: jobPin,
+        });
+        const readSnapshot = canonicalCrewPayload({
+          stageSnapshot: stageAuth.snapshot,
+          jobId: job.jobId,
+          generation: job.latestGeneration,
+          eligibilityGeneration: job.eligibilityGeneration,
+          transferKey: job.transferKey,
+          leaseId: gen.leaseId,
+          sessionId: gen.sessionId,
+          sessionGeneration: gen.sessionGeneration,
+          processInstanceId: gen.processInstanceId,
+          tokenHash: gen.tokenHash,
+          bundleDigest: record.bundleDigest,
+        });
+        return {
+          needsMaterialize: false as const,
+          bundleRecord: record,
+          jobStage: job.stage,
+          jobTarget: job.target,
+          jobPin,
+          stageAuth,
+          readSnapshot,
+        };
+      });
+
+    const assertCandidateBaseAuthorized = async (
+      stageAuth: ReturnType<PoolInvitesService['resolveVerificationStageSnapshot']>,
+      baseSha: string,
+    ): Promise<void> => {
+      const baseAuthorized = await this.isAuthorizedVerificationBase(
+        stageAuth.repoPath,
+        stageAuth.pin,
+        baseSha,
+        stageAuth.taskAttemptGit?.baseSha ??
+          (stageAuth.waitingCandidate &&
+          (stageAuth.waitingCandidate.resumeState === 'waiting_checks' ||
+            stageAuth.waitingCandidate.resumeState === 'checks_passed' ||
+            stageAuth.waitingCandidate.resumeState === 'checks_failed')
+            ? stageAuth.waitingCandidate.baseSha
+            : undefined),
+        stageAuth.previousAttemptGit?.reviewedSha ?? undefined,
+      );
+      if (!baseAuthorized) {
+        throw new PostboxError(
+          'CONFLICT',
+          'verification bundle baseSha does not match coordinator-pinned run base or authorized ancestry',
+        );
+      }
+    };
+
+    let auth = authorizeRead(true);
+    const neededMaterialize = auth.needsMaterialize;
+    if (auth.jobTarget.kind === 'candidate') {
+      await assertCandidateBaseAuthorized(auth.stageAuth, auth.jobTarget.baseSha);
+    }
+    if (auth.needsMaterialize) {
+      const preBaseSha =
+        auth.jobTarget.kind === 'candidate' ? auth.jobTarget.baseSha : auth.stageAuth.pin.baseSha;
+      const preCommitSha =
+        auth.jobTarget.kind === 'candidate'
+          ? auth.jobTarget.commitSha
+          : auth.jobTarget.integratedCommitSha;
+      let preActualPaths = await this.resolveActualDiffPathsFromRepo(
+        auth.stageAuth.repoPath,
+        preBaseSha,
+        preCommitSha,
+      );
+      if (auth.jobStage === 'review' && preBaseSha !== auth.stageAuth.pin.baseSha) {
+        const runPaths = await this.resolveActualDiffPathsFromRepo(
+          auth.stageAuth.repoPath,
+          auth.stageAuth.pin.baseSha,
+          preCommitSha,
+        );
+        preActualPaths = [...new Set([...preActualPaths, ...runPaths])].sort((a, b) =>
+          a < b ? -1 : a > b ? 1 : 0,
+        );
+      }
+      this.assertJobRequiredChecksMatch({
+        stage: auth.jobStage,
+        policy: auth.stageAuth.policy,
+        pinnedChecks: auth.stageAuth.pinnedChecks,
+        issueLabels: auth.stageAuth.issueLabels,
+        qaStage: auth.stageAuth.qaStage,
+        deliveryEnabled: auth.stageAuth.deliveryEnabled,
+        actualPaths: preActualPaths,
+        job: auth.jobPin,
+      });
+      await this.materializeVerificationBundleFromCoordinatorGit({
+        scopeId: auth.scopeId,
+        runId: auth.runId,
+        stage: auth.jobStage,
+        target: auth.jobTarget,
+        transferKey: auth.transferKey,
+        ...(auth.allowLegacyVerificationRecheck
+          ? { allowLegacyVerificationRecheck: auth.allowLegacyVerificationRecheck }
+          : {}),
+      });
+      auth = authorizeRead(false);
+    }
+    if (auth.needsMaterialize) {
+      throw new PostboxError('NOT_FOUND', 'coordinator-verified verification bundle not found');
+    }
+    const { bundleRecord, jobStage, jobTarget, jobPin, stageAuth } = auth;
+    if (neededMaterialize && jobTarget.kind === 'candidate') {
+      await assertCandidateBaseAuthorized(stageAuth, jobTarget.baseSha);
+    }
+
+    const directory = await this.verificationBundleDir();
+    const path = join(directory, `${bundleRecord.transferKey}.json`);
+    let rawText: string;
+    try {
+      rawText = await readPrivateFileBounded(path, VERIFICATION_BUNDLE_MAX_ENVELOPE_BYTES);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new PostboxError('NOT_FOUND', 'verification bundle missing');
+      }
+      throw error;
+    }
+    if (Buffer.byteLength(rawText) > VERIFICATION_BUNDLE_MAX_ENVELOPE_BYTES) {
+      throw new PostboxError('CONFLICT', 'stored verification bundle exceeds size limit');
+    }
+    let parsedUnknown: unknown;
+    try {
+      parsedUnknown = JSON.parse(rawText);
+    } catch {
+      throw new PostboxError('CONFLICT', 'stored verification bundle is not valid JSON');
+    }
+    if (!Value.Check(poolInviteContract.verificationBundleRead.outputSchema, parsedUnknown)) {
+      throw new PostboxError('CONFLICT', 'stored verification bundle failed schema validation');
+    }
+    const parsed = parsedUnknown;
+    try {
+      validateSourceOnlyBundleEntries(parsed.files, parsed.deletions);
+    } catch {
+      throw new PostboxError(
+        'CONFLICT',
+        'stored verification bundle failed source-only validation',
+      );
+    }
+    if (
+      parsed.transferKey !== bundleRecord.transferKey ||
+      parsed.stage !== jobStage ||
+      !sameTargetIdentity(parsed.target, jobTarget)
+    ) {
+      throw new PostboxError(
+        'CONFLICT',
+        'stored verification bundle identity does not match authorized job',
+      );
+    }
+    if (jobTarget.kind === 'candidate') {
+      if (
+        parsed.baseSha !== jobTarget.baseSha ||
+        parsed.commitSha !== jobTarget.commitSha ||
+        parsed.treeSha !== jobTarget.treeSha ||
+        parsed.sourceDigest !== jobTarget.sourceDigest
+      ) {
+        throw new PostboxError(
+          'CONFLICT',
+          'stored verification bundle Git coordinates do not match candidate target',
+        );
+      }
+    } else if (
+      parsed.commitSha !== jobTarget.integratedCommitSha ||
+      parsed.treeSha !== jobTarget.integratedTreeSha
+    ) {
+      throw new PostboxError(
+        'CONFLICT',
+        'stored verification bundle Git coordinates do not match integrated_qa target',
+      );
+    }
+    const recomputedManifestDigest = computeSourceTreeManifestDigest(
+      parsed.files,
+      parsed.deletions,
+    );
+    const recomputedBundleDigest = computeSourceBundleDigest({
+      baseSha: parsed.baseSha,
+      commitSha: parsed.commitSha,
+      treeSha: parsed.treeSha,
+      sourceDigest: parsed.sourceDigest,
+      files: parsed.files,
+      deletions: parsed.deletions,
+    });
+    const recomputedAttestationDigest = computeCoordinatorSourceAttestationDigest({
+      transferKey: parsed.transferKey,
+      bundleDigest: recomputedBundleDigest,
+      sourceTreeManifestDigest: recomputedManifestDigest,
+      baseSha: parsed.baseSha,
+      commitSha: parsed.commitSha,
+      treeSha: parsed.treeSha,
+      sourceDigest: parsed.sourceDigest,
+    });
+    if (
+      recomputedManifestDigest !== parsed.sourceTreeManifestDigest ||
+      recomputedBundleDigest !== bundleRecord.bundleDigest ||
+      parsed.bundleDigest !== bundleRecord.bundleDigest ||
+      recomputedAttestationDigest !== parsed.coordinatorSourceAttestationDigest
+    ) {
+      throw new PostboxError('CONFLICT', 'stored verification bundle digest mismatch');
+    }
+    if (Buffer.byteLength(JSON.stringify(parsed)) > VERIFICATION_BUNDLE_MAX_ENVELOPE_BYTES) {
+      throw new PostboxError('CONFLICT', 'stored verification bundle exceeds size limit');
+    }
+    if (jobTarget.kind === 'integrated_qa') {
+      const qaBaseOk = await this.isAuthorizedVerificationBase(
+        stageAuth.repoPath,
+        stageAuth.pin,
+        parsed.baseSha,
+      );
+      if (!qaBaseOk) {
+        throw new PostboxError(
+          'CONFLICT',
+          'stored QA verification bundle baseSha is not authorized',
+        );
+      }
+    }
+    let actualPaths: string[];
+    if (jobStage === 'work') {
+      actualPaths = await this.resolveActualDiffPathsFromTreeBundle(
+        stageAuth.repoPath,
+        parsed.baseSha,
+        parsed.files,
+        parsed.deletions,
+      );
+      if (actualPaths.length === 0) {
+        throw new PostboxError('CONFLICT', 'verification bundle has empty diff against base');
+      }
+      if (parsed.baseSha !== stageAuth.pin.baseSha) {
+        const runPaths = await this.resolveActualDiffPathsFromTreeBundle(
+          stageAuth.repoPath,
+          stageAuth.pin.baseSha,
+          parsed.files,
+          [],
+        );
+        actualPaths = [...new Set([...actualPaths, ...runPaths])].sort((a, b) =>
+          a < b ? -1 : a > b ? 1 : 0,
+        );
+      }
+    } else {
+      actualPaths = await this.resolveActualDiffPathsFromRepo(
+        stageAuth.repoPath,
+        parsed.baseSha,
+        parsed.commitSha,
+      );
+      if (jobStage === 'review' && parsed.baseSha !== stageAuth.pin.baseSha) {
+        const runPaths = await this.resolveActualDiffPathsFromRepo(
+          stageAuth.repoPath,
+          stageAuth.pin.baseSha,
+          parsed.commitSha,
+        );
+        actualPaths = [...new Set([...actualPaths, ...runPaths])].sort((a, b) =>
+          a < b ? -1 : a > b ? 1 : 0,
+        );
+      }
+    }
+    this.assertJobRequiredChecksMatch({
+      stage: jobStage,
+      policy: stageAuth.policy,
+      pinnedChecks: stageAuth.pinnedChecks,
+      issueLabels: stageAuth.issueLabels,
+      qaStage: stageAuth.qaStage,
+      deliveryEnabled: stageAuth.deliveryEnabled,
+      actualPaths,
+      job: jobPin,
+    });
+    // Final authoritative synchronous transactional fence: NO await after this before return.
+    const postAuth = authorizeRead(false);
+    if (
+      postAuth.needsMaterialize ||
+      postAuth.bundleRecord.bundleDigest !== bundleRecord.bundleDigest ||
+      postAuth.bundleRecord.transferKey !== bundleRecord.transferKey ||
+      postAuth.readSnapshot !== auth.readSnapshot ||
+      postAuth.jobStage !== jobStage ||
+      !sameTargetIdentity(postAuth.jobTarget, jobTarget) ||
+      postAuth.stageAuth.repoPath !== stageAuth.repoPath ||
+      postAuth.stageAuth.pin.baseSha !== stageAuth.pin.baseSha ||
+      (postAuth.stageAuth.pin.integrationSha ?? null) !== (stageAuth.pin.integrationSha ?? null) ||
+      (postAuth.stageAuth.taskAttemptGit?.baseSha ?? null) !==
+        (stageAuth.taskAttemptGit?.baseSha ?? null) ||
+      (postAuth.stageAuth.previousAttemptGit?.reviewedSha ?? null) !==
+        (stageAuth.previousAttemptGit?.reviewedSha ?? null)
+    ) {
+      throw new PostboxError('CONFLICT', 'verification bundle authority drifted during read');
+    }
+    this.assertJobRequiredChecksMatch({
+      stage: postAuth.jobStage,
+      policy: postAuth.stageAuth.policy,
+      pinnedChecks: postAuth.stageAuth.pinnedChecks,
+      issueLabels: postAuth.stageAuth.issueLabels,
+      qaStage: postAuth.stageAuth.qaStage,
+      deliveryEnabled: postAuth.stageAuth.deliveryEnabled,
+      actualPaths,
+      job: postAuth.jobPin,
+    });
+    return parsed;
   }
 
   githubClientId(): string | undefined {

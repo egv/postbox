@@ -302,6 +302,7 @@ export interface BoardTaskCardView {
     memberState: CrewMemberState;
     pulse: SlotProgressPulse | null;
   } | null;
+  failureReason?: string;
   findingsSummary: { p1: number; p2: number; p3: number };
   decisionsCount: number;
   reviewedSha: string | null;

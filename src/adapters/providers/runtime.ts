@@ -400,21 +400,48 @@ export function trackProgress(
   };
 }
 
+// A successful provider exit with a malformed result is distinct from a launch,
+// quota, cancellation or transport failure. Never include the raw response.
+export class InvalidProviderOutcome extends Error {}
+
+export function parseOutcomeJson(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  const text = value.trim();
+  const fenced = /^```(?:json)?\s*\n([\s\S]+)\n```$/i.exec(text);
+  let parsed = parseJson(fenced?.[1] ?? text);
+  if (parsed === undefined) {
+    const blocks = [...text.matchAll(/```(?:json)?\s*\n([\s\S]*?)\n```/gi)];
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const candidate = parseJson(blocks[i]![1]!.trim());
+      if (candidate !== undefined) {
+        parsed = candidate;
+        break;
+      }
+    }
+  }
+  return parsed;
+}
+
 export function validatedOutcome(
   provider: ProviderDriverId,
   role: ProviderTurnRequest['role'],
   value: unknown,
+  allowNoAction = false,
 ) {
-  if (typeof value === 'string') {
-    const text = value.trim();
-    const fenced = /^```(?:json)?\s*\n([\s\S]+)\n```$/i.exec(text);
-    value = parseJson(fenced?.[1] ?? text);
-  }
+  value = parseOutcomeJson(value);
   const outcome = record(value);
   const valid =
     outcome &&
     (role === 'planner'
-      ? Array.isArray(outcome.tasks) && outcome.tasks.length > 0
+      ? (Array.isArray(outcome.tasks) && outcome.tasks.length > 0) ||
+        (allowNoAction === true &&
+          ((Object.keys(outcome).length === 1 && outcome.action === 'no_action') ||
+            (Object.keys(outcome).length === 3 &&
+              outcome.action === 'request_change' &&
+              outcome.classification === 'in_scope_prerequisite' &&
+              typeof outcome.reason === 'string' &&
+              outcome.reason.trim().length > 0 &&
+              outcome.reason.length <= 2048)))
       : role === 'worker'
         ? outcome.outcome === 'completed' || outcome.outcome === 'failed'
         : // A QA turn reports a verdict on the integrated run (shared-runner's
@@ -427,7 +454,8 @@ export function validatedOutcome(
           : outcome.decision === 'SHIP' ||
             outcome.decision === 'NEEDS_WORK' ||
             outcome.decision === 'MAJOR_RETHINK');
-  if (!valid) throw new Error(`${provider} did not return a structured ${role} outcome`);
+  if (!valid)
+    throw new InvalidProviderOutcome(`${provider} did not return a structured ${role} outcome`);
   return outcome;
 }
 
@@ -454,8 +482,14 @@ export interface StreamEvent {
 export interface StreamProtocol {
   id: ProviderDriverId;
   command: string;
-  args: (turn: ProviderTurnRequest, resume: string | null, cwd: string) => string[];
+  args: (
+    turn: ProviderTurnRequest,
+    resume: string | null,
+    cwd: string,
+  ) => string[] | Promise<{ args: string[]; cleanup: () => Promise<void> }>;
   read: () => (event: Record<string, unknown>) => StreamEvent | undefined;
+  prompt?: (turn: ProviderTurnRequest) => string;
+  validateOutcome?: (turn: ProviderTurnRequest, value: unknown) => Record<string, unknown>;
   /**
    * Per-turn environment layered over the scrubbed base (e.g. gateway base URL and
    * a scoped runner token). May be async to read a rotating token.
@@ -503,15 +537,18 @@ export class StreamingDriver implements ProviderDriver {
     let session = resume;
     const diagnostics: unknown[] = [];
     let reportedSoft: QuotaWindowState | null = null;
+    let cleanup: (() => Promise<void>) | undefined;
     try {
       const envOverrides = await this.protocol.env?.(turn, resume, cwd);
+      const prepared = await this.protocol.args(turn, resume, cwd);
+      if (!Array.isArray(prepared)) cleanup = prepared.cleanup;
       const exit = await runProviderProcess(
         this.id,
         binary,
-        this.protocol.args(turn, resume, cwd),
+        Array.isArray(prepared) ? prepared : prepared.args,
         {
           cwd,
-          input: turn.prompt,
+          input: this.protocol.prompt ? this.protocol.prompt(turn) : turn.prompt,
           signal: turn.signal,
           killGraceMs: this.options.killGraceMs,
           recordProcess: turn.recordProcess,
@@ -542,7 +579,9 @@ export class StreamingDriver implements ProviderDriver {
         return {
           kind: 'completed',
           sessionId: session,
-          outcome: validatedOutcome(this.id, turn.role, outcome),
+          outcome: this.protocol.validateOutcome
+            ? this.protocol.validateOutcome(turn, outcome)
+            : validatedOutcome(this.id, turn.role, outcome, turn.allowNoAction),
           ...(progress.tokenUsage ? { tokenUsage: progress.tokenUsage } : {}),
         };
       }
@@ -559,6 +598,7 @@ export class StreamingDriver implements ProviderDriver {
       throw new Error(`${this.id} turn failed (exit ${exit.code ?? 'signal'})`);
     } finally {
       progress.close();
+      await cleanup?.();
     }
   }
 }

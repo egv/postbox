@@ -35,6 +35,11 @@ export interface GitHubComment {
   body: string;
   appCreator: boolean;
 }
+interface TrustedBotIdentity {
+  readonly id: string;
+  readonly login: string;
+  readonly type: 'Bot';
+}
 export class GitHubFailure extends PostboxError {
   constructor(
     code: ErrorCode,
@@ -50,15 +55,19 @@ export class GitHubIssueUnavailable extends GitHubFailure {
     super('NOT_FOUND', true);
   }
 }
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  Boolean(value && typeof value === 'object' && !Array.isArray(value));
 const object = (value: unknown): Record<string, unknown> => {
-  if (!value || typeof value !== 'object' || Array.isArray(value))
-    throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
-  return value as Record<string, unknown>;
+  if (!isPlainObject(value)) throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
+  return value;
+};
+const parseRemoteId = (value: unknown): string | undefined => {
+  const id = typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : value;
+  return typeof id === 'string' && /^[1-9][0-9]{0,29}$/.test(id) ? id : undefined;
 };
 export const remoteId = (value: unknown): string => {
-  const id = typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : value;
-  if (typeof id !== 'string' || !/^[1-9][0-9]{0,29}$/.test(id))
-    throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
+  const id = parseRemoteId(value);
+  if (!id) throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
   return id;
 };
 const text = (value: unknown): string => (typeof value === 'string' ? value : '');
@@ -75,6 +84,8 @@ export class GitHubClient {
   protected readonly base: URL;
   private readonly version: string;
   private readonly maxPages: number;
+  private readonly trustedBotCache = new Map<string, TrustedBotIdentity>();
+  private readonly trustedBotInFlight = new Map<string, Promise<TrustedBotIdentity>>();
   constructor(
     protected readonly config: GitHubConfiguration,
     protected readonly clock: Clock = systemClock,
@@ -200,11 +211,16 @@ export class GitHubClient {
         reviver: (key: string, value: unknown, context?: { source?: string }) => unknown,
       ) => unknown;
       const value = bytes
-        ? parse(bytes, (key, value, context) =>
-            ['id', 'app_id'].includes(key) && typeof value === 'number'
-              ? remoteId(context?.source ?? value)
-              : value,
-          )
+        ? parse(bytes, (key, value, context) => {
+            if (!['id', 'app_id'].includes(key) || typeof value !== 'number') return value;
+            const raw =
+              typeof context?.source === 'string'
+                ? context.source
+                : Number.isSafeInteger(value)
+                  ? String(value)
+                  : '';
+            return /^[1-9][0-9]{0,29}$/.test(raw) ? raw : Number.NaN;
+          })
         : {};
       return { value, next: /rel="next"/.test(response.headers.get('link') ?? '') };
     } catch (error) {
@@ -291,17 +307,88 @@ export class GitHubClient {
     return { ...scope };
   }
   protected appCreator(value: Record<string, unknown>): boolean {
-    const user = value.user ? object(value.user) : undefined;
-    const app = value.performed_via_github_app ? object(value.performed_via_github_app) : undefined;
-    return Boolean(
-      user &&
-      app &&
+    if (!isPlainObject(value.user) || !isPlainObject(value.performed_via_github_app)) return false;
+    const user = value.user;
+    const app = value.performed_via_github_app;
+    return (
       user.type === 'Bot' &&
       user.login === this.config.appSlug + '[bot]' &&
-      remoteId(app.id) === this.config.appId,
+      parseRemoteId(app.id) === this.config.appId &&
+      (app.slug === undefined || app.slug === this.config.appSlug)
     );
   }
-  protected issue(value: unknown, scope: SharedRepositoryIdentity): GitHubIssue {
+  private botCacheKey(): string {
+    return JSON.stringify([
+      this.base.href.replace(/\/$/, ''),
+      this.config.appId,
+      this.config.appSlug,
+    ]);
+  }
+  private async lookupTrustedBotIdentity(token: string): Promise<TrustedBotIdentity> {
+    const expectedLogin = this.config.appSlug + '[bot]';
+    let raw: unknown;
+    try {
+      raw = (await this.request('/users/' + encodeURIComponent(expectedLogin), token)).value;
+    } catch (error) {
+      if (error instanceof GitHubFailure && error.code === 'RATE_LIMITED') {
+        throw new GitHubFailure('RATE_LIMITED', false, error.retryAt);
+      }
+      throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
+    }
+    if (!isPlainObject(raw)) throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
+    const id = parseRemoteId(raw.id);
+    if (!id || raw.type !== 'Bot' || raw.login !== expectedLogin) {
+      throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
+    }
+    return { id, login: expectedLogin, type: 'Bot' };
+  }
+  private async resolveTrustedBotIdentity(
+    token: string,
+    authorize?: () => void,
+  ): Promise<TrustedBotIdentity> {
+    const key = this.botCacheKey();
+    const cached = this.trustedBotCache.get(key);
+    if (cached) return cached;
+    authorize?.();
+    let pending = this.trustedBotInFlight.get(key);
+    if (!pending) {
+      pending = this.lookupTrustedBotIdentity(token)
+        .then((identity) => {
+          this.trustedBotCache.set(key, identity);
+          return identity;
+        })
+        .finally(() => {
+          this.trustedBotInFlight.delete(key);
+        });
+      this.trustedBotInFlight.set(key, pending);
+    }
+    const resolved = await pending;
+    authorize?.();
+    return resolved;
+  }
+  private async issueAppCreator(
+    value: Record<string, unknown>,
+    token: string,
+    authorize?: () => void,
+  ): Promise<boolean> {
+    const expectedLogin = this.config.appSlug + '[bot]';
+    if (!isPlainObject(value.user)) return false;
+    const user = value.user;
+    if (user.type !== 'Bot' || user.login !== expectedLogin) return false;
+    if (value.performed_via_github_app !== undefined && value.performed_via_github_app !== null) {
+      return this.appCreator(value);
+    }
+    const authorId = parseRemoteId(user.id);
+    if (!authorId) return false;
+    const bot = await this.resolveTrustedBotIdentity(token, authorize);
+    return authorId === bot.id && user.login === bot.login && user.type === bot.type;
+  }
+  protected async issue(
+    value: unknown,
+    scope: SharedRepositoryIdentity,
+    token: string,
+    authorize?: () => void,
+  ): Promise<GitHubIssue> {
     const v = object(value);
     const number = Number(v.number);
     if (
@@ -310,34 +397,42 @@ export class GitHubClient {
       v.repository_url !== this.base.href.replace(/\/$/, '') + this.repo(scope)
     )
       throw new GitHubFailure('FORBIDDEN', true);
+    const id = remoteId(v.id);
+    const labels = Array.isArray(v.labels)
+      ? v.labels.map((l) => (typeof l === 'string' ? l : text(object(l).name)))
+      : [];
+    const pullRequest = Boolean(v.pull_request);
+    const appCreator = pullRequest
+      ? this.appCreator(v)
+      : await this.issueAppCreator(v, token, authorize);
     return {
-      id: remoteId(v.id),
+      id,
       number,
       title: text(v.title),
       body: text(v.body),
       state: text(v.state),
-      labels: Array.isArray(v.labels)
-        ? v.labels.map((l) => (typeof l === 'string' ? l : text(object(l).name)))
-        : [],
-      pullRequest: Boolean(v.pull_request),
-      appCreator: this.appCreator(v),
+      labels,
+      pullRequest,
+      appCreator,
     };
   }
   async getIssue(scope: SharedRepositoryIdentity, number: number): Promise<GitHubIssue> {
     const path = this.repo(scope) + '/issues/' + number;
     const token = await this.token(scope);
+    let raw: unknown;
     try {
-      return this.issue((await this.request(path, token)).value, scope);
+      raw = (await this.request(path, token)).value;
     } catch (error) {
       if (error instanceof GitHubFailure && error.code === 'NOT_FOUND')
         throw new GitHubIssueUnavailable();
       throw error;
     }
+    return this.issue(raw, scope, token);
   }
   async listIssues(scope: SharedRepositoryIdentity): Promise<GitHubIssue[]> {
-    return (await this.pages(this.repo(scope) + '/issues?state=all', await this.token(scope))).map(
-      (v) => this.issue(v, scope),
-    );
+    const token = await this.token(scope);
+    const values = await this.pages(this.repo(scope) + '/issues?state=all', token);
+    return Promise.all(values.map((v) => this.issue(v, scope, token)));
   }
   /** Watcher continuation only. A partial chunk is never an absence proof. */
   async scanIssues(
@@ -365,7 +460,10 @@ export class GitHubClient {
       authorize?.();
       if (!Array.isArray(reply.value) || reply.value.length > 100)
         throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
-      issues.push(...reply.value.map((value) => this.issue(value, scope)));
+      const mapped = await Promise.all(
+        reply.value.map((value) => this.issue(value, scope, token, authorize)),
+      );
+      issues.push(...mapped);
       if (!reply.next) return { issues };
     }
     return { issues, nextPage: firstPage + this.maxPages };
@@ -376,20 +474,15 @@ export class GitHubClient {
     return issue;
   }
   async parent(scope: SharedRepositoryIdentity, number: number): Promise<GitHubIssue | undefined> {
+    const token = await this.token(scope);
+    let raw: unknown;
     try {
-      return this.issue(
-        (
-          await this.request(
-            this.repo(scope) + '/issues/' + number + '/parent',
-            await this.token(scope),
-          )
-        ).value,
-        scope,
-      );
+      raw = (await this.request(this.repo(scope) + '/issues/' + number + '/parent', token)).value;
     } catch (e) {
       if (e instanceof GitHubFailure && e.code === 'NOT_FOUND') return undefined;
       throw e;
     }
+    return this.issue(raw, scope, token);
   }
   async createIssue(
     scope: SharedRepositoryIdentity,
@@ -399,17 +492,20 @@ export class GitHubClient {
   ): Promise<GitHubIssue> {
     const token = await this.token(scope);
     authorize();
-    return this.issue(
-      (
-        await this.request(
-          this.repo(scope) + '/issues',
-          token,
-          'POST',
-          JSON.stringify({ title, body }),
-        )
-      ).value,
-      scope,
+    const reply = await this.request(
+      this.repo(scope) + '/issues',
+      token,
+      'POST',
+      JSON.stringify({ title, body }),
     );
+    try {
+      return await this.issue(reply.value, scope, token);
+    } catch (error) {
+      if (error instanceof GitHubFailure && error.code === 'RATE_LIMITED') {
+        throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false, error.retryAt);
+      }
+      throw error;
+    }
   }
   async relation(
     scope: SharedRepositoryIdentity,
@@ -555,7 +651,7 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
         throw new GitHubIssueUnavailable();
       throw error;
     }
-    const base = this.issue(raw, scope);
+    const base = await this.issue(raw, scope, token);
     const v = object(raw);
     const authorLogin = text(v.user ? object(v.user).login : '');
     if (!authorLogin) throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);

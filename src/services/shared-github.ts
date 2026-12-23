@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
 import { GitHubFailure, type GitHubClient } from '../adapters/github';
+import {
+  isValidVerificationWaitDiagnostic,
+  type VerificationWaitDiagnostic,
+} from '../contracts/mission-control';
 import { PostboxError } from '../domain/errors';
 import { newId } from '../domain/ids';
 import type { Clock } from '../domain/clock';
@@ -13,6 +17,15 @@ import {
   type SharedScopeRecord,
   type SharedProjectionIntent,
 } from '../domain/shared';
+import {
+  VERIFICATION_WAIT_ATTENTION_LABELS,
+  VERIFICATION_WAIT_ESCALATION_LABELS,
+  VERIFICATION_WAIT_NEXT_ACTION_LABELS,
+  VERIFICATION_WAIT_REASON_LABELS,
+  VERIFICATION_WAIT_STAGE_LABELS,
+  formatVerificationWaitAge,
+  resolveSafeVerificationCapability,
+} from '../domain/verification-wait';
 import type { PipelineStage } from '../domain/wave1-types';
 import {
   formatCapabilityStarvationDetail,
@@ -149,6 +162,320 @@ export function renderCapabilityStarvationNotice(
   });
 }
 
+/** One validated verification wait diagnostic prepared for pure notice formatting. */
+export interface VerificationWaitNoticeInput {
+  readonly label?: string;
+  readonly diagnostic: VerificationWaitDiagnostic;
+  readonly eventKey?: string;
+}
+
+const MAX_WAIT_NOTICE_LABEL_LENGTH = 120;
+const SENSITIVE_NOTICE_LABEL_PATTERN =
+  /(?:bearer|password|secret|credential|tok_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|akia)/i;
+const SK_SECRET_LABEL_PREFIX_PATTERN = /(?:^|[\s:._-])sk-/i;
+const OPAQUE_NOTICE_TOKEN_PATTERN = /[A-Za-z0-9_-]{24,}/;
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function sanitizeNoticeLabel(label: unknown): string | undefined {
+  if (typeof label !== 'string' || hasControlChar(label)) return undefined;
+  const trimmed = label.trim().replace(/\s+/g, ' ');
+  if (trimmed.length === 0 || trimmed.length > MAX_WAIT_NOTICE_LABEL_LENGTH) return undefined;
+  if (
+    trimmed.includes('~/') ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('..') ||
+    trimmed.includes('://') ||
+    SENSITIVE_NOTICE_LABEL_PATTERN.test(trimmed) ||
+    SK_SECRET_LABEL_PREFIX_PATTERN.test(trimmed) ||
+    OPAQUE_NOTICE_TOKEN_PATTERN.test(trimmed)
+  ) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+/**
+ * Pure within-event deduplication key for a validated verification wait notice.
+ * Returns `null` when the diagnostic fails contract validation. Excludes `ageSeconds`
+ * so repeated alerts for the same event do not duplicate solely from elapsed time.
+ * Never echoes `eventKey` into rendered output. Cross-snapshot durable emission,
+ * projector wiring, and transition binding are deferred to later integration.
+ */
+export function verificationWaitNoticeKey(notice: VerificationWaitNoticeInput): string | null {
+  if (
+    !notice ||
+    typeof notice !== 'object' ||
+    !isValidVerificationWaitDiagnostic(notice.diagnostic)
+  )
+    return null;
+  const d = notice.diagnostic;
+  const safeLabel = sanitizeNoticeLabel(notice.label) ?? '';
+  const eventKey = typeof notice.eventKey === 'string' ? notice.eventKey.trim() : '';
+  return JSON.stringify([
+    safeLabel,
+    eventKey,
+    d.stage,
+    d.attention,
+    d.escalation,
+    d.reason,
+    d.capability,
+    d.replacementsUsed ?? null,
+    d.maxReplacements ?? null,
+    d.nextAction,
+  ]);
+}
+
+/**
+ * Pure, side-effect-free formatter for safe verification wait notice lines.
+ * Performs no I/O, no GitHub sends, no store writes, and no `SharedProjectionIntent`
+ * creation. Invalid/contradictory diagnostics are skipped, duplicate notices within
+ * the same event emit at most once in first-seen order, and `eventKey` is never
+ * echoed. Cross-snapshot durable emission, projector wiring, and transition binding
+ * are deferred to later integration.
+ */
+export function renderVerificationWaitNotices(
+  notices: readonly VerificationWaitNoticeInput[],
+): string[] {
+  if (!notices.length) return [];
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  for (const notice of notices) {
+    const key = verificationWaitNoticeKey(notice);
+    if (key === null || seen.has(key)) continue;
+    seen.add(key);
+
+    const d = notice.diagnostic;
+    const safeLabel = sanitizeNoticeLabel(notice.label);
+    const parts = [
+      VERIFICATION_WAIT_STAGE_LABELS[d.stage],
+      VERIFICATION_WAIT_ATTENTION_LABELS[d.attention],
+      VERIFICATION_WAIT_REASON_LABELS[d.reason],
+      `capability: ${escapeMarkdown(d.capability)}`,
+    ];
+
+    if (d.ageSeconds !== undefined) {
+      parts.push(`age: ${formatVerificationWaitAge(d.ageSeconds)}`);
+    }
+    if (d.replacementsUsed !== undefined && d.maxReplacements !== undefined) {
+      parts.push(`replacements: ${d.replacementsUsed}/${d.maxReplacements}`);
+    } else if (d.replacementsUsed !== undefined) {
+      parts.push(`replacements used: ${d.replacementsUsed}`);
+    } else if (d.maxReplacements !== undefined) {
+      parts.push(`max replacements: ${d.maxReplacements}`);
+    }
+    if (d.escalation !== 'none') {
+      parts.push(`escalation: ${VERIFICATION_WAIT_ESCALATION_LABELS[d.escalation]}`);
+    }
+    parts.push(`next: ${VERIFICATION_WAIT_NEXT_ACTION_LABELS[d.nextAction]}`);
+
+    const summary = parts.join(' | ');
+    lines.push(safeLabel ? `- ${escapeMarkdown(safeLabel)} — ${summary}` : `- ${summary}`);
+  }
+  return lines;
+}
+
+export type VerificationAlertEscalationKind =
+  'wait_timeout' | 'budget_exhausted' | 'non_retryable_unknown' | 'suspect';
+
+export interface VerificationAlertKeyInput {
+  readonly scopeId: string;
+  readonly runId: string;
+  readonly stage: VerificationWaitDiagnostic['stage'];
+  readonly taskId?: string;
+  readonly attempt?: number;
+  readonly jobId: string;
+  readonly escalationKind: VerificationAlertEscalationKind;
+  readonly transitionMarker: string;
+}
+
+const verificationAlertKeyPattern = /^[a-f0-9]{64}$/;
+const verificationAlertMarkerPattern =
+  /^<!-- postbox-verification-alert:([a-f0-9]{64}) -->(?:\r?\n|$)/;
+
+/**
+ * Computes a stable, opaque SHA-256 event key for one authoritative C6 verification
+ * escalation transition. Deliberately excludes elapsed wait age so repeated polls
+ * never duplicate the same escalation. Never echoed directly as raw identifiers.
+ */
+export function deriveVerificationAlertKey(input: VerificationAlertKeyInput): string {
+  return digest(
+    canonicalCrewPayload({
+      scopeId: input.scopeId,
+      runId: input.runId,
+      stage: input.stage,
+      ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+      ...(input.attempt !== undefined ? { attempt: input.attempt } : {}),
+      jobId: input.jobId,
+      escalationKind: input.escalationKind,
+      transitionMarker: input.transitionMarker,
+    }),
+  );
+}
+
+export function formatVerificationAlertMarker(alertKey: string): string {
+  if (!verificationAlertKeyPattern.test(alertKey)) {
+    throw new PostboxError('BAD_REQUEST', 'invalid verification alert key');
+  }
+  return '<!-- postbox-verification-alert:' + alertKey + ' -->';
+}
+
+export function parseVerificationAlertMarker(body: string): string | undefined {
+  return verificationAlertMarkerPattern.exec(body)?.[1];
+}
+
+/**
+ * Renders one sanitized durable verification alert comment using the merged #83
+ * formatter. Returns `null` for invalid diagnostics or ordinary recoverable waits
+ * (`needsTriage !== true`), and never echoes `eventKey`, raw `checkId`, or private IDs.
+ */
+export function renderVerificationAlertComment(
+  alertKey: string,
+  notice: VerificationWaitNoticeInput,
+): string | null {
+  if (!verificationAlertKeyPattern.test(alertKey)) {
+    throw new PostboxError('BAD_REQUEST', 'invalid verification alert key');
+  }
+  if (!notice || !isValidVerificationWaitDiagnostic(notice.diagnostic)) return null;
+  if (notice.diagnostic.needsTriage !== true) return null;
+  const lines = renderVerificationWaitNotices([notice]);
+  if (!lines.length) return null;
+  return [formatVerificationAlertMarker(alertKey), '### Verification alert', '', ...lines].join(
+    '\n',
+  );
+}
+
+export function createVerificationAlertIntent(params: {
+  readonly alertKey: string;
+  readonly notice: VerificationWaitNoticeInput;
+  readonly desiredRevision: number;
+  readonly taskId?: string;
+}): SharedProjectionIntent | null {
+  const body = renderVerificationAlertComment(params.alertKey, params.notice);
+  if (body === null) return null;
+  return {
+    key: 'verification_alert:' + params.alertKey,
+    kind: 'verification_alert',
+    noticeKind: 'escalation',
+    alertKey: params.alertKey,
+    alertStatus: 'active',
+    ...(params.taskId ? { taskId: params.taskId } : {}),
+    marker: formatVerificationAlertMarker(params.alertKey),
+    body,
+    payloadHash: digest(canonicalCrewPayload({ body })),
+    desiredRevision: params.desiredRevision,
+    state: 'pending',
+    generation: 0,
+    retries: 0,
+  };
+}
+
+export interface CapabilityMissingAlertKeyInput {
+  readonly scopeId: string;
+  readonly runId: string;
+  readonly stage: VerificationWaitDiagnostic['stage'];
+  readonly taskId?: string;
+  readonly attempt?: number;
+  readonly capability: string;
+}
+
+export interface CapabilityMissingNoticeInput {
+  readonly label?: string;
+  readonly stage: VerificationWaitDiagnostic['stage'];
+  readonly missingCapability: string;
+  readonly onlineHostsChecked: number;
+}
+
+/**
+ * Computes a stable, opaque SHA-256 key for one confirmed missing-capability
+ * notice bound strictly to (scope, run, stage, task, attempt, capability).
+ * Excludes jobId and wait age so re-polls and C6 30-minute sweeps never duplicate.
+ */
+export function deriveCapabilityMissingAlertKey(input: CapabilityMissingAlertKeyInput): string {
+  return digest(
+    canonicalCrewPayload({
+      noticeKind: 'missing_capability',
+      scopeId: input.scopeId,
+      runId: input.runId,
+      stage: input.stage,
+      ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+      ...(input.attempt !== undefined ? { attempt: input.attempt } : {}),
+      capability: input.capability.trim(),
+    }),
+  );
+}
+
+/**
+ * Renders one sanitized, non-triage durable missing-capability notice comment
+ * using the existing #83 capability-starvation helper. Unsafe capability tags
+ * are replaced with the generic capability label; raw checkIds, paths, tokens,
+ * and private IDs are never echoed.
+ */
+export function renderCapabilityMissingNoticeComment(
+  alertKey: string,
+  notice: CapabilityMissingNoticeInput,
+): string | null {
+  if (!verificationAlertKeyPattern.test(alertKey)) {
+    throw new PostboxError('BAD_REQUEST', 'invalid verification alert key');
+  }
+  if (!notice || typeof notice.missingCapability !== 'string') return null;
+  const trimmed = notice.missingCapability.trim();
+  if (!trimmed) return null;
+  const safeCapability = resolveSafeVerificationCapability(trimmed);
+  const safeLabel = sanitizeNoticeLabel(notice.label);
+  const stageLabel = VERIFICATION_WAIT_STAGE_LABELS[notice.stage];
+  const label = safeLabel ? `${safeLabel} (${stageLabel})` : stageLabel;
+  const lines = renderCapabilityStarvationNotice([
+    {
+      label,
+      diagnostic: {
+        required: [safeCapability],
+        missing: [safeCapability],
+        onlineHostsChecked: Math.max(0, Math.floor(notice.onlineHostsChecked)),
+      },
+    },
+  ]);
+  if (!lines.length) return null;
+  return [
+    formatVerificationAlertMarker(alertKey),
+    '### Missing verification capability',
+    '',
+    ...lines,
+  ].join('\n');
+}
+
+export function createCapabilityMissingNoticeIntent(params: {
+  readonly alertKey: string;
+  readonly notice: CapabilityMissingNoticeInput;
+  readonly desiredRevision: number;
+  readonly taskId?: string;
+}): SharedProjectionIntent | null {
+  const body = renderCapabilityMissingNoticeComment(params.alertKey, params.notice);
+  if (body === null) return null;
+  return {
+    key: 'verification_alert:' + params.alertKey,
+    kind: 'verification_alert',
+    noticeKind: 'missing_capability',
+    alertKey: params.alertKey,
+    alertStatus: 'active',
+    ...(params.taskId ? { taskId: params.taskId } : {}),
+    marker: formatVerificationAlertMarker(params.alertKey),
+    body,
+    payloadHash: digest(canonicalCrewPayload({ body })),
+    desiredRevision: params.desiredRevision,
+    state: 'pending',
+    generation: 0,
+    retries: 0,
+  };
+}
+
 const stageLabels: Record<PipelineStage, CanonicalGitHubStageLabel> = {
   clarifying: 'postbox',
   queued: 'postbox',
@@ -278,7 +605,10 @@ export class SharedGitHubProjector {
             intent.state = 'pending';
           }
         }
+        // P3-1: Cleared verification alert intents are skipped rather than edited/deleted so posted
+        // comments remain immutable historical records (matching question comments) while the live dashboard drops them.
         if (
+          (intent.kind === 'verification_alert' && intent.alertStatus === 'cleared') ||
           (intent.state === 'confirmed' && intent.kind !== 'dashboard') ||
           intent.state === 'blocked' ||
           (intent.nextAttemptAt && Date.parse(intent.nextAttemptAt) > this.clock.now().getTime())
@@ -322,6 +652,8 @@ export class SharedGitHubProjector {
             )
           )
             throw new PostboxError('STALE_REVISION', 'question is no longer open');
+          if (saved.kind === 'verification_alert' && saved.alertStatus !== 'active')
+            throw new PostboxError('STALE_REVISION', 'verification alert is no longer active');
           wrote = true;
         });
       };
@@ -456,6 +788,45 @@ export class SharedGitHubProjector {
           }
           if (!comment.appCreator || comment.body !== body)
             throw new PostboxError('UNCERTAIN', 'unverified question response');
+          remoteId = comment.id;
+        } else if (intent.kind === 'verification_alert') {
+          if (intent.alertStatus !== 'active')
+            throw new PostboxError('STALE_REVISION', 'verification alert is no longer active');
+          if (
+            !intent.alertKey ||
+            !intent.body ||
+            intent.marker !== formatVerificationAlertMarker(intent.alertKey) ||
+            digest(canonicalCrewPayload({ body: intent.body })) !== intent.payloadHash
+          )
+            throw new PostboxError('CONFLICT', 'verification alert projection payload changed');
+          const candidates = intent.remoteId
+            ? [await this.github.getComment(scope, intent.remoteId)]
+            : (await this.github.comments(scope, projection.parentIssueNumber)).filter(
+                (comment) =>
+                  comment.appCreator &&
+                  parseVerificationAlertMarker(comment.body) === intent.alertKey,
+              );
+          if (candidates.length > 1)
+            throw new PostboxError('CONFLICT', 'multiple App verification alert markers');
+          let comment = candidates[0];
+          if (comment && (!comment.appCreator || comment.body !== intent.body))
+            throw new PostboxError(
+              'CONFLICT',
+              'verification alert comment ownership or body changed',
+            );
+          if (!comment) {
+            if (wasUnknown)
+              throw new PostboxError('UNCERTAIN', 'unknown verification alert awaiting readback');
+            comment = await this.github.writeComment(
+              scope,
+              projection.parentIssueNumber,
+              intent.body,
+              undefined,
+              authorizeWrite,
+            );
+          }
+          if (!comment.appCreator || comment.body !== intent.body)
+            throw new PostboxError('UNCERTAIN', 'unverified verification alert response');
           remoteId = comment.id;
         } else {
           let comment;
@@ -647,8 +1018,17 @@ export class SharedGitHubProjector {
     return this.store.transaction(() => {
       authorize();
       const { metadata, projection } = load();
+      // P3-3: Cleared-unconfirmed verification alerts can never be sent, so exclude them from pending/uncertain/blocked counts.
       const count = (state: SharedProjectionIntent['state']) =>
-        projection.intents.filter((i) => i.state === state).length;
+        projection.intents.filter(
+          (i) =>
+            i.state === state &&
+            !(
+              i.kind === 'verification_alert' &&
+              i.alertStatus === 'cleared' &&
+              state !== 'confirmed'
+            ),
+        ).length;
       const uncertain = count('uncertain') + count('sending');
       const blocked =
         count('blocked') + Object.keys(metadata.reconciliation?.decisions ?? {}).length;

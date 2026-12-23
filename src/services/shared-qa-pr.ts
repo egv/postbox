@@ -12,6 +12,7 @@ import type {
   SharedQaSubmitInput,
   SharedRepositoryIdentity,
   SharedRunRecord,
+  VerificationCheckResult,
 } from '../domain/shared';
 import type { ReviewFinding, TaskDecisionRecord } from '../domain/wave1-types';
 import type { Store } from '../store/store';
@@ -25,6 +26,33 @@ function blockingFinding(finding: ReviewFinding): boolean {
     finding.severity === 'P1' ||
     (finding.severity === 'P2' && (finding.inDiff || finding.disposition === 'blocking'))
   );
+}
+
+export function assertQaVerificationCoordinates(
+  submission: Pick<QaSubmission, 'runId' | 'attempt' | 'reviewedIntegrationSha'> & {
+    verificationResults?: readonly VerificationCheckResult[];
+  },
+  scopeId: string,
+  expectedTreeSha: string,
+): void {
+  const results = submission.verificationResults;
+  if (!results || results.length === 0) return;
+  for (const result of results) {
+    if (
+      result.stage !== 'qa' ||
+      result.target.kind !== 'integrated_qa' ||
+      result.target.scopeId !== scopeId ||
+      result.target.runId !== submission.runId ||
+      result.target.qaAttempt !== submission.attempt ||
+      result.target.integratedCommitSha !== submission.reviewedIntegrationSha ||
+      result.target.integratedTreeSha !== expectedTreeSha
+    ) {
+      throw new PostboxError(
+        'CONFLICT',
+        'verification result coordinates do not match QA envelope',
+      );
+    }
+  }
 }
 
 export function validateQaSubmission(
@@ -226,6 +254,7 @@ interface DeliveryInput extends Omit<DeliveryBodyInput, 'followUpIssues'> {
   headSha: string;
   findings: readonly ReviewFinding[];
   qaStage?: 'required' | 'off';
+  verifiedQaChecksDigest?: string;
   clock: Clock;
   authorize: () => void;
 }
@@ -356,6 +385,66 @@ export async function deliverVerifiedPullRequest(
       'CONFLICT',
       'delivery requires QA_PASS for the pinned integration commit',
     );
+  const runRecord = input.store.getSharedRun(input.tenantId, runId);
+  if (runRecord?.effectiveVerificationPolicy) {
+    const policy = runRecord.effectiveVerificationPolicy;
+    const pinnedQa = [
+      ...new Set([...(runRecord.qaChecks ?? []), ...(policy.stageChecks?.qa ?? [])]),
+    ];
+    const hasPathQaRules = policy.rules.some(
+      (rule) =>
+        Boolean(rule.requireChecks?.length) &&
+        Boolean(rule.match.paths?.length) &&
+        (!rule.match.roles?.length || rule.match.roles.includes('qa')),
+    );
+    const qaVerificationRequired = pinnedQa.length > 0 || hasPathQaRules;
+    if (qaVerificationRequired) {
+      if (input.qaStage === 'off') {
+        throw new PostboxError(
+          'DEPENDENCY_BLOCKED',
+          'cannot deliver PR when QA verification checks apply and qaStage is off',
+        );
+      }
+      if (
+        !qaReport ||
+        runRecord.qaState !== 'passed' ||
+        runRecord.reviewedIntegrationSha !== headSha ||
+        !runRecord.reviewedIntegrationTreeSha
+      ) {
+        throw new PostboxError(
+          'CONFLICT',
+          'verified QA integration commit or tree does not match delivery commit',
+        );
+      }
+      const matchingJobs = (runRecord.coordination?.verificationJobs ?? []).filter(
+        (job) =>
+          job.stage === 'qa' &&
+          job.state !== 'superseded' &&
+          job.scopeId === scope.scopeId &&
+          job.runId === runId &&
+          job.policyDigest === policy.policyDigest &&
+          job.target.kind === 'integrated_qa' &&
+          job.target.qaAttempt === qaReport.attempt &&
+          job.target.integratedCommitSha === headSha &&
+          job.target.integratedTreeSha === runRecord.reviewedIntegrationTreeSha,
+      );
+      if (
+        matchingJobs.length === 0 ||
+        matchingJobs.some((job) => job.state !== 'passed') ||
+        pinnedQa.some(
+          (checkId) =>
+            !matchingJobs.some((job) => job.checkId === checkId && job.state === 'passed'),
+        ) ||
+        (input.verifiedQaChecksDigest !== undefined &&
+          matchingJobs.some((job) => job.requiredChecksDigest !== input.verifiedQaChecksDigest))
+      ) {
+        throw new PostboxError(
+          'DEPENDENCY_BLOCKED',
+          'delivery requires passing QA verification checks for the exact integration commit and tree',
+        );
+      }
+    }
+  }
   authorize();
   if (!github.listPullRequests || !github.upsertPullRequest)
     throw new PostboxError('UNSUPPORTED_CAPABILITY', 'GitHub pull request delivery is unavailable');

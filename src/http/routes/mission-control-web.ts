@@ -7,7 +7,9 @@ import {
   MissionControlQuerySchema,
   MissionControlSnapshotSchema,
   RunBoardProjectionSchema,
+  isValidVerificationWaitDiagnostic,
   type CrewBoardResponse,
+  type VerificationWaitDiagnostic,
   type WaitDiagnostic,
 } from '../../contracts/mission-control';
 import { PostboxError } from '../../domain/errors';
@@ -22,6 +24,7 @@ import type {
 import type { Services } from '../../services/container';
 import { deriveRunTitle } from '../../services/crew';
 import { resolveAuth } from '../auth';
+import type { PortalSessionGuard } from './factory-portal';
 
 const WEB_PATH = '/mission-control';
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -31,13 +34,24 @@ const dataQuery = Type.Object({
   ...projectQuery.properties,
   history: Type.Optional(Type.Boolean()),
 });
+const portalAccess = Type.Union([
+  Type.Literal('signed-out'),
+  Type.Literal('restricted'),
+  Type.Literal('observer'),
+]);
 const response = Type.Object({
   ...MissionControlSnapshotSchema.properties,
+  portalAccess: Type.Optional(portalAccess),
   history: Type.Array(Type.Pick(RunBoardProjectionSchema, ['runId', 'title', 'state'])),
 });
 
 type DisplayLabel = (value: string | null, maxLength: number) => string | undefined;
-type Audience = { tenantId: string; scopes?: ReadonlySet<string>; label?: DisplayLabel };
+type Audience = {
+  tenantId: string;
+  scopes?: ReadonlySet<string>;
+  label?: DisplayLabel;
+  portalAccess?: Static<typeof portalAccess>;
+};
 
 /** Use only bounded display labels from the authorized projection. */
 function scopedLabels(services: Services): DisplayLabel {
@@ -67,7 +81,11 @@ function scopedLabels(services: Services): DisplayLabel {
   };
 }
 
-function audience(services: Services, request: FastifyRequest): Audience {
+async function audience(
+  services: Services,
+  request: FastifyRequest,
+  portal?: PortalSessionGuard,
+): Promise<Audience> {
   const authorization = request.headers.authorization;
   if (services.config.listenerProfile === 'shared') {
     const { shared, store } = services;
@@ -80,7 +98,31 @@ function audience(services: Services, request: FastifyRequest): Audience {
         label: scopedLabels(services),
       };
     }
+    // A portal login grants only the sanitized web projection, never /v1 operator actions.
+    let access: Audience['portalAccess'] = portal ? 'signed-out' : undefined;
+    if (portal && request.headers.cookie) {
+      try {
+        const { session } = await portal.requireSession(request);
+        if (session.role === 'operator') {
+          return {
+            tenantId: shared.tenantId,
+            scopes: new Set(session.authorizedScopeIds),
+            label: scopedLabels(services),
+            portalAccess: 'observer',
+          };
+        }
+        access = 'restricted';
+      } catch (error) {
+        // Expired or revoked sessions retain only the anonymous projection.
+        if (
+          !(error instanceof PostboxError) ||
+          !['UNAUTHENTICATED', 'FORBIDDEN'].includes(error.code)
+        )
+          throw error;
+      }
+    }
     return {
+      ...(access ? { portalAccess: access } : {}),
       tenantId: shared.tenantId,
       scopes: new Set(
         (services.config.missionControlPublicScopes ?? []).filter(
@@ -255,12 +297,39 @@ const waitLabels: Record<WaitDiagnostic['code'], string> = {
   awaiting_owner_input: 'Waiting for author input',
 };
 
+function projectVerificationWait(value: unknown): VerificationWaitDiagnostic | undefined {
+  if (!isValidVerificationWaitDiagnostic(value)) return undefined;
+  const projected: VerificationWaitDiagnostic = {
+    stage: value.stage,
+    capability: value.capability,
+    reason: value.reason,
+    attention: value.attention,
+    needsTriage: value.needsTriage,
+    escalation: value.escalation,
+    nextAction: value.nextAction,
+  };
+  if (value.ageSeconds !== undefined) projected.ageSeconds = value.ageSeconds;
+  if (value.replacementsUsed !== undefined) projected.replacementsUsed = value.replacementsUsed;
+  if (value.maxReplacements !== undefined) projected.maxReplacements = value.maxReplacements;
+  return projected;
+}
+
+/** Sanitize a wait diagnostic for public projection, withholding invalid verificationWait data. */
+export function sanitizePublicWaitDiagnostic(
+  wait: WaitDiagnostic,
+  labels: ReadonlyMap<string, string> = new Map(),
+): WaitDiagnostic {
+  return publicWait(wait, labels);
+}
+
 function publicWait(wait: WaitDiagnostic, labels: ReadonlyMap<string, string>): WaitDiagnostic {
+  const verificationWait = projectVerificationWait(wait.verificationWait);
   return {
     code: wait.code,
     detail: waitLabels[wait.code],
     ...(wait.dependencyIds ? { dependencyIds: safeTasks(wait.dependencyIds, labels) } : {}),
     ...(wait.remainingSeconds === undefined ? {} : { remainingSeconds: wait.remainingSeconds }),
+    ...(verificationWait ? { verificationWait } : {}),
   };
 }
 
@@ -331,6 +400,7 @@ function publicBoard(
             pulse: task.assignee.pulse ? publicPulse(task.assignee.pulse, label) : null,
           }
         : null,
+      ...(label && task.failureReason ? { failureReason: task.failureReason } : {}),
       findingsSummary: task.findingsSummary,
       decisionsCount: task.decisionsCount,
       reviewedSha: null,
@@ -381,7 +451,12 @@ function neverCache(reply: FastifyReply): FastifyReply {
   return reply.header('cache-control', 'no-store').header('x-content-type-options', 'nosniff');
 }
 
-export function registerMissionControlWebRoutes(app: FastifyInstance, services: Services): void {
+export function registerMissionControlWebRoutes(
+  app: FastifyInstance,
+  services: Services,
+  portal?: PortalSessionGuard,
+): void {
+  const page = html(Boolean(portal));
   const onRequest = (request: FastifyRequest, reply: FastifyReply, done: () => void) => {
     request.correlationId = newCorrelationId();
     neverCache(reply);
@@ -392,7 +467,7 @@ export function registerMissionControlWebRoutes(app: FastifyInstance, services: 
       .header('content-security-policy', csp)
       .header('referrer-policy', 'no-referrer')
       .type('text/html; charset=utf-8')
-      .send(html),
+      .send(page),
   );
 
   app.get<{ Querystring: Static<typeof dataQuery> }>(
@@ -401,8 +476,8 @@ export function registerMissionControlWebRoutes(app: FastifyInstance, services: 
       onRequest,
       schema: { querystring: dataQuery, response: { 200: response } },
     },
-    (request) => {
-      const viewer = audience(services, request);
+    async (request) => {
+      const viewer = await audience(services, request, portal);
       const { projectPath, history } = request.query;
       const { buckets, attentionCounts, generatedAt, contributorPool } =
         services.missionControl.getNow(viewer.tenantId, { projectPath }, viewer.scopes);
@@ -416,6 +491,7 @@ export function registerMissionControlWebRoutes(app: FastifyInstance, services: 
             return publicBoard(board, viewer.label, labels);
           });
       return {
+        ...(viewer.portalAccess ? { portalAccess: viewer.portalAccess } : {}),
         generatedAt,
         attentionCounts,
         buckets: {
@@ -440,8 +516,8 @@ export function registerMissionControlWebRoutes(app: FastifyInstance, services: 
         response: { 200: RunBoardProjectionSchema },
       },
     },
-    (request) => {
-      const viewer = audience(services, request);
+    async (request) => {
+      const viewer = await audience(services, request, portal);
       const run = services.store.getCrewRun(viewer.tenantId, request.params.id);
       if (!run || !visibleRun(services, viewer, run, request.query.projectPath))
         throw new PostboxError('NOT_FOUND', 'run not found');
@@ -1130,6 +1206,165 @@ function addAttention(target, item, compact = false) {
     if (!compact) target.append(el('span', detail, 'muted'));
   }
 }
+const vwGenericCapability = 'required verification capability';
+const vwMaxAgeSeconds = 31536000;
+const vwMaxReplacements = 100;
+const vwStageLabels = { work: 'Work', review: 'Review', qa: 'QA' };
+const vwAttentionLabels = {
+  waiting: 'Waiting (non-triage)',
+  timed_escalation: 'Timed escalation',
+  exhausted: 'Verification exhausted',
+  suspect_ownership: 'Suspect ownership',
+  assertion_failed: 'Assertion failed',
+};
+const vwEscalationLabels = {
+  none: 'None',
+  timed_wait: 'Timed wait escalation',
+  replacement_exhausted: 'Replacement budget exhausted',
+  manual_triage: 'Manual triage required',
+};
+const vwReasonLabels = {
+  assertion_failed: 'Assertion failed',
+  build_or_validation_failed: 'Build or validation failed',
+  contract_or_output_mismatch: 'Contract or output mismatch',
+  profile_unavailable: 'Verification profile unavailable',
+  dependency_unavailable: 'Verification dependency unavailable',
+  runtime_unavailable: 'Verification runtime unavailable',
+  sandbox_denied: 'Verification sandbox denied',
+  fixture_unavailable: 'Verification fixture unavailable',
+  execution_interrupted: 'Verification execution interrupted',
+  execution_timed_out: 'Verification execution timed out',
+  input_unavailable: 'Verification input unavailable',
+  unknown_outcome: 'Unknown verification outcome',
+  unknown_reason: 'Unknown verification reason',
+  untrusted_observation: 'Untrusted verification observation',
+  missing_evidence: 'Missing verification evidence',
+  contradictory_observation: 'Contradictory verification observation',
+  mixed_observations: 'Mixed verification observations',
+  awaiting_verification: 'Awaiting verification',
+  suspect_lease: 'Suspect verification lease',
+  replacement_exhausted: 'Verification replacement budget exhausted',
+};
+const vwNextActionLabels = {
+  wait_for_capable_runner: 'Wait for a capable verification runner',
+  inspect_timed_wait: 'Inspect timed verification wait',
+  inspect_exhausted_verification: 'Inspect exhausted verification',
+  inspect_suspect_ownership: 'Inspect suspect lease ownership',
+  review_assertion_failure: 'Review verification assertion failure',
+};
+const vwAssertionReasons = new Set([
+  'assertion_failed',
+  'build_or_validation_failed',
+  'contract_or_output_mismatch',
+]);
+const vwCapRe = /^[A-Za-z0-9._:-]{1,64}$/;
+const vwSensitiveCapRe = /(?:bearer|password|secret|credential|tok_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|akia)/i;
+const vwSkCapRe = /(?:^|[:._-])sk-/i;
+const vwOpaqueCapRe = /[A-Za-z0-9_-]{24,}/;
+function isSafeVwCapability(value) {
+  if (value === vwGenericCapability) return true;
+  if (typeof value !== 'string' || !vwCapRe.test(value)) return false;
+  if (value.toLowerCase() === 'qa') return false;
+  if (value.includes('..') || value.includes('://')) return false;
+  if (vwSensitiveCapRe.test(value) || vwSkCapRe.test(value) || vwOpaqueCapRe.test(value)) return false;
+  return true;
+}
+function isBoundedInt(value, max) {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= max;
+}
+function safeVerificationWait(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (!Object.hasOwn(vwStageLabels, raw.stage)) return null;
+  if (!Object.hasOwn(vwAttentionLabels, raw.attention)) return null;
+  if (!Object.hasOwn(vwEscalationLabels, raw.escalation)) return null;
+  if (!Object.hasOwn(vwReasonLabels, raw.reason)) return null;
+  if (!Object.hasOwn(vwNextActionLabels, raw.nextAction)) return null;
+  if (typeof raw.needsTriage !== 'boolean') return null;
+  if (!isSafeVwCapability(raw.capability)) return null;
+  const ageSeconds = raw.ageSeconds;
+  const replacementsUsed = raw.replacementsUsed;
+  const maxReplacements = raw.maxReplacements;
+  if (ageSeconds !== undefined && !isBoundedInt(ageSeconds, vwMaxAgeSeconds)) return null;
+  if (replacementsUsed !== undefined && !isBoundedInt(replacementsUsed, vwMaxReplacements)) return null;
+  if (maxReplacements !== undefined && !isBoundedInt(maxReplacements, vwMaxReplacements)) return null;
+  if (replacementsUsed !== undefined && maxReplacements !== undefined && replacementsUsed > maxReplacements) return null;
+  const isAssertion = vwAssertionReasons.has(raw.reason);
+  if (raw.attention === 'waiting') {
+    if (raw.needsTriage !== false || raw.escalation !== 'none' || raw.nextAction !== 'wait_for_capable_runner' || isAssertion || raw.reason === 'suspect_lease' || raw.reason === 'replacement_exhausted') return null;
+  } else if (raw.attention === 'timed_escalation') {
+    if (raw.needsTriage !== true || raw.escalation !== 'timed_wait' || raw.nextAction !== 'inspect_timed_wait' || isAssertion || raw.reason === 'suspect_lease') return null;
+  } else if (raw.attention === 'exhausted') {
+    if (raw.needsTriage !== true || (raw.escalation !== 'replacement_exhausted' && raw.escalation !== 'manual_triage') || raw.nextAction !== 'inspect_exhausted_verification' || isAssertion || raw.reason === 'suspect_lease') return null;
+    if (raw.escalation === 'replacement_exhausted' && replacementsUsed !== undefined && maxReplacements !== undefined && replacementsUsed !== maxReplacements) return null;
+  } else if (raw.attention === 'suspect_ownership') {
+    if (raw.needsTriage !== true || raw.escalation !== 'none' || raw.nextAction !== 'inspect_suspect_ownership' || isAssertion || raw.reason === 'replacement_exhausted') return null;
+  } else if (raw.attention === 'assertion_failed') {
+    if (raw.needsTriage !== true || raw.escalation !== 'none' || raw.nextAction !== 'review_assertion_failure' || !isAssertion) return null;
+  }
+  const clean = {
+    stage: raw.stage,
+    capability: raw.capability,
+    reason: raw.reason,
+    attention: raw.attention,
+    needsTriage: raw.needsTriage,
+    escalation: raw.escalation,
+    nextAction: raw.nextAction,
+  };
+  if (ageSeconds !== undefined) clean.ageSeconds = ageSeconds;
+  if (replacementsUsed !== undefined) clean.replacementsUsed = replacementsUsed;
+  if (maxReplacements !== undefined) clean.maxReplacements = maxReplacements;
+  return clean;
+}
+function formatVwAge(seconds) {
+  if (seconds < 60) return seconds + 's';
+  if (seconds < 3600) {
+    const mins = Math.floor(seconds / 60);
+    const secs = seconds % 60;
+    return secs === 0 ? mins + 'm' : mins + 'm ' + secs + 's';
+  }
+  if (seconds < 86400) {
+    const hrs = Math.floor(seconds / 3600);
+    const mins = Math.floor((seconds % 3600) / 60);
+    return mins === 0 ? hrs + 'h' : hrs + 'h ' + mins + 'm';
+  }
+  const days = Math.floor(seconds / 86400);
+  const hrs = Math.floor((seconds % 86400) / 3600);
+  return hrs === 0 ? days + 'd' : days + 'd ' + hrs + 'h';
+}
+function formatVwReplacements(vw) {
+  if (vw.replacementsUsed !== undefined && vw.maxReplacements !== undefined) return 'Replacements: ' + vw.replacementsUsed + '/' + vw.maxReplacements;
+  if (vw.replacementsUsed !== undefined) return 'Replacements used: ' + vw.replacementsUsed;
+  if (vw.maxReplacements !== undefined) return 'Max replacements: ' + vw.maxReplacements;
+  return null;
+}
+function formatVerificationWaitLine(vw) {
+  const parts = [
+    vwStageLabels[vw.stage],
+    vwAttentionLabels[vw.attention],
+    vwReasonLabels[vw.reason],
+    vw.capability,
+  ];
+  if (vw.escalation !== 'none') parts.push(vwEscalationLabels[vw.escalation]);
+  if (vw.ageSeconds !== undefined) parts.push(formatVwAge(vw.ageSeconds));
+  const rep = formatVwReplacements(vw);
+  if (rep) parts.push(rep);
+  parts.push('Next: ' + vwNextActionLabels[vw.nextAction]);
+  return parts.join(' · ');
+}
+function appendVerificationWaitBox(target, vw) {
+  const box = el('div', undefined, 'insp-box');
+  box.append(el('div', 'Verification Wait Diagnostic', 'insp-kicker'));
+  const status = [vwStageLabels[vw.stage], vwAttentionLabels[vw.attention]];
+  if (vw.escalation !== 'none') status.push(vwEscalationLabels[vw.escalation]);
+  box.append(el('p', status.join(' · '), vw.needsTriage ? 'tag amber' : 'muted'));
+  box.append(el('p', 'Capability: ' + vw.capability, 'muted'));
+  box.append(el('p', 'Reason: ' + vwReasonLabels[vw.reason], 'muted'));
+  if (vw.ageSeconds !== undefined) box.append(el('p', 'Wait age: ' + formatVwAge(vw.ageSeconds), 'muted'));
+  const rep = formatVwReplacements(vw);
+  if (rep) box.append(el('p', rep, 'muted'));
+  box.append(el('p', 'Next action: ' + vwNextActionLabels[vw.nextAction], 'muted'));
+  target.append(box);
+}
 const silence = (pulse) => 'Silent ' + Math.floor(pulse.silentSeconds / 60) + 'm';
 const tokens = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 });
 const cost = new Intl.NumberFormat('en-US', { maximumFractionDigits: 6, useGrouping: false });
@@ -1498,8 +1733,15 @@ function paintBoard(board) {
     if (!waves.has(task.waveIndex)) waves.set(task.waveIndex, []);
     waves.get(task.waveIndex).push(task);
   }
+  const boardVw =
+    board.stage !== 'delivered' ? safeVerificationWait(board.waitDiagnostic?.verificationWait) : null;
+  if (boardVw) {
+    target.append(el('p', formatVerificationWaitLine(boardVw), boardVw.needsTriage ? 'tag amber' : 'muted'));
+  }
   if (!waves.size) {
-    target.append(el('p', 'Waiting for the task plan.', 'muted'));
+    target.append(board.waitReason === 'waiting_on_operator_triage'
+      ? el('p', 'Planning is blocked. Operator attention required.', 'tag amber')
+      : el('p', 'Waiting for the task plan.', 'muted'));
     boardTimelines = timelines;
     return;
   }
@@ -1589,6 +1831,8 @@ function paintBoard(board) {
         } else if (!task.attention?.length && task.waitDiagnostic && task.stage !== 'delivered') {
           card.append(el('p', scrub(task.waitDiagnostic.detail), 'muted'));
         }
+        const taskVw = task.stage !== 'delivered' ? safeVerificationWait(task.waitDiagnostic?.verificationWait) : null;
+        if (taskVw) card.append(el('p', formatVerificationWaitLine(taskVw), taskVw.needsTriage ? 'tag amber' : 'muted'));
 
         const pills = el('div', undefined, 'pills');
         addAttention(pills, task);
@@ -1664,6 +1908,7 @@ function paintInspector(board, detail) {
   if (task.assignee?.pulse?.tokenUsage) addUsagePills(pills, task.assignee.pulse.tokenUsage);
   if (task.reviewedSha) pills.append(tag('SHA ' + String(task.reviewedSha).slice(0, 7)));
   insp.append(pills);
+  if (task.failureReason) insp.append(el('p', 'Failure: ' + scrub(task.failureReason), 'tag amber'));
 
   if (task.attention?.some((item) => item.reason !== 'approval')) {
     const hint = task.attention.some((item) => item.reason === 'owner_decision')
@@ -1801,6 +2046,9 @@ function paintInspector(board, detail) {
   }
   insp.append(stepBox);
 
+  const inspVw = task.stage !== 'delivered' ? safeVerificationWait(task.waitDiagnostic?.verificationWait) : null;
+  if (inspVw) appendVerificationWaitBox(insp, inspVw);
+
   const fullDesc = scrub(rawTask?.description || task.description || task.title || '');
   if (fullDesc) {
     const briefBox = el('div', undefined, 'insp-box');
@@ -1913,7 +2161,9 @@ async function refresh() {
   try {
     let snapshot = null;
     let historyItems = [];
-    if (hasWindow) {
+    const portalView = document.documentElement?.dataset?.portal === 'true' && !bearerToken;
+    if (portalView) operatorMode = false;
+    if (hasWindow && !portalView) {
       const opNow = await loadOperator('/crew/now', query);
       if (opNow) {
         operatorMode = true;
@@ -1935,9 +2185,17 @@ async function refresh() {
     }
 
     lastSnapshot = snapshot;
+    const portalLink = byId('factory-link');
+    if (portalLink) {
+      portalLink.hidden = !snapshot.portalAccess;
+      portalLink.textContent = snapshot.portalAccess === 'signed-out' ? 'Sign in via Factory' : 'Factory Portal';
+    }
     const modeEl = byId('mode-badge');
     if (modeEl) {
-      modeEl.textContent = operatorMode ? '● Live Operator' : 'Observer';
+      modeEl.textContent = operatorMode ? '● Live Operator'
+        : snapshot.portalAccess === 'observer' ? 'Factory · read only'
+        : snapshot.portalAccess === 'restricted' ? 'Operator access required'
+        : 'Observer';
       modeEl.setAttribute('data-mode', operatorMode ? 'operator' : 'observer');
     }
 
@@ -1971,6 +2229,7 @@ async function refresh() {
     paintRuns('finished', groups.recentCompleted, false);
     if (byId('history-count')) byId('history-count').textContent = 'History (' + groups.historyCount + ')';
     if (historyPanel?.open && dataQuery.has('history')) paintRuns('archive', historyItems, false);
+    else byId('archive')?.replaceChildren();
     if (byId('status')) byId('status').textContent = 'Updated ' + new Date(snapshot.generatedAt).toLocaleTimeString();
 
     const opened = selected;
@@ -1994,13 +2253,21 @@ async function refresh() {
         paintDecisionsView(board, detail);
       }
     } else {
-      byId('board')?.replaceChildren(el('p', 'Select a run to inspect its pipeline.', 'status'));
+      const message = snapshot.portalAccess === 'signed-out' && !visible.length
+        ? 'Sign in via the Factory Portal to view private runs.' : 'Select a run to inspect its pipeline.';
+      byId('board')?.replaceChildren(el('p', message, 'status'));
       paintInspector(null, null);
       paintDecisionsView(null, null);
     }
   } catch (error) {
     if (error.message === '404') {
-      byId('board')?.replaceChildren(el('p', 'Run unavailable for this view.', 'status'));
+      lastBoard = null;
+      lastRunDetail = null;
+      paintInspector(null, null);
+      paintDecisionsView(null, null);
+      const message = lastSnapshot?.portalAccess === 'signed-out'
+        ? 'Sign in via the Factory Portal to view private runs.' : 'Run unavailable for this view.';
+      byId('board')?.replaceChildren(el('p', message, 'status'));
     } else if (byId('status')) {
       byId('status').textContent = 'Could not refresh Mission Control. Retrying…';
     }
@@ -2086,8 +2353,8 @@ void refresh();
 
 const hash = (source: string) => createHash('sha256').update(source).digest('base64');
 const csp = `default-src 'none'; script-src 'sha256-${hash(script)}'; style-src 'sha256-${hash(css)}'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`;
-const html = `<!doctype html>
-<html lang="en">
+const html = (portal: boolean) => `<!doctype html>
+<html lang="en"${portal ? ' data-portal="true"' : ''}>
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Postbox Mission Control</title>
@@ -2109,6 +2376,7 @@ const html = `<!doctype html>
     </div>
     <div class="chrome-actions">
       <span id="op-toast" class="toast" hidden></span>
+      <a id="factory-link" class="btn btn-accent" href="/factory" hidden>Factory Portal</a>
       <button id="btn-refresh" type="button" class="btn">Refresh</button>
       <button id="btn-auth" type="button" class="btn">Auth</button>
       <button id="btn-theme" type="button" class="btn">Light / Dark</button>

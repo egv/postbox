@@ -11,7 +11,7 @@ import { logger } from '../obs/logger';
  * protocol call that triggered it.
  */
 export interface Waker {
-  wake(bbThreadId: string, reason: string): Promise<void>;
+  wake(bbThreadId: string, reason: string, mode?: 'auto' | 'queue'): Promise<void>;
 }
 
 /** Does nothing — the default for tests and for runs with no real bb agents. */
@@ -22,15 +22,14 @@ export class NoopWaker implements Waker {
 }
 
 /**
- * Wakes a bb agent thread via `bb thread tell <id> --mode auto`, which starts a
- * turn when the thread is idle or steers it when a turn is live — exactly the
- * idle-wake-else-steer semantic we want, so the engine need not track idleness.
+ * By default BB starts an idle thread or steers a live turn. Use queue for
+ * independent follow-up work that must outlive the current turn.
  * The message is passed via stdin to avoid shell interpolation.
  */
 export class BbCliWaker implements Waker {
   constructor(private readonly bbBin: string = process.env.BB_CLI ?? 'bb') {}
 
-  wake(bbThreadId: string, reason: string): Promise<void> {
+  wake(bbThreadId: string, reason: string, mode: 'auto' | 'queue' = 'auto'): Promise<void> {
     return new Promise<void>((resolvePromise) => {
       // The id comes from our own spawn, but validate defensively: bb thread ids
       // are `thr_…` (alphanumerics/underscore/colon, no dash), so disallowing
@@ -41,7 +40,7 @@ export class BbCliWaker implements Waker {
         resolvePromise();
         return;
       }
-      const args = ['thread', 'tell', '--mode', 'auto', '--message-file', '-', '--', bbThreadId];
+      const args = ['thread', 'tell', '--mode', mode, '--message-file', '-', '--', bbThreadId];
       const child = spawn(this.bbBin, args, { stdio: ['pipe', 'ignore', 'ignore'] });
       // Swallow EPIPE if the child exits before reading stdin.
       child.stdin.on('error', () => {});

@@ -1,4 +1,5 @@
 import { loadConfig } from '../../src/config/config';
+import { sharedCatalog } from '../../src/contracts/shared';
 import { buildServices } from '../../src/services/container';
 import { MemoryStore } from '../../src/store/memory';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -70,6 +71,10 @@ describe.each(['memory', 'sqlite'] as const)('%s shared auth and contracts', (ki
         'question_ask',
         'question_sync',
         'qa_submit',
+        'verification_inbox',
+        'verification_claim',
+        'verification_renew',
+        'verification_report',
       ]
         .map((n) => 'postbox_shared_' + n)
         .sort(),
@@ -184,7 +189,21 @@ it('executes real loopback MCP protocol with HTTP parity and current credential 
   expect(result).toMatchObject({ isError: false, body: { scopeId: 'scope', revision: 1 } });
   expect((await h.request('scope_put', scopeInput())).body).toEqual(result.body);
   const catalog = await client.listTools();
-  expect(catalog.tools).toHaveLength(22);
+  const expectedToolNames = sharedCatalog.map((tool) => tool.name).sort();
+  expect(catalog.tools).toHaveLength(26);
+  expect(catalog.tools.map((tool) => tool.name).sort()).toEqual(expectedToolNames);
+  expect(expectedToolNames).toEqual(
+    expect.arrayContaining([
+      'postbox_shared_blackboard',
+      'postbox_shared_qa_submit',
+      'postbox_shared_question_ask',
+      'postbox_shared_question_sync',
+      'postbox_shared_verification_inbox',
+      'postbox_shared_verification_claim',
+      'postbox_shared_verification_renew',
+      'postbox_shared_verification_report',
+    ]),
+  );
   h.shared.credentials[0]!.revokedAt = h.clock.now().toISOString();
   expect(await mcpResult(client, 'scope_put', scopeInput())).toMatchObject({
     isError: true,

@@ -1,6 +1,19 @@
+import type { VerifiedDiffEntry } from './verification-diff';
 import type { GitHubClient, GitHubIssue } from '../adapters/github';
 import type { CrossCrewArbiterMode, CrossCrewDeclarations } from './cross-crew';
+import type { ApprovedProfileManifest } from '../adapters/verification-profiles';
 import type { PipelineStage, ReviewFinding, SlotProgressPhase, WaitReason } from './wave1-types';
+import type {
+  UnavailableVerificationReason,
+  VerificationOutcome,
+  VerificationReason,
+} from './verification';
+import type {
+  ApprovedVerificationCheckPin,
+  EffectiveVerificationPolicy,
+  PlacementConfig,
+} from './placement-rules';
+export type { ApprovedVerificationCheckPin, EffectiveVerificationPolicy, PlacementConfig };
 /** Dedicated shared coordination identity and persisted foundation records. */
 export const SHARED_ROLES = ['planner', 'worker', 'reviewer', 'qa', 'pm', 'dev'] as const;
 export type SharedTeamRole = (typeof SHARED_ROLES)[number];
@@ -177,6 +190,7 @@ export interface SharedCredential {
   maxConcurrent: number;
   expiresAt: string;
   revokedAt: string | null;
+  verificationGrant?: SharedVerificationGrant;
 }
 export interface SharedConfiguration {
   /** Optional owner-provisioned real bearer; reread and authenticated each automation pass. */
@@ -188,6 +202,10 @@ export interface SharedConfiguration {
   keyId: string;
   replayKey: Uint8Array;
   credentials: SharedCredential[];
+  /** Operator-provisioned Ed25519 verifier harness public keys (private keys stay outside sandbox/LLM/bearer). */
+  verifierKeys?: SharedVerifierKeyRecord[];
+  /** Operator-provisioned approved verification profile manifests for C2 execution-policy validation. */
+  approvedProfileManifests?: ApprovedProfileManifest[];
   acceptedDesigns?: SharedAcceptedDesign[];
   artifactOrigins?: string[];
   leasePolicy?: { noProgressMs?: number; continuousMs?: number };
@@ -263,6 +281,7 @@ export interface SharedEnvelope {
   correlationId: string;
   requestId: string;
 }
+export type SharedReviewIndependence = 'distinct_user' | 'distinct_member';
 export interface SharedScopeInput extends SharedEnvelope, SharedRepositoryIdentity {
   scopeId: string;
   expectedRevision: number;
@@ -275,9 +294,12 @@ export interface SharedScopeInput extends SharedEnvelope, SharedRepositoryIdenti
   enabled: boolean;
   acceptedDesignReceiptId: string;
   qaStage?: 'required' | 'off';
+  reviewIndependence?: SharedReviewIndependence;
   baseBranch?: string;
   coordinationMode?: CrossCrewArbiterMode;
   pactTimeoutSeconds?: number;
+  evidenceOnlyPolicy?: SharedEvidenceOnlyPolicy;
+  verificationPolicy?: PlacementConfig;
 }
 export interface SharedGrantInput extends SharedEnvelope {
   scopeId: string;
@@ -288,6 +310,31 @@ export interface SharedGrantInput extends SharedEnvelope {
   workspaces: SharedWorkspace[];
   maxConcurrent: number;
   enabled: boolean;
+  verificationGrant?: SharedVerificationGrant;
+}
+export interface SharedVerificationReadinessOffer {
+  scopeId: string;
+  checkId: string;
+  profileVersion: string;
+  profileDigest: string;
+  inputsDigest: string;
+  requiredCapabilities: string[];
+  probedAt: string;
+  expiresAt: string;
+  probeDigest: string;
+}
+export interface SharedReadinessBinding {
+  sessionId: string;
+  generation: number;
+}
+export interface SharedReadinessCheckHistory {
+  lastProbedAtMs: number;
+  withdrawnAtMs?: number;
+  activeProbeDigest?: string;
+  activeOfferFingerprint?: string;
+  activeSessionId?: string;
+  activeGeneration?: number;
+  seenProbeDigests: string[];
 }
 export interface SharedRegisterInput extends SharedEnvelope {
   scopeId: string;
@@ -300,12 +347,15 @@ export interface SharedRegisterInput extends SharedEnvelope {
   maxConcurrent: number;
   runnerType: 'cli' | 'mcp' | 'bb';
   provider: string;
+  readiness?: SharedVerificationReadinessOffer[];
+  protocolCapabilities?: string[];
 }
 export interface SharedHeartbeatInput extends SharedEnvelope {
   scopeId: string;
   sessionId: string;
   generation: number;
   activity: string;
+  readiness?: SharedVerificationReadinessOffer[];
 }
 export interface SharedBlackboardInput extends SharedEnvelope {
   scopeId: string;
@@ -343,6 +393,10 @@ export interface SharedInputs {
   question_ask: SharedQuestionAskInput;
   question_sync: SharedQuestionSyncInput;
   qa_submit: SharedQaSubmitInput;
+  verification_inbox: SharedVerificationInboxInput;
+  verification_claim: SharedVerificationClaimInput;
+  verification_renew: SharedVerificationRenewInput;
+  verification_report: SharedVerificationReportInput;
 }
 export type SharedOperation = keyof SharedInputs;
 export interface SharedScopeRecord extends Omit<
@@ -351,6 +405,8 @@ export interface SharedScopeRecord extends Omit<
 > {
   tenantId: string;
   mailboxes?: { worker: string; reviewer: string; qa?: string };
+  /** Operator-authenticated monotonic repairEpoch proofs per stable environmentId (§3.8). */
+  environmentRepairs?: SharedEnvironmentRepairProof[];
   revision: number;
   createdAt: string;
   updatedAt: string;
@@ -376,6 +432,9 @@ export interface SharedSessionRecord extends Omit<SharedRegisterInput, keyof Sha
   expiresAt: string;
   status: 'active' | 'suspect' | 'fenced';
   activity: string;
+  readinessBinding?: SharedReadinessBinding;
+  readinessHistory?: Record<string, SharedReadinessCheckHistory>;
+  readinessBoundaryAtMs?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -409,16 +468,25 @@ export interface SharedRunRecord {
   planningState: 'queued' | 'claimed' | 'planned' | 'suspect' | 'complete';
   projectionState: 'pending' | 'confirmed' | 'uncertain' | 'blocked';
   dashboardCommentId?: string;
-  taskLabels: Record<string, SharedTaskDefinition>;
+  taskLabels: Record<
+    string,
+    SharedTaskDefinition & {
+      /** Redacted operator input for exactly one work attempt, including reissued invitations. */
+      retryGuidance?: { attempt: number; text: string };
+    }
+  >;
   requiredChecks?: string[];
   stage?: PipelineStage;
   qaStage?: 'required' | 'off';
   baseBranch?: string;
+  evidenceOnlyPolicy?: SharedEvidenceOnlyPolicy;
+  effectiveVerificationPolicy?: EffectiveVerificationPolicy;
+  qaChecks?: string[];
   qaAttempt?: number;
   qaState?: 'idle' | 'in_qa' | 'passed' | 'failed';
   reviewedIntegrationSha?: string;
   reviewedIntegrationTreeSha?: string;
-  waitReason?: WaitReason;
+  waitReason?: WaitReason | 'waiting_on_verification_checks';
   ownerNeeded?: boolean;
   questions?: GitHubQuestionThread[];
   qaReports?: QaVerificationReport[];
@@ -438,6 +506,7 @@ export interface SharedCheck {
   name: string;
   status: 'pass' | 'fail' | 'pending';
   evidenceDigest: string;
+  verification?: VerificationCheckResult;
 }
 export interface SharedArtifact {
   uri: string;
@@ -572,6 +641,8 @@ interface SharedResultIdentity extends SharedEnvelope, SharedExecutionIdentity {
 export type SharedOutcomeInput = SharedResultIdentity & {
   note?: string;
   decisions?: SharedTacticalDecisionInput[];
+  requiredChecksDigest?: string;
+  verificationResults?: VerificationCheckResult[];
   blocker?: {
     classification:
       'in_scope_prerequisite' | 'owner_decision' | 'authority_decision' | 'execution_failure';
@@ -593,12 +664,26 @@ export type SharedOutcomeInput = SharedResultIdentity & {
         checks?: SharedCheck[];
         artifacts?: SharedArtifact[];
       }
+    | {
+        outcome: 'deferred_verification';
+        baseSha: string;
+        commitSha: string;
+        treeSha: string;
+        sourceDigest: string;
+        transferKey: string;
+        unavailableCheckIds: string[];
+        policyDigest?: string;
+        requiredChecksDigest?: string;
+      }
   );
 export interface SharedReviewInput extends SharedResultIdentity {
   sourceDigest: string;
-  decision: 'SHIP' | 'NEEDS_WORK' | 'MAJOR_RETHINK';
+  decision: 'SHIP' | 'NEEDS_WORK' | 'MAJOR_RETHINK' | 'BLOCKED_VERIFICATION';
   feedback: string;
   findings?: ReviewFinding[];
+  unavailableCheckIds?: string[];
+  requiredChecksDigest?: string;
+  verificationResults?: VerificationCheckResult[];
 }
 export interface SharedQuestionAskInput extends SharedEnvelope {
   runId: string;
@@ -614,12 +699,16 @@ export interface SharedQuestionSyncInput extends SharedEnvelope {
   runId: string;
 }
 export interface SharedQaSubmitInput
-  extends SharedEnvelope, SharedExecutionIdentity, QaVerificationReport {
+  extends SharedEnvelope, SharedExecutionIdentity, Omit<QaVerificationReport, 'verdict'> {
+  verdict: QaVerificationReport['verdict'] | 'QA_BLOCKED_VERIFICATION';
+  unavailableCheckIds?: string[];
   assignmentId: string;
   token: string;
   headSha: string;
   observedTreeSha: string;
   worktreeDirty: boolean;
+  requiredChecksDigest?: string;
+  verificationResults?: VerificationCheckResult[];
 }
 export type SharedRecoverInput = SharedEnvelope & {
   runId: string;
@@ -649,13 +738,25 @@ export interface SharedInboxAckInput extends SharedEnvelope {
   messageIds: string[];
   role: SharedTeamRole;
 }
+/** Quarantined assignments still reserve capacity, but they are not live work. */
+export function requiresLeaseRecovery(run: SharedRunRecord): boolean {
+  return (
+    run.planningState === 'suspect' ||
+    !!run.coordination?.assignments.some((a) => a.state === 'suspect')
+  );
+}
+
 export interface SharedTaskDefinition {
   key: string;
   title: string;
   capabilities: string[];
   reviewCapabilities: string[];
+  workChecks?: string[];
+  reviewChecks?: string[];
   integration: boolean;
   selectedMemberId?: string;
+  deliveryMode?: TaskDeliveryMode;
+  evidenceOnlyDeclaration?: SharedEvidenceOnlyDeclaration;
 }
 export interface SharedInvitationRecord {
   messageId: string;
@@ -672,6 +773,19 @@ export interface SharedInvitationRecord {
   assignmentId?: string;
   sessionId?: string;
   retirementReason?: string;
+  waitingCandidateId?: string;
+  originalAssignmentId?: string;
+  originalProducerMemberId?: string;
+  originalProducerUserId?: string;
+  baseSha?: string;
+  commitSha?: string;
+  treeSha?: string;
+  reviewedIntegrationTreeSha?: string;
+  requiredChecksDigest?: string;
+  workResumeState?: SharedWaitingCandidateResumeState;
+  stageCheckOutcomeSummary?: 'all_passed' | 'assertion_failed';
+  verificationJobIds?: string[];
+  failedJobIds?: string[];
 }
 export interface SharedAssignmentRecord {
   assignmentId: string;
@@ -701,7 +815,7 @@ export interface SharedAssignmentRecord {
   renewBy: string;
   noProgressDeadlineAt: string;
   continuousDeadlineAt: string;
-  state: 'active' | 'suspect' | 'completed' | 'reviewed' | 'fenced';
+  state: 'active' | 'suspect' | 'completed' | 'reviewed' | 'fenced' | 'waiting_verification';
   requiredChecks: string[];
   sourceDigest?: string;
   reviewedIntegrationSha?: string;
@@ -746,6 +860,9 @@ export interface SharedQuarantine {
   hostId: string;
   workspaceId: string;
   reason: string;
+  recordKind?: 'assignment' | 'verification_job';
+  jobId?: string;
+  generation?: number;
 }
 export interface SharedRecoveryRecord {
   requestId: string;
@@ -757,16 +874,29 @@ export interface SharedRecoveryRecord {
   replacementWorkspaceId?: string;
   at: string;
 }
+export interface SharedChildResultNoticeRecord {
+  messageId: string;
+  planningAttempt: number;
+  taskId: string;
+  attempt: number;
+  assignmentId: string;
+}
 export interface SharedCoordinationState {
   coordinatorActorId: string;
   invitations: SharedInvitationRecord[];
   assignments: SharedAssignmentRecord[];
   outcomes: SharedOutcomeRecord[];
+  childResultNotices?: SharedChildResultNoticeRecord[];
   reviewBindings: SharedReviewBinding[];
   quarantines: SharedQuarantine[];
   recoveries: SharedRecoveryRecord[];
   invitationGeneration: number;
   replacementWorkspaces?: Record<string, string>;
+  verificationJobs?: SharedVerificationJobRecord[];
+  verificationBundles?: SharedVerificationBundleRecord[];
+  verificationEvidence?: SharedRetainedVerificationEvidence[];
+  waitingCandidates?: SharedWaitingCandidateRecord[];
+  legacyVerificationRechecks?: SharedLegacyVerificationRecheckRecord[];
 }
 
 export interface SharedAdmitInput extends SharedEnvelope {
@@ -799,10 +929,14 @@ export interface SharedReconcileInput extends SharedEnvelope {
 }
 export interface SharedProjectionIntent {
   key: string;
-  kind: 'issue' | 'child' | 'dependency' | 'dashboard' | 'question';
+  kind: 'issue' | 'child' | 'dependency' | 'dashboard' | 'question' | 'verification_alert';
   questionId?: string;
   taskId?: string;
   dependencyId?: string;
+  alertKey?: string;
+  noticeKind?: 'escalation' | 'missing_capability';
+  alertStatus?: 'active' | 'cleared';
+  clearedAt?: string;
   marker: string;
   state: 'pending' | 'sending' | 'confirmed' | 'uncertain' | 'blocked';
   owner?: string;
@@ -826,9 +960,21 @@ export interface SharedGitHubProjection {
 }
 
 export type SharedBlocker = NonNullable<SharedOutcomeInput['blocker']>;
+export interface SharedChildResultBinding {
+  sessionId: string;
+  generation: number;
+  planningAttempt: number;
+  planningAssignmentId: string;
+  noticeMessageId: string;
+  taskId: string;
+  attempt: number;
+  assignmentId: string;
+  evidenceDigest: string;
+}
 export interface SharedChangeRequestInput extends SharedEnvelope {
   runId: string;
   blocker: SharedBlocker;
+  childResult?: SharedChildResultBinding;
 }
 export interface SharedChangeView {
   requestId: string;
@@ -848,4 +994,561 @@ export interface SharedChangeAmendInput extends Omit<SharedPlanInput, 'tasks'> {
   changeRequestId: string;
   newTasks: SharedPlanTask[];
   addDependencies: Array<{ taskId: string; dependsOn: string[] }>;
+}
+
+export const VERIFICATION_STAGES = ['work', 'review', 'qa'] as const;
+export type VerificationStage = (typeof VERIFICATION_STAGES)[number];
+
+export interface VerificationCandidateIdentity {
+  kind: 'candidate';
+  scopeId: string;
+  runId: string;
+  taskId: string;
+  workAttempt: number;
+  originalProducerMemberId: string;
+  originalProducerUserId: string;
+  baseSha: string;
+  commitSha: string;
+  treeSha: string;
+  sourceDigest: string;
+}
+
+export interface VerificationQaIdentity {
+  kind: 'integrated_qa';
+  scopeId: string;
+  runId: string;
+  qaAttempt: number;
+  integratedCommitSha: string;
+  integratedTreeSha: string;
+}
+
+export type VerificationTargetIdentity = VerificationCandidateIdentity | VerificationQaIdentity;
+
+export interface VerificationRequiredCheck {
+  checkId: string;
+  stage: VerificationStage;
+  profileVersion: string;
+  profileDigest: string;
+}
+
+export interface VerificationRequiredChecksPin {
+  requiredChecks: VerificationRequiredCheck[];
+  requiredChecksDigest: string;
+}
+
+export type VerificationStageTarget =
+  | { stage: 'work' | 'review'; target: VerificationCandidateIdentity }
+  | { stage: 'qa'; target: VerificationQaIdentity };
+
+interface VerificationCheckInputBase {
+  checkId: string;
+  profileVersion: string;
+  profileDigest: string;
+  policyDigest: string;
+  inputDigest: string;
+  assignmentGeneration: number;
+  requiredChecksDigest: string;
+}
+
+export type VerificationCheckInput = VerificationCheckInputBase & VerificationStageTarget;
+
+export type VerificationCheckResult = VerificationCheckInput & {
+  evidenceDigest: string;
+  outcome: VerificationOutcome;
+  reason: VerificationReason;
+};
+
+export interface VerificationCandidateReceipt {
+  candidate: VerificationCandidateIdentity;
+  ref: string;
+  durability: 'local_only';
+  preservedAt: string;
+  receiptDigest: string;
+}
+
+export const EVIDENCE_ONLY_CATEGORIES = ['measurement', 'reproduction'] as const;
+export type EvidenceOnlyCategory = (typeof EVIDENCE_ONLY_CATEGORIES)[number];
+
+export const TASK_DELIVERY_MODES = ['source', 'evidence_only'] as const;
+export type TaskDeliveryMode = (typeof TASK_DELIVERY_MODES)[number];
+
+export interface SharedEvidenceOnlyPolicy {
+  enabled: boolean;
+  policyVersion: string;
+  policyDigest: string;
+  allowedCategories: EvidenceOnlyCategory[];
+  requiredChecks: string[];
+}
+
+export interface SharedEvidenceOnlyDeclaration {
+  category: EvidenceOnlyCategory;
+  policyVersion: string;
+  policyDigest: string;
+  requiredChecks: string[];
+}
+
+export const VERIFICATION_JOBS_PROTOCOL_V1 = 'verification-jobs-v1';
+export const CHILD_RESULTS_PROTOCOL_V1 = 'child-results-v1';
+
+export const VERIFICATION_JOB_STATES = [
+  'pending',
+  'leased',
+  'suspect',
+  'passed',
+  'assertion_failed',
+  'waiting_unavailable',
+  'escalated',
+  'superseded',
+] as const;
+export type VerificationJobState = (typeof VERIFICATION_JOB_STATES)[number];
+
+export const VERIFICATION_JOB_GENERATION_STATES = [
+  'active',
+  'passed',
+  'assertion_failed',
+  'unavailable',
+  'unknown',
+  'suspect',
+  'fenced',
+  'expired',
+] as const;
+export type VerificationJobGenerationState = (typeof VERIFICATION_JOB_GENERATION_STATES)[number];
+
+/** Additive, default-off positive grant for verification check-job execution and bundle transfer. */
+export interface SharedVerificationGrant {
+  enabled: boolean;
+  stages: VerificationStage[];
+  checkIds: string[];
+  profileDigests: string[];
+  allowBundleRead: boolean;
+  allowBundleUpload: boolean;
+}
+
+export interface FailedVerificationEnvironment {
+  environmentId: string;
+  failedAt: string;
+  failedGeneration: number;
+  failureReason: UnavailableVerificationReason;
+  failedProbeDigest: string;
+  failedAtRepairEpoch: number;
+}
+
+/** Operator-only durable monotonic repair proof for a stable environmentId (§3.8 / §4.2). */
+export interface SharedEnvironmentRepairProof {
+  environmentId: string;
+  repairEpoch: number;
+  repairedAt: string;
+  repairedByOperatorId: string;
+  reason: string;
+  evidenceDigest: string;
+}
+
+export interface SharedVerificationJobRecoveryState {
+  replacementsUsed: number;
+  maxReplacements: number;
+  failedEnvironments: FailedVerificationEnvironment[];
+  waitingSince?: string;
+  waitEscalatedAt?: string;
+  exhaustedEscalatedAt?: string;
+  lastOutcome?: VerificationOutcome;
+  lastReason?: VerificationReason;
+}
+
+export interface SharedAcceptedVerificationAttestation {
+  keyId: string;
+  algorithm: 'ed25519';
+  nonceHash: string;
+  issuedAt: string;
+  executorRef: string;
+  sandboxBoundaryId: string;
+  environmentId: string;
+  inputBundleDigest: string;
+  reprobeReceiptDigest: string;
+  evidenceBundleDigest: string;
+  attestationDigest: string;
+  signature: string;
+}
+
+export interface SharedVerificationJobGeneration {
+  generation: number;
+  leaseId: string;
+  credentialId: string;
+  userId: string;
+  poolId: string;
+  hostId: string;
+  agentId: string;
+  sessionId: string;
+  sessionGeneration: number;
+  processInstanceId: string;
+  workspaceId?: string;
+  tokenHash: string;
+  claimNonceHash: string;
+  leaseRevision: number;
+  renewSequence: number;
+  leaseExpiresAt: string;
+  renewBy: string;
+  noProgressDeadlineAt: string;
+  continuousDeadlineAt: string;
+  probeDigest: string;
+  environmentId: string;
+  attemptFingerprint: string;
+  state: VerificationJobGenerationState;
+  failureReason?: VerificationReason;
+  evidenceDigest?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SharedVerificationJobRecord {
+  jobId: string;
+  runId: string;
+  scopeId: string;
+  stage: VerificationStage;
+  target: VerificationTargetIdentity;
+  checkId: string;
+  profileVersion: string;
+  profileDigest: string;
+  policyDigest: string;
+  inputsDigest: string;
+  inputDigest: string;
+  requiredChecksDigest: string;
+  eligibilityGeneration: number;
+  state: VerificationJobState;
+  latestGeneration: number;
+  generations: SharedVerificationJobGeneration[];
+  acceptedResult?: VerificationCheckResult;
+  acceptedAttestation?: SharedAcceptedVerificationAttestation;
+  acceptedReportDigest?: string;
+  acceptedEvidenceRef?: string;
+  acceptedGeneration?: number;
+  acceptedAt?: string;
+  transferKey?: string;
+  recovery: SharedVerificationJobRecoveryState;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SharedVerificationJobIdentityKey {
+  scopeId: string;
+  runId: string;
+  stage: VerificationStage;
+  target: VerificationTargetIdentity;
+  checkId: string;
+  profileVersion: string;
+  profileDigest: string;
+  policyDigest: string;
+  inputsDigest: string;
+}
+
+export interface SharedPendingVerificationJobInput extends SharedVerificationJobIdentityKey {
+  requiredChecksDigest: string;
+  transferKey?: string;
+}
+
+export interface AllocateVerificationJobGenerationInput {
+  runId: string;
+  jobId: string;
+  expectedEligibilityGeneration: number;
+  leaseId: string;
+  credentialId: string;
+  userId: string;
+  poolId: string;
+  hostId: string;
+  agentId: string;
+  sessionId: string;
+  sessionGeneration: number;
+  processInstanceId: string;
+  workspaceId?: string;
+  tokenHash: string;
+  claimNonceHash: string;
+  leaseExpiresAt: string;
+  renewBy: string;
+  noProgressDeadlineAt: string;
+  continuousDeadlineAt: string;
+  probeDigest: string;
+  environmentId: string;
+  attemptFingerprint: string;
+}
+
+export interface SharedVerificationBundleRecord {
+  transferKey: string;
+  bundleDigest: string;
+  scopeId: string;
+  runId: string;
+  stage: VerificationStage;
+  target: VerificationTargetIdentity;
+  diffEntries?: VerifiedDiffEntry[];
+  actualPaths?: string[];
+  diffDigest?: string;
+  createdAt: string;
+}
+
+export type SharedLegacyVerificationRecheckState =
+  'checking' | 'review_ready' | 'cleared' | 'failed';
+
+export interface SharedLegacyVerificationRecheckRecord {
+  recheckId: string;
+  requestId: string;
+  scopeId: string;
+  runId: string;
+  taskId: string;
+  sourceAttempt: number;
+  currentTaskAttempt: number;
+  priorReviewId: string;
+  priorProducerAssignmentId: string;
+  originalProducerMemberId: string;
+  originalProducerUserId: string;
+  baseSha: string;
+  commitSha: string;
+  treeSha: string;
+  sourceDigest: string;
+  checksDigest: string;
+  policyDigest: string;
+  requiredChecksDigest: string;
+  requiredChecks: string[];
+  transferKey: string;
+  verificationJobIds: string[];
+  state: SharedLegacyVerificationRecheckState;
+  confirmedByUserId: string;
+  confirmedByCredentialId: string;
+  confirmVerificationOnly: true;
+  createdAt: string;
+  updatedAt: string;
+  clearedByReviewId?: string;
+  failedByReviewId?: string;
+}
+
+export type SharedWaitingCandidateResumeState =
+  'waiting_checks' | 'checks_passed' | 'checks_failed';
+
+export interface SharedWaitingCandidateRecord {
+  waitingCandidateId: string;
+  originalAssignmentId: string;
+  originalProducerMemberId: string;
+  originalProducerUserId: string;
+  taskId: string;
+  workAttempt: number;
+  baseSha: string;
+  commitSha: string;
+  treeSha: string;
+  sourceDigest: string;
+  policyDigest: string;
+  requiredChecks: string[];
+  requiredChecksDigest: string;
+  unavailableCheckIds: string[];
+  transferKey: string;
+  verificationJobIds: string[];
+  resumeState: SharedWaitingCandidateResumeState;
+  failedJobIds?: string[];
+  resumedAt?: string;
+  resumeIncarnationId?: string;
+  resumedTokenHash?: string;
+  resumedProcessInstanceId?: string;
+  resumedSessionId?: string;
+  resumedGeneration?: number;
+  recordedResumeIncarnationId?: string;
+  recordedLeaseRevision?: number;
+  recordedAt?: string;
+  recordedProofDigest?: string;
+  completedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SharedRetainedVerificationEvidence {
+  evidenceRef: string;
+  jobId: string;
+  generation: number;
+  evidenceDigest: string;
+  entries: VerificationEvidenceManifestEntry[];
+  retainedAt: string;
+}
+
+export interface SharedVerifierKeyRecord {
+  keyId: string;
+  publicKey: string;
+  tenantId: string;
+  scopeId: string;
+  poolId: string;
+  hostId: string;
+  allowedProfileDigests: string[];
+  allowedSandboxBoundaryIds: string[];
+  expiresAt: string;
+  revokedAt: string | null;
+}
+
+export interface VerificationEvidenceManifestEntry {
+  kind: string;
+  digests: Record<string, string>;
+}
+
+export interface VerificationReprobeReceipt {
+  probeDigest: string;
+  probedAt: string;
+  expiresAt: string;
+  profileDigest: string;
+  inputsDigest: string;
+  status: 'ready' | 'unavailable' | 'unknown';
+  outcome: 'pass' | 'unavailable' | 'unknown';
+  reason: VerificationReason;
+  trusted: boolean;
+  receiptDigest: string;
+}
+
+export interface VerificationAttestation {
+  keyId: string;
+  algorithm: 'ed25519';
+  nonce: string;
+  issuedAt: string;
+  executorRef: string;
+  sandboxBoundaryId: string;
+  environmentId: string;
+  inputBundleDigest: string;
+  reprobeReceiptDigest: string;
+  evidenceBundleDigest: string;
+  attestationDigest: string;
+  signature: string;
+}
+
+export interface VerificationReportEnvelope {
+  jobId: string;
+  generation: number;
+  leaseId: string;
+  token: string;
+  result: VerificationCheckResult;
+  reprobe: VerificationReprobeReceipt;
+  attestation: VerificationAttestation;
+  evidence: VerificationEvidenceManifestEntry[];
+}
+
+export interface SharedVerificationReportInput extends SharedEnvelope, VerificationReportEnvelope {
+  runId: string;
+  sessionId: string;
+  sessionGeneration: number;
+  processInstanceId: string;
+}
+
+export interface SharedVerificationReportView {
+  jobId: string;
+  runId: string;
+  scopeId: string;
+  generation: number;
+  state: VerificationJobState;
+  generationState: VerificationJobGenerationState;
+  acceptedResult?: VerificationCheckResult;
+  acceptedAttestation?: SharedAcceptedVerificationAttestation;
+  acceptedReportDigest?: string;
+  acceptedEvidenceRef?: string;
+  acceptedGeneration?: number;
+  acceptedAt?: string;
+  outcome: VerificationOutcome;
+  reason: VerificationReason;
+  replayed: boolean;
+}
+
+export interface SharedVerificationInboxInput extends SharedEnvelope {
+  scopeId: string;
+  runId?: string;
+  sessionId: string;
+  sessionGeneration: number;
+}
+
+export interface SharedVerificationInboxItem {
+  jobId: string;
+  runId: string;
+  scopeId: string;
+  stage: VerificationStage;
+  target: VerificationTargetIdentity;
+  checkId: string;
+  profileVersion: string;
+  profileDigest: string;
+  policyDigest: string;
+  inputsDigest: string;
+  inputDigest: string;
+  requiredChecksDigest: string;
+  eligibilityGeneration: number;
+  state: VerificationJobState;
+  transferKey?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SharedVerificationInboxView {
+  scopeId: string;
+  items: SharedVerificationInboxItem[];
+}
+
+export interface SharedVerificationClaimInput extends SharedEnvelope {
+  runId: string;
+  scopeId: string;
+  sessionId: string;
+  sessionGeneration: number;
+  processInstanceId: string;
+  jobId: string;
+  expectedEligibilityGeneration: number;
+  workspaceId?: string;
+}
+
+export interface SharedVerificationClaimView {
+  jobId: string;
+  runId: string;
+  scopeId: string;
+  stage: VerificationStage;
+  target: VerificationTargetIdentity;
+  checkId: string;
+  profileVersion: string;
+  profileDigest: string;
+  policyDigest: string;
+  inputsDigest: string;
+  inputDigest: string;
+  requiredChecksDigest: string;
+  transferKey?: string;
+  generation: number;
+  eligibilityGeneration: number;
+  leaseId: string;
+  token: string;
+  claimNonce: string;
+  environmentId: string;
+  probeDigest: string;
+  workspaceId?: string;
+  processInstanceId: string;
+  leaseRevision: number;
+  renewSequence: number;
+  leaseExpiresAt: string;
+  renewBy: string;
+  noProgressDeadlineAt: string;
+  continuousDeadlineAt: string;
+  state: VerificationJobState;
+  generationState: VerificationJobGenerationState;
+  createdAt: string;
+}
+
+export interface SharedVerificationRenewInput extends SharedEnvelope {
+  runId: string;
+  sessionId: string;
+  sessionGeneration: number;
+  processInstanceId: string;
+  jobId: string;
+  generation: number;
+  leaseId: string;
+  token: string;
+  expectedLeaseRevision: number;
+  renewSequence: number;
+}
+
+export interface SharedVerificationRenewView {
+  jobId: string;
+  runId: string;
+  scopeId: string;
+  generation: number;
+  leaseId: string;
+  processInstanceId: string;
+  leaseRevision: number;
+  renewSequence: number;
+  leaseExpiresAt: string;
+  renewBy: string;
+  noProgressDeadlineAt: string;
+  continuousDeadlineAt: string;
+  sessionExpiresAt: string;
+  state: VerificationJobGenerationState;
 }

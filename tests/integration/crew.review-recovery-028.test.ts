@@ -443,8 +443,136 @@ describe.each(['memory', 'sqlite'])('review recovery 028 (%s)', (backend) => {
     const wakeCount = h.waker.wakes.length;
     await h.services.crew.reconcileReviewRecoveries();
     expect(await h.services.bus.fetch(caller(replacement.id), 0, 100)).toEqual(first);
-    expect(h.waker.wakes.length).toBeGreaterThan(wakeCount);
+    expect(h.waker.wakes).toHaveLength(wakeCount);
+    h.clock.advanceMs(120_000);
+    await h.services.crew.reconcileReviewRecoveries();
+    expect(h.waker.wakes).toHaveLength(wakeCount + 1);
+    expect(h.waker.wakes.at(-1)?.bbThreadId).toBe(replacement.bbThreadId);
     expect((await h.recover(h.command(pending!.reviewId))).status).toBe(200);
+  });
+
+  it('bounds silent Step-Back wakes across service restarts and escalates without resolving', async () => {
+    const h = await setup(backend, 'http');
+    const [pending] = await h.cap();
+    const planner = h.member('planner');
+    const wakes = () => h.waker.wakes.filter((w) => w.reason.includes('A review needs Step-Back'));
+    expect(wakes()).toHaveLength(1);
+    const revision = h.store.getCrewRevision('default', h.run.id);
+    const replacement = buildServices(
+      loadConfig({ AUTH_MODE: 'local' }),
+      h.store,
+      h.clock,
+      h.spawner,
+      h.waker,
+    );
+    const times: number[] = [];
+    for (let minute = 1; minute <= 110; minute++) {
+      h.clock.advanceMs(60_000);
+      // A polling bridge is live but has not reported progress on the review.
+      h.services.presence.touch(caller(planner.id));
+      const before = wakes().length;
+      await Promise.all([
+        h.services.crew.reconcileReviewRecoveries(),
+        replacement.crew.reconcileReviewRecoveries(),
+      ]);
+      if (wakes().length !== before) times.push(minute);
+    }
+    expect(times).toEqual([2, 7]);
+    expect(wakes()).toHaveLength(3);
+    expect(h.member('planner').id).toBe(planner.id);
+    expect(h.store.getCrewRevision('default', h.run.id)).toBe(revision);
+    const detail = replacement.crew.getRunDetail(operator, h.run.id);
+    expect(detail.reviewRecoveries[0]?.status).toBe('pending');
+    expect(detail.inputSupervision.diagnoses).toContainEqual({
+      cause: 'stepback_unresponsive',
+      nextAction: 'inspect_planner',
+    });
+    for (let i = 0; i < 3; i++) replacement.crew.input.changed(h.run);
+    expect(
+      h.store
+        .listInput('notice', { tenantId: 'default', runId: h.run.id })
+        .filter((row) => row.value.diagnosis.cause === 'stepback_unresponsive'),
+    ).toHaveLength(1);
+    expect(h.store.getTask('default', pending!.taskId)?.attempt).toBe(pending!.attempt);
+    expect((await h.recover(h.command(pending!.reviewId))).status).toBe(200);
+    expect(
+      h.services.crew.getRunDetail(operator, h.run.id).inputSupervision.diagnoses,
+    ).not.toContainEqual(expect.objectContaining({ cause: 'stepback_unresponsive' }));
+  });
+
+  it('defers reminders on real progress without resetting the wake budget or treating heartbeats as progress', async () => {
+    const h = await setup(backend, 'http');
+    await h.cap();
+    const planner = h.member('planner');
+    const wakes = () => h.waker.wakes.filter((w) => w.reason.includes('A review needs Step-Back'));
+    h.clock.advanceMs(90_000);
+    h.services.presence.heartbeat(caller(planner.id), 'Reviewing the diff');
+    h.clock.advanceMs(30_000);
+    await h.services.crew.reconcileReviewRecoveries();
+    expect(wakes()).toHaveLength(1);
+    h.clock.advanceMs(90_000);
+    h.services.presence.heartbeat(caller(planner.id), 'Reviewing the diff');
+    await h.services.crew.reconcileReviewRecoveries();
+    expect(wakes()).toHaveLength(2);
+    h.services.crew.pause(operator, h.run.id);
+    h.clock.advanceMs(600_000);
+    await h.services.crew.reconcileReviewRecoveries();
+    expect(wakes()).toHaveLength(2);
+    await h.services.crew.resume(operator, h.run.id);
+    expect(wakes()).toHaveLength(3);
+    h.clock.advanceMs(600_000);
+    await h.services.crew.reconcileReviewRecoveries();
+    expect(wakes()).toHaveLength(3);
+  });
+
+  it.each(['touch', 'heartbeat then restart'])(
+    'does not count an empty heartbeat after %s as Step-Back progress',
+    async (mode) => {
+      const h = await setup(backend, 'http');
+      await h.cap();
+      const actor = caller(h.member('planner').id);
+      let services = h.services;
+      h.clock.advanceMs(90_000);
+      if (mode === 'touch') services.presence.touch(actor);
+      else {
+        services.presence.heartbeat(actor);
+        services = buildServices(
+          loadConfig({ AUTH_MODE: 'local' }),
+          h.store,
+          h.clock,
+          h.spawner,
+          h.waker,
+        );
+      }
+      h.clock.advanceMs(30_000);
+      services.presence.heartbeat(actor);
+      await services.crew.reconcileReviewRecoveries();
+      expect(
+        h.waker.wakes.filter((w) => w.reason.includes('A review needs Step-Back')),
+      ).toHaveLength(2);
+      expect(services.presence.reportedProgressAt(actor.tenantId, actor.actorId)).toBeNull();
+      expect(
+        services.presence.getPulse(actor.tenantId, actor.actorId, h.clock.now().getTime())
+          .silentSeconds,
+      ).toBe(30);
+    },
+  );
+
+  it('coalesces due reviews for a single planner without dropping either notice', async () => {
+    const h = await setup(backend, 'http', true);
+    await h.cap();
+    await h.finish((await h.claim())!);
+    await h.finish((await h.claim())!);
+    const planner = h.member('planner');
+    const notices = await h.services.bus.fetch(caller(planner.id), 0, 100);
+    expect(notices).toHaveLength(2);
+    h.waker.wakes.length = 0;
+    h.clock.advanceMs(120_000);
+    await h.services.crew.reconcileReviewRecoveries();
+    await h.services.crew.reconcileReviewRecoveries();
+    expect(h.waker.wakes).toHaveLength(1);
+    expect(h.waker.wakes[0]?.bbThreadId).toBe(planner.bbThreadId);
+    expect(await h.services.bus.fetch(caller(planner.id), 0, 100)).toEqual(notices);
   });
 
   it('bounds settled planner spawn failures durably and keeps review history', async () => {
