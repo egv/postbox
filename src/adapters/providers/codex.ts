@@ -1,6 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PEER_RELATION_KINDS } from '../../domain/cross-crew';
 import {
   InvalidProviderOutcome,
   isReview,
@@ -16,14 +17,35 @@ import type { ProviderDriverOptions, ProviderTurnRequest } from './types';
 
 const endedAgentStates = new Set(['interrupted', 'completed', 'errored', 'shutdown', 'not_found']);
 
+const CODEX_PLANNER_DIRECTIVE =
+  'Codex structured output directive: for this planning turn, return ONLY a single closed JSON object with exact keys "tasks", "territory", "contracts", and "peerRelations" — no surrounding prose and no extra or authority keys. Every "tasks" item must include all 9 required non-null fields ("key", "title", "description", "dependsOn", "substantial", "integration", "role", "capabilities", "reviewCapabilities") plus "territory", "contracts", and "peerRelations". Use null for omitted optional "territory", "contracts", or "peerRelations" fields, and use [] only when explicitly declaring an empty list. Every "peerRelations" item must include required non-null "kind" ("sequence", "deduplicate", "partition", or "shared_contract") and "targetRunId", plus nullable "taskKeys", "upstreamTaskId", "gitMode" ("wait_only" or "rebase_onto_peer"), "reason", "territory", and "contracts".';
+
 const CODEX_OBSERVATION_ENVELOPE_DIRECTIVE =
   'Codex structured output envelope: for this child-result observation turn, return ONLY a single JSON object wrapping your decision as {"decision":{"action":"no_action"}} or {"decision":{"action":"request_change","classification":"in_scope_prerequisite","reason":"<concise reason grounded only in bounded facts>"}}. Do not return a flat decision object, do not return a plan, and do not add extra keys outside or inside "decision". Follow the observation decision and evidence rules below:';
 
 const CODEX_QA_REPORT_DIRECTIVE =
   'Codex structured output directive: for this QA turn, return ONLY a single closed JSON object with exact keys "verdict" ("QA_PASS" or "QA_FAIL"), "criteriaChecks", "commandEvidence", and "findings" — no surrounding prose and no extra or authority keys. Every criteriaChecks item must include "criterion" (string), "passed" (boolean), and "evidence" (string). Every commandEvidence item must include "command" (string), "exitCode" (integer), and "evidence" (string). Every findings item must include "id" (string), "severity" ("P1"|"P2"|"P3"), "filePath" (string or null), "line" (integer >= 1 or null), "inDiff" (boolean), "title" (string), and "detail" (string), even for QA_FAIL. Preserve the genuine verdict, failed commands/criteria, and substantive findings intact, grounded strictly in real evidence — no defaults, invented evidence, dropped failures, pass coercion, provider-supplied authority fields, or retries.';
 
+const OPTIONAL_DECLARATION_KEYS = ['territory', 'contracts', 'peerRelations'] as const;
+const OPTIONAL_PEER_RELATION_KEYS = [
+  'taskKeys',
+  'upstreamTaskId',
+  'gitMode',
+  'reason',
+  'territory',
+  'contracts',
+] as const;
+
 function isCodexChildObservation(turn: ProviderTurnRequest): boolean {
   return turn.role === 'planner' && turn.allowNoAction === true;
+}
+
+function isCodexOrdinaryPlanner(turn: ProviderTurnRequest): boolean {
+  return turn.role === 'planner' && !isCodexChildObservation(turn);
+}
+
+function codexPlannerPrompt(prompt: string): string {
+  return `${CODEX_PLANNER_DIRECTIVE}\n\n${prompt}`;
 }
 
 function codexObservationPrompt(prompt: string): string {
@@ -49,6 +71,43 @@ function isNonBlankString(value: unknown, maxLength: number): value is string {
   return (
     typeof value === 'string' && value.length >= 1 && value.length <= maxLength && /\S/.test(value)
   );
+}
+
+function withoutOptionalNulls(
+  source: Record<string, unknown>,
+  keys: readonly string[],
+): Record<string, unknown> {
+  const copy: Record<string, unknown> = { ...source };
+  for (const key of keys) {
+    if (Object.hasOwn(copy, key) && copy[key] === null) delete copy[key];
+  }
+  return copy;
+}
+
+function normalizePeerRelations(value: unknown): unknown {
+  return Array.isArray(value)
+    ? value.map((item) =>
+        isPlainObject(item) ? withoutOptionalNulls(item, OPTIONAL_PEER_RELATION_KEYS) : item,
+      )
+    : value;
+}
+
+function normalizeCodexPlannerOutcome(outcome: Record<string, unknown>): Record<string, unknown> {
+  const normalized = withoutOptionalNulls(outcome, OPTIONAL_DECLARATION_KEYS);
+  if (Array.isArray(normalized.tasks)) {
+    normalized.tasks = normalized.tasks.map((item) => {
+      if (!isPlainObject(item)) return item;
+      const task = withoutOptionalNulls(item, OPTIONAL_DECLARATION_KEYS);
+      if (Object.hasOwn(task, 'peerRelations')) {
+        task.peerRelations = normalizePeerRelations(task.peerRelations);
+      }
+      return task;
+    });
+  }
+  if (Object.hasOwn(normalized, 'peerRelations')) {
+    normalized.peerRelations = normalizePeerRelations(normalized.peerRelations);
+  }
+  return normalized;
 }
 
 function unwrapCodexObservationOutcome(value: unknown): Record<string, unknown> {
@@ -219,6 +278,19 @@ function readCodexTurn() {
   };
 }
 
+function closed(properties: Record<string, unknown>) {
+  return {
+    type: 'object',
+    additionalProperties: false,
+    required: Object.keys(properties),
+    properties,
+  };
+}
+
+function nullable(schema: Record<string, unknown>) {
+  return { anyOf: [schema, { type: 'null' }] };
+}
+
 async function writeOutputSchemaArgs(args: string[], prefix: string, schema: unknown) {
   const dir = await mkdtemp(join(tmpdir(), prefix));
   const path = join(dir, 'schema.json');
@@ -238,7 +310,23 @@ function plannerArgs(args: string[], allowNoAction = false) {
   const text = { type: 'string' };
   const list = { type: 'array', items: text };
   const flag = { type: 'boolean' };
-  const fields = {
+  const contracts = { type: 'array', items: text, maxItems: 32 };
+  const peerRelation = closed({
+    kind: { type: 'string', enum: [...PEER_RELATION_KINDS] },
+    targetRunId: text,
+    taskKeys: nullable({ type: 'array', items: text, maxItems: 100 }),
+    upstreamTaskId: nullable(text),
+    gitMode: nullable({ type: 'string', enum: ['wait_only', 'rebase_onto_peer'] }),
+    reason: nullable(text),
+    territory: nullable(list),
+    contracts: nullable(contracts),
+  });
+  const declarations = {
+    territory: nullable(list),
+    contracts: nullable(contracts),
+    peerRelations: nullable({ type: 'array', items: peerRelation }),
+  };
+  const task = closed({
     key: text,
     title: text,
     description: text,
@@ -248,19 +336,12 @@ function plannerArgs(args: string[], allowNoAction = false) {
     role: { type: 'string', enum: ['worker', 'dev'] },
     capabilities: list,
     reviewCapabilities: list,
-  };
-  const task = {
-    type: 'object',
-    additionalProperties: false,
-    properties: fields,
-    required: Object.keys(fields),
-  };
-  const planSchema = {
-    type: 'object',
-    additionalProperties: false,
-    required: ['tasks'],
-    properties: { tasks: { type: 'array', items: task, minItems: 1, maxItems: 100 } },
-  };
+    ...declarations,
+  });
+  const planSchema = closed({
+    tasks: { type: 'array', items: task, minItems: 1, maxItems: 100 },
+    ...declarations,
+  });
   const observationSchema = {
     type: 'object',
     additionalProperties: false,
@@ -297,12 +378,6 @@ function plannerArgs(args: string[], allowNoAction = false) {
 function qaArgs(args: string[]) {
   const text = { type: 'string' };
   const flag = { type: 'boolean' };
-  const closed = (properties: Record<string, unknown>) => ({
-    type: 'object',
-    additionalProperties: false,
-    required: Object.keys(properties),
-    properties,
-  });
   const schema = closed({
     verdict: { type: 'string', enum: ['QA_PASS', 'QA_FAIL'] },
     criteriaChecks: {
@@ -320,8 +395,8 @@ function qaArgs(args: string[]) {
       items: closed({
         id: text,
         severity: { type: 'string', enum: ['P1', 'P2', 'P3'] },
-        filePath: { anyOf: [text, { type: 'null' }] },
-        line: { anyOf: [{ type: 'integer', minimum: 1 }, { type: 'null' }] },
+        filePath: nullable(text),
+        line: nullable({ type: 'integer', minimum: 1 }),
         inDiff: flag,
         title: text,
         detail: text,
@@ -368,15 +443,19 @@ export class CodexDriver extends StreamingDriver {
         prompt: (turn) =>
           isCodexChildObservation(turn)
             ? codexObservationPrompt(turn.prompt)
-            : turn.role === 'qa'
-              ? codexQaPrompt(turn.prompt)
-              : turn.prompt,
+            : isCodexOrdinaryPlanner(turn)
+              ? codexPlannerPrompt(turn.prompt)
+              : turn.role === 'qa'
+                ? codexQaPrompt(turn.prompt)
+                : turn.prompt,
         validateOutcome: (turn, value) =>
           isCodexChildObservation(turn)
             ? validatedOutcome('codex', 'planner', unwrapCodexObservationOutcome(value), true)
-            : turn.role === 'qa'
-              ? validateCodexQaOutcome(value)
-              : validatedOutcome('codex', turn.role, value, turn.allowNoAction),
+            : isCodexOrdinaryPlanner(turn)
+              ? normalizeCodexPlannerOutcome(validatedOutcome('codex', 'planner', value, false))
+              : turn.role === 'qa'
+                ? validateCodexQaOutcome(value)
+                : validatedOutcome('codex', turn.role, value, turn.allowNoAction),
         read: readCodexTurn,
       },
       options,

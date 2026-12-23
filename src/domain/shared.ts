@@ -1,5 +1,6 @@
 import type { VerifiedDiffEntry } from './verification-diff';
 import type { GitHubClient, GitHubIssue } from '../adapters/github';
+import type { CrossCrewArbiterMode, CrossCrewDeclarations } from './cross-crew';
 import type { ApprovedProfileManifest } from '../adapters/verification-profiles';
 import type { PipelineStage, ReviewFinding, SlotProgressPhase, WaitReason } from './wave1-types';
 import type {
@@ -295,6 +296,8 @@ export interface SharedScopeInput extends SharedEnvelope, SharedRepositoryIdenti
   qaStage?: 'required' | 'off';
   reviewIndependence?: SharedReviewIndependence;
   baseBranch?: string;
+  coordinationMode?: CrossCrewArbiterMode;
+  pactTimeoutSeconds?: number;
   evidenceOnlyPolicy?: SharedEvidenceOnlyPolicy;
   verificationPolicy?: PlacementConfig;
 }
@@ -354,6 +357,12 @@ export interface SharedHeartbeatInput extends SharedEnvelope {
   activity: string;
   readiness?: SharedVerificationReadinessOffer[];
 }
+export interface SharedBlackboardInput extends SharedEnvelope {
+  scopeId: string;
+  runId?: string;
+  sessionId?: string;
+  generation?: number;
+}
 export interface SharedStatusInput {
   contractVersion: '1.0';
   correlationId: string;
@@ -369,6 +378,7 @@ export interface SharedInputs {
   grant_put: SharedGrantInput;
   host_register: SharedRegisterInput;
   heartbeat: SharedHeartbeatInput;
+  blackboard: SharedBlackboardInput;
   status: SharedStatusInput;
   claim: SharedClaimInput;
   lease_renew: SharedLeaseRenewInput;
@@ -894,14 +904,18 @@ export interface SharedAdmitInput extends SharedEnvelope {
   parentIssueId: string;
   parentIssueNumber: number;
 }
-export interface SharedPlanTask extends SharedTaskDefinition {
+export interface SharedPlanTask extends SharedTaskDefinition, CrossCrewDeclarations {
   description: string;
   dependsOn: string[];
   substantial: boolean;
   role: 'worker' | 'dev';
   existingIssueId?: string;
 }
-export interface SharedPlanInput extends SharedEnvelope, SharedExecutionIdentity {
+export interface SharedPlannerProposal extends CrossCrewDeclarations {
+  tasks: SharedPlanTask[];
+}
+export interface SharedPlanInput
+  extends SharedEnvelope, SharedExecutionIdentity, SharedPlannerProposal {
   expectedRevision: number;
   designManifestDigest: string;
   designReviewReceiptId: string;
@@ -909,7 +923,6 @@ export interface SharedPlanInput extends SharedEnvelope, SharedExecutionIdentity
   planningAttempt: number;
   assignmentId: string;
   token: string;
-  tasks: SharedPlanTask[];
 }
 export interface SharedReconcileInput extends SharedEnvelope {
   runId: string;

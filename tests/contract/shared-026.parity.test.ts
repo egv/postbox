@@ -4,7 +4,13 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parse } from 'yaml';
 import catalog from '../../specs/026-github-crosshost-crews/contracts/mcp.schema.json';
-import { sharedCatalog } from '../../src/contracts/shared';
+import {
+  sharedCatalog,
+  sharedDefinition,
+  sharedOperations,
+  sharedSchema,
+} from '../../src/contracts/shared';
+import { sharedTools } from '../../src/mcp/tools/shared';
 import { envelope, tokens, tenant, mcpResult } from '../helpers/shared-026';
 import { e2eHarness } from '../helpers/shared-026.e2e';
 const api = parse(
@@ -25,8 +31,43 @@ const api = parse(
   >;
 };
 const p1 = catalog.tools.filter((tool) => tool.deliveryPhase === 'P1');
+const currentToolNames = [
+  ...catalog.tools.map((tool) => tool.name),
+  'postbox_shared_qa_submit',
+  'postbox_shared_question_ask',
+  'postbox_shared_question_sync',
+  'postbox_shared_verification_inbox',
+  'postbox_shared_verification_claim',
+  'postbox_shared_verification_renew',
+  'postbox_shared_verification_report',
+  'postbox_shared_blackboard',
+].sort();
+
+it('keeps current catalog, schemas and MCP tools in parity without transport listeners', () => {
+  expect(sharedCatalog.map((tool) => tool.name).sort()).toEqual(currentToolNames);
+  expect(sharedTools.map((tool) => tool.name).sort()).toEqual(currentToolNames);
+  expect(sharedOperations.map((operation) => `postbox_shared_${operation}`).sort()).toEqual(
+    currentToolNames,
+  );
+  expect(new Set(sharedCatalog.map((tool) => tool.http.path)).size).toBe(26);
+  expect(sharedCatalog.find((tool) => tool.name === 'postbox_shared_blackboard')).toMatchObject({
+    http: { method: 'POST', path: '/v1/shared/blackboard' },
+    deliveryPhase: '059',
+  });
+  for (const operation of sharedOperations) {
+    const schema = sharedSchema(operation);
+    const tool = sharedCatalog.find(
+      (candidate) => candidate.name === `postbox_shared_${operation}`,
+    )!;
+    const output = sharedDefinition(tool.outputSchema.$ref.replace('#/$defs/', ''));
+    expect(schema.type).toBe('object');
+    if (operation === 'blackboard') expect(output.type).toBe('object');
+    expect(JSON.stringify([schema, output])).not.toContain('"$ref"');
+  }
+});
+
 describe.each(['memory', 'sqlite'] as const)('%s current P1+P2 transport contract', (kind) => {
-  it('publishes 21 resolved pairs while retaining the 15 P1 tools and rejects wire schema errors before effects', async () => {
+  it('publishes 26 resolved pairs while retaining the 15 P1 tools and rejects wire schema errors before effects', async () => {
     const h = await e2eHarness(kind);
     try {
       const client = h.operator;
@@ -47,14 +88,7 @@ describe.each(['memory', 'sqlite'] as const)('%s current P1+P2 transport contrac
       expect(p1).toHaveLength(15);
       expect(listed.tools.map((tool) => tool.name).sort()).toEqual(
         [
-          ...catalog.tools.map((tool) => tool.name),
-          'postbox_shared_qa_submit',
-          'postbox_shared_question_ask',
-          'postbox_shared_question_sync',
-          'postbox_shared_verification_inbox',
-          'postbox_shared_verification_claim',
-          'postbox_shared_verification_renew',
-          'postbox_shared_verification_report',
+          ...currentToolNames,
           'postbox_pool_verification_bundle_read',
           'postbox_pool_verification_bundle_upload',
         ].sort(),
@@ -62,7 +96,7 @@ describe.each(['memory', 'sqlite'] as const)('%s current P1+P2 transport contrac
       expect(catalog.tools).toHaveLength(18);
       for (const tool of sharedCatalog) {
         const operation = tool.name.replace('postbox_shared_', '');
-        if (tool.deliveryPhase !== '045') {
+        if (catalog.tools.some((legacy) => legacy.name === tool.name)) {
           const http = api.paths[tool.http.path]!.post!;
           expect(http.operationId).toBe('shared_' + operation);
           expect(http['x-delivery-phase']).toBe(tool.deliveryPhase);
@@ -87,7 +121,7 @@ describe.each(['memory', 'sqlite'] as const)('%s current P1+P2 transport contrac
         });
         const body = (await response.json()) as Record<string, unknown>;
         const mcp = await mcpResult(
-          tool.deliveryPhase === '045' ? pipelineClient : client,
+          tool.deliveryPhase === '045' || tool.deliveryPhase === '059' ? pipelineClient : client,
           operation,
           input,
         );

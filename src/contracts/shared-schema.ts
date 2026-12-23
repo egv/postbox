@@ -1,4 +1,5 @@
 import catalog from '../../specs/026-github-crosshost-crews/contracts/mcp.schema.json';
+import { PEER_RELATION_KINDS } from '../domain/cross-crew';
 import {
   CLASS_C_REASON_CATEGORIES,
   EVIDENCE_ONLY_CATEGORIES,
@@ -44,6 +45,26 @@ const object = (properties: Record<string, unknown>, required = Object.keys(prop
   properties,
   required,
 });
+const territory = { type: 'array', items: { type: 'string' } };
+// JSON Schema lengths count code points, but the bridge's Value.Check counts UTF-16
+// units. Count pairs and unpaired units explicitly, with disjoint alternatives so
+// oversized astral strings cannot backtrack into individual surrogate halves.
+const contracts = list(
+  {
+    type: 'string',
+    minLength: 1,
+    pattern:
+      '^(?=[\\s\\S]*\\S)' +
+      '(?:[\\uD800-\\uDBFF][\\uDC00-\\uDFFF]|[^\\uD800-\\uDBFF]|[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])){1,256}' +
+      '(?![\\s\\S])',
+  },
+  32,
+);
+const crossCrewDeclarations = {
+  territory,
+  contracts,
+  peerRelations: { type: 'array', items: ref('PeerRelationDeclaration') },
+};
 const roles = { ...legacy.GrantPutInput.properties.roles, minItems: 0, maxItems: 4 };
 const qaOnlyRoles = [
   {
@@ -65,6 +86,13 @@ const scopeOptions = {
   reviewIndependence: values('distinct_user', 'distinct_member'),
   baseBranch: string(255),
   strictIssueSections: flag,
+  coordinationMode: { ...values('hybrid', 'team_lead'), default: 'hybrid' },
+  pactTimeoutSeconds: {
+    type: 'integer',
+    minimum: 1,
+    maximum: Number.MAX_SAFE_INTEGER,
+    default: 600,
+  },
   evidenceOnlyPolicy: ref('EvidenceOnlyPolicy'),
   verificationPolicy: ref('VerificationPolicy'),
 };
@@ -75,6 +103,8 @@ const waitReason = values(
   'waiting_on_github_author',
   'waiting_on_operator_triage',
   'waiting_on_dependencies',
+  'waiting_on_peer_pact',
+  'waiting_on_peer_run',
   'waiting_on_worker_slot',
   'waiting_on_reviewer_slot',
   'waiting_on_qa_slot',
@@ -170,6 +200,63 @@ const taskDecisions = {
     Object.keys(decisionProperties).filter((key) => key !== 'attempt'),
   ),
 };
+const crossCrewDependencyTerms = {
+  dependentRunId: ref('Id'),
+  dependentTaskId: ref('Id'),
+  upstreamRunId: ref('Id'),
+  upstreamTaskId: ref('Id'),
+  gitMode: values('wait_only', 'rebase_onto_peer'),
+};
+const crossCrewDependencyRequired = ['dependentRunId', 'upstreamRunId', 'gitMode'];
+const crossCrewPactProperties = {
+  pactId: ref('Id'),
+  tenantId: ref('Id'),
+  scopeId: ref('Id'),
+  proposerRunId: ref('Id'),
+  targetRunId: ref('Id'),
+  arbiterMode: values('hybrid', 'team_lead'),
+  state: values('proposed', 'countered', 'accepted', 'rejected', 'escalated', 'superseded'),
+  round: { type: 'integer', minimum: 1, maximum: 2 },
+  expiresAt: ref('Time'),
+  decidedBy: ref('Id'),
+  createdAt: ref('Time'),
+  updatedAt: ref('Time'),
+};
+const crossCrewPactRequired = Object.keys(crossCrewPactProperties).filter(
+  (key) => key !== 'decidedBy',
+);
+const pactDependencies = { type: 'array', items: ref('CrossCrewDependencyTerms') };
+const crossCrewPactTerms = {
+  sequence: object({ reason: { type: 'string' }, dependencies: pactDependencies }),
+  deduplicate: object(
+    {
+      reason: { type: 'string' },
+      taskIds: { type: 'array', items: ref('Id') },
+      dependencies: pactDependencies,
+    },
+    ['reason', 'taskIds'],
+  ),
+  partition: object({
+    reason: { type: 'string' },
+    partitions: {
+      type: 'array',
+      items: object({ runId: ref('Id'), taskIds: { type: 'array', items: ref('Id') }, territory }, [
+        'runId',
+        'territory',
+      ]),
+    },
+  }),
+  shared_contract: object({
+    reason: { type: 'string' },
+    contracts: { type: 'array', items: { type: 'string' } },
+  }),
+  escalate: object({
+    reason: { type: 'string' },
+    reasonCategory,
+    question: { type: 'string' },
+    impactedBoundary: { type: 'string' },
+  }),
+};
 function forbid(...fields: string[]) {
   return { not: { anyOf: fields.map((field) => ({ required: [field] })) } };
 }
@@ -214,6 +301,11 @@ const statusView = {
     deliveryPr: ref('DeliveryPullRequest'),
     followUpIssues: { type: 'array', items: ref('FollowUpIssueRecord') },
     decisionsDigest: taskDecisions,
+    ...crossCrewDeclarations,
+    coordinationMode: scopeOptions.coordinationMode,
+    pactTimeoutSeconds: scopeOptions.pactTimeoutSeconds,
+    pacts: { type: 'array', items: ref('CrossCrewPact') },
+    dependencies: { type: 'array', items: ref('CrossCrewDependency') },
     effectiveVerificationPolicy: ref('EffectiveVerificationPolicy'),
     qaChecks: { type: 'array', items: ref('VerificationCheckId'), uniqueItems: true },
     suspectVerificationJobs: list(ref('SuspectVerificationJobView'), 200),
@@ -437,6 +529,140 @@ const extendedDefinitions: Record<string, unknown> = {
     allOf: checkVerificationRules,
   },
   Role: values(...SHARED_ROLES),
+  CrossCrewDependencyTerms: object(crossCrewDependencyTerms, crossCrewDependencyRequired),
+  CrossCrewDependency: object(
+    {
+      ...crossCrewDependencyTerms,
+      depId: ref('Id'),
+      tenantId: ref('Id'),
+      scopeId: ref('Id'),
+      state: values('waiting', 'satisfied', 'upstream_failed', 'cancelled'),
+      satisfiedBranch: { type: 'string' },
+      satisfiedSha: gitSha,
+      createdAt: ref('Time'),
+      updatedAt: ref('Time'),
+    },
+    [
+      ...crossCrewDependencyRequired,
+      'depId',
+      'tenantId',
+      'scopeId',
+      'state',
+      'createdAt',
+      'updatedAt',
+    ],
+  ),
+  CrossCrewPact: {
+    oneOf: Object.entries(crossCrewPactTerms).map(([kind, terms]) =>
+      object({ ...crossCrewPactProperties, kind: { type: 'string', const: kind }, terms }, [
+        ...crossCrewPactRequired,
+        'kind',
+        'terms',
+      ]),
+    ),
+  },
+  BlackboardInput: {
+    ...object(
+      {
+        ...envelope,
+        scopeId: ref('Id'),
+        runId: ref('Id'),
+        sessionId: ref('Id'),
+        generation: count,
+      },
+      [...Object.keys(envelope), 'scopeId'],
+    ),
+    allOf: [
+      {
+        if: { required: ['sessionId'] },
+        then: { required: ['generation'] },
+        else: forbid('generation'),
+      },
+    ],
+  },
+  BlackboardTaskEntry: object(
+    {
+      taskId: ref('Id'),
+      key: ref('Id'),
+      title: { type: 'string', maxLength: 256 },
+      description: { type: 'string', maxLength: 768 },
+      state: values(
+        'blocked',
+        'ready',
+        'claimed',
+        'in_progress',
+        'completed',
+        'failed',
+        'needs_human',
+      ),
+      territory: list({ type: 'string', maxLength: 1024 }, 32),
+      contracts: list({ type: 'string', maxLength: 1024 }, 32),
+      dependsOn: list(ref('Id'), 32),
+    },
+    ['taskId', 'key', 'title', 'state', 'territory', 'contracts', 'dependsOn'],
+  ),
+  BlackboardDecisionEntry: object({
+    ...Object.fromEntries(Object.entries(decisionProperties).filter(([key]) => key !== 'attempt')),
+    decisionClass: values('B', 'C'),
+  }),
+  BlackboardRunEntry: object(
+    {
+      runId: ref('Id'),
+      title: { type: 'string', maxLength: 256 },
+      state: legacy.RunView.properties.state,
+      stage: statusView.properties.stage,
+      territory: list({ type: 'string', maxLength: 1024 }, 32),
+      contracts: list({ type: 'string', maxLength: 1024 }, 32),
+      tasks: list(ref('BlackboardTaskEntry'), 20),
+      decisions: list(ref('BlackboardDecisionEntry'), 20),
+      integrationBranch: string(1024),
+      integrationSha: gitSha,
+      deliveryPr: ref('DeliveryPullRequest'),
+      createdAt: ref('Time'),
+      updatedAt: ref('Time'),
+    },
+    [
+      'runId',
+      'title',
+      'state',
+      'territory',
+      'contracts',
+      'tasks',
+      'decisions',
+      'createdAt',
+      'updatedAt',
+    ],
+  ),
+  ProjectBlackboardSnapshot: object({
+    scopeId: ref('Id'),
+    generatedAt: ref('Time'),
+    entries: { type: 'array', items: ref('BlackboardRunEntry') },
+  }),
+  PeerRelationDeclaration: object(
+    {
+      kind: values(...PEER_RELATION_KINDS),
+      targetRunId: ref('Id'),
+      taskKeys: { ...list(ref('Id'), 100), uniqueItems: true },
+      upstreamTaskId: ref('Id'),
+      gitMode: values('wait_only', 'rebase_onto_peer'),
+      reason: string(2048),
+      territory,
+      contracts,
+    },
+    ['kind', 'targetRunId'],
+  ),
+  PlanInput: {
+    ...legacy.PlanInput,
+    properties: { ...legacy.PlanInput.properties, ...crossCrewDeclarations },
+  },
+  ChangeAmendInput: {
+    ...legacy.ChangeAmendInput,
+    properties: { ...legacy.ChangeAmendInput.properties, ...crossCrewDeclarations },
+  },
+  PlannerProposal: {
+    ...legacy.PlannerProposal,
+    properties: { ...legacy.PlannerProposal.properties, ...crossCrewDeclarations },
+  },
   EvidenceOnlyCategory: values(...EVIDENCE_ONLY_CATEGORIES),
   TaskDeliveryMode: values(...TASK_DELIVERY_MODES),
   EvidenceOnlyPolicy: {
@@ -605,6 +831,7 @@ const extendedDefinitions: Record<string, unknown> = {
     properties: {
       ...legacy.TaskInput.properties,
       role: values('worker', 'dev'),
+      ...crossCrewDeclarations,
       deliveryMode: ref('TaskDeliveryMode'),
       evidenceOnlyDeclaration: ref('EvidenceOnlyDeclaration'),
     },
@@ -813,6 +1040,7 @@ const extendedDefinitions: Record<string, unknown> = {
     ...legacy.TaskView,
     properties: {
       ...legacy.TaskView.properties,
+      ...crossCrewDeclarations,
       decisions: taskDecisions,
       deliveryMode: ref('TaskDeliveryMode'),
       evidenceOnlyDeclaration: ref('EvidenceOnlyDeclaration'),
@@ -832,7 +1060,12 @@ const extendedDefinitions: Record<string, unknown> = {
   },
   PlanningAssignment: {
     ...legacy.PlanningAssignment,
-    properties: { ...legacy.PlanningAssignment.properties, decisions: taskDecisions },
+    properties: {
+      ...legacy.PlanningAssignment.properties,
+      decisions: taskDecisions,
+      projectBlackboard: ref('ProjectBlackboardSnapshot'),
+    },
+    required: [...legacy.PlanningAssignment.required, 'projectBlackboard'],
   },
   QaAssignment: object({
     assignmentId: ref('Id'),
@@ -1624,6 +1857,7 @@ export const sharedOperationDefinitions = {
   grant_put: 'GrantPutInput',
   host_register: 'HostRegisterInput',
   heartbeat: 'HeartbeatInput',
+  blackboard: 'BlackboardInput',
   status: 'StatusInput',
   claim: 'ClaimInput',
   lease_renew: 'LeaseRenewInput',
@@ -1701,4 +1935,12 @@ export const sharedCatalog = [
     outputSchema: ref(output),
     deliveryPhase: '045',
   })),
+  {
+    name: 'postbox_shared_blackboard',
+    description: 'Read active and recently delivered peer runs in an authorized scope.',
+    http: { method: 'POST', path: '/v1/shared/blackboard' },
+    inputSchema: ref(sharedOperationDefinitions.blackboard),
+    outputSchema: ref('ProjectBlackboardSnapshot'),
+    deliveryPhase: '059',
+  },
 ];

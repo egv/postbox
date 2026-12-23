@@ -1,6 +1,7 @@
 import { isAbsolute } from 'node:path';
 import type { ConsultationRecord } from '../domain/consultation';
 import { terminal, type OrdinaryRecord } from '../domain/ordinary-consultation';
+import type { CrossCrewDependency, CrossCrewPact } from '../domain/cross-crew';
 import {
   isDutyDue,
   type Duty,
@@ -59,6 +60,10 @@ import {
   assertSynchronousCrewCallback,
   runSynchronousCrewCallback,
   canonicalCrewPayload,
+  validateCrossCrewDependency,
+  validateCrossCrewPact,
+  type CrossCrewDependencyFilter,
+  type CrossCrewPactFilter,
   type HistoryCrewRunsPage,
   type InboxEntry,
   type RunTaskCounts,
@@ -123,6 +128,8 @@ export class MemoryStore implements Store {
   private sharedSessions = new Map<string, SharedSessionRecord>();
   private sharedRequests = new Map<string, SharedRequestRecord>();
   private sharedRuns = new Map<string, SharedRunRecord>();
+  private crossCrewPacts = new Map<string, CrossCrewPact>();
+  private crossCrewDependencies = new Map<string, CrossCrewDependency>();
 
   saveInput<K extends InputKind>(record: InputWrite<K>): void {
     assertCrewMutationAllowed();
@@ -277,6 +284,8 @@ export class MemoryStore implements Store {
       sharedSessions: this.sharedSessions,
       sharedRequests: this.sharedRequests,
       sharedRuns: this.sharedRuns,
+      crossCrewPacts: this.crossCrewPacts,
+      crossCrewDependencies: this.crossCrewDependencies,
       tenants: this.tenants,
       inputRows: this.inputRows,
       inputSequence: this.inputSequence,
@@ -321,6 +330,8 @@ export class MemoryStore implements Store {
       this.sharedSessions = snapshot.sharedSessions;
       this.sharedRequests = snapshot.sharedRequests;
       this.sharedRuns = snapshot.sharedRuns;
+      this.crossCrewPacts = snapshot.crossCrewPacts;
+      this.crossCrewDependencies = snapshot.crossCrewDependencies;
       this.tenants = snapshot.tenants;
       this.inputRows = snapshot.inputRows;
       this.inputSequence = snapshot.inputSequence;
@@ -504,6 +515,90 @@ export class MemoryStore implements Store {
   putSharedRun(record: SharedRunRecord): void {
     assertCrewMutationAllowed();
     this.sharedRuns.set(JSON.stringify([record.tenantId, record.runId]), structuredClone(record));
+  }
+  getCrossCrewPact(tenantId: string, scopeId: string, pactId: string): CrossCrewPact | undefined {
+    const record = this.crossCrewPacts.get(pactId);
+    return record?.tenantId === tenantId && record.scopeId === scopeId
+      ? structuredClone(record)
+      : undefined;
+  }
+  listCrossCrewPacts(
+    tenantId: string,
+    scopeId: string,
+    filter: CrossCrewPactFilter = {},
+  ): CrossCrewPact[] {
+    return [...this.crossCrewPacts.values()]
+      .filter(
+        (record) =>
+          record.tenantId === tenantId &&
+          record.scopeId === scopeId &&
+          (filter.state === undefined || record.state === filter.state) &&
+          (filter.runId === undefined ||
+            record.proposerRunId === filter.runId ||
+            record.targetRunId === filter.runId),
+      )
+      .sort((a, b) => (a.pactId < b.pactId ? -1 : a.pactId > b.pactId ? 1 : 0))
+      .map((record) => structuredClone(record));
+  }
+  putCrossCrewPact(record: CrossCrewPact): void {
+    assertCrewMutationAllowed();
+    validateCrossCrewPact(record);
+    const existing = this.crossCrewPacts.get(record.pactId);
+    if (
+      existing &&
+      (existing.tenantId !== record.tenantId ||
+        existing.scopeId !== record.scopeId ||
+        existing.proposerRunId !== record.proposerRunId ||
+        existing.targetRunId !== record.targetRunId)
+    ) {
+      throw new PostboxError('CONFLICT', 'cross-crew pact identity cannot change');
+    }
+    this.crossCrewPacts.set(record.pactId, jsonSnapshot(record));
+  }
+  getCrossCrewDependency(
+    tenantId: string,
+    scopeId: string,
+    depId: string,
+  ): CrossCrewDependency | undefined {
+    const record = this.crossCrewDependencies.get(depId);
+    return record?.tenantId === tenantId && record.scopeId === scopeId
+      ? structuredClone(record)
+      : undefined;
+  }
+  listCrossCrewDependencies(
+    tenantId: string,
+    scopeId: string,
+    filter: CrossCrewDependencyFilter = {},
+  ): CrossCrewDependency[] {
+    return [...this.crossCrewDependencies.values()]
+      .filter(
+        (record) =>
+          record.tenantId === tenantId &&
+          record.scopeId === scopeId &&
+          (filter.state === undefined || record.state === filter.state) &&
+          (filter.dependentRunId === undefined ||
+            record.dependentRunId === filter.dependentRunId) &&
+          (filter.upstreamRunId === undefined || record.upstreamRunId === filter.upstreamRunId),
+      )
+      .sort((a, b) => compareText(a.depId, b.depId))
+      .map((record) => structuredClone(record));
+  }
+  putCrossCrewDependency(record: CrossCrewDependency): void {
+    assertCrewMutationAllowed();
+    validateCrossCrewDependency(record);
+    const existing = this.crossCrewDependencies.get(record.depId);
+    if (
+      existing &&
+      (existing.tenantId !== record.tenantId ||
+        existing.scopeId !== record.scopeId ||
+        existing.dependentRunId !== record.dependentRunId ||
+        existing.dependentTaskId !== record.dependentTaskId ||
+        existing.upstreamRunId !== record.upstreamRunId ||
+        existing.upstreamTaskId !== record.upstreamTaskId)
+    ) {
+      throw new PostboxError('CONFLICT', 'cross-crew dependency identity cannot change');
+    }
+    this.crossCrewDependencies.set(record.depId, jsonSnapshot(record));
   }
   listSharedGrants(tenantId: string, scopeId: string): SharedGrantRecord[] {
     return [...this.sharedGrants.values()]

@@ -194,6 +194,8 @@ const waitReasons = [
   'waiting_on_github_author',
   'waiting_on_operator_triage',
   'waiting_on_dependencies',
+  'waiting_on_peer_pact',
+  'waiting_on_peer_run',
   'waiting_on_worker_slot',
   'waiting_on_reviewer_slot',
   'waiting_on_qa_slot',

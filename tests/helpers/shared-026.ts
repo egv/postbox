@@ -95,31 +95,38 @@ export const paths: Record<string, string> = {
   host_register: '/v1/shared/hosts/register',
   heartbeat: '/v1/shared/hosts/heartbeat',
   status: '/v1/shared/status',
+  blackboard: '/v1/shared/blackboard',
 };
 
-export async function sharedHarness(kind: 'memory' | 'sqlite' = 'memory') {
+export async function sharedHarness(
+  kind: 'memory' | 'sqlite' = 'memory',
+  options: { inProcess?: boolean } = {},
+) {
   const root = await mkdtemp(join(realpathSync(tmpdir()), 'shared-026-s1-'));
   const dbPath = join(root, 'data.db');
   const store = kind === 'memory' ? new MemoryStore() : new SqliteStore(dbPath);
   const clock = new FakeClock();
   let identityCalls = 0;
   let identityAvailable = true;
+  const repositoryIdentity = {
+    installationId: '10',
+    repositoryId: '20',
+    owner: 'owner',
+    repository: 'repo',
+  };
   const identity = createServer((_request, response) => {
     identityCalls++;
     response.writeHead(identityAvailable ? 200 : 503, { 'content-type': 'application/json' });
-    response.end(
-      JSON.stringify({
-        installationId: '10',
-        repositoryId: '20',
-        owner: 'owner',
-        repository: 'repo',
-      }),
-    );
+    response.end(JSON.stringify(repositoryIdentity));
   });
-  identity.listen(0, '127.0.0.1');
-  await once(identity, 'listening');
-  const address = identity.address();
-  if (!address || typeof address === 'string') throw new Error('missing fake identity address');
+  let identityUrl = '';
+  if (!options.inProcess) {
+    identity.listen(0, '127.0.0.1');
+    await once(identity, 'listening');
+    const address = identity.address();
+    if (!address || typeof address === 'string') throw new Error('missing fake identity address');
+    identityUrl = `http://127.0.0.1:${address.port}/identity`;
+  }
   const credential = (
     name: keyof typeof tokens,
     userId: string,
@@ -152,14 +159,14 @@ export async function sharedHarness(kind: 'memory' | 'sqlite' = 'memory') {
       credential('other', 'user-b', 'pool-b'),
     ],
     async verifyRepository() {
-      const response = await fetch(`http://127.0.0.1:${address.port}/identity`);
+      if (options.inProcess) {
+        identityCalls++;
+        if (!identityAvailable) throw new Error('fake identity unavailable');
+        return { ...repositoryIdentity };
+      }
+      const response = await fetch(identityUrl);
       if (!response.ok) throw new Error('fake identity unavailable');
-      return response.json() as Promise<{
-        installationId: string;
-        repositoryId: string;
-        owner: string;
-        repository: string;
-      }>;
+      return response.json() as Promise<typeof repositoryIdentity>;
     },
   };
   const config = {
@@ -178,7 +185,8 @@ export async function sharedHarness(kind: 'memory' | 'sqlite' = 'memory') {
     new FakeProjectResolver(),
   );
   const app = buildApp(services);
-  const baseUrl = await app.listen({ port: 0, host: '127.0.0.1' });
+  const baseUrl = options.inProcess ? '' : await app.listen({ port: 0, host: '127.0.0.1' });
+  if (options.inProcess) await app.ready();
   const legacyServices = buildServices(
     { ...config, listenerProfile: 'legacy' as const },
     store,
@@ -189,7 +197,8 @@ export async function sharedHarness(kind: 'memory' | 'sqlite' = 'memory') {
     new FakeProjectResolver(),
   );
   const legacy = buildApp(legacyServices);
-  const legacyUrl = await legacy.listen({ port: 0, host: '127.0.0.1' });
+  const legacyUrl = options.inProcess ? '' : await legacy.listen({ port: 0, host: '127.0.0.1' });
+  if (options.inProcess) await legacy.ready();
   const httpMcpServers: ReturnType<typeof createServer>[] = [];
   const loopbackClients: Client[] = [];
   const mcpResources: Array<{ client: Client; server: ReturnType<typeof createMcpServer> }> = [];
@@ -206,6 +215,7 @@ export async function sharedHarness(kind: 'memory' | 'sqlite' = 'memory') {
     return client;
   }
   async function loopbackMcp(token: string) {
+    if (options.inProcess) return mcp({ tenantId: 'default', actorId: null, sharedBearer: token });
     const http = createServer(async (request, response) => {
       const authorization = request.headers.authorization;
       const server = createMcpServer(services, {
@@ -244,12 +254,22 @@ export async function sharedHarness(kind: 'memory' | 'sqlite' = 'memory') {
     return client;
   }
   async function request(operation: string, body: unknown, token: string | null = tokens.operator) {
+    const headers = {
+      'content-type': 'application/json',
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+    };
+    if (options.inProcess) {
+      const response = await app.inject({
+        method: 'POST',
+        url: paths[operation]!,
+        headers,
+        payload: JSON.stringify(body),
+      });
+      return { status: response.statusCode, body: response.json<Record<string, unknown>>() };
+    }
     const response = await fetch(baseUrl + paths[operation], {
       method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        ...(token ? { authorization: `Bearer ${token}` } : {}),
-      },
+      headers,
       body: JSON.stringify(body),
     });
     return { status: response.status, body: (await response.json()) as Record<string, unknown> };
@@ -268,10 +288,12 @@ export async function sharedHarness(kind: 'memory' | 'sqlite' = 'memory') {
       await app.close();
       await legacy.close();
     } finally {
-      identity.closeAllConnections();
-      await new Promise<void>((resolve, reject) =>
-        identity.close((error) => (error ? reject(error) : resolve())),
-      );
+      if (identity.listening) {
+        identity.closeAllConnections();
+        await new Promise<void>((resolve, reject) =>
+          identity.close((error) => (error ? reject(error) : resolve())),
+        );
+      }
       store.close();
       await rm(root, { recursive: true, force: true });
     }

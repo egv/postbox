@@ -54,6 +54,42 @@ CREATE TABLE IF NOT EXISTS shared_run (
   tenant_id TEXT NOT NULL, run_id TEXT NOT NULL, payload TEXT NOT NULL,
   PRIMARY KEY (tenant_id, run_id)
 );
+CREATE TABLE IF NOT EXISTS shared_cross_crew_pact (
+  pact_id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  proposer_run_id TEXT NOT NULL,
+  target_run_id TEXT NOT NULL,
+  arbiter_mode TEXT NOT NULL CHECK (arbiter_mode IN ('hybrid','team_lead')),
+  kind TEXT NOT NULL CHECK (kind IN ('partition','sequence','deduplicate','shared_contract','escalate')),
+  state TEXT NOT NULL CHECK (state IN ('proposed','countered','accepted','rejected','escalated','superseded')),
+  round INTEGER NOT NULL CHECK (round >= 1 AND round <= 2),
+  expires_at TEXT NOT NULL,
+  terms_json TEXT NOT NULL,
+  decided_by TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_shared_pact_scope ON shared_cross_crew_pact(tenant_id, scope_id, state);
+CREATE INDEX IF NOT EXISTS ix_shared_pact_runs ON shared_cross_crew_pact(tenant_id, proposer_run_id, target_run_id);
+CREATE TABLE IF NOT EXISTS shared_cross_crew_dep (
+  dep_id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  dependent_run_id TEXT NOT NULL,
+  dependent_task_id TEXT,
+  upstream_run_id TEXT NOT NULL,
+  upstream_task_id TEXT,
+  git_mode TEXT NOT NULL CHECK (git_mode IN ('wait_only','rebase_onto_peer')),
+  state TEXT NOT NULL CHECK (state IN ('waiting','satisfied','upstream_failed','cancelled')),
+  satisfied_branch TEXT,
+  satisfied_sha TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_shared_dep_scope ON shared_cross_crew_dep(tenant_id, scope_id, state);
+CREATE INDEX IF NOT EXISTS ix_shared_dep_dependent ON shared_cross_crew_dep(tenant_id, dependent_run_id, state);
+CREATE INDEX IF NOT EXISTS ix_shared_dep_upstream ON shared_cross_crew_dep(tenant_id, upstream_run_id, state);
 CREATE TABLE IF NOT EXISTS tenant (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL
 );

@@ -20,7 +20,9 @@ import { ClaudeCodeDriver } from '../src/adapters/providers/claude-code';
 import { CodexDriver } from '../src/adapters/providers/codex';
 import { InvalidProviderOutcome, validatedOutcome } from '../src/adapters/providers/runtime';
 import type { ProviderTurnRequest } from '../src/adapters/providers/types';
-import { parseSharedInput } from '../src/contracts/shared';
+import { parseSharedInput, sharedDefinition } from '../src/contracts/shared';
+import { conforms } from '../src/contracts/validation';
+import { PEER_RELATION_KINDS } from '../src/domain/cross-crew';
 import type { SlotProgressPulse } from '../src/domain/wave1-types';
 
 let root: string;
@@ -161,8 +163,9 @@ ${input}
 const fs = require('node:fs');
 const schema = args[args.indexOf('--output-schema') + 1];
 if (!args.includes('--output-schema') || !args.includes('--ephemeral')) process.exit(2);
-fs.writeFileSync('observed-' + prompt, JSON.stringify({schema, shape:JSON.parse(fs.readFileSync(schema, 'utf8'))}));
-emit({ type: 'item.completed', item: { type: 'agent_message', text: prompt === 'bad' ? 'not a plan' : '{"tasks":[{}]}' } });
+const tag = prompt.endsWith('bad') ? 'bad' : 'ok';
+fs.writeFileSync('observed-' + tag, JSON.stringify({schema, shape:JSON.parse(fs.readFileSync(schema, 'utf8'))}));
+emit({ type: 'item.completed', item: { type: 'agent_message', text: tag === 'bad' ? 'not a plan' : '{"tasks":[{}]}' } });
 emit({ type: 'turn.completed' });`,
     );
     const driver = new CodexDriver({ executable: path });
@@ -176,21 +179,354 @@ emit({ type: 'turn.completed' });`,
       const { schema, shape } = JSON.parse(await readFile(join(cwd, 'observed-' + prompt), 'utf8'));
       expect(schema.startsWith(cwd)).toBe(false);
       await expect(readFile(schema)).rejects.toHaveProperty('code', 'ENOENT');
-      expect(shape).toMatchObject({ additionalProperties: false, required: ['tasks'] });
+      expect(shape).toMatchObject({
+        additionalProperties: false,
+        required: ['tasks', 'territory', 'contracts', 'peerRelations'],
+      });
       const task = shape.properties.tasks.items;
       expect(task.additionalProperties).toBe(false);
       expect(task.required.sort()).toEqual([
         'capabilities',
+        'contracts',
         'dependsOn',
         'description',
         'integration',
         'key',
+        'peerRelations',
         'reviewCapabilities',
         'role',
         'substantial',
+        'territory',
         'title',
       ]);
       expect(Object.keys(task.properties).sort()).toEqual(task.required);
+    }
+  });
+
+  it('constrains ordinary Codex plans and amendments with #43 nullable declarations and single-parse normalization', async () => {
+    const responsePath = join(root, 'codex-plan43-response.txt');
+    const capturePath = join(root, 'codex-plan43-captures.jsonl');
+    const path = await executable(
+      'codex-plan43',
+      `${emit}
+${input}
+const fs = require('node:fs');
+const schema = args[args.indexOf('--output-schema') + 1];
+const shape = JSON.parse(fs.readFileSync(schema, 'utf8'));
+const mode = fs.statSync(schema).mode & 0o777;
+fs.appendFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ args, schema, shape, mode, prompt }) + '\\n');
+emit({ type: 'thread.started', thread_id: 'plan43-session' });
+emit({ type: 'item.completed', item: { type: 'agent_message', text: fs.readFileSync(${JSON.stringify(responsePath)}, 'utf8') } });
+emit({ type: 'turn.completed' });`,
+    );
+    const driver = new CodexDriver({ executable: path });
+    const proposalSchema = sharedDefinition('PlannerProposal');
+    const text = { type: 'string' };
+    const list = { type: 'array', items: text };
+    const nullable = (s: Record<string, unknown>) => ({ anyOf: [s, { type: 'null' }] });
+    const assertClosed = (node: unknown) => {
+      if (!node || typeof node !== 'object' || Array.isArray(node)) return;
+      const obj = node as Record<string, unknown>;
+      expect('const' in obj).toBe(false);
+      if (obj.type === 'object') {
+        expect(obj.additionalProperties).toBe(false);
+        expect([...((obj.required as string[]) ?? [])].sort()).toEqual(
+          Object.keys((obj.properties ?? {}) as Record<string, unknown>).sort(),
+        );
+      }
+      for (const value of Object.values(obj)) {
+        (Array.isArray(value) ? value : [value]).forEach(assertClosed);
+      }
+    };
+    const envelope = {
+      contractVersion: '1.0',
+      correlationId: 'corr-43',
+      requestId: 'req-43',
+      runId: 'run-43',
+      expectedRevision: 0,
+      designManifestDigest: 'a'.repeat(64),
+      designReviewReceiptId: 'receipt-43',
+      expectedDesignRegistryRevision: 0,
+      sessionId: 'sess-43',
+      generation: 0,
+      assignmentId: 'asgn-43',
+      token: 't'.repeat(43),
+      planningAttempt: 0,
+      processInstanceId: 'proc-43',
+    };
+    const baseTask = {
+      key: 'slice-1',
+      title: 'Codex planner compatibility',
+      description: 'Support #43 declarations on Codex ordinary planning turns',
+      dependsOn: [],
+      substantial: true,
+      integration: true,
+      role: 'worker',
+      capabilities: [],
+      reviewCapabilities: [],
+    };
+    const nullDecl = { territory: null, contracts: null, peerRelations: null };
+    const nullPeer = {
+      taskKeys: null,
+      upstreamTaskId: null,
+      gitMode: null,
+      reason: null,
+      territory: null,
+      contracts: null,
+    };
+    const toPlan = (outcome: Record<string, unknown>) => ({ ...envelope, ...outcome });
+    const toAmend = ({ tasks, ...rest }: Record<string, unknown>) => ({
+      ...envelope,
+      ...rest,
+      changeRequestId: 'change-43',
+      newTasks: tasks,
+      addDependencies: [],
+    });
+    const runPlan = async (wire: string, allowNoAction?: boolean) => {
+      await writeFile(responsePath, wire);
+      return driver.executeTurn({
+        cwd,
+        role: 'planner',
+        prompt: 'Plan issue #43',
+        ...(allowNoAction !== undefined ? { allowNoAction } : {}),
+      });
+    };
+
+    const fullPeer = {
+      kind: 'partition',
+      targetRunId: 'run-peer',
+      taskKeys: ['slice-1'],
+      upstreamTaskId: 'peer-task-1',
+      gitMode: 'rebase_onto_peer',
+      reason: 'Avoid overlapping edits',
+      territory: ['src/adapters/providers/codex.ts'],
+      contracts: ['CodexDriver.plan'],
+    };
+    const declared = await runPlan(
+      JSON.stringify({
+        tasks: [
+          {
+            ...baseTask,
+            territory: ['src/adapters/providers/codex.ts'],
+            contracts: ['CodexDriver.plan'],
+            peerRelations: [fullPeer],
+          },
+        ],
+        territory: ['./src/adapters/providers/'],
+        contracts: ['PlannerProposal.wire'],
+        peerRelations: [
+          {
+            ...nullPeer,
+            kind: 'sequence',
+            targetRunId: 'run-peer',
+            gitMode: 'wait_only',
+            territory: [],
+          },
+        ],
+      }),
+    );
+    const capture = JSON.parse((await readFile(capturePath, 'utf8')).trim().split('\n')[0]!) as {
+      args: string[];
+      schema: string;
+      shape: { properties: Record<string, unknown> };
+      mode: number;
+      prompt: string;
+    };
+    expect(capture.args).toEqual([
+      'exec',
+      '--json',
+      '--sandbox',
+      'workspace-write',
+      '--ephemeral',
+      '--output-schema',
+      capture.schema,
+      '-',
+    ]);
+    expect(capture.schema.startsWith(cwd)).toBe(false);
+    expect(capture.mode).toBe(0o600);
+    await expect(readFile(capture.schema)).rejects.toHaveProperty('code', 'ENOENT');
+    assertClosed(capture.shape);
+
+    const props = capture.shape.properties;
+    const tasksField = props.tasks as {
+      minItems: number;
+      maxItems: number;
+      items: { properties: Record<string, unknown> };
+    };
+    const peerSchema = nullable({
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: [
+          'kind',
+          'targetRunId',
+          'taskKeys',
+          'upstreamTaskId',
+          'gitMode',
+          'reason',
+          'territory',
+          'contracts',
+        ],
+        properties: {
+          kind: { type: 'string', enum: [...PEER_RELATION_KINDS] },
+          targetRunId: text,
+          taskKeys: nullable({ ...list, maxItems: 100 }),
+          upstreamTaskId: nullable(text),
+          gitMode: nullable({ type: 'string', enum: ['wait_only', 'rebase_onto_peer'] }),
+          reason: nullable(text),
+          territory: nullable(list),
+          contracts: nullable({ ...list, maxItems: 32 }),
+        },
+      },
+    });
+    expect(props).toEqual({
+      tasks: expect.objectContaining({ minItems: 1, maxItems: 100 }),
+      territory: nullable(list),
+      contracts: nullable({ ...list, maxItems: 32 }),
+      peerRelations: peerSchema,
+    });
+    expect(tasksField.items.properties).toEqual({
+      key: text,
+      title: text,
+      description: text,
+      dependsOn: list,
+      substantial: { type: 'boolean' },
+      integration: { type: 'boolean' },
+      role: { type: 'string', enum: ['worker', 'dev'] },
+      capabilities: list,
+      reviewCapabilities: list,
+      territory: nullable(list),
+      contracts: nullable({ ...list, maxItems: 32 }),
+      peerRelations: peerSchema,
+    });
+    expect(capture.prompt).not.toContain('Codex structured output envelope:');
+    expect(capture.prompt).toContain('peerRelations');
+    expect(capture.prompt.endsWith('Plan issue #43')).toBe(true);
+
+    if (declared.kind !== 'completed') throw new Error('expected completed');
+    expect(declared.outcome).toStrictEqual({
+      tasks: [
+        {
+          ...baseTask,
+          territory: ['src/adapters/providers/codex.ts'],
+          contracts: ['CodexDriver.plan'],
+          peerRelations: [fullPeer],
+        },
+      ],
+      territory: ['./src/adapters/providers/'],
+      contracts: ['PlannerProposal.wire'],
+      peerRelations: [
+        { kind: 'sequence', targetRunId: 'run-peer', gitMode: 'wait_only', territory: [] },
+      ],
+    });
+    expect(conforms(proposalSchema, declared.outcome)).toBe(true);
+    expect(() => parseSharedInput('plan', toPlan(declared.outcome))).not.toThrow();
+    expect(() => parseSharedInput('change_amend', toAmend(declared.outcome))).not.toThrow();
+
+    // Ordinary nulls stripped (allowNoAction omitted and false); explicit [] preserved incl. nested peer fields
+    for (const allowNoAction of [undefined, false]) {
+      const ordinary = await runPlan(
+        JSON.stringify({ ...nullDecl, tasks: [{ ...baseTask, ...nullDecl }] }),
+        allowNoAction,
+      );
+      if (ordinary.kind !== 'completed') throw new Error('expected completed');
+      expect(ordinary.outcome).toStrictEqual({ tasks: [baseTask] });
+      expect(conforms(proposalSchema, ordinary.outcome)).toBe(true);
+    }
+    const empty = await runPlan(
+      JSON.stringify({
+        territory: [],
+        contracts: [],
+        peerRelations: [],
+        tasks: [
+          {
+            ...baseTask,
+            territory: [],
+            contracts: [],
+            peerRelations: [
+              {
+                ...nullPeer,
+                kind: 'shared_contract',
+                targetRunId: 'run-peer',
+                taskKeys: [],
+                territory: [],
+                contracts: [],
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    if (empty.kind !== 'completed') throw new Error('expected completed');
+    expect(empty.outcome).toStrictEqual({
+      territory: [],
+      contracts: [],
+      peerRelations: [],
+      tasks: [
+        {
+          ...baseTask,
+          territory: [],
+          contracts: [],
+          peerRelations: [
+            {
+              kind: 'shared_contract',
+              targetRunId: 'run-peer',
+              taskKeys: [],
+              territory: [],
+              contracts: [],
+            },
+          ],
+        },
+      ],
+    });
+    expect(conforms(proposalSchema, empty.outcome)).toBe(true);
+
+    // Legacy / internal shapes preserved without adding defaults
+    for (const legacy of [{ tasks: [baseTask] }, { tasks: [{}] }]) {
+      expect(await runPlan(JSON.stringify(legacy))).toEqual({
+        kind: 'completed',
+        sessionId: 'plan43-session',
+        outcome: legacy,
+      });
+    }
+
+    // Unknown, authority, __proto__, and required null keys are preserved and fail contract validation
+    for (const raw of [
+      JSON.stringify({ tasks: [baseTask], unknownNull: null }),
+      JSON.stringify({ tasks: [baseTask], runId: 'forged', token: 'forged' }),
+      JSON.stringify({ tasks: [{ ...baseTask, key: null }] }),
+      JSON.stringify({
+        tasks: [baseTask],
+        peerRelations: [{ kind: null, targetRunId: 'run-peer', taskKeys: null, authority: null }],
+      }),
+      '{"__proto__":{"polluted":true},"tasks":[' + JSON.stringify(baseTask) + ']}',
+    ]) {
+      const res = await runPlan(raw);
+      if (res.kind !== 'completed') throw new Error('expected completed');
+      expect(({} as { polluted?: unknown }).polluted).toBeUndefined();
+      expect(Object.getPrototypeOf(res.outcome)).toBe(Object.prototype);
+      if (raw.includes('"__proto__"')) expect(Object.hasOwn(res.outcome, '__proto__')).toBe(true);
+      expect(conforms(proposalSchema, res.outcome)).toBe(false);
+      expect(() => parseSharedInput('plan', toPlan(res.outcome))).toThrowError(
+        expect.objectContaining({ code: 'BAD_REQUEST' }),
+      );
+    }
+
+    // Single-parse guard: double-encoded JSON, null tasks, and non-JSON throw without leaking raw output
+    const secret = 'PLAN43_SECRET';
+    for (const bad of [
+      JSON.stringify(JSON.stringify({ tasks: [baseTask] })),
+      '{"tasks":null}',
+      '[]',
+      `plain prose ${secret}`,
+    ]) {
+      await expect(runPlan(bad)).rejects.toSatisfy((error: unknown) => {
+        expect(error).toBeInstanceOf(InvalidProviderOutcome);
+        expect((error as Error).message).toBe('codex did not return a structured planner outcome');
+        expect((error as Error).message).not.toContain(secret);
+        return true;
+      });
     }
   });
 
@@ -479,11 +815,12 @@ emit({ type: 'turn.completed' });`,
         }),
       ).resolves.toMatchObject({ kind: 'completed', outcome: { tasks: [{}] } });
       const capture = (await readCaptures()).at(-1)!;
-      expect(capture.prompt).toBe(ordinaryPrompt);
+      expect(capture.prompt).not.toContain('Codex structured output envelope:');
+      expect(capture.prompt.endsWith(ordinaryPrompt)).toBe(true);
       expect(capture.shape).toMatchObject({
         type: 'object',
         additionalProperties: false,
-        required: ['tasks'],
+        required: ['tasks', 'territory', 'contracts', 'peerRelations'],
       });
       expect('anyOf' in capture.shape).toBe(false);
       expect('decision' in capture.shape).toBe(false);

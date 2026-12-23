@@ -18,6 +18,226 @@ import {
 } from '../helpers/shared-026.runner';
 import { canonicalCrewPayload } from '../../src/store/store';
 import { tenant, hash } from '../helpers/shared-026';
+import type { SharedPlannerProposal } from '../../src/domain/shared';
+
+describe('sandbox planner proposal forwarding', () => {
+  function fakePlanner(operation: 'plan' | 'change_amend', proposal: unknown) {
+    const root = '/tmp/planner-forwarding';
+    const provider = vi.fn(async () => JSON.stringify(proposal));
+    const runner = new SharedRunner({
+      coordinatorUrl: 'http://127.0.0.1',
+      credentialFile: join(root, 'credential'),
+      scopeId: 'scope',
+      hostId: 'host',
+      agentId: 'agent',
+      maxConcurrent: 1,
+      workspaces: [{ id: 'workspace', root, repositoryId: '20', isolation: 'isolated' }],
+      profiles: [
+        {
+          role: 'planner',
+          provider: 'fake',
+          transport: 'cli',
+          executable: process.execPath,
+          args: [],
+          allowedEnvKeys: [],
+        },
+      ],
+      acceptedDesignReceiptId: 'design',
+      artifactOrigins: [],
+    });
+    const job: Parameters<SharedRunner['reportResult']>[0] = {
+      invitation: {
+        messageId: 'invitation',
+        correlationId: 'correlation',
+        scopeId: 'scope',
+        runId: 'run',
+        kind: 'planning',
+      },
+      assignment: {
+        assignmentId: 'assignment',
+        kind: 'planning',
+        runId: 'run',
+        planningAttempt: 2,
+        memberId: 'member',
+        sessionId: 'session',
+        generation: 3,
+        workspaceId: 'workspace',
+        leaseExpiresAt: '2027-01-01T00:00:00.000Z',
+        token: 'runner-token',
+        leaseRevision: 0,
+        processInstanceId: 'process',
+        progressSequence: 0,
+        renewBy: '2027-01-01T00:00:00.000Z',
+        noProgressDeadlineAt: '2027-01-01T00:00:00.000Z',
+        continuousDeadlineAt: '2027-01-01T00:00:00.000Z',
+        context: 'Propose implementation tasks',
+        artifacts: [],
+        designAuthorization: {
+          receiptId: 'design',
+          manifestDigest: 'a'.repeat(64),
+          registryRevision: 4,
+          scopeId: 'scope',
+          runId: 'run',
+          designRunId: 'design-run',
+          designTaskId: 'design-task',
+          designTaskAttempt: 0,
+          reviewerMemberId: 'reviewer',
+          decision: 'SHIP',
+        },
+      },
+      ...(operation === 'change_amend'
+        ? { change: { requestId: 'change', affectedTaskIds: ['affected'], blocker: {} } }
+        : {}),
+      profile: runner.config.profiles[0]!,
+      workspace: runner.config.workspaces[0]!,
+      starting: false,
+      live: false,
+      waiting: false,
+      fenced: false,
+      done: false,
+      acknowledged: true,
+      renewSequence: 0,
+      controller: new AbortController(),
+    };
+    // Exercise provider JSON validation and request conversion without a coordinator listener.
+    const call = vi
+      .spyOn(runner as unknown as { call: SharedRunner['call'] }, 'call')
+      .mockImplementation(async (name) => {
+        if (name === 'status') return { revision: 7 };
+        if (name === operation) return { runId: 'run' };
+        throw new Error('Unexpected coordinator operation: ' + name);
+      });
+    return {
+      runner,
+      provider,
+      call,
+      execute: async () => runner['reportResult'](job, JSON.parse(await provider())),
+      close: () => runner.stop(),
+    };
+  }
+
+  const legacy: SharedPlannerProposal = {
+    tasks: [
+      {
+        key: 'build',
+        title: 'Build',
+        description: 'Implement the API',
+        dependsOn: [],
+        substantial: true,
+        integration: false,
+        role: 'worker',
+        capabilities: ['typescript'],
+        reviewCapabilities: ['typescript'],
+      },
+      {
+        key: 'integrate',
+        title: 'Integrate',
+        description: 'Integrate the API',
+        dependsOn: ['build'],
+        substantial: true,
+        integration: true,
+        role: 'worker',
+        capabilities: ['typescript'],
+        reviewCapabilities: ['typescript'],
+      },
+    ],
+  };
+  const declarations = {
+    territory: ['src/api/**', 'tests/api/**'],
+    contracts: ['api-v1'],
+    peerRelations: [
+      {
+        kind: 'shared_contract' as const,
+        targetRunId: 'peer-run',
+        taskKeys: ['build'],
+        upstreamTaskId: 'peer-task',
+        gitMode: 'wait_only' as const,
+        reason: 'Share the API shape',
+        territory: ['src/api/types.ts'],
+        contracts: ['api-v1'],
+      },
+    ],
+  };
+
+  for (const operation of ['plan', 'change_amend'] as const) {
+    for (const fields of ['populated', 'empty', 'omitted'] as const) {
+      it(`${operation}: fake provider forwards ${fields} declarations and retains runner authority`, async () => {
+        const proposal: SharedPlannerProposal =
+          fields === 'omitted'
+            ? structuredClone(legacy)
+            : {
+                tasks: legacy.tasks.map((task) => ({
+                  ...task,
+                  territory: [task.key === 'build' ? 'src/api/**' : 'tests/api/**'],
+                })),
+                ...(fields === 'empty'
+                  ? { territory: [], contracts: [], peerRelations: [] }
+                  : declarations),
+              };
+        const h = fakePlanner(operation, proposal);
+        try {
+          await h.execute();
+          expect(h.provider).toHaveBeenCalledOnce();
+          const requests = h.call.mock.calls.filter(([name]) => name === operation);
+          expect(requests).toHaveLength(1);
+          expect(requests[0]![1]).toStrictEqual({
+            contractVersion: '1.0',
+            correlationId: 'correlation',
+            requestId: expect.stringMatching(/^[a-f0-9]{64}$/),
+            runId: 'run',
+            sessionId: 'session',
+            generation: 3,
+            assignmentId: 'assignment',
+            token: 'runner-token',
+            processInstanceId: 'process',
+            planningAttempt: 2,
+            expectedRevision: 7,
+            designManifestDigest: 'a'.repeat(64),
+            designReviewReceiptId: 'design',
+            expectedDesignRegistryRevision: 4,
+            ...(fields === 'omitted'
+              ? {}
+              : {
+                  territory: proposal.territory,
+                  contracts: proposal.contracts,
+                  peerRelations: proposal.peerRelations,
+                }),
+            ...(operation === 'plan'
+              ? { tasks: proposal.tasks }
+              : {
+                  changeRequestId: 'change',
+                  newTasks: proposal.tasks,
+                  addDependencies: [{ taskId: 'affected', dependsOn: ['integrate'] }],
+                }),
+          });
+          expect(h.runner.events).toContainEqual(
+            expect.objectContaining({ event: 'reported', operation }),
+          );
+        } finally {
+          await h.close();
+        }
+      });
+    }
+
+    it(`${operation}: fake provider cannot supply execution authority alongside declarations`, async () => {
+      const h = fakePlanner(operation, {
+        ...legacy,
+        ...declarations,
+        runId: 'provider-run',
+        token: 'provider-token',
+        planningAttempt: 99,
+        expectedRevision: 99,
+        designManifestDigest: 'f'.repeat(64),
+      });
+      try {
+        await expect(h.execute()).rejects.toThrow('invalid PlannerProposal');
+        expect(h.call.mock.calls.filter(([name]) => name === operation)).toEqual([]);
+      } finally {
+        await h.close();
+      }
+    });
+  }
+});
 
 describe('S4 actual configured runner boundary', () => {
   for (const kind of ['memory', 'sqlite'] as const)

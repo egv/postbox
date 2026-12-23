@@ -1,5 +1,6 @@
 import { ConsultationsService } from './consultations';
 import type { OrdinaryConsultationRuntime } from '../domain/ordinary-consultation';
+import type { CrossCrewArbiter } from '../domain/cross-crew';
 import { validateSharedConfiguration } from '../contracts/shared';
 import { SharedService } from './shared';
 import { MissionControlService } from './mission-control';
@@ -67,6 +68,7 @@ export function buildServices(
   supervisorBridge?: SupervisorBridge,
   ordinaryRuntime?: OrdinaryConsultationRuntime,
   storageOptions: GeneratedStorageOptions = {},
+  crossCrewArbiters: readonly CrossCrewArbiter[] = [],
 ): Services {
   if (!['legacy', 'shared'].includes(config.listenerProfile))
     throw new Error('invalid listener profile');
@@ -118,6 +120,8 @@ export function buildServices(
         bus,
         wakeup,
         config.missionControlUrl,
+        undefined,
+        crossCrewArbiters,
       )
     : undefined;
   const missionControl = new MissionControlService(store, clock, config, presence, shared);

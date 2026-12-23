@@ -105,9 +105,19 @@ import {
   isUnknownVerificationReason,
 } from '../domain/verification';
 import type { Clock } from '../domain/clock';
+import type {
+  BlackboardRunEntry,
+  CrossCrewArbiter,
+  CrossCrewArbiterMode,
+  CrossCrewDeclarations,
+  CrossCrewDependencyTerms,
+} from '../domain/cross-crew';
+import { wouldCreateCrossCrewCycle } from '../domain/cross-crew';
+import { buildBlackboardSnapshot, HybridPeerArbiter, type BlackboardRunSource } from './cross-crew';
 import { PostboxError } from '../domain/errors';
 import { newId } from '../domain/ids';
 import type {
+  SharedBlackboardInput,
   SharedConfiguration,
   SharedEnvelope,
   SharedCredential,
@@ -129,7 +139,12 @@ import {
   sharedDefinition,
   validateSharedConfiguration,
 } from '../contracts/shared';
-import { canonicalCrewPayload, type Store } from '../store/store';
+import {
+  canonicalCrewPayload,
+  validateCrossCrewDependency,
+  validateCrossCrewPact,
+  type Store,
+} from '../store/store';
 import type { ActorService } from './actors';
 import type { PresenceService } from './presence';
 import { sharedServiceAccess } from './shared-access';
@@ -2425,6 +2440,21 @@ const assignmentRoles = {
 } as const;
 const gitSha = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
 const waitingOnAuthor = 'waiting_on_github_author';
+const isCrossCrewDecision = (decision: TaskDecisionRecord) =>
+  decision.decisionClass === 'B' &&
+  (decision.decidedBy === 'cross-crew:hybrid' || decision.decidedBy === 'cross-crew:team_lead');
+
+/** Preserve omitted declarations in legacy records without exposing internal metadata. */
+function declarationView(declarations: CrossCrewDeclarations) {
+  return {
+    ...(declarations.territory !== undefined ? { territory: declarations.territory } : {}),
+    ...(declarations.contracts !== undefined ? { contracts: declarations.contracts } : {}),
+    ...(declarations.peerRelations !== undefined
+      ? { peerRelations: declarations.peerRelations }
+      : {}),
+  };
+}
+
 type SharedIssueGate = { strictIssueSections?: boolean };
 /** Run placement metadata (056 FR-003) rides on the shared record next to `taskLabels`. */
 type SharedRunWithPlacement = Coordination.SharedRunRecord &
@@ -2433,6 +2463,13 @@ type SharedRunWithPlacement = Coordination.SharedRunRecord &
 export type PlacementRulesResolver = (
   scope: SharedScopeRecord,
 ) => readonly PlacementRule[] | undefined;
+
+type CrossCrewScopeSettings = Pick<SharedScopeInput, 'coordinationMode' | 'pactTimeoutSeconds'>;
+interface ResolvedCrossCrewCoordination {
+  coordinationMode: CrossCrewArbiterMode;
+  pactTimeoutSeconds: number;
+  arbiter: CrossCrewArbiter;
+}
 
 /**
  * `POSTBOX_SHARED_REPO_PATHS` maps a shared scope's GitHub `owner/repository` to
@@ -2767,8 +2804,11 @@ export class SharedService {
     private readonly wakeup: WakeupRegistry,
     private readonly missionControlUrl?: string,
     private readonly placementRulesResolver?: PlacementRulesResolver,
+    crossCrewArbiters: readonly CrossCrewArbiter[] = [],
   ) {
     validateSharedConfiguration(config);
+    for (const arbiter of [new HybridPeerArbiter(), ...crossCrewArbiters])
+      this.crossCrewArbiters.set(arbiter.mode, arbiter);
     this.sharedRepoPaths = parseSharedRepoPaths(process.env[SHARED_REPO_PATHS_ENV]);
     this.tenantId = `shared:${config.collaborationId}`;
     this.webhooks = new SharedReconciler(store, clock, config, {
@@ -2791,6 +2831,7 @@ export class SharedService {
   }
 
   private readonly telemetryInvalidationListeners = new Set<(tenantId: string) => void>();
+  private readonly crossCrewArbiters = new Map<CrossCrewArbiterMode, CrossCrewArbiter>();
   /** Explicit per-scope placement rules; they take precedence over any resolver. */
   private readonly scopePlacementRules = new Map<string, readonly PlacementRule[]>();
   /** Checkouts the operator mapped to repositories, keyed by lower-case `owner/repository`. */
@@ -2836,6 +2877,25 @@ export class SharedService {
   }
   /** Built on first mapped use from the process configuration, like every other crew-file reader. */
   private crewFileReader: ProjectConfigService | undefined;
+
+  /** Resolve both new and persisted scope settings without writing or invoking policy. */
+  resolveCrossCrewCoordination(scope: CrossCrewScopeSettings): ResolvedCrossCrewCoordination {
+    const coordinationMode =
+      scope.coordinationMode === undefined ? 'hybrid' : scope.coordinationMode;
+    const pactTimeoutSeconds =
+      scope.pactTimeoutSeconds === undefined ? 600 : scope.pactTimeoutSeconds;
+    if (coordinationMode !== 'hybrid' && coordinationMode !== 'team_lead')
+      throw new PostboxError('BAD_REQUEST', 'invalid cross-crew coordination mode');
+    if (!Number.isSafeInteger(pactTimeoutSeconds) || pactTimeoutSeconds <= 0)
+      throw new PostboxError('BAD_REQUEST', 'pact timeout must be a positive safe integer');
+    const arbiter = this.crossCrewArbiters.get(coordinationMode);
+    if (!arbiter)
+      throw new PostboxError(
+        'UNSUPPORTED_CAPABILITY',
+        `no cross-crew arbiter registered for ${coordinationMode}`,
+      );
+    return { coordinationMode, pactTimeoutSeconds, arbiter };
+  }
 
   /**
    * Pins the declarative placement rules for one scope (056 FR-003). Rules are
@@ -3626,6 +3686,8 @@ export class SharedService {
           return this.register(current.credential, input as SharedRegisterInput);
         case 'heartbeat':
           return this.heartbeat(current.credential, input as SharedHeartbeatInput);
+        case 'blackboard':
+          return this.blackboard(current.credential, input as SharedBlackboardInput);
         case 'lease_renew':
           return this.renewLease(current.credential, input as Coordination.SharedLeaseRenewInput);
         case 'outcome': {
@@ -3668,7 +3730,10 @@ export class SharedService {
     return sharedServiceAccess(principal, scopeId, operation)(action);
   }
 
-  private authorizeScope(credential: SharedCredential, input: SharedScopeInput): void {
+  private authorizeScope(
+    credential: SharedCredential,
+    input: SharedScopeInput,
+  ): ResolvedCrossCrewCoordination {
     reject(
       credential.permissions.includes('operator') &&
         credential.scopeIds.includes(input.scopeId) &&
@@ -3687,6 +3752,14 @@ export class SharedService {
           existing.repositoryId === input.repositoryId),
       'scope repository identity is immutable',
     );
+    return this.resolveCrossCrewCoordination({
+      coordinationMode:
+        input.coordinationMode === undefined ? existing?.coordinationMode : input.coordinationMode,
+      pactTimeoutSeconds:
+        input.pactTimeoutSeconds === undefined
+          ? existing?.pactTimeoutSeconds
+          : input.pactTimeoutSeconds,
+    });
   }
   private scope(
     credential: SharedCredential,
@@ -3704,7 +3777,8 @@ export class SharedService {
       ),
       'current repository authority required',
     );
-    return scope;
+    const { coordinationMode, pactTimeoutSeconds } = this.resolveCrossCrewCoordination(scope);
+    return { ...scope, coordinationMode, pactTimeoutSeconds };
   }
   private grant(credential: SharedCredential, scope: SharedScopeRecord): SharedGrantRecord {
     reject(
@@ -3775,7 +3849,7 @@ export class SharedService {
     return response;
   }
   private scopePut(credential: SharedCredential, input: SharedScopeInput & SharedIssueGate) {
-    this.authorizeScope(credential, input);
+    const { coordinationMode, pactTimeoutSeconds } = this.authorizeScope(credential, input);
     return this.replay(credential, 'scope_put', input, () => {
       const existing = this.store.getSharedScope(this.tenantId, input.scopeId);
       if ((existing?.revision ?? 0) !== input.expectedRevision)
@@ -3788,6 +3862,8 @@ export class SharedService {
       const now = this.clock.now().toISOString();
       const record: SharedScopeRecord & SharedIssueGate = {
         ...fields,
+        coordinationMode,
+        pactTimeoutSeconds,
         ...(validatedPolicy === undefined
           ? {}
           : { verificationPolicy: structuredClone(validatedPolicy) }),
@@ -3832,6 +3908,8 @@ export class SharedService {
         plannerPoolIds,
         maxConcurrent,
         acceptedDesignReceiptId,
+        coordinationMode,
+        pactTimeoutSeconds,
         ...(qaStage === undefined ? {} : { qaStage }),
         ...(reviewIndependence === undefined ? {} : { reviewIndependence }),
         ...(baseBranch === undefined ? {} : { baseBranch }),
@@ -4476,6 +4554,314 @@ export class SharedService {
       throw error;
     }
   }
+  /** Called only within the final authorized plan/amendment transaction, before its first write. */
+  private arbitratePlan(
+    context: ReturnType<SharedService['boundRun']>,
+    plan: Coordination.SharedPlannerProposal,
+    ids: ReadonlyMap<string, string>,
+    now: string,
+  ) {
+    const { scope, run } = context;
+    const { arbiter, coordinationMode, pactTimeoutSeconds } =
+      this.resolveCrossCrewCoordination(scope);
+    const sources = this.crossCrewRunSources(scope.scopeId, true);
+    const local = sources.find((source) => source.runId === run.id);
+    const localTasks = new Map(local?.tasks?.map((task) => [task.taskId, task]));
+    const entries: BlackboardRunEntry[] = sources
+      .filter((source) => source.runId !== run.id)
+      .map((source) => ({
+        ...source,
+        title: source.brief,
+        territory: [...(source.territory ?? [])],
+        contracts: [...(source.contracts ?? [])],
+        tasks: [...(source.tasks ?? [])],
+        decisions: [...(source.decisions ?? [])],
+      }));
+    const peers = new Map(entries.map((entry) => [entry.runId, entry]));
+    const peer = (runId: string) => {
+      const entry = peers.get(runId);
+      if (!entry) throw new PostboxError('BAD_REQUEST', 'Unknown cross-crew peer run');
+      return entry;
+    };
+    const upstream = (runId: string, taskId?: string) => {
+      const entry = peer(runId);
+      if (taskId !== undefined && !entry.tasks.some((task) => task.taskId === taskId))
+        throw new PostboxError('BAD_REQUEST', 'Unknown cross-crew upstream task ID');
+    };
+    // Validate declarations even if the selected policy would simply allow the plan.
+    for (const relation of [
+      ...(plan.peerRelations ?? []),
+      ...plan.tasks.flatMap((task) => task.peerRelations ?? []),
+    ]) {
+      upstream(relation.targetRunId, relation.upstreamTaskId);
+      if (
+        relation.taskKeys !== undefined &&
+        (!relation.taskKeys.length || relation.taskKeys.some((key) => !ids.has(key)))
+      )
+        throw new PostboxError('BAD_REQUEST', 'Invalid cross-crew task selection');
+    }
+    // The local entry maps proposal keys to the IDs that this transaction will persist.
+    entries.push({
+      runId: run.id,
+      title: run.brief,
+      state: run.state,
+      territory: plan.territory ?? [],
+      contracts: plan.contracts ?? [],
+      tasks: plan.tasks.map((task) => ({
+        taskId: ids.get(task.key)!,
+        key: task.key,
+        title: task.title,
+        description: task.description,
+        state: localTasks.get(ids.get(task.key)!)?.state ?? 'blocked',
+        territory: task.territory ?? [],
+        contracts: task.contracts ?? [],
+        dependsOn: task.dependsOn.map((key) => ids.get(key)!),
+      })),
+      decisions: [...(local?.decisions ?? [])],
+      createdAt: run.createdAt,
+      updatedAt: now,
+    });
+    const existingPacts = this.store.listCrossCrewPacts(this.tenantId, scope.scopeId);
+    const existingDependencies = this.store.listCrossCrewDependencies(this.tenantId, scope.scopeId);
+    // A policy must not mutate the plan or the ledger used for independent validation.
+    const directive = arbiter.evaluatePlan(
+      structuredClone({
+        tenantId: this.tenantId,
+        scopeId: scope.scopeId,
+        runId: run.id,
+        runCreatedAt: run.createdAt,
+        now,
+        pactTimeoutSeconds,
+        blackboard: { scopeId: scope.scopeId, generatedAt: now, entries },
+        pacts: existingPacts,
+        dependencies: existingDependencies,
+        plan,
+        previousTasks: local?.tasks,
+      }),
+    );
+    if (!directive) throw new PostboxError('BAD_REQUEST', 'Invalid cross-crew plan directive');
+    if (directive.kind === 'negotiate_pact')
+      throw new PostboxError('UNSUPPORTED_CAPABILITY', 'Cross-crew negotiation is not implemented');
+    if (directive.kind !== 'allow' && directive.kind !== 'apply_pact')
+      throw new PostboxError('BAD_REQUEST', 'Invalid cross-crew plan directive');
+    const pacts = directive.kind === 'apply_pact' ? directive.pacts : [];
+    const dependencies = directive.kind === 'apply_pact' ? directive.dependencies : [];
+    if (!Array.isArray(pacts) || !Array.isArray(dependencies))
+      throw new PostboxError('BAD_REQUEST', 'Invalid cross-crew plan records');
+    const nativeIds = new Set(ids.values());
+    const validateTerms = (terms: CrossCrewDependencyTerms, targetRunId?: string) => {
+      if (
+        !terms ||
+        typeof terms !== 'object' ||
+        Array.isArray(terms) ||
+        terms.dependentRunId !== run.id ||
+        (terms.dependentTaskId !== undefined && !nativeIds.has(terms.dependentTaskId)) ||
+        (targetRunId !== undefined && terms.upstreamRunId !== targetRunId) ||
+        !['wait_only', 'rebase_onto_peer'].includes(terms.gitMode)
+      )
+        throw new PostboxError('BAD_REQUEST', 'Invalid cross-crew dependency target');
+      upstream(terms.upstreamRunId, terms.upstreamTaskId);
+    };
+    const termsKey = (terms: CrossCrewDependencyTerms) =>
+      canonicalCrewPayload([
+        terms.dependentRunId,
+        terms.dependentTaskId,
+        terms.upstreamRunId,
+        terms.upstreamTaskId,
+        terms.gitMode,
+      ]);
+    const persistedTerms = new Set(
+      existingDependencies
+        .filter(
+          (dependency) =>
+            dependency.tenantId === this.tenantId &&
+            dependency.scopeId === scope.scopeId &&
+            dependency.state !== 'cancelled',
+        )
+        .map(termsKey),
+    );
+    const deduplicationKey = (taskId: string, terms: CrossCrewDependencyTerms) =>
+      canonicalCrewPayload([taskId, termsKey(terms)]);
+    const existingDeduplications = new Set<string>();
+    for (const pact of existingPacts) {
+      if (
+        pact.tenantId !== this.tenantId ||
+        pact.scopeId !== scope.scopeId ||
+        pact.proposerRunId !== run.id ||
+        pact.state !== 'accepted' ||
+        pact.kind !== 'deduplicate' ||
+        !pact.terms.dependencies?.length ||
+        !pact.terms.dependencies.every(
+          (terms) =>
+            terms.dependentRunId === run.id &&
+            terms.upstreamRunId === pact.targetRunId &&
+            persistedTerms.has(termsKey(terms)),
+        )
+      )
+        continue;
+      for (const id of pact.terms.taskIds)
+        for (const terms of pact.terms.dependencies)
+          if (terms.dependentTaskId === undefined || terms.dependentTaskId === id)
+            existingDeduplications.add(deduplicationKey(id, terms));
+    }
+    const coordinationTargets = new Set<string>();
+    const pactIds = new Set<string>();
+    const acceptedTerms = new Set<string>();
+    for (const pact of pacts) {
+      try {
+        validateCrossCrewPact(pact);
+      } catch {
+        throw new PostboxError('BAD_REQUEST', 'Invalid cross-crew pact record');
+      }
+      if (
+        pact.tenantId !== this.tenantId ||
+        pact.scopeId !== scope.scopeId ||
+        pact.proposerRunId !== run.id ||
+        pact.arbiterMode !== coordinationMode ||
+        pact.state !== 'accepted'
+      )
+        throw new PostboxError('BAD_REQUEST', 'Invalid cross-crew pact target or state');
+      peer(pact.targetRunId);
+      if (pactIds.has(pact.pactId) || existingPacts.some((row) => row.pactId === pact.pactId))
+        throw new PostboxError('CONFLICT', 'Cross-crew pact ID already exists');
+      pactIds.add(pact.pactId);
+      if (pact.kind !== 'sequence' && pact.kind !== 'deduplicate')
+        throw new PostboxError(
+          'UNSUPPORTED_CAPABILITY',
+          `Cross-crew ${pact.kind} is not implemented`,
+        );
+      if (
+        typeof pact.terms.reason !== 'string' ||
+        !Array.isArray(pact.terms.dependencies) ||
+        !pact.terms.dependencies.length ||
+        (pact.kind === 'deduplicate' &&
+          (!Array.isArray(pact.terms.taskIds) ||
+            !pact.terms.taskIds.length ||
+            pact.terms.taskIds.some((id) => !nativeIds.has(id))))
+      )
+        throw new PostboxError('BAD_REQUEST', 'Invalid cross-crew pact terms');
+      for (const terms of pact.terms.dependencies) {
+        validateTerms(terms, pact.targetRunId);
+        acceptedTerms.add(termsKey(terms));
+      }
+      if (
+        pact.kind === 'deduplicate' &&
+        pact.terms.taskIds.some(
+          (id) =>
+            !pact.terms.dependencies!.some(
+              (dependency) =>
+                dependency.dependentTaskId === undefined || dependency.dependentTaskId === id,
+            ),
+        )
+      )
+        throw new PostboxError('BAD_REQUEST', 'Deduplicated tasks require peer dependencies');
+      if (pact.kind === 'deduplicate')
+        for (const id of pact.terms.taskIds)
+          if (
+            pact.terms.dependencies.some(
+              (terms) =>
+                (terms.dependentTaskId === undefined || terms.dependentTaskId === id) &&
+                !existingDeduplications.has(deduplicationKey(id, terms)),
+            )
+          )
+            coordinationTargets.add(id);
+    }
+    const depIds = new Set<string>();
+    const returnedTerms = new Set<string>();
+    for (const dependency of dependencies) {
+      try {
+        validateCrossCrewDependency(dependency);
+      } catch {
+        throw new PostboxError('BAD_REQUEST', 'Invalid cross-crew dependency record');
+      }
+      if (
+        dependency.tenantId !== this.tenantId ||
+        dependency.scopeId !== scope.scopeId ||
+        dependency.state !== 'waiting' ||
+        dependency.satisfiedBranch !== undefined ||
+        dependency.satisfiedSha !== undefined
+      )
+        throw new PostboxError('BAD_REQUEST', 'Invalid cross-crew dependency scope or state');
+      validateTerms(dependency);
+      if (
+        depIds.has(dependency.depId) ||
+        existingDependencies.some((row) => row.depId === dependency.depId)
+      )
+        throw new PostboxError('CONFLICT', 'Cross-crew dependency ID already exists');
+      const key = termsKey(dependency);
+      if (persistedTerms.has(key) || returnedTerms.has(key))
+        throw new PostboxError('CONFLICT', 'Cross-crew dependency terms already exist');
+      depIds.add(dependency.depId);
+      returnedTerms.add(key);
+      // A new whole-run obligation also targets existing tasks outside the affected graph.
+      if (dependency.dependentTaskId === undefined)
+        for (const id of localTasks.keys()) coordinationTargets.add(id);
+      else coordinationTargets.add(dependency.dependentTaskId);
+    }
+    if (
+      [...returnedTerms].some((terms) => !acceptedTerms.has(terms)) ||
+      [...acceptedTerms].some((terms) => !returnedTerms.has(terms) && !persistedTerms.has(terms))
+    )
+      throw new PostboxError(
+        'BAD_REQUEST',
+        'Cross-crew dependencies must match accepted pact terms',
+      );
+    // Reused obligations leave work unchanged; newly coordinated existing work must be mutable.
+    for (const id of coordinationTargets) {
+      const task = localTasks.get(id);
+      if (
+        task &&
+        (['claimed', 'in_progress', 'completed'].includes(task.state) ||
+          context.coordination.assignments.some(
+            (assignment) => assignment.taskId === id && this.held(assignment),
+          ))
+      )
+        throw new PostboxError('CONFLICT', 'claimed or accepted work is immutable');
+    }
+    // Check all scope edges, including disconnected/pre-existing cycles and terminal peers.
+    if (
+      wouldCreateCrossCrewCycle({
+        tenantId: this.tenantId,
+        scopeId: scope.scopeId,
+        existing: existingDependencies,
+        proposed: dependencies,
+      })
+    )
+      throw new PostboxError('CONFLICT', 'Cross-crew dependency cycle');
+    return { pacts, dependencies, coordinationMode };
+  }
+  private persistPlanCoordination(
+    runId: string,
+    arbitration: ReturnType<SharedService['arbitratePlan']>,
+    now: string,
+  ) {
+    const decidedBy = `cross-crew:${arbitration.coordinationMode}`;
+    for (const pact of arbitration.pacts) {
+      this.store.putCrossCrewPact({ ...pact, decidedBy });
+      const taskIds =
+        pact.kind === 'deduplicate'
+          ? pact.terms.taskIds
+          : pact.kind === 'sequence'
+            ? pact.terms.dependencies.map((dependency) => dependency.dependentTaskId ?? null)
+            : [];
+      for (const taskId of new Set(taskIds))
+        this.store.insertTaskDecision({
+          id: newId(),
+          tenantId: this.tenantId,
+          crewRunId: runId,
+          taskId,
+          decisionClass: 'B',
+          question: `How should this plan coordinate with peer ${pact.targetRunId}?`,
+          choice: `${pact.kind}: ${pact.targetRunId}`,
+          rationale: pact.terms.reason,
+          alternativesRejected: ['Execute the work independently of the peer'],
+          decidedBy,
+          createdAt: now,
+        });
+    }
+    for (const dependency of arbitration.dependencies)
+      this.store.putCrossCrewDependency(dependency);
+  }
   private async plan(
     bearer: string | undefined,
     input: Coordination.SharedPlanInput,
@@ -4596,6 +4982,21 @@ export class SharedService {
             this.validateEvidenceOnlyDeclaration(context.metadata.evidenceOnlyPolicy, task);
           const ids = new Map(tasks.map((t) => [t.key, newId()]));
           const now = this.clock.now().toISOString();
+          const arbitration = this.arbitratePlan(
+            context,
+            {
+              tasks,
+              territory: input.territory,
+              contracts: input.contracts,
+              peerRelations: input.peerRelations,
+            },
+            ids,
+            now,
+          );
+          const declarations = context.metadata as Coordination.SharedRunRecord &
+            CrossCrewDeclarations;
+          if (input.territory !== undefined) declarations.territory = input.territory;
+          if (input.contracts !== undefined) declarations.contracts = input.contracts;
           if (context.metadata.effectiveVerificationPolicy) {
             context.metadata.requiredChecks ??= [...context.scope.requiredChecks];
           } else {
@@ -4634,6 +5035,8 @@ export class SharedService {
                 : {}),
               integration: task.integration,
               ...(task.selectedMemberId ? { selectedMemberId: task.selectedMemberId } : {}),
+              ...(task.territory !== undefined ? { territory: task.territory } : {}),
+              ...(task.contracts !== undefined ? { contracts: task.contracts } : {}),
               ...(task.deliveryMode ? { deliveryMode: task.deliveryMode } : {}),
               ...(task.evidenceOnlyDeclaration
                 ? { evidenceOnlyDeclaration: structuredClone(task.evidenceOnlyDeclaration) }
@@ -4711,7 +5114,13 @@ export class SharedService {
           ).toISOString();
           context.metadata.stage = 'in_dev';
           context.metadata.projectionState = 'pending';
-          this.store.updateCrewRun({ ...context.run, state: 'executing', updatedAt: now });
+          this.store.updateCrewRun({
+            ...context.run,
+            ...(input.territory !== undefined ? { territory: input.territory } : {}),
+            state: 'executing',
+            updatedAt: now,
+          });
+          this.persistPlanCoordination(input.runId, arbitration, now);
           this.refreshReady(context.credential, context, input.correlationId, 'plan');
           const revision = this.store.getCrewRevision(this.tenantId, input.runId);
           for (const intent of intents) intent.desiredRevision = revision;
@@ -5821,6 +6230,93 @@ export class SharedService {
       return this.sessionView(updated);
     });
   }
+  /** Complete scoped store state; presentation limits belong only to the blackboard API. */
+  private crossCrewRunSources(
+    scopeId: string,
+    inheritTaskDeclarations = false,
+  ): BlackboardRunSource[] {
+    return this.store.listSharedRuns(this.tenantId).flatMap((metadata): BlackboardRunSource[] => {
+      if (metadata.tenantId !== this.tenantId || metadata.scopeId !== scopeId) return [];
+      const run = this.store.getCrewRun(this.tenantId, metadata.runId);
+      if (!run) return [];
+      const declarations = metadata as Coordination.SharedRunRecord & CrossCrewDeclarations;
+      const pin = this.store.getRunGitState(this.tenantId, run.id);
+      return [
+        {
+          tenantId: this.tenantId,
+          scopeId,
+          runId: run.id,
+          brief: run.brief,
+          state: run.state,
+          stage: metadata.stage,
+          territory: declarations.territory ?? run.territory,
+          contracts: declarations.contracts,
+          tasks: this.store
+            .listTasks(run.id)
+            .filter((task) => task.tenantId === this.tenantId && task.crewRunId === run.id)
+            .map((task) => {
+              const label = metadata.taskLabels[task.id] as
+                (Coordination.SharedTaskDefinition & CrossCrewDeclarations) | undefined;
+              return {
+                taskId: task.id,
+                key: label?.key ?? task.id,
+                title: label?.title ?? task.description,
+                description: task.description,
+                state: task.state,
+                // Arbitration needs effective task scope; the awareness view retains declarations.
+                territory:
+                  label?.territory ??
+                  (inheritTaskDeclarations ? (declarations.territory ?? run.territory ?? []) : []),
+                contracts:
+                  label?.contracts ??
+                  (inheritTaskDeclarations ? (declarations.contracts ?? []) : []),
+                dependsOn: task.dependsOn,
+              };
+            }),
+          decisions: this.store.listTaskDecisions(this.tenantId, run.id),
+          integrationBranch: pin?.integrationBranch,
+          integrationSha: pin?.integrationSha,
+          deliveryPr: metadata.deliveryPr,
+          createdAt: run.createdAt,
+          updatedAt: run.updatedAt,
+        },
+      ];
+    });
+  }
+  private blackboard(credential: SharedCredential, input: SharedBlackboardInput) {
+    const scope = this.scope(credential, input.scopeId);
+    const observer = credential.permissions.some((p) => p === 'operator' || p === 'audit');
+    let session: SharedSessionRecord | undefined;
+    if (!observer || input.sessionId !== undefined) {
+      reject(input.sessionId !== undefined && input.generation !== undefined);
+      session = this.currentSession(credential, scope.scopeId, input.sessionId!, input.generation!);
+    }
+    if (input.runId !== undefined) {
+      const metadata = this.store.getSharedRun(this.tenantId, input.runId);
+      if (
+        !metadata ||
+        metadata.tenantId !== this.tenantId ||
+        metadata.scopeId !== scope.scopeId ||
+        !this.store.getCrewRun(this.tenantId, input.runId)
+      )
+        throw new PostboxError('NOT_FOUND', 'run not found');
+      if (!observer)
+        reject(
+          metadata.memberIdentities.some((member) => member.sessionId === session!.sessionId),
+          'run participation required',
+        );
+    }
+    // Revalidate scope and session authority even when returning a saved snapshot.
+    return this.replay(credential, 'blackboard', input, () => {
+      return buildBlackboardSnapshot({
+        tenantId: this.tenantId,
+        scopeId: scope.scopeId,
+        runId: input.runId ?? '',
+        now: this.clock.now().toISOString(),
+        runs: this.crossCrewRunSources(scope.scopeId),
+      });
+    });
+  }
   private waitingCandidateBaseContext(
     scope: SharedScopeRecord,
     metadata: Coordination.SharedRunRecord,
@@ -6010,7 +6506,13 @@ export class SharedService {
       ];
     });
     const tasks = this.store.listTasks(run.id).map((task) => this.taskView(metadata, scope, task));
-    const decisionsDigest = this.decisionsDigest(metadata);
+    const decisionsDigest = this.decisionsDigest(metadata, { includeCoordination: true });
+    const pacts = this.store.listCrossCrewPacts(this.tenantId, scope.scopeId, { runId: run.id });
+    const dependencies = this.store
+      .listCrossCrewDependencies(this.tenantId, scope.scopeId)
+      .filter(
+        (dependency) => dependency.dependentRunId === run.id || dependency.upstreamRunId === run.id,
+      );
     const isOperator = !admission && credential.permissions.includes('operator');
     const suspectVerificationJobs = isOperator
       ? (metadata.coordination?.verificationJobs ?? []).flatMap((job) =>
@@ -6052,6 +6554,11 @@ export class SharedService {
     return {
       runId: run.id,
       scopeId: scope.scopeId,
+      coordinationMode: scope.coordinationMode,
+      pactTimeoutSeconds: scope.pactTimeoutSeconds,
+      ...declarationView(metadata as Coordination.SharedRunRecord & CrossCrewDeclarations),
+      ...(pacts.length ? { pacts } : {}),
+      ...(dependencies.length ? { dependencies } : {}),
       revision: this.store.getCrewRevision(this.tenantId, run.id),
       state: run.state,
       parentIssueId: metadata.parentIssueId,
@@ -7261,6 +7768,19 @@ export class SharedService {
     tasks: Task[] = this.store.listTasks(task.crewRunId),
   ): boolean {
     if (this.questionBlocks(metadata, task.id)) return false;
+    // Planning records waits here; fulfilling them and scheduling peers is separate.
+    if (
+      this.store
+        .listCrossCrewDependencies(this.tenantId, scope.scopeId, {
+          dependentRunId: metadata.runId,
+        })
+        .some(
+          (dependency) =>
+            (dependency.state === 'waiting' || dependency.state === 'upstream_failed') &&
+            (dependency.dependentTaskId === undefined || dependency.dependentTaskId === task.id),
+        )
+    )
+      return false;
     if (
       this.changes(task.crewRunId).some(
         (change) =>
@@ -7279,11 +7799,22 @@ export class SharedService {
       return dependency !== undefined && this.accepted(metadata, scope, dependency);
     });
   }
-  private decisionsDigest(metadata: Coordination.SharedRunRecord): TaskDecisionRecord[] {
-    return buildSharedDecisionsDigest(
-      this.store.listTaskDecisions(this.tenantId, metadata.runId),
-      metadata.coordination?.outcomes ?? [],
+  private decisionsDigest(
+    metadata: Coordination.SharedRunRecord,
+    { includeCoordination = false } = {},
+  ): TaskDecisionRecord[] {
+    const records = this.store.listTaskDecisions(this.tenantId, metadata.runId);
+    // Coordination is independent of worker attempts. Keep it out of worker winner
+    // selection, including when a worker recorded the same choice. Delivery retains
+    // its existing digest until its separate projection is extended.
+    const coordination = new Set(includeCoordination ? records.filter(isCrossCrewDecision) : []);
+    const digest = new Set(
+      buildSharedDecisionsDigest(
+        records.filter((decision) => !coordination.has(decision)),
+        metadata.coordination?.outcomes ?? [],
+      ),
     );
+    return records.filter((decision) => coordination.has(decision) || digest.has(decision));
   }
 
   private taskDecisions(metadata: Coordination.SharedRunRecord, taskId?: string) {
@@ -7292,7 +7823,8 @@ export class SharedService {
       .filter(
         (decision) =>
           decision.taskId === taskId ||
-          (decision.decisionClass === 'C' && decision.taskId === null),
+          (decision.taskId === null &&
+            (decision.decisionClass === 'C' || isCrossCrewDecision(decision))),
       );
   }
 
@@ -7340,6 +7872,7 @@ export class SharedService {
       state,
       attempt: task.attempt,
       dependsOn: task.dependsOn,
+      ...declarationView(label as Coordination.SharedTaskDefinition & CrossCrewDeclarations),
       ...(label.deliveryMode ? { deliveryMode: label.deliveryMode } : {}),
       ...(label.evidenceOnlyDeclaration
         ? { evidenceOnlyDeclaration: structuredClone(label.evidenceOnlyDeclaration) }
@@ -8352,6 +8885,13 @@ export class SharedService {
         planningAttempt: assignment.planningAttempt,
         context: context.run.brief.slice(0, 8192) || 'Scoped planning',
         designAuthorization: assignment.designAuthorization,
+        projectBlackboard: buildBlackboardSnapshot({
+          tenantId: this.tenantId,
+          scopeId: context.scope.scopeId,
+          runId,
+          now: this.clock.now().toISOString(),
+          runs: this.crossCrewRunSources(context.scope.scopeId),
+        }),
         ...this.decisionContext(context.metadata),
       };
     if (kind === 'qa')
@@ -14095,6 +14635,44 @@ export class SharedService {
             throw new PostboxError('CONFLICT', 'issue already mapped');
           const now = this.clock.now().toISOString(),
             projection = context.metadata.projection!;
+          const declarations = context.metadata as Coordination.SharedRunRecord &
+            CrossCrewDeclarations;
+          // Arbitrate the complete amended graph. Existing task keys keep their native IDs;
+          // graph edges use IDs, while the planning consumer expects proposal-local keys.
+          const definitions = new Map<string, Coordination.SharedPlanTask>([
+            ...tasks.map((task): [string, Coordination.SharedPlanTask] => [
+              task.id,
+              {
+                ...context.metadata.taskLabels[task.id]!,
+                description: task.description,
+                dependsOn: task.dependsOn,
+                role: 'worker',
+                substantial: projection.tasks[task.id]?.substantial ?? false,
+                // Accepted relations already live in the ledger; only arbitrate new declarations.
+                peerRelations: undefined,
+              },
+            ]),
+            ...input.newTasks.map((task): [string, Coordination.SharedPlanTask] => [
+              ids.get(task.key)!,
+              task,
+            ]),
+          ]);
+          const arbitration = this.arbitratePlan(
+            context,
+            {
+              tasks: graph.map((task) => ({
+                ...definitions.get(task.id)!,
+                dependsOn: task.dependsOn.map((id) => definitions.get(id)!.key),
+              })),
+              territory: input.territory ?? declarations.territory ?? context.run.territory,
+              contracts: input.contracts ?? declarations.contracts,
+              peerRelations: input.peerRelations,
+            },
+            new Map([...definitions].map(([id, task]) => [task.key, id])),
+            now,
+          );
+          if (input.territory !== undefined) declarations.territory = input.territory;
+          if (input.contracts !== undefined) declarations.contracts = input.contracts;
           const intents: Coordination.SharedProjectionIntent[] = [];
           for (const definition of input.newTasks) {
             const id = ids.get(definition.key)!,
@@ -14128,6 +14706,8 @@ export class SharedService {
               ...(definition.selectedMemberId
                 ? { selectedMemberId: definition.selectedMemberId }
                 : {}),
+              ...(definition.territory !== undefined ? { territory: definition.territory } : {}),
+              ...(definition.contracts !== undefined ? { contracts: definition.contracts } : {}),
               ...(definition.deliveryMode ? { deliveryMode: definition.deliveryMode } : {}),
               ...(definition.evidenceOnlyDeclaration
                 ? { evidenceOnlyDeclaration: structuredClone(definition.evidenceOnlyDeclaration) }
@@ -14215,6 +14795,34 @@ export class SharedService {
             0,
             ...intents,
           );
+          if (input.territory !== undefined)
+            this.store.updateCrewRun({
+              ...context.run,
+              territory: input.territory,
+              updatedAt: now,
+            });
+          this.persistPlanCoordination(input.runId, arbitration, now);
+          // New peer waits can target ready work outside the bounded graph amendment.
+          // Withdraw it here even when refreshReady skips a paused or blocked run.
+          for (const task of this.store.listTasks(input.runId)) {
+            if (
+              !arbitration.dependencies.some(
+                (dependency) =>
+                  dependency.dependentTaskId === undefined ||
+                  dependency.dependentTaskId === task.id,
+              )
+            )
+              continue;
+            if (task.state === 'ready')
+              this.store.updateTask({ ...task, state: 'blocked', updatedAt: now });
+            for (const invitation of context.coordination.invitations.filter(
+              (invitation) =>
+                invitation.kind === 'work' &&
+                invitation.taskId === task.id &&
+                invitation.state !== 'retired',
+            ))
+              this.retireInvitation(invitation, 'cross-crew dependency added');
+          }
           this.store.putCrewRecord({
             tenantId: this.tenantId,
             crewRunId: input.runId,

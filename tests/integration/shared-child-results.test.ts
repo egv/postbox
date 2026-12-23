@@ -2463,7 +2463,7 @@ emit({ type: 'turn.completed' });
         expect(captures[0]!.shape).toMatchObject({
           type: 'object',
           additionalProperties: false,
-          required: ['tasks'],
+          required: ['tasks', 'territory', 'contracts', 'peerRelations'],
         });
         expect('decision' in captures[0]!.shape).toBe(false);
         expect(captures[0]!.prompt).not.toContain('Codex structured output envelope:');
@@ -2573,7 +2573,7 @@ emit({ type: 'turn.completed' });
         expect(captures[4]!.shape).toMatchObject({
           type: 'object',
           additionalProperties: false,
-          required: ['tasks'],
+          required: ['tasks', 'territory', 'contracts', 'peerRelations'],
         });
         expect('decision' in captures[4]!.shape).toBe(false);
         expect(captures[4]!.prompt).not.toContain('Codex structured output envelope:');

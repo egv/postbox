@@ -2,9 +2,11 @@ import { createPublicKey } from 'node:crypto';
 import { FormatRegistry, Type, type TSchema } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
 import catalog from '../../specs/026-github-crosshost-crews/contracts/mcp.schema.json';
+import type { CrossCrewDeclarations } from '../domain/cross-crew';
 import { PostboxError } from '../domain/errors';
 import { isValidCheckId } from '../domain/placement-rules';
 import type { SharedInputs, SharedOperation, SharedTacticalDecisionInput } from '../domain/shared';
+import { normalizeTerritory } from '../domain/territory';
 import {
   sharedCatalog,
   sharedOperationDefinitions,
@@ -155,6 +157,23 @@ const schemas = Object.fromEntries(
 export function sharedSchema(operation: SharedOperation): TSchema {
   return schemas[operation];
 }
+
+function normalizedTerritory<T extends { territory?: string[] }>(input: T): T {
+  if (input.territory === undefined) return input;
+  try {
+    return { ...input, territory: normalizeTerritory(input.territory) };
+  } catch {
+    throw new PostboxError('BAD_REQUEST', 'invalid territory prefix');
+  }
+}
+
+function normalizedDeclarations<T extends CrossCrewDeclarations>(input: T): T {
+  const normalized = normalizedTerritory(input);
+  return input.peerRelations === undefined
+    ? normalized
+    : { ...normalized, peerRelations: input.peerRelations.map(normalizedTerritory) };
+}
+
 const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function hasValidVerificationPolicyKeys(input: unknown): boolean {
@@ -196,15 +215,28 @@ export function parseSharedInput<K extends SharedOperation>(
       })),
     } as SharedInputs[K];
   }
-  if (
-    !Value.Check(sharedSchema(operation), input) ||
-    (operation === 'scope_put' && !hasValidVerificationPolicyKeys(input))
-  ) {
+  // JSON Schema counts characters as Unicode code points, including contract names.
+  const valid =
+    operation === 'plan' || operation === 'change_amend'
+      ? conforms(sharedSchema(operation), input)
+      : Value.Check(sharedSchema(operation), input);
+  if (!valid || (operation === 'scope_put' && !hasValidVerificationPolicyKeys(input))) {
     const message =
       operation === 'question_ask'
         ? 'Invalid GitHub question. Provide a Class C reason and impacted boundary. Record tactical choices as Class B decisions.'
         : 'invalid shared request';
     throw new PostboxError('BAD_REQUEST', message);
+  }
+  if (operation === 'plan') {
+    const plan = normalizedDeclarations(input as SharedInputs['plan']);
+    return { ...plan, tasks: plan.tasks.map(normalizedDeclarations) } as SharedInputs[K];
+  }
+  if (operation === 'change_amend') {
+    const amendment = normalizedDeclarations(input as SharedInputs['change_amend']);
+    return {
+      ...amendment,
+      newTasks: amendment.newTasks.map(normalizedDeclarations),
+    } as SharedInputs[K];
   }
   return input as SharedInputs[K];
 }

@@ -279,6 +279,8 @@ const waitLabels: Record<WaitDiagnostic['code'], string> = {
   input_overdue: 'Reminder attempts exhausted',
   waiting_on_operator_triage: 'Waiting for triage',
   waiting_on_dependencies: 'Waiting for prerequisites',
+  waiting_on_peer_pact: 'Waiting for a peer pact',
+  waiting_on_peer_run: 'Waiting for a peer run',
   waiting_on_worker_slot: 'Waiting for a worker',
   waiting_on_reviewer_slot: 'Waiting for a reviewer',
   waiting_on_qa_slot: 'Waiting for checks',

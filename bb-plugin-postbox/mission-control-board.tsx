@@ -39,6 +39,8 @@ const waitLabels: Record<BoardWaitReason, string> = {
   waiting_on_github_author: 'Needs Author',
   waiting_on_operator_triage: 'Needs Triage',
   waiting_on_dependencies: 'Waiting on dependencies',
+  waiting_on_peer_pact: 'Waiting for a peer pact',
+  waiting_on_peer_run: 'Waiting for a peer run',
   waiting_on_worker_slot: 'Waiting for worker capacity',
   waiting_on_reviewer_slot: 'Waiting for reviewer capacity',
   waiting_on_qa_slot: 'Waiting for QA capacity',

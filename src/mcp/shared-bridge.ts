@@ -1,6 +1,5 @@
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { Value } from '@sinclair/typebox/value';
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -15,6 +14,7 @@ import {
   sharedSchema,
   sharedDefinition,
 } from '../contracts/shared';
+import { conforms } from '../contracts/validation';
 import type { SharedOperation } from '../domain/shared';
 import { newCorrelationId } from '../domain/ids';
 
@@ -66,7 +66,7 @@ export function createSharedBridge(config: RunnerConfiguration): Server {
     description: string;
     path: string;
     inputSchema: unknown;
-    outputSchema: Parameters<typeof Value.Check>[0];
+    outputSchema: Parameters<typeof conforms>[0];
     maxRequestBytes: number;
     maxResponseBytes: number;
     timeoutMs: number;
@@ -161,7 +161,8 @@ export function createSharedBridge(config: RunnerConfiguration): Server {
       const value: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       if (!value || typeof value !== 'object' || Array.isArray(value))
         throw new Error('invalid coordinator response');
-      if (!Value.Check(response.ok ? tool.outputSchema : errorSchema, value))
+      // Match public JSON Schema code-point bounds while retaining URI/time formats.
+      if (!conforms(response.ok ? tool.outputSchema : errorSchema, value, true))
         throw new Error('invalid coordinator response');
       const mcpResult = {
         content: [{ type: 'text' as const, text: JSON.stringify(value) }],
