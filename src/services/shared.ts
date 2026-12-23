@@ -112,6 +112,21 @@ const assignmentRoles = {
 } as const;
 const gitSha = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
 const waitingOnAuthor = 'waiting_on_github_author';
+const isCrossCrewDecision = (decision: TaskDecisionRecord) =>
+  decision.decisionClass === 'B' &&
+  (decision.decidedBy === 'cross-crew:hybrid' || decision.decidedBy === 'cross-crew:team_lead');
+
+/** Preserve omitted declarations in legacy records without exposing internal metadata. */
+function declarationView(declarations: CrossCrewDeclarations) {
+  return {
+    ...(declarations.territory !== undefined ? { territory: declarations.territory } : {}),
+    ...(declarations.contracts !== undefined ? { contracts: declarations.contracts } : {}),
+    ...(declarations.peerRelations !== undefined
+      ? { peerRelations: declarations.peerRelations }
+      : {}),
+  };
+}
+
 type SharedIssueGate = { strictIssueSections?: boolean };
 /** Run placement metadata (056 FR-003) rides on the shared record next to `taskLabels`. */
 type SharedRunWithPlacement = Coordination.SharedRunRecord & PlacementRunMetadata;
@@ -2861,10 +2876,21 @@ export class SharedService {
       ];
     });
     const tasks = this.store.listTasks(run.id).map((task) => this.taskView(metadata, scope, task));
-    const decisionsDigest = this.decisionsDigest(metadata);
+    const decisionsDigest = this.decisionsDigest(metadata, { includeCoordination: true });
+    const pacts = this.store.listCrossCrewPacts(this.tenantId, scope.scopeId, { runId: run.id });
+    const dependencies = this.store
+      .listCrossCrewDependencies(this.tenantId, scope.scopeId)
+      .filter(
+        (dependency) => dependency.dependentRunId === run.id || dependency.upstreamRunId === run.id,
+      );
     return {
       runId: run.id,
       scopeId: scope.scopeId,
+      coordinationMode: scope.coordinationMode,
+      pactTimeoutSeconds: scope.pactTimeoutSeconds,
+      ...declarationView(metadata as Coordination.SharedRunRecord & CrossCrewDeclarations),
+      ...(pacts.length ? { pacts } : {}),
+      ...(dependencies.length ? { dependencies } : {}),
       revision: this.store.getCrewRevision(this.tenantId, run.id),
       state: run.state,
       parentIssueId: metadata.parentIssueId,
@@ -3186,11 +3212,22 @@ export class SharedService {
       return dependency !== undefined && this.accepted(metadata, scope, dependency);
     });
   }
-  private decisionsDigest(metadata: Coordination.SharedRunRecord): TaskDecisionRecord[] {
-    return buildSharedDecisionsDigest(
-      this.store.listTaskDecisions(this.tenantId, metadata.runId),
-      metadata.coordination?.outcomes ?? [],
+  private decisionsDigest(
+    metadata: Coordination.SharedRunRecord,
+    { includeCoordination = false } = {},
+  ): TaskDecisionRecord[] {
+    const records = this.store.listTaskDecisions(this.tenantId, metadata.runId);
+    // Coordination is independent of worker attempts. Keep it out of worker winner
+    // selection, including when a worker recorded the same choice. Delivery retains
+    // its existing digest until its separate projection is extended.
+    const coordination = new Set(includeCoordination ? records.filter(isCrossCrewDecision) : []);
+    const digest = new Set(
+      buildSharedDecisionsDigest(
+        records.filter((decision) => !coordination.has(decision)),
+        metadata.coordination?.outcomes ?? [],
+      ),
     );
+    return records.filter((decision) => coordination.has(decision) || digest.has(decision));
   }
 
   private taskDecisions(metadata: Coordination.SharedRunRecord, taskId?: string) {
@@ -3199,7 +3236,8 @@ export class SharedService {
       .filter(
         (decision) =>
           decision.taskId === taskId ||
-          (decision.decisionClass === 'C' && decision.taskId === null),
+          (decision.taskId === null &&
+            (decision.decisionClass === 'C' || isCrossCrewDecision(decision))),
       );
   }
 
@@ -3247,6 +3285,7 @@ export class SharedService {
       state,
       attempt: task.attempt,
       dependsOn: task.dependsOn,
+      ...declarationView(label as Coordination.SharedTaskDefinition & CrossCrewDeclarations),
       ...(decisions.length ? { decisions } : {}),
       ...(blocker ? { blocker } : {}),
       ...(outcome

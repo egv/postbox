@@ -154,6 +154,63 @@ const taskDecisions = {
     Object.keys(decisionProperties).filter((key) => key !== 'attempt'),
   ),
 };
+const crossCrewDependencyTerms = {
+  dependentRunId: ref('Id'),
+  dependentTaskId: ref('Id'),
+  upstreamRunId: ref('Id'),
+  upstreamTaskId: ref('Id'),
+  gitMode: values('wait_only', 'rebase_onto_peer'),
+};
+const crossCrewDependencyRequired = ['dependentRunId', 'upstreamRunId', 'gitMode'];
+const crossCrewPactProperties = {
+  pactId: ref('Id'),
+  tenantId: ref('Id'),
+  scopeId: ref('Id'),
+  proposerRunId: ref('Id'),
+  targetRunId: ref('Id'),
+  arbiterMode: values('hybrid', 'team_lead'),
+  state: values('proposed', 'countered', 'accepted', 'rejected', 'escalated', 'superseded'),
+  round: { type: 'integer', minimum: 1, maximum: 2 },
+  expiresAt: ref('Time'),
+  decidedBy: ref('Id'),
+  createdAt: ref('Time'),
+  updatedAt: ref('Time'),
+};
+const crossCrewPactRequired = Object.keys(crossCrewPactProperties).filter(
+  (key) => key !== 'decidedBy',
+);
+const pactDependencies = { type: 'array', items: ref('CrossCrewDependencyTerms') };
+const crossCrewPactTerms = {
+  sequence: object({ reason: { type: 'string' }, dependencies: pactDependencies }),
+  deduplicate: object(
+    {
+      reason: { type: 'string' },
+      taskIds: { type: 'array', items: ref('Id') },
+      dependencies: pactDependencies,
+    },
+    ['reason', 'taskIds'],
+  ),
+  partition: object({
+    reason: { type: 'string' },
+    partitions: {
+      type: 'array',
+      items: object({ runId: ref('Id'), taskIds: { type: 'array', items: ref('Id') }, territory }, [
+        'runId',
+        'territory',
+      ]),
+    },
+  }),
+  shared_contract: object({
+    reason: { type: 'string' },
+    contracts: { type: 'array', items: { type: 'string' } },
+  }),
+  escalate: object({
+    reason: { type: 'string' },
+    reasonCategory,
+    question: { type: 'string' },
+    impactedBoundary: { type: 'string' },
+  }),
+};
 function forbid(...fields: string[]) {
   return { not: { anyOf: fields.map((field) => ({ required: [field] })) } };
 }
@@ -198,6 +255,11 @@ const statusView = {
     deliveryPr: ref('DeliveryPullRequest'),
     followUpIssues: { type: 'array', items: ref('FollowUpIssueRecord') },
     decisionsDigest: taskDecisions,
+    ...crossCrewDeclarations,
+    coordinationMode: scopeOptions.coordinationMode,
+    pactTimeoutSeconds: scopeOptions.pactTimeoutSeconds,
+    pacts: { type: 'array', items: ref('CrossCrewPact') },
+    dependencies: { type: 'array', items: ref('CrossCrewDependency') },
   },
 };
 const qaBusProperties = {
@@ -212,6 +274,38 @@ const qaBusProperties = {
 };
 const extendedDefinitions: Record<string, unknown> = {
   Role: values(...SHARED_ROLES),
+  CrossCrewDependencyTerms: object(crossCrewDependencyTerms, crossCrewDependencyRequired),
+  CrossCrewDependency: object(
+    {
+      ...crossCrewDependencyTerms,
+      depId: ref('Id'),
+      tenantId: ref('Id'),
+      scopeId: ref('Id'),
+      state: values('waiting', 'satisfied', 'upstream_failed', 'cancelled'),
+      satisfiedBranch: { type: 'string' },
+      satisfiedSha: gitSha,
+      createdAt: ref('Time'),
+      updatedAt: ref('Time'),
+    },
+    [
+      ...crossCrewDependencyRequired,
+      'depId',
+      'tenantId',
+      'scopeId',
+      'state',
+      'createdAt',
+      'updatedAt',
+    ],
+  ),
+  CrossCrewPact: {
+    oneOf: Object.entries(crossCrewPactTerms).map(([kind, terms]) =>
+      object({ ...crossCrewPactProperties, kind: { type: 'string', const: kind }, terms }, [
+        ...crossCrewPactRequired,
+        'kind',
+        'terms',
+      ]),
+    ),
+  },
   BlackboardInput: {
     ...object(
       {
@@ -399,7 +493,11 @@ const extendedDefinitions: Record<string, unknown> = {
   },
   TaskView: {
     ...legacy.TaskView,
-    properties: { ...legacy.TaskView.properties, decisions: taskDecisions },
+    properties: {
+      ...legacy.TaskView.properties,
+      ...crossCrewDeclarations,
+      decisions: taskDecisions,
+    },
   },
   ExecutionAssignment: {
     ...legacy.ExecutionAssignment,
