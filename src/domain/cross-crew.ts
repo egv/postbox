@@ -243,6 +243,8 @@ export interface CrossCrewContext {
 export type CrossCrewPlanProposal = SharedPlannerProposal;
 export interface CrossCrewPlanContext extends CrossCrewContext {
   plan: CrossCrewPlanProposal;
+  /** Coordinator-owned effective local declarations before an additive amendment. */
+  previousTasks?: readonly BlackboardTaskEntry[];
 }
 export type CrossCrewEvent =
   | CrossCrewBulletin

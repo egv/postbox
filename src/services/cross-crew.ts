@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type {
   ArbiterDirective,
   BlackboardRunEntry,
@@ -275,20 +276,96 @@ function taskIds(context: CrossCrewPlanContext, keys: readonly string[]): string
     .sort(compareText);
 }
 
+type PlanPact = Extract<CrossCrewPact, { kind: 'sequence' | 'deduplicate' }>;
+
+const dependencyTermsKey = (terms: CrossCrewDependencyTerms) =>
+  JSON.stringify([
+    terms.dependentRunId,
+    terms.dependentTaskId,
+    terms.upstreamRunId,
+    terms.upstreamTaskId,
+    terms.gitMode,
+  ]);
+
+function existingDependencyTerms(context: CrossCrewPlanContext): Set<string> {
+  return new Set(
+    context.dependencies
+      .filter(
+        (dependency) =>
+          dependency.tenantId === context.tenantId &&
+          dependency.scopeId === context.scopeId &&
+          dependency.state !== 'cancelled',
+      )
+      .map(dependencyTermsKey),
+  );
+}
+
+/** Accepted terms remain binding after negotiation expiry, backed by the scoped ledger. */
+function acceptedPlanPacts(
+  context: CrossCrewPlanContext,
+  dependencies: ReadonlySet<string>,
+): PlanPact[] {
+  return context.pacts.filter(
+    (pact): pact is PlanPact =>
+      pact.tenantId === context.tenantId &&
+      pact.scopeId === context.scopeId &&
+      (pact.proposerRunId === context.runId || pact.targetRunId === context.runId) &&
+      pact.state === 'accepted' &&
+      (pact.kind === 'sequence' || pact.kind === 'deduplicate') &&
+      !!pact.terms.dependencies?.length &&
+      pact.terms.dependencies.every(
+        (terms) =>
+          terms.dependentRunId === pact.proposerRunId &&
+          terms.upstreamRunId === pact.targetRunId &&
+          dependencies.has(dependencyTermsKey(terms)),
+      ),
+  );
+}
+
+/** Compare the actual intersection, so disjoint additions and narrower scope stay harmless. */
+function preservesOverlap(
+  previous: BlackboardTaskEntry,
+  territory: readonly string[],
+  contracts: readonly string[],
+  peer: Pick<BlackboardTaskEntry, 'territory' | 'contracts'>,
+): boolean {
+  const intersections = (paths: readonly string[]) =>
+    territoryOverlap(paths, peer.territory).map(({ left, right }) =>
+      left.length >= right.length ? left : right,
+    );
+  const previousPaths = intersections(previous.territory);
+  return (
+    intersections(territory).every((path) =>
+      previousPaths.some((prefix) => path === prefix || path.startsWith(`${prefix}/`)),
+    ) &&
+    contracts.every(
+      (contract) => !peer.contracts.includes(contract) || previous.contracts.includes(contract),
+    )
+  );
+}
+
 /** Unresolved active overlap belongs to the later negotiation policy. */
 function requireResolvedOverlap(
   context: CrossCrewPlanContext,
   relations: readonly PeerRelationDeclaration[],
+  acceptedPacts: readonly PlanPact[],
 ): void {
   const { plan } = context;
+  const localIds = new Map(
+    context.blackboard.entries
+      .find((entry) => entry.runId === context.runId)
+      ?.tasks.map((task) => [task.key, task.taskId]),
+  );
+  const localTaskIds = new Set(localIds.values());
+  const previousTasks = new Map(context.previousTasks?.map((task) => [task.taskId, task]));
   for (const peer of context.blackboard.entries) {
     if (peer.runId === context.runId || ['done', 'stopped', 'failed'].includes(peer.state))
       continue;
-    const peerTerritory = [...peer.territory, ...peer.tasks.flatMap((task) => task.territory)];
-    const peerContracts = new Set([
-      ...peer.contracts,
-      ...peer.tasks.flatMap((task) => task.contracts),
-    ]);
+    // The coordination consumer resolves omitted peer task declarations through the run.
+    // A summary is only a separate subject until there are tasks to define its scope.
+    const peerSubjects = peer.tasks.length
+      ? peer.tasks
+      : [{ taskId: undefined, territory: peer.territory, contracts: peer.contracts }];
     const subjects = plan.tasks.length
       ? plan.tasks
       : [{ key: undefined, territory: plan.territory, contracts: plan.contracts }];
@@ -296,16 +373,55 @@ function requireResolvedOverlap(
       // Task declarations refine the run summary; omitted fields inherit its scope.
       const territory = task.territory ?? plan.territory ?? [];
       const contracts = task.contracts ?? plan.contracts ?? [];
-      const overlaps =
-        territoryOverlap(territory, peerTerritory).length > 0 ||
-        contracts.some((contract) => peerContracts.has(contract));
-      const resolved = relations.some(
-        (relation) =>
-          relation.targetRunId === peer.runId &&
-          (relation.taskKeys === undefined ||
-            (task.key !== undefined && relation.taskKeys.includes(task.key))),
+      const overlappingPeerSubjects = peerSubjects.filter(
+        (subject) =>
+          territoryOverlap(territory, subject.territory).length > 0 ||
+          contracts.some((contract) => subject.contracts.includes(contract)),
       );
-      if (overlaps && !resolved) unsupported(`unresolved overlap with ${peer.runId}`);
+      const taskId = task.key === undefined ? undefined : localIds.get(task.key);
+      const previous = taskId === undefined ? undefined : previousTasks.get(taskId);
+      const resolved =
+        relations.some(
+          (relation) =>
+            relation.targetRunId === peer.runId &&
+            (relation.taskKeys === undefined ||
+              (task.key !== undefined && relation.taskKeys.includes(task.key))),
+        ) ||
+        acceptedPacts.some(
+          (pact) =>
+            pact.proposerRunId === context.runId &&
+            pact.targetRunId === peer.runId &&
+            // Whole-run deduplication still only replaces the tasks accepted in its terms.
+            (pact.kind !== 'deduplicate' ||
+              (taskId !== undefined && pact.terms.taskIds.includes(taskId))) &&
+            pact.terms.dependencies!.some(
+              (terms) => terms.dependentTaskId === undefined || terms.dependentTaskId === taskId,
+            ),
+        ) ||
+        // Initial relations resolve the selected peer work against the whole upstream run,
+        // even with a specific upstream wait. Preserve that existing overlap on amendments;
+        // only the explicit upstream selection can cover new or expanded overlap.
+        overlappingPeerSubjects.every((subject) =>
+          acceptedPacts.some(
+            (pact) =>
+              pact.proposerRunId === peer.runId &&
+              pact.targetRunId === context.runId &&
+              (pact.kind !== 'deduplicate' ||
+                (subject.taskId !== undefined && pact.terms.taskIds.includes(subject.taskId))) &&
+              pact.terms.dependencies!.some(
+                (terms) =>
+                  (terms.upstreamTaskId === undefined ||
+                    terms.upstreamTaskId === taskId ||
+                    (localTaskIds.has(terms.upstreamTaskId) &&
+                      previous !== undefined &&
+                      previous.key === task.key &&
+                      preservesOverlap(previous, territory, contracts, subject))) &&
+                  (terms.dependentTaskId === undefined || terms.dependentTaskId === subject.taskId),
+              ),
+          ),
+        );
+      if (overlappingPeerSubjects.length && !resolved)
+        unsupported(`unresolved overlap with ${peer.runId}`);
     }
   }
 }
@@ -322,6 +438,8 @@ export class HybridPeerArbiter implements CrossCrewArbiter {
       ...(context.plan.peerRelations ?? []),
       ...context.plan.tasks.flatMap((task) => task.peerRelations ?? []),
     ];
+    const persistedTerms = existingDependencyTerms(context);
+    const existingPacts = acceptedPlanPacts(context, persistedTerms);
     const accepted = relations.map((relation) => {
       if (relation.kind !== 'sequence' && relation.kind !== 'deduplicate') {
         unsupported(relation.kind);
@@ -398,7 +516,7 @@ export class HybridPeerArbiter implements CrossCrewArbiter {
       };
       return { peer, pact, dependencyTerms };
     });
-    requireResolvedOverlap(context, relations);
+    requireResolvedOverlap(context, relations, existingPacts);
     if (!accepted.length) return { kind: 'allow' };
 
     accepted.sort(
@@ -408,8 +526,21 @@ export class HybridPeerArbiter implements CrossCrewArbiter {
     const pacts = new Map<string, CrossCrewPact>();
     const dependencies = new Map<string, CrossCrewDependency>();
     for (const acceptedPact of accepted) {
+      // Repeating an unchanged agreement must not regenerate its records or decisions.
+      if (
+        existingPacts.some(
+          (pact) =>
+            pact.pactId === acceptedPact.pact.pactId &&
+            pact.targetRunId === acceptedPact.pact.targetRunId &&
+            pact.kind === acceptedPact.pact.kind &&
+            isDeepStrictEqual(pact.terms, acceptedPact.pact.terms),
+        )
+      )
+        continue;
       pacts.set(acceptedPact.pact.pactId, acceptedPact.pact);
       for (const terms of acceptedPact.dependencyTerms) {
+        // New pact terms can share an existing obligation without rewriting its state or pins.
+        if (persistedTerms.has(dependencyTermsKey(terms))) continue;
         const depId = recordId('dependency', context, terms);
         dependencies.set(depId, {
           ...terms,
@@ -422,6 +553,7 @@ export class HybridPeerArbiter implements CrossCrewArbiter {
         });
       }
     }
+    if (!pacts.size) return { kind: 'allow' };
     return {
       kind: 'apply_pact',
       pacts: [...pacts.values()],

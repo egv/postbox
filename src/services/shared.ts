@@ -1235,7 +1235,7 @@ export class SharedService {
     if (tasks.some((t) => t.existingIssueId && !t.substantial))
       throw new PostboxError('INVALID_PLAN', 'small tasks remain checklists');
   }
-  /** Called only within the final authorized plan transaction, before its first write. */
+  /** Called only within the final authorized plan/amendment transaction, before its first write. */
   private arbitratePlan(
     context: ReturnType<SharedService['boundRun']>,
     plan: Coordination.SharedPlannerProposal,
@@ -1245,7 +1245,10 @@ export class SharedService {
     const { scope, run } = context;
     const { arbiter, coordinationMode, pactTimeoutSeconds } =
       this.resolveCrossCrewCoordination(scope);
-    const entries: BlackboardRunEntry[] = this.crossCrewRunSources(scope.scopeId)
+    const sources = this.crossCrewRunSources(scope.scopeId, true);
+    const local = sources.find((source) => source.runId === run.id);
+    const localTasks = new Map(local?.tasks?.map((task) => [task.taskId, task]));
+    const entries: BlackboardRunEntry[] = sources
       .filter((source) => source.runId !== run.id)
       .map((source) => ({
         ...source,
@@ -1290,12 +1293,12 @@ export class SharedService {
         key: task.key,
         title: task.title,
         description: task.description,
-        state: 'blocked',
+        state: localTasks.get(ids.get(task.key)!)?.state ?? 'blocked',
         territory: task.territory ?? [],
         contracts: task.contracts ?? [],
         dependsOn: task.dependsOn.map((key) => ids.get(key)!),
       })),
-      decisions: [],
+      decisions: [...(local?.decisions ?? [])],
       createdAt: run.createdAt,
       updatedAt: now,
     });
@@ -1314,6 +1317,7 @@ export class SharedService {
         pacts: existingPacts,
         dependencies: existingDependencies,
         plan,
+        previousTasks: local?.tasks,
       }),
     );
     if (!directive) throw new PostboxError('BAD_REQUEST', 'Invalid cross-crew plan directive');
@@ -1347,6 +1351,41 @@ export class SharedService {
         terms.upstreamTaskId,
         terms.gitMode,
       ]);
+    const persistedTerms = new Set(
+      existingDependencies
+        .filter(
+          (dependency) =>
+            dependency.tenantId === this.tenantId &&
+            dependency.scopeId === scope.scopeId &&
+            dependency.state !== 'cancelled',
+        )
+        .map(termsKey),
+    );
+    const deduplicationKey = (taskId: string, terms: CrossCrewDependencyTerms) =>
+      canonicalCrewPayload([taskId, termsKey(terms)]);
+    const existingDeduplications = new Set<string>();
+    for (const pact of existingPacts) {
+      if (
+        pact.tenantId !== this.tenantId ||
+        pact.scopeId !== scope.scopeId ||
+        pact.proposerRunId !== run.id ||
+        pact.state !== 'accepted' ||
+        pact.kind !== 'deduplicate' ||
+        !pact.terms.dependencies?.length ||
+        !pact.terms.dependencies.every(
+          (terms) =>
+            terms.dependentRunId === run.id &&
+            terms.upstreamRunId === pact.targetRunId &&
+            persistedTerms.has(termsKey(terms)),
+        )
+      )
+        continue;
+      for (const id of pact.terms.taskIds)
+        for (const terms of pact.terms.dependencies)
+          if (terms.dependentTaskId === undefined || terms.dependentTaskId === id)
+            existingDeduplications.add(deduplicationKey(id, terms));
+    }
+    const coordinationTargets = new Set<string>();
     const pactIds = new Set<string>();
     const acceptedTerms = new Set<string>();
     for (const pact of pacts) {
@@ -1397,6 +1436,16 @@ export class SharedService {
         )
       )
         throw new PostboxError('BAD_REQUEST', 'Deduplicated tasks require peer dependencies');
+      if (pact.kind === 'deduplicate')
+        for (const id of pact.terms.taskIds)
+          if (
+            pact.terms.dependencies.some(
+              (terms) =>
+                (terms.dependentTaskId === undefined || terms.dependentTaskId === id) &&
+                !existingDeduplications.has(deduplicationKey(id, terms)),
+            )
+          )
+            coordinationTargets.add(id);
     }
     const depIds = new Set<string>();
     const returnedTerms = new Set<string>();
@@ -1420,17 +1469,36 @@ export class SharedService {
         existingDependencies.some((row) => row.depId === dependency.depId)
       )
         throw new PostboxError('CONFLICT', 'Cross-crew dependency ID already exists');
+      const key = termsKey(dependency);
+      if (persistedTerms.has(key) || returnedTerms.has(key))
+        throw new PostboxError('CONFLICT', 'Cross-crew dependency terms already exist');
       depIds.add(dependency.depId);
-      returnedTerms.add(termsKey(dependency));
+      returnedTerms.add(key);
+      // A new whole-run obligation also targets existing tasks outside the affected graph.
+      if (dependency.dependentTaskId === undefined)
+        for (const id of localTasks.keys()) coordinationTargets.add(id);
+      else coordinationTargets.add(dependency.dependentTaskId);
     }
     if (
-      acceptedTerms.size !== returnedTerms.size ||
-      [...acceptedTerms].some((terms) => !returnedTerms.has(terms))
+      [...returnedTerms].some((terms) => !acceptedTerms.has(terms)) ||
+      [...acceptedTerms].some((terms) => !returnedTerms.has(terms) && !persistedTerms.has(terms))
     )
       throw new PostboxError(
         'BAD_REQUEST',
         'Cross-crew dependencies must match accepted pact terms',
       );
+    // Reused obligations leave work unchanged; newly coordinated existing work must be mutable.
+    for (const id of coordinationTargets) {
+      const task = localTasks.get(id);
+      if (
+        task &&
+        (['claimed', 'in_progress', 'completed'].includes(task.state) ||
+          context.coordination.assignments.some(
+            (assignment) => assignment.taskId === id && this.held(assignment),
+          ))
+      )
+        throw new PostboxError('CONFLICT', 'claimed or accepted work is immutable');
+    }
     // Check all scope edges, including disconnected/pre-existing cycles and terminal peers.
     if (
       wouldCreateCrossCrewCycle({
@@ -1442,6 +1510,38 @@ export class SharedService {
     )
       throw new PostboxError('CONFLICT', 'Cross-crew dependency cycle');
     return { pacts, dependencies, coordinationMode };
+  }
+  private persistPlanCoordination(
+    runId: string,
+    arbitration: ReturnType<SharedService['arbitratePlan']>,
+    now: string,
+  ) {
+    const decidedBy = `cross-crew:${arbitration.coordinationMode}`;
+    for (const pact of arbitration.pacts) {
+      this.store.putCrossCrewPact({ ...pact, decidedBy });
+      const taskIds =
+        pact.kind === 'deduplicate'
+          ? pact.terms.taskIds
+          : pact.kind === 'sequence'
+            ? pact.terms.dependencies.map((dependency) => dependency.dependentTaskId ?? null)
+            : [];
+      for (const taskId of new Set(taskIds))
+        this.store.insertTaskDecision({
+          id: newId(),
+          tenantId: this.tenantId,
+          crewRunId: runId,
+          taskId,
+          decisionClass: 'B',
+          question: `How should this plan coordinate with peer ${pact.targetRunId}?`,
+          choice: `${pact.kind}: ${pact.targetRunId}`,
+          rationale: pact.terms.reason,
+          alternativesRejected: ['Execute the work independently of the peer'],
+          decidedBy,
+          createdAt: now,
+        });
+    }
+    for (const dependency of arbitration.dependencies)
+      this.store.putCrossCrewDependency(dependency);
   }
   private async plan(
     bearer: string | undefined,
@@ -1666,32 +1766,7 @@ export class SharedService {
             state: 'executing',
             updatedAt: now,
           });
-          const decidedBy = `cross-crew:${arbitration.coordinationMode}`;
-          for (const pact of arbitration.pacts) {
-            this.store.putCrossCrewPact({ ...pact, decidedBy });
-            const taskIds =
-              pact.kind === 'deduplicate'
-                ? pact.terms.taskIds
-                : pact.kind === 'sequence'
-                  ? pact.terms.dependencies.map((dependency) => dependency.dependentTaskId ?? null)
-                  : [];
-            for (const taskId of new Set(taskIds))
-              this.store.insertTaskDecision({
-                id: newId(),
-                tenantId: this.tenantId,
-                crewRunId: input.runId,
-                taskId,
-                decisionClass: 'B',
-                question: `How should this plan coordinate with peer ${pact.targetRunId}?`,
-                choice: `${pact.kind}: ${pact.targetRunId}`,
-                rationale: pact.terms.reason,
-                alternativesRejected: ['Execute the work independently of the peer'],
-                decidedBy,
-                createdAt: now,
-              });
-          }
-          for (const dependency of arbitration.dependencies)
-            this.store.putCrossCrewDependency(dependency);
+          this.persistPlanCoordination(input.runId, arbitration, now);
           this.refreshReady(context.credential, context, input.correlationId, 'plan');
           const revision = this.store.getCrewRevision(this.tenantId, input.runId);
           for (const intent of intents) intent.desiredRevision = revision;
@@ -2648,7 +2723,10 @@ export class SharedService {
     });
   }
   /** Complete scoped store state; presentation limits belong only to the blackboard API. */
-  private crossCrewRunSources(scopeId: string): BlackboardRunSource[] {
+  private crossCrewRunSources(
+    scopeId: string,
+    inheritTaskDeclarations = false,
+  ): BlackboardRunSource[] {
     return this.store.listSharedRuns(this.tenantId).flatMap((metadata): BlackboardRunSource[] => {
       if (metadata.tenantId !== this.tenantId || metadata.scopeId !== scopeId) return [];
       const run = this.store.getCrewRun(this.tenantId, metadata.runId);
@@ -2677,8 +2755,13 @@ export class SharedService {
                 title: label?.title ?? task.description,
                 description: task.description,
                 state: task.state,
-                territory: label?.territory ?? [],
-                contracts: label?.contracts ?? [],
+                // Arbitration needs effective task scope; the awareness view retains declarations.
+                territory:
+                  label?.territory ??
+                  (inheritTaskDeclarations ? (declarations.territory ?? run.territory ?? []) : []),
+                contracts:
+                  label?.contracts ??
+                  (inheritTaskDeclarations ? (declarations.contracts ?? []) : []),
                 dependsOn: task.dependsOn,
               };
             }),
@@ -5492,6 +5575,44 @@ export class SharedService {
             throw new PostboxError('CONFLICT', 'issue already mapped');
           const now = this.clock.now().toISOString(),
             projection = context.metadata.projection!;
+          const declarations = context.metadata as Coordination.SharedRunRecord &
+            CrossCrewDeclarations;
+          // Arbitrate the complete amended graph. Existing task keys keep their native IDs;
+          // graph edges use IDs, while the planning consumer expects proposal-local keys.
+          const definitions = new Map<string, Coordination.SharedPlanTask>([
+            ...tasks.map((task): [string, Coordination.SharedPlanTask] => [
+              task.id,
+              {
+                ...context.metadata.taskLabels[task.id]!,
+                description: task.description,
+                dependsOn: task.dependsOn,
+                role: 'worker',
+                substantial: projection.tasks[task.id]?.substantial ?? false,
+                // Accepted relations already live in the ledger; only arbitrate new declarations.
+                peerRelations: undefined,
+              },
+            ]),
+            ...input.newTasks.map((task): [string, Coordination.SharedPlanTask] => [
+              ids.get(task.key)!,
+              task,
+            ]),
+          ]);
+          const arbitration = this.arbitratePlan(
+            context,
+            {
+              tasks: graph.map((task) => ({
+                ...definitions.get(task.id)!,
+                dependsOn: task.dependsOn.map((id) => definitions.get(id)!.key),
+              })),
+              territory: input.territory ?? declarations.territory ?? context.run.territory,
+              contracts: input.contracts ?? declarations.contracts,
+              peerRelations: input.peerRelations,
+            },
+            new Map([...definitions].map(([id, task]) => [task.key, id])),
+            now,
+          );
+          if (input.territory !== undefined) declarations.territory = input.territory;
+          if (input.contracts !== undefined) declarations.contracts = input.contracts;
           const intents: Coordination.SharedProjectionIntent[] = [];
           for (const definition of input.newTasks) {
             const id = ids.get(definition.key)!,
@@ -5519,6 +5640,8 @@ export class SharedService {
               ...(definition.selectedMemberId
                 ? { selectedMemberId: definition.selectedMemberId }
                 : {}),
+              ...(definition.territory !== undefined ? { territory: definition.territory } : {}),
+              ...(definition.contracts !== undefined ? { contracts: definition.contracts } : {}),
             };
             projection.tasks[id] = {
               substantial: definition.substantial,
@@ -5600,6 +5723,34 @@ export class SharedService {
             0,
             ...intents,
           );
+          if (input.territory !== undefined)
+            this.store.updateCrewRun({
+              ...context.run,
+              territory: input.territory,
+              updatedAt: now,
+            });
+          this.persistPlanCoordination(input.runId, arbitration, now);
+          // New peer waits can target ready work outside the bounded graph amendment.
+          // Withdraw it here even when refreshReady skips a paused or blocked run.
+          for (const task of this.store.listTasks(input.runId)) {
+            if (
+              !arbitration.dependencies.some(
+                (dependency) =>
+                  dependency.dependentTaskId === undefined ||
+                  dependency.dependentTaskId === task.id,
+              )
+            )
+              continue;
+            if (task.state === 'ready')
+              this.store.updateTask({ ...task, state: 'blocked', updatedAt: now });
+            for (const invitation of context.coordination.invitations.filter(
+              (invitation) =>
+                invitation.kind === 'work' &&
+                invitation.taskId === task.id &&
+                invitation.state !== 'retired',
+            ))
+              this.retireInvitation(invitation, 'cross-crew dependency added');
+          }
           this.store.putCrewRecord({
             tenantId: this.tenantId,
             crewRunId: input.runId,
