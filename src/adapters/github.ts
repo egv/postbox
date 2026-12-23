@@ -52,6 +52,11 @@ interface CachedEligibleIssuePage {
   readonly issues: readonly GitHubIssue[];
   readonly next: boolean;
 }
+interface CachedIssue {
+  readonly etag: string;
+  readonly path: string;
+  readonly issue: GitHubIssue;
+}
 type TokenProfile = 'issues' | 'pipeline';
 
 const DEFAULT_TOKEN_CACHE_TTL_MS = 55 * 60_000;
@@ -68,7 +73,7 @@ export class GitHubFailure extends PostboxError {
     super(code, 'GitHub operation unavailable or not authorized');
   }
 }
-/** Only a direct issue-resource 404, after installation authentication succeeded. */
+/** A missing issue or a pull request, after installation authentication succeeded. */
 export class GitHubIssueUnavailable extends GitHubFailure {
   constructor() {
     super('NOT_FOUND', true);
@@ -100,8 +105,8 @@ const gitObjectSha = (value: unknown): string => {
   if (!isGitObjectSha(sha)) throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
   return sha;
 };
-const cloneIssues = (issues: readonly GitHubIssue[]): GitHubIssue[] =>
-  issues.map((item) => ({ ...item, labels: [...item.labels] }));
+const cloneIssue = (issue: GitHubIssue): GitHubIssue => ({ ...issue, labels: [...issue.labels] });
+const cloneIssues = (issues: readonly GitHubIssue[]): GitHubIssue[] => issues.map(cloneIssue);
 
 /** App credentials stay inside the coordinator. No redirect can forward them. */
 export class GitHubClient {
@@ -115,6 +120,8 @@ export class GitHubClient {
   private readonly tokenCache = new Map<string, CachedInstallationToken>();
   private readonly tokenInFlight = new Map<string, Promise<string>>();
   private readonly eligibleScanEtagCache = new Map<string, CachedEligibleIssuePage>();
+  private readonly issueEtagCache = new Map<string, CachedIssue>();
+  private issueMutationVersion = 0;
   constructor(
     protected readonly config: GitHubConfiguration,
     protected readonly clock: Clock = systemClock,
@@ -591,18 +598,107 @@ export class GitHubClient {
       appCreator,
     };
   }
+  private issueEtagKey(scope: SharedRepositoryIdentity, number: number): string {
+    if (!Number.isSafeInteger(number) || number < 1)
+      throw new PostboxError('BAD_REQUEST', 'invalid issue number');
+    return `${remoteId(scope.installationId)}:${remoteId(scope.repositoryId)}:${number}`;
+  }
+  private getIssueEtag(key: string, path: string): CachedIssue | undefined {
+    const entry = this.issueEtagCache.get(key);
+    // Repository IDs can survive a rename; only reuse data validated for this URL.
+    if (!entry || entry.path !== path) return undefined;
+    this.issueEtagCache.delete(key);
+    this.issueEtagCache.set(key, entry);
+    return entry;
+  }
+  private setIssueEtag(key: string, entry: CachedIssue): void {
+    this.issueEtagCache.delete(key);
+    this.issueEtagCache.set(key, entry);
+    while (this.issueEtagCache.size > MAX_ETAG_CACHE_ENTRIES) {
+      const oldest = this.issueEtagCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.issueEtagCache.delete(oldest);
+    }
+  }
   async getIssue(scope: SharedRepositoryIdentity, number: number): Promise<GitHubIssue> {
     const path = this.repo(scope) + '/issues/' + number;
+    const etagKey = this.issueEtagKey(scope, number);
     return this.withIssuesToken(scope, async (token) => {
-      let raw: unknown;
+      const mutationVersion = this.issueMutationVersion;
+      const cached = this.getIssueEtag(etagKey, path);
+      let reply: Awaited<ReturnType<GitHubClient['request']>>;
       try {
-        raw = (await this.request(path, token)).value;
+        reply = await this.request(
+          path,
+          token,
+          'GET',
+          undefined,
+          cached ? { 'if-none-match': cached.etag } : undefined,
+        );
       } catch (error) {
         if (error instanceof GitHubFailure && error.code === 'NOT_FOUND')
           throw new GitHubIssueUnavailable();
         throw error;
       }
-      return this.issue(raw, scope, token);
+      if (reply.notModified && cached) {
+        if (mutationVersion === this.issueMutationVersion)
+          this.setIssueEtag(etagKey, { ...cached, etag: reply.etag ?? cached.etag });
+        return cloneIssue(cached.issue);
+      }
+      const issue = await this.issue(reply.value, scope, token);
+      if (issue.number !== number) throw new GitHubFailure('FORBIDDEN', true);
+      if (issue.pullRequest) throw new GitHubIssueUnavailable();
+      // An overlapping mutation must not have its invalidation undone by an older read.
+      if (mutationVersion === this.issueMutationVersion) {
+        if (reply.etag) {
+          this.setIssueEtag(etagKey, { etag: reply.etag, path, issue: cloneIssue(issue) });
+        } else {
+          this.issueEtagCache.delete(etagKey);
+        }
+      }
+      return issue;
+    });
+  }
+  async updateIssue(
+    scope: SharedRepositoryIdentity,
+    number: number,
+    patch: { title?: string; body?: string; state?: 'open' | 'closed' },
+    authorize: () => void = () => {},
+  ): Promise<GitHubIssue> {
+    const path = this.repo(scope) + '/issues/' + number;
+    const etagKey = this.issueEtagKey(scope, number);
+    return this.withIssuesToken(scope, async (token) => {
+      authorize();
+      let reply: Awaited<ReturnType<GitHubClient['request']>>;
+      try {
+        reply = await this.request(path, token, 'PATCH', JSON.stringify(patch));
+      } finally {
+        // A failed readback can still follow a successful remote mutation.
+        this.issueMutationVersion++;
+        this.issueEtagCache.delete(etagKey);
+      }
+      const issue = await this.issue(reply.value, scope, token);
+      if (issue.number !== number) throw new GitHubFailure('FORBIDDEN', true);
+      if (issue.pullRequest) throw new GitHubIssueUnavailable();
+      return issue;
+    });
+  }
+  async setLabels(
+    scope: SharedRepositoryIdentity,
+    number: number,
+    labels: string[],
+    authorize: () => void = () => {},
+  ): Promise<void> {
+    const path = this.repo(scope) + '/issues/' + number + '/labels';
+    const etagKey = this.issueEtagKey(scope, number);
+    await this.withIssuesToken(scope, async (token) => {
+      authorize();
+      try {
+        await this.request(path, token, 'PUT', JSON.stringify({ labels }));
+      } finally {
+        this.issueMutationVersion++;
+        this.issueEtagCache.delete(etagKey);
+      }
     });
   }
   async listIssues(scope: SharedRepositoryIdentity): Promise<GitHubIssue[]> {
