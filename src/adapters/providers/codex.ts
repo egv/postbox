@@ -1,11 +1,76 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { isReview, readTokenUsage, record, sessionId, StreamingDriver } from './runtime';
+import {
+  InvalidProviderOutcome,
+  isReview,
+  parseOutcomeJson,
+  readTokenUsage,
+  record,
+  sessionId,
+  StreamingDriver,
+  validatedOutcome,
+} from './runtime';
 import type { NativeStepUpdate, StreamEvent } from './runtime';
-import type { ProviderDriverOptions } from './types';
+import type { ProviderDriverOptions, ProviderTurnRequest } from './types';
 
 const endedAgentStates = new Set(['interrupted', 'completed', 'errored', 'shutdown', 'not_found']);
+
+const CODEX_OBSERVATION_ENVELOPE_DIRECTIVE =
+  'Codex structured output envelope: for this child-result observation turn, return ONLY a single JSON object wrapping your decision as {"decision":{"action":"no_action"}} or {"decision":{"action":"request_change","classification":"in_scope_prerequisite","reason":"<concise reason grounded only in bounded facts>"}}. Do not return a flat decision object, do not return a plan, and do not add extra keys outside or inside "decision". Follow the observation decision and evidence rules below:';
+
+function isCodexChildObservation(turn: ProviderTurnRequest): boolean {
+  return turn.role === 'planner' && turn.allowNoAction === true;
+}
+
+function codexObservationPrompt(prompt: string): string {
+  return `${CODEX_OBSERVATION_ENVELOPE_DIRECTIVE}\n\n${prompt}`;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function unwrapCodexObservationOutcome(value: unknown): Record<string, unknown> {
+  const invalid = () =>
+    new InvalidProviderOutcome('codex did not return a structured planner outcome');
+  const parsed = parseOutcomeJson(value);
+  if (!isPlainObject(parsed)) throw invalid();
+  const outerKeys = Object.keys(parsed);
+  if (outerKeys.length !== 1 || outerKeys[0] !== 'decision' || !Object.hasOwn(parsed, 'decision'))
+    throw invalid();
+  const decision = parsed.decision;
+  if (!isPlainObject(decision)) throw invalid();
+  const keys = Object.keys(decision);
+  if (
+    keys.length === 1 &&
+    keys[0] === 'action' &&
+    Object.hasOwn(decision, 'action') &&
+    decision.action === 'no_action'
+  ) {
+    return { action: 'no_action' };
+  }
+  if (
+    keys.length === 3 &&
+    Object.hasOwn(decision, 'action') &&
+    Object.hasOwn(decision, 'classification') &&
+    Object.hasOwn(decision, 'reason') &&
+    decision.action === 'request_change' &&
+    decision.classification === 'in_scope_prerequisite' &&
+    typeof decision.reason === 'string' &&
+    decision.reason.trim().length > 0 &&
+    decision.reason.length <= 2048
+  ) {
+    return {
+      action: 'request_change',
+      classification: 'in_scope_prerequisite',
+      reason: decision.reason,
+    };
+  }
+  throw invalid();
+}
 
 function readCodexTurn() {
   // An item can finish after launching a child that is still running. Correlate
@@ -111,29 +176,34 @@ async function plannerArgs(args: string[], allowNoAction = false) {
     required: ['tasks'],
     properties: { tasks: { type: 'array', items: task, minItems: 1, maxItems: 100 } },
   };
-  const schema = allowNoAction
-    ? {
+  const observationSchema = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['decision'],
+    properties: {
+      decision: {
         anyOf: [
-          planSchema,
           {
             type: 'object',
             additionalProperties: false,
             required: ['action'],
-            properties: { action: { const: 'no_action' } },
+            properties: { action: { type: 'string', enum: ['no_action'] } },
           },
           {
             type: 'object',
             additionalProperties: false,
             required: ['action', 'classification', 'reason'],
             properties: {
-              action: { const: 'request_change' },
-              classification: { const: 'in_scope_prerequisite' },
+              action: { type: 'string', enum: ['request_change'] },
+              classification: { type: 'string', enum: ['in_scope_prerequisite'] },
               reason: text,
             },
           },
         ],
-      }
-    : planSchema;
+      },
+    },
+  };
+  const schema = allowNoAction ? observationSchema : planSchema;
   const dir = await mkdtemp(join(tmpdir(), 'postbox-plan-'));
   const path = join(dir, 'schema.json');
   const cleanup = () => rm(dir, { recursive: true, force: true });
@@ -173,8 +243,16 @@ export class CodexDriver extends StreamingDriver {
             isReview(turn) ? 'read-only' : 'workspace-write',
           ];
           if (turn.role !== 'worker') args.push('--ephemeral');
-          return turn.role === 'planner' ? plannerArgs(args, turn.allowNoAction) : [...args, '-'];
+          return turn.role === 'planner'
+            ? plannerArgs(args, isCodexChildObservation(turn))
+            : [...args, '-'];
         },
+        prompt: (turn) =>
+          isCodexChildObservation(turn) ? codexObservationPrompt(turn.prompt) : turn.prompt,
+        validateOutcome: (turn, value) =>
+          isCodexChildObservation(turn)
+            ? validatedOutcome('codex', 'planner', unwrapCodexObservationOutcome(value), true)
+            : validatedOutcome('codex', turn.role, value, turn.allowNoAction),
         read: readCodexTurn,
       },
       options,
