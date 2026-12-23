@@ -115,8 +115,10 @@ function matches(schemaValue: unknown, value: unknown): boolean {
   }
   if (schema.type === 'string') {
     if (typeof value !== 'string') return false;
-    if (typeof schema.minLength === 'number' && value.length < schema.minLength) return false;
-    if (typeof schema.maxLength === 'number' && value.length > schema.maxLength) return false;
+    // JSON Schema counts Unicode code points, including supplementary characters.
+    const length = [...value].length;
+    if (typeof schema.minLength === 'number' && length < schema.minLength) return false;
+    if (typeof schema.maxLength === 'number' && length > schema.maxLength) return false;
     if (typeof schema.pattern === 'string' && !new RegExp(schema.pattern).test(value)) return false;
     if (schema.format === 'date-time' && !Number.isFinite(Date.parse(value))) return false;
     if (schema.format === 'uri') {
