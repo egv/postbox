@@ -66,6 +66,7 @@ interface ReviewClaim extends AttemptIdentity {
   // A different host may receive the immutable coordinates from the coordinator.
   baseSha?: string;
   reviewedSha?: string;
+  sourceAttempt?: number;
 }
 
 export type WorktreeSlot = Readonly<
@@ -77,8 +78,25 @@ export type WorktreeSlot = Readonly<
     branch: string | null;
     baseSha: string;
     reviewedSha: string | null;
+    sourceAttempt?: number;
   }
 >;
+
+function expectedGitAttempt(input: { attempt: number; sourceAttempt?: number }): number {
+  if (input.sourceAttempt === undefined) return input.attempt;
+  if (
+    !Number.isSafeInteger(input.attempt) ||
+    input.attempt < 1 ||
+    !Number.isSafeInteger(input.sourceAttempt) ||
+    input.sourceAttempt < 0 ||
+    input.sourceAttempt !== input.attempt - 1
+  ) {
+    throw new Error(
+      'Review sourceAttempt must be the immediately preceding non-negative integer attempt',
+    );
+  }
+  return input.sourceAttempt;
+}
 
 export interface WorktreeStateStore {
   getRun(identity: RunIdentity): RunGitState | undefined;
@@ -1047,9 +1065,16 @@ export class WorktreeSlotPool {
 
   claimReview(input: ReviewClaim): Promise<WorktreeSlot> {
     return this.serial(async () => {
-      const branch = taskBranch(input);
+      const gitAttempt = expectedGitAttempt(input);
+      const gitIdentity = {
+        tenantId: input.tenantId,
+        runId: input.runId,
+        taskId: input.taskId,
+        attempt: gitAttempt,
+      };
+      const branch = taskBranch(gitIdentity);
       const { repo } = this.requireRun(input);
-      const existing = this.store.getAttempt(input);
+      const existing = this.store.getAttempt(gitIdentity);
       const baseSha = existing?.baseSha ?? input.baseSha;
       const reviewedSha = existing?.reviewedSha ?? input.reviewedSha;
       if (
@@ -1078,7 +1103,7 @@ export class WorktreeSlotPool {
           crewRunId: input.runId,
           tenantId: input.tenantId,
           taskId: input.taskId,
-          attempt: input.attempt,
+          attempt: gitAttempt,
           baseSha,
           reviewedSha,
           integratedSha: null,
@@ -1087,7 +1112,11 @@ export class WorktreeSlotPool {
         });
       return this.allocate(
         {
-          ...input,
+          tenantId: input.tenantId,
+          runId: input.runId,
+          taskId: input.taskId,
+          attempt: input.attempt,
+          ...(input.sourceAttempt !== undefined ? { sourceAttempt: input.sourceAttempt } : {}),
           branch: null,
           baseSha,
           reviewedSha,
@@ -1345,7 +1374,13 @@ export class WorktreeSlotPool {
     return this.serial(async () => {
       const occupied = await this.held(input, 'reviewer');
       const { slot } = occupied;
-      const existing = this.store.getAttempt(slot);
+      const gitAttempt = expectedGitAttempt(slot);
+      const existing = this.store.getAttempt({
+        tenantId: slot.tenantId,
+        runId: slot.runId,
+        taskId: slot.taskId,
+        attempt: gitAttempt,
+      });
       if (!existing || !slot.reviewedSha || existing.reviewedSha !== slot.reviewedSha)
         throw new Error('Review slot is stale for this attempt');
       try {

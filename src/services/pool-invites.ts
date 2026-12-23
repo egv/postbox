@@ -52,6 +52,11 @@ import {
 import { parseSharedInput, sharedDefinition } from '../contracts/shared';
 import { systemClock, type Clock } from '../domain/clock';
 import { PostboxError } from '../domain/errors';
+import {
+  activeOrClearedRecheckForTask,
+  boundActiveRecheckForCandidate,
+  boundRecheckForTaskReview,
+} from '../domain/factory-legacy-recovery';
 import { newCorrelationId, newId } from '../domain/ids';
 import {
   normalizeSharedRole,
@@ -63,8 +68,10 @@ import {
   type SharedCredential,
   type SharedDesignAuthorization,
   type SharedGrantRecord,
+  type SharedLegacyVerificationRecheckRecord,
   type SharedRepositoryIdentity,
   type SharedRole,
+  type SharedRunRecord,
   type SharedScopeRecord,
   type SharedVerificationBundleRecord,
   type SharedWaitingCandidateRecord,
@@ -438,36 +445,71 @@ function leaseCurrent(assignment: SharedAssignmentRecord, now: number): boolean 
   );
 }
 
-function currentOutcome(coordination: SharedCoordinationState, task: Task) {
+function currentOutcome(
+  coordination: SharedCoordinationState,
+  task: Task,
+  attempt: number = task.attempt,
+) {
   return coordination.outcomes.find(
     (outcome) =>
-      outcome.taskId === task.id &&
-      outcome.attempt === task.attempt &&
-      outcome.outcome === 'completed',
+      outcome.taskId === task.id && outcome.attempt === attempt && outcome.outcome === 'completed',
   );
 }
 
-function dependencyAccepted(
+function acceptedTaskOutcome(
   store: Store,
   coordination: SharedCoordinationState,
   task: Task,
   requiredChecks: string[],
   assignmentId?: string,
   reviewIndependence: SharedScopeRecord['reviewIndependence'] = 'distinct_user',
-): boolean {
-  if (task.state !== 'completed') return false;
-  const outcome = currentOutcome(coordination, task);
+  metadata?: SharedRunRecord,
+) {
+  if (task.state !== 'completed') return undefined;
+  const anyRecheck = metadata ? activeOrClearedRecheckForTask(metadata, task) : undefined;
+  const clearedRecheck =
+    metadata && anyRecheck
+      ? boundRecheckForTaskReview({ metadata, task, mode: 'cleared' })
+      : undefined;
+  if (anyRecheck && !clearedRecheck) return undefined;
+  const sourceAttempt = clearedRecheck?.sourceAttempt;
+  if (clearedRecheck) {
+    const attemptGit = store.getTaskAttemptGit(
+      task.tenantId,
+      task.crewRunId,
+      task.id,
+      clearedRecheck.sourceAttempt,
+    );
+    if (
+      !attemptGit ||
+      attemptGit.baseSha !== clearedRecheck.baseSha ||
+      attemptGit.reviewedSha !== clearedRecheck.commitSha
+    ) {
+      return undefined;
+    }
+  }
+  const outcome = currentOutcome(coordination, task, sourceAttempt);
   if (
     !outcome?.sourceDigest ||
+    (clearedRecheck &&
+      (outcome.assignmentId !== clearedRecheck.priorProducerAssignmentId ||
+        outcome.sourceDigest !== clearedRecheck.sourceDigest ||
+        outcome.checksDigest !== clearedRecheck.checksDigest)) ||
     !requiredChecks.every((name) =>
       outcome.checks.some((check) => check.name === name && check.status === 'pass'),
     )
   )
-    return false;
+    return undefined;
   const producer = coordination.assignments.find(
     (assignment) => assignment.assignmentId === outcome.assignmentId,
   );
-  if (producer?.kind !== 'work' || producer.state !== 'completed') return false;
+  const producerAccepted =
+    producer?.kind === 'work' &&
+    (clearedRecheck
+      ? producer.state === 'fenced' &&
+        producer.assignmentId === clearedRecheck.priorProducerAssignmentId
+      : producer.state === 'completed');
+  if (!producer || !producerAccepted) return undefined;
   const artifacts = outcome.artifacts.filter((artifact) =>
     artifact.shareWithTaskIds.includes(task.id),
   );
@@ -480,13 +522,14 @@ function dependencyAccepted(
         artifacts.some((artifact) => artifact.kind === 'evidence' && artifact.digest === digest),
     )
   )
-    return false;
-  return store
+    return undefined;
+  const accepted = store
     .listReviewsForTask(task.id)
     .some(
       (review) =>
         review.attempt === task.attempt &&
         review.decision === 'SHIP' &&
+        (!clearedRecheck || review.id === clearedRecheck.clearedByReviewId) &&
         coordination.reviewBindings.some(
           (binding) =>
             binding.reviewId === review.id &&
@@ -509,6 +552,35 @@ function dependencyAccepted(
             ),
         ),
     );
+  return accepted
+    ? {
+        outcome,
+        ...(sourceAttempt !== undefined ? { sourceAttempt } : {}),
+        ...(clearedRecheck ? { clearedRecheck } : {}),
+      }
+    : undefined;
+}
+
+function dependencyAccepted(
+  store: Store,
+  coordination: SharedCoordinationState,
+  task: Task,
+  requiredChecks: string[],
+  assignmentId?: string,
+  reviewIndependence: SharedScopeRecord['reviewIndependence'] = 'distinct_user',
+  metadata?: SharedRunRecord,
+): boolean {
+  return Boolean(
+    acceptedTaskOutcome(
+      store,
+      coordination,
+      task,
+      requiredChecks,
+      assignmentId,
+      reviewIndependence,
+      metadata,
+    ),
+  );
 }
 
 function memoryInviteStorage(): InviteStorage {
@@ -1304,11 +1376,32 @@ export class PoolInvitesService {
           .some((review) => review.id === binding.reviewId && review.decision === input.decision)
       )
         return;
-      this.savePublication({
-        ...intent,
-        state: 'retired',
-        updatedAt: this.clock.now().toISOString(),
-      });
+      const policyDigest = metadata.effectiveVerificationPolicy?.policyDigest;
+      const failedRecheck =
+        policyDigest && Number.isSafeInteger(input.attempt) && input.attempt >= 1
+          ? metadata.coordination.legacyVerificationRechecks?.find(
+              (entry) =>
+                entry.scopeId === metadata.scopeId &&
+                entry.runId === metadata.runId &&
+                entry.taskId === input.taskId &&
+                entry.currentTaskAttempt === input.attempt &&
+                Number.isSafeInteger(entry.sourceAttempt) &&
+                entry.sourceAttempt >= 0 &&
+                entry.sourceAttempt === input.attempt - 1 &&
+                entry.policyDigest === policyDigest &&
+                entry.sourceDigest === input.sourceDigest &&
+                entry.state === 'failed' &&
+                entry.failedByReviewId === binding.reviewId,
+            )
+          : undefined;
+      this.savePublication(
+        {
+          ...intent,
+          state: 'retired',
+          updatedAt: this.clock.now().toISOString(),
+        },
+        failedRecheck?.sourceAttempt,
+      );
     });
   }
 
@@ -1927,10 +2020,13 @@ export class PoolInvitesService {
                 runId,
                 taskId,
                 attempt,
+                ...(acceptance.sourceAttempt !== undefined
+                  ? { sourceAttempt: acceptance.sourceAttempt }
+                  : {}),
                 sourceDigest,
                 baseSha,
                 reviewedSha,
-                artifacts: acceptance.artifacts.filter((artifact) =>
+                artifacts: acceptance.outcome.artifacts.filter((artifact) =>
                   artifact.shareWithTaskIds.includes(taskId),
                 ),
               },
@@ -1940,7 +2036,7 @@ export class PoolInvitesService {
       }
       if (input.action === 'intent') return this.recordIntent(credential, input, now);
 
-      const intent = this.requireAcceptedPublication(input, scope);
+      const { intent, sourceAttempt } = this.requireAcceptedPublication(input, scope);
       if (intent.state === 'published')
         throw new PostboxError('CONFLICT', 'publication already confirmed');
       const metadata = store.getSharedRun(this.tenantId, intent.runId)!;
@@ -1949,7 +2045,7 @@ export class PoolInvitesService {
         `Git publication conflict: ${input.conflictingPaths.join(', ')}`.slice(0, 4096);
       store.putSharedRun(metadata);
       const conflict = { ...intent, state: 'conflict' as const, updatedAt: now.toISOString() };
-      this.savePublication(conflict);
+      this.savePublication(conflict, sourceAttempt);
       return this.publicationView(conflict);
     });
   }
@@ -1974,9 +2070,10 @@ export class PoolInvitesService {
       intent.sourceDigest !== input.sourceDigest
     )
       throw new PostboxError('STALE_ASSIGNMENT', 'matching publication intent required');
-    if (!this.acceptedPublication(intent, scope))
+    const acceptance = this.acceptedPublication(intent, scope);
+    if (!acceptance)
       throw new PostboxError('STALE_ASSIGNMENT', 'durable SHIP for that publication is required');
-    return intent;
+    return { intent, sourceAttempt: acceptance.sourceAttempt };
   }
 
   private publicationHistory(runId: string) {
@@ -2019,8 +2116,8 @@ export class PoolInvitesService {
     const read = () => {
       const now = this.clock.now();
       const scope = this.publicationScope(this.credential(bearer), input, now.getTime());
-      const intent = this.requireAcceptedPublication(input, scope);
-      return { scope, intent, now, tips: this.publicationHistory(intent.runId) };
+      const { intent, sourceAttempt } = this.requireAcceptedPublication(input, scope);
+      return { scope, intent, sourceAttempt, now, tips: this.publicationHistory(intent.runId) };
     };
     for (let attempt = 0; attempt < 2; attempt++) {
       const before = store.transaction(read);
@@ -2033,13 +2130,14 @@ export class PoolInvitesService {
         this.options.publicationGitConfig,
       );
       const result = store.transaction(() => {
-        const { scope, intent, now, tips } = read();
+        const { scope, intent, sourceAttempt, now, tips } = read();
         // A concurrent confirmation may have observed a more recent branch tip.
         // Recheck the evidence against current authority before persisting it.
         if (
           scope.revision !== before.scope.revision ||
           intent.assignmentId !== before.intent.assignmentId ||
           intent.integratedSha !== before.intent.integratedSha ||
+          sourceAttempt !== before.sourceAttempt ||
           canonicalCrewPayload(tips) !== canonicalCrewPayload(before.tips)
         )
           return;
@@ -2070,7 +2168,7 @@ export class PoolInvitesService {
           integratedSha: input.integratedSha,
           updatedAt: at,
         };
-        this.savePublication(published);
+        this.savePublication(published, sourceAttempt);
         if (intent.state === 'conflict') {
           const metadata = store.getSharedRun(this.tenantId, intent.runId)!;
           if (metadata.reconciliation) {
@@ -2096,7 +2194,7 @@ export class PoolInvitesService {
     input: Extract<PoolPublicationInput, { action: 'intent' }>,
     now: Date,
   ) {
-    const { assignment, task, coordination, scope } = this.currentAssignment(
+    const { assignment, task, coordination, scope, sourceAttempt } = this.currentAssignment(
       credential,
       input,
       now.getTime(),
@@ -2104,11 +2202,28 @@ export class PoolInvitesService {
     if (
       assignment.kind !== 'review' ||
       !task ||
-      currentOutcome(coordination, task)?.sourceDigest !== input.sourceDigest
+      currentOutcome(coordination, task, sourceAttempt)?.sourceDigest !== input.sourceDigest
     )
       throw new PostboxError('STALE_ASSIGNMENT', 'current review and matching source required');
     if (input.baseSha === input.reviewedSha)
       throw new PostboxError('BAD_REQUEST', 'reviewed commit must differ from its base');
+    if (sourceAttempt !== undefined) {
+      const attemptGit = this.options.store.getTaskAttemptGit(
+        this.tenantId,
+        input.runId,
+        task.id,
+        sourceAttempt,
+      );
+      if (
+        !attemptGit ||
+        attemptGit.baseSha !== input.baseSha ||
+        attemptGit.reviewedSha !== input.reviewedSha
+      )
+        throw new PostboxError(
+          'STALE_ASSIGNMENT',
+          'publication intent does not match pinned recheck git evidence',
+        );
+    }
     const { scopeId, runId, taskId, attempt, assignmentId, sourceDigest, baseSha, reviewedSha } =
       input;
     const prior = this.getPublication(input);
@@ -2150,7 +2265,7 @@ export class PoolInvitesService {
       integratedSha: null,
       updatedAt: now.toISOString(),
     };
-    this.savePublication(record);
+    this.savePublication(record, sourceAttempt);
     return this.publicationView(record);
   }
 
@@ -2167,18 +2282,34 @@ export class PoolInvitesService {
       task.attempt !== intent.attempt
     )
       return undefined;
-    const outcome = currentOutcome(metadata.coordination, task);
-    return outcome?.sourceDigest === intent.sourceDigest &&
-      dependencyAccepted(
-        store,
-        metadata.coordination,
-        task,
-        metadata.requiredChecks ?? scope.requiredChecks,
-        intent.assignmentId,
-        scope.reviewIndependence,
+    const accepted = acceptedTaskOutcome(
+      store,
+      metadata.coordination,
+      task,
+      metadata.requiredChecks ?? scope.requiredChecks,
+      intent.assignmentId,
+      scope.reviewIndependence,
+      metadata,
+    );
+    if (!accepted || accepted.outcome.sourceDigest !== intent.sourceDigest) return undefined;
+    if (accepted.sourceAttempt !== undefined) {
+      const attemptGit = store.getTaskAttemptGit(
+        this.tenantId,
+        intent.runId,
+        intent.taskId,
+        accepted.sourceAttempt,
+      );
+      if (
+        !attemptGit ||
+        attemptGit.baseSha !== intent.baseSha ||
+        attemptGit.reviewedSha !== intent.reviewedSha ||
+        (accepted.clearedRecheck &&
+          (intent.baseSha !== accepted.clearedRecheck.baseSha ||
+            intent.reviewedSha !== accepted.clearedRecheck.commitSha))
       )
-      ? outcome
-      : undefined;
+        return undefined;
+    }
+    return accepted;
   }
 
   private publicationView(
@@ -2217,23 +2348,35 @@ export class PoolInvitesService {
         );
   }
 
-  private savePublication(record: PublicationRecord): void {
+  private savePublication(record: PublicationRecord, sourceAttempt?: number): void {
     const { database, store } = this.options;
+    const isRecheck = sourceAttempt !== undefined;
+    if (
+      isRecheck &&
+      (!Number.isSafeInteger(sourceAttempt) ||
+        sourceAttempt < 0 ||
+        !Number.isSafeInteger(record.attempt) ||
+        record.attempt < 1 ||
+        sourceAttempt !== record.attempt - 1)
+    )
+      throw new PostboxError('CONFLICT', 'invalid recheck sourceAttempt for publication');
+    const gitAttempt = isRecheck ? sourceAttempt : record.attempt;
     if (!database) {
-      const { runId, taskId, attempt, baseSha, reviewedSha, integratedSha, updatedAt } = record;
-      const existing = store.getTaskAttemptGit(this.tenantId, runId, taskId, attempt);
+      const { runId, taskId, baseSha, reviewedSha, integratedSha, updatedAt } = record;
+      const existing = store.getTaskAttemptGit(this.tenantId, runId, taskId, gitAttempt);
       if (
-        existing &&
-        (existing.baseSha !== baseSha ||
-          (existing.reviewedSha !== null && existing.reviewedSha !== reviewedSha) ||
-          (existing.integratedSha !== null && existing.integratedSha !== integratedSha))
+        (isRecheck && !existing) ||
+        (existing &&
+          (existing.baseSha !== baseSha ||
+            (existing.reviewedSha !== null && existing.reviewedSha !== reviewedSha) ||
+            (existing.integratedSha !== null && existing.integratedSha !== integratedSha)))
       )
         throw new PostboxError('CONFLICT', 'publication does not match existing Git evidence');
       store.upsertTaskAttemptGit({
         tenantId: this.tenantId,
         crewRunId: runId,
         taskId,
-        attempt,
+        attempt: gitAttempt,
         baseSha,
         reviewedSha,
         integratedSha,
@@ -2243,19 +2386,30 @@ export class PoolInvitesService {
       store.afterCommit(() => this.publications.set(publicationKey(record), record));
       return;
     }
-    const row = { ...record, tenantId: this.tenantId };
-    const updated = database
-      .prepare(
-        `INSERT INTO task_attempt_git
-        (tenant_id, crew_run_id, task_id, attempt, base_sha, reviewed_sha, integrated_sha, updated_at)
-        VALUES (@tenantId, @runId, @taskId, @attempt, @baseSha, @reviewedSha, @integratedSha, @updatedAt)
-        ON CONFLICT(tenant_id, crew_run_id, task_id, attempt) DO UPDATE
-          SET reviewed_sha = excluded.reviewed_sha, integrated_sha = excluded.integrated_sha, updated_at = excluded.updated_at
-        WHERE task_attempt_git.base_sha = excluded.base_sha
-          AND (task_attempt_git.reviewed_sha IS NULL OR task_attempt_git.reviewed_sha = excluded.reviewed_sha)
-          AND (task_attempt_git.integrated_sha IS NULL OR task_attempt_git.integrated_sha = excluded.integrated_sha)`,
-      )
-      .run(row);
+    const row = { ...record, tenantId: this.tenantId, gitAttempt };
+    const updated = isRecheck
+      ? database
+          .prepare(
+            `UPDATE task_attempt_git
+            SET reviewed_sha = @reviewedSha, integrated_sha = @integratedSha, updated_at = @updatedAt
+            WHERE tenant_id = @tenantId AND crew_run_id = @runId AND task_id = @taskId AND attempt = @gitAttempt
+              AND base_sha = @baseSha
+              AND (reviewed_sha IS NULL OR reviewed_sha = @reviewedSha)
+              AND (integrated_sha IS NULL OR integrated_sha = @integratedSha)`,
+          )
+          .run(row)
+      : database
+          .prepare(
+            `INSERT INTO task_attempt_git
+            (tenant_id, crew_run_id, task_id, attempt, base_sha, reviewed_sha, integrated_sha, updated_at)
+            VALUES (@tenantId, @runId, @taskId, @attempt, @baseSha, @reviewedSha, @integratedSha, @updatedAt)
+            ON CONFLICT(tenant_id, crew_run_id, task_id, attempt) DO UPDATE
+              SET reviewed_sha = excluded.reviewed_sha, integrated_sha = excluded.integrated_sha, updated_at = excluded.updated_at
+            WHERE task_attempt_git.base_sha = excluded.base_sha
+              AND (task_attempt_git.reviewed_sha IS NULL OR task_attempt_git.reviewed_sha = excluded.reviewed_sha)
+              AND (task_attempt_git.integrated_sha IS NULL OR task_attempt_git.integrated_sha = excluded.integrated_sha)`,
+          )
+          .run(row);
     if (!updated.changes)
       throw new PostboxError('CONFLICT', 'publication does not match existing Git evidence');
     database
@@ -2649,21 +2803,59 @@ export class PoolInvitesService {
       invitation.attempt !== task.attempt
     )
       throw staleAssignment();
+    let sourceAttempt: number | undefined;
     if (assignment.kind === 'work') {
       if (task.state !== 'claimed' || task.claimedBy !== member.id) throw staleAssignment();
     } else {
-      const outcome = currentOutcome(coordination, task);
-      if (
-        task.state !== 'completed' ||
-        !outcome?.sourceDigest ||
-        outcome.sourceDigest !== assignment.sourceDigest ||
-        outcome.checksDigest !== assignment.checksDigest ||
-        invitation.sourceDigest !== outcome.sourceDigest ||
-        invitation.checksDigest !== outcome.checksDigest
-      )
-        throw staleAssignment();
+      const anyRecheck = activeOrClearedRecheckForTask(metadata, task);
+      if (anyRecheck) {
+        const boundRecheck = boundRecheckForTaskReview({ metadata, task, mode: 'review_ready' });
+        if (!boundRecheck) throw staleAssignment();
+        const outcome = currentOutcome(coordination, task, boundRecheck.sourceAttempt);
+        const attemptGit = store.getTaskAttemptGit(
+          this.tenantId,
+          run.id,
+          task.id,
+          boundRecheck.sourceAttempt,
+        );
+        if (
+          !outcome?.sourceDigest ||
+          outcome.sourceDigest !== boundRecheck.sourceDigest ||
+          outcome.checksDigest !== boundRecheck.checksDigest ||
+          outcome.sourceDigest !== assignment.sourceDigest ||
+          outcome.checksDigest !== assignment.checksDigest ||
+          invitation.sourceDigest !== outcome.sourceDigest ||
+          invitation.checksDigest !== outcome.checksDigest ||
+          !attemptGit ||
+          attemptGit.baseSha !== boundRecheck.baseSha ||
+          attemptGit.reviewedSha !== boundRecheck.commitSha
+        )
+          throw staleAssignment();
+        sourceAttempt = boundRecheck.sourceAttempt;
+      } else {
+        const outcome = currentOutcome(coordination, task);
+        if (
+          task.state !== 'completed' ||
+          !outcome?.sourceDigest ||
+          outcome.sourceDigest !== assignment.sourceDigest ||
+          outcome.checksDigest !== assignment.checksDigest ||
+          invitation.sourceDigest !== outcome.sourceDigest ||
+          invitation.checksDigest !== outcome.checksDigest
+        )
+          throw staleAssignment();
+      }
     }
-    return { scope, session, metadata, coordination, assignment, task, member, invitation };
+    return {
+      scope,
+      session,
+      metadata,
+      coordination,
+      assignment,
+      task,
+      member,
+      invitation,
+      sourceAttempt,
+    };
   }
 
   private currentPlanningAuthorization(
@@ -2745,6 +2937,7 @@ export class PoolInvitesService {
       })
     )
       return false;
+    const metadata = store.getSharedRun(this.tenantId, task.crewRunId);
     const tasks = store.listTasks(task.crewRunId);
     const dependencies = integration
       ? tasks.filter((entry) => entry.id !== task.id).map((entry) => entry.id)
@@ -2760,6 +2953,7 @@ export class PoolInvitesService {
           requiredChecks,
           undefined,
           reviewIndependence,
+          metadata,
         )
       );
     });
@@ -3049,6 +3243,12 @@ export class PoolInvitesService {
       expectedTaskAttempt: number;
       priorProducerAssignmentId: string;
       policyDigest: string;
+      recheckId?: string;
+      recheckState?: SharedLegacyVerificationRecheckRecord['state'];
+      sourceAttempt?: number;
+      requiredChecksDigest?: string;
+      transferKey?: string;
+      jobId?: string;
     };
     job?: {
       checkId: string;
@@ -3335,12 +3535,65 @@ export class PoolInvitesService {
       const target = params.target;
       const task = this.options.store.getTask(this.tenantId, target.taskId);
       const legacyRecheck = params.allowLegacyVerificationRecheck;
+      const persistedRecheck =
+        legacyRecheck?.recheckId !== undefined && task
+          ? boundActiveRecheckForCandidate({
+              metadata,
+              task,
+              target,
+              policyDigest,
+              job: {
+                ...(legacyRecheck.jobId !== undefined ? { jobId: legacyRecheck.jobId } : {}),
+                policyDigest: params.job?.policyDigest ?? legacyRecheck.policyDigest,
+                requiredChecksDigest:
+                  params.job?.requiredChecksDigest ?? legacyRecheck.requiredChecksDigest ?? '',
+                ...(legacyRecheck.transferKey !== undefined
+                  ? { transferKey: legacyRecheck.transferKey }
+                  : {}),
+              },
+            })
+          : undefined;
+      const taskAssignmentIds =
+        legacyRecheck && task
+          ? new Set(
+              assignments
+                .filter((entry) => entry.taskId === task.id)
+                .map((entry) => entry.assignmentId),
+            )
+          : new Set<string>();
+      const hasLegacyRecheckConflict = Boolean(
+        legacyRecheck &&
+        task &&
+        (outcomes.some((entry) => entry.taskId === task.id && entry.attempt === task.attempt) ||
+          metadata.coordination.quarantines.some(
+            (entry) =>
+              entry.assignmentId === legacyRecheck.priorProducerAssignmentId ||
+              taskAssignmentIds.has(entry.assignmentId),
+          )),
+      );
       const recheckMatched = Boolean(
         legacyRecheck &&
         task &&
-        policyDigest === legacyRecheck.policyDigest &&
+        task.crewRunId === params.runId &&
+        (task.state === 'blocked' || task.state === 'needs_human') &&
+        Number.isSafeInteger(task.attempt) &&
+        task.attempt >= 1 &&
+        Number.isSafeInteger(legacyRecheck.expectedTaskAttempt) &&
         task.attempt === legacyRecheck.expectedTaskAttempt &&
-        target.workAttempt === legacyRecheck.expectedTaskAttempt - 1,
+        Number.isSafeInteger(target.workAttempt) &&
+        target.workAttempt >= 0 &&
+        target.workAttempt === task.attempt - 1 &&
+        policyDigest === legacyRecheck.policyDigest &&
+        !hasLegacyRecheckConflict &&
+        (legacyRecheck.recheckId === undefined ||
+          (persistedRecheck !== undefined &&
+            persistedRecheck.recheckId === legacyRecheck.recheckId &&
+            persistedRecheck.state === legacyRecheck.recheckState &&
+            persistedRecheck.priorProducerAssignmentId ===
+              legacyRecheck.priorProducerAssignmentId &&
+            persistedRecheck.sourceAttempt === target.workAttempt &&
+            persistedRecheck.requiredChecksDigest === legacyRecheck.requiredChecksDigest &&
+            persistedRecheck.transferKey === legacyRecheck.transferKey)),
       );
       if (
         !task ||
@@ -3448,6 +3701,16 @@ export class PoolInvitesService {
         taskAttemptBaseSha: taskAttemptGit.baseSha,
         taskAttemptReviewedSha: taskAttemptGit.reviewedSha,
         prevReviewedSha: previousAttemptGit?.reviewedSha ?? null,
+        legacyRecheckMatched: recheckMatched,
+        legacyRecheckId: recheckMatched ? (persistedRecheck?.recheckId ?? null) : null,
+        legacyRecheckState: recheckMatched ? (persistedRecheck?.state ?? null) : null,
+        legacyRecheckProducerAssignmentId: recheckMatched
+          ? (legacyRecheck?.priorProducerAssignmentId ?? null)
+          : null,
+        legacyRecheckRequiredChecksDigest: recheckMatched
+          ? (persistedRecheck?.requiredChecksDigest ?? null)
+          : null,
+        legacyRecheckTransferKey: recheckMatched ? (persistedRecheck?.transferKey ?? null) : null,
       });
       return {
         scope,
@@ -4559,6 +4822,12 @@ export class PoolInvitesService {
       expectedTaskAttempt: number;
       priorProducerAssignmentId: string;
       policyDigest: string;
+      recheckId?: string;
+      recheckState?: SharedLegacyVerificationRecheckRecord['state'];
+      sourceAttempt?: number;
+      requiredChecksDigest?: string;
+      transferKey?: string;
+      jobId?: string;
     };
     onDeferredRecord?: (record: SharedVerificationBundleRecord, rollbackFile: () => void) => void;
   }): Promise<VerificationBundleUploadOutput> {
@@ -4807,6 +5076,41 @@ export class PoolInvitesService {
           inputsDigest: job.inputsDigest,
           requiredChecksDigest: job.requiredChecksDigest,
         };
+        const persistedRecheck =
+          job.stage === 'review' &&
+          job.target.kind === 'candidate' &&
+          metadata.effectiveVerificationPolicy?.policyDigest
+            ? (() => {
+                const candidateTask = this.options.store.getTask(this.tenantId, job.target.taskId);
+                return candidateTask
+                  ? boundActiveRecheckForCandidate({
+                      metadata,
+                      task: candidateTask,
+                      target: job.target,
+                      policyDigest: metadata.effectiveVerificationPolicy.policyDigest,
+                      job: {
+                        jobId: job.jobId,
+                        policyDigest: job.policyDigest,
+                        requiredChecksDigest: job.requiredChecksDigest,
+                        ...(job.transferKey !== undefined ? { transferKey: job.transferKey } : {}),
+                      },
+                    })
+                  : undefined;
+              })()
+            : undefined;
+        const allowLegacyVerificationRecheck = persistedRecheck
+          ? {
+              expectedTaskAttempt: persistedRecheck.currentTaskAttempt,
+              priorProducerAssignmentId: persistedRecheck.priorProducerAssignmentId,
+              policyDigest: persistedRecheck.policyDigest,
+              recheckId: persistedRecheck.recheckId,
+              recheckState: persistedRecheck.state,
+              sourceAttempt: persistedRecheck.sourceAttempt,
+              requiredChecksDigest: persistedRecheck.requiredChecksDigest,
+              transferKey: persistedRecheck.transferKey,
+              jobId: job.jobId,
+            }
+          : undefined;
         if (!record) {
           if (
             allowMissingForCoordinatorStage &&
@@ -4819,6 +5123,7 @@ export class PoolInvitesService {
               stage: job.stage,
               target: job.target,
               requireActiveWorkAssignment: false,
+              ...(allowLegacyVerificationRecheck ? { allowLegacyVerificationRecheck } : {}),
               job: jobPin,
             });
             return {
@@ -4830,6 +5135,7 @@ export class PoolInvitesService {
               transferKey: job.transferKey,
               scopeId: scope.scopeId,
               runId: input.runId,
+              ...(allowLegacyVerificationRecheck ? { allowLegacyVerificationRecheck } : {}),
             };
           }
           throw new PostboxError('NOT_FOUND', 'coordinator-verified verification bundle not found');
@@ -4843,6 +5149,7 @@ export class PoolInvitesService {
           allowWaitingVerificationWorkAssignment: job.stage === 'work',
           waitingJobId: job.jobId,
           waitingTransferKey: job.transferKey,
+          ...(allowLegacyVerificationRecheck ? { allowLegacyVerificationRecheck } : {}),
           job: jobPin,
         });
         const readSnapshot = canonicalCrewPayload({
@@ -4937,6 +5244,9 @@ export class PoolInvitesService {
         stage: auth.jobStage,
         target: auth.jobTarget,
         transferKey: auth.transferKey,
+        ...(auth.allowLegacyVerificationRecheck
+          ? { allowLegacyVerificationRecheck: auth.allowLegacyVerificationRecheck }
+          : {}),
       });
       auth = authorizeRead(false);
     }

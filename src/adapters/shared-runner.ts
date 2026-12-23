@@ -723,6 +723,7 @@ interface Assignment {
   scopeId?: string;
   taskId?: string;
   attempt?: number;
+  sourceAttempt?: number;
   planningAttempt?: number;
   memberId: string;
   sessionId: string;
@@ -826,6 +827,22 @@ type PendingPublication = Extract<
   { publications: unknown }
 >['publications'][number];
 type PublicationTarget = Omit<PendingPublication, 'artifacts'>;
+
+function resolveSourceAttempt(
+  attempt: number | undefined,
+  sourceAttempt: number | undefined,
+): number {
+  ensure(
+    attempt !== undefined && Number.isSafeInteger(attempt) && attempt >= 0,
+    'invalid target attempt',
+  );
+  if (sourceAttempt === undefined) return attempt;
+  ensure(
+    Number.isSafeInteger(sourceAttempt) && sourceAttempt >= 0 && sourceAttempt === attempt - 1,
+    'sourceAttempt must be the immediately preceding attempt',
+  );
+  return sourceAttempt;
+}
 
 function samePublication(left: PublicationTarget, right: PublicationTarget): boolean {
   return (
@@ -3290,6 +3307,9 @@ export class SharedRunner {
       slot ??= review
         ? await pool.claimReview({
             ...attempt,
+            ...(assignment.sourceAttempt !== undefined
+              ? { sourceAttempt: assignment.sourceAttempt }
+              : {}),
             baseSha: review.baseSha,
             reviewedSha: review.reviewedSha,
           })
@@ -3833,10 +3853,14 @@ export class SharedRunner {
     ].join('\n\n');
   }
   private async turnkeyReviewEvidence(
-    target: Pick<Assignment, 'runId' | 'taskId' | 'attempt' | 'sourceDigest' | 'artifacts'>,
+    target: Pick<
+      Assignment,
+      'runId' | 'taskId' | 'attempt' | 'sourceAttempt' | 'sourceDigest' | 'artifacts'
+    >,
     repositoryId: string,
     signal?: AbortSignal,
   ) {
+    const expectedAttempt = resolveSourceAttempt(target.attempt, target.sourceAttempt);
     const evidence = target.artifacts.filter(({ kind }) => kind === 'evidence');
     ensure(evidence.length === 1, 'expected one worktree evidence artifact');
     const artifact = evidence[0]!;
@@ -3846,7 +3870,7 @@ export class SharedRunner {
       pin.kind === 'postbox-worktree' &&
         pin.runId === target.runId &&
         pin.taskId === target.taskId &&
-        pin.attempt === target.attempt &&
+        pin.attempt === expectedAttempt &&
         pin.repositoryId === repositoryId &&
         pin.sourceDigest === target.sourceDigest &&
         typeof pin.baseSha === 'string' &&
@@ -5234,7 +5258,10 @@ export class SharedRunner {
         const { integration } = await pool.completeReview(slot, 'SHIP', async () => {
           const current = await this.pendingPublications();
           ensure(
-            current.some((entry) => samePublication(entry, target)),
+            current.some(
+              (entry) =>
+                samePublication(entry, target) && entry.sourceAttempt === target.sourceAttempt,
+            ),
             'publication authority changed',
           );
           this.shutdown.signal.throwIfAborted();

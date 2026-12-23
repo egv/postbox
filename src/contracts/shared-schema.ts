@@ -827,6 +827,7 @@ const extendedDefinitions: Record<string, unknown> = {
       decisions: taskDecisions,
       deliveryMode: ref('TaskDeliveryMode'),
       evidenceOnlyDeclaration: ref('EvidenceOnlyDeclaration'),
+      sourceAttempt: count,
     },
   },
   PlanningAssignment: {
