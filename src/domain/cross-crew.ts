@@ -67,6 +67,14 @@ export interface ProjectBlackboardSnapshot {
   entries: BlackboardRunEntry[];
 }
 
+/** Use the prompt representation when budgeting peer data, including escaped delimiters. */
+export function serializeBlackboardData(value: object | string): string {
+  return JSON.stringify(value)
+    .replaceAll('<', '\\u003c')
+    .replaceAll('>', '\\u003e')
+    .replaceAll('&', '\\u0026');
+}
+
 /** Task references in accepted terms are persisted IDs, not proposal-local keys. */
 export interface CrossCrewDependencyTerms {
   dependentRunId: string;

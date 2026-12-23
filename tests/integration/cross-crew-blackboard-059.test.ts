@@ -352,7 +352,7 @@ async function harness(store: Store) {
         request: store.getSharedRequest(tenant, 'contributor', operation, requestId),
       });
     },
-    async older(taskCount = 1) {
+    async older(taskCount = 1, description = '🧾'.repeat(1500)) {
       const runId = await admit(30);
       const job = await claim(runId);
       const keys = Array.from({ length: taskCount }, (_, index) =>
@@ -366,7 +366,7 @@ async function harness(store: Store) {
           contracts: [contract],
           tasks: keys.map((key, index) =>
             task(key, {
-              description: 'Create the charge table. ' + '🧾'.repeat(1500),
+              description: 'Create the charge table. ' + description,
               integration: index === taskCount - 1,
               dependsOn: index === taskCount - 1 ? keys.slice(0, -1) : [],
               territory: ['src/billing/schema.ts'],
@@ -643,42 +643,50 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew blackboard acceptanc
     },
   );
 
-  it('keeps a large persisted peer plan bounded and identical across transports and the prompt', async () => {
-    const older = await h.older(26);
-    const runA = older.assignment.runId;
-    const runB = await h.admit(31);
-    const job = await h.claim(runB);
-    const snapshot = (await h.pair('blackboard', {
-      ...envelope('large-blackboard'),
-      ...h.session,
-      scopeId: 'scope',
-      runId: runB,
-    })) as unknown as ProjectBlackboardSnapshot;
-    expect(job.assignment.projectBlackboard).toEqual(snapshot);
-    expect(Buffer.byteLength(JSON.stringify(snapshot), 'utf8')).toBeLessThanOrEqual(16_384);
-    expect(h.store.listTasks(runA)).toHaveLength(26);
-    expect(snapshot.entries).toHaveLength(1);
-    const peer = snapshot.entries[0]!;
-    expect(peer.tasks.length).toBeGreaterThan(0);
-    expect(peer.tasks.length).toBeLessThanOrEqual(20);
-    expect(peer.decisions.length).toBeGreaterThan(0);
-    expect(peer.decisions.length).toBeLessThanOrEqual(20);
-    for (const entry of peer.tasks) {
-      expect(h.store.getTask(tenant, entry.taskId)?.crewRunId).toBe(runA);
-      expect(entry.description).toMatch(/…$/u);
-    }
-    expect(peer.decisions.every(({ decisionClass }) => ['B', 'C'].includes(decisionClass))).toBe(
-      true,
-    );
-    const prompt = h.runner['turnkeyPrompt'](
-      job,
-      {} as Parameters<SharedRunner['turnkeyPrompt']>[1],
-    );
-    const section = prompt.match(
-      /<project_blackboard_untrusted_data>\n(.*)\n<\/project_blackboard_untrusted_data>/,
-    );
-    expect(JSON.parse(section![1]!)).toEqual(snapshot);
-  });
+  it.each([
+    ['Unicode', '🧾'.repeat(1500)],
+    ['escaped markup', '<T>&'.repeat(1500)],
+  ])(
+    'keeps a large %s peer plan bounded and identical across transports and the prompt',
+    async (_label, description) => {
+      const older = await h.older(26, description);
+      const runA = older.assignment.runId;
+      const runB = await h.admit(31);
+      const job = await h.claim(runB);
+      const snapshot = (await h.pair('blackboard', {
+        ...envelope('large-blackboard'),
+        ...h.session,
+        scopeId: 'scope',
+        runId: runB,
+      })) as unknown as ProjectBlackboardSnapshot;
+      expect(job.assignment.projectBlackboard).toEqual(snapshot);
+      expect(Buffer.byteLength(JSON.stringify(snapshot), 'utf8')).toBeLessThanOrEqual(16_384);
+      expect(h.store.listTasks(runA)).toHaveLength(26);
+      expect(snapshot.entries).toHaveLength(1);
+      const peer = snapshot.entries[0]!;
+      expect(peer.tasks.length).toBeGreaterThan(0);
+      expect(peer.tasks.length).toBeLessThanOrEqual(20);
+      expect(peer.decisions.length).toBeGreaterThan(0);
+      expect(peer.decisions.length).toBeLessThanOrEqual(20);
+      for (const entry of peer.tasks) {
+        expect(h.store.getTask(tenant, entry.taskId)?.crewRunId).toBe(runA);
+        expect(entry.description).toMatch(/…$/u);
+      }
+      expect(peer.decisions.every(({ decisionClass }) => ['B', 'C'].includes(decisionClass))).toBe(
+        true,
+      );
+      const prompt = h.runner['turnkeyPrompt'](
+        job,
+        {} as Parameters<SharedRunner['turnkeyPrompt']>[1],
+      );
+      const section = prompt.match(
+        /<project_blackboard_untrusted_data>\n(.*)\n<\/project_blackboard_untrusted_data>/,
+      );
+      expect(JSON.parse(section![1]!)).toEqual(snapshot);
+      expect(Buffer.byteLength(section![1]!, 'utf8')).toBeLessThanOrEqual(16_384);
+      expect(section![1]!).not.toMatch(/[<>&]/);
+    },
+  );
 
   it.each(['sequence', 'deduplicate'] as const)(
     'applies %s amendments through the same runner, transport and status contracts',

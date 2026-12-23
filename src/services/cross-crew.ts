@@ -15,6 +15,7 @@ import type {
   PeerRelationDeclaration,
   ProjectBlackboardSnapshot,
 } from '../domain/cross-crew';
+import { serializeBlackboardData } from '../domain/cross-crew';
 import { PostboxError } from '../domain/errors';
 import { territoryOverlap } from '../domain/territory';
 import type { TaskDecisionRecord } from '../domain/wave1-types';
@@ -49,10 +50,10 @@ const DELIVERED_WINDOW_MS = 24 * 60 * 60 * 1000;
 const DELIVERED_LIMIT = 20;
 
 function jsonBytes(value: object | string): number {
-  return Buffer.byteLength(JSON.stringify(value), 'utf8');
+  return Buffer.byteLength(serializeBlackboardData(value), 'utf8');
 }
 
-/** Include JSON escaping in field budgets, cutting only between Unicode code points. */
+/** Include JSON and prompt escaping in budgets, cutting only between Unicode code points. */
 function blackboardText(value: string, maxBytes: number): string {
   if (jsonBytes(value) <= maxBytes) return value;
   let result = '';
