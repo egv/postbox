@@ -3,9 +3,9 @@ import { chmodSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync }
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runPostbox } from '../../src/cli/postbox';
 
 const SCOPE_ID = 'scope-up-verify';
@@ -121,6 +121,9 @@ function createRunnerHome(root: string, coordinatorUrl: string) {
   const fakeBb = join(binDir, 'bb');
   writeFileSync(fakeBb, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   chmodSync(fakeBb, 0o755);
+  const pathEntries = (process.env.PATH || '/usr/bin:/bin').split(delimiter).filter(Boolean);
+  const testPath = [binDir, ...pathEntries.filter((entry) => entry !== binDir)].join(delimiter);
+  vi.stubEnv('PATH', testPath);
 
   writePrivate(join(home, 'credentials', encodeURIComponent(SCOPE_ID)), `${RUNNER_TOKEN}\n`, 0o600);
   writePrivate(
@@ -160,7 +163,7 @@ function createRunnerHome(root: string, coordinatorUrl: string) {
 
   const env: NodeJS.ProcessEnv = {
     POSTBOX_HOME: home,
-    PATH: `${binDir}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+    PATH: testPath,
     HOME: process.env.HOME,
     TMPDIR: process.env.TMPDIR,
   };
@@ -209,6 +212,7 @@ describe('postbox up verification producer_defer opt-in and preflight isolation'
   };
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     while (servers.length > 0) {
       const server = servers.pop()!;
       server.closeAllConnections?.();

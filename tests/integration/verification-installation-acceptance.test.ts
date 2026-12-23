@@ -16,7 +16,7 @@ import {
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { computeCommittedSourceManifest } from '../../src/adapters/candidate-preservation';
@@ -492,6 +492,9 @@ function makeAcceptanceFixture(root: string, githubBaseUrl: string) {
   const fakeBb = join(fakeBin, 'bb');
   writeFileSync(fakeBb, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   chmodSync(fakeBb, 0o755);
+  const pathEntries = (process.env.PATH || '/usr/bin:/bin').split(delimiter).filter(Boolean);
+  const testPath = [fakeBin, ...pathEntries.filter((entry) => entry !== fakeBin)].join(delimiter);
+  vi.stubEnv('PATH', testPath);
   writePrivateFile(
     join(postboxHome, 'credentials', encodeURIComponent(SCOPE_ID)),
     `${PRODUCER_TOKEN}\n`,
@@ -773,6 +776,7 @@ function makeAcceptanceFixture(root: string, githubBaseUrl: string) {
     wsNonMatch,
     postboxHome,
     fakeBin,
+    testPath,
     bundleDir,
     baseSha,
     commitSha,
@@ -823,6 +827,7 @@ describe('verification installation combined real-config end-to-end acceptance',
   };
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
     if (savedRepoPathsEnv === undefined) delete process.env[SHARED_REPO_PATHS_ENV];
     else process.env[SHARED_REPO_PATHS_ENV] = savedRepoPathsEnv;
@@ -973,7 +978,7 @@ describe('verification installation combined real-config end-to-end acceptance',
       const preflightIo = makeIo();
       const postboxEnv: NodeJS.ProcessEnv = {
         POSTBOX_HOME: fx.postboxHome,
-        PATH: `${fx.fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+        PATH: fx.testPath,
         HOME: process.env.HOME,
         TMPDIR: process.env.TMPDIR,
       };
@@ -1530,7 +1535,7 @@ describe('verification installation combined real-config end-to-end acceptance',
         ['up', '--verification-config', producerCohabitCfg],
         {
           POSTBOX_HOME: fx.postboxHome,
-          PATH: `${fx.fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+          PATH: fx.testPath,
           HOME: process.env.HOME,
           TMPDIR: process.env.TMPDIR,
         },
@@ -1860,7 +1865,7 @@ describe('verification installation combined real-config end-to-end acceptance',
       ['up'],
       {
         POSTBOX_HOME: fx.postboxHome,
-        PATH: `${fx.fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+        PATH: fx.testPath,
         HOME: process.env.HOME,
         TMPDIR: process.env.TMPDIR,
       },
