@@ -11,6 +11,8 @@ import type { WaitReason } from '../../src/domain/wave1-types';
 import { buildServices } from '../../src/services/container';
 import { FactoryOperatorService } from '../../src/services/factory-operator';
 import { MemoryStore } from '../../src/store/memory';
+import { SqliteStore } from '../../src/store/sqlite/sqlite-store';
+import type { Store } from '../../src/store/store';
 import { hash, scopeInput, tenant, tokens } from '../helpers/shared-026';
 
 const peerWaits = [
@@ -20,7 +22,7 @@ const peerWaits = [
 const runId = 'waiting-run';
 const taskId = `${runId}:task`;
 
-async function harness(store: MemoryStore, waitReason: WaitReason) {
+async function harness(store: Store, waitReason: WaitReason) {
   const clock = new FakeClock(new Date('2026-12-20T12:00:00.000Z'));
   const shared: SharedConfiguration = {
     collaborationId: 'collaboration',
@@ -122,14 +124,16 @@ async function harness(store: MemoryStore, waitReason: WaitReason) {
   };
 }
 
-describe.each(peerWaits)('059 forward-compatible %s', (waitReason) => {
-  let store: MemoryStore;
+describe.each(
+  ['memory', 'sqlite'].flatMap((kind) => peerWaits.map((waitReason) => ({ kind, waitReason }))),
+)('059 $kind forward-compatible $waitReason', ({ kind, waitReason }) => {
+  let store: Store;
   let h: Awaited<ReturnType<typeof harness>>;
   beforeEach(async () => {
-    store = new MemoryStore();
+    store = kind === 'memory' ? new MemoryStore() : new SqliteStore(':memory:');
     h = await harness(store, waitReason);
   });
-  afterEach(() => store.close());
+  afterEach(() => store?.close());
 
   it('accepts shared status and run views without an owner question', async () => {
     const view = await h.status();

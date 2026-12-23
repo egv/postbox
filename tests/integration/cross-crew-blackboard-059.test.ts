@@ -52,7 +52,7 @@ const task = (key: string, patch: Partial<SharedPlanTask> = {}): SharedPlanTask 
 
 async function harness(store: Store) {
   const clock = new FakeClock(new Date('2026-12-20T12:00:00.000Z'));
-  const workspaces = [workspace, { ...workspace, id: 'planner-b' }];
+  const workspaces = [workspace, { ...workspace, id: 'planner-b' }, { ...workspace, id: 'worker' }];
   const identity = { installationId: '10', repositoryId: '20', owner: 'owner', repository: 'repo' };
   const manifestDigest = hash('accepted design');
   // Admission uses only these in-process GitHub fixtures; no remote effects are needed.
@@ -567,6 +567,76 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew blackboard acceptanc
       expect(
         h.store.getCrewRun(tenant, runA)!.createdAt < h.store.getCrewRun(tenant, runB)!.createdAt,
       ).toBe(true);
+      const invitation = h.store
+        .getSharedRun(tenant, runB)!
+        .coordination!.invitations.find(
+          (entry) =>
+            entry.kind === 'work' && entry.taskId === unrelated && entry.state === 'active',
+        )!;
+      expect(
+        await h.runner['call']('claim', {
+          ...envelope('claim-unrelated'),
+          ...h.session,
+          runId: runB,
+          kind: 'work',
+          taskId: unrelated,
+          invitationMessageId: invitation.messageId,
+          expectedAttempt: invitation.attempt,
+          processInstanceId: 'unrelated-worker',
+        }),
+      ).toMatchObject({ kind: 'work', runId: runB, taskId: unrelated });
+      expect(h.store.getTask(tenant, unrelated)!.state).toBe('claimed');
+      expect(h.store.getTask(tenant, selected)!.state).toBe('blocked');
+      expect((await h.status(runB)).dependencies).toEqual(view.dependencies);
+    },
+  );
+
+  it.each(['waiting_on_peer_pact', 'waiting_on_peer_run'] as const)(
+    'preserves persisted %s through HTTP, MCP and the runner without owner escalation',
+    async (waitReason) => {
+      const older = await h.older();
+      const runA = older.assignment.runId;
+      const runB = await h.admit(31);
+      const job = await h.claim(runB);
+      await h.runner['reportResult'](job, {
+        ...independentPlan(),
+        peerRelations: [
+          {
+            kind: 'sequence',
+            targetRunId: runA,
+            upstreamTaskId: h.nativeId(runA, 'billing-schema'),
+            taskKeys: ['affected'],
+            gitMode: 'wait_only',
+            reason: 'Reuse the older billing schema',
+          },
+        ],
+      });
+      const accepted = await h.status(runB);
+      // Slice 1 must preserve these additive values; assigning them dynamically
+      // belongs to the later scheduling and negotiation slices.
+      h.store.putSharedRun({
+        ...h.store.getSharedRun(tenant, runB)!,
+        waitReason,
+        ownerNeeded: false,
+      });
+      const before = h.snapshot('plan', 'peer-wait-read');
+      const view = await h.status(runB);
+      expect(view).toEqual({ ...accepted, waitReason, ownerNeeded: false });
+      expect(view).not.toHaveProperty('questions');
+      const body = {
+        contractVersion: '1.0',
+        correlationId: 'acceptance-059',
+        ...h.session,
+        runId: runB,
+      };
+      expect(await h.runner['call']('status', body)).toEqual(view);
+      for (const name of ['RunView', 'StatusView'])
+        expect(conforms(sharedDefinition(name), view)).toBe(true);
+      await expect(
+        h.bridgeResponse('status', body, { ...view, waitReason: 'waiting_on_unknown_peer' }),
+      ).rejects.toThrow('coordinator response unknown');
+      expect(h.store.listInput('question', { tenantId: tenant, runId: runB })).toEqual([]);
+      expect(h.snapshot('plan', 'peer-wait-read')).toEqual(before);
     },
   );
 
