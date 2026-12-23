@@ -520,7 +520,12 @@ const extendedDefinitions: Record<string, unknown> = {
   },
   PlanningAssignment: {
     ...legacy.PlanningAssignment,
-    properties: { ...legacy.PlanningAssignment.properties, decisions: taskDecisions },
+    properties: {
+      ...legacy.PlanningAssignment.properties,
+      decisions: taskDecisions,
+      projectBlackboard: ref('ProjectBlackboardSnapshot'),
+    },
+    required: [...legacy.PlanningAssignment.required, 'projectBlackboard'],
   },
   QaAssignment: object({
     assignmentId: ref('Id'),

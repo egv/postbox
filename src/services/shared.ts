@@ -3570,6 +3570,13 @@ export class SharedService {
         planningAttempt: assignment.planningAttempt,
         context: context.run.brief.slice(0, 8192) || 'Scoped planning',
         designAuthorization: assignment.designAuthorization,
+        projectBlackboard: buildBlackboardSnapshot({
+          tenantId: this.tenantId,
+          scopeId: context.scope.scopeId,
+          runId,
+          now: this.clock.now().toISOString(),
+          runs: this.crossCrewRunSources(context.scope.scopeId),
+        }),
         ...this.decisionContext(context.metadata),
       };
     if (kind === 'qa')
