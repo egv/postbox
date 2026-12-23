@@ -1,3 +1,4 @@
+import { createPrivateKey, createPublicKey } from 'node:crypto';
 import {
   closeSync,
   constants,
@@ -14,6 +15,41 @@ import { validateSharedConfiguration } from '../contracts/shared';
 import { conforms } from '../contracts/validation';
 import type { VaultUpstreamOverrides } from '../domain/credential-plane';
 import type { SharedConfiguration } from '../domain/shared';
+
+const SPKI_PUBLIC_KEY_PEM =
+  /^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r?\n]+-----END PUBLIC KEY-----$/;
+
+/** Ensure verifier key records carry strictly Ed25519 SPKI public PEMs with zero private material. */
+function assertPublicEd25519VerifierKeys(verifierKeys: unknown): void {
+  if (!Array.isArray(verifierKeys)) throw new Error('invalid private verifier key registry');
+  for (const entry of verifierKeys) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error('invalid private verifier key registry');
+    }
+    const publicKey = (entry as Record<string, unknown>).publicKey;
+    if (typeof publicKey !== 'string') {
+      throw new Error('invalid private verifier key registry');
+    }
+    const trimmed = publicKey.trim();
+    if (/PRIVATE\s+KEY/i.test(publicKey) || !SPKI_PUBLIC_KEY_PEM.test(trimmed)) {
+      throw new Error('invalid private verifier key registry');
+    }
+    let acceptedAsPrivate = false;
+    try {
+      createPrivateKey(trimmed);
+      acceptedAsPrivate = true;
+    } catch {
+      acceptedAsPrivate = false;
+    }
+    if (acceptedAsPrivate) {
+      throw new Error('invalid private verifier key registry');
+    }
+    const parsed = createPublicKey({ key: trimmed, format: 'pem', type: 'spki' });
+    if (parsed.type !== 'public' || parsed.asymmetricKeyType !== 'ed25519') {
+      throw new Error('invalid private verifier key registry');
+    }
+  }
+}
 
 /** Owner-only, bounded, non-symlink private provisioning; called before Store.
  * `exactMode` demands an exact permission set on the opened descriptor (portal secrets: 0600). */
@@ -234,6 +270,8 @@ export function loadSharedFile(path: string): LoadedSharedConfiguration {
       'keyId',
       'replayKeyFile',
       'credentials',
+      'approvedProfileManifests',
+      'verifierKeys',
       'acceptedDesigns',
       'artifactOrigins',
       'leasePolicy',
@@ -281,6 +319,9 @@ export function loadSharedFile(path: string): LoadedSharedConfiguration {
         throw new Error('invalid private delegation');
       readAutomationCredential(value.automationCredentialFile);
     }
+    if (value.verifierKeys !== undefined) {
+      assertPublicEd25519VerifierKeys(value.verifierKeys);
+    }
     const configuration = {
       ...(value.automationCredentialFile === undefined
         ? {}
@@ -290,6 +331,10 @@ export function loadSharedFile(path: string): LoadedSharedConfiguration {
       keyId: value.keyId,
       replayKey: privateBytes(value.replayKeyFile, 32),
       credentials: value.credentials,
+      ...(value.approvedProfileManifests === undefined
+        ? {}
+        : { approvedProfileManifests: value.approvedProfileManifests }),
+      ...(value.verifierKeys === undefined ? {} : { verifierKeys: value.verifierKeys }),
       acceptedDesigns: value.acceptedDesigns,
       artifactOrigins: value.artifactOrigins,
       leasePolicy: value.leasePolicy,

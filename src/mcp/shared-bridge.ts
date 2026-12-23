@@ -34,8 +34,19 @@ async function privateFile(path: string, maxBytes: number): Promise<string> {
   return readFile(path, 'utf8');
 }
 
-export async function readSharedRunnerConfiguration(path: string): Promise<RunnerConfiguration> {
-  return validateRunnerConfiguration(JSON.parse(await privateFile(path, MAX_BYTES)));
+export interface ReadSharedRunnerConfigurationOptions {
+  allowEmptyProfiles?: boolean;
+}
+
+export async function readSharedRunnerConfiguration(
+  path: string,
+  options?: ReadSharedRunnerConfigurationOptions,
+): Promise<RunnerConfiguration> {
+  return validateRunnerConfiguration(
+    JSON.parse(await privateFile(path, MAX_BYTES)),
+    false,
+    options?.allowEmptyProfiles === true,
+  );
 }
 
 /** This process has no Store or service: each call uses the same authenticated REST listener. */

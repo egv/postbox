@@ -4,8 +4,32 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { createSharedBridge, readSharedRunnerConfiguration } from '../mcp/shared-bridge';
 
 export async function runSharedMcp(args: string[]): Promise<void> {
-  if (args.length !== 2 || args[0] !== '--config') throw new Error('Expected --config');
-  const server = createSharedBridge(await readSharedRunnerConfiguration(args[1]!));
+  let configPath: string | undefined;
+  let allowEmptyProfiles = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--config') {
+      const value = args[i + 1];
+      if (configPath !== undefined || !value || value.startsWith('--')) {
+        throw new Error('Expected --config <path> [--allow-empty-profiles]');
+      }
+      configPath = value;
+      i += 1;
+      continue;
+    }
+    if (arg === '--allow-empty-profiles') {
+      if (allowEmptyProfiles) {
+        throw new Error('Expected --config <path> [--allow-empty-profiles]');
+      }
+      allowEmptyProfiles = true;
+      continue;
+    }
+    throw new Error('Expected --config <path> [--allow-empty-profiles]');
+  }
+  if (!configPath) throw new Error('Expected --config <path> [--allow-empty-profiles]');
+  const server = createSharedBridge(
+    await readSharedRunnerConfiguration(configPath, { allowEmptyProfiles }),
+  );
   const transport = new StdioServerTransport();
   let finish!: () => void;
   const stopped = new Promise<void>((resolve) => {

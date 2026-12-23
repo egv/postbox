@@ -58,6 +58,10 @@ import {
   readSkills,
   writePrivate,
 } from './postbox-files';
+import {
+  loadVerificationInstallation,
+  type LoadedVerificationInstallation,
+} from '../config/verification-installation';
 import { poolHttpUrl, readPoolJson } from './pool-network';
 import { ClaudexorManager, type ClaudexorRuntimeOptions } from '../services/claudexor-manager';
 import { runFactoryMcp } from './factory-mcp';
@@ -75,7 +79,7 @@ const USAGE = `Usage
   postbox invite create --repo org/repo [--roles dev,reviewer,qa] [--capabilities tag1,tag2] [--max-slots N] [--coordinator URL]
   postbox join URL --invite CODE [--yes] [--slots N] [--capabilities tag1,tag2]
   postbox key add --provider glm|kimi [--label ...] [--daily-budget-usd N] [--rpm-cap N] [--coordinator URL]
-  postbox up
+  postbox up [--verification-config PATH]
   postbox status [--json]
   postbox pause
   postbox resume
@@ -587,12 +591,52 @@ async function joinPool(context: Context, args: string[], signal: AbortSignal) {
 }
 
 /** A built runner, plus the claudexord it may own: the caller stops that daemon on exit. */
+interface MakeRunnerOptions {
+  turns?: HeldTurns;
+  purpose: 'up' | 'preflight';
+  verificationConfigFile?: string;
+}
+
+function parseUpArgs(args: string[]): { verificationConfigFile?: string } {
+  const { positionals, tokens, values } = parseArgs({
+    args,
+    strict: true,
+    allowPositionals: true,
+    tokens: true,
+    options: { 'verification-config': { type: 'string' } },
+  });
+  if (positionals.length > 0) throw new Error(USAGE);
+  const flagTokens = tokens.filter(
+    (token) => token.kind === 'option' && token.name === 'verification-config',
+  );
+  if (flagTokens.length > 1) throw new Error('--verification-config may only be specified once');
+  const raw = values['verification-config'];
+  if (raw !== undefined && raw.trim().length === 0)
+    throw new Error('--verification-config requires a file path');
+  return raw === undefined ? {} : { verificationConfigFile: raw };
+}
+
+function resolveVerificationConfigFile(
+  env: NodeJS.ProcessEnv,
+  flagPath: string | undefined,
+): string | undefined {
+  const envPath = env.POSTBOX_VERIFICATION_CONFIG_FILE;
+  if (envPath !== undefined && envPath.trim().length === 0)
+    throw new Error('POSTBOX_VERIFICATION_CONFIG_FILE must not be empty');
+  if (envPath !== undefined && flagPath !== undefined && envPath !== flagPath)
+    throw new Error(
+      'Conflicting verification config sources: --verification-config differs from POSTBOX_VERIFICATION_CONFIG_FILE',
+    );
+  return flagPath ?? envPath;
+}
+
 interface BuiltRunner {
   runner: SharedRunner;
   gitAuthentication: TurnkeyRunnerOptions['gitAuthentication'];
   /** Every provider this host could run, as detected for this runner. */
   providers: Array<{ id: ProviderDriverId; executable: string }>;
   claudexor?: ClaudexorRuntime;
+  verification?: LoadedVerificationInstallation;
 }
 
 /**
@@ -603,11 +647,11 @@ async function makeRunner(
   context: Context,
   settings: PoolJoinConfig,
   signal: AbortSignal,
-  turns?: HeldTurns,
+  options: MakeRunnerOptions,
 ): Promise<BuiltRunner> {
   const claudexor = claudexorConfig(context);
   try {
-    return await assembleRunner(context, settings, signal, claudexor, turns);
+    return await assembleRunner(context, settings, signal, claudexor, options);
   } catch (error) {
     await claudexor?.manager?.stopAll();
     throw error;
@@ -619,7 +663,7 @@ async function assembleRunner(
   settings: PoolJoinConfig,
   signal: AbortSignal,
   claudexor: ClaudexorRuntime | undefined,
-  turns?: HeldTurns,
+  options: MakeRunnerOptions,
 ): Promise<BuiltRunner> {
   const coordinator = origin(settings.coordinatorUrl);
   const credentialFile = scopeCredential(context, settings.scopeId);
@@ -665,6 +709,26 @@ async function assembleRunner(
     artifactOrigins: settings.artifactOrigins ?? [coordinator.origin],
   };
   await bearer(credentialFile);
+  const verificationConfigFile =
+    options.purpose === 'up'
+      ? resolveVerificationConfigFile(context.env, options.verificationConfigFile)
+      : undefined;
+  const verification = verificationConfigFile
+    ? loadVerificationInstallation(verificationConfigFile, {
+        scopeId: settings.scopeId,
+        hostId: settings.hostId,
+        credentialFile,
+        hasProviderProfiles: true,
+        checkoutRoots: [
+          context.home,
+          ...runnerConfig.workspaces.map((workspace) => workspace.root),
+        ],
+      })
+    : undefined;
+  if (verification && verification.mode !== 'producer_defer') {
+    verification.dispose();
+    throw new Error('verification installation: postbox up only supports producer_defer mode');
+  }
   const image = context.env.POSTBOX_CHECK_IMAGE;
   const depsRoot = context.env.POSTBOX_CHECK_DEPS_ROOT;
   const rescueSha = context.env.POSTBOX_RESCUE_SHA;
@@ -699,14 +763,24 @@ async function assembleRunner(
       );
     },
   };
-  return {
-    runner: new SharedRunner(runnerConfig, {
+  const { turns } = options;
+  let runner: SharedRunner;
+  try {
+    runner = new SharedRunner(runnerConfig, {
       turnkey,
+      ...(verification ? { verificationReadiness: verification.verificationReadiness } : {}),
       onEvent: createRunnerEventHandler(context.io.stderr, turns),
-    }),
+    });
+  } catch (error) {
+    verification?.dispose();
+    throw error;
+  }
+  return {
+    runner,
     gitAuthentication: turnkey.gitAuthentication,
     providers,
     claudexor,
+    verification,
   };
 }
 
@@ -951,11 +1025,16 @@ export function drainDeadline(now: () => number = Date.now, graceMs = DRAIN_GRAC
   };
 }
 
-async function up(context: Context, shutdown: Shutdown) {
+async function up(
+  context: Context,
+  shutdown: Shutdown,
+  options?: { verificationConfigFile?: string },
+) {
   const { cancel, drain } = shutdown;
   let runner: SharedRunner | undefined;
   // A managed claudexord lives exactly as long as this runner.
   let claudexor: ClaudexorRuntime | undefined;
+  let verification: LoadedVerificationInstallation | undefined;
   // Only a second signal cancels active turns; the first one starts a drain.
   const stop = () => void runner?.stop().catch(() => {});
   // Intake closes the moment a drain is requested, inside the signal handler, so
@@ -966,7 +1045,11 @@ async function up(context: Context, shutdown: Shutdown) {
   try {
     const settings = await config(context);
     const turns = heldTurns();
-    ({ runner, claudexor } = await makeRunner(context, settings, cancel, turns));
+    ({ runner, claudexor, verification } = await makeRunner(context, settings, cancel, {
+      turns,
+      purpose: 'up',
+      verificationConfigFile: options?.verificationConfigFile,
+    }));
     if (cancel.aborted) return;
     let displayed = '';
     let started = false;
@@ -1031,6 +1114,7 @@ async function up(context: Context, shutdown: Shutdown) {
     cancel.removeEventListener('abort', stop);
     drain.removeEventListener('abort', closeIntake);
     await runner?.stop();
+    verification?.dispose();
     await claudexor?.manager?.stopAll();
     if (runner) await writePrivate(statePath(context), JSON.stringify({ online: false }));
   }
@@ -1038,7 +1122,9 @@ async function up(context: Context, shutdown: Shutdown) {
 
 async function preflight(context: Context, signal: AbortSignal) {
   const settings = await config(context);
-  const { gitAuthentication, providers, claudexor } = await makeRunner(context, settings, signal);
+  const { gitAuthentication, providers, claudexor } = await makeRunner(context, settings, signal, {
+    purpose: 'preflight',
+  });
   try {
     await runGit(context.home, ['--version']);
     if (gitAuthentication) await gitAuthentication.token();
@@ -1257,12 +1343,21 @@ export async function runPostbox(
     };
     if (command === 'invite' && rest[0] === 'create') await inviteCreate(context, rest.slice(1));
     else if (command === 'key' && rest[0] === 'add') await keyAdd(context, rest.slice(1));
-    else if (command === 'join' || (command === 'up' && !rest.length)) {
+    else if (command === 'join' || command === 'up') {
+      const upOptions =
+        command === 'up'
+          ? {
+              verificationConfigFile: resolveVerificationConfigFile(
+                env,
+                parseUpArgs(rest).verificationConfigFile,
+              ),
+            }
+          : undefined;
       const release = await lockHome(context.home);
       try {
         if (command === 'join')
           await joinPool(context, rest, AbortSignal.any([controller.signal, draining.signal]));
-        else await up(context, { cancel: controller.signal, drain: draining.signal });
+        else await up(context, { cancel: controller.signal, drain: draining.signal }, upOptions);
       } finally {
         await release();
       }

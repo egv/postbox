@@ -28,6 +28,7 @@ import { PoolInvitesService } from '../services/pool-invites';
 import { PortalAuthService } from '../services/portal-auth';
 import { SHARED_REPO_PATHS_ENV, parseSharedRepoPaths } from '../services/shared';
 import { SqliteStore } from '../store/sqlite/sqlite-store';
+import { canonicalCrewPayload } from '../store/store';
 import { isCoordinatorInitCommand, runCoordinatorCli } from './coordinator-init';
 import { poolHttpUrl, readPoolJson } from './pool-network';
 
@@ -170,11 +171,12 @@ function resolveVaultKeyPath(
 /**
  * Merge a reloaded registry section into the live array IN PLACE: the shared services read
  * `shared.credentials` / `acceptedDesigns` by reference on every authenticate/authorize pass, so
- * identity must be preserved. Same-key entries are updated on their existing object, new ones are
- * appended, and entries that left the file are dropped — while runtime entries that never came
- * from the file (pool-invite credentials) are kept untouched.
+ * identity must be preserved. Same-key entries are updated on their existing object (deleting
+ * omitted optional properties so stale grants can never persist), new ones are appended, and
+ * entries that left the file are dropped — while runtime entries that never came from the file
+ * (pool-invite credentials) are kept untouched.
  */
-function mergeRegistry<T>(
+function mergeRegistry<T extends object>(
   live: T[],
   next: T[],
   configBacked: Set<string>,
@@ -187,8 +189,14 @@ function mergeRegistry<T>(
   }
   for (const entry of next) {
     const current = live.find((candidate) => keyOf(candidate) === keyOf(entry));
-    if (current) Object.assign(current, entry);
-    else live.push(entry);
+    if (current) {
+      for (const key of Object.keys(current)) {
+        if (!Object.prototype.hasOwnProperty.call(entry, key)) {
+          delete (current as Record<string, unknown>)[key];
+        }
+      }
+      Object.assign(current, entry);
+    } else live.push(entry);
   }
   configBacked.clear();
   for (const entry of next) configBacked.add(keyOf(entry));
@@ -200,6 +208,8 @@ function mergeRegistry<T>(
  * merged in place so the running coordinator starts polling the new repository without a restart
  * and existing scopes keep working. A file that fails strict validation is never applied; the
  * current registry stays and a warning is logged (paths and counts only, never contents).
+ * Changes to `approvedProfileManifests` or `verifierKeys` require a clean restart so trust is
+ * never partially mixed at runtime.
  * Returns the stop function; the timer is unref'd so it never keeps the process alive.
  *
  * `backing` must be captured with `registryBacking()` BEFORE any service hydrates runtime
@@ -213,6 +223,8 @@ export function watchSharedConfiguration(
 ): () => void {
   const configBacked = backing.credentials;
   const designBacked = backing.designs;
+  const bootApprovedProfileManifests = canonicalCrewPayload(shared.approvedProfileManifests);
+  const bootVerifierKeys = canonicalCrewPayload(shared.verifierKeys);
   let stamp = configStamp(path);
   let warned = stamp;
   const sync = () => {
@@ -240,6 +252,21 @@ export function watchSharedConfiguration(
         logger.warn(
           { path },
           'shared configuration belongs to a different collaboration; keeping the current registry',
+        );
+      }
+      return;
+    }
+    // Verification trust fields (manifests and public verifier keys) require a restart; reject
+    // the entire reload atomically so credentials/designs never mix with changed trust anchors.
+    if (
+      canonicalCrewPayload(reloaded.approvedProfileManifests) !== bootApprovedProfileManifests ||
+      canonicalCrewPayload(reloaded.verifierKeys) !== bootVerifierKeys
+    ) {
+      if (warned !== next) {
+        warned = next;
+        logger.warn(
+          { path },
+          'shared verification trust configuration changed; restart required; keeping the current registry',
         );
       }
       return;
