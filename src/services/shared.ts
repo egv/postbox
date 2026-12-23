@@ -11750,33 +11750,57 @@ export class SharedService {
     if (!metadata.deliveryPr || metadata.deliveryPr.mergedAt || metadata.reconciliation?.blocked) {
       return;
     }
+    const shouldAutoMerge = Boolean(this.config.autoMergePullRequests);
+    const hasDownstreamWaiters =
+      shouldAutoMerge ||
+      this.store.listCrossCrewDependencies(this.tenantId, scope.scopeId, {
+        upstreamRunId: context.run.id,
+        state: 'waiting',
+      }).length > 0;
+    if (!shouldAutoMerge && !hasDownstreamWaiters) {
+      return;
+    }
     const pr = metadata.deliveryPr;
     const github = this.github();
     let merged = false;
     let mergeCommitSha: string | undefined;
-    if (this.config.autoMergePullRequests && github.mergePullRequestIfReady) {
-      const mergeResult = await github.mergePullRequestIfReady(
-        scope,
-        {
-          prNumber: pr.prNumber,
-          expectedHeadSha: pr.headSha,
-          mergeMethod: 'squash',
-        },
-        authorize,
+    try {
+      if (shouldAutoMerge && github.mergePullRequestIfReady) {
+        const mergeResult = await github.mergePullRequestIfReady(
+          scope,
+          {
+            prNumber: pr.prNumber,
+            expectedHeadSha: pr.headSha,
+            mergeMethod: 'squash',
+          },
+          authorize,
+        );
+        if (mergeResult.merged) {
+          merged = true;
+          mergeCommitSha = mergeResult.sha;
+        }
+      }
+      if (!merged && github.getPullRequestStatus) {
+        authorize();
+        const status = await github.getPullRequestStatus(scope, pr.prNumber);
+        authorize();
+        if (status.merged) {
+          merged = true;
+          mergeCommitSha = status.mergeCommitSha;
+        }
+      }
+    } catch (error) {
+      if (
+        !(error instanceof PostboxError) ||
+        !['NOT_FOUND', 'EXTERNAL_UNAVAILABLE'].includes(error.code)
+      ) {
+        throw error;
+      }
+      logger.warn(
+        { correlationId, runId: context.run.id, prNumber: pr.prNumber, code: error.code },
+        'Delivery PR merge status poll deferred',
       );
-      if (mergeResult.merged) {
-        merged = true;
-        mergeCommitSha = mergeResult.sha;
-      }
-    }
-    if (!merged && github.getPullRequestStatus) {
-      authorize();
-      const status = await github.getPullRequestStatus(scope, pr.prNumber);
-      authorize();
-      if (status.merged) {
-        merged = true;
-        mergeCommitSha = status.mergeCommitSha;
-      }
+      return;
     }
     if (!merged) return;
     this.store.transaction(() => {

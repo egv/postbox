@@ -1195,6 +1195,40 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
           throw error;
         }
       }
+      try {
+        const checksReply = await this.request(
+          repoPath + '/commits/' + input.expectedHeadSha + '/check-runs?per_page=100',
+          token,
+        );
+        const checksObj = object(checksReply.value);
+        const checkRuns = Array.isArray(checksObj.check_runs) ? checksObj.check_runs : [];
+        const failedConclusions = new Set([
+          'failure',
+          'timed_out',
+          'cancelled',
+          'action_required',
+          'startup_failure',
+        ]);
+        for (const item of checkRuns) {
+          const run = object(item);
+          if (text(run.status) !== 'completed') {
+            return { merged: false, reason: 'checks_pending' };
+          }
+          const conclusion = text(run.conclusion);
+          if (conclusion && failedConclusions.has(conclusion)) {
+            return { merged: false, reason: 'checks_failed' };
+          }
+        }
+      } catch (error) {
+        const statusCode =
+          error instanceof GitHubFailure ? failureHttpStatus.get(error) : undefined;
+        const canBypassChecksRead =
+          error instanceof GitHubFailure &&
+          (error.code === 'NOT_FOUND' || (error.code === 'FORBIDDEN' && statusCode === 403));
+        if (!canBypassChecksRead) {
+          throw error;
+        }
+      }
       authorize();
       try {
         const reply = await this.request(
