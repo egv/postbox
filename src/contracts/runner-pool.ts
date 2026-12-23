@@ -308,6 +308,7 @@ const publicationOutput = Type.Union([
         Type.Object(
           {
             ...publicationTarget,
+            sourceAttempt: Type.Optional(counter),
             baseSha: gitSha,
             artifacts: Type.Array(sharedArtifact),
           },

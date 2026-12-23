@@ -20,6 +20,7 @@ import {
 import {
   activeOrClearedRecheckForTask,
   activeRecheckForTask,
+  boundRecheckForTaskReview,
 } from '../domain/factory-legacy-recovery';
 import { sharedInitialPlan, amendTaskGraph } from '../domain/taskgraph';
 import { redactSnippet } from '../domain/credential-plane';
@@ -7195,7 +7196,26 @@ export class SharedService {
       return false;
     const coordination = metadata.coordination!;
     const producer = coordination.assignments.find((a) => a.assignmentId === outcome.assignmentId);
-    const clearedRecheck = activeOrClearedRecheckForTask(metadata, task);
+    const anyRecheck = activeOrClearedRecheckForTask(metadata, task);
+    const clearedRecheck = anyRecheck
+      ? boundRecheckForTaskReview({ metadata, task, mode: 'cleared' })
+      : undefined;
+    if (anyRecheck && !clearedRecheck) return false;
+    if (clearedRecheck) {
+      const attemptGit = this.store.getTaskAttemptGit(
+        this.tenantId,
+        metadata.runId,
+        task.id,
+        clearedRecheck.sourceAttempt,
+      );
+      if (
+        !attemptGit ||
+        attemptGit.baseSha !== clearedRecheck.baseSha ||
+        attemptGit.reviewedSha !== clearedRecheck.commitSha
+      ) {
+        return false;
+      }
+    }
     const producerAccepted =
       producer?.kind === 'work' &&
       (producer.state === 'completed' ||
@@ -7207,6 +7227,7 @@ export class SharedService {
       (review) =>
         review.attempt === task.attempt &&
         review.decision === 'SHIP' &&
+        (!clearedRecheck || review.id === clearedRecheck.clearedByReviewId) &&
         coordination.reviewBindings.some((binding) => {
           if (
             binding.reviewId !== review.id ||
@@ -8390,11 +8411,38 @@ export class SharedService {
               .concat(qaFailure.findings.map((finding) => finding.title + ': ' + finding.detail))
               .join('\n')
           : '';
+    let recheckSourceAttempt: number | undefined;
+    if (kind === 'review') {
+      const boundRecheck = boundRecheckForTaskReview({
+        metadata: context.metadata,
+        task,
+        mode: 'review_ready',
+      });
+      if (boundRecheck) {
+        const attemptGit = this.store.getTaskAttemptGit(
+          this.tenantId,
+          runId,
+          task.id,
+          boundRecheck.sourceAttempt,
+        );
+        if (
+          assignment.attempt === task.attempt &&
+          assignment.sourceDigest === boundRecheck.sourceDigest &&
+          assignment.checksDigest === boundRecheck.checksDigest &&
+          attemptGit &&
+          attemptGit.baseSha === boundRecheck.baseSha &&
+          attemptGit.reviewedSha === boundRecheck.commitSha
+        ) {
+          recheckSourceAttempt = boundRecheck.sourceAttempt;
+        }
+      }
+    }
     return {
       ...common,
       kind,
       taskId: task.id,
       attempt: task.attempt,
+      ...(recheckSourceAttempt !== undefined ? { sourceAttempt: recheckSourceAttempt } : {}),
       requiredChecks: assignment.requiredChecks,
       ...(context.metadata.taskLabels[task.id]?.deliveryMode
         ? { deliveryMode: context.metadata.taskLabels[task.id]!.deliveryMode }
@@ -12731,17 +12779,35 @@ export class SharedService {
           producer.memberId !== authed.assignment.memberId,
         'independent reviewer required',
       );
+      const anyRecheck = activeOrClearedRecheckForTask(authed.metadata, task);
+      const reviewRecheck = anyRecheck
+        ? boundRecheckForTaskReview({ metadata: authed.metadata, task, mode: 'review_ready' })
+        : undefined;
+      if (anyRecheck && !reviewRecheck) {
+        throw new PostboxError('STALE_ASSIGNMENT', 'review recheck binding is no longer valid');
+      }
+      const reviewWorkAttempt = reviewRecheck ? reviewRecheck.sourceAttempt : task.attempt;
       const attemptGit = this.store.getTaskAttemptGit(
         this.tenantId,
         authed.run.id,
         task.id,
-        task.attempt,
+        reviewWorkAttempt,
       );
       if (!attemptGit?.reviewedSha) {
         throw new PostboxError(
           'DEPENDENCY_BLOCKED',
           'pinned task attempt reviewedSha is required for review verification recovery',
         );
+      }
+      if (
+        reviewRecheck &&
+        (outcome.assignmentId !== reviewRecheck.priorProducerAssignmentId ||
+          outcome.sourceDigest !== reviewRecheck.sourceDigest ||
+          outcome.checksDigest !== reviewRecheck.checksDigest ||
+          attemptGit.baseSha !== reviewRecheck.baseSha ||
+          attemptGit.reviewedSha !== reviewRecheck.commitSha)
+      ) {
+        throw new PostboxError('STALE_ASSIGNMENT', 'review recheck git or outcome drifted');
       }
       const repositoryPath = this.sharedRepoPaths.get(
         `${authed.scope.owner}/${authed.scope.repository}`.toLowerCase(),
@@ -12763,7 +12829,7 @@ export class SharedService {
         assignmentId: authed.assignment.assignmentId,
         leaseRevision: authed.assignment.leaseRevision,
         taskId: task.id,
-        workAttempt: task.attempt,
+        workAttempt: reviewWorkAttempt,
         baseSha: attemptGit.baseSha,
         commitSha: attemptGit.reviewedSha,
         sourceDigest: outcome.sourceDigest,
@@ -12771,6 +12837,7 @@ export class SharedService {
         originalProducerUserId: producer.userId,
         policy,
         policyDigest: policy.policyDigest,
+        transferKey: reviewRecheck?.transferKey,
         repositoryPath,
       };
     });
@@ -12846,7 +12913,8 @@ export class SharedService {
       },
     );
     const requiredChecksDigest = sha256(canonicalCrewPayload(expectedEntries));
-    const transferKey = `review-${sha256(canonicalCrewPayload(target)).slice(0, 32)}`;
+    const transferKey =
+      pre.transferKey ?? `review-${sha256(canonicalCrewPayload(target)).slice(0, 32)}`;
     const plannedJobs = requiredChecks.map((checkId) => {
       const pin = pre.policy.checks[checkId]!;
       const inputsDigest = resolveAuthoritativeWorkInputsDigest(this.config, pin, checkId);
@@ -12895,12 +12963,39 @@ export class SharedService {
             throw new PostboxError('CONFLICT', 'verification policy drifted during review block');
           }
           const task = this.store.getTask(this.tenantId, input.taskId)!;
-          if (task.attempt !== pre.workAttempt) {
+          const anyRecheck = activeOrClearedRecheckForTask(context.metadata, task);
+          const reviewRecheck = anyRecheck
+            ? boundRecheckForTaskReview({ metadata: context.metadata, task, mode: 'review_ready' })
+            : undefined;
+          if (anyRecheck && !reviewRecheck) {
+            throw new PostboxError(
+              'STALE_ASSIGNMENT',
+              'review recheck binding changed during review block',
+            );
+          }
+          const expectedWorkAttempt = reviewRecheck ? reviewRecheck.sourceAttempt : task.attempt;
+          if (expectedWorkAttempt !== pre.workAttempt) {
             throw new PostboxError('STALE_ASSIGNMENT', 'task attempt changed during review block');
           }
           const outcome = this.outcomeFor(context.metadata, task);
           if (!outcome?.sourceDigest || outcome.sourceDigest !== pre.sourceDigest) {
             throw new PostboxError('STALE_ASSIGNMENT', 'review source changed during review block');
+          }
+          const attemptGit = this.store.getTaskAttemptGit(
+            this.tenantId,
+            context.run.id,
+            task.id,
+            expectedWorkAttempt,
+          );
+          if (
+            !attemptGit ||
+            attemptGit.baseSha !== pre.baseSha ||
+            attemptGit.reviewedSha !== pre.commitSha
+          ) {
+            throw new PostboxError(
+              'STALE_ASSIGNMENT',
+              'review git state drifted during review block',
+            );
           }
           const producer = context.coordination.assignments.find(
             (entry) => entry.assignmentId === outcome.assignmentId,
