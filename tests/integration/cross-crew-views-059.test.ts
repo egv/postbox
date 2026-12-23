@@ -1,6 +1,12 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Value } from '@sinclair/typebox/value';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { loadConfig } from '../../src/config/config';
-import { sharedDefinition } from '../../src/contracts/shared';
+import { parseSharedInput, sharedDefinition } from '../../src/contracts/shared';
 import { conforms } from '../../src/contracts/validation';
 import { FakeClock } from '../../src/domain/clock';
 import type {
@@ -15,6 +21,7 @@ import type {
   SharedRunRecord,
 } from '../../src/domain/shared';
 import type { TaskDecisionRecord } from '../../src/domain/wave1-types';
+import { createSharedBridge } from '../../src/mcp/shared-bridge';
 import { buildServices } from '../../src/services/container';
 import { MemoryStore } from '../../src/store/memory';
 import { SqliteStore } from '../../src/store/sqlite/sqlite-store';
@@ -23,6 +30,7 @@ import {
   envelope,
   grantInput,
   hash,
+  mcpResult,
   registerInput,
   scopeInput,
   tenant,
@@ -111,6 +119,83 @@ const outcome = (patch: Partial<SharedOutcomeRecord> = {}): SharedOutcomeRecord 
   completedAt: now,
   ...patch,
 });
+
+/** Exercise the production bridge validator without opening a network listener. */
+async function bridgeStatus(view: unknown) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'cross-crew-views-059-')));
+  const credentialFile = join(root, 'credential');
+  const client = new Client({ name: 'cross-crew-views-059', version: '1.0' });
+  const server = createSharedBridge({
+    coordinatorUrl: 'https://coordinator.invalid',
+    credentialFile,
+    scopeId: 'scope',
+    hostId: 'host',
+    agentId: 'agent',
+    maxConcurrent: 1,
+    workspaces: [],
+    profiles: [],
+    artifactOrigins: [],
+  });
+  const fetch = vi
+    .spyOn(globalThis, 'fetch')
+    .mockImplementation(
+      async () =>
+        new Response(JSON.stringify(view), { headers: { 'content-type': 'application/json' } }),
+    );
+  try {
+    await writeFile(credentialFile, tokens.operator, { mode: 0o600 });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    return await mcpResult(client, 'status', {
+      contractVersion: '1.0',
+      correlationId: 'views-059',
+      runId: 'local',
+    });
+  } finally {
+    fetch.mockRestore();
+    await client.close();
+    await server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+const declarationLevels = ['run', 'task', 'relation', 'task relation'] as const;
+function planWithContracts(level: (typeof declarationLevels)[number], contracts: unknown) {
+  const fields = level.endsWith('relation')
+    ? { peerRelations: [{ kind: 'sequence', targetRunId: 'peer', contracts }] }
+    : { contracts };
+  const taskScoped = level.startsWith('task');
+  return {
+    ...envelope('unicode-plan'),
+    runId: 'local',
+    expectedRevision: 0,
+    sessionId: 'session',
+    generation: 0,
+    assignmentId: 'assignment',
+    token: 't'.repeat(43),
+    processInstanceId: 'planner',
+    planningAttempt: 0,
+    designManifestDigest: hash('design'),
+    designReviewReceiptId: 'receipt',
+    expectedDesignRegistryRevision: 0,
+    ...(!taskScoped ? fields : {}),
+    tasks: [
+      {
+        key: 'selected',
+        title: 'Selected task',
+        description: 'Implement the selected task',
+        dependsOn: [],
+        substantial: false,
+        integration: true,
+        role: 'worker',
+        capabilities: [],
+        reviewCapabilities: [],
+        ...(taskScoped ? fields : {}),
+      },
+    ],
+  };
+}
 
 async function harness(store: Store) {
   const clock = new FakeClock(new Date(now));
@@ -338,6 +423,85 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew shared views', (kind
       ]),
     });
   });
+
+  it.each(declarationLevels)(
+    'preserves accepted Unicode %s contracts through the MCP bridge',
+    async (level) => {
+      const h = await setup();
+      const contracts = [
+        '🔧'.repeat(256),
+        'a'.repeat(128) + '🔧'.repeat(128),
+        'a'.repeat(255) + '\n',
+        '\ud800'.repeat(256),
+      ];
+      const input = planWithContracts(level, contracts);
+      const parsed = parseSharedInput('plan', input);
+      expect(parsed).toEqual(input);
+      const metadata = store.getSharedRun(tenant, 'local')!;
+      const taskScoped = level.startsWith('task');
+      const source = taskScoped ? parsed.tasks[0]! : parsed;
+      const fields = level.endsWith('relation')
+        ? { peerRelations: source.peerRelations }
+        : { contracts: source.contracts };
+      Object.assign(taskScoped ? metadata.taskLabels['local:selected']! : metadata, fields);
+      store.putSharedRun(metadata);
+      const view = await h.status();
+      expect(view).toMatchObject(
+        taskScoped
+          ? {
+              tasks: expect.arrayContaining([
+                expect.objectContaining({ taskId: 'local:selected', ...fields }),
+              ]),
+            }
+          : fields,
+      );
+      for (const name of ['RunView', 'StatusView']) {
+        expect(conforms(sharedDefinition(name), view)).toBe(true);
+      }
+      expect(await bridgeStatus(view)).toEqual({ isError: false, body: view });
+      for (const name of ['RunView', 'StatusView']) {
+        expect(Value.Check(sharedDefinition(name), view)).toBe(true);
+      }
+    },
+  );
+
+  it.each(declarationLevels)(
+    'retains the input and bridge bounds for invalid %s contracts',
+    async (level) => {
+      const h = await setup();
+      for (const contracts of [
+        ['🔧'.repeat(257)],
+        ['a'.repeat(257)],
+        ['a'.repeat(128) + '🔧'.repeat(129)],
+        ['🔧'.repeat(256) + '\n'],
+        ['\ud800'.repeat(257)],
+        [''],
+        [' \n\t'],
+        [42],
+        Array.from({ length: 33 }, () => 'API'),
+      ]) {
+        const input = planWithContracts(level, contracts);
+        expect(() => parseSharedInput('plan', input)).toThrowError(
+          expect.objectContaining({ code: 'BAD_REQUEST' }),
+        );
+        const metadata = store.getSharedRun(tenant, 'local')!;
+        const fields = level.endsWith('relation')
+          ? { peerRelations: [{ kind: 'sequence', targetRunId: 'peer', contracts }] }
+          : { contracts };
+        Object.assign(
+          level.startsWith('task') ? metadata.taskLabels['local:selected']! : metadata,
+          fields,
+        );
+        store.putSharedRun(metadata);
+        const view = await h.status();
+        for (const name of ['RunView', 'StatusView']) {
+          expect(conforms(sharedDefinition(name), view)).toBe(false);
+          expect(Value.Check(sharedDefinition(name), view)).toBe(false);
+        }
+        await expect(bridgeStatus(view)).rejects.toThrow('coordinator response unknown');
+      }
+    },
+  );
 
   it('exposes waiting dependencies from either endpoint without changing readiness or ledger state', async () => {
     const h = await setup();

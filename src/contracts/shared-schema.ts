@@ -19,7 +19,20 @@ const object = (properties: Record<string, unknown>, required = Object.keys(prop
   required,
 });
 const territory = { type: 'array', items: { type: 'string' } };
-const contracts = list(string(256), 32);
+// JSON Schema lengths count code points, but the bridge's Value.Check counts UTF-16
+// units. Count pairs and unpaired units explicitly, with disjoint alternatives so
+// oversized astral strings cannot backtrack into individual surrogate halves.
+const contracts = list(
+  {
+    type: 'string',
+    minLength: 1,
+    pattern:
+      '^(?=[\\s\\S]*\\S)' +
+      '(?:[\\uD800-\\uDBFF][\\uDC00-\\uDFFF]|[^\\uD800-\\uDBFF]|[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])){1,256}' +
+      '(?![\\s\\S])',
+  },
+  32,
+);
 const crossCrewDeclarations = {
   territory,
   contracts,
