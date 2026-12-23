@@ -87,7 +87,14 @@ import {
 } from './verification-profiles';
 import { matchGlob } from '../domain/placement-rules';
 import { isUnavailableVerificationReason } from '../domain/verification';
-import { WorkerCheckError, type WorkerChecks } from './worker-checks';
+import {
+  QA_FULL_SUITE_COMMANDS,
+  QA_FULL_SUITE_FAILED_STAGE,
+  WorkerCheckError,
+  isSafeQaTestPath,
+  type QaFullSuiteResult,
+  type WorkerChecks,
+} from './worker-checks';
 import {
   hasC3ResumeHeader,
   hasC3WorkChecksHeader,
@@ -3392,13 +3399,46 @@ export class SharedRunner {
         provider: driver.id,
         cwd: slot.path,
       });
+      let qaFullSuiteEvidence: QaFullSuiteResult | undefined;
       if ((review || assignment.kind === 'qa') && options.workerChecks) {
         const sha = review?.reviewedSha ?? assignment.reviewedIntegrationSha!;
         await options.workerChecks.prepare(slot);
         if (!(await this.canStart(job))) return;
-        await options.workerChecks.verify(slot, sha, assignment.context, job.controller.signal);
-        await verifyReviewerTree(slot.path, sha);
-        if (!(await this.canStart(job))) return;
+        if (assignment.kind === 'qa' && options.workerChecks.verifyQaFullSuite) {
+          const result = await options.workerChecks.verifyQaFullSuite(
+            slot,
+            sha,
+            job.controller.signal,
+            {
+              onOutputDigest: (nextDigest) => {
+                if (this.executionOpen(job)) job.outputDigest = nextDigest;
+              },
+            },
+          );
+          ensure(
+            result.reviewedIntegrationSha === sha &&
+              ((result.status === 'pass' &&
+                Array.isArray(result.commands) &&
+                result.commands.length === QA_FULL_SUITE_COMMANDS.length &&
+                result.commands.every((cmd, i) => cmd === QA_FULL_SUITE_COMMANDS[i])) ||
+                (result.status === 'test_failure' &&
+                  result.failedStage === QA_FULL_SUITE_FAILED_STAGE &&
+                  Array.isArray(result.failingTests) &&
+                  result.failingTests.length > 0 &&
+                  result.failingTests.length <= 50 &&
+                  result.failingTests.every(
+                    (path) => typeof path === 'string' && isSafeQaTestPath(path),
+                  ))),
+            'invalid QA full-suite precheck result',
+          );
+          await verifyReviewerTree(slot.path, sha);
+          if (!(await this.canStart(job))) return;
+          qaFullSuiteEvidence = result;
+        } else {
+          await options.workerChecks.verify(slot, sha, assignment.context, job.controller.signal);
+          await verifyReviewerTree(slot.path, sha);
+          if (!(await this.canStart(job))) return;
+        }
       }
       if (assignment.kind === 'work' && !correction?.slot) {
         if (options.rescueSha && !previousReviewedSha) {
@@ -3431,6 +3471,7 @@ export class SharedRunner {
           slot,
           pinned,
           correction?.code === 'NO_FREE_WORKTREE_SLOT' ? undefined : correction?.code,
+          qaFullSuiteEvidence,
         ),
         resumeSessionId: resume,
         signal: job.controller.signal,
@@ -3595,6 +3636,30 @@ export class SharedRunner {
             (verdict !== 'QA_PASS' || unavailableCheckIds === undefined),
           'invalid turnkey QA outcome',
         );
+        if (qaFullSuiteEvidence?.status === 'test_failure') {
+          ensure(verdict !== 'QA_PASS', 'QA_PASS rejected after full-suite assertion failure');
+          ensure(
+            !(verdict === 'QA_BLOCKED_VERIFICATION' && unavailableCheckIds?.includes('test')),
+            'QA_BLOCKED_VERIFICATION may not mark test unavailable after completed full-suite assertion failure',
+          );
+          if (verdict === 'QA_FAIL') {
+            const hasFailedCriterion = criteriaChecks.some(
+              (entry) =>
+                entry !== null &&
+                typeof entry === 'object' &&
+                (entry as { passed?: unknown }).passed === false,
+            );
+            const hasNonZeroCommandExit = commandEvidence.some((entry) => {
+              if (entry === null || typeof entry !== 'object') return false;
+              const exitCode = (entry as { exitCode?: unknown }).exitCode;
+              return typeof exitCode === 'number' && Number.isInteger(exitCode) && exitCode !== 0;
+            });
+            ensure(
+              hasFailedCriterion && hasNonZeroCommandExit,
+              'QA_FAIL after full-suite assertion failure requires a failed criterion and non-zero command evidence',
+            );
+          }
+        }
         await pool.release(slot);
         slot = undefined;
         outcome = {
@@ -3794,6 +3859,7 @@ export class SharedRunner {
     slot: WorktreeSlot,
     charter?: string,
     correction?: CorrectionCode,
+    qaFullSuiteEvidence?: QaFullSuiteResult,
   ) {
     const assignment = job.assignment;
     const instructions =
@@ -3828,7 +3894,17 @@ export class SharedRunner {
       ...(this.options.turnkey?.workerChecks &&
       (assignment.kind === 'review' || assignment.kind === 'qa')
         ? [
-            `Independent runner verification passed on ${slot.reviewedSha}: npm run typecheck, npm run lint, Vitest shared claims integration and changed/task-named test files. The runner used an offline disposable container. Both dependency sets are also preinstalled here. Inspect the exact diff and requirements independently. Do not write to this checkout or rerun listener tests in the read-only sandbox.`,
+            assignment.kind === 'qa' && qaFullSuiteEvidence
+              ? (() => {
+                  ensure(
+                    qaFullSuiteEvidence.reviewedIntegrationSha === slot.reviewedSha,
+                    'QA full-suite evidence SHA mismatch',
+                  );
+                  return qaFullSuiteEvidence.status === 'pass'
+                    ? `Independent runner full-suite QA verification passed on ${slot.reviewedSha}: ${qaFullSuiteEvidence.commands.join(' && ')}. The runner used an offline disposable container. Both dependency sets are also preinstalled here. Inspect the exact diff and requirements independently. Do not write to this checkout or rerun listener tests in the read-only sandbox.`
+                    : `Independent runner full-suite QA verification recorded completed Vitest assertion failures on ${slot.reviewedSha}: failed stage ${qaFullSuiteEvidence.failedStage}; failing test files: ${qaFullSuiteEvidence.failingTests.join(', ')}. The runner used an offline disposable container. No raw logs or provider verdict are included. Inspect the exact diff and requirements independently and report your own verdict; if returning QA_FAIL, include the runner-provided failing relative test path(s) in a failed criterion name or finding detail (not only in evidence or commandEvidence). Do not write to this checkout or rerun listener tests in the read-only sandbox.`;
+                })()
+              : `Independent runner verification passed on ${slot.reviewedSha}: npm run typecheck, npm run lint, Vitest shared claims integration and changed/task-named test files. The runner used an offline disposable container. Both dependency sets are also preinstalled here. Inspect the exact diff and requirements independently. Do not write to this checkout or rerun listener tests in the read-only sandbox.`,
           ]
         : []),
       assignment.context,

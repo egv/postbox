@@ -1,5 +1,13 @@
 import { generateKeyPairSync } from 'node:crypto';
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -510,5 +518,112 @@ describe('postbox up verification producer_defer opt-in and preflight isolation'
     expect(code2).toBe(0);
     expect(out2.stdout()).toContain('Git ready.');
     expect(coordinator.requests).toEqual([]);
+  });
+});
+
+describe('POSTBOX_QA_FULL_SUITE CLI opt-in and fail-closed prerequisites', () => {
+  const tempDirs: string[] = [];
+  const servers: Server[] = [];
+
+  const mkTemp = () => {
+    const dir = mkdtempSync(join(tmpdir(), 'postbox-qa-full-suite-'));
+    tempDirs.push(dir);
+    return dir;
+  };
+
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    while (servers.length) {
+      const s = servers.pop()!;
+      await new Promise<void>((resolve) => s.close(() => resolve()));
+    }
+    while (tempDirs.length) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  });
+
+  async function expectUpRejected(env: NodeJS.ProcessEnv, pattern: RegExp) {
+    let stopped = false;
+    const stop = setTimeout(() => {
+      if (!stopped) {
+        stopped = true;
+        process.emit('SIGINT', 'SIGINT');
+      }
+    }, 300);
+    try {
+      await expect(runPostbox(['up'], env, makeIo().io)).rejects.toThrow(pattern);
+    } finally {
+      stopped = true;
+      clearTimeout(stop);
+    }
+  }
+
+  function setRepoScope(home: string, repoScope: string) {
+    const cfgPath = join(home, 'config.json');
+    const cfg = JSON.parse(readFileSync(cfgPath, 'utf8')) as Record<string, unknown>;
+    cfg.repoScope = repoScope;
+    writePrivate(cfgPath, JSON.stringify(cfg, null, 2), 0o600);
+  }
+
+  it('fails closed on invalid POSTBOX_QA_FULL_SUITE values, missing check prerequisites, or non-egv/postbox scope, while defaulting OFF', async () => {
+    const root = mkTemp();
+    const coordinator = await startFakeCoordinator();
+    servers.push(coordinator.server);
+    const runner = createRunnerHome(root, coordinator.origin);
+    const image = 'a'.repeat(64);
+    const depsRoot = join(root, 'deps');
+    mkdirSync(depsRoot, { recursive: true });
+
+    // Invalid values reject before contacting coordinator even on egv/postbox with valid check vars.
+    setRepoScope(runner.home, 'egv/postbox');
+    for (const bad of ['0', 'true', 'yes', '2', ' 1 ']) {
+      await expectUpRejected(
+        {
+          ...runner.env,
+          POSTBOX_CHECK_IMAGE: image,
+          POSTBOX_CHECK_DEPS_ROOT: depsRoot,
+          POSTBOX_QA_FULL_SUITE: bad,
+        },
+        /POSTBOX_QA_FULL_SUITE/,
+      );
+    }
+
+    // Missing either prerequisite fails closed.
+    await expectUpRejected({ ...runner.env, POSTBOX_QA_FULL_SUITE: '1' }, /POSTBOX_QA_FULL_SUITE/);
+    await expectUpRejected(
+      { ...runner.env, POSTBOX_CHECK_IMAGE: image, POSTBOX_QA_FULL_SUITE: '1' },
+      /POSTBOX_CHECK|POSTBOX_QA_FULL_SUITE|Postbox check/i,
+    );
+    await expectUpRejected(
+      { ...runner.env, POSTBOX_CHECK_DEPS_ROOT: depsRoot, POSTBOX_QA_FULL_SUITE: '1' },
+      /POSTBOX_CHECK|POSTBOX_QA_FULL_SUITE|Postbox check/i,
+    );
+
+    // Non-egv/postbox scope fails closed even with both check vars.
+    setRepoScope(runner.home, 'acme/other');
+    await expectUpRejected(
+      {
+        ...runner.env,
+        POSTBOX_CHECK_IMAGE: image,
+        POSTBOX_CHECK_DEPS_ROOT: depsRoot,
+        POSTBOX_QA_FULL_SUITE: '1',
+      },
+      /egv\/postbox/,
+    );
+    expect(coordinator.requests).toEqual([]);
+
+    // Empty string defaults OFF cleanly on non-egv/postbox without check vars.
+    await runUpUntilRegistered(['up'], { ...runner.env, POSTBOX_QA_FULL_SUITE: '' }, coordinator);
+
+    // Valid egv/postbox + both check vars + POSTBOX_QA_FULL_SUITE=1 registers cleanly.
+    setRepoScope(runner.home, 'egv/postbox');
+    await runUpUntilRegistered(
+      ['up'],
+      {
+        ...runner.env,
+        POSTBOX_CHECK_IMAGE: image,
+        POSTBOX_CHECK_DEPS_ROOT: depsRoot,
+        POSTBOX_QA_FULL_SUITE: '1',
+      },
+      coordinator,
+    );
   });
 });

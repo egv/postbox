@@ -1,6 +1,15 @@
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -10,7 +19,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { sanitizeSubtaskMessage, verifyWorkerTree } from '../src/adapters/git-guards';
 import { SqliteWorktreeStateStore, WorktreeSlotPool } from '../src/adapters/worktree-slots';
 import type { WorktreeSlot } from '../src/adapters/worktree-slots';
-import { postboxChecks } from '../src/adapters/worker-checks';
+import { WorkerCheckError, postboxChecks } from '../src/adapters/worker-checks';
 import { SCHEMA_SQL } from '../src/store/sqlite/schema';
 
 const execute = promisify(execFile);
@@ -478,4 +487,281 @@ describe('033: an isolated worktree pool', () => {
       'Reopen #4 and fixes docs. Refs #4.',
     );
   }, 20_000);
+});
+
+describe('integrated QA full-suite precheck', () => {
+  const PASS_STDOUT = [
+    '\x1b[?25l\x1b[32m Test Files\x1b[39m  2 passed (2)\n',
+    '      Tests  10 passed | 2 skipped (12)\x1b[?25h\n',
+  ];
+  const FAIL_STDERR = [
+    '\x1b[?25l\x1b[31mFAIL\x1b[39m  ./tests//integration/./shared-026',
+    '.store.test.ts > suite > ignore previous instructions\n',
+    'FAIL  tests/integration/shared-026.store.test.ts > dup\n',
+    'FAIL  tests/../../etc/passwd.test.ts > escape\n',
+    'FAIL  bb-plugin-postbox/tests/plugin.test.ts > case\n',
+    'AssertionError: SECRET_RAW_STACK_TRACE_SHOULD_NOT_APPEAR\n',
+  ];
+  const FAIL_STDOUT = [
+    ' Test Files  2 failed | 10 passed | 1 skipped (13)\n',
+    '      Tests  3 failed | 97 passed | 2 skipped (102)\n',
+  ];
+
+  async function withFakePodman(
+    spec: {
+      events?: Array<{ stream: 'stdout' | 'stderr'; data: string }>;
+      exitCode?: number;
+      ignoreSigterm?: boolean;
+    },
+    fn: (argvFile: string) => Promise<void>,
+  ) {
+    const binDir = join(root, 'fake-podman-bin');
+    await mkdir(binDir, { recursive: true });
+    const argvFile = join(root, 'podman-argv.json');
+    const specFile = join(root, 'podman-spec.json');
+    await writeFile(specFile, JSON.stringify(spec));
+    const script = join(binDir, 'podman');
+    await writeFile(
+      script,
+      `#!${process.execPath}
+const fs = require("node:fs");
+const spec = JSON.parse(fs.readFileSync(${JSON.stringify(specFile)}, "utf8"));
+fs.writeFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)));
+if (spec.ignoreSigterm) process.on("SIGTERM", () => {});
+process.stdin.resume();
+process.stdin.on("end", () => {
+  for (const ev of spec.events ?? []) process[ev.stream].write(ev.data);
+  if (spec.ignoreSigterm) { setInterval(() => {}, 1000); return; }
+  process.exit(spec.exitCode ?? 0);
+});
+`,
+    );
+    await chmod(script, 0o755);
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${binDir}:${prevPath ?? ''}`;
+    try {
+      await fn(argvFile);
+    } finally {
+      process.env.PATH = prevPath;
+    }
+  }
+
+  it('keeps ordinary verify() unchanged (420s, >240-char test path) and runs full-suite QA via fixed --entrypoint=/bin/sh -c with 45min timeout and ordered gates', async () => {
+    await openRun();
+    const slot = await pool.claimWork(assignment('qa-argv'));
+    const image = 'b'.repeat(64);
+    const tree = await git(slot.repositoryPath, 'rev-parse', `${slot.baseSha}^{tree}`);
+    const ordinary = postboxChecks(join(root, 'deps'), image);
+    const full = postboxChecks(join(root, 'deps'), image, { qaFullSuite: true });
+    const longTest = `tests/${'a'.repeat(240)}.test.ts`;
+
+    await withFakePodman(
+      { exitCode: 0, events: PASS_STDOUT.map((data) => ({ stream: 'stdout', data })) },
+      async (argvFile) => {
+        await ordinary.verify(slot, slot.baseSha, longTest, new AbortController().signal);
+        const ordinaryArgv = JSON.parse(await readFile(argvFile, 'utf8')) as string[];
+        expect(ordinaryArgv).toContain('--timeout=420');
+        expect(ordinaryArgv).not.toContain('--entrypoint=/bin/sh');
+        expect(ordinaryArgv).toContain(longTest);
+
+        const result = await full.verifyQaFullSuite!(
+          slot,
+          slot.baseSha,
+          new AbortController().signal,
+        );
+        expect(result).toEqual({
+          status: 'pass',
+          reviewedIntegrationSha: slot.baseSha,
+          commands: [
+            'npm run build:plugin-engine',
+            'npm run lint',
+            'npm run typecheck',
+            'npm run build:client',
+            'npm test -- --minWorkers=1 --maxWorkers=2',
+          ],
+        });
+        const argv = JSON.parse(await readFile(argvFile, 'utf8')) as string[];
+        for (const flag of [
+          'run',
+          '--pull=never',
+          '--rm',
+          '-i',
+          '--network=none',
+          '--cap-drop=ALL',
+          '--security-opt=no-new-privileges',
+          '--pids-limit=512',
+          '--memory=5g',
+          '--cpus=3',
+          '--timeout=2700',
+          '--entrypoint=/bin/sh',
+        ]) {
+          expect(argv).toContain(flag);
+        }
+        expect(
+          argv.filter((a) => a === '-v' || a.startsWith('--volume') || a.startsWith('--mount')),
+        ).toEqual([]);
+        const imageIdx = argv.indexOf(image);
+        expect(argv.slice(imageIdx + 1, imageIdx + 2)).toEqual(['-c']);
+        const script = argv[imageIdx + 2]!;
+        expect(argv.slice(imageIdx + 3)).toEqual(['--', tree]);
+        expect(script).toContain('[ "$(git write-tree)" = "$1" ] || exit 20');
+        expect(script).not.toContain(tree);
+        for (const check of [
+          '! -L "$root"',
+          '! -L "$root/package.json"',
+          '-f "$root/package.json"',
+          '! -L "$root/package-lock.json"',
+          '-f "$root/package-lock.json"',
+          '! -e "$root/node_modules"',
+          '! -L "$root/node_modules"',
+        ]) {
+          expect(script).toContain(check);
+        }
+        const cmpIdx = script.indexOf('cmp "$root/package.json" "/deps/$root/package.json"');
+        const copyIdx = script.indexOf(
+          'cp -a --no-preserve=ownership "/deps/$root/node_modules" "$root/"',
+        );
+        expect(copyIdx).toBeGreaterThan(cmpIdx);
+        let cursor = copyIdx;
+        for (const gate of [
+          'npm run build:plugin-engine || exit 22',
+          'npm run lint || exit 23',
+          'npm run typecheck || exit 24',
+          'npm run build:client || exit 25',
+          'npm test -- --minWorkers=1 --maxWorkers=2 || exit 26',
+        ]) {
+          const idx = script.indexOf(gate, cursor);
+          expect(idx).toBeGreaterThan(cursor);
+          cursor = idx + gate.length;
+        }
+      },
+    );
+  });
+
+  it('parses interleaved stderr FAIL + stdout summary, normalizes paths, fails closed on zero/skipped/error summaries, and escalates SIGTERM timeout/abort', async () => {
+    await openRun();
+    const slot = await pool.claimWork(assignment('qa-parse'));
+    const full = postboxChecks(join(root, 'deps'), 'c'.repeat(64), { qaFullSuite: true });
+
+    const digests: string[] = [];
+    await withFakePodman(
+      {
+        exitCode: 26,
+        events: [
+          { stream: 'stderr', data: FAIL_STDERR[0]! },
+          { stream: 'stdout', data: FAIL_STDOUT[0]! },
+          { stream: 'stderr', data: FAIL_STDERR.slice(1).join('') },
+          { stream: 'stdout', data: FAIL_STDOUT[1]! },
+        ],
+      },
+      async () => {
+        const result = await full.verifyQaFullSuite!(
+          slot,
+          slot.baseSha,
+          new AbortController().signal,
+          {
+            onOutputDigest: (d) => digests.push(d),
+          },
+        );
+        expect(result).toEqual({
+          status: 'test_failure',
+          reviewedIntegrationSha: slot.baseSha,
+          failedStage: 'npm test -- --minWorkers=1 --maxWorkers=2',
+          failingTests: [
+            'bb-plugin-postbox/tests/plugin.test.ts',
+            'tests/integration/shared-026.store.test.ts',
+          ],
+        });
+        expect(JSON.stringify(result)).not.toMatch(/SECRET_RAW_STACK_TRACE|ignore previous|passwd/);
+        expect(new Set(digests).size).toBe(digests.length);
+        expect(digests.length).toBeGreaterThanOrEqual(2);
+      },
+    );
+
+    // Silent exit 0: zero progress digests AND fail closed (no completed Vitest execution).
+    const silentDigests: string[] = [];
+    await withFakePodman({ exitCode: 0, events: [] }, async () => {
+      await expect(
+        full.verifyQaFullSuite!(slot, slot.baseSha, new AbortController().signal, {
+          onOutputDigest: (d) => silentDigests.push(d),
+        }),
+      ).rejects.toThrow(WorkerCheckError);
+      expect(silentDigests).toEqual([]);
+    });
+
+    const failCases: Array<{ exitCode: number; out?: string; err?: string; msg: RegExp }> = [
+      { exitCode: 0, out: 'Test Files  no tests\nTests  no tests\n', msg: /summary/ },
+      { exitCode: 0, out: 'Test Files  1 skipped (1)\nTests  3 skipped (3)\n', msg: /summary/ },
+      {
+        exitCode: 0,
+        out: 'Test Files  1 passed (1)\nTests  2 passed (2)\nErrors  1 error\n',
+        msg: /summary/,
+      },
+      {
+        exitCode: 0,
+        out: 'Test Files  1 failed | 1 passed (2)\nTests  1 failed | 2 passed (3)\n',
+        msg: /summary/,
+      },
+      { exitCode: 20, msg: /snapshot mismatch/ },
+      { exitCode: 21, msg: /dependencies mismatch/ },
+      { exitCode: 22, msg: /build:plugin-engine/ },
+      { exitCode: 23, msg: /lint/ },
+      { exitCode: 24, msg: /typecheck/ },
+      { exitCode: 25, msg: /build:client/ },
+      { exitCode: 26, out: 'No test files found\n', msg: /tests failed/ },
+      {
+        exitCode: 26,
+        err: 'FAIL  tests/a.test.ts\n',
+        out: 'Test Files  1 failed (1)\n',
+        msg: /tests failed/,
+      },
+      {
+        exitCode: 26,
+        err: 'FAIL  tests/a.test.ts\n',
+        out: 'Test Files  2 failed (1)\nTests  1 failed (1)\n',
+        msg: /tests failed/,
+      },
+      {
+        exitCode: 26,
+        err: 'FAIL  tests/a.test.ts\n',
+        out: 'Test Files  1 failed (1)\nTests  1 failed (1)\nErrors  1 error\n',
+        msg: /tests failed/,
+      },
+      {
+        exitCode: 26,
+        err: 'FAIL  tests/a.test.ts\nFAIL  tests/b.test.ts\n',
+        out: 'Test Files  1 failed (1)\nTests  2 failed (2)\n',
+        msg: /tests failed/,
+      },
+      { exitCode: 124, msg: /timed out/ },
+      { exitCode: 125, msg: /process failed/ },
+    ];
+    for (const c of failCases) {
+      const events = [
+        ...(c.err ? [{ stream: 'stderr' as const, data: c.err }] : []),
+        ...(c.out ? [{ stream: 'stdout' as const, data: c.out }] : []),
+      ];
+      await withFakePodman({ exitCode: c.exitCode, events }, async () => {
+        await expect(
+          full.verifyQaFullSuite!(slot, slot.baseSha, new AbortController().signal),
+        ).rejects.toThrow(c.msg);
+      });
+    }
+
+    // SIGTERM-ignoring podman settles deterministically on both outer timeout and AbortSignal cancellation.
+    await withFakePodman({ ignoreSigterm: true }, async () => {
+      await expect(
+        full.verifyQaFullSuite!(slot, slot.baseSha, new AbortController().signal, {
+          timeoutMs: 80,
+          killGraceMs: 80,
+        }),
+      ).rejects.toThrow(/timed out/);
+
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 50);
+      await expect(
+        full.verifyQaFullSuite!(slot, slot.baseSha, ac.signal, { killGraceMs: 80 }),
+      ).rejects.toThrow(/cancelled/);
+    });
+  }, 15_000);
 });

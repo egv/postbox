@@ -731,13 +731,29 @@ async function assembleRunner(
   }
   const image = context.env.POSTBOX_CHECK_IMAGE;
   const depsRoot = context.env.POSTBOX_CHECK_DEPS_ROOT;
+  const qaFullSuiteRaw = context.env.POSTBOX_QA_FULL_SUITE;
   const rescueSha = context.env.POSTBOX_RESCUE_SHA;
   if ((image || depsRoot) && (!image || !depsRoot || settings.repoScope !== 'egv/postbox'))
     throw new Error('Configure both Postbox check settings for egv/postbox only');
+  if (qaFullSuiteRaw !== undefined && qaFullSuiteRaw !== '' && qaFullSuiteRaw !== '1')
+    throw new Error('Invalid POSTBOX_QA_FULL_SUITE value; expected "1" or unset');
+  const qaFullSuite = qaFullSuiteRaw === '1';
+  if (qaFullSuite && (!image || !depsRoot || settings.repoScope !== 'egv/postbox'))
+    throw new Error(
+      'POSTBOX_QA_FULL_SUITE=1 requires POSTBOX_CHECK_IMAGE, POSTBOX_CHECK_DEPS_ROOT, and egv/postbox',
+    );
   if (rescueSha && !validSha(rescueSha)) throw new Error('Invalid Postbox rescue SHA');
   const turnkey: TurnkeyRunnerOptions = {
     driver,
-    ...(image && depsRoot ? { workerChecks: postboxChecks(depsRoot, image) } : {}),
+    ...(image && depsRoot
+      ? {
+          workerChecks: postboxChecks(
+            depsRoot,
+            image,
+            qaFullSuite ? { qaFullSuite: true } : undefined,
+          ),
+        }
+      : {}),
     rescueSha,
     postboxHome: context.home,
     repoScope: settings.repoScope,
