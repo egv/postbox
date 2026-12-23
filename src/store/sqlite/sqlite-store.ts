@@ -455,14 +455,14 @@ export type OpenSqliteDatabase = (path: string) => DB;
 
 export class SqliteStore implements Store {
   private db: DB;
-  private readonly stmtCache = new Map<string, Statement>();
+  private readonly statements = new Map<string, Statement>();
   attributableCrewIdentity: boolean;
 
   private stmt(sql: string): Statement {
-    let cached = this.stmtCache.get(sql);
+    let cached = this.statements.get(sql);
     if (!cached) {
       cached = this.db.prepare(sql);
-      this.stmtCache.set(sql, cached);
+      this.statements.set(sql, cached);
     }
     return cached;
   }
@@ -475,21 +475,19 @@ export class SqliteStore implements Store {
 
   saveInput<K extends InputKind>(record: InputWrite<K>): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        `INSERT INTO crew_input_record(tenant_id, run_id, kind, record_key, index_key, member_index, record_json)
+    this.stmt(
+      `INSERT INTO crew_input_record(tenant_id, run_id, kind, record_key, index_key, member_index, record_json)
        VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(kind, tenant_id, run_id, record_key)
        DO UPDATE SET index_key = excluded.index_key, member_index = excluded.member_index, record_json = excluded.record_json`,
-      )
-      .run(
-        record.tenantId,
-        record.runId,
-        record.kind,
-        record.key,
-        record.index ?? null,
-        record.memberIndex ?? null,
-        JSON.stringify(record),
-      );
+    ).run(
+      record.tenantId,
+      record.runId,
+      record.kind,
+      record.key,
+      record.index ?? null,
+      record.memberIndex ?? null,
+      JSON.stringify(record),
+    );
   }
 
   input<K extends InputKind>(
@@ -498,11 +496,9 @@ export class SqliteStore implements Store {
     runId: string,
     key: string,
   ): InputRecord<K> | undefined {
-    const row = this.db
-      .prepare(
-        'SELECT sequence, record_json FROM crew_input_record WHERE kind = ? AND tenant_id = ? AND run_id = ? AND record_key = ?',
-      )
-      .get(kind, tenantId, runId, key) as { sequence: number; record_json: string } | undefined;
+    const row = this.stmt(
+      'SELECT sequence, record_json FROM crew_input_record WHERE kind = ? AND tenant_id = ? AND run_id = ? AND record_key = ?',
+    ).get(kind, tenantId, runId, key) as { sequence: number; record_json: string } | undefined;
     return row && { ...JSON.parse(row.record_json), sequence: row.sequence };
   }
 
@@ -550,7 +546,7 @@ export class SqliteStore implements Store {
 
   inputHighWater(): number {
     return (
-      this.db.prepare('SELECT coalesce(max(sequence), 0) AS n FROM crew_input_record').get() as {
+      this.stmt('SELECT coalesce(max(sequence), 0) AS n FROM crew_input_record').get() as {
         n: number;
       }
     ).n;
@@ -603,11 +599,9 @@ export class SqliteStore implements Store {
    * here or pre-existing databases error with "no such column".
    */
   getConsultation(tenantId: string, actorId: string, id: string): ConsultationRecord | undefined {
-    const row = this.db
-      .prepare(
-        'SELECT record_json FROM consultation_preparation WHERE tenant_id=? AND actor_id=? AND id=?',
-      )
-      .get(tenantId, actorId, id) as { record_json: string } | undefined;
+    const row = this.stmt(
+      'SELECT record_json FROM consultation_preparation WHERE tenant_id=? AND actor_id=? AND id=?',
+    ).get(tenantId, actorId, id) as { record_json: string } | undefined;
     return row ? (JSON.parse(row.record_json) as ConsultationRecord) : undefined;
   }
   findConsultationByKey(
@@ -615,86 +609,74 @@ export class SqliteStore implements Store {
     actorId: string,
     key: string,
   ): ConsultationRecord | undefined {
-    const row = this.db
-      .prepare(
-        'SELECT record_json FROM consultation_preparation WHERE tenant_id=? AND actor_id=? AND preparation_key=?',
-      )
-      .get(tenantId, actorId, key) as { record_json: string } | undefined;
+    const row = this.stmt(
+      'SELECT record_json FROM consultation_preparation WHERE tenant_id=? AND actor_id=? AND preparation_key=?',
+    ).get(tenantId, actorId, key) as { record_json: string } | undefined;
     return row ? (JSON.parse(row.record_json) as ConsultationRecord) : undefined;
   }
   countPreparedConsultations(tenantId: string, actorId: string): number {
-    const row = this.db
-      .prepare(
-        "SELECT count(*) AS count FROM consultation_preparation WHERE tenant_id=? AND actor_id=? AND state='prepared'",
-      )
-      .get(tenantId, actorId) as { count: number };
+    const row = this.stmt(
+      "SELECT count(*) AS count FROM consultation_preparation WHERE tenant_id=? AND actor_id=? AND state='prepared'",
+    ).get(tenantId, actorId) as { count: number };
     return row.count;
   }
   insertConsultation(record: ConsultationRecord): void {
     assertCrewMutationAllowed();
-    const result = this.db
-      .prepare(
-        'INSERT INTO consultation_preparation(id,tenant_id,actor_id,preparation_key,state,version,record_json) VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING',
-      )
-      .run(
-        record.view.id,
-        record.tenantId,
-        record.actorId,
-        record.key,
-        record.view.state,
-        record.view.version,
-        JSON.stringify(record),
-      );
+    const result = this.stmt(
+      'INSERT INTO consultation_preparation(id,tenant_id,actor_id,preparation_key,state,version,record_json) VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING',
+    ).run(
+      record.view.id,
+      record.tenantId,
+      record.actorId,
+      record.key,
+      record.view.state,
+      record.view.version,
+      JSON.stringify(record),
+    );
     if (!result.changes)
       throw new PostboxError('CONFLICT', 'consultation preparation already exists');
   }
   replaceConsultation(record: ConsultationRecord, expectedVersion: number): void {
     assertCrewMutationAllowed();
-    const result = this.db
-      .prepare(
-        'UPDATE consultation_preparation SET state=?,version=?,record_json=? WHERE id=? AND tenant_id=? AND actor_id=? AND version=?',
-      )
-      .run(
-        record.view.state,
-        record.view.version,
-        JSON.stringify(record),
-        record.view.id,
-        record.tenantId,
-        record.actorId,
-        expectedVersion,
-      );
+    const result = this.stmt(
+      'UPDATE consultation_preparation SET state=?,version=?,record_json=? WHERE id=? AND tenant_id=? AND actor_id=? AND version=?',
+    ).run(
+      record.view.state,
+      record.view.version,
+      JSON.stringify(record),
+      record.view.id,
+      record.tenantId,
+      record.actorId,
+      expectedVersion,
+    );
     if (!result.changes) throw new PostboxError('CONFLICT', 'consultation version changed');
   }
 
   private readonly effects = new TransactionEffects();
 
   getOrdinary(id: string): OrdinaryRecord | undefined {
-    const row = this.db.prepare('SELECT record_json FROM ordinary_execution WHERE id=?').get(id) as
+    const row = this.stmt('SELECT record_json FROM ordinary_execution WHERE id=?').get(id) as
       { record_json: string } | undefined;
     return row && JSON.parse(row.record_json);
   }
   activeOrdinary(): OrdinaryRecord[] {
-    const rows = this.db
-      .prepare('SELECT record_json FROM ordinary_execution WHERE active=1')
-      .all() as Array<{ record_json: string }>;
+    const rows = this.stmt(
+      'SELECT record_json FROM ordinary_execution WHERE active=1',
+    ).all() as Array<{ record_json: string }>;
     return rows.map((row) => JSON.parse(row.record_json));
   }
   saveOrdinary(record: OrdinaryRecord) {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        'INSERT INTO ordinary_execution(id,active,record_json) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET active=excluded.active,record_json=excluded.record_json',
-      )
-      .run(record.view.id, Number(!terminal(record.view)), JSON.stringify(record));
+    this.stmt(
+      'INSERT INTO ordinary_execution(id,active,record_json) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET active=excluded.active,record_json=excluded.record_json',
+    ).run(record.view.id, Number(!terminal(record.view)), JSON.stringify(record));
   }
   bindOrdinaryThread(threadId: string, intentId: string) {
     assertCrewMutationAllowed();
     return (
-      this.db
-        .prepare(
-          'INSERT INTO ordinary_thread(thread_id,intent_id) VALUES(?,?) ON CONFLICT DO NOTHING',
-        )
-        .run(threadId, intentId).changes === 1
+      this.stmt(
+        'INSERT INTO ordinary_thread(thread_id,intent_id) VALUES(?,?) ON CONFLICT DO NOTHING',
+      ).run(threadId, intentId).changes === 1
     );
   }
 
@@ -719,9 +701,8 @@ export class SqliteStore implements Store {
   }
 
   getGeneratedStorageRegistry(): GeneratedStorageRegistry | undefined {
-    const row = this.db
-      .prepare('SELECT document FROM generated_storage_registry WHERE id = 1')
-      .get() as { document: string } | undefined;
+    const row = this.stmt('SELECT document FROM generated_storage_registry WHERE id = 1').get() as
+      { document: string } | undefined;
     return row ? (JSON.parse(row.document) as GeneratedStorageRegistry) : undefined;
   }
   saveGeneratedStorageRegistry(
@@ -733,11 +714,9 @@ export class SqliteStore implements Store {
       if ((this.getGeneratedStorageRegistry()?.revision ?? 0) !== expectedRevision)
         throw new PostboxError('CONFLICT', 'stale storage revision');
       const next = { ...value, revision: expectedRevision + 1 };
-      this.db
-        .prepare(
-          'INSERT INTO generated_storage_registry(id, revision, document) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET revision = excluded.revision, document = excluded.document',
-        )
-        .run(next.revision, JSON.stringify(next));
+      this.stmt(
+        'INSERT INTO generated_storage_registry(id, revision, document) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET revision = excluded.revision, document = excluded.document',
+      ).run(next.revision, JSON.stringify(next));
       return structuredClone(next);
     });
   }
@@ -917,104 +896,86 @@ export class SqliteStore implements Store {
           (table) => `SELECT 1 FROM ${table} WHERE id = ? AND substr(tenant_id, 1, 7) = 'shared:'`,
         )
         .join(' UNION ALL ') + ' LIMIT 1';
-    return this.db.prepare(sql).get(...tables.map(() => id)) !== undefined;
+    return this.stmt(sql).get(...tables.map(() => id)) !== undefined;
   }
   getSharedScope(tenantId: string, scopeId: string): SharedScopeRecord | undefined {
-    const row = this.db
-      .prepare('SELECT payload FROM shared_scope WHERE tenant_id = ? AND scope_id = ?')
-      .get(tenantId, scopeId) as { payload: string } | undefined;
+    const row = this.stmt(
+      'SELECT payload FROM shared_scope WHERE tenant_id = ? AND scope_id = ?',
+    ).get(tenantId, scopeId) as { payload: string } | undefined;
     return row ? (JSON.parse(row.payload) as SharedScopeRecord) : undefined;
   }
   listSharedScopes(tenantId: string): SharedScopeRecord[] {
-    const rows = this.db
-      .prepare('SELECT payload FROM shared_scope WHERE tenant_id = ?')
-      .all(tenantId) as Array<{ payload: string }>;
+    const rows = this.stmt('SELECT payload FROM shared_scope WHERE tenant_id = ?').all(
+      tenantId,
+    ) as Array<{ payload: string }>;
     return rows.map((r) => JSON.parse(r.payload) as SharedScopeRecord);
   }
   getSharedReconcileLease(
     tenantId: string,
     integrationId: string,
   ): SharedReconcileLease | undefined {
-    const row = this.db
-      .prepare(
-        'SELECT payload FROM shared_reconcile_lease WHERE tenant_id = ? AND integration_id = ?',
-      )
-      .get(tenantId, integrationId) as { payload: string } | undefined;
+    const row = this.stmt(
+      'SELECT payload FROM shared_reconcile_lease WHERE tenant_id = ? AND integration_id = ?',
+    ).get(tenantId, integrationId) as { payload: string } | undefined;
     return row ? (JSON.parse(row.payload) as SharedReconcileLease) : undefined;
   }
   putSharedReconcileLease(record: SharedReconcileLease): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        'INSERT INTO shared_reconcile_lease (tenant_id, integration_id, payload) VALUES (?, ?, ?) ON CONFLICT (tenant_id, integration_id) DO UPDATE SET payload = excluded.payload',
-      )
-      .run(record.tenantId, record.integrationId, JSON.stringify(record));
+    this.stmt(
+      'INSERT INTO shared_reconcile_lease (tenant_id, integration_id, payload) VALUES (?, ?, ?) ON CONFLICT (tenant_id, integration_id) DO UPDATE SET payload = excluded.payload',
+    ).run(record.tenantId, record.integrationId, JSON.stringify(record));
   }
   getSharedWebhook(
     tenantId: string,
     integrationId: string,
     deliveryId: string,
   ): SharedWebhookRecord | undefined {
-    const row = this.db
-      .prepare(
-        'SELECT payload FROM shared_webhook WHERE tenant_id = ? AND integration_id = ? AND delivery_id = ?',
-      )
-      .get(tenantId, integrationId, deliveryId) as { payload: string } | undefined;
+    const row = this.stmt(
+      'SELECT payload FROM shared_webhook WHERE tenant_id = ? AND integration_id = ? AND delivery_id = ?',
+    ).get(tenantId, integrationId, deliveryId) as { payload: string } | undefined;
     return row ? (JSON.parse(row.payload) as SharedWebhookRecord) : undefined;
   }
   putSharedWebhook(record: SharedWebhookRecord): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        'INSERT INTO shared_webhook (tenant_id, integration_id, delivery_id, payload) VALUES (?, ?, ?, ?) ON CONFLICT (tenant_id, integration_id, delivery_id) DO UPDATE SET payload = excluded.payload',
-      )
-      .run(record.tenantId, record.integrationId, record.deliveryId, JSON.stringify(record));
+    this.stmt(
+      'INSERT INTO shared_webhook (tenant_id, integration_id, delivery_id, payload) VALUES (?, ?, ?, ?) ON CONFLICT (tenant_id, integration_id, delivery_id) DO UPDATE SET payload = excluded.payload',
+    ).run(record.tenantId, record.integrationId, record.deliveryId, JSON.stringify(record));
   }
   listSharedWebhooks(tenantId: string, integrationId: string): SharedWebhookRecord[] {
-    const rows = this.db
-      .prepare(
-        "SELECT payload FROM shared_webhook WHERE tenant_id = ? AND integration_id = ? AND json_extract(payload, '$.state') = 'queued' ORDER BY rowid LIMIT 100",
-      )
-      .all(tenantId, integrationId) as Array<{ payload: string }>;
+    const rows = this.stmt(
+      "SELECT payload FROM shared_webhook WHERE tenant_id = ? AND integration_id = ? AND json_extract(payload, '$.state') = 'queued' ORDER BY rowid LIMIT 100",
+    ).all(tenantId, integrationId) as Array<{ payload: string }>;
     return rows.map((r) => JSON.parse(r.payload) as SharedWebhookRecord);
   }
   putSharedScope(record: SharedScopeRecord): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        'INSERT INTO shared_scope (tenant_id, scope_id, payload) VALUES (?, ?, ?) ON CONFLICT (tenant_id, scope_id) DO UPDATE SET payload = excluded.payload',
-      )
-      .run(record.tenantId, record.scopeId, JSON.stringify(record));
+    this.stmt(
+      'INSERT INTO shared_scope (tenant_id, scope_id, payload) VALUES (?, ?, ?) ON CONFLICT (tenant_id, scope_id) DO UPDATE SET payload = excluded.payload',
+    ).run(record.tenantId, record.scopeId, JSON.stringify(record));
   }
   getSharedGrant(tenantId: string, scopeId: string, poolId: string): SharedGrantRecord | undefined {
-    const row = this.db
-      .prepare(
-        'SELECT payload FROM shared_grant WHERE tenant_id = ? AND scope_id = ? AND pool_id = ?',
-      )
-      .get(tenantId, scopeId, poolId) as { payload: string } | undefined;
+    const row = this.stmt(
+      'SELECT payload FROM shared_grant WHERE tenant_id = ? AND scope_id = ? AND pool_id = ?',
+    ).get(tenantId, scopeId, poolId) as { payload: string } | undefined;
     return row ? (JSON.parse(row.payload) as SharedGrantRecord) : undefined;
   }
   putSharedGrant(record: SharedGrantRecord): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        'INSERT INTO shared_grant (tenant_id, scope_id, pool_id, payload) VALUES (?, ?, ?, ?) ON CONFLICT (tenant_id, scope_id, pool_id) DO UPDATE SET payload = excluded.payload',
-      )
-      .run(record.tenantId, record.scopeId, record.poolId, JSON.stringify(record));
+    this.stmt(
+      'INSERT INTO shared_grant (tenant_id, scope_id, pool_id, payload) VALUES (?, ?, ?, ?) ON CONFLICT (tenant_id, scope_id, pool_id) DO UPDATE SET payload = excluded.payload',
+    ).run(record.tenantId, record.scopeId, record.poolId, JSON.stringify(record));
   }
   getSharedSession(tenantId: string, sessionId: string): SharedSessionRecord | undefined {
-    const row = this.db
-      .prepare('SELECT payload FROM shared_session WHERE tenant_id = ? AND session_id = ?')
-      .get(tenantId, sessionId) as { payload: string } | undefined;
+    const row = this.stmt(
+      'SELECT payload FROM shared_session WHERE tenant_id = ? AND session_id = ?',
+    ).get(tenantId, sessionId) as { payload: string } | undefined;
     return row ? (JSON.parse(row.payload) as SharedSessionRecord) : undefined;
   }
   putSharedSession(record: SharedSessionRecord): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        'INSERT INTO shared_session (tenant_id, session_id, payload) VALUES (?, ?, ?) ON CONFLICT (tenant_id, session_id) DO UPDATE SET payload = excluded.payload',
-      )
-      .run(record.tenantId, record.sessionId, JSON.stringify(record));
+    this.stmt(
+      'INSERT INTO shared_session (tenant_id, session_id, payload) VALUES (?, ?, ?) ON CONFLICT (tenant_id, session_id) DO UPDATE SET payload = excluded.payload',
+    ).run(record.tenantId, record.sessionId, JSON.stringify(record));
   }
   getSharedRequest(
     tenantId: string,
@@ -1022,53 +983,46 @@ export class SqliteStore implements Store {
     operation: string,
     requestId: string,
   ): SharedRequestRecord | undefined {
-    const row = this.db
-      .prepare(
-        'SELECT payload FROM shared_request WHERE tenant_id = ? AND credential_id = ? AND operation = ? AND request_id = ?',
-      )
-      .get(tenantId, credentialId, operation, requestId) as { payload: string } | undefined;
+    const row = this.stmt(
+      'SELECT payload FROM shared_request WHERE tenant_id = ? AND credential_id = ? AND operation = ? AND request_id = ?',
+    ).get(tenantId, credentialId, operation, requestId) as { payload: string } | undefined;
     return row ? (JSON.parse(row.payload) as SharedRequestRecord) : undefined;
   }
   putSharedRequest(record: SharedRequestRecord): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        'INSERT INTO shared_request (tenant_id, credential_id, operation, request_id, payload) VALUES (?, ?, ?, ?, ?) ON CONFLICT (tenant_id, credential_id, operation, request_id) DO UPDATE SET payload = excluded.payload',
-      )
-      .run(
-        record.tenantId,
-        record.credentialId,
-        record.operation,
-        record.requestId,
-        JSON.stringify(record),
-      );
+    this.stmt(
+      'INSERT INTO shared_request (tenant_id, credential_id, operation, request_id, payload) VALUES (?, ?, ?, ?, ?) ON CONFLICT (tenant_id, credential_id, operation, request_id) DO UPDATE SET payload = excluded.payload',
+    ).run(
+      record.tenantId,
+      record.credentialId,
+      record.operation,
+      record.requestId,
+      JSON.stringify(record),
+    );
   }
   listSharedRuns(tenantId: string): SharedRunRecord[] {
-    const rows = this.db
-      .prepare('SELECT payload FROM shared_run WHERE tenant_id = ?')
-      .all(tenantId) as Array<{ payload: string }>;
+    const rows = this.stmt('SELECT payload FROM shared_run WHERE tenant_id = ?').all(
+      tenantId,
+    ) as Array<{ payload: string }>;
     return rows.map((row) => JSON.parse(row.payload) as SharedRunRecord);
   }
   getSharedRun(tenantId: string, runId: string): SharedRunRecord | undefined {
-    const row = this.db
-      .prepare('SELECT payload FROM shared_run WHERE tenant_id = ? AND run_id = ?')
-      .get(tenantId, runId) as { payload: string } | undefined;
+    const row = this.stmt('SELECT payload FROM shared_run WHERE tenant_id = ? AND run_id = ?').get(
+      tenantId,
+      runId,
+    ) as { payload: string } | undefined;
     return row ? (JSON.parse(row.payload) as SharedRunRecord) : undefined;
   }
   putSharedRun(record: SharedRunRecord): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        'INSERT INTO shared_run (tenant_id, run_id, payload) VALUES (?, ?, ?) ON CONFLICT (tenant_id, run_id) DO UPDATE SET payload = excluded.payload',
-      )
-      .run(record.tenantId, record.runId, JSON.stringify(record));
+    this.stmt(
+      'INSERT INTO shared_run (tenant_id, run_id, payload) VALUES (?, ?, ?) ON CONFLICT (tenant_id, run_id) DO UPDATE SET payload = excluded.payload',
+    ).run(record.tenantId, record.runId, JSON.stringify(record));
   }
   getCrossCrewPact(tenantId: string, scopeId: string, pactId: string): CrossCrewPact | undefined {
-    const row = this.db
-      .prepare(
-        'SELECT * FROM shared_cross_crew_pact WHERE tenant_id = ? AND scope_id = ? AND pact_id = ?',
-      )
-      .get(tenantId, scopeId, pactId) as CrossCrewPactRow | undefined;
+    const row = this.stmt(
+      'SELECT * FROM shared_cross_crew_pact WHERE tenant_id = ? AND scope_id = ? AND pact_id = ?',
+    ).get(tenantId, scopeId, pactId) as CrossCrewPactRow | undefined;
     return row ? toCrossCrewPact(row) : undefined;
   }
   listCrossCrewPacts(
@@ -1086,19 +1040,16 @@ export class SqliteStore implements Store {
       conditions.push('(proposer_run_id = ? OR target_run_id = ?)');
       parameters.push(filter.runId, filter.runId);
     }
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM shared_cross_crew_pact WHERE ${conditions.join(' AND ')} ORDER BY pact_id`,
-      )
-      .all(...parameters) as CrossCrewPactRow[];
+    const rows = this.stmt(
+      `SELECT * FROM shared_cross_crew_pact WHERE ${conditions.join(' AND ')} ORDER BY pact_id`,
+    ).all(...parameters) as CrossCrewPactRow[];
     return rows.map(toCrossCrewPact);
   }
   putCrossCrewPact(record: CrossCrewPact): void {
     assertCrewMutationAllowed();
     validateCrossCrewPact(record);
-    const result = this.db
-      .prepare(
-        `INSERT INTO shared_cross_crew_pact (
+    const result = this.stmt(
+      `INSERT INTO shared_cross_crew_pact (
           pact_id, tenant_id, scope_id, proposer_run_id, target_run_id,
           arbiter_mode, kind, state, round, expires_at, terms_json,
           decided_by, created_at, updated_at
@@ -1117,23 +1068,22 @@ export class SqliteStore implements Store {
           AND shared_cross_crew_pact.scope_id = excluded.scope_id
           AND shared_cross_crew_pact.proposer_run_id = excluded.proposer_run_id
           AND shared_cross_crew_pact.target_run_id = excluded.target_run_id`,
-      )
-      .run(
-        record.pactId,
-        record.tenantId,
-        record.scopeId,
-        record.proposerRunId,
-        record.targetRunId,
-        record.arbiterMode,
-        record.kind,
-        record.state,
-        record.round,
-        record.expiresAt,
-        JSON.stringify(record.terms),
-        record.decidedBy ?? null,
-        record.createdAt,
-        record.updatedAt,
-      );
+    ).run(
+      record.pactId,
+      record.tenantId,
+      record.scopeId,
+      record.proposerRunId,
+      record.targetRunId,
+      record.arbiterMode,
+      record.kind,
+      record.state,
+      record.round,
+      record.expiresAt,
+      JSON.stringify(record.terms),
+      record.decidedBy ?? null,
+      record.createdAt,
+      record.updatedAt,
+    );
     if (!result.changes) throw new PostboxError('CONFLICT', 'cross-crew pact identity conflict');
   }
   getCrossCrewDependency(
@@ -1141,11 +1091,9 @@ export class SqliteStore implements Store {
     scopeId: string,
     depId: string,
   ): CrossCrewDependency | undefined {
-    const row = this.db
-      .prepare(
-        'SELECT * FROM shared_cross_crew_dep WHERE tenant_id = ? AND scope_id = ? AND dep_id = ?',
-      )
-      .get(tenantId, scopeId, depId) as CrossCrewDependencyRow | undefined;
+    const row = this.stmt(
+      'SELECT * FROM shared_cross_crew_dep WHERE tenant_id = ? AND scope_id = ? AND dep_id = ?',
+    ).get(tenantId, scopeId, depId) as CrossCrewDependencyRow | undefined;
     return row ? toCrossCrewDependency(row) : undefined;
   }
   listCrossCrewDependencies(
@@ -1167,19 +1115,16 @@ export class SqliteStore implements Store {
       conditions.push('upstream_run_id = ?');
       parameters.push(filter.upstreamRunId);
     }
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM shared_cross_crew_dep WHERE ${conditions.join(' AND ')} ORDER BY dep_id`,
-      )
-      .all(...parameters) as CrossCrewDependencyRow[];
+    const rows = this.stmt(
+      `SELECT * FROM shared_cross_crew_dep WHERE ${conditions.join(' AND ')} ORDER BY dep_id`,
+    ).all(...parameters) as CrossCrewDependencyRow[];
     return rows.map(toCrossCrewDependency);
   }
   putCrossCrewDependency(record: CrossCrewDependency): void {
     assertCrewMutationAllowed();
     validateCrossCrewDependency(record);
-    const result = this.db
-      .prepare(
-        `INSERT INTO shared_cross_crew_dep (
+    const result = this.stmt(
+      `INSERT INTO shared_cross_crew_dep (
           dep_id, tenant_id, scope_id, dependent_run_id, dependent_task_id,
           upstream_run_id, upstream_task_id, git_mode, state,
           satisfied_branch, satisfied_sha, created_at, updated_at
@@ -1197,58 +1142,57 @@ export class SqliteStore implements Store {
           AND shared_cross_crew_dep.dependent_task_id IS excluded.dependent_task_id
           AND shared_cross_crew_dep.upstream_run_id = excluded.upstream_run_id
           AND shared_cross_crew_dep.upstream_task_id IS excluded.upstream_task_id`,
-      )
-      .run(
-        record.depId,
-        record.tenantId,
-        record.scopeId,
-        record.dependentRunId,
-        record.dependentTaskId ?? null,
-        record.upstreamRunId,
-        record.upstreamTaskId ?? null,
-        record.gitMode,
-        record.state,
-        record.satisfiedBranch ?? null,
-        record.satisfiedSha ?? null,
-        record.createdAt,
-        record.updatedAt,
-      );
+    ).run(
+      record.depId,
+      record.tenantId,
+      record.scopeId,
+      record.dependentRunId,
+      record.dependentTaskId ?? null,
+      record.upstreamRunId,
+      record.upstreamTaskId ?? null,
+      record.gitMode,
+      record.state,
+      record.satisfiedBranch ?? null,
+      record.satisfiedSha ?? null,
+      record.createdAt,
+      record.updatedAt,
+    );
     if (!result.changes)
       throw new PostboxError('CONFLICT', 'cross-crew dependency identity conflict');
   }
   listSharedGrants(tenantId: string, scopeId: string): SharedGrantRecord[] {
-    const rows = this.db
-      .prepare('SELECT payload FROM shared_grant WHERE tenant_id = ?')
-      .all(tenantId) as Array<{ payload: string }>;
+    const rows = this.stmt('SELECT payload FROM shared_grant WHERE tenant_id = ?').all(
+      tenantId,
+    ) as Array<{ payload: string }>;
     return rows
       .map((row) => JSON.parse(row.payload) as SharedGrantRecord)
       .filter((row) => row.scopeId === scopeId);
   }
   listSharedSessions(tenantId: string, scopeId?: string): SharedSessionRecord[] {
-    const rows = this.db
-      .prepare('SELECT payload FROM shared_session WHERE tenant_id = ?')
-      .all(tenantId) as Array<{ payload: string }>;
+    const rows = this.stmt('SELECT payload FROM shared_session WHERE tenant_id = ?').all(
+      tenantId,
+    ) as Array<{ payload: string }>;
     return rows
       .map((row) => JSON.parse(row.payload) as SharedSessionRecord)
       .filter((row) => scopeId === undefined || row.scopeId === scopeId);
   }
 
   getTenant(id: string): Tenant | undefined {
-    const r = this.db.prepare('SELECT * FROM tenant WHERE id = ?').get(id) as
+    const r = this.stmt('SELECT * FROM tenant WHERE id = ?').get(id) as
       { id: string; name: string; created_at: string } | undefined;
     return r ? { id: r.id, name: r.name, createdAt: r.created_at } : undefined;
   }
   insertTenant(t: Tenant): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare('INSERT INTO tenant (id, name, created_at) VALUES (?, ?, ?)')
-      .run(t.id, t.name, t.createdAt);
+    this.stmt('INSERT INTO tenant (id, name, created_at) VALUES (?, ?, ?)').run(
+      t.id,
+      t.name,
+      t.createdAt,
+    );
   }
 
   getActor(tenantId: string, id: string): Actor | undefined {
-    const r = this.db
-      .prepare('SELECT * FROM actor WHERE tenant_id = ? AND id = ?')
-      .get(tenantId, id) as
+    const r = this.stmt('SELECT * FROM actor WHERE tenant_id = ? AND id = ?').get(tenantId, id) as
       | { id: string; tenant_id: string; display_name: string; kind: string; created_at: string }
       | undefined;
     return r
@@ -1263,16 +1207,14 @@ export class SqliteStore implements Store {
   }
   insertActor(a: Actor): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        'INSERT INTO actor (id, tenant_id, display_name, kind, created_at) VALUES (?, ?, ?, ?, ?)',
-      )
-      .run(a.id, a.tenantId, a.displayName, a.kind, a.createdAt);
+    this.stmt(
+      'INSERT INTO actor (id, tenant_id, display_name, kind, created_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(a.id, a.tenantId, a.displayName, a.kind, a.createdAt);
   }
   listActors(tenantId: string): Actor[] {
-    const rows = this.db
-      .prepare('SELECT * FROM actor WHERE tenant_id = ? ORDER BY id ASC')
-      .all(tenantId) as Array<{
+    const rows = this.stmt('SELECT * FROM actor WHERE tenant_id = ? ORDER BY id ASC').all(
+      tenantId,
+    ) as Array<{
       id: string;
       tenant_id: string;
       display_name: string;
@@ -1288,11 +1230,9 @@ export class SqliteStore implements Store {
     }));
   }
   listInboxForActor(tenantId: string, actorId: string, limit: number): InboxEntry[] {
-    const rows = this.db
-      .prepare(
-        'SELECT * FROM delivery WHERE tenant_id = ? AND recipient_actor_id = ? ORDER BY id DESC LIMIT ?',
-      )
-      .all(tenantId, actorId, limit) as DeliveryRow[];
+    const rows = this.stmt(
+      'SELECT * FROM delivery WHERE tenant_id = ? AND recipient_actor_id = ? ORDER BY id DESC LIMIT ?',
+    ).all(tenantId, actorId, limit) as DeliveryRow[];
     const out: InboxEntry[] = [];
     for (const row of rows) {
       const message = this.getMessage(tenantId, row.message_id);
@@ -1303,14 +1243,12 @@ export class SqliteStore implements Store {
 
   insertCredential(c: Credential): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        'INSERT INTO credential (id, tenant_id, actor_id, token_hash, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?)',
-      )
-      .run(c.id, c.tenantId, c.actorId, c.tokenHash, c.createdAt, c.revokedAt);
+    this.stmt(
+      'INSERT INTO credential (id, tenant_id, actor_id, token_hash, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(c.id, c.tenantId, c.actorId, c.tokenHash, c.createdAt, c.revokedAt);
   }
   getCredentialByTokenHash(tokenHash: string): Credential | undefined {
-    const r = this.db.prepare('SELECT * FROM credential WHERE token_hash = ?').get(tokenHash) as
+    const r = this.stmt('SELECT * FROM credential WHERE token_hash = ?').get(tokenHash) as
       | {
           id: string;
           tenant_id: string;
@@ -1334,54 +1272,50 @@ export class SqliteStore implements Store {
 
   insertMessage(m: Message): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        `INSERT INTO message (id, tenant_id, correlation_id, sender_actor_id, dest_kind, dest, type, body, headers, idempotency_key, reply_deadline, created_at)
+    this.stmt(
+      `INSERT INTO message (id, tenant_id, correlation_id, sender_actor_id, dest_kind, dest, type, body, headers, idempotency_key, reply_deadline, created_at)
          VALUES (@id, @tenantId, @correlationId, @senderActorId, @destKind, @dest, @type, @body, @headers, @idempotencyKey, @replyDeadline, @createdAt)`,
-      )
-      .run({
-        id: m.id,
-        tenantId: m.tenantId,
-        correlationId: m.correlationId,
-        senderActorId: m.senderActorId,
-        destKind: m.destKind,
-        dest: m.dest,
-        type: m.type,
-        body: JSON.stringify(m.body ?? null),
-        headers: m.headers === null ? null : JSON.stringify(m.headers),
-        idempotencyKey: m.idempotencyKey,
-        replyDeadline: m.replyDeadline,
-        createdAt: m.createdAt,
-      });
+    ).run({
+      id: m.id,
+      tenantId: m.tenantId,
+      correlationId: m.correlationId,
+      senderActorId: m.senderActorId,
+      destKind: m.destKind,
+      dest: m.dest,
+      type: m.type,
+      body: JSON.stringify(m.body ?? null),
+      headers: m.headers === null ? null : JSON.stringify(m.headers),
+      idempotencyKey: m.idempotencyKey,
+      replyDeadline: m.replyDeadline,
+      createdAt: m.createdAt,
+    });
   }
   getMessage(tenantId: string, id: string): Message | undefined {
-    const r = this.db
-      .prepare('SELECT * FROM message WHERE tenant_id = ? AND id = ?')
-      .get(tenantId, id) as MessageRow | undefined;
+    const r = this.stmt('SELECT * FROM message WHERE tenant_id = ? AND id = ?').get(
+      tenantId,
+      id,
+    ) as MessageRow | undefined;
     return r ? toMessage(r) : undefined;
   }
   getMessageByIdempotencyKey(tenantId: string, idempotencyKey: string): Message | undefined {
-    const r = this.db
-      .prepare('SELECT * FROM message WHERE tenant_id = ? AND idempotency_key = ?')
-      .get(tenantId, idempotencyKey) as MessageRow | undefined;
+    const r = this.stmt('SELECT * FROM message WHERE tenant_id = ? AND idempotency_key = ?').get(
+      tenantId,
+      idempotencyKey,
+    ) as MessageRow | undefined;
     return r ? toMessage(r) : undefined;
   }
 
   insertDelivery(d: Delivery): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        `INSERT INTO delivery (id, tenant_id, message_id, recipient_actor_id, state, created_at, acked_at)
+    this.stmt(
+      `INSERT INTO delivery (id, tenant_id, message_id, recipient_actor_id, state, created_at, acked_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(d.id, d.tenantId, d.messageId, d.recipientActorId, d.state, d.createdAt, d.ackedAt);
+    ).run(d.id, d.tenantId, d.messageId, d.recipientActorId, d.state, d.createdAt, d.ackedAt);
   }
   listPendingInbox(tenantId: string, recipientActorId: string, limit: number): InboxEntry[] {
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM delivery WHERE tenant_id = ? AND recipient_actor_id = ? AND state = 'pending' ORDER BY id ASC LIMIT ?`,
-      )
-      .all(tenantId, recipientActorId, limit) as DeliveryRow[];
+    const rows = this.stmt(
+      `SELECT * FROM delivery WHERE tenant_id = ? AND recipient_actor_id = ? AND state = 'pending' ORDER BY id ASC LIMIT ?`,
+    ).all(tenantId, recipientActorId, limit) as DeliveryRow[];
     const out: InboxEntry[] = [];
     for (const row of rows) {
       const message = this.getMessage(tenantId, row.message_id);
@@ -1394,105 +1328,99 @@ export class SqliteStore implements Store {
     messageId: string,
     recipientActorId: string,
   ): Delivery | undefined {
-    const r = this.db
-      .prepare(
-        'SELECT * FROM delivery WHERE tenant_id = ? AND message_id = ? AND recipient_actor_id = ?',
-      )
-      .get(tenantId, messageId, recipientActorId) as DeliveryRow | undefined;
+    const r = this.stmt(
+      'SELECT * FROM delivery WHERE tenant_id = ? AND message_id = ? AND recipient_actor_id = ?',
+    ).get(tenantId, messageId, recipientActorId) as DeliveryRow | undefined;
     return r ? toDelivery(r) : undefined;
   }
   messageHasAnyDelivery(tenantId: string, messageId: string): boolean {
-    const r = this.db
-      .prepare('SELECT 1 FROM delivery WHERE tenant_id = ? AND message_id = ? LIMIT 1')
-      .get(tenantId, messageId);
+    const r = this.stmt(
+      'SELECT 1 FROM delivery WHERE tenant_id = ? AND message_id = ? LIMIT 1',
+    ).get(tenantId, messageId);
     return r !== undefined;
   }
   countDeliveriesForMessage(tenantId: string, messageId: string): number {
-    const r = this.db
-      .prepare('SELECT COUNT(*) AS n FROM delivery WHERE tenant_id = ? AND message_id = ?')
-      .get(tenantId, messageId) as { n: number };
+    const r = this.stmt(
+      'SELECT COUNT(*) AS n FROM delivery WHERE tenant_id = ? AND message_id = ?',
+    ).get(tenantId, messageId) as { n: number };
     return r.n;
   }
   setDeliveryState(id: string, state: DeliveryState, ackedAt: string | null): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare('UPDATE delivery SET state = ?, acked_at = ? WHERE id = ?')
-      .run(state, ackedAt, id);
+    this.stmt('UPDATE delivery SET state = ?, acked_at = ? WHERE id = ?').run(state, ackedAt, id);
   }
   ageOutDeliveriesBefore(cutoffIso: string): number {
     assertCrewMutationAllowed();
-    const info = this.db
-      .prepare(
-        "UPDATE delivery SET state = 'aged_out' WHERE state = 'pending' AND created_at < ? AND substr(tenant_id, 1, 7) <> 'shared:'",
-      )
-      .run(cutoffIso);
+    const info = this.stmt(
+      "UPDATE delivery SET state = 'aged_out' WHERE state = 'pending' AND created_at < ? AND substr(tenant_id, 1, 7) <> 'shared:'",
+    ).run(cutoffIso);
     return info.changes;
   }
 
   upsertPresence(p: Presence): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        `INSERT INTO presence (actor_id, tenant_id, online, current_activity, last_heartbeat_at, updated_at)
+    this.stmt(
+      `INSERT INTO presence (actor_id, tenant_id, online, current_activity, last_heartbeat_at, updated_at)
          VALUES (@actorId, @tenantId, @online, @currentActivity, @lastHeartbeatAt, @updatedAt)
          ON CONFLICT(actor_id) DO UPDATE SET
            online = @online, current_activity = @currentActivity,
            last_heartbeat_at = @lastHeartbeatAt, updated_at = @updatedAt`,
-      )
-      .run({
-        actorId: p.actorId,
-        tenantId: p.tenantId,
-        online: p.online ? 1 : 0,
-        currentActivity: p.currentActivity,
-        lastHeartbeatAt: p.lastHeartbeatAt,
-        updatedAt: p.updatedAt,
-      });
+    ).run({
+      actorId: p.actorId,
+      tenantId: p.tenantId,
+      online: p.online ? 1 : 0,
+      currentActivity: p.currentActivity,
+      lastHeartbeatAt: p.lastHeartbeatAt,
+      updatedAt: p.updatedAt,
+    });
   }
   getPresence(tenantId: string, actorId: string): Presence | undefined {
-    const r = this.db
-      .prepare('SELECT * FROM presence WHERE tenant_id = ? AND actor_id = ?')
-      .get(tenantId, actorId) as PresenceRow | undefined;
+    const r = this.stmt('SELECT * FROM presence WHERE tenant_id = ? AND actor_id = ?').get(
+      tenantId,
+      actorId,
+    ) as PresenceRow | undefined;
     return r ? toPresence(r) : undefined;
   }
   listPresence(tenantId: string): Presence[] {
-    const rows = this.db
-      .prepare('SELECT * FROM presence WHERE tenant_id = ?')
-      .all(tenantId) as PresenceRow[];
+    const rows = this.stmt('SELECT * FROM presence WHERE tenant_id = ?').all(
+      tenantId,
+    ) as PresenceRow[];
     return rows.map(toPresence);
   }
   listOnlinePresenceAllTenants(): Presence[] {
-    const rows = this.db.prepare('SELECT * FROM presence WHERE online = 1').all() as PresenceRow[];
+    const rows = this.stmt('SELECT * FROM presence WHERE online = 1').all() as PresenceRow[];
     return rows.map(toPresence);
   }
   setPresenceOnline(actorId: string, online: boolean, updatedAt: string): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare('UPDATE presence SET online = ?, updated_at = ? WHERE actor_id = ?')
-      .run(online ? 1 : 0, updatedAt, actorId);
+    this.stmt('UPDATE presence SET online = ?, updated_at = ? WHERE actor_id = ?').run(
+      online ? 1 : 0,
+      updatedAt,
+      actorId,
+    );
   }
 
   insertReservation(r: Reservation): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        `INSERT INTO reservation (id, tenant_id, path, holder_actor_id, crew_run_id, state, created_at, released_at)
+    this.stmt(
+      `INSERT INTO reservation (id, tenant_id, path, holder_actor_id, crew_run_id, state, created_at, released_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        r.id,
-        r.tenantId,
-        r.path,
-        r.holderActorId,
-        r.crewRunId,
-        r.state,
-        r.createdAt,
-        r.releasedAt,
-      );
+    ).run(
+      r.id,
+      r.tenantId,
+      r.path,
+      r.holderActorId,
+      r.crewRunId,
+      r.state,
+      r.createdAt,
+      r.releasedAt,
+    );
   }
   getReservation(tenantId: string, id: string): Reservation | undefined {
-    const r = this.db
-      .prepare('SELECT * FROM reservation WHERE tenant_id = ? AND id = ?')
-      .get(tenantId, id) as ReservationRow | undefined;
+    const r = this.stmt('SELECT * FROM reservation WHERE tenant_id = ? AND id = ?').get(
+      tenantId,
+      id,
+    ) as ReservationRow | undefined;
     return r ? toReservation(r) : undefined;
   }
   getHeldReservationByPath(
@@ -1505,61 +1433,56 @@ export class SqliteStore implements Store {
     // uniquely identify a checkout on disk (feature 024), so same-checkout absolute
     // reservations stay globally unique across runs.
     const r = isAbsolute(path)
-      ? (this.db
-          .prepare("SELECT * FROM reservation WHERE tenant_id = ? AND path = ? AND state = 'held'")
-          .get(tenantId, path) as ReservationRow | undefined)
-      : (this.db
-          .prepare(
-            "SELECT * FROM reservation WHERE tenant_id = ? AND path = ? AND COALESCE(crew_run_id, '') = ? AND state = 'held'",
-          )
-          .get(tenantId, path, crewRunId ?? '') as ReservationRow | undefined);
+      ? (this.stmt(
+          "SELECT * FROM reservation WHERE tenant_id = ? AND path = ? AND state = 'held'",
+        ).get(tenantId, path) as ReservationRow | undefined)
+      : (this.stmt(
+          "SELECT * FROM reservation WHERE tenant_id = ? AND path = ? AND COALESCE(crew_run_id, '') = ? AND state = 'held'",
+        ).get(tenantId, path, crewRunId ?? '') as ReservationRow | undefined);
     return r ? toReservation(r) : undefined;
   }
   listHeldReservations(tenantId: string): Reservation[] {
-    const rows = this.db
-      .prepare("SELECT * FROM reservation WHERE tenant_id = ? AND state = 'held'")
-      .all(tenantId) as ReservationRow[];
+    const rows = this.stmt("SELECT * FROM reservation WHERE tenant_id = ? AND state = 'held'").all(
+      tenantId,
+    ) as ReservationRow[];
     return rows.map(toReservation);
   }
   releaseReservation(id: string, releasedAt: string): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare("UPDATE reservation SET state = 'released', released_at = ? WHERE id = ?")
-      .run(releasedAt, id);
+    this.stmt("UPDATE reservation SET state = 'released', released_at = ? WHERE id = ?").run(
+      releasedAt,
+      id,
+    );
   }
   releaseHeldReservationsByHolder(holderActorId: string, releasedAt: string): string[] {
     assertCrewMutationAllowed();
-    const rows = this.db
-      .prepare("SELECT path FROM reservation WHERE holder_actor_id = ? AND state = 'held'")
-      .all(holderActorId) as Array<{ path: string }>;
-    this.db
-      .prepare(
-        "UPDATE reservation SET state = 'released', released_at = ? WHERE holder_actor_id = ? AND state = 'held'",
-      )
-      .run(releasedAt, holderActorId);
+    const rows = this.stmt(
+      "SELECT path FROM reservation WHERE holder_actor_id = ? AND state = 'held'",
+    ).all(holderActorId) as Array<{ path: string }>;
+    this.stmt(
+      "UPDATE reservation SET state = 'released', released_at = ? WHERE holder_actor_id = ? AND state = 'held'",
+    ).run(releasedAt, holderActorId);
     return rows.map((r) => r.path);
   }
 
   insertCrewRun(run: CrewRun): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        `INSERT INTO crew_run (id, tenant_id, brief, working_context, config, state, summary, territory, territory_updated, created_at, updated_at)
+    this.stmt(
+      `INSERT INTO crew_run (id, tenant_id, brief, working_context, config, state, summary, territory, territory_updated, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        run.id,
-        run.tenantId,
-        run.brief,
-        JSON.stringify(run.workingContext),
-        JSON.stringify(run.config),
-        run.state,
-        run.summary === null ? null : JSON.stringify(run.summary),
-        JSON.stringify(run.territory ?? []),
-        run.territoryUpdated ? 1 : 0,
-        run.createdAt,
-        run.updatedAt,
-      );
+    ).run(
+      run.id,
+      run.tenantId,
+      run.brief,
+      JSON.stringify(run.workingContext),
+      JSON.stringify(run.config),
+      run.state,
+      run.summary === null ? null : JSON.stringify(run.summary),
+      JSON.stringify(run.territory ?? []),
+      run.territoryUpdated ? 1 : 0,
+      run.createdAt,
+      run.updatedAt,
+    );
   }
   getCrewRun(tenantId: string, id: string): CrewRun | undefined {
     const r = this.stmt('SELECT * FROM crew_run WHERE tenant_id = ? AND id = ?').get(
@@ -1570,21 +1493,19 @@ export class SqliteStore implements Store {
   }
   updateCrewRun(run: CrewRun): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        `UPDATE crew_run SET brief = ?, working_context = ?, config = ?, state = ?, summary = ?, territory = ?, territory_updated = ?, updated_at = ? WHERE id = ?`,
-      )
-      .run(
-        run.brief,
-        JSON.stringify(run.workingContext),
-        JSON.stringify(run.config),
-        run.state,
-        run.summary === null ? null : JSON.stringify(run.summary),
-        JSON.stringify(run.territory ?? []),
-        run.territoryUpdated ? 1 : 0,
-        run.updatedAt,
-        run.id,
-      );
+    this.stmt(
+      `UPDATE crew_run SET brief = ?, working_context = ?, config = ?, state = ?, summary = ?, territory = ?, territory_updated = ?, updated_at = ? WHERE id = ?`,
+    ).run(
+      run.brief,
+      JSON.stringify(run.workingContext),
+      JSON.stringify(run.config),
+      run.state,
+      run.summary === null ? null : JSON.stringify(run.summary),
+      JSON.stringify(run.territory ?? []),
+      run.territoryUpdated ? 1 : 0,
+      run.updatedAt,
+      run.id,
+    );
   }
   listCrewRuns(tenantId: string): CrewRun[] {
     const rows = this.stmt('SELECT * FROM crew_run WHERE tenant_id = ? ORDER BY id DESC').all(
@@ -1704,63 +1625,58 @@ export class SqliteStore implements Store {
 
   newestCrewRunId(tenantId: string): string | undefined {
     return (
-      this.db
-        .prepare('SELECT id FROM crew_run WHERE tenant_id = ? ORDER BY id DESC LIMIT 1')
-        .get(tenantId) as { id: string } | undefined
+      this.stmt('SELECT id FROM crew_run WHERE tenant_id = ? ORDER BY id DESC LIMIT 1').get(
+        tenantId,
+      ) as { id: string } | undefined
     )?.id;
   }
 
   listCrewRunsAfter(tenantId: string, after: string, through: string, limit: number): CrewRun[] {
     return (
-      this.db
-        .prepare(
-          'SELECT * FROM crew_run WHERE tenant_id = ? AND id > ? AND id <= ? ORDER BY id LIMIT ?',
-        )
-        .all(tenantId, after, through, limit) as CrewRunRow[]
+      this.stmt(
+        'SELECT * FROM crew_run WHERE tenant_id = ? AND id > ? AND id <= ? ORDER BY id LIMIT ?',
+      ).all(tenantId, after, through, limit) as CrewRunRow[]
     ).map(toCrewRun);
   }
 
   listExecutingCrewRuns(): CrewRun[] {
     return (
-      this.db.prepare("SELECT * FROM crew_run WHERE state = 'executing'").all() as CrewRunRow[]
+      this.stmt("SELECT * FROM crew_run WHERE state = 'executing'").all() as CrewRunRow[]
     ).map(toCrewRun);
   }
 
   listCapacityCandidates(afterRunId: string, limit: number): CrewRun[] {
     return (
-      this.db
-        .prepare(
-          "SELECT * FROM crew_run WHERE id > ? AND state IN ('executing','reviewing','paused') ORDER BY id LIMIT ?",
-        )
-        .all(afterRunId, limit) as CrewRunRow[]
+      this.stmt(
+        "SELECT * FROM crew_run WHERE id > ? AND state IN ('executing','reviewing','paused') ORDER BY id LIMIT ?",
+      ).all(afterRunId, limit) as CrewRunRow[]
     ).map(toCrewRun);
   }
 
   insertCrewMember(m: CrewMember): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        `INSERT INTO crew_member (id, tenant_id, crew_run_id, role, bb_thread_id, host, environment_id, state, last_heartbeat_at, current_activity, created_at)
+    this.stmt(
+      `INSERT INTO crew_member (id, tenant_id, crew_run_id, role, bb_thread_id, host, environment_id, state, last_heartbeat_at, current_activity, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        m.id,
-        m.tenantId,
-        m.crewRunId,
-        m.role,
-        m.bbThreadId,
-        m.host ?? null,
-        m.environmentId ?? null,
-        m.state,
-        m.lastHeartbeatAt,
-        m.currentActivity,
-        m.createdAt,
-      );
+    ).run(
+      m.id,
+      m.tenantId,
+      m.crewRunId,
+      m.role,
+      m.bbThreadId,
+      m.host ?? null,
+      m.environmentId ?? null,
+      m.state,
+      m.lastHeartbeatAt,
+      m.currentActivity,
+      m.createdAt,
+    );
   }
   getCrewMember(tenantId: string, id: string): CrewMember | undefined {
-    const r = this.db
-      .prepare('SELECT * FROM crew_member WHERE tenant_id = ? AND id = ?')
-      .get(tenantId, id) as CrewMemberRow | undefined;
+    const r = this.stmt('SELECT * FROM crew_member WHERE tenant_id = ? AND id = ?').get(
+      tenantId,
+      id,
+    ) as CrewMemberRow | undefined;
     return r ? toCrewMember(r) : undefined;
   }
   listCrewMembers(crewRunId: string): CrewMember[] {
@@ -1779,41 +1695,40 @@ export class SqliteStore implements Store {
       .all(tenantId, after, limit) as string[];
   }
   getCrewMemberByThreadId(tenantId: string, bbThreadId: string): CrewMember | undefined {
-    const r = this.db
-      .prepare('SELECT * FROM crew_member WHERE tenant_id = ? AND bb_thread_id = ?')
-      .get(tenantId, bbThreadId) as CrewMemberRow | undefined;
+    const r = this.stmt('SELECT * FROM crew_member WHERE tenant_id = ? AND bb_thread_id = ?').get(
+      tenantId,
+      bbThreadId,
+    ) as CrewMemberRow | undefined;
     return r ? toCrewMember(r) : undefined;
   }
   getUniqueCrewMemberByThreadId(tenantId: string, threadId: string): CrewMember | undefined {
-    const rows = this.db
-      .prepare('SELECT * FROM crew_member WHERE tenant_id = ? AND bb_thread_id = ? LIMIT 2')
-      .all(tenantId, threadId) as CrewMemberRow[];
+    const rows = this.stmt(
+      'SELECT * FROM crew_member WHERE tenant_id = ? AND bb_thread_id = ? LIMIT 2',
+    ).all(tenantId, threadId) as CrewMemberRow[];
     return rows.length === 1 ? toCrewMember(rows[0]!) : undefined;
   }
 
   updateCrewMember(m: CrewMember): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        `UPDATE crew_member SET role = ?, bb_thread_id = ?, host = ?, environment_id = ?, state = ?, last_heartbeat_at = ?, current_activity = ? WHERE id = ?`,
-      )
-      .run(
-        m.role,
-        m.bbThreadId,
-        m.host ?? null,
-        m.environmentId ?? null,
-        m.state,
-        m.lastHeartbeatAt,
-        m.currentActivity,
-        m.id,
-      );
+    this.stmt(
+      `UPDATE crew_member SET role = ?, bb_thread_id = ?, host = ?, environment_id = ?, state = ?, last_heartbeat_at = ?, current_activity = ? WHERE id = ?`,
+    ).run(
+      m.role,
+      m.bbThreadId,
+      m.host ?? null,
+      m.environmentId ?? null,
+      m.state,
+      m.lastHeartbeatAt,
+      m.currentActivity,
+      m.id,
+    );
   }
 
   getCrewRevision(tenantId: string, runId: string): number {
     if (!this.getCrewRun(tenantId, runId)) throw new PostboxError('NOT_FOUND', 'unknown run');
-    const row = this.db
-      .prepare('SELECT revision FROM crew_revision WHERE tenant_id = ? AND run_id = ?')
-      .get(tenantId, runId) as { revision: number } | undefined;
+    const row = this.stmt(
+      'SELECT revision FROM crew_revision WHERE tenant_id = ? AND run_id = ?',
+    ).get(tenantId, runId) as { revision: number } | undefined;
     return row?.revision ?? 0;
   }
   withCrewTransaction<T>(
@@ -1837,11 +1752,9 @@ export class SqliteStore implements Store {
     kind: CrewChangeRecord['kind'],
     key: string,
   ): CrewChangeRecord | undefined {
-    const row = this.db
-      .prepare(
-        'SELECT payload, result FROM crew_change_record WHERE tenant_id = ? AND run_id = ? AND kind = ? AND key = ?',
-      )
-      .get(tenantId, runId, kind, key) as { payload: string; result: string } | undefined;
+    const row = this.stmt(
+      'SELECT payload, result FROM crew_change_record WHERE tenant_id = ? AND run_id = ? AND kind = ? AND key = ?',
+    ).get(tenantId, runId, kind, key) as { payload: string; result: string } | undefined;
     return row
       ? {
           tenantId,
@@ -1885,35 +1798,31 @@ export class SqliteStore implements Store {
           throw new PostboxError('CONFLICT', 'idempotency conflict');
         return previous;
       }
-      this.db
-        .prepare(
-          'INSERT INTO crew_change_record (tenant_id, run_id, kind, key, payload, result) VALUES (?, ?, ?, ?, ?, ?)',
-        )
-        .run(
-          record.tenantId,
-          record.crewRunId,
-          record.kind,
-          record.key,
-          JSON.stringify(record.payload),
-          JSON.stringify(record.result),
-        );
+      this.stmt(
+        'INSERT INTO crew_change_record (tenant_id, run_id, kind, key, payload, result) VALUES (?, ?, ?, ?, ?, ?)',
+      ).run(
+        record.tenantId,
+        record.crewRunId,
+        record.kind,
+        record.key,
+        JSON.stringify(record.payload),
+        JSON.stringify(record.result),
+      );
       return structuredClone(record);
     });
   }
 
   insertTaskDecision(record: TaskDecisionRecord): void {
     assertCrewMutationAllowed();
-    const result = this.db
-      .prepare(
-        `INSERT INTO task_decision (
+    const result = this.stmt(
+      `INSERT INTO task_decision (
           id, tenant_id, crew_run_id, task_id, decision_class, question, choice, rationale,
           alternatives_rejected, decided_by, created_at
         ) VALUES (
           @id, @tenantId, @crewRunId, @taskId, @decisionClass, @question, @choice, @rationale,
           @alternativesRejected, @decidedBy, @createdAt
         ) ON CONFLICT(id) DO NOTHING`,
-      )
-      .run({ ...record, alternativesRejected: JSON.stringify(record.alternativesRejected) });
+    ).run({ ...record, alternativesRejected: JSON.stringify(record.alternativesRejected) });
     if (!result.changes) throw new PostboxError('CONFLICT', 'duplicate task decision');
   }
 
@@ -1943,26 +1852,22 @@ export class SqliteStore implements Store {
   ): TaskDecisionRecord[] {
     const rows = (
       taskId !== undefined && taskId !== null
-        ? this.db
-            .prepare(
-              `SELECT id, tenant_id AS tenantId, crew_run_id AS crewRunId, task_id AS taskId,
+        ? this.stmt(
+            `SELECT id, tenant_id AS tenantId, crew_run_id AS crewRunId, task_id AS taskId,
                 decision_class AS decisionClass, question, choice, rationale,
                 alternatives_rejected AS alternativesRejected, decided_by AS decidedBy,
                 created_at AS createdAt
               FROM task_decision WHERE tenant_id = ? AND crew_run_id = ? AND task_id = ?
               ORDER BY created_at, id`,
-            )
-            .all(tenantId, crewRunId, taskId)
-        : this.db
-            .prepare(
-              `SELECT id, tenant_id AS tenantId, crew_run_id AS crewRunId, task_id AS taskId,
+          ).all(tenantId, crewRunId, taskId)
+        : this.stmt(
+            `SELECT id, tenant_id AS tenantId, crew_run_id AS crewRunId, task_id AS taskId,
                 decision_class AS decisionClass, question, choice, rationale,
                 alternatives_rejected AS alternativesRejected, decided_by AS decidedBy,
                 created_at AS createdAt
               FROM task_decision WHERE tenant_id = ? AND crew_run_id = ?
               ORDER BY created_at, id`,
-            )
-            .all(tenantId, crewRunId)
+          ).all(tenantId, crewRunId)
     ) as TaskDecisionRow[];
     return rows.map((row) => ({
       ...row,
@@ -1972,9 +1877,8 @@ export class SqliteStore implements Store {
 
   upsertRunGitState(state: RunGitState & { charterSha256?: string | null }): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        `INSERT INTO run_git_state (
+    this.stmt(
+      `INSERT INTO run_git_state (
           tenant_id, crew_run_id, base_branch, base_sha, integration_branch,
           integration_sha, charter_sha256, updated_at
         ) VALUES (
@@ -1986,30 +1890,26 @@ export class SqliteStore implements Store {
           charter_sha256 = CASE WHEN @writeCharter THEN excluded.charter_sha256
             ELSE run_git_state.charter_sha256 END,
           updated_at = excluded.updated_at`,
-      )
-      .run({
-        ...state,
-        charterSha256: state.charterSha256 ?? null,
-        writeCharter: state.charterSha256 === undefined ? 0 : 1,
-      });
+    ).run({
+      ...state,
+      charterSha256: state.charterSha256 ?? null,
+      writeCharter: state.charterSha256 === undefined ? 0 : 1,
+    });
   }
 
   getRunGitState(tenantId: string, crewRunId: string): StoredRunGitState | undefined {
-    return this.db
-      .prepare(
-        `SELECT tenant_id AS tenantId, crew_run_id AS crewRunId, base_branch AS baseBranch,
+    return this.stmt(
+      `SELECT tenant_id AS tenantId, crew_run_id AS crewRunId, base_branch AS baseBranch,
           base_sha AS baseSha, integration_branch AS integrationBranch,
           integration_sha AS integrationSha, charter_sha256 AS charterSha256, updated_at AS updatedAt
         FROM run_git_state WHERE tenant_id = ? AND crew_run_id = ?`,
-      )
-      .get(tenantId, crewRunId) as StoredRunGitState | undefined;
+    ).get(tenantId, crewRunId) as StoredRunGitState | undefined;
   }
 
   upsertTaskAttemptGit(record: TaskAttemptGitRecord): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        `INSERT INTO task_attempt_git (
+    this.stmt(
+      `INSERT INTO task_attempt_git (
           tenant_id, crew_run_id, task_id, attempt, base_sha, reviewed_sha,
           integrated_sha, rescue_ref, updated_at
         ) VALUES (
@@ -2019,8 +1919,7 @@ export class SqliteStore implements Store {
           base_sha = excluded.base_sha, reviewed_sha = excluded.reviewed_sha,
           integrated_sha = excluded.integrated_sha, rescue_ref = excluded.rescue_ref,
           updated_at = excluded.updated_at`,
-      )
-      .run(record);
+    ).run(record);
   }
 
   getTaskAttemptGit(
@@ -2029,74 +1928,62 @@ export class SqliteStore implements Store {
     taskId: string,
     attempt: number,
   ): TaskAttemptGitRecord | undefined {
-    return this.db
-      .prepare(
-        `SELECT ${TASK_ATTEMPT_GIT_COLUMNS} FROM task_attempt_git
+    return this.stmt(
+      `SELECT ${TASK_ATTEMPT_GIT_COLUMNS} FROM task_attempt_git
         WHERE tenant_id = ? AND crew_run_id = ? AND task_id = ? AND attempt = ?`,
-      )
-      .get(tenantId, crewRunId, taskId, attempt) as TaskAttemptGitRecord | undefined;
+    ).get(tenantId, crewRunId, taskId, attempt) as TaskAttemptGitRecord | undefined;
   }
 
   listTaskAttemptGit(tenantId: string, crewRunId: string): TaskAttemptGitRecord[] {
-    return this.db
-      .prepare(
-        `SELECT ${TASK_ATTEMPT_GIT_COLUMNS} FROM task_attempt_git
+    return this.stmt(
+      `SELECT ${TASK_ATTEMPT_GIT_COLUMNS} FROM task_attempt_git
         WHERE tenant_id = ? AND crew_run_id = ? ORDER BY task_id, attempt`,
-      )
-      .all(tenantId, crewRunId) as TaskAttemptGitRecord[];
+    ).all(tenantId, crewRunId) as TaskAttemptGitRecord[];
   }
 
   upsertSlotQuotaState(tenantId: string, nodeId: string, quota: QuotaWindowState): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        `INSERT INTO slot_quota_state (
+    this.stmt(
+      `INSERT INTO slot_quota_state (
           tenant_id, node_id, provider, state, utilization_pct, resets_at, reason, updated_at
         ) VALUES (
           @tenantId, @nodeId, @provider, @state, @utilizationPct, @resetsAt, @reason, @updatedAt
         ) ON CONFLICT(tenant_id, node_id, provider) DO UPDATE SET
           state = excluded.state, utilization_pct = excluded.utilization_pct,
           resets_at = excluded.resets_at, reason = excluded.reason, updated_at = excluded.updated_at`,
-      )
-      .run({ ...quota, tenantId, nodeId });
+    ).run({ ...quota, tenantId, nodeId });
   }
 
   listSlotQuotaStates(tenantId: string, nodeId?: string): StoredSlotQuota[] {
     const filter = nodeId === undefined ? '' : ' AND node_id = ?';
     const args = nodeId === undefined ? [tenantId] : [tenantId, nodeId];
-    return this.db
-      .prepare(
-        `SELECT tenant_id AS tenantId, node_id AS nodeId, provider, state,
+    return this.stmt(
+      `SELECT tenant_id AS tenantId, node_id AS nodeId, provider, state,
           utilization_pct AS utilizationPct, resets_at AS resetsAt, reason, updated_at AS updatedAt
         FROM slot_quota_state WHERE tenant_id = ?${filter} ORDER BY node_id, provider`,
-      )
-      .all(...args) as StoredSlotQuota[];
+    ).all(...args) as StoredSlotQuota[];
   }
 
   hasSupervisionThread(tenantId: string, threadId: string): boolean {
-    return !!this.db
-      .prepare(
-        `SELECT 1 FROM crew_supervision_record
+    return !!this.stmt(
+      `SELECT 1 FROM crew_supervision_record
       WHERE tenant_id = ? AND kind = 'origin' AND json_extract(record_json, '$.origin.threadId') = ? LIMIT 1`,
-      )
-      .get(tenantId, threadId);
+    ).get(tenantId, threadId);
   }
 
   appendSupervisionRecord(record: SupervisionRecord): void {
     assertCrewMutationAllowed();
-    const result = this.db
-      .prepare(
-        `INSERT INTO crew_supervision_record(tenant_id, run_id, origin_key, kind, record_key, record_json)
+    const result = this.stmt(
+      `INSERT INTO crew_supervision_record(tenant_id, run_id, origin_key, kind, record_key, record_json)
       VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
-      )
-      .run(
-        record.origin.tenantId,
-        record.runId,
-        supervisorOriginKey(record.origin),
-        record.kind,
-        record.key,
-        JSON.stringify(record),
-      );
+    ).run(
+      record.origin.tenantId,
+      record.runId,
+      supervisorOriginKey(record.origin),
+      record.kind,
+      record.key,
+      JSON.stringify(record),
+    );
     if (!result.changes) throw new PostboxError('CONFLICT', 'duplicate supervision record');
   }
 
@@ -2106,16 +1993,12 @@ export class SqliteStore implements Store {
   ): SupervisionRecord[] {
     const rows = (
       'runId' in filter
-        ? this.db
-            .prepare(
-              'SELECT record_json FROM crew_supervision_record WHERE tenant_id = ? AND run_id = ? ORDER BY sequence',
-            )
-            .all(tenantId, filter.runId)
-        : this.db
-            .prepare(
-              'SELECT record_json FROM crew_supervision_record WHERE tenant_id = ? AND origin_key = ? ORDER BY sequence',
-            )
-            .all(tenantId, supervisorOriginKey(filter.origin))
+        ? this.stmt(
+            'SELECT record_json FROM crew_supervision_record WHERE tenant_id = ? AND run_id = ? ORDER BY sequence',
+          ).all(tenantId, filter.runId)
+        : this.stmt(
+            'SELECT record_json FROM crew_supervision_record WHERE tenant_id = ? AND origin_key = ? ORDER BY sequence',
+          ).all(tenantId, supervisorOriginKey(filter.origin))
     ) as Array<{ record_json: string }>;
     return rows.map(({ record_json }) => JSON.parse(record_json) as SupervisionRecord);
   }
@@ -2124,32 +2007,26 @@ export class SqliteStore implements Store {
     origin: SupervisorOrigin,
     key: string,
   ): Extract<SupervisionRecord, { kind: 'command' }> | undefined {
-    const row = this.db
-      .prepare(
-        `SELECT record_json FROM crew_supervision_record
+    const row = this.stmt(
+      `SELECT record_json FROM crew_supervision_record
       WHERE tenant_id = ? AND origin_key = ? AND record_key = ? AND kind = 'command'`,
-      )
-      .get(origin.tenantId, supervisorOriginKey(origin), key) as
-      { record_json: string } | undefined;
+    ).get(origin.tenantId, supervisorOriginKey(origin), key) as { record_json: string } | undefined;
     return row
       ? (JSON.parse(row.record_json) as Extract<SupervisionRecord, { kind: 'command' }>)
       : undefined;
   }
 
   supervisionOriginUpperBound(): number {
-    const row = this.db
-      .prepare(
-        `SELECT coalesce(max(sequence), 0) AS bound
+    const row = this.stmt(
+      `SELECT coalesce(max(sequence), 0) AS bound
       FROM crew_supervision_record WHERE kind = 'origin'`,
-      )
-      .get() as { bound: number };
+    ).get() as { bound: number };
     return row.bound;
   }
 
   listSupervisionOrigins(cursor: SupervisionCursor, limit: number): SupervisionOriginPageEntry[] {
-    const rows = this.db
-      .prepare(
-        `
+    const rows = this.stmt(
+      `
       SELECT record.sequence, record.record_json FROM crew_supervision_record AS record
       JOIN (
         SELECT min(sequence) AS first_sequence FROM crew_supervision_record
@@ -2158,8 +2035,7 @@ export class SqliteStore implements Store {
       ) AS page ON page.first_sequence = record.sequence
       ORDER BY record.sequence
     `,
-      )
-      .all(cursor.through, cursor.after, limit) as Array<{ sequence: number; record_json: string }>;
+    ).all(cursor.through, cursor.after, limit) as Array<{ sequence: number; record_json: string }>;
     return rows.map(({ sequence, record_json }) => ({
       sequence,
       origin: (JSON.parse(record_json) as SupervisionRecord).origin,
@@ -2167,64 +2043,60 @@ export class SqliteStore implements Store {
   }
 
   getSupervisionCursor(): SupervisionCursor | undefined {
-    return this.db
-      .prepare(
-        'SELECT after_sequence AS after, through_sequence AS through FROM crew_supervision_cursor WHERE id = 1',
-      )
-      .get() as SupervisionCursor | undefined;
+    return this.stmt(
+      'SELECT after_sequence AS after, through_sequence AS through FROM crew_supervision_cursor WHERE id = 1',
+    ).get() as SupervisionCursor | undefined;
   }
 
   setSupervisionCursor(cursor: SupervisionCursor): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        `INSERT INTO crew_supervision_cursor(id, after_sequence, through_sequence) VALUES (1, ?, ?)
+    this.stmt(
+      `INSERT INTO crew_supervision_cursor(id, after_sequence, through_sequence) VALUES (1, ?, ?)
       ON CONFLICT(id) DO UPDATE SET after_sequence = excluded.after_sequence, through_sequence = excluded.through_sequence`,
-      )
-      .run(cursor.after, cursor.through);
+    ).run(cursor.after, cursor.through);
   }
 
   insertTask(t: Task): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        `INSERT INTO task (id, tenant_id, crew_run_id, description, depends_on, role, host, worker_host, worker_environment_id, state, claimed_by, attempt, created_at, updated_at)
+    this.stmt(
+      `INSERT INTO task (id, tenant_id, crew_run_id, description, depends_on, role, host, worker_host, worker_environment_id, state, claimed_by, attempt, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        t.id,
-        t.tenantId,
-        t.crewRunId,
-        t.description,
-        JSON.stringify(t.dependsOn),
-        t.role ?? null,
-        t.host ?? null,
-        t.workerHost ?? null,
-        t.workerEnvironmentId ?? null,
-        t.state,
-        t.claimedBy,
-        t.attempt,
-        t.createdAt,
-        t.updatedAt,
-      );
+    ).run(
+      t.id,
+      t.tenantId,
+      t.crewRunId,
+      t.description,
+      JSON.stringify(t.dependsOn),
+      t.role ?? null,
+      t.host ?? null,
+      t.workerHost ?? null,
+      t.workerEnvironmentId ?? null,
+      t.state,
+      t.claimedBy,
+      t.attempt,
+      t.createdAt,
+      t.updatedAt,
+    );
   }
   getTask(tenantId: string, id: string): Task | undefined {
-    const r = this.db
-      .prepare('SELECT * FROM task WHERE tenant_id = ? AND id = ?')
-      .get(tenantId, id) as TaskRow | undefined;
+    const r = this.stmt('SELECT * FROM task WHERE tenant_id = ? AND id = ?').get(tenantId, id) as
+      TaskRow | undefined;
     return r ? toTask(r) : undefined;
   }
   getTaskFailureProof(tenantId: string, id: string): string | null {
-    const row = this.db
-      .prepare('SELECT worker_failure_proof FROM task WHERE tenant_id=? AND id=?')
-      .get(tenantId, id) as { worker_failure_proof: string | null } | undefined;
+    const row = this.stmt('SELECT worker_failure_proof FROM task WHERE tenant_id=? AND id=?').get(
+      tenantId,
+      id,
+    ) as { worker_failure_proof: string | null } | undefined;
     return row?.worker_failure_proof ?? null;
   }
   setTaskFailureProof(tenantId: string, id: string, eventId: string): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare('UPDATE task SET worker_failure_proof=? WHERE tenant_id=? AND id=?')
-      .run(eventId, tenantId, id);
+    this.stmt('UPDATE task SET worker_failure_proof=? WHERE tenant_id=? AND id=?').run(
+      eventId,
+      tenantId,
+      id,
+    );
   }
   listTasks(crewRunId: string): Task[] {
     const rows = this.stmt('SELECT * FROM task WHERE crew_run_id = ? ORDER BY id ASC').all(
@@ -2269,23 +2141,21 @@ export class SqliteStore implements Store {
   }
   updateTask(t: Task): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        `UPDATE task SET description = ?, depends_on = ?, role = ?, host = ?, worker_host = ?, worker_environment_id = ?, state = ?, claimed_by = ?, attempt = ?, updated_at = ?, worker_failure_proof = '' WHERE id = ?`,
-      )
-      .run(
-        t.description,
-        JSON.stringify(t.dependsOn),
-        t.role ?? null,
-        t.host ?? null,
-        t.workerHost ?? null,
-        t.workerEnvironmentId ?? null,
-        t.state,
-        t.claimedBy,
-        t.attempt,
-        t.updatedAt,
-        t.id,
-      );
+    this.stmt(
+      `UPDATE task SET description = ?, depends_on = ?, role = ?, host = ?, worker_host = ?, worker_environment_id = ?, state = ?, claimed_by = ?, attempt = ?, updated_at = ?, worker_failure_proof = '' WHERE id = ?`,
+    ).run(
+      t.description,
+      JSON.stringify(t.dependsOn),
+      t.role ?? null,
+      t.host ?? null,
+      t.workerHost ?? null,
+      t.workerEnvironmentId ?? null,
+      t.state,
+      t.claimedBy,
+      t.attempt,
+      t.updatedAt,
+      t.id,
+    );
   }
   claimOneReadyTask(
     crewRunId: string,
@@ -2303,26 +2173,22 @@ export class SqliteStore implements Store {
       // A task with no role is a plain `worker` task; a tagged task is claimable
       // only by a member whose role key matches (feature 006 FR-005) and whose
       // host + sticky rework environment match (feature 046).
-      const row = this.db
-        .prepare(
-          `SELECT * FROM task WHERE crew_run_id = ? AND state = 'ready'
+      const row = this.stmt(
+        `SELECT * FROM task WHERE crew_run_id = ? AND state = 'ready'
              AND ((role IS NULL AND ? = 'worker') OR role = ?)
              AND COALESCE(host, '') = ?
              AND (worker_environment_id IS NULL OR worker_environment_id = ?)
              AND id NOT IN (SELECT value FROM json_each(?))
            ORDER BY id ASC LIMIT 1`,
-        )
-        .get(crewRunId, roleKey, roleKey, targetHost, targetEnv, JSON.stringify(excluded)) as
+      ).get(crewRunId, roleKey, roleKey, targetHost, targetEnv, JSON.stringify(excluded)) as
         TaskRow | undefined;
       if (!row) return undefined;
       const nextWorkerHost = memberHost ? memberHost : (row.worker_host ?? null);
       const nextWorkerEnv =
         row.worker_environment_id ?? (memberEnvironmentId ? memberEnvironmentId : null);
-      this.db
-        .prepare(
-          "UPDATE task SET state = 'claimed', claimed_by = ?, worker_host = ?, worker_environment_id = ?, updated_at = ?, worker_failure_proof = '' WHERE id = ?",
-        )
-        .run(workerActorId, nextWorkerHost, nextWorkerEnv, now, row.id);
+      this.stmt(
+        "UPDATE task SET state = 'claimed', claimed_by = ?, worker_host = ?, worker_environment_id = ?, updated_at = ?, worker_failure_proof = '' WHERE id = ?",
+      ).run(workerActorId, nextWorkerHost, nextWorkerEnv, now, row.id);
       return toTask({
         ...row,
         state: 'claimed',
@@ -2340,22 +2206,20 @@ export class SqliteStore implements Store {
     const insert = this.db.transaction(() => {
       if (this.listReviewsForTask(r.taskId).some((review) => review.attempt === r.attempt))
         throw new PostboxError('CONFLICT', 'review already recorded for attempt');
-      this.db
-        .prepare(
-          `INSERT INTO review (id, tenant_id, crew_run_id, task_id, attempt, decision, feedback, findings_json, created_at)
+      this.stmt(
+        `INSERT INTO review (id, tenant_id, crew_run_id, task_id, attempt, decision, feedback, findings_json, created_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          r.id,
-          r.tenantId,
-          r.crewRunId,
-          r.taskId,
-          r.attempt,
-          r.decision,
-          r.feedback,
-          r.findings === undefined ? null : JSON.stringify(r.findings),
-          r.createdAt,
-        );
+      ).run(
+        r.id,
+        r.tenantId,
+        r.crewRunId,
+        r.taskId,
+        r.attempt,
+        r.decision,
+        r.feedback,
+        r.findings === undefined ? null : JSON.stringify(r.findings),
+        r.createdAt,
+      );
     });
     insert.immediate();
   }
@@ -2373,71 +2237,70 @@ export class SqliteStore implements Store {
   }
 
   listRoleDefinitions(tenantId: string, projectPath = ''): RoleDefinition[] {
-    const rows = this.db
-      .prepare('SELECT * FROM crew_role WHERE tenant_id = ? AND project_path = ? ORDER BY key ASC')
-      .all(tenantId, projectPath) as CrewRoleRow[];
+    const rows = this.stmt(
+      'SELECT * FROM crew_role WHERE tenant_id = ? AND project_path = ? ORDER BY key ASC',
+    ).all(tenantId, projectPath) as CrewRoleRow[];
     return rows.map(toRoleDefinition);
   }
   getRoleDefinition(tenantId: string, key: string, projectPath = ''): RoleDefinition | undefined {
-    const r = this.db
-      .prepare('SELECT * FROM crew_role WHERE tenant_id = ? AND project_path = ? AND key = ?')
-      .get(tenantId, projectPath, key) as CrewRoleRow | undefined;
+    const r = this.stmt(
+      'SELECT * FROM crew_role WHERE tenant_id = ? AND project_path = ? AND key = ?',
+    ).get(tenantId, projectPath, key) as CrewRoleRow | undefined;
     return r ? toRoleDefinition(r) : undefined;
   }
   upsertRoleDefinition(tenantId: string, def: RoleDefinition, projectPath = ''): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        `INSERT INTO crew_role (tenant_id, project_path, key, label, kind, description, prompt, model, tags, host)
+    this.stmt(
+      `INSERT INTO crew_role (tenant_id, project_path, key, label, kind, description, prompt, model, tags, host)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(tenant_id, project_path, key) DO UPDATE SET
            label = excluded.label, kind = excluded.kind, description = excluded.description,
            prompt = excluded.prompt, model = excluded.model, tags = excluded.tags,
            host = excluded.host,
            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')`,
-      )
-      .run(
-        tenantId,
-        projectPath,
-        def.key,
-        def.label,
-        def.kind,
-        def.description,
-        def.prompt,
-        def.model,
-        JSON.stringify(def.tags),
-        def.host ?? null,
-      );
+    ).run(
+      tenantId,
+      projectPath,
+      def.key,
+      def.label,
+      def.kind,
+      def.description,
+      def.prompt,
+      def.model,
+      JSON.stringify(def.tags),
+      def.host ?? null,
+    );
   }
   deleteRoleDefinition(tenantId: string, key: string, projectPath = ''): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare('DELETE FROM crew_role WHERE tenant_id = ? AND project_path = ? AND key = ?')
-      .run(tenantId, projectPath, key);
+    this.stmt('DELETE FROM crew_role WHERE tenant_id = ? AND project_path = ? AND key = ?').run(
+      tenantId,
+      projectPath,
+      key,
+    );
   }
 
   getProject(tenantId: string, projectPath: string): ProjectSettings | undefined {
-    const r = this.db
-      .prepare('SELECT * FROM crew_project WHERE tenant_id = ? AND project_path = ?')
-      .get(tenantId, projectPath) as CrewProjectRow | undefined;
+    const r = this.stmt('SELECT * FROM crew_project WHERE tenant_id = ? AND project_path = ?').get(
+      tenantId,
+      projectPath,
+    ) as CrewProjectRow | undefined;
     return r ? toProjectSettings(r) : undefined;
   }
   upsertProject(project: ProjectSettings): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        `INSERT INTO crew_project (tenant_id, project_path, max_parallel_workers)
+    this.stmt(
+      `INSERT INTO crew_project (tenant_id, project_path, max_parallel_workers)
            VALUES (?, ?, ?)
          ON CONFLICT(tenant_id, project_path) DO UPDATE SET
            max_parallel_workers = excluded.max_parallel_workers,
            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')`,
-      )
-      .run(project.tenantId, project.projectPath, project.maxParallelWorkers);
+    ).run(project.tenantId, project.projectPath, project.maxParallelWorkers);
   }
   listProjects(tenantId: string): ProjectSettings[] {
-    const rows = this.db
-      .prepare('SELECT * FROM crew_project WHERE tenant_id = ? ORDER BY project_path ASC')
-      .all(tenantId) as CrewProjectRow[];
+    const rows = this.stmt(
+      'SELECT * FROM crew_project WHERE tenant_id = ? ORDER BY project_path ASC',
+    ).all(tenantId) as CrewProjectRow[];
     return rows.map(toProjectSettings);
   }
   countLiveCrewWorkers(tenantId: string): number {
@@ -2449,23 +2312,21 @@ export class SqliteStore implements Store {
 
   insertCrewActivity(e: CrewActivityEvent): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        `INSERT INTO crew_activity (id, tenant_id, crew_run_id, kind, actor_id, role, task_id, summary, detail, created_at)
+    this.stmt(
+      `INSERT INTO crew_activity (id, tenant_id, crew_run_id, kind, actor_id, role, task_id, summary, detail, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        e.id,
-        e.tenantId,
-        e.crewRunId,
-        e.kind,
-        e.actorId,
-        e.role,
-        e.taskId,
-        e.summary,
-        e.detail,
-        e.createdAt,
-      );
+    ).run(
+      e.id,
+      e.tenantId,
+      e.crewRunId,
+      e.kind,
+      e.actorId,
+      e.role,
+      e.taskId,
+      e.summary,
+      e.detail,
+      e.createdAt,
+    );
   }
   listCrewActivity(crewRunId: string): CrewActivityEvent[] {
     // id is a ULID, so ascending id order is chronological insertion order.
@@ -2476,57 +2337,52 @@ export class SqliteStore implements Store {
   }
 
   getTopicByName(tenantId: string, name: string): Topic | undefined {
-    const r = this.db
-      .prepare('SELECT * FROM topic WHERE tenant_id = ? AND name = ?')
-      .get(tenantId, name) as
-      { id: string; tenant_id: string; name: string; created_at: string } | undefined;
+    const r = this.stmt('SELECT * FROM topic WHERE tenant_id = ? AND name = ?').get(
+      tenantId,
+      name,
+    ) as { id: string; tenant_id: string; name: string; created_at: string } | undefined;
     return r
       ? { id: r.id, tenantId: r.tenant_id, name: r.name, createdAt: r.created_at }
       : undefined;
   }
   insertTopic(topic: Topic): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare('INSERT INTO topic (id, tenant_id, name, created_at) VALUES (?, ?, ?, ?)')
-      .run(topic.id, topic.tenantId, topic.name, topic.createdAt);
+    this.stmt('INSERT INTO topic (id, tenant_id, name, created_at) VALUES (?, ?, ?, ?)').run(
+      topic.id,
+      topic.tenantId,
+      topic.name,
+      topic.createdAt,
+    );
   }
   insertSubscription(s: Subscription): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare(
-        `INSERT INTO subscription (id, tenant_id, topic_id, actor_id, created_at)
+    this.stmt(
+      `INSERT INTO subscription (id, tenant_id, topic_id, actor_id, created_at)
          VALUES (?, ?, ?, ?, ?) ON CONFLICT(topic_id, actor_id) DO NOTHING`,
-      )
-      .run(s.id, s.tenantId, s.topicId, s.actorId, s.createdAt);
+    ).run(s.id, s.tenantId, s.topicId, s.actorId, s.createdAt);
   }
   deleteSubscription(topicId: string, actorId: string): void {
     assertCrewMutationAllowed();
-    this.db
-      .prepare('DELETE FROM subscription WHERE topic_id = ? AND actor_id = ?')
-      .run(topicId, actorId);
+    this.stmt('DELETE FROM subscription WHERE topic_id = ? AND actor_id = ?').run(topicId, actorId);
   }
   listSubscribedTopicNames(tenantId: string, actorId: string): string[] {
-    const rows = this.db
-      .prepare(
-        `SELECT t.name AS name FROM subscription s JOIN topic t ON t.id = s.topic_id
+    const rows = this.stmt(
+      `SELECT t.name AS name FROM subscription s JOIN topic t ON t.id = s.topic_id
          WHERE s.tenant_id = ? AND s.actor_id = ?`,
-      )
-      .all(tenantId, actorId) as Array<{ name: string }>;
+    ).all(tenantId, actorId) as Array<{ name: string }>;
     return rows.map((r) => r.name);
   }
   listSubscriberActorIds(tenantId: string, topicName: string): string[] {
-    const rows = this.db
-      .prepare(
-        `SELECT s.actor_id AS actor_id FROM subscription s JOIN topic t ON t.id = s.topic_id
+    const rows = this.stmt(
+      `SELECT s.actor_id AS actor_id FROM subscription s JOIN topic t ON t.id = s.topic_id
          WHERE t.tenant_id = ? AND t.name = ?`,
-      )
-      .all(tenantId, topicName) as Array<{ actor_id: string }>;
+    ).all(tenantId, topicName) as Array<{ actor_id: string }>;
     return rows.map((r) => r.actor_id);
   }
 
   close(): void {
     assertCrewMutationAllowed();
-    this.stmtCache.clear();
+    this.statements.clear();
     this.db.close();
   }
 }

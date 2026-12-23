@@ -10,6 +10,7 @@ import type {
   SharedAdmitInput,
   SharedGitHubComment,
   SharedReconcileLease,
+  SharedRunRecord,
   SharedWebhookRecord,
 } from '../domain/shared';
 import type { Store } from '../store/store';
@@ -255,6 +256,45 @@ export class SharedReconciler {
     }
     this.delegated.observe();
   }
+  private isSettledTerminalRun(
+    run: SharedRunRecord,
+    scope: SharedScopeRecord,
+    queuedWebhooks: readonly SharedWebhookRecord[],
+  ): boolean {
+    const crewRun = this.store.getCrewRun(this.tenantId, run.runId);
+    if (!crewRun || !['done', 'failed', 'stopped'].includes(crewRun.state)) return false;
+    if (run.reconciliation?.blocked) return false;
+    if (run.projectionState !== 'confirmed') return false;
+    if (run.deliveryPr && !run.deliveryPr.mergedAt) return false;
+    const intents = run.projection?.intents ?? [];
+    if (
+      !intents.every(
+        (intent) =>
+          intent.state === 'confirmed' ||
+          intent.state === 'blocked' ||
+          (intent.kind === 'verification_alert' && intent.alertStatus === 'cleared'),
+      )
+    )
+      return false;
+    const dashboard = intents.find((intent) => intent.kind === 'dashboard');
+    if (
+      dashboard &&
+      dashboard.state !== 'blocked' &&
+      dashboard.desiredRevision < this.store.getCrewRevision(this.tenantId, run.runId)
+    )
+      return false;
+    if (
+      queuedWebhooks.some(
+        (delivery) =>
+          delivery.issue?.id === run.parentIssueId ||
+          (run.projection !== undefined &&
+            delivery.issue?.number === run.projection.parentIssueNumber &&
+            delivery.repositoryIds.includes(scope.repositoryId)),
+      )
+    )
+      return false;
+    return true;
+  }
   async runOnce() {
     this.delegated.observe();
     const credentialFile = this.config.automationCredentialFile;
@@ -279,13 +319,31 @@ export class SharedReconciler {
           } catch {
             throw new PostboxError('UNAUTHENTICATED', 'automation credential unavailable');
           }
-          const fence = () => {
-            if (!this.active) throw new PostboxError('STALE_REVISION', 'reconciler stopped');
+          let credentialVerifiedThisTurn = true;
+          let credentialResetQueued = true;
+          queueMicrotask(() => {
+            credentialVerifiedThisTurn = false;
+            credentialResetQueued = false;
+          });
+          const verifyCredential = () => {
+            if (credentialVerifiedThisTurn) return;
             try {
               if (readAutomationCredential(credentialFile) !== bearer) throw new Error();
             } catch {
               throw new PostboxError('UNAUTHENTICATED', 'automation credential changed');
             }
+            credentialVerifiedThisTurn = true;
+            if (!credentialResetQueued) {
+              credentialResetQueued = true;
+              queueMicrotask(() => {
+                credentialVerifiedThisTurn = false;
+                credentialResetQueued = false;
+              });
+            }
+          };
+          const fence = () => {
+            if (!this.active) throw new PostboxError('STALE_REVISION', 'reconciler stopped');
+            verifyCredential();
             leader();
           };
           const allowed = scopes.filter((s) => s.integrationId === integrationId);
@@ -331,10 +389,12 @@ export class SharedReconciler {
             } else complete = false;
             if (project) {
               const authorize = guard('reconcile', project.credential);
+              const queuedWebhooks = this.store.listSharedWebhooks(this.tenantId, integrationId);
               for (const run of this.store
                 .listSharedRuns(this.tenantId)
                 .filter((r) => r.scopeId === scope.scopeId)) {
                 authorize();
+                if (this.isSettledTerminalRun(run, scope, queuedWebhooks)) continue;
                 await this.delegated.project(bearer, run.runId, authorize);
               }
               authorize();
@@ -343,6 +403,7 @@ export class SharedReconciler {
           }
           if (!authorized)
             throw new PostboxError('FORBIDDEN', 'delegated scope permissions required');
+          verifyCredential();
           this.store.transaction(() => {
             fence();
             if (complete)
@@ -420,6 +481,7 @@ export class SharedReconciler {
   ) {
     const github = this.config.github;
     if (!github) throw new PostboxError('UNSUPPORTED_CAPABILITY', 'GitHub integration unavailable');
+    const scanIntervalMs = this.config.discoveryScanIntervalMs ?? 60_000;
     type Progress = NonNullable<SharedReconcileLease['watch']>[string];
     const lease = this.store.getSharedReconcileLease(this.tenantId, scope.integrationId)!;
     const old = lease.watch?.[scope.scopeId];
@@ -437,13 +499,15 @@ export class SharedReconciler {
             scanComplete: false,
             pending: [],
           };
-    const save = () =>
+    const save = () => {
+      fence();
       this.store.transaction(() => {
         fence();
         const current = this.store.getSharedReconcileLease(this.tenantId, scope.integrationId)!;
         (current.watch ??= {})[scope.scopeId] = progress;
         this.store.putSharedReconcileLease(current);
       });
+    };
     const hints = this.store
       .listSharedWebhooks(this.tenantId, scope.integrationId)
       .filter((d) => d.repositoryIds.includes(scope.repositoryId));
@@ -499,7 +563,10 @@ export class SharedReconciler {
         await github.verifyRepository(scope);
         fence();
         const firstPage = progress.nextPage ?? 1;
-        const chunk = await github.scanIssues(scope, firstPage, fence);
+        const chunk =
+          typeof github.scanEligibleIssues === 'function'
+            ? await github.scanEligibleIssues(scope, scope.eligibleLabel, firstPage, fence)
+            : await github.scanIssues(scope, firstPage, fence);
         fence();
         this.initialScans.add(scanIdentity);
         if (firstPage === 1) delete progress.configurationConflict;
@@ -511,10 +578,14 @@ export class SharedReconciler {
           )
             add(issue.id, issue.number);
         progress.scanComplete = chunk.nextPage === undefined;
-        if (chunk.nextPage === undefined) delete progress.nextPage;
-        else progress.nextPage = chunk.nextPage;
+        if (chunk.nextPage === undefined) {
+          delete progress.nextPage;
+          progress.nextScanAt = new Date(this.clock.now().getTime() + scanIntervalMs).toISOString();
+        } else {
+          progress.nextPage = chunk.nextPage;
+          delete progress.nextScanAt;
+        }
         delete progress.lastError;
-        delete progress.nextScanAt;
       } catch (error) {
         progress.scanComplete = false;
         progress.lastError = error instanceof PostboxError ? error.code : 'EXTERNAL_UNAVAILABLE';
@@ -592,12 +663,10 @@ export class SharedReconciler {
         throw error;
       }
     }
-    if (
-      progress.scanComplete &&
-      !progress.pending.some((candidate) => !candidate.retryAt) &&
-      !progress.nextScanAt
-    ) {
-      progress.nextScanAt = new Date(this.clock.now().getTime() + 60000).toISOString();
+    if (progress.scanComplete && !progress.pending.some((candidate) => !candidate.retryAt)) {
+      if (!progress.nextScanAt) {
+        progress.nextScanAt = new Date(this.clock.now().getTime() + scanIntervalMs).toISOString();
+      }
       if (!progress.configurationConflict && !progress.unavailable) delete progress.lastError;
       save();
     }

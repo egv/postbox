@@ -69,6 +69,15 @@ describe.each([
         const workId = String(work.observations[0]!.assignmentId);
         const renewAcrossPeriods = async (assignmentId: string) => {
           if (standalone) return;
+          await vi.waitFor(
+            () => {
+              for (const supervisor of h.supervisors.filter((s) => !s.controller.signal.aborted))
+                expect(supervisor.runner.events.some((event) => event.event === 'registered')).toBe(
+                  true,
+                );
+            },
+            { timeout: 4000, interval: 10 },
+          );
           const initial = (
             await h.rpc('status', {
               contractVersion: '1.0',

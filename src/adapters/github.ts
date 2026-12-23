@@ -7,8 +7,10 @@ import type {
   SharedGitHubComment,
   SharedGitHubExtendedApi,
   SharedGitHubIssueDetails,
+  SharedGitHubMergeResult,
   SharedGitHubPullRequest,
   SharedGitHubPullRequestInput,
+  SharedGitHubPullRequestStatus,
   SharedRepositoryIdentity,
 } from '../domain/shared';
 
@@ -19,6 +21,7 @@ export interface GitHubConfiguration {
   privateKey: string;
   apiVersion?: string;
   maxPages?: number;
+  tokenCacheTtlMs?: number;
 }
 export interface GitHubIssue {
   id: string;
@@ -40,6 +43,22 @@ interface TrustedBotIdentity {
   readonly login: string;
   readonly type: 'Bot';
 }
+interface CachedInstallationToken {
+  readonly token: string;
+  readonly expiresAtMs: number;
+}
+interface CachedEligibleIssuePage {
+  readonly etag: string;
+  readonly issues: readonly GitHubIssue[];
+  readonly next: boolean;
+}
+type TokenProfile = 'issues' | 'pipeline';
+
+const DEFAULT_TOKEN_CACHE_TTL_MS = 55 * 60_000;
+const TOKEN_EXPIRY_SAFETY_MARGIN_MS = 5 * 60_000;
+const MAX_ETAG_CACHE_ENTRIES = 256;
+const failureHttpStatus = new WeakMap<GitHubFailure, number>();
+
 export class GitHubFailure extends PostboxError {
   constructor(
     code: ErrorCode,
@@ -55,6 +74,10 @@ export class GitHubIssueUnavailable extends GitHubFailure {
     super('NOT_FOUND', true);
   }
 }
+const withHttpStatus = (failure: GitHubFailure, status: number): GitHubFailure => {
+  failureHttpStatus.set(failure, status);
+  return failure;
+};
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   Boolean(value && typeof value === 'object' && !Array.isArray(value));
 const object = (value: unknown): Record<string, unknown> => {
@@ -71,12 +94,14 @@ export const remoteId = (value: unknown): string => {
   return id;
 };
 const text = (value: unknown): string => (typeof value === 'string' ? value : '');
+const isGitObjectSha = (value: string): boolean => /^[a-f0-9]{40}([a-f0-9]{24})?$/.test(value);
 const gitObjectSha = (value: unknown): string => {
   const sha = text(value);
-  if (!/^[a-f0-9]{40}([a-f0-9]{24})?$/.test(sha))
-    throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
+  if (!isGitObjectSha(sha)) throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
   return sha;
 };
+const cloneIssues = (issues: readonly GitHubIssue[]): GitHubIssue[] =>
+  issues.map((item) => ({ ...item, labels: [...item.labels] }));
 
 /** App credentials stay inside the coordinator. No redirect can forward them. */
 export class GitHubClient {
@@ -84,8 +109,12 @@ export class GitHubClient {
   protected readonly base: URL;
   private readonly version: string;
   private readonly maxPages: number;
+  private readonly tokenCacheTtlMs: number;
   private readonly trustedBotCache = new Map<string, TrustedBotIdentity>();
   private readonly trustedBotInFlight = new Map<string, Promise<TrustedBotIdentity>>();
+  private readonly tokenCache = new Map<string, CachedInstallationToken>();
+  private readonly tokenInFlight = new Map<string, Promise<string>>();
+  private readonly eligibleScanEtagCache = new Map<string, CachedEligibleIssuePage>();
   constructor(
     protected readonly config: GitHubConfiguration,
     protected readonly clock: Clock = systemClock,
@@ -116,6 +145,9 @@ export class GitHubClient {
     this.maxPages = config.maxPages ?? 10;
     if (!Number.isSafeInteger(this.maxPages) || this.maxPages < 1 || this.maxPages > 100)
       throw new Error('invalid GitHub pagination bound');
+    this.tokenCacheTtlMs = config.tokenCacheTtlMs ?? DEFAULT_TOKEN_CACHE_TTL_MS;
+    if (!Number.isFinite(this.tokenCacheTtlMs) || this.tokenCacheTtlMs < 0)
+      throw new Error('invalid GitHub token cache TTL');
   }
   protected jwt(): string {
     const now = Math.floor(this.clock.now().getTime() / 1000);
@@ -131,7 +163,8 @@ export class GitHubClient {
     token: string,
     method = 'GET',
     body?: string,
-  ): Promise<{ value: unknown; next: boolean }> {
+    extraHeaders?: Record<string, string>,
+  ): Promise<{ value: unknown; next: boolean; notModified?: boolean; etag?: string }> {
     let response: Response;
     try {
       response = await fetch(new URL(this.base.href.replace(/\/$/, '') + path), {
@@ -141,6 +174,7 @@ export class GitHubClient {
           authorization: 'Bearer ' + token,
           'x-github-api-version': this.version,
           ...(body ? { 'content-type': 'application/json' } : {}),
+          ...extraHeaders,
         },
         body,
         redirect: 'error',
@@ -148,6 +182,15 @@ export class GitHubClient {
       });
     } catch {
       throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
+    }
+    if (response.status === 304 && extraHeaders?.['if-none-match']) {
+      try {
+        await response.body?.cancel();
+      } catch {
+        // Ignore body cancellation failure on empty 304 responses.
+      }
+      const etag = response.headers.get('etag')?.trim() || extraHeaders['if-none-match'];
+      return { value: undefined, next: false, notModified: true, ...(etag ? { etag } : {}) };
     }
     if (!response.ok) {
       const now = this.clock.now().getTime();
@@ -167,22 +210,28 @@ export class GitHubClient {
         response.status === 429 ||
         (response.status === 403 && response.headers.get('x-ratelimit-remaining') === '0')
       )
-        throw new GitHubFailure(
-          'RATE_LIMITED',
-          true,
-          new Date(
-            Number.isFinite(retryAt) && retryAt <= 8640000000000000 ? retryAt : now + 60000,
-          ).toISOString(),
+        throw withHttpStatus(
+          new GitHubFailure(
+            'RATE_LIMITED',
+            true,
+            new Date(
+              Number.isFinite(retryAt) && retryAt <= 8640000000000000 ? retryAt : now + 60000,
+            ).toISOString(),
+          ),
+          response.status,
         );
-      throw new GitHubFailure(
-        response.status === 404
-          ? 'NOT_FOUND'
-          : response.status === 401 || response.status === 403
-            ? 'FORBIDDEN'
-            : response.status === 422
-              ? 'UNSUPPORTED_CAPABILITY'
-              : 'EXTERNAL_UNAVAILABLE',
-        response.status >= 400 && response.status < 500,
+      throw withHttpStatus(
+        new GitHubFailure(
+          response.status === 404
+            ? 'NOT_FOUND'
+            : response.status === 401 || response.status === 403
+              ? 'FORBIDDEN'
+              : response.status === 422
+                ? 'UNSUPPORTED_CAPABILITY'
+                : 'EXTERNAL_UNAVAILABLE',
+          response.status >= 400 && response.status < 500,
+        ),
+        response.status,
       );
     }
     const chunks: Uint8Array[] = [];
@@ -204,6 +253,7 @@ export class GitHubClient {
         reader.releaseLock();
       }
     const bytes = Buffer.concat(chunks).toString('utf8');
+    const etag = response.headers.get('etag')?.trim() || undefined;
     try {
       // Node24's reviver source retains remote integer IDs beyond IEEE754 precision.
       const parse = JSON.parse as (
@@ -222,7 +272,11 @@ export class GitHubClient {
             return /^[1-9][0-9]{0,29}$/.test(raw) ? raw : Number.NaN;
           })
         : {};
-      return { value, next: /rel="next"/.test(response.headers.get('link') ?? '') };
+      return {
+        value,
+        next: /rel="next"/.test(response.headers.get('link') ?? ''),
+        ...(etag ? { etag } : {}),
+      };
     } catch (error) {
       if (error instanceof GitHubFailure) throw error;
       throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
@@ -237,7 +291,79 @@ export class GitHubClient {
       throw new PostboxError('FORBIDDEN', 'invalid repository identity');
     return '/repos/' + encodeURIComponent(scope.owner) + '/' + encodeURIComponent(scope.repository);
   }
-  async token(scope: SharedRepositoryIdentity): Promise<string> {
+  protected tokenCacheKey(
+    scope: SharedRepositoryIdentity,
+    profile: TokenProfile = 'issues',
+  ): string {
+    return `${profile}:${remoteId(scope.installationId)}:${remoteId(scope.repositoryId)}`;
+  }
+  protected hasActiveCachedToken(
+    scope: SharedRepositoryIdentity,
+    profile: TokenProfile = 'issues',
+  ): boolean {
+    const key = this.tokenCacheKey(scope, profile);
+    const cached = this.tokenCache.get(key);
+    return (
+      (cached !== undefined && this.clock.now().getTime() < cached.expiresAtMs) ||
+      this.tokenInFlight.has(key)
+    );
+  }
+  protected evictCachedToken(
+    scope: SharedRepositoryIdentity,
+    profile: TokenProfile,
+    failedToken?: string,
+  ): void {
+    const key = this.tokenCacheKey(scope, profile);
+    if (failedToken === undefined || this.tokenCache.get(key)?.token === failedToken) {
+      this.tokenCache.delete(key);
+    }
+  }
+  protected async resolveInstallationToken(
+    key: string,
+    mint: () => Promise<{ token: string; expiresAtMs: number }>,
+    forceRefresh = false,
+  ): Promise<string> {
+    const now = this.clock.now().getTime();
+    if (!forceRefresh) {
+      const cached = this.tokenCache.get(key);
+      if (cached && now < cached.expiresAtMs) {
+        return cached.token;
+      }
+      if (cached) {
+        this.tokenCache.delete(key);
+      }
+      const existing = this.tokenInFlight.get(key);
+      if (existing) {
+        return existing;
+      }
+    } else {
+      this.tokenCache.delete(key);
+    }
+    const pending = mint()
+      .then(({ token, expiresAtMs }) => {
+        const mintedAt = this.clock.now().getTime();
+        const cacheUntil = Math.min(
+          mintedAt + this.tokenCacheTtlMs,
+          expiresAtMs - TOKEN_EXPIRY_SAFETY_MARGIN_MS,
+        );
+        if (cacheUntil > mintedAt) {
+          this.tokenCache.set(key, { token, expiresAtMs: cacheUntil });
+        } else {
+          this.tokenCache.delete(key);
+        }
+        return token;
+      })
+      .finally(() => {
+        if (this.tokenInFlight.get(key) === pending) {
+          this.tokenInFlight.delete(key);
+        }
+      });
+    this.tokenInFlight.set(key, pending);
+    return pending;
+  }
+  private async mintIssuesToken(
+    scope: SharedRepositoryIdentity,
+  ): Promise<{ token: string; expiresAtMs: number }> {
     const jwt = this.jwt();
     const app = object((await this.request('/app', jwt)).value);
     if (remoteId(app.id) !== this.config.appId || app.slug !== this.config.appSlug)
@@ -268,14 +394,52 @@ export class GitHubClient {
     );
     const token = text(result.token);
     const granted = object(result.permissions);
+    const expiresAtMs = Date.parse(text(result.expires_at));
     if (
       !token ||
-      Date.parse(text(result.expires_at)) <= this.clock.now().getTime() ||
-      !Number.isFinite(Date.parse(text(result.expires_at))) ||
+      expiresAtMs <= this.clock.now().getTime() ||
+      !Number.isFinite(expiresAtMs) ||
       granted.issues !== 'write'
     )
       throw new GitHubFailure('FORBIDDEN', true);
-    return token;
+    return { token, expiresAtMs };
+  }
+  async token(scope: SharedRepositoryIdentity): Promise<string> {
+    return this.resolveInstallationToken(
+      this.tokenCacheKey(scope, 'issues'),
+      () => this.mintIssuesToken(scope),
+      false,
+    );
+  }
+  protected async withIssuesToken<T>(
+    scope: SharedRepositoryIdentity,
+    run: (token: string) => Promise<T>,
+  ): Promise<T> {
+    const canRetryOn401 = this.hasActiveCachedToken(scope, 'issues');
+    const token = await this.token(scope);
+    try {
+      return await run(token);
+    } catch (error) {
+      if (error instanceof GitHubFailure && failureHttpStatus.get(error) === 401) {
+        this.evictCachedToken(scope, 'issues', token);
+        if (canRetryOn401) {
+          const refreshed = await this.resolveInstallationToken(
+            this.tokenCacheKey(scope, 'issues'),
+            () => this.mintIssuesToken(scope),
+            true,
+          );
+          try {
+            return await run(refreshed);
+          } catch (retryError) {
+            if (retryError instanceof GitHubFailure && failureHttpStatus.get(retryError) === 401) {
+              this.evictCachedToken(scope, 'issues', refreshed);
+            }
+            throw retryError;
+          }
+        }
+      }
+      throw error;
+    }
   }
   protected async pages(path: string, token: string, repositoryList = false): Promise<unknown[]> {
     const result: unknown[] = [];
@@ -292,7 +456,18 @@ export class GitHubClient {
     throw new GitHubFailure('UNCERTAIN', false);
   }
   async verifyRepository(scope: SharedRepositoryIdentity): Promise<SharedRepositoryIdentity> {
-    const token = await this.token(scope);
+    let token: string;
+    try {
+      token = await this.resolveInstallationToken(
+        this.tokenCacheKey(scope, 'issues'),
+        () => this.mintIssuesToken(scope),
+        true,
+      );
+    } catch (error) {
+      this.evictCachedToken(scope, 'issues');
+      this.evictCachedToken(scope, 'pipeline');
+      throw error;
+    }
     const repositories = await this.pages('/installation/repositories', token, true);
     if (!repositories.some((v) => remoteId(object(v).id) === scope.repositoryId))
       throw new GitHubFailure('FORBIDDEN', true);
@@ -418,21 +593,23 @@ export class GitHubClient {
   }
   async getIssue(scope: SharedRepositoryIdentity, number: number): Promise<GitHubIssue> {
     const path = this.repo(scope) + '/issues/' + number;
-    const token = await this.token(scope);
-    let raw: unknown;
-    try {
-      raw = (await this.request(path, token)).value;
-    } catch (error) {
-      if (error instanceof GitHubFailure && error.code === 'NOT_FOUND')
-        throw new GitHubIssueUnavailable();
-      throw error;
-    }
-    return this.issue(raw, scope, token);
+    return this.withIssuesToken(scope, async (token) => {
+      let raw: unknown;
+      try {
+        raw = (await this.request(path, token)).value;
+      } catch (error) {
+        if (error instanceof GitHubFailure && error.code === 'NOT_FOUND')
+          throw new GitHubIssueUnavailable();
+        throw error;
+      }
+      return this.issue(raw, scope, token);
+    });
   }
   async listIssues(scope: SharedRepositoryIdentity): Promise<GitHubIssue[]> {
-    const token = await this.token(scope);
-    const values = await this.pages(this.repo(scope) + '/issues?state=all', token);
-    return Promise.all(values.map((v) => this.issue(v, scope, token)));
+    return this.withIssuesToken(scope, async (token) => {
+      const values = await this.pages(this.repo(scope) + '/issues?state=all', token);
+      return Promise.all(values.map((v) => this.issue(v, scope, token)));
+    });
   }
   /** Watcher continuation only. A partial chunk is never an absence proof. */
   async scanIssues(
@@ -447,26 +624,106 @@ export class GitHubClient {
     )
       throw new PostboxError('BAD_REQUEST', 'invalid issue scan continuation');
     authorize?.();
-    const token = await this.token(scope);
-    authorize?.();
-    const issues: GitHubIssue[] = [];
-    for (let offset = 0; offset < this.maxPages; offset++) {
-      const page = firstPage + offset;
+    return this.withIssuesToken(scope, async (token) => {
       authorize?.();
-      const reply = await this.request(
-        this.repo(scope) + '/issues?state=all&per_page=100&page=' + page,
-        token,
-      );
-      authorize?.();
-      if (!Array.isArray(reply.value) || reply.value.length > 100)
-        throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
-      const mapped = await Promise.all(
-        reply.value.map((value) => this.issue(value, scope, token, authorize)),
-      );
-      issues.push(...mapped);
-      if (!reply.next) return { issues };
+      const issues: GitHubIssue[] = [];
+      for (let offset = 0; offset < this.maxPages; offset++) {
+        const page = firstPage + offset;
+        authorize?.();
+        const reply = await this.request(
+          this.repo(scope) + '/issues?state=all&per_page=100&page=' + page,
+          token,
+        );
+        authorize?.();
+        if (!Array.isArray(reply.value) || reply.value.length > 100)
+          throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
+        const mapped = await Promise.all(
+          reply.value.map((value) => this.issue(value, scope, token, authorize)),
+        );
+        issues.push(...mapped);
+        if (!reply.next) return { issues };
+      }
+      return { issues, nextPage: firstPage + this.maxPages };
+    });
+  }
+  private getEligibleScanEtag(key: string): CachedEligibleIssuePage | undefined {
+    const entry = this.eligibleScanEtagCache.get(key);
+    if (!entry) return undefined;
+    this.eligibleScanEtagCache.delete(key);
+    this.eligibleScanEtagCache.set(key, entry);
+    return entry;
+  }
+  private setEligibleScanEtag(key: string, entry: CachedEligibleIssuePage): void {
+    if (this.eligibleScanEtagCache.has(key)) {
+      this.eligibleScanEtagCache.delete(key);
     }
-    return { issues, nextPage: firstPage + this.maxPages };
+    this.eligibleScanEtagCache.set(key, entry);
+    while (this.eligibleScanEtagCache.size > MAX_ETAG_CACHE_ENTRIES) {
+      const oldest = this.eligibleScanEtagCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.eligibleScanEtagCache.delete(oldest);
+    }
+  }
+  /** Filtered watcher scan for open eligible-label issues with per-URL ETag (If-None-Match -> 304) caching. */
+  async scanEligibleIssues(
+    scope: SharedRepositoryIdentity,
+    eligibleLabel: string,
+    firstPage = 1,
+    authorize?: () => void,
+  ): Promise<{ issues: GitHubIssue[]; nextPage?: number }> {
+    if (
+      !Number.isSafeInteger(firstPage) ||
+      firstPage < 1 ||
+      firstPage > Number.MAX_SAFE_INTEGER - this.maxPages
+    )
+      throw new PostboxError('BAD_REQUEST', 'invalid issue scan continuation');
+    if (typeof eligibleLabel !== 'string' || eligibleLabel.trim().length === 0)
+      throw new PostboxError('BAD_REQUEST', 'invalid eligible issue label');
+    authorize?.();
+    return this.withIssuesToken(scope, async (token) => {
+      authorize?.();
+      const repoPath = this.repo(scope);
+      const encodedLabel = encodeURIComponent(eligibleLabel);
+      const issues: GitHubIssue[] = [];
+      for (let offset = 0; offset < this.maxPages; offset++) {
+        const page = firstPage + offset;
+        const path =
+          repoPath + '/issues?state=open&labels=' + encodedLabel + '&per_page=100&page=' + page;
+        const etagKey = `${remoteId(scope.installationId)}:${remoteId(scope.repositoryId)}:${path}`;
+        const cached = this.getEligibleScanEtag(etagKey);
+        authorize?.();
+        const reply = await this.request(
+          path,
+          token,
+          'GET',
+          undefined,
+          cached ? { 'if-none-match': cached.etag } : undefined,
+        );
+        authorize?.();
+        if (reply.notModified && cached) {
+          issues.push(...cloneIssues(cached.issues));
+          if (!cached.next) return { issues };
+          continue;
+        }
+        if (!Array.isArray(reply.value) || reply.value.length > 100)
+          throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
+        const mapped = await Promise.all(
+          reply.value.map((value) => this.issue(value, scope, token, authorize)),
+        );
+        if (reply.etag) {
+          this.setEligibleScanEtag(etagKey, {
+            etag: reply.etag,
+            issues: cloneIssues(mapped),
+            next: reply.next,
+          });
+        } else {
+          this.eligibleScanEtagCache.delete(etagKey);
+        }
+        issues.push(...mapped);
+        if (!reply.next) return { issues };
+      }
+      return { issues, nextPage: firstPage + this.maxPages };
+    });
   }
   async findIssue(scope: SharedRepositoryIdentity, id: string): Promise<GitHubIssue> {
     const issue = (await this.listIssues(scope)).find((i) => i.id === id);
@@ -474,15 +731,16 @@ export class GitHubClient {
     return issue;
   }
   async parent(scope: SharedRepositoryIdentity, number: number): Promise<GitHubIssue | undefined> {
-    const token = await this.token(scope);
-    let raw: unknown;
-    try {
-      raw = (await this.request(this.repo(scope) + '/issues/' + number + '/parent', token)).value;
-    } catch (e) {
-      if (e instanceof GitHubFailure && e.code === 'NOT_FOUND') return undefined;
-      throw e;
-    }
-    return this.issue(raw, scope, token);
+    return this.withIssuesToken(scope, async (token) => {
+      let raw: unknown;
+      try {
+        raw = (await this.request(this.repo(scope) + '/issues/' + number + '/parent', token)).value;
+      } catch (e) {
+        if (e instanceof GitHubFailure && e.code === 'NOT_FOUND') return undefined;
+        throw e;
+      }
+      return this.issue(raw, scope, token);
+    });
   }
   async createIssue(
     scope: SharedRepositoryIdentity,
@@ -490,22 +748,23 @@ export class GitHubClient {
     body: string,
     authorize: () => void = () => {},
   ): Promise<GitHubIssue> {
-    const token = await this.token(scope);
-    authorize();
-    const reply = await this.request(
-      this.repo(scope) + '/issues',
-      token,
-      'POST',
-      JSON.stringify({ title, body }),
-    );
-    try {
-      return await this.issue(reply.value, scope, token);
-    } catch (error) {
-      if (error instanceof GitHubFailure && error.code === 'RATE_LIMITED') {
-        throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false, error.retryAt);
+    return this.withIssuesToken(scope, async (token) => {
+      authorize();
+      const reply = await this.request(
+        this.repo(scope) + '/issues',
+        token,
+        'POST',
+        JSON.stringify({ title, body }),
+      );
+      try {
+        return await this.issue(reply.value, scope, token);
+      } catch (error) {
+        if (error instanceof GitHubFailure && error.code === 'RATE_LIMITED') {
+          throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false, error.retryAt);
+        }
+        throw error;
       }
-      throw error;
-    }
+    });
   }
   async relation(
     scope: SharedRepositoryIdentity,
@@ -519,45 +778,42 @@ export class GitHubClient {
       '/issues/' +
       number +
       (kind === 'child' ? '/sub_issues' : '/dependencies/blocked_by');
-    const token = await this.token(scope);
-    try {
-      if (id) {
-        authorize();
-        await this.request(
-          path,
-          token,
-          'POST',
-          '{"' + (kind === 'child' ? 'sub_issue_id' : 'issue_id') + '":' + remoteId(id) + '}',
-        );
-        return [id];
+    return this.withIssuesToken(scope, async (token) => {
+      try {
+        if (id) {
+          authorize();
+          await this.request(
+            path,
+            token,
+            'POST',
+            '{"' + (kind === 'child' ? 'sub_issue_id' : 'issue_id') + '":' + remoteId(id) + '}',
+          );
+          return [id];
+        }
+        return (await this.pages(path, token)).map((v) => remoteId(object(v).id));
+      } catch (e) {
+        if (e instanceof GitHubFailure && e.code === 'NOT_FOUND')
+          throw new GitHubFailure('UNSUPPORTED_CAPABILITY', true);
+        throw e;
       }
-      return (await this.pages(path, token)).map((v) => remoteId(object(v).id));
-    } catch (e) {
-      if (e instanceof GitHubFailure && e.code === 'NOT_FOUND')
-        throw new GitHubFailure('UNSUPPORTED_CAPABILITY', true);
-      throw e;
-    }
+    });
   }
   private comment(value: unknown): GitHubComment {
     const v = object(value);
     return { id: remoteId(v.id), body: text(v.body), appCreator: this.appCreator(v) };
   }
   async comments(scope: SharedRepositoryIdentity, number: number): Promise<GitHubComment[]> {
-    return (
-      await this.pages(
-        this.repo(scope) + '/issues/' + number + '/comments',
-        await this.token(scope),
-      )
-    ).map((v) => this.comment(v));
+    return this.withIssuesToken(scope, async (token) =>
+      (await this.pages(this.repo(scope) + '/issues/' + number + '/comments', token)).map((v) =>
+        this.comment(v),
+      ),
+    );
   }
   async getComment(scope: SharedRepositoryIdentity, id: string): Promise<GitHubComment> {
-    return this.comment(
-      (
-        await this.request(
-          this.repo(scope) + '/issues/comments/' + remoteId(id),
-          await this.token(scope),
-        )
-      ).value,
+    return this.withIssuesToken(scope, async (token) =>
+      this.comment(
+        (await this.request(this.repo(scope) + '/issues/comments/' + remoteId(id), token)).value,
+      ),
     );
   }
   async writeComment(
@@ -567,18 +823,21 @@ export class GitHubClient {
     id?: string,
     authorize: () => void = () => {},
   ): Promise<GitHubComment> {
-    const token = await this.token(scope);
-    authorize();
-    return this.comment(
-      (
-        await this.request(
-          this.repo(scope) + '/issues/' + (id ? 'comments/' + remoteId(id) : number + '/comments'),
-          token,
-          id ? 'PATCH' : 'POST',
-          JSON.stringify({ body }),
-        )
-      ).value,
-    );
+    return this.withIssuesToken(scope, async (token) => {
+      authorize();
+      return this.comment(
+        (
+          await this.request(
+            this.repo(scope) +
+              '/issues/' +
+              (id ? 'comments/' + remoteId(id) : number + '/comments'),
+            token,
+            id ? 'PATCH' : 'POST',
+            JSON.stringify({ body }),
+          )
+        ).value,
+      );
+    });
   }
 }
 
@@ -592,7 +851,9 @@ function validGitBranch(branch: string): boolean {
 
 /** Opt-in GitHub App adapter adding two-way Q&A, stage labels, integration revision readback, and verified PR delivery (045). */
 export class PipelineGitHubClient extends GitHubClient implements SharedGitHubExtendedApi {
-  private async pipelineToken(scope: SharedRepositoryIdentity): Promise<string> {
+  private async mintPipelineToken(
+    scope: SharedRepositoryIdentity,
+  ): Promise<{ token: string; expiresAtMs: number }> {
     const jwt = this.jwt();
     const app = object((await this.request('/app', jwt)).value);
     if (remoteId(app.id) !== this.config.appId || app.slug !== this.config.appSlug)
@@ -611,6 +872,13 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
       !['read', 'write'].includes(text(permissions.metadata))
     )
       throw new GitHubFailure('FORBIDDEN', true);
+    const requestedPermissions: Record<string, string> = {
+      issues: 'write',
+      metadata: 'read',
+      contents: permissions.contents === 'write' ? 'write' : 'read',
+      pull_requests: 'write',
+      ...(['read', 'write'].includes(text(permissions.statuses)) ? { statuses: 'read' } : {}),
+    };
     const result = object(
       (
         await this.request(
@@ -619,22 +887,64 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
           'POST',
           '{"repository_ids":[' +
             remoteId(scope.repositoryId) +
-            '],"permissions":{"issues":"write","metadata":"read","contents":"read","pull_requests":"write"}}',
+            '],"permissions":' +
+            JSON.stringify(requestedPermissions) +
+            '}',
         )
       ).value,
     );
     const token = text(result.token);
     const granted = object(result.permissions);
+    const expiresAtMs = Date.parse(text(result.expires_at));
     if (
       !token ||
-      Date.parse(text(result.expires_at)) <= this.clock.now().getTime() ||
-      !Number.isFinite(Date.parse(text(result.expires_at))) ||
+      expiresAtMs <= this.clock.now().getTime() ||
+      !Number.isFinite(expiresAtMs) ||
       granted.issues !== 'write' ||
       granted.pull_requests !== 'write' ||
       !['read', 'write'].includes(text(granted.contents))
     )
       throw new GitHubFailure('FORBIDDEN', true);
-    return token;
+    return { token, expiresAtMs };
+  }
+
+  private async pipelineToken(scope: SharedRepositoryIdentity): Promise<string> {
+    return this.resolveInstallationToken(
+      this.tokenCacheKey(scope, 'pipeline'),
+      () => this.mintPipelineToken(scope),
+      false,
+    );
+  }
+
+  private async withPipelineToken<T>(
+    scope: SharedRepositoryIdentity,
+    run: (token: string) => Promise<T>,
+  ): Promise<T> {
+    const canRetryOn401 = this.hasActiveCachedToken(scope, 'pipeline');
+    const token = await this.pipelineToken(scope);
+    try {
+      return await run(token);
+    } catch (error) {
+      if (error instanceof GitHubFailure && failureHttpStatus.get(error) === 401) {
+        this.evictCachedToken(scope, 'pipeline', token);
+        if (canRetryOn401) {
+          const refreshed = await this.resolveInstallationToken(
+            this.tokenCacheKey(scope, 'pipeline'),
+            () => this.mintPipelineToken(scope),
+            true,
+          );
+          try {
+            return await run(refreshed);
+          } catch (retryError) {
+            if (retryError instanceof GitHubFailure && failureHttpStatus.get(retryError) === 401) {
+              this.evictCachedToken(scope, 'pipeline', refreshed);
+            }
+            throw retryError;
+          }
+        }
+      }
+      throw error;
+    }
   }
 
   async getIssueDetails(
@@ -642,43 +952,45 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
     number: number,
   ): Promise<SharedGitHubIssueDetails> {
     const path = this.repo(scope) + '/issues/' + number;
-    const token = await this.token(scope);
-    let raw: unknown;
-    try {
-      raw = (await this.request(path, token)).value;
-    } catch (error) {
-      if (error instanceof GitHubFailure && error.code === 'NOT_FOUND')
-        throw new GitHubIssueUnavailable();
-      throw error;
-    }
-    const base = await this.issue(raw, scope, token);
-    const v = object(raw);
-    const authorLogin = text(v.user ? object(v.user).login : '');
-    if (!authorLogin) throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
-    const assigneeLogins = Array.isArray(v.assignees)
-      ? v.assignees.map((entry) => text(object(entry).login)).filter(Boolean)
-      : [];
-    return { ...base, authorLogin, assigneeLogins };
+    return this.withIssuesToken(scope, async (token) => {
+      let raw: unknown;
+      try {
+        raw = (await this.request(path, token)).value;
+      } catch (error) {
+        if (error instanceof GitHubFailure && error.code === 'NOT_FOUND')
+          throw new GitHubIssueUnavailable();
+        throw error;
+      }
+      const base = await this.issue(raw, scope, token);
+      const v = object(raw);
+      const authorLogin = text(v.user ? object(v.user).login : '');
+      if (!authorLogin) throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
+      const assigneeLogins = Array.isArray(v.assignees)
+        ? v.assignees.map((entry) => text(object(entry).login)).filter(Boolean)
+        : [];
+      return { ...base, authorLogin, assigneeLogins };
+    });
   }
 
   async listIssueCommentsDetailed(
     scope: SharedRepositoryIdentity,
     number: number,
   ): Promise<SharedGitHubComment[]> {
-    const token = await this.token(scope);
-    const values = await this.pages(this.repo(scope) + '/issues/' + number + '/comments', token);
-    return values.map((entry) => {
-      const v = object(entry);
-      const user = v.user ? object(v.user) : {};
-      return {
-        id: remoteId(v.id),
-        body: text(v.body),
-        userLogin: text(user.login),
-        userType: text(user.type),
-        authorAssociation: text(v.author_association),
-        appCreator: this.appCreator(v),
-        ...(typeof v.created_at === 'string' ? { createdAt: v.created_at } : {}),
-      };
+    return this.withIssuesToken(scope, async (token) => {
+      const values = await this.pages(this.repo(scope) + '/issues/' + number + '/comments', token);
+      return values.map((entry) => {
+        const v = object(entry);
+        const user = v.user ? object(v.user) : {};
+        return {
+          id: remoteId(v.id),
+          body: text(v.body),
+          userLogin: text(user.login),
+          userType: text(user.type),
+          authorAssociation: text(v.author_association),
+          appCreator: this.appCreator(v),
+          ...(typeof v.created_at === 'string' ? { createdAt: v.created_at } : {}),
+        };
+      });
     });
   }
 
@@ -688,28 +1000,29 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
     change: { add: CanonicalGitHubStageLabel[]; remove: string[] },
     authorize: () => void,
   ): Promise<void> {
-    const token = await this.token(scope);
-    if (change.add.length > 0) {
-      authorize();
-      await this.request(
-        this.repo(scope) + '/issues/' + number + '/labels',
-        token,
-        'POST',
-        JSON.stringify({ labels: change.add }),
-      );
-    }
-    for (const label of change.remove) {
-      authorize();
-      try {
+    await this.withIssuesToken(scope, async (token) => {
+      if (change.add.length > 0) {
+        authorize();
         await this.request(
-          this.repo(scope) + '/issues/' + number + '/labels/' + encodeURIComponent(label),
+          this.repo(scope) + '/issues/' + number + '/labels',
           token,
-          'DELETE',
+          'POST',
+          JSON.stringify({ labels: change.add }),
         );
-      } catch (error) {
-        if (!(error instanceof GitHubFailure && error.code === 'NOT_FOUND')) throw error;
       }
-    }
+      for (const label of change.remove) {
+        authorize();
+        try {
+          await this.request(
+            this.repo(scope) + '/issues/' + number + '/labels/' + encodeURIComponent(label),
+            token,
+            'DELETE',
+          );
+        } catch (error) {
+          if (!(error instanceof GitHubFailure && error.code === 'NOT_FOUND')) throw error;
+        }
+      }
+    });
   }
 
   async checkCollaboratorStanding(
@@ -717,18 +1030,19 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
     login: string,
   ): Promise<boolean> {
     if (!/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})$/.test(login)) return false;
-    const token = await this.token(scope);
-    try {
-      const reply = await this.request(
-        this.repo(scope) + '/collaborators/' + encodeURIComponent(login) + '/permission',
-        token,
-      );
-      const permission = text(object(reply.value).permission);
-      return ['admin', 'maintain', 'write', 'triage'].includes(permission);
-    } catch (error) {
-      if (error instanceof GitHubFailure && error.code === 'NOT_FOUND') return false;
-      throw error;
-    }
+    return this.withIssuesToken(scope, async (token) => {
+      try {
+        const reply = await this.request(
+          this.repo(scope) + '/collaborators/' + encodeURIComponent(login) + '/permission',
+          token,
+        );
+        const permission = text(object(reply.value).permission);
+        return ['admin', 'maintain', 'write', 'triage'].includes(permission);
+      } catch (error) {
+        if (error instanceof GitHubFailure && error.code === 'NOT_FOUND') return false;
+        throw error;
+      }
+    });
   }
 
   async getIntegrationRevision(
@@ -737,16 +1051,17 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
   ): Promise<{ headSha: string; treeSha: string }> {
     if (!validGitBranch(branch))
       throw new PostboxError('BAD_REQUEST', 'invalid integration branch');
-    const token = await this.pipelineToken(scope);
     const encoded = branch.split('/').map(encodeURIComponent).join('/');
-    const reply = await this.request(this.repo(scope) + '/commits/heads/' + encoded, token);
-    const v = object(reply.value);
-    const commit = object(v.commit);
-    const tree = object(commit.tree);
-    return {
-      headSha: gitObjectSha(v.sha),
-      treeSha: gitObjectSha(tree.sha),
-    };
+    return this.withPipelineToken(scope, async (token) => {
+      const reply = await this.request(this.repo(scope) + '/commits/heads/' + encoded, token);
+      const v = object(reply.value);
+      const commit = object(v.commit);
+      const tree = object(commit.tree);
+      return {
+        headSha: gitObjectSha(v.sha),
+        treeSha: gitObjectSha(tree.sha),
+      };
+    });
   }
 
   private pullRequest(value: unknown, scope: SharedRepositoryIdentity): SharedGitHubPullRequest {
@@ -778,6 +1093,173 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
     };
   }
 
+  private pullRequestStatus(
+    value: unknown,
+    scope: SharedRepositoryIdentity,
+    expectedNumber: number,
+  ): SharedGitHubPullRequestStatus {
+    const basePr = this.pullRequest(value, scope);
+    if (basePr.number !== expectedNumber) throw new GitHubFailure('FORBIDDEN', true);
+    const v = object(value);
+    return {
+      ...basePr,
+      state: v.state === 'closed' ? 'closed' : 'open',
+      merged: Boolean(v.merged),
+      ...(typeof v.merge_commit_sha === 'string' && isGitObjectSha(v.merge_commit_sha)
+        ? { mergeCommitSha: v.merge_commit_sha }
+        : {}),
+      mergeable: typeof v.mergeable === 'boolean' ? v.mergeable : null,
+      ...(typeof v.mergeable_state === 'string' ? { mergeableState: v.mergeable_state } : {}),
+    };
+  }
+
+  private async fetchPullRequestStatus(
+    scope: SharedRepositoryIdentity,
+    prNumber: number,
+    token: string,
+  ): Promise<SharedGitHubPullRequestStatus> {
+    const reply = await this.request(this.repo(scope) + '/pulls/' + prNumber, token);
+    return this.pullRequestStatus(reply.value, scope, prNumber);
+  }
+
+  async getPullRequestStatus(
+    scope: SharedRepositoryIdentity,
+    prNumber: number,
+  ): Promise<SharedGitHubPullRequestStatus> {
+    if (!Number.isSafeInteger(prNumber) || prNumber < 1)
+      throw new PostboxError('BAD_REQUEST', 'invalid pull request number');
+    return this.withPipelineToken(scope, (token) =>
+      this.fetchPullRequestStatus(scope, prNumber, token),
+    );
+  }
+
+  async mergePullRequestIfReady(
+    scope: SharedRepositoryIdentity,
+    input: {
+      prNumber: number;
+      expectedHeadSha: string;
+      mergeMethod?: 'squash' | 'merge' | 'rebase';
+    },
+    authorize: () => void = () => {},
+  ): Promise<SharedGitHubMergeResult> {
+    if (!Number.isSafeInteger(input.prNumber) || input.prNumber < 1)
+      throw new PostboxError('BAD_REQUEST', 'invalid pull request number');
+    if (typeof input.expectedHeadSha !== 'string' || !isGitObjectSha(input.expectedHeadSha))
+      throw new PostboxError('BAD_REQUEST', 'invalid pull request head sha');
+    const mergeMethod = input.mergeMethod ?? 'squash';
+    if (!['squash', 'merge', 'rebase'].includes(mergeMethod))
+      throw new PostboxError('BAD_REQUEST', 'invalid pull request merge method');
+    return this.withPipelineToken(scope, async (token) => {
+      const status = await this.fetchPullRequestStatus(scope, input.prNumber, token);
+      if (status.merged) {
+        return {
+          merged: true,
+          ...(status.mergeCommitSha ? { sha: status.mergeCommitSha } : {}),
+        };
+      }
+      if (
+        status.state === 'closed' ||
+        status.headSha !== input.expectedHeadSha ||
+        status.mergeable === false ||
+        status.mergeableState === 'dirty'
+      ) {
+        return { merged: false, reason: 'not_mergeable' };
+      }
+      const repoPath = this.repo(scope);
+      try {
+        const statusReply = await this.request(
+          repoPath + '/commits/' + input.expectedHeadSha + '/status',
+          token,
+        );
+        const statusObj = object(statusReply.value);
+        const combinedState = text(statusObj.state);
+        const totalCount =
+          typeof statusObj.total_count === 'number'
+            ? statusObj.total_count
+            : Array.isArray(statusObj.statuses)
+              ? statusObj.statuses.length
+              : undefined;
+        if (combinedState === 'failure' || combinedState === 'error') {
+          return { merged: false, reason: 'checks_failed' };
+        }
+        if (combinedState === 'pending' && (totalCount === undefined || totalCount > 0)) {
+          return { merged: false, reason: 'checks_pending' };
+        }
+      } catch (error) {
+        const statusCode =
+          error instanceof GitHubFailure ? failureHttpStatus.get(error) : undefined;
+        const canBypassStatusRead =
+          error instanceof GitHubFailure &&
+          (error.code === 'NOT_FOUND' || (error.code === 'FORBIDDEN' && statusCode === 403));
+        if (!canBypassStatusRead) {
+          throw error;
+        }
+      }
+      try {
+        const checksReply = await this.request(
+          repoPath + '/commits/' + input.expectedHeadSha + '/check-runs?per_page=100',
+          token,
+        );
+        const checksObj = object(checksReply.value);
+        const checkRuns = Array.isArray(checksObj.check_runs) ? checksObj.check_runs : [];
+        const failedConclusions = new Set([
+          'failure',
+          'timed_out',
+          'cancelled',
+          'action_required',
+          'startup_failure',
+        ]);
+        for (const item of checkRuns) {
+          const run = object(item);
+          if (text(run.status) !== 'completed') {
+            return { merged: false, reason: 'checks_pending' };
+          }
+          const conclusion = text(run.conclusion);
+          if (conclusion && failedConclusions.has(conclusion)) {
+            return { merged: false, reason: 'checks_failed' };
+          }
+        }
+      } catch (error) {
+        const statusCode =
+          error instanceof GitHubFailure ? failureHttpStatus.get(error) : undefined;
+        const canBypassChecksRead =
+          error instanceof GitHubFailure &&
+          (error.code === 'NOT_FOUND' || (error.code === 'FORBIDDEN' && statusCode === 403));
+        if (!canBypassChecksRead) {
+          throw error;
+        }
+      }
+      authorize();
+      try {
+        const reply = await this.request(
+          repoPath + '/pulls/' + input.prNumber + '/merge',
+          token,
+          'PUT',
+          JSON.stringify({
+            sha: input.expectedHeadSha,
+            merge_method: mergeMethod,
+          }),
+        );
+        const mergedObj = object(reply.value);
+        if (!mergedObj.merged) {
+          return { merged: false, reason: 'not_mergeable' };
+        }
+        const sha = text(mergedObj.sha);
+        return {
+          merged: true,
+          ...(sha ? { sha } : {}),
+        };
+      } catch (error) {
+        const statusCode =
+          error instanceof GitHubFailure ? failureHttpStatus.get(error) : undefined;
+        if (error instanceof GitHubFailure && (statusCode === 405 || statusCode === 409)) {
+          return { merged: false, reason: 'not_mergeable' };
+        }
+        throw error;
+      }
+    });
+  }
+
   async listPullRequests(
     scope: SharedRepositoryIdentity,
     headBranch: string,
@@ -785,14 +1267,15 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
   ): Promise<SharedGitHubPullRequest[]> {
     if (!validGitBranch(headBranch) || !validGitBranch(baseBranch))
       throw new PostboxError('BAD_REQUEST', 'invalid pull request branch');
-    const token = await this.pipelineToken(scope);
     const path =
       this.repo(scope) +
       '/pulls?state=open&head=' +
       encodeURIComponent(`${scope.owner}:${headBranch}`) +
       '&base=' +
       encodeURIComponent(baseBranch);
-    return (await this.pages(path, token)).map((entry) => this.pullRequest(entry, scope));
+    return this.withPipelineToken(scope, async (token) =>
+      (await this.pages(path, token)).map((entry) => this.pullRequest(entry, scope)),
+    );
   }
 
   async upsertPullRequest(
@@ -802,34 +1285,35 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
   ): Promise<SharedGitHubPullRequest> {
     if (!validGitBranch(input.headBranch) || !validGitBranch(input.baseBranch))
       throw new PostboxError('BAD_REQUEST', 'invalid pull request branch');
-    const token = await this.pipelineToken(scope);
-    authorize();
-    if (input.number !== undefined) {
-      if (!Number.isSafeInteger(input.number) || input.number < 1)
-        throw new PostboxError('BAD_REQUEST', 'invalid pull request number');
+    if (input.number !== undefined && (!Number.isSafeInteger(input.number) || input.number < 1))
+      throw new PostboxError('BAD_REQUEST', 'invalid pull request number');
+    return this.withPipelineToken(scope, async (token) => {
+      authorize();
+      if (input.number !== undefined) {
+        const reply = await this.request(
+          this.repo(scope) + '/pulls/' + input.number,
+          token,
+          'PATCH',
+          JSON.stringify({
+            title: input.title,
+            body: input.body,
+            base: input.baseBranch,
+          }),
+        );
+        return this.pullRequest(reply.value, scope);
+      }
       const reply = await this.request(
-        this.repo(scope) + '/pulls/' + input.number,
+        this.repo(scope) + '/pulls',
         token,
-        'PATCH',
+        'POST',
         JSON.stringify({
           title: input.title,
           body: input.body,
+          head: input.headBranch,
           base: input.baseBranch,
         }),
       );
       return this.pullRequest(reply.value, scope);
-    }
-    const reply = await this.request(
-      this.repo(scope) + '/pulls',
-      token,
-      'POST',
-      JSON.stringify({
-        title: input.title,
-        body: input.body,
-        head: input.headBranch,
-        base: input.baseBranch,
-      }),
-    );
-    return this.pullRequest(reply.value, scope);
+    });
   }
 }

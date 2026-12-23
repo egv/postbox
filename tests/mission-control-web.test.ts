@@ -17,7 +17,39 @@ afterEach(async () => {
 class ElementFixture {
   readonly dataset: Record<string, string> = {};
   readonly children: Array<ElementFixture | string> = [];
+  readonly attributes = new Map<string, string>();
+  readonly listeners = new Map<string, Array<() => void>>();
+  className = '';
+  hidden = false;
+  private parent?: ElementFixture;
+  private offset = 0;
   textContent: string | number = '';
+  constructor(private readonly attachedRoot = false) {}
+  get childNodes() {
+    return this.children;
+  }
+  get elements(): ElementFixture[] {
+    return this.children.filter((child) => child instanceof ElementFixture);
+  }
+  // Model attachment, hiding and scroll clamping; this is not browser layout/touch evidence.
+  get hasLayout(): boolean {
+    return !this.hidden && (this.parent ? this.parent.hasLayout : this.attachedRoot);
+  }
+  get clientWidth() {
+    return this.hasLayout ? 320 : 0;
+  }
+  get scrollWidth() {
+    if (!this.hasLayout) return 0;
+    return this.className === 'stages'
+      ? Math.max(this.clientWidth, this.elements.length * 200)
+      : this.clientWidth;
+  }
+  get scrollLeft() {
+    return this.hasLayout ? this.offset : 0;
+  }
+  set scrollLeft(value: number) {
+    this.offset = Math.max(0, Math.min(value, this.scrollWidth - this.clientWidth));
+  }
   get childElementCount() {
     return this.children.length;
   }
@@ -28,14 +60,371 @@ class ElementFixture {
     );
   }
   append(...children: Array<ElementFixture | string>) {
+    for (const child of children) if (child instanceof ElementFixture) child.parent = this;
     this.children.push(...children);
   }
   replaceChildren(...children: Array<ElementFixture | string>) {
-    this.children.splice(0, this.children.length, ...children);
+    for (const child of this.elements) child.parent = undefined;
+    this.children.splice(0);
+    this.append(...children);
   }
-  addEventListener() {}
-  setAttribute() {}
+  addEventListener(event: string, listener: () => void) {
+    this.listeners.set(event, [...(this.listeners.get(event) ?? []), listener]);
+  }
+  fire(event: string) {
+    for (const listener of this.listeners.get(event) ?? []) listener();
+  }
+  setAttribute(name: string, value: string) {
+    this.attributes.set(name, value);
+  }
+  getAttribute(name: string) {
+    return this.attributes.get(name) ?? null;
+  }
 }
+
+const stageKeys = ['clarifying', 'queued', 'in_dev', 'in_review', 'in_qa', 'delivered'];
+const stageLabels = ['Clarifying', 'Queued', 'In Dev', 'Code Review', 'QA', 'Delivered'];
+const descendants = (node: ElementFixture, className: string): ElementFixture[] =>
+  node.elements.flatMap((child) => [
+    ...(child.className.split(' ').includes(className) ? [child] : []),
+    ...descendants(child, className),
+  ]);
+
+function mixedWaveBoard(runId: string) {
+  const task = (waveIndex: number, stage: string, index = 0) => ({
+    taskId: `${runId}:${waveIndex}:${stage}:${index}`,
+    title: `Synthetic Wave ${waveIndex} ${stage} card ${index}: ${'long readable task text '.repeat(8)}`,
+    description: 'Synthetic task inspection details with additional context.',
+    waveIndex,
+    stage,
+    state: stage === 'delivered' ? 'done' : 'pending',
+    role: 'worker',
+    attempt: 0,
+    maxAttempts: 3,
+    dependsOn: [],
+    attention: [],
+    findingsSummary: { p1: 0, p2: 0, p3: 0 },
+    decisionsCount: 0,
+    assignee: {
+      actorId: 'synthetic-contributor-with-a-long-display-name',
+      provider: 'synthetic-provider',
+      host: 'synthetic-host-with-a-long-display-name',
+    },
+    waitDiagnostic:
+      stage === 'queued'
+        ? { detail: 'SyntheticPendingDependency'.repeat(12), dependencyIds: [] }
+        : null,
+  });
+  const tasks = [
+    ...[0, 1, 2].map((index) => task(5, 'delivered', index)),
+    ...[6, 7].flatMap((wave) => stageKeys.map((stage) => task(wave, stage))),
+  ];
+  return {
+    runId,
+    title: `Synthetic mixed waves ${runId}`,
+    state: 'executing',
+    bucket: 'active',
+    currentWave: 6,
+    totalWaves: 7,
+    horizon: { calibrating: true, stageTelemetry: [] },
+    counts: { shippedTasks: 5, totalTasks: tasks.length },
+    tasks,
+  };
+}
+
+async function syntheticDashboard(page: string) {
+  const boards = [mixedWaveBoard('synthetic-run-a'), mixedWaveBoard('synthetic-run-b')];
+  const nodes = new Map<string, ElementFixture>();
+  const node = (id: string) => {
+    if (!nodes.has(id)) nodes.set(id, new ElementFixture(true));
+    return nodes.get(id)!;
+  };
+  node('view-kanban').append(node('board'));
+  const root = new ElementFixture();
+  root.dataset.portal = 'true';
+  let poll: () => Promise<void>;
+  let onRefresh = () => {};
+  const refreshing = (action: () => void) =>
+    new Promise<void>((done) => {
+      onRefresh = done;
+      action();
+    });
+  await refreshing(() =>
+    runInNewContext(page.match(/<script>([\s\S]*?)<\/script>/)![1]!, {
+      URLSearchParams,
+      window: {},
+      location: { pathname: '/mission-control', search: '?run=synthetic-run-a' },
+      document: {
+        documentElement: root,
+        getElementById: node,
+        createElement: () => new ElementFixture(),
+      },
+      clearTimeout: () => undefined,
+      setTimeout: (callback: () => Promise<void>, delay: number) => {
+        expect(delay).toBe(3000);
+        poll = callback;
+        onRefresh();
+      },
+      fetch: async (url: string) => {
+        expect(url).toBe('/mission-control/data');
+        return {
+          ok: true,
+          status: 200,
+          json: () => ({
+            generatedAt: '2026-01-01T00:00:00.000Z',
+            buckets: {
+              needsAttention: [],
+              active: structuredClone(boards),
+              recentCompleted: [],
+              historyCount: 0,
+            },
+            history: [],
+            attentionCounts: {},
+            contributorPool: [],
+          }),
+        };
+      },
+    }),
+  );
+  const wave = (index: number) => {
+    const section = descendants(node('board'), 'wave').find((item) =>
+      descendants(item, 'wave-head')[0]!.text.startsWith(`Wave ${index} of 7`),
+    );
+    expect(section, `Wave ${index} is visible`).toBeDefined();
+    return descendants(section!, 'stages')[0]!;
+  };
+  return {
+    boards,
+    node,
+    wave,
+    poll: () => refreshing(() => void poll()),
+    refresh: () => refreshing(() => node('btn-refresh').fire('click')),
+    selectRun: (id: string) =>
+      refreshing(() => {
+        const button = descendants(node('running'), 'run').find(
+          (item) => item.dataset.runId === id,
+        );
+        expect(button).toBeDefined();
+        button!.fire('click');
+      }),
+    filter: (label: string) => {
+      const tab = descendants(node('board'), 'wave-tab').find((item) =>
+        item.text.startsWith(label),
+      );
+      expect(tab).toBeDefined();
+      tab!.fire('click');
+    },
+  };
+}
+
+it('declares a single horizontally scrollable stage row without suppressing vertical gestures', async () => {
+  h = await makeHarness();
+  const page = await h.app.inject('/mission-control');
+  const css = page.body.match(/<style>([\s\S]*?)<\/style>/)![1]!;
+  const stages = css.match(/\.stages\s*\{([^}]+)\}/)![1]!;
+  // CSS declarations guard the layout contract; browser QA must verify actual geometry/touch.
+  expect(stages).toMatch(/grid-auto-flow:\s*column/);
+  expect(stages).toMatch(/grid-auto-columns:\s*minmax\(154px,\s*1fr\)/);
+  expect(stages).toMatch(/overflow-x:\s*auto/);
+  expect(stages).toMatch(/overscroll-behavior-x:\s*contain/);
+  expect(stages).not.toMatch(/grid-template-columns:.*auto-fit/);
+  expect(css).not.toMatch(/touch-action:\s*(?:none|pan-x)\s*;/);
+});
+
+it('keeps mixed waves ordered, optional stages visible, completed cards compact and filters inspectable', async () => {
+  h = await makeHarness();
+  const dashboard = await syntheticDashboard((await h.app.inject('/mission-control')).body);
+  const heads = (wave: number) =>
+    descendants(dashboard.wave(wave), 'stage-head').map((head) => head.elements[0]!.text);
+  expect(heads(5)).toEqual(['Delivered']);
+  expect(descendants(dashboard.wave(5), 'stage-done-grid')).toHaveLength(1);
+  expect(descendants(dashboard.wave(5), 'card')).toHaveLength(3);
+  expect(dashboard.wave(5).scrollLeft).toBe(0);
+  expect(heads(6)).toEqual(stageLabels);
+  expect(heads(7)).toEqual(stageLabels);
+  expect(descendants(dashboard.node('board'), 'wave-head').map((head) => head.text)).toEqual([
+    'Wave 5 of 7 3/3 delivered',
+    'Wave 6 of 7 1/6 delivered',
+    'Wave 7 of 7 1/6 delivered',
+  ]);
+  dashboard.filter('Wave 7 (');
+  expect(descendants(dashboard.node('board'), 'wave')).toHaveLength(1);
+  expect(heads(7)).toEqual(stageLabels);
+  const cards = descendants(dashboard.wave(7), 'card');
+  cards.at(-1)!.fire('click');
+  expect(dashboard.node('inspector').text).toContain('Synthetic Wave 7 delivered card 0');
+  expect(dashboard.node('inspector').text).toContain('Synthetic task inspection details');
+  expect(descendants(dashboard.wave(7), 'card').at(-1)!.getAttribute('aria-selected')).toBe('true');
+  dashboard.filter('All Waves');
+  expect(heads(5)).toEqual(['Delivered']);
+  expect(descendants(dashboard.wave(5), 'stage-done-grid')).toHaveLength(1);
+});
+
+it('retains independent wave offsets across repeated polling, manual refresh and task selection', async () => {
+  h = await makeHarness();
+  const dashboard = await syntheticDashboard((await h.app.inject('/mission-control')).body);
+  dashboard.wave(6).scrollLeft = 260;
+  dashboard.wave(7).scrollLeft = 530;
+  const previous = dashboard.wave(6);
+  await dashboard.poll();
+  expect(dashboard.wave(6)).toBe(previous);
+  expect(dashboard.wave(6).scrollLeft).toBe(260);
+  expect(dashboard.wave(7).scrollLeft).toBe(530);
+  dashboard.boards[0]!.counts.shippedTasks += 1;
+  await dashboard.poll();
+  expect(dashboard.wave(6)).not.toBe(previous);
+  expect(previous.clientWidth).toBe(0);
+  expect(previous.scrollLeft).toBe(0);
+  expect(dashboard.wave(6).scrollLeft).toBe(260);
+  expect(dashboard.wave(7).scrollLeft).toBe(530);
+  dashboard.wave(6).scrollLeft = 190;
+  dashboard.wave(7).scrollLeft = 470;
+  await dashboard.refresh();
+  for (let repeat = 0; repeat < 3; repeat++) {
+    descendants(dashboard.wave(7), 'card').at(-1)!.fire('click');
+    expect(dashboard.node('inspector').text).toContain('Synthetic Wave 7 delivered card 0');
+    expect(dashboard.wave(6).scrollLeft).toBe(190);
+    expect(dashboard.wave(7).scrollLeft).toBe(470);
+    await dashboard.poll();
+    expect(dashboard.wave(6).scrollLeft).toBe(190);
+    expect(dashboard.wave(7).scrollLeft).toBe(470);
+  }
+});
+
+it('preserves exact .stages DOM element identity across unchanged live polls while repainting on board, wave or task changes', async () => {
+  h = await makeHarness();
+  const dashboard = await syntheticDashboard((await h.app.inject('/mission-control')).body);
+  const initialWave6 = dashboard.wave(6);
+  const initialWave7 = dashboard.wave(7);
+  initialWave6.scrollLeft = 240;
+  initialWave7.scrollLeft = 480;
+
+  // Unchanged live poll and manual refresh preserve exact .stages DOM node identity.
+  await dashboard.poll();
+  await dashboard.refresh();
+  expect(dashboard.wave(6)).toBe(initialWave6);
+  expect(dashboard.wave(7)).toBe(initialWave7);
+  expect(initialWave6.scrollLeft).toBe(240);
+  expect(initialWave7.scrollLeft).toBe(480);
+
+  // Changing selectedTaskId immediately repaints and restores scroll positions.
+  descendants(dashboard.wave(7), 'card').at(-1)!.fire('click');
+  const afterTaskSelect6 = dashboard.wave(6);
+  const afterTaskSelect7 = dashboard.wave(7);
+  expect(afterTaskSelect6).not.toBe(initialWave6);
+  expect(afterTaskSelect7).not.toBe(initialWave7);
+  expect(descendants(afterTaskSelect7, 'card').at(-1)!.getAttribute('aria-selected')).toBe('true');
+  expect(afterTaskSelect6.scrollLeft).toBe(240);
+  expect(afterTaskSelect7.scrollLeft).toBe(480);
+
+  // Subsequent unchanged poll preserves the newly painted .stages DOM elements.
+  await dashboard.poll();
+  expect(dashboard.wave(6)).toBe(afterTaskSelect6);
+  expect(dashboard.wave(7)).toBe(afterTaskSelect7);
+
+  // Changing selectedWave immediately repaints and restores the visible wave scroll offset.
+  dashboard.filter('Wave 6 (');
+  const filteredWave6 = dashboard.wave(6);
+  expect(filteredWave6).not.toBe(afterTaskSelect6);
+  expect(filteredWave6.scrollLeft).toBe(240);
+  await dashboard.poll();
+  expect(dashboard.wave(6)).toBe(filteredWave6);
+
+  dashboard.filter('All Waves');
+  const unfilteredWave6 = dashboard.wave(6);
+  expect(unfilteredWave6).not.toBe(filteredWave6);
+  expect(unfilteredWave6.scrollLeft).toBe(240);
+  expect(dashboard.wave(7).scrollLeft).toBe(480);
+
+  // Mutating board state repaints on the next poll and preserves subsequent unchanged polls.
+  const queuedTask = dashboard.boards[0]!.tasks.find(
+    (task) => task.waveIndex === 6 && task.stage === 'queued',
+  )!;
+  queuedTask.stage = 'in_dev';
+  await dashboard.poll();
+  const afterBoardChange6 = dashboard.wave(6);
+  expect(afterBoardChange6).not.toBe(unfilteredWave6);
+  expect(afterBoardChange6.scrollLeft).toBe(240);
+  await dashboard.poll();
+  expect(dashboard.wave(6)).toBe(afterBoardChange6);
+
+  // Emptying #board resets the paint signature so fresh mounts always paint.
+  dashboard.node('board').replaceChildren();
+  await dashboard.poll();
+  expect(dashboard.wave(6)).not.toBe(afterBoardChange6);
+  expect(dashboard.wave(6).scrollLeft).toBe(240);
+});
+
+it('retains the last visible offsets while polling in another view and restores them on return', async () => {
+  h = await makeHarness();
+  const dashboard = await syntheticDashboard((await h.app.inject('/mission-control')).body);
+  dashboard.wave(6).scrollLeft = 180;
+  dashboard.wave(7).scrollLeft = 540;
+  for (const otherView of ['tab-pool', 'tab-decisions']) {
+    dashboard.node(otherView).fire('click');
+    expect(dashboard.wave(6).clientWidth).toBe(0);
+    await dashboard.poll();
+    await dashboard.refresh();
+    expect(dashboard.wave(6).scrollLeft).toBe(0);
+    expect(dashboard.wave(7).scrollLeft).toBe(0);
+    dashboard.node('tab-kanban').fire('click');
+    expect(dashboard.wave(6).scrollLeft).toBe(180);
+    expect(dashboard.wave(7).scrollLeft).toBe(540);
+  }
+});
+
+it('isolates retained offsets by run, including waves with the same indexes', async () => {
+  h = await makeHarness();
+  const dashboard = await syntheticDashboard((await h.app.inject('/mission-control')).body);
+  dashboard.wave(6).scrollLeft = 300;
+  dashboard.wave(7).scrollLeft = 600;
+  await dashboard.selectRun('synthetic-run-b');
+  expect(dashboard.wave(6).scrollLeft).toBe(0);
+  expect(dashboard.wave(7).scrollLeft).toBe(0);
+  dashboard.wave(6).scrollLeft = 510;
+  dashboard.wave(7).scrollLeft = 210;
+  await dashboard.selectRun('synthetic-run-a');
+  expect(dashboard.wave(6).scrollLeft).toBe(300);
+  expect(dashboard.wave(7).scrollLeft).toBe(600);
+  await dashboard.selectRun('synthetic-run-b');
+  expect(dashboard.wave(6).scrollLeft).toBe(510);
+  expect(dashboard.wave(7).scrollLeft).toBe(210);
+});
+
+it('retains filtered wave offsets and accepts clamped bounds as optional stages disappear or waves finish', async () => {
+  h = await makeHarness();
+  const dashboard = await syntheticDashboard((await h.app.inject('/mission-control')).body);
+  dashboard.wave(6).scrollLeft = 150;
+  dashboard.wave(7).scrollLeft = 800;
+  dashboard.filter('Wave 6 (');
+  dashboard.wave(6).scrollLeft = 220;
+  await dashboard.refresh();
+  expect(dashboard.wave(6).scrollLeft).toBe(220);
+  dashboard.filter('All Waves');
+  expect(dashboard.wave(6).scrollLeft).toBe(220);
+  expect(dashboard.wave(7).scrollLeft).toBe(800);
+  const board = dashboard.boards[0]!;
+  const optional = board.tasks.filter(
+    (task) => task.waveIndex === 7 && ['clarifying', 'in_qa'].includes(task.stage),
+  );
+  board.tasks = board.tasks.filter((task) => !optional.includes(task));
+  await dashboard.poll();
+  expect(
+    descendants(dashboard.wave(7), 'stage-head').map((head) => head.elements[0]!.text),
+  ).toEqual(['Queued', 'In Dev', 'Code Review', 'Delivered']);
+  const clamped = dashboard.wave(7).scrollWidth - dashboard.wave(7).clientWidth;
+  expect(clamped).toBeLessThan(800);
+  expect(dashboard.wave(7).scrollLeft).toBe(clamped);
+  board.tasks.push(...optional);
+  await dashboard.refresh();
+  expect(dashboard.wave(7).scrollLeft).toBe(clamped);
+  for (const task of board.tasks.filter((task) => task.waveIndex === 7)) task.stage = 'delivered';
+  await dashboard.poll();
+  expect(descendants(dashboard.wave(7), 'stage')).toHaveLength(1);
+  expect(descendants(dashboard.wave(7), 'stage-done-grid')).toHaveLength(1);
+  expect(dashboard.wave(7).scrollLeft).toBe(0);
+  expect(dashboard.wave(6).scrollLeft).toBe(220);
+});
 
 it('serves a self-contained dashboard and a deep-linked board with waves and live silence', async () => {
   h = await makeHarness();

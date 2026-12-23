@@ -1723,6 +1723,9 @@ export function isDeliveryEnabled(
     metadata.qaStage ||
     scope.qaStage ||
     scope.eligibleLabel.toLowerCase() === 'postbox' ||
+    (metadata as SharedRunWithPlacement).issueLabels?.some(
+      (label) => label.toLowerCase() === 'postbox',
+    ) ||
     metadata.baseBranch ||
     scope.baseBranch ||
     hasPullRequestAdapter,
@@ -2807,7 +2810,14 @@ export class SharedService {
     crossCrewArbiters: readonly CrossCrewArbiter[] = [],
   ) {
     validateSharedConfiguration(config);
-    for (const arbiter of [new HybridPeerArbiter(), ...crossCrewArbiters])
+    const deterministicOverlapSequencing = Boolean(
+      (config as SharedConfiguration & { deterministicPeerSequencing?: boolean })
+        .deterministicPeerSequencing,
+    );
+    for (const arbiter of [
+      new HybridPeerArbiter({ deterministicOverlapSequencing }),
+      ...crossCrewArbiters,
+    ])
       this.crossCrewArbiters.set(arbiter.mode, arbiter);
     this.sharedRepoPaths = parseSharedRepoPaths(process.env[SHARED_REPO_PATHS_ENV]);
     this.tenantId = `shared:${config.collaborationId}`;
@@ -4398,11 +4408,7 @@ export class SharedService {
           planningAttempt: 0,
           planningState: 'queued',
           stage: 'clarifying',
-          qaStage:
-            scope.qaStage ??
-            (parent.labels.some((label) => label.toLowerCase() === 'postbox')
-              ? 'required'
-              : undefined),
+          qaStage: scope.qaStage,
           baseBranch: scope.baseBranch,
           ...(scope.evidenceOnlyPolicy
             ? { evidenceOnlyPolicy: structuredClone(scope.evidenceOnlyPolicy) }
@@ -4564,7 +4570,21 @@ export class SharedService {
     const { scope, run } = context;
     const { arbiter, coordinationMode, pactTimeoutSeconds } =
       this.resolveCrossCrewCoordination(scope);
-    const sources = this.crossCrewRunSources(scope.scopeId, true);
+    const existingPactsForLookup = this.store.listCrossCrewPacts(this.tenantId, scope.scopeId);
+    const referencedRunIds = new Set<string>([run.id]);
+    for (const relation of [
+      ...(plan.peerRelations ?? []),
+      ...plan.tasks.flatMap((task) => task.peerRelations ?? []),
+    ]) {
+      referencedRunIds.add(relation.targetRunId);
+    }
+    for (const pact of existingPactsForLookup) {
+      if (pact.proposerRunId === run.id || pact.targetRunId === run.id) {
+        referencedRunIds.add(pact.proposerRunId);
+        referencedRunIds.add(pact.targetRunId);
+      }
+    }
+    const sources = this.crossCrewRunSources(scope.scopeId, true, referencedRunIds);
     const local = sources.find((source) => source.runId === run.id);
     const localTasks = new Map(local?.tasks?.map((task) => [task.taskId, task]));
     const entries: BlackboardRunEntry[] = sources
@@ -5791,6 +5811,11 @@ export class SharedService {
             });
         }
         this.store.putSharedRun(metadata);
+        this.failDownstreamCrossCrewDependenciesInTx(
+          scope.scopeId,
+          runId,
+          this.clock.now().toISOString(),
+        );
         this.notify(scope.scopeId);
         return false;
       });
@@ -5944,10 +5969,12 @@ export class SharedService {
       this.store.putSharedRun(context.metadata);
     });
     await this.advanceDelivery(authorize, correlationId, 'reconcile');
+    await this.reconcileDeliveryPullRequest(authorize, correlationId);
     const after = authorize().metadata;
     return before.stage !== after.stage ||
       before.qaState !== after.qaState ||
-      before.deliveryPr?.prNumber !== after.deliveryPr?.prNumber
+      before.deliveryPr?.prNumber !== after.deliveryPr?.prNumber ||
+      before.deliveryPr?.mergedAt !== after.deliveryPr?.mergedAt
       ? project()
       : result;
   }
@@ -6234,11 +6261,30 @@ export class SharedService {
   private crossCrewRunSources(
     scopeId: string,
     inheritTaskDeclarations = false,
+    includeRunIds?: ReadonlySet<string>,
   ): BlackboardRunSource[] {
+    const waitingDependencies = this.store.listCrossCrewDependencies(this.tenantId, scopeId, {
+      state: 'waiting',
+    });
+    const runsWithWaitingDeps = new Set<string>();
+    for (const dep of waitingDependencies) {
+      runsWithWaitingDeps.add(dep.upstreamRunId);
+      runsWithWaitingDeps.add(dep.dependentRunId);
+    }
+    const closedCutoffMs = this.clock.now().getTime() - 24 * 60 * 60 * 1000;
     return this.store.listSharedRuns(this.tenantId).flatMap((metadata): BlackboardRunSource[] => {
       if (metadata.tenantId !== this.tenantId || metadata.scopeId !== scopeId) return [];
       const run = this.store.getCrewRun(this.tenantId, metadata.runId);
       if (!run) return [];
+      if (
+        ['done', 'failed', 'stopped'].includes(run.state) &&
+        !includeRunIds?.has(run.id) &&
+        !(metadata.deliveryPr && !metadata.deliveryPr.mergedAt) &&
+        !runsWithWaitingDeps.has(run.id)
+      ) {
+        const updatedAtMs = Date.parse(run.updatedAt);
+        if (Number.isFinite(updatedAtMs) && updatedAtMs < closedCutoffMs) return [];
+      }
       const declarations = metadata as Coordination.SharedRunRecord & CrossCrewDeclarations;
       const pin = this.store.getRunGitState(this.tenantId, run.id);
       return [
@@ -6577,7 +6623,7 @@ export class SharedService {
         ? { reviewedIntegrationSha: metadata.reviewedIntegrationSha }
         : {}),
       ...(metadata.qaReports?.length ? { qaReports: metadata.qaReports } : {}),
-      ...(metadata.deliveryPr ? { deliveryPr: metadata.deliveryPr } : {}),
+      ...(metadata.deliveryPr ? { deliveryPr: this.deliveryPrView(metadata.deliveryPr) } : {}),
       ...(metadata.followUpIssues?.length ? { followUpIssues: metadata.followUpIssues } : {}),
       ...(decisionsDigest.length ? { decisionsDigest } : {}),
       ...(metadata.effectiveVerificationPolicy
@@ -6712,6 +6758,15 @@ export class SharedService {
       for (const metadata of this.store.listSharedRuns(this.tenantId)) {
         this.observeLeases(metadata);
         this.sweepVerificationRecoveryInTx(metadata, nowMs, now, notifyScopes);
+        const run = this.store.getCrewRun(this.tenantId, metadata.runId);
+        if (
+          (run && ['failed', 'stopped'].includes(run.state)) ||
+          metadata.reconciliation?.blocked
+        ) {
+          if (this.failDownstreamCrossCrewDependenciesInTx(metadata.scopeId, metadata.runId, now)) {
+            notifyScopes.add(metadata.scopeId);
+          }
+        }
       }
     });
     for (const scopeId of notifyScopes) this.notify(scopeId);
@@ -11029,6 +11084,158 @@ export class SharedService {
       }
     }
   }
+  private deliveryPrView(
+    deliveryPr: Coordination.DeliveryPullRequest,
+  ): Coordination.DeliveryPullRequest {
+    return {
+      runId: deliveryPr.runId,
+      prNumber: deliveryPr.prNumber,
+      prUrl: deliveryPr.prUrl,
+      headBranch: deliveryPr.headBranch,
+      headSha: deliveryPr.headSha,
+      baseBranch: deliveryPr.baseBranch,
+      updatedAt: deliveryPr.updatedAt,
+    };
+  }
+
+  private effectiveQaStage(
+    metadata: Coordination.SharedRunRecord,
+    scope: SharedScopeRecord,
+    taskCount: number,
+  ): 'required' | 'off' {
+    if (metadata.qaStage === 'required' || metadata.qaStage === 'off') return metadata.qaStage;
+    if (scope.qaStage === 'required' || scope.qaStage === 'off') return scope.qaStage;
+    if (
+      this.config.singleTaskQaFastTrack === true &&
+      taskCount === 1 &&
+      !stageVerificationGateBlocked(metadata, 'qa')
+    ) {
+      return 'off';
+    }
+    return 'required';
+  }
+
+  private scopeCoordinatorCredential(scope: SharedScopeRecord): SharedCredential | undefined {
+    const nowMs = this.clock.now().getTime();
+    return this.config.credentials.find(
+      (credential) =>
+        credential.revokedAt === null &&
+        Date.parse(credential.expiresAt) > nowMs &&
+        credential.scopeIds.includes(scope.scopeId) &&
+        credential.repositories.some(
+          (repo) =>
+            repo.installationId === scope.installationId &&
+            repo.repositoryId === scope.repositoryId,
+        ),
+    );
+  }
+
+  private failDownstreamCrossCrewDependenciesInTx(
+    scopeId: string,
+    upstreamRunId: string,
+    now: string,
+    options?: {
+      credential?: SharedCredential;
+      correlationId?: string;
+      operation?: SharedOperation;
+    },
+  ): boolean {
+    const waiting = this.store.listCrossCrewDependencies(this.tenantId, scopeId, {
+      upstreamRunId,
+      state: 'waiting',
+    });
+    if (!waiting.length) return false;
+    const affectedDependentRunIds = new Set<string>();
+    for (const dep of waiting) {
+      this.store.putCrossCrewDependency({
+        ...dep,
+        state: 'upstream_failed',
+        updatedAt: now,
+      });
+      affectedDependentRunIds.add(dep.dependentRunId);
+    }
+    const scope = this.store.getSharedScope(this.tenantId, scopeId);
+    const credential =
+      options?.credential ?? (scope ? this.scopeCoordinatorCredential(scope) : undefined);
+    for (const dependentRunId of affectedDependentRunIds) {
+      const depMetadata = this.store.getSharedRun(this.tenantId, dependentRunId);
+      const depRun = this.store.getCrewRun(this.tenantId, dependentRunId);
+      if (
+        !depMetadata ||
+        !depRun ||
+        ['done', 'failed', 'stopped'].includes(depRun.state) ||
+        depMetadata.reconciliation?.blocked
+      )
+        continue;
+      if (credential) {
+        const depContext = this.boundRun(credential, dependentRunId);
+        this.refreshReady(
+          credential,
+          depContext,
+          options?.correlationId ?? 'cross-crew-upstream-failed',
+          options?.operation ?? 'reconcile',
+        );
+        this.store.putSharedRun(depContext.metadata);
+      } else if (!depMetadata.ownerNeeded) {
+        depMetadata.waitReason = 'waiting_on_operator_triage';
+        depMetadata.ownerNeeded = false;
+        this.store.putSharedRun(depMetadata);
+      }
+    }
+    return true;
+  }
+
+  private satisfyDownstreamCrossCrewDependenciesInTx(
+    scopeId: string,
+    upstreamRunId: string,
+    options: {
+      now: string;
+      upstreamTaskId?: string;
+      satisfiedBranch?: string;
+      satisfiedSha?: string;
+      credential?: SharedCredential;
+      correlationId: string;
+      operation: SharedOperation;
+    },
+  ): boolean {
+    const waiting = this.store
+      .listCrossCrewDependencies(this.tenantId, scopeId, {
+        upstreamRunId,
+        state: 'waiting',
+      })
+      .filter((dep) =>
+        options.upstreamTaskId !== undefined
+          ? dep.upstreamTaskId === options.upstreamTaskId && dep.gitMode === 'wait_only'
+          : true,
+      );
+    if (!waiting.length) return false;
+    const affectedDependentRunIds = new Set<string>();
+    for (const dep of waiting) {
+      this.store.putCrossCrewDependency({
+        ...dep,
+        state: 'satisfied',
+        ...(options.satisfiedBranch ? { satisfiedBranch: options.satisfiedBranch } : {}),
+        ...(options.satisfiedSha ? { satisfiedSha: options.satisfiedSha } : {}),
+        updatedAt: options.now,
+      });
+      affectedDependentRunIds.add(dep.dependentRunId);
+    }
+    const scope = this.store.getSharedScope(this.tenantId, scopeId);
+    const credential =
+      options.credential ?? (scope ? this.scopeCoordinatorCredential(scope) : undefined);
+    for (const dependentRunId of affectedDependentRunIds) {
+      const depRun = this.store.getCrewRun(this.tenantId, dependentRunId);
+      if (!depRun || ['done', 'failed', 'stopped'].includes(depRun.state)) continue;
+      if (credential) {
+        const depContext = this.boundRun(credential, dependentRunId);
+        this.refreshReady(credential, depContext, options.correlationId, options.operation);
+        this.store.putSharedRun(depContext.metadata);
+      }
+    }
+    this.notify(scopeId);
+    return true;
+  }
+
   private refreshReady(
     credential: SharedCredential,
     context: ReturnType<SharedService['boundRun']>,
@@ -11043,6 +11250,23 @@ export class SharedService {
     )
       return;
     const now = this.clock.now().toISOString();
+    for (const dep of this.store.listCrossCrewDependencies(this.tenantId, scope.scopeId, {
+      dependentRunId: metadata.runId,
+      state: 'waiting',
+    })) {
+      const upstreamRun = this.store.getCrewRun(this.tenantId, dep.upstreamRunId);
+      const upstreamMetadata = this.store.getSharedRun(this.tenantId, dep.upstreamRunId);
+      if (
+        (upstreamRun && ['failed', 'stopped'].includes(upstreamRun.state)) ||
+        upstreamMetadata?.reconciliation?.blocked
+      ) {
+        this.store.putCrossCrewDependency({
+          ...dep,
+          state: 'upstream_failed',
+          updatedAt: now,
+        });
+      }
+    }
     for (const task of this.store.listTasks(context.run.id)) {
       for (const invitation of context.coordination.invitations.filter(
         (invite) => invite.taskId === task.id && invite.state !== 'retired',
@@ -11126,24 +11350,91 @@ export class SharedService {
     const integration = tasks.find((task) => metadata.taskLabels[task.id]?.integration);
     const accepted = tasks.every((task) => this.accepted(metadata, scope, task));
     if (!accepted || !integration) {
-      metadata.stage = tasks.some(
+      const awaitingReview = tasks.some(
         (task) => task.state === 'completed' && !this.accepted(metadata, scope, task),
-      )
-        ? 'in_review'
-        : 'in_dev';
+      );
+      metadata.stage = awaitingReview ? 'in_review' : 'in_dev';
+      const hasActiveOrReadyWork =
+        awaitingReview ||
+        tasks.some(
+          (task) =>
+            ['ready', 'claimed', 'in_progress'].includes(task.state) ||
+            Boolean(activeWaitingCandidateForTask(metadata, task)) ||
+            Boolean(activeRecheckForTask(metadata, task)),
+        );
+      if (hasActiveOrReadyWork) {
+        if (metadata.waitReason === 'waiting_on_peer_run') {
+          metadata.waitReason = 'none';
+        }
+        return;
+      }
+      const crossCrewDeps = this.store.listCrossCrewDependencies(this.tenantId, scope.scopeId, {
+        dependentRunId: metadata.runId,
+      });
+      if (crossCrewDeps.length && !this.questionBlocks(metadata)) {
+        const activeChanges = this.changes(run.id);
+        let heldByUpstreamFailed = false;
+        let heldSolelyByWaitingPeer = false;
+        for (const task of tasks) {
+          if (task.state !== 'blocked') continue;
+          if (this.isEvidenceOnlyTask(metadata, task.id)) continue;
+          if (this.questionBlocks(metadata, task.id)) continue;
+          if (
+            activeChanges.some(
+              (change) =>
+                change.view.state !== 'applied' &&
+                change.view.state !== 'declined' &&
+                change.blocker.affectedTaskIds.includes(task.id),
+            )
+          )
+            continue;
+          const label = metadata.taskLabels[task.id];
+          const intraDeps = label?.integration
+            ? tasks.filter((other) => other.id !== task.id).map((other) => other.id)
+            : task.dependsOn;
+          const intraSatisfied = intraDeps.every((id) => {
+            const depTask = tasks.find((t) => t.id === id);
+            return depTask !== undefined && this.accepted(metadata, scope, depTask);
+          });
+          if (!intraSatisfied) continue;
+          const taskPeerDeps = crossCrewDeps.filter(
+            (dep) =>
+              (dep.state === 'waiting' || dep.state === 'upstream_failed') &&
+              (dep.dependentTaskId === undefined || dep.dependentTaskId === task.id),
+          );
+          if (taskPeerDeps.some((dep) => dep.state === 'upstream_failed')) {
+            heldByUpstreamFailed = true;
+          } else if (taskPeerDeps.some((dep) => dep.state === 'waiting')) {
+            heldSolelyByWaitingPeer = true;
+          }
+        }
+        if (heldByUpstreamFailed && !metadata.ownerNeeded) {
+          metadata.waitReason = 'waiting_on_operator_triage';
+          metadata.ownerNeeded = false;
+        } else if (
+          heldSolelyByWaitingPeer &&
+          metadata.waitReason !== 'waiting_on_operator_triage' &&
+          metadata.waitReason !== 'waiting_on_verification_checks' &&
+          !metadata.ownerNeeded &&
+          !tasks.some((t) => t.state === 'needs_human' || t.state === 'failed')
+        ) {
+          metadata.waitReason = 'waiting_on_peer_run';
+          metadata.ownerNeeded = false;
+        }
+      }
       return;
     }
     if (['uncertain', 'blocked'].includes(metadata.projectionState)) return;
     if (this.deliveryEnabled(metadata, scope)) {
-      metadata.qaStage ??= scope.qaStage ?? 'required';
+      const qaStage = this.effectiveQaStage(metadata, scope, tasks.length);
       metadata.qaAttempt ??= 0;
       metadata.qaState ??= 'idle';
       if (metadata.qaState === 'idle' || metadata.qaState === 'failed')
         metadata.stage = 'in_review';
       if (
         !this.config.github?.getIntegrationRevision ||
-        (metadata.qaStage === 'off' && stageVerificationGateBlocked(metadata, 'qa')) ||
-        ((metadata.qaStage === 'off' || metadata.qaState === 'passed') &&
+        (qaStage === 'off' && stageVerificationGateBlocked(metadata, 'qa')) ||
+        ((qaStage === 'off' || metadata.qaState === 'passed') &&
           (!this.config.github.listPullRequests || !this.config.github.upsertPullRequest))
       ) {
         metadata.waitReason = 'waiting_on_operator_triage';
@@ -11158,7 +11449,7 @@ export class SharedService {
       metadata.ownerNeeded = false;
       return;
     }
-    this.completeRun(context);
+    this.completeRun(context, undefined, { credential, correlationId, operation });
   }
 
   private deliveryEnabled(metadata: Coordination.SharedRunRecord, scope: SharedScopeRecord) {
@@ -11168,12 +11459,18 @@ export class SharedService {
   private completeRun(
     context: ReturnType<SharedService['boundRun']>,
     verifiedQaChecksDigest?: string,
+    completionContext?: {
+      credential: SharedCredential;
+      correlationId: string;
+      operation: SharedOperation;
+    },
   ) {
     const now = this.clock.now().toISOString();
     const { metadata, coordination, run } = context;
+    const taskCount = this.store.listTasks(run.id).length;
     if (
       stageVerificationGateBlocked(metadata, 'qa') &&
-      ((metadata.qaStage ?? context.scope.qaStage ?? 'required') === 'off' ||
+      (this.effectiveQaStage(metadata, context.scope, taskCount) === 'off' ||
         !verifiedQaChecksDigest)
     )
       throw new PostboxError('DEPENDENCY_BLOCKED', QA_COMPLETION_GATE_MESSAGE);
@@ -11185,6 +11482,17 @@ export class SharedService {
     for (const assignment of coordination.assignments)
       if (assignment.kind === 'planning' && assignment.state === 'active')
         assignment.state = 'completed';
+    if (!this.deliveryEnabled(metadata, context.scope)) {
+      const pin = this.store.getRunGitState(this.tenantId, run.id);
+      this.satisfyDownstreamCrossCrewDependenciesInTx(context.scope.scopeId, run.id, {
+        now,
+        satisfiedBranch: pin?.integrationBranch,
+        satisfiedSha: pin?.integrationSha,
+        credential: completionContext?.credential,
+        correlationId: completionContext?.correlationId ?? 'cross-crew-complete',
+        operation: completionContext?.operation ?? 'review',
+      });
+    }
   }
 
   private publishedRun(context: ReturnType<SharedService['boundRun']>) {
@@ -11294,7 +11602,7 @@ export class SharedService {
         'STALE_REVISION',
         'remote integration branch differs from confirmed publication',
       );
-    const stage = metadata.qaStage ?? scope.qaStage ?? 'required';
+    const stage = this.effectiveQaStage(metadata, scope, this.store.listTasks(run.id).length);
     const baseBranch = metadata.baseBranch ?? scope.baseBranch ?? pin.baseBranch;
     if (baseBranch !== pin.baseBranch)
       throw new PostboxError('CONFLICT', 'configured base branch differs from published run base');
@@ -11376,7 +11684,11 @@ export class SharedService {
       if (stageVerificationGateBlocked(current.metadata, 'qa') && !verifiedQaChecksDigest)
         throw new PostboxError('DEPENDENCY_BLOCKED', QA_COMPLETION_GATE_MESSAGE);
       if (
-        (current.metadata.qaStage ?? current.scope.qaStage ?? 'required') !== stage ||
+        this.effectiveQaStage(
+          current.metadata,
+          current.scope,
+          this.store.listTasks(current.run.id).length,
+        ) !== stage ||
         (stage === 'required' &&
           (current.metadata.qaState !== 'passed' ||
             current.metadata.qaAttempt !== qaReport?.attempt ||
@@ -11426,6 +11738,100 @@ export class SharedService {
       this.completeRun(current, verifiedQaChecksDigest);
       this.store.putSharedRun(current.metadata);
       this.notify(scope.scopeId);
+    });
+  }
+
+  private async reconcileDeliveryPullRequest(
+    authorize: () => ReturnType<SharedService['reconcileAuthority']>,
+    correlationId: string,
+  ): Promise<void> {
+    const context = authorize();
+    const { metadata, scope } = context;
+    if (!metadata.deliveryPr || metadata.deliveryPr.mergedAt || metadata.reconciliation?.blocked) {
+      return;
+    }
+    const shouldAutoMerge = Boolean(this.config.autoMergePullRequests);
+    const hasDownstreamWaiters =
+      shouldAutoMerge ||
+      this.store.listCrossCrewDependencies(this.tenantId, scope.scopeId, {
+        upstreamRunId: context.run.id,
+        state: 'waiting',
+      }).length > 0;
+    if (!shouldAutoMerge && !hasDownstreamWaiters) {
+      return;
+    }
+    const pr = metadata.deliveryPr;
+    const github = this.github();
+    let merged = false;
+    let mergeCommitSha: string | undefined;
+    try {
+      if (shouldAutoMerge && github.mergePullRequestIfReady) {
+        const mergeResult = await github.mergePullRequestIfReady(
+          scope,
+          {
+            prNumber: pr.prNumber,
+            expectedHeadSha: pr.headSha,
+            mergeMethod: 'squash',
+          },
+          authorize,
+        );
+        if (mergeResult.merged) {
+          merged = true;
+          mergeCommitSha = mergeResult.sha;
+        }
+      }
+      if (!merged && github.getPullRequestStatus) {
+        authorize();
+        const status = await github.getPullRequestStatus(scope, pr.prNumber);
+        authorize();
+        if (status.merged) {
+          merged = true;
+          mergeCommitSha = status.mergeCommitSha;
+        }
+      }
+    } catch (error) {
+      if (
+        !(error instanceof PostboxError) ||
+        !['NOT_FOUND', 'EXTERNAL_UNAVAILABLE'].includes(error.code)
+      ) {
+        throw error;
+      }
+      logger.warn(
+        { correlationId, runId: context.run.id, prNumber: pr.prNumber, code: error.code },
+        'Delivery PR merge status poll deferred',
+      );
+      return;
+    }
+    if (!merged) return;
+    this.store.transaction(() => {
+      const current = authorize();
+      const currentPr = current.metadata.deliveryPr;
+      if (
+        !currentPr ||
+        currentPr.prNumber !== pr.prNumber ||
+        current.metadata.reconciliation?.blocked
+      ) {
+        return;
+      }
+      const now = this.clock.now().toISOString();
+      if (!currentPr.mergedAt) {
+        current.metadata.deliveryPr = {
+          ...currentPr,
+          mergedAt: now,
+          ...(mergeCommitSha ? { mergeCommitSha } : {}),
+          updatedAt: now,
+        };
+        this.store.putSharedRun(current.metadata);
+      }
+      this.satisfyDownstreamCrossCrewDependenciesInTx(current.scope.scopeId, current.run.id, {
+        now,
+        satisfiedBranch: current.metadata.deliveryPr!.baseBranch,
+        satisfiedSha: mergeCommitSha ?? current.metadata.deliveryPr!.headSha,
+        credential: current.credential,
+        correlationId,
+        operation: 'reconcile',
+      });
+      this.notify(current.scope.scopeId);
     });
   }
 
@@ -11988,8 +12394,10 @@ export class SharedService {
             fence();
             return authorize();
           };
-          if (result.verdict === 'QA_PASS')
+          if (result.verdict === 'QA_PASS') {
             await this.advanceDelivery(current, input.correlationId, 'qa_submit');
+            await this.reconcileDeliveryPullRequest(current, input.correlationId);
+          }
           await this.projector().reconcile(input.runId, current, (metadata, scope) =>
             this.dashboard(metadata, scope),
           );
@@ -12006,7 +12414,12 @@ export class SharedService {
       }
     }
     const deliveryPr = authorize().metadata.deliveryPr;
-    return { ...result, ...(result.verdict === 'QA_PASS' && deliveryPr ? { deliveryPr } : {}) };
+    return {
+      ...result,
+      ...(result.verdict === 'QA_PASS' && deliveryPr
+        ? { deliveryPr: this.deliveryPrView(deliveryPr) }
+        : {}),
+    };
   }
 
   private validateWaitingCandidateForCompletion(
@@ -13890,6 +14303,18 @@ export class SharedService {
             state: 'completed',
             claimedBy: null,
             updatedAt: now,
+          });
+        }
+        if (!this.deliveryEnabled(context.metadata, context.scope)) {
+          const pin = this.store.getRunGitState(this.tenantId, context.run.id);
+          this.satisfyDownstreamCrossCrewDependenciesInTx(context.scope.scopeId, context.run.id, {
+            now,
+            upstreamTaskId: task.id,
+            satisfiedBranch: pin?.integrationBranch,
+            satisfiedSha: pin?.integrationSha,
+            credential,
+            correlationId: input.correlationId,
+            operation: 'review',
           });
         }
       } else if (activeRecheck) {
