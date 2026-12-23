@@ -404,28 +404,31 @@ export function trackProgress(
 // quota, cancellation or transport failure. Never include the raw response.
 export class InvalidProviderOutcome extends Error {}
 
+export function parseOutcomeJson(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  const text = value.trim();
+  const fenced = /^```(?:json)?\s*\n([\s\S]+)\n```$/i.exec(text);
+  let parsed = parseJson(fenced?.[1] ?? text);
+  if (parsed === undefined) {
+    const blocks = [...text.matchAll(/```(?:json)?\s*\n([\s\S]*?)\n```/gi)];
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const candidate = parseJson(blocks[i]![1]!.trim());
+      if (candidate !== undefined) {
+        parsed = candidate;
+        break;
+      }
+    }
+  }
+  return parsed;
+}
+
 export function validatedOutcome(
   provider: ProviderDriverId,
   role: ProviderTurnRequest['role'],
   value: unknown,
   allowNoAction = false,
 ) {
-  if (typeof value === 'string') {
-    const text = value.trim();
-    const fenced = /^```(?:json)?\s*\n([\s\S]+)\n```$/i.exec(text);
-    let parsed = parseJson(fenced?.[1] ?? text);
-    if (parsed === undefined) {
-      const blocks = [...text.matchAll(/```(?:json)?\s*\n([\s\S]*?)\n```/gi)];
-      for (let i = blocks.length - 1; i >= 0; i--) {
-        const candidate = parseJson(blocks[i]![1]!.trim());
-        if (candidate !== undefined) {
-          parsed = candidate;
-          break;
-        }
-      }
-    }
-    value = parsed;
-  }
+  value = parseOutcomeJson(value);
   const outcome = record(value);
   const valid =
     outcome &&
@@ -485,6 +488,8 @@ export interface StreamProtocol {
     cwd: string,
   ) => string[] | Promise<{ args: string[]; cleanup: () => Promise<void> }>;
   read: () => (event: Record<string, unknown>) => StreamEvent | undefined;
+  prompt?: (turn: ProviderTurnRequest) => string;
+  validateOutcome?: (turn: ProviderTurnRequest, value: unknown) => Record<string, unknown>;
   /**
    * Per-turn environment layered over the scrubbed base (e.g. gateway base URL and
    * a scoped runner token). May be async to read a rotating token.
@@ -543,7 +548,7 @@ export class StreamingDriver implements ProviderDriver {
         Array.isArray(prepared) ? prepared : prepared.args,
         {
           cwd,
-          input: turn.prompt,
+          input: this.protocol.prompt ? this.protocol.prompt(turn) : turn.prompt,
           signal: turn.signal,
           killGraceMs: this.options.killGraceMs,
           recordProcess: turn.recordProcess,
@@ -574,7 +579,9 @@ export class StreamingDriver implements ProviderDriver {
         return {
           kind: 'completed',
           sessionId: session,
-          outcome: validatedOutcome(this.id, turn.role, outcome, turn.allowNoAction),
+          outcome: this.protocol.validateOutcome
+            ? this.protocol.validateOutcome(turn, outcome)
+            : validatedOutcome(this.id, turn.role, outcome, turn.allowNoAction),
           ...(progress.tokenUsage ? { tokenUsage: progress.tokenUsage } : {}),
         };
       }

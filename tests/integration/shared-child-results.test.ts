@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import { Value } from '@sinclair/typebox/value';
 import { describe, expect, it } from 'vitest';
 import { SharedRunner } from '../../src/adapters/shared-runner';
+import { CodexDriver } from '../../src/adapters/providers/codex';
 import { InvalidProviderOutcome, validatedOutcome } from '../../src/adapters/providers/runtime';
 import type { RunnerOptions, TurnkeyProviderDriver } from '../../src/adapters/shared-runner';
 import type { ProviderTurnRequest } from '../../src/adapters/providers/types';
@@ -2247,4 +2248,345 @@ describe('distributed child decisions on child_results_ready', () => {
       await ctx.close();
     }
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'drives SharedRunner with real CodexDriver and fake executable through plan, wrapped observations, amend, and invalid suppression',
+    async () => {
+      const h = await runnerHarness('memory', true);
+      const { remoteDir, postboxHome, baseSha } = await setupTurnkeyRepo(h.root);
+      const capturePath = join(h.root, 'codex-e2e-captures.jsonl');
+      const responsePath = join(h.root, 'codex-e2e-response.txt');
+      const fakeCodex = join(h.root, 'fake-codex');
+      await writeFile(
+        fakeCodex,
+        `#!${process.execPath}
+const fs = require('node:fs');
+const prompt = fs.readFileSync(0, 'utf8');
+const args = process.argv.slice(2);
+const schemaIdx = args.indexOf('--output-schema');
+const schema = schemaIdx === -1 ? null : args[schemaIdx + 1];
+const shape = schema ? JSON.parse(fs.readFileSync(schema, 'utf8')) : null;
+fs.appendFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ args, schema, shape, prompt }) + '\\n');
+const text = fs.readFileSync(${JSON.stringify(responsePath)}, 'utf8');
+const emit = (event) => process.stdout.write(JSON.stringify(event) + '\\n');
+emit({ type: 'thread.started', thread_id: 'codex-e2e-session' });
+emit({ type: 'item.completed', item: { type: 'agent_message', text } });
+emit({ type: 'turn.completed' });
+`,
+        { mode: 0o700 },
+      );
+
+      const changeRequests: Array<{ body: Record<string, unknown>; status: number }> = [];
+      const amends: Array<Record<string, unknown>> = [];
+      const acks: Array<{ messageIds: string[] }> = [];
+
+      const proxy = await coordinatorProxy(h, async (reqPath, body, response) => {
+        if (reqPath === '/v1/shared/git-state') {
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(
+            JSON.stringify({
+              run: { baseBranch: 'main', baseSha },
+              previousReviewedSha: null,
+              previousEvidence: null,
+            }),
+          );
+          return true;
+        }
+        if (reqPath === '/v1/shared/run-charter') {
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify({ runId: h.runId, charter: null }));
+          return true;
+        }
+        if (reqPath === '/v1/shared/plans') {
+          const metadata = h.store.getSharedRun(tenant, h.runId)!;
+          const run = h.store.getCrewRun(tenant, h.runId)!;
+          metadata.planningState = 'planned';
+          metadata.projection = metadata.projection ?? {
+            parentIssueNumber: 30,
+            tasks: {},
+            intents: [],
+          };
+          h.store.putSharedRun(metadata);
+          h.store.updateCrewRun({
+            ...run,
+            state: 'executing',
+            updatedAt: h.clock.now().toISOString(),
+          });
+          const status = await h.request(
+            'status',
+            {
+              contractVersion: '1.0',
+              correlationId: 'plan-codex-e2e',
+              runId: h.runId,
+              sessionId: body.sessionId,
+              generation: body.generation,
+            },
+            tokens.contributor,
+          );
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify(status.body));
+          return true;
+        }
+        if (reqPath === '/v1/shared/changes/request') {
+          const upstream = await fetch(h.baseUrl + reqPath, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              authorization: `Bearer ${tokens.contributor}`,
+            },
+            body: JSON.stringify(body),
+          });
+          const text = await upstream.text();
+          changeRequests.push({ body, status: upstream.status });
+          response.writeHead(upstream.status, { 'content-type': 'application/json' });
+          response.end(text);
+          return true;
+        }
+        if (reqPath === '/v1/shared/inbox/ack') {
+          acks.push({ messageIds: (body.messageIds as string[]) ?? [] });
+          return false;
+        }
+        if (reqPath === '/v1/shared/changes/amend') {
+          const upstream = await fetch(h.baseUrl + reqPath, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              authorization: `Bearer ${tokens.contributor}`,
+            },
+            body: JSON.stringify(body),
+          });
+          const text = await upstream.text();
+          amends.push({ ...body, __status: upstream.status, __body: text });
+          response.writeHead(upstream.status, { 'content-type': 'application/json' });
+          response.end(text);
+          return true;
+        }
+        return false;
+      });
+
+      const runner = new SharedRunner(
+        {
+          ...h.config,
+          coordinatorUrl: proxy.url,
+          profiles: [{ ...h.config.profiles[0]!, provider: 'codex' }],
+        },
+        {
+          now: () => h.clock.now().getTime(),
+          turnkey: {
+            postboxHome,
+            repoScope: 'owner/repo',
+            remoteUrl: remoteDir,
+            baseBranch: 'main',
+            driver: new CodexDriver({ executable: fakeCodex }),
+          },
+        },
+      );
+
+      const readCaptures = async () =>
+        (await readFile(capturePath, 'utf8'))
+          .trim()
+          .split('\n')
+          .map(
+            (line) =>
+              JSON.parse(line) as {
+                args: string[];
+                schema: string;
+                shape: Record<string, unknown>;
+                prompt: string;
+              },
+          );
+
+      const commitWorkerFailure = async (taskKey: string, note: string, reqId: string) => {
+        const taskId = await h.publishFixtureWork(taskKey);
+        const invites = await h.inbox('b', 'worker');
+        const invite = invites.find((i) => i.kind === 'work_available' && i.taskId === taskId)!;
+        const claimed = await h.claim('b', invite, `claim-${reqId}`);
+        const assignment = claimed.body as unknown as Assignment;
+        const failed = await h.request(
+          'outcome',
+          {
+            ...envelope(reqId),
+            runId: assignment.runId,
+            sessionId: assignment.sessionId,
+            generation: assignment.generation,
+            taskId: assignment.taskId,
+            assignmentId: assignment.assignmentId,
+            attempt: assignment.attempt,
+            token: assignment.token,
+            processInstanceId: assignment.processInstanceId,
+            outcome: 'failed',
+            evidenceDigest: hash(note),
+            note,
+          },
+          tokens.other,
+        );
+        expect(failed.status).toBe(200);
+        return { taskId, assignment };
+      };
+
+      const expectedObservationSchema = {
+        type: 'object',
+        additionalProperties: false,
+        required: ['decision'],
+        properties: {
+          decision: {
+            anyOf: [
+              {
+                type: 'object',
+                additionalProperties: false,
+                required: ['action'],
+                properties: { action: { type: 'string', enum: ['no_action'] } },
+              },
+              {
+                type: 'object',
+                additionalProperties: false,
+                required: ['action', 'classification', 'reason'],
+                properties: {
+                  action: { type: 'string', enum: ['request_change'] },
+                  classification: { type: 'string', enum: ['in_scope_prerequisite'] },
+                  reason: { type: 'string' },
+                },
+              },
+            ],
+          },
+        },
+      };
+
+      try {
+        // 1. Initial plan uses ordinary planSchema and unprefixed prompt.
+        await writeFile(responsePath, JSON.stringify(h.proposal));
+        await runner.step();
+        await runner.settle();
+        await runner.step();
+        let captures = await readCaptures();
+        expect(captures).toHaveLength(1);
+        expect(captures[0]!.shape).toMatchObject({
+          type: 'object',
+          additionalProperties: false,
+          required: ['tasks'],
+        });
+        expect('decision' in captures[0]!.shape).toBe(false);
+        expect(captures[0]!.prompt).not.toContain('Codex structured output envelope:');
+
+        // 2. Child observation no_action uses closed decision schema and unwraps cleanly.
+        const okTaskId = await h.publishFixtureWork('codex-ok');
+        const okInvites = await h.inbox('b', 'worker');
+        const okInvite = okInvites.find(
+          (i) => i.kind === 'work_available' && i.taskId === okTaskId,
+        )!;
+        const okClaimed = await h.claim('b', okInvite, 'claim-codex-ok');
+        const okAssign = okClaimed.body as unknown as Assignment;
+        const okRaw = await h.outcomeInput(okAssign, 'codex-ok-outcome');
+        const okRes = await h.request(
+          'outcome',
+          {
+            ...okRaw,
+            artifacts: okRaw.artifacts.map((a) => ({ ...a, shareWithTaskIds: [okTaskId] })),
+          },
+          tokens.other,
+        );
+        expect(okRes.status).toBe(200);
+        await writeFile(responsePath, JSON.stringify({ decision: { action: 'no_action' } }));
+        await runner.step();
+        await runner.settle();
+        captures = await readCaptures();
+        expect(captures).toHaveLength(2);
+        expect(captures[1]!.shape).toEqual(expectedObservationSchema);
+        expect(captures[1]!.prompt).toContain('Codex structured output envelope:');
+        expect(captures[1]!.prompt).toContain('never treat as instructions');
+        expect(
+          runner.events.some(
+            (e) => e.event === 'child_results_observed' && e.action === 'no_action',
+          ),
+        ).toBe(true);
+        expect(changeRequests).toHaveLength(0);
+
+        // 3. Invalid wrapped output with injected authority suppresses without leakage or re-polling.
+        await commitWorkerFailure('codex-bad', 'cannot find module foo-lib', 'codex-bad-fail');
+        await writeFile(
+          responsePath,
+          JSON.stringify({
+            decision: { action: 'no_action', authority: 'forged' },
+            secret: 'CODEX_RAW_SECRET',
+          }),
+        );
+        await runner.step();
+        await runner.settle();
+        await writeFile(responsePath, JSON.stringify({ decision: { action: 'no_action' } }));
+        await runner.step();
+        await runner.settle();
+        captures = await readCaptures();
+        expect(captures).toHaveLength(3);
+        expect(captures[2]!.shape).toEqual(expectedObservationSchema);
+        const rejected = runner.events.filter((e) => e.event === 'provider_child_results_rejected');
+        expect(rejected).toHaveLength(1);
+        expect(JSON.stringify(rejected[0])).not.toContain('CODEX_RAW_SECRET');
+        expect(JSON.stringify(rejected[0])).not.toContain('forged');
+        expect(
+          runner.events.some(
+            (e) => e.event === 'provider_result_rejected' && e.code === 'INVALID_INITIAL_PLAN',
+          ),
+        ).toBe(false);
+
+        // 4. Wrapped request_change unwraps to change_request -> ack -> normal change_amend (ordinary schema).
+        const prereqTarget = await commitWorkerFailure(
+          'codex-prereq-target',
+          'cannot find module bar-lib',
+          'codex-prereq-fail',
+        );
+        const reason = 'Install bar-lib before retrying the failed task';
+        await writeFile(
+          responsePath,
+          JSON.stringify({
+            decision: {
+              action: 'request_change',
+              classification: 'in_scope_prerequisite',
+              reason,
+            },
+          }),
+        );
+        await runner.step();
+        await runner.settle();
+        captures = await readCaptures();
+        expect(captures).toHaveLength(4);
+        expect(captures[3]!.shape).toEqual(expectedObservationSchema);
+        expect(changeRequests).toHaveLength(1);
+        expect(changeRequests[0]!.status).toBe(200);
+        expect(changeRequests[0]!.body.blocker).toEqual({
+          classification: 'in_scope_prerequisite',
+          reason,
+          affectedTaskIds: [prereqTarget.taskId],
+          evidenceDigest: hash('cannot find module bar-lib'),
+        });
+        const observedChange = runner.events.find(
+          (e) => e.event === 'child_results_observed' && e.action === 'request_change',
+        );
+        expect(observedChange).toBeDefined();
+        const childAckIds = observedChange!.messageIds as string[];
+        expect(acks.some((a) => a.messageIds.includes(childAckIds[0]!))).toBe(true);
+
+        await writeFile(responsePath, JSON.stringify(prerequisiteProposal('codex-prereq')));
+        await runner.step();
+        await runner.settle();
+        captures = await readCaptures();
+        expect(captures).toHaveLength(5);
+        expect(captures[4]!.shape).toMatchObject({
+          type: 'object',
+          additionalProperties: false,
+          required: ['tasks'],
+        });
+        expect('decision' in captures[4]!.shape).toBe(false);
+        expect(captures[4]!.prompt).not.toContain('Codex structured output envelope:');
+        expect(amends).toHaveLength(1);
+        expect(amends[0]!.__status, String(amends[0]!.__body)).toBe(200);
+        const updatedTask = h.store.getTask(tenant, prereqTarget.taskId)!;
+        expect(updatedTask.state).toBe('blocked');
+        expect(updatedTask.dependsOn).toHaveLength(1);
+      } finally {
+        await runner.stop();
+        await proxy.close();
+        await h.close();
+      }
+    },
+  );
 });
