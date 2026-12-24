@@ -268,7 +268,7 @@ export function buildApp(services: Services, options: BuildAppOptions = {}): Fas
 
   app.setErrorHandler(
     (error: Error & { validation?: unknown; statusCode?: number }, request, reply) => {
-      if (protectedHttp(services, request)) {
+      if (services.config.listenerProfile !== 'shared' && protectedHttp(services, request)) {
         const body = inputError(error, request.routeOptions.url?.endsWith('/:id/plan'));
         void reply.status(httpStatusForCode[body.code]).send(body);
         return;

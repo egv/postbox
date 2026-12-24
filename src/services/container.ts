@@ -75,6 +75,7 @@ export function buildServices(
   if (config.shared) validateSharedConfiguration(config.shared);
   if (config.listenerProfile === 'shared' && !config.shared)
     throw new Error('shared registry configuration is required');
+  const legacy = config.listenerProfile === 'legacy';
   ensureDefaultTenant(store, clock);
   const wakeup = new WakeupRegistry();
   const actors = new ActorService(store, clock);
@@ -87,29 +88,37 @@ export function buildServices(
   const livenessWindowMs = config.livenessWindowMs;
   const presence = new PresenceService(store, clock, livenessWindowMs);
   const reservations = new ReservationService(store, clock);
-  const retention = new RetentionService(store, clock, config.retentionMs);
+  let retention = legacy ? new RetentionService(store, clock, config.retentionMs) : undefined;
   const crewRoles = new CrewRolesService(store);
   const crewProjects = new CrewProjectsService(store, config);
   const projectConfig = new ProjectConfigService(config);
-  const crew = new CrewService(
-    store,
-    clock,
-    spawner,
-    config,
-    waker,
-    crewRoles,
-    crewProjects,
-    projectConfig,
-    presence,
-    projectResolver,
-    bus,
-    supervisorBridge,
-  );
-  const reaper = new LivenessReaper(store, clock, livenessWindowMs, (actorId, tenantId) =>
-    crew.input.expectedWait(actorId, tenantId),
-  );
-  // A reaped actor's claimed crew task is re-queued so work is never stuck (FR-025).
-  reaper.onActorDead((actorId, tenantId) => crew.handleActorDead(actorId, tenantId));
+  // Crew owns supervision and input authority; defer the entire graph for shared listeners.
+  let crew: CrewService | undefined;
+  const getCrew = () =>
+    (crew ??= new CrewService(
+      store,
+      clock,
+      spawner,
+      config,
+      waker,
+      crewRoles,
+      crewProjects,
+      projectConfig,
+      presence,
+      projectResolver,
+      bus,
+      supervisorBridge,
+    ));
+  let reaper: LivenessReaper | undefined;
+  const getReaper = () =>
+    (reaper ??= new LivenessReaper(store, clock, livenessWindowMs, (actorId, tenantId) =>
+      getCrew().input.expectedWait(actorId, tenantId),
+    ));
+  if (legacy) {
+    getCrew();
+    // A reaped actor's claimed crew task is re-queued so work is never stuck (FR-025).
+    getReaper().onActorDead((actorId, tenantId) => getCrew().handleActorDead(actorId, tenantId));
+  }
   const shared = config.shared
     ? new SharedService(
         store,
@@ -125,11 +134,31 @@ export function buildServices(
       )
     : undefined;
   const missionControl = new MissionControlService(store, clock, config, presence, shared);
-  crew.onTelemetryInvalidated((tenantId) => missionControl.invalidateStageTelemetry(tenantId));
+  if (legacy)
+    getCrew().onTelemetryInvalidated((tenantId) =>
+      missionControl.invalidateStageTelemetry(tenantId),
+    );
   shared?.onTelemetryInvalidated((tenantId) => missionControl.invalidateStageTelemetry(tenantId));
-  return {
-    consultations: new ConsultationsService(store, clock, projectConfig, ordinaryRuntime),
-    generatedStorage: new GeneratedStorageService(store, clock, config, storageOptions),
+  let consultations: ConsultationsService | undefined;
+  let generatedStorage: GeneratedStorageService | undefined;
+  let preflight: PreflightService | undefined;
+  const services: Services = {
+    get consultations() {
+      return (consultations ??= new ConsultationsService(
+        store,
+        clock,
+        projectConfig,
+        ordinaryRuntime,
+      ));
+    },
+    get generatedStorage() {
+      return (generatedStorage ??= new GeneratedStorageService(
+        store,
+        clock,
+        config,
+        storageOptions,
+      ));
+    },
     config,
     ...(shared ? { shared } : {}),
     missionControl,
@@ -143,13 +172,29 @@ export function buildServices(
     credentials,
     presence,
     reservations,
-    reaper,
-    retention,
-    crew,
+    get reaper() {
+      return getReaper();
+    },
+    get retention() {
+      return (retention ??= new RetentionService(store, clock, config.retentionMs));
+    },
+    get crew() {
+      return getCrew();
+    },
     crewRoles,
     crewProjects,
     projectConfig,
-    preflight: new PreflightService({ config, store, projectConfig, projectResolver, crew }),
+    get preflight() {
+      return (preflight ??= new PreflightService({
+        config,
+        store,
+        projectConfig,
+        projectResolver,
+        crew: getCrew(),
+      }));
+    },
     threadResolver,
   };
+  // Legacy callers retain eager, writable properties in the original construction order.
+  return legacy ? { ...services } : services;
 }
