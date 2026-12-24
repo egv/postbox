@@ -806,6 +806,99 @@ describe('SharedDelivery CI autorecovery', () => {
     expect(f.store.getCrewRun(f.tenantId, f.runId)!.state).toBe('done');
   });
 
+  it.each([500, 403])(
+    'tracks a successful rerun when a later workflow returns HTTP %i',
+    async (status) => {
+      const { client, state, rerunCalls } = setup();
+      const f = deliveryFixture();
+      const rerun = vi.fn(client.rerunFailedCheckRuns.bind(client));
+      f.github.rerunFailedCheckRuns = rerun;
+      state.checks.payload.check_runs = [failedCheck('first', '701'), failedCheck('second', '702')];
+      state.reruns.set('701', { status: 204, payload: {} });
+      state.reruns.set('702', {
+        status,
+        payload: status === 403 ? { message: 'API rate limit exceeded' } : {},
+        ...(status === 403 ? { headers: { 'x-ratelimit-remaining': '0' } } : {}),
+      });
+      f.change((current) => {
+        current.deliveryPr!.ciRerunHeadSha = 'b'.repeat(40);
+        current.deliveryPr!.ciRerunCount = 2;
+      });
+      f.clock.advanceMs(1000);
+
+      if (status === 403)
+        await expect(f.reconcile()).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+      else await f.reconcile();
+
+      expect(f.read().deliveryPr).toMatchObject({
+        headSha,
+        ciRerunHeadSha: headSha,
+        ciRerunCount: 3,
+        updatedAt: f.clock.now().toISOString(),
+      });
+      expect(f.read().deliveryCiReworkCount).toBeUndefined();
+      expect(f.store.getTask(f.tenantId, f.task.id)).toEqual(f.task);
+      expect(f.store.getCrewRun(f.tenantId, f.runId)!.state).toBe('done');
+      expect(f.refreshReady).not.toHaveBeenCalled();
+      expect(rerunCalls().map((call) => call.path)).toEqual([
+        `${repoPath}/actions/runs/701/rerun-failed-jobs`,
+        `${repoPath}/actions/runs/702/rerun-failed-jobs`,
+      ]);
+
+      await f.reconcile();
+
+      expect(rerun.mock.calls.map((call) => call[1])).toEqual([
+        { headSha, rerun: true },
+        { headSha, rerun: false },
+      ]);
+      expect(rerunCalls()).toHaveLength(2);
+      expect(f.read().deliveryPr).toBeUndefined();
+      expect(f.read().deliveryCiReworkCount).toBe(1);
+      expect(f.store.getTask(f.tenantId, f.task.id)!.attempt).toBe(f.task.attempt + 1);
+      expect(f.read().taskLabels[f.task.id]!.retryGuidance!.text).toContain('first: failure');
+      expect(f.read().taskLabels[f.task.id]!.retryGuidance!.text).toContain('second: failure');
+    },
+  );
+
+  it.each(['checks', 'statuses'] as const)(
+    'does not consume the rerun attempt when the %s read fails before any write',
+    async (source) => {
+      const { client, state, rerunCalls } = setup();
+      const f = deliveryFixture();
+      f.github.rerunFailedCheckRuns = client.rerunFailedCheckRuns.bind(client);
+      state.checks.payload.check_runs = [failedCheck('first', '701')];
+      state[source].status = 500;
+      const before = f.read();
+
+      await f.reconcile();
+
+      expect(f.read()).toEqual(before);
+      expect(rerunCalls()).toHaveLength(0);
+      expect(f.refreshReady).not.toHaveBeenCalled();
+
+      state[source].status = 200;
+      await f.reconcile();
+      expect(f.read().deliveryPr).toMatchObject({ ciRerunHeadSha: headSha, ciRerunCount: 1 });
+      expect(rerunCalls()).toHaveLength(1);
+    },
+  );
+
+  it('consumes an authorized rerun attempt when its first POST has an uncertain failure', async () => {
+    const { client, state, rerunCalls } = setup();
+    const f = deliveryFixture();
+    f.github.rerunFailedCheckRuns = client.rerunFailedCheckRuns.bind(client);
+    state.checks.payload.check_runs = [failedCheck('first', '701')];
+    state.reruns.set('701', { status: 500, payload: {} });
+
+    await f.reconcile();
+    expect(f.read().deliveryPr).toMatchObject({ ciRerunHeadSha: headSha, ciRerunCount: 1 });
+    expect(f.read().deliveryCiReworkCount).toBeUndefined();
+
+    await f.reconcile();
+    expect(rerunCalls()).toHaveLength(1);
+    expect(f.read().deliveryCiReworkCount).toBe(1);
+  });
+
   it('collects diagnostics after one rerun and reopens integration with bounded sanitized guidance', async () => {
     const f = deliveryFixture();
     await f.reconcile();
@@ -1017,6 +1110,59 @@ describe('SharedDelivery CI autorecovery', () => {
     await expect(f.reconcile()).rejects.toMatchObject({ code: 'STALE_REVISION' });
     expect(post).not.toHaveBeenCalled();
     expect(f.read().deliveryCiReworkCount).toBeUndefined();
+  });
+
+  it.each(['head', 'merged'] as const)(
+    'does not record an attempted rerun after an error if the tracked PR became %s',
+    async (change) => {
+      const f = deliveryFixture();
+      f.rerunFailedCheckRuns.mockImplementation(async (_scope, _input, authorizeWrite) => {
+        authorizeWrite!();
+        f.change((current) => {
+          if (change === 'head') current.deliveryPr!.headSha = 'b'.repeat(40);
+          else current.deliveryPr!.mergedAt = f.clock.now().toISOString();
+        });
+        throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
+      });
+
+      await f.reconcile();
+
+      expect(f.read().deliveryPr?.ciRerunHeadSha).toBeUndefined();
+      expect(f.read().deliveryPr?.ciRerunCount).toBeUndefined();
+      expect(f.read().deliveryCiReworkCount).toBeUndefined();
+      expect(f.store.getTask(f.tenantId, f.task.id)).toEqual(f.task);
+      expect(f.refreshReady).not.toHaveBeenCalled();
+    },
+  );
+
+  it('re-authorizes the transaction that records an attempted rerun after an adapter error', async () => {
+    const f = deliveryFixture();
+    const before = f.read();
+    f.rerunFailedCheckRuns.mockImplementation(async (_scope, _input, authorizeWrite) => {
+      authorizeWrite!();
+      throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
+    });
+    let inTransaction = false;
+    const transaction = f.store.transaction.bind(f.store);
+    vi.spyOn(f.store, 'transaction').mockImplementation((work) => {
+      inTransaction = true;
+      try {
+        return transaction(work);
+      } finally {
+        inTransaction = false;
+      }
+    });
+    const originalAuthorize = f.authorize.getMockImplementation()!;
+    f.authorize.mockImplementation(() => {
+      if (inTransaction) throw new PostboxError('FORBIDDEN', 'reconcile permission revoked');
+      return originalAuthorize();
+    });
+
+    await expect(f.reconcile()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+
+    expect(f.read()).toEqual(before);
+    expect(f.store.getTask(f.tenantId, f.task.id)).toEqual(f.task);
+    expect(f.refreshReady).not.toHaveBeenCalled();
   });
 
   it.each(['changed-head', 'merged', 'closed'] as const)(

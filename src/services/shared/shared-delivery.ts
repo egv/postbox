@@ -463,17 +463,7 @@ export class SharedDelivery {
     let failedChecks: string[] = [];
     if (github.rerunFailedCheckRuns) {
       const rerun = context.metadata.deliveryPr!.ciRerunHeadSha !== pr.headSha;
-      const result = await github.rerunFailedCheckRuns(
-        context.scope,
-        { headSha: pr.headSha, rerun },
-        () => {
-          const current = currentDelivery();
-          if (!current || (rerun && current.metadata.deliveryPr!.ciRerunHeadSha === pr.headSha))
-            throw new PostboxError('STALE_REVISION', 'delivery PR changed during CI rerun');
-        },
-      );
-      failedChecks = result.failedChecks;
-      if (result.rerunTriggered) {
+      const recordRerun = () => {
         this.store.transaction(() => {
           const current = currentDelivery();
           if (!current) return;
@@ -484,6 +474,24 @@ export class SharedDelivery {
           currentPr.updatedAt = this.clock.now().toISOString();
           this.store.putSharedRun(current.metadata);
         });
+      };
+      let rerunAttempted = false;
+      const result = await github
+        .rerunFailedCheckRuns(context.scope, { headSha: pr.headSha, rerun }, () => {
+          const current = currentDelivery();
+          if (!current || (rerun && current.metadata.deliveryPr!.ciRerunHeadSha === pr.headSha))
+            throw new PostboxError('STALE_REVISION', 'delivery PR changed during CI rerun');
+          rerunAttempted = rerun;
+        })
+        .catch((error: unknown) => {
+          // A later workflow request can fail after an earlier rerun succeeded.
+          // Without a partial result, consume authorized write attempts conservatively.
+          if (rerunAttempted) recordRerun();
+          throw error;
+        });
+      failedChecks = result.failedChecks;
+      if (result.rerunTriggered) {
+        recordRerun();
         return;
       }
     }
