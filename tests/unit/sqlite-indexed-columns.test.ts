@@ -104,27 +104,38 @@ function expectIndexes(db: Database.Database) {
     expect(definitions).toContainEqual(columns);
   }
 }
-const LEGACY_SCHEMA = `
+type JsonColumn = 'payload' | 'record_json';
+const legacySchema = (jsonColumn: JsonColumn, sessionColumn: JsonColumn = jsonColumn) => `
   CREATE TABLE shared_run (
-    tenant_id TEXT NOT NULL, run_id TEXT NOT NULL, payload TEXT NOT NULL,
+    tenant_id TEXT NOT NULL, run_id TEXT NOT NULL, ${jsonColumn} TEXT NOT NULL,
     PRIMARY KEY (tenant_id, run_id));
   CREATE TABLE shared_session (
-    tenant_id TEXT NOT NULL, session_id TEXT NOT NULL, payload TEXT NOT NULL,
+    tenant_id TEXT NOT NULL, session_id TEXT NOT NULL, ${sessionColumn} TEXT NOT NULL,
     PRIMARY KEY (tenant_id, session_id));
   CREATE TABLE shared_webhook (
     tenant_id TEXT NOT NULL, integration_id TEXT NOT NULL, delivery_id TEXT NOT NULL,
-    payload TEXT NOT NULL, PRIMARY KEY (tenant_id, integration_id, delivery_id));
+    ${jsonColumn} TEXT NOT NULL, PRIMARY KEY (tenant_id, integration_id, delivery_id));
 `;
 
 describe('SQLite indexed shared record columns', () => {
-  it.each([false, true])(
-    'backfills populated legacy tables and safely reopens them (partial columns: %s)',
-    (partial) => {
+  it.each([
+    { jsonColumn: 'payload', sessionColumn: 'payload', partial: false },
+    { jsonColumn: 'payload', sessionColumn: 'payload', partial: true },
+    { jsonColumn: 'record_json', sessionColumn: 'record_json', partial: false },
+    { jsonColumn: 'record_json', sessionColumn: 'record_json', partial: true },
+    { jsonColumn: 'record_json', sessionColumn: 'payload', partial: false },
+    { jsonColumn: 'record_json', sessionColumn: 'payload', partial: true },
+  ] as const)(
+    'backfills and reopens $jsonColumn runs/webhooks and $sessionColumn sessions (partial columns: $partial)',
+    ({ jsonColumn, sessionColumn, partial }) => {
       const directory = mkdtempSync(join(tmpdir(), 'postbox-shared-projections-'));
       cleanup.push(() => rmSync(directory, { recursive: true, force: true }));
       const path = join(directory, 'store.sqlite');
       const legacy = new Database(path);
-      legacy.exec(LEGACY_SCHEMA);
+      cleanup.push(() => {
+        if (legacy.open) legacy.close();
+      });
+      legacy.exec(legacySchema(jsonColumn, sessionColumn));
       const records = {
         run: run({ updatedAt: NOW }),
         runWithoutTimestamp: run({ runId: 'run-without-timestamp' }),
@@ -143,11 +154,8 @@ describe('SQLite indexed shared record columns', () => {
       if (partial) {
         legacy.exec(`
         ALTER TABLE shared_run ADD COLUMN scope_id TEXT;
-        UPDATE shared_run SET scope_id = json_extract(payload, '$.scopeId');
         ALTER TABLE shared_session ADD COLUMN scope_id TEXT;
-        UPDATE shared_session SET scope_id = json_extract(payload, '$.scopeId');
         ALTER TABLE shared_webhook ADD COLUMN received_at TEXT;
-        UPDATE shared_webhook SET received_at = json_extract(payload, '$.receivedAt');
       `);
       }
       legacy.close();
@@ -172,7 +180,7 @@ describe('SQLite indexed shared record columns', () => {
           {
             tenant_id: TENANT,
             run_id: records.run.runId,
-            payload: JSON.stringify(records.run),
+            [jsonColumn]: JSON.stringify(records.run),
             scope_id: SCOPE,
             parent_issue_id: 'issue-a',
             updated_at: NOW,
@@ -180,7 +188,7 @@ describe('SQLite indexed shared record columns', () => {
           {
             tenant_id: TENANT,
             run_id: records.runWithoutTimestamp.runId,
-            payload: JSON.stringify(records.runWithoutTimestamp),
+            [jsonColumn]: JSON.stringify(records.runWithoutTimestamp),
             scope_id: SCOPE,
             parent_issue_id: 'issue-a',
             updated_at: null,
@@ -189,7 +197,7 @@ describe('SQLite indexed shared record columns', () => {
         expect(db.prepare('SELECT * FROM shared_session').get()).toEqual({
           tenant_id: TENANT,
           session_id: records.session.sessionId,
-          payload: JSON.stringify(records.session),
+          [sessionColumn]: JSON.stringify(records.session),
           scope_id: SCOPE,
           expires_at: LATER,
         });
@@ -197,16 +205,23 @@ describe('SQLite indexed shared record columns', () => {
           tenant_id: TENANT,
           integration_id: INTEGRATION,
           delivery_id: records.webhook.deliveryId,
-          payload: JSON.stringify(records.webhook),
+          [jsonColumn]: JSON.stringify(records.webhook),
           state: 'queued',
           received_at: NOW,
         });
         expect(store.getSharedRun(TENANT, records.run.runId)).toEqual(records.run);
+        expect(store.getSharedSession(TENANT, records.session.sessionId)).toEqual(records.session);
+        expect(store.getSharedWebhook(TENANT, INTEGRATION, records.webhook.deliveryId)).toEqual(
+          records.webhook,
+        );
+        expect(store.listSharedRuns(TENANT)).toEqual([records.run, records.runWithoutTimestamp]);
         expect(store.listSharedRunsByScope(TENANT, SCOPE)).toEqual([
           records.run,
           records.runWithoutTimestamp,
         ]);
         expect(store.listActiveSharedSessions(TENANT, NOW)).toEqual([records.session]);
+        expect(store.listSharedSessions(TENANT, SCOPE)).toEqual([records.session]);
+        expect(store.listSharedSessions(TENANT, 'missing')).toEqual([]);
         expect(store.listSharedWebhooks(TENANT, INTEGRATION)).toEqual([records.webhook]);
         if (initialization === 0) {
           // Reopening must not rewrite persisted records, including absent optional timestamps.
@@ -231,7 +246,7 @@ describe('SQLite indexed shared record columns', () => {
     cleanup.push(() => {
       if (legacy.open) legacy.close();
     });
-    legacy.exec(LEGACY_SCHEMA);
+    legacy.exec(legacySchema('payload'));
     const records = [
       run({ runId: 'run-a', scopeId: 'scope-z' }),
       run({ runId: 'run-z', scopeId: 'scope-a' }),
@@ -261,63 +276,99 @@ describe('SQLite indexed shared record columns', () => {
     expect(store.listSharedRuns(TENANT)).toEqual([records[0], updated]);
   });
 
-  it('keeps projected columns synchronized on inserts and conflict updates', () => {
-    const { store, db } = openStore();
-    for (const records of [
-      { run: run({ updatedAt: NOW }), session: session(), webhook: webhook() },
-      {
-        run: run({ scopeId: 'scope-b', parentIssueId: 'issue-b', updatedAt: LATER }),
-        session: session({ scopeId: 'scope-b', expiresAt: NOW, activity: 'changed' }),
-        webhook: webhook({ state: 'processed', receivedAt: LATER, action: 'edited' }),
-      },
-      {
-        run: run({ scopeId: 'scope-c', parentIssueId: 'issue-c' }),
-        session: session({ scopeId: 'scope-c', expiresAt: LATER, status: 'fenced' }),
-        webhook: webhook({ state: 'queued', receivedAt: NOW, action: 'reopened' }),
-      },
-    ]) {
-      store.putSharedRun(records.run);
-      store.putSharedSession(records.session);
-      store.putSharedWebhook(records.webhook);
-      expect(db.prepare('SELECT * FROM shared_run').all()).toEqual([
+  it.each(['new', 'payload', 'record_json', 'mixed'] as const)(
+    'keeps projected columns synchronized on inserts, conflict updates, and reopening (%s schema)',
+    (schema) => {
+      const directory = mkdtempSync(join(tmpdir(), 'postbox-shared-upserts-'));
+      cleanup.push(() => rmSync(directory, { recursive: true, force: true }));
+      const path = join(directory, 'store.sqlite');
+      const jsonColumn = schema === 'record_json' || schema === 'mixed' ? 'record_json' : 'payload';
+      const sessionColumn = schema === 'mixed' ? 'payload' : jsonColumn;
+      if (schema !== 'new') {
+        const legacy = new Database(path);
+        try {
+          legacy.exec(legacySchema(jsonColumn, sessionColumn));
+        } finally {
+          legacy.close();
+        }
+      }
+      let { store, db } = openStore(path);
+      for (const records of [
+        { run: run({ updatedAt: NOW }), session: session(), webhook: webhook() },
         {
-          tenant_id: TENANT,
-          run_id: records.run.runId,
-          payload: JSON.stringify(records.run),
-          scope_id: records.run.scopeId,
-          parent_issue_id: records.run.parentIssueId,
-          updated_at: records.run.updatedAt ?? null,
+          run: run({ scopeId: 'scope-b', parentIssueId: 'issue-b', updatedAt: LATER }),
+          session: session({ scopeId: 'scope-b', expiresAt: NOW, activity: 'changed' }),
+          webhook: webhook({ state: 'processed', receivedAt: LATER, action: 'edited' }),
         },
-      ]);
-      expect(db.prepare('SELECT * FROM shared_session').all()).toEqual([
         {
-          tenant_id: TENANT,
-          session_id: records.session.sessionId,
-          payload: JSON.stringify(records.session),
-          scope_id: records.session.scopeId,
-          expires_at: records.session.expiresAt,
+          run: run({ scopeId: 'scope-c', parentIssueId: 'issue-c' }),
+          session: session({ scopeId: 'scope-c', expiresAt: LATER, status: 'fenced' }),
+          webhook: webhook({ state: 'queued', receivedAt: NOW, action: 'reopened' }),
         },
-      ]);
-      expect(db.prepare('SELECT * FROM shared_webhook').all()).toEqual([
-        {
-          tenant_id: TENANT,
-          integration_id: INTEGRATION,
-          delivery_id: records.webhook.deliveryId,
-          payload: JSON.stringify(records.webhook),
-          state: records.webhook.state,
-          received_at: records.webhook.receivedAt,
-        },
-      ]);
-      expect(store.getSharedRun(TENANT, records.run.runId)).toEqual(records.run);
-      expect(store.getSharedSession(TENANT, records.session.sessionId)).toEqual(records.session);
-      expect(store.getSharedWebhook(TENANT, INTEGRATION, records.webhook.deliveryId)).toEqual(
-        records.webhook,
-      );
-      expect(store.listSharedWebhooks(TENANT, INTEGRATION)).toEqual(
-        records.webhook.state === 'queued' ? [records.webhook] : [],
-      );
-    }
-  });
+      ]) {
+        store.putSharedRun(records.run);
+        store.putSharedSession(records.session);
+        store.putSharedWebhook(records.webhook);
+        for (const reopen of [false, true]) {
+          if (reopen) {
+            store.close();
+            ({ store, db } = openStore(path));
+          }
+          expectIndexes(db);
+          expect(db.prepare('SELECT * FROM shared_run').all()).toEqual([
+            {
+              tenant_id: TENANT,
+              run_id: records.run.runId,
+              [jsonColumn]: JSON.stringify(records.run),
+              scope_id: records.run.scopeId,
+              parent_issue_id: records.run.parentIssueId,
+              updated_at: records.run.updatedAt ?? null,
+            },
+          ]);
+          expect(db.prepare('SELECT * FROM shared_session').all()).toEqual([
+            {
+              tenant_id: TENANT,
+              session_id: records.session.sessionId,
+              [sessionColumn]: JSON.stringify(records.session),
+              scope_id: records.session.scopeId,
+              expires_at: records.session.expiresAt,
+            },
+          ]);
+          expect(db.prepare('SELECT * FROM shared_webhook').all()).toEqual([
+            {
+              tenant_id: TENANT,
+              integration_id: INTEGRATION,
+              delivery_id: records.webhook.deliveryId,
+              [jsonColumn]: JSON.stringify(records.webhook),
+              state: records.webhook.state,
+              received_at: records.webhook.receivedAt,
+            },
+          ]);
+          expect(store.getSharedRun(TENANT, records.run.runId)).toEqual(records.run);
+          expect(store.getSharedSession(TENANT, records.session.sessionId)).toEqual(
+            records.session,
+          );
+          expect(store.getSharedWebhook(TENANT, INTEGRATION, records.webhook.deliveryId)).toEqual(
+            records.webhook,
+          );
+          expect(store.listSharedRuns(TENANT)).toEqual([records.run]);
+          expect(store.listSharedRunsByScope(TENANT, records.run.scopeId)).toEqual([records.run]);
+          expect(store.listSharedSessions(TENANT, records.session.scopeId)).toEqual([
+            records.session,
+          ]);
+          expect(store.listActiveSharedSessions(TENANT, NOW)).toEqual(
+            records.session.status === 'active' &&
+              Date.parse(records.session.expiresAt) > Date.parse(NOW)
+              ? [records.session]
+              : [],
+          );
+          expect(store.listSharedWebhooks(TENANT, INTEGRATION)).toEqual(
+            records.webhook.state === 'queued' ? [records.webhook] : [],
+          );
+        }
+      }
+    },
+  );
   it('isolates scoped runs by tenant and scope and returns full records', () => {
     const { store, db } = openStore();
     const target = run({ requiredChecks: ['test'], updatedAt: NOW });
