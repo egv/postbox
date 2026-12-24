@@ -15,7 +15,7 @@ import type {
 } from '../domain/shared';
 import type { Store } from '../store/store';
 import { newId } from '../domain/ids';
-import { GitHubFailure, GitHubIssueUnavailable } from '../adapters/github';
+import { GitHubFailure, GitHubIssueUnavailable, type GitHubIssue } from '../adapters/github';
 import { readAutomationCredential } from '../config/shared-file';
 import { canonicalCrewPayload } from '../store/store';
 import { logger } from '../obs/logger';
@@ -49,6 +49,17 @@ interface DelegatedOperations {
   project(bearer: string, runId: string, fence: () => void): Promise<void>;
 }
 
+type WatchProgress = NonNullable<SharedReconcileLease['watch']>[string];
+type AdmissionCandidate = WatchProgress['pending'][number] & {
+  dependencyIssues?: Array<{ id: string; number?: number }>;
+};
+/** Private watcher metadata is persisted with the existing lease JSON. */
+interface DiscoveryProgress extends WatchProgress {
+  pending: AdmissionCandidate[];
+  dependencyNextPage?: number;
+  appliedHints?: string[];
+}
+
 const idSchema = sharedDefinition('Id');
 const object = (v: unknown): Record<string, unknown> | undefined =>
   v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
@@ -57,6 +68,35 @@ const remoteId = (v: unknown): string | undefined => {
   if (typeof v === 'string' && /^[1-9][0-9]*$/.test(v)) return v;
   return undefined;
 };
+
+function declaredBlockers(body: string): Set<number> {
+  const numbers = new Set<number>();
+  let fence: string | undefined;
+  for (const line of body.split(/\r\n?|\n/)) {
+    const marker = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (
+        marker &&
+        marker[1]![0] === fence[0] &&
+        marker[1]!.length >= fence.length &&
+        !marker[2]!.trim()
+      )
+        fence = undefined;
+      continue;
+    }
+    if (marker && (marker[1]![0] === '~' || !marker[2]!.includes('`'))) {
+      fence = marker[1]!;
+      continue;
+    }
+    const declaration = /^\s*(?:blocked-by|depends on)\s*:\s*(.*)$/i.exec(line);
+    if (!declaration) continue;
+    for (const reference of declaration[1]!.matchAll(/#([1-9][0-9]*)\b/g)) {
+      const number = Number(reference[1]);
+      if (Number.isSafeInteger(number)) numbers.add(number);
+    }
+  }
+  return numbers;
+}
 
 function webhookActor(value: unknown): SharedWebhookRecord['issueActor'] {
   const user = object(value);
@@ -347,6 +387,8 @@ export class SharedReconciler {
             leader();
           };
           const allowed = scopes.filter((s) => s.integrationId === integrationId);
+          const queuedWebhooks = this.store.listSharedWebhooks(this.tenantId, integrationId);
+          const consumedScopes = new Set<string>();
           let complete = true;
           let authorized = false;
           for (const scope of allowed) {
@@ -383,13 +425,13 @@ export class SharedReconciler {
                 watch.credential,
                 authorize,
                 budget,
+                queuedWebhooks,
               );
               budget -= result.attempted;
               complete = complete && result.complete;
             } else complete = false;
             if (project) {
               const authorize = guard('reconcile', project.credential);
-              const queuedWebhooks = this.store.listSharedWebhooks(this.tenantId, integrationId);
               for (const run of this.store
                 .listSharedRuns(this.tenantId)
                 .filter((r) => r.scopeId === scope.scopeId)) {
@@ -400,17 +442,42 @@ export class SharedReconciler {
               authorize();
               this.delegated.sweepVerificationRecovery?.();
             }
+            if (
+              watch &&
+              this.store.getSharedReconcileLease(this.tenantId, integrationId)?.watch?.[
+                scope.scopeId
+              ]?.scanComplete
+            )
+              consumedScopes.add(scope.scopeId);
           }
           if (!authorized)
             throw new PostboxError('FORBIDDEN', 'delegated scope permissions required');
           verifyCredential();
           this.store.transaction(() => {
             fence();
-            if (complete)
-              for (const delivery of this.store.listSharedWebhooks(this.tenantId, integrationId)) {
-                delivery.state = 'processed';
-                this.store.putSharedWebhook(delivery);
+            // Completed scans retain captured hints even while admissions wait on blockers.
+            // Leave arrivals during this pass queued for the next discovery/projection pass.
+            for (const delivery of queuedWebhooks) {
+              if (
+                !allowed
+                  .filter(
+                    (scope) =>
+                      scope.installationId === delivery.installationId &&
+                      delivery.repositoryIds.includes(scope.repositoryId),
+                  )
+                  .every((scope) => consumedScopes.has(scope.scopeId))
+              )
+                continue;
+              const current = this.store.getSharedWebhook(
+                this.tenantId,
+                integrationId,
+                delivery.deliveryId,
+              );
+              if (current?.state === 'queued') {
+                current.state = 'processed';
+                this.store.putSharedWebhook(current);
               }
+            }
             const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId)!;
             const rateLimited =
               lease.lastError === 'RATE_LIMITED' &&
@@ -472,20 +539,105 @@ export class SharedReconciler {
       }
     }
   }
+  private async blockersSatisfied(
+    scope: SharedScopeRecord,
+    parent: GitHubIssue,
+    candidate: AdmissionCandidate,
+    scanDependencies: () => Promise<{ issues: GitHubIssue[]; nextPage?: number }>,
+    fence: () => void,
+  ): Promise<boolean> {
+    const github = this.config.github!;
+    const numbers = declaredBlockers(parent.body);
+    let dependencyIds: string[] = [];
+    if (typeof github.relation === 'function') {
+      try {
+        dependencyIds = await github.relation(scope, parent.number, 'dependency');
+      } catch (error) {
+        if (
+          !(error instanceof PostboxError) ||
+          !['UNSUPPORTED_CAPABILITY', 'NOT_FOUND'].includes(error.code)
+        )
+          throw error;
+      }
+      fence();
+    }
+    const blockers = new Map<string, GitHubIssue>();
+    const dependencyIdsSet = new Set(dependencyIds);
+    const knownNumbers = new Map(candidate.dependencyIssues?.map(({ id, number }) => [id, number]));
+    candidate.dependencyIssues = [...dependencyIdsSet].map((id) => ({
+      id,
+      number: knownNumbers.get(id),
+    }));
+    try {
+      for (const number of numbers) {
+        const issue = await github.getIssue(scope, number);
+        fence();
+        blockers.set(issue.id, issue);
+      }
+      // Persist only ID/number mappings; state must be observed again on every retry.
+      for (const reference of candidate.dependencyIssues) {
+        if (reference.number === undefined || blockers.has(reference.id)) continue;
+        const issue = await github.getIssue(scope, reference.number);
+        fence();
+        if (issue.id === reference.id) blockers.set(issue.id, issue);
+        else delete reference.number;
+      }
+      // Native relationships carry remote IDs. Share one bounded adapter chunk across
+      // candidates and resume its cursor next pass instead of draining all continuations.
+      const unresolved = new Set(dependencyIds.filter((id) => !blockers.has(id)));
+      if (unresolved.size) {
+        const chunk = await scanDependencies();
+        fence();
+        for (const issue of chunk.issues) {
+          if (!unresolved.delete(issue.id)) continue;
+          blockers.set(issue.id, issue);
+        }
+      }
+      for (const reference of candidate.dependencyIssues) {
+        const issue = blockers.get(reference.id);
+        if (issue) reference.number = issue.number;
+      }
+      if (unresolved.size) return false;
+    } catch (error) {
+      // An unavailable blocker is not evidence that the candidate parent is unavailable.
+      if (error instanceof GitHubIssueUnavailable) return false;
+      throw error;
+    }
+    const runs = this.store
+      .listSharedRuns(this.tenantId)
+      .filter((r) => r.scopeId === scope.scopeId);
+    for (const issue of blockers.values()) {
+      if (issue.state !== 'closed') return false;
+      if (
+        runs.some(
+          (run) =>
+            (run.parentIssueId === issue.id ||
+              run.projection?.parentIssueNumber === issue.number) &&
+            (this.store.getCrewRun(this.tenantId, run.runId)?.state !== 'done' ||
+              (run.deliveryPr && !run.deliveryPr.mergedAt)),
+        )
+      )
+        return false;
+    }
+    return true;
+  }
   private async discover(
     bearer: string,
     scope: SharedScopeRecord,
     credential: SharedCredential,
     fence: () => void,
     budget: number,
+    queuedWebhooks: readonly SharedWebhookRecord[] = this.store.listSharedWebhooks(
+      this.tenantId,
+      scope.integrationId,
+    ),
   ) {
     const github = this.config.github;
     if (!github) throw new PostboxError('UNSUPPORTED_CAPABILITY', 'GitHub integration unavailable');
     const scanIntervalMs = this.config.discoveryScanIntervalMs ?? 60_000;
-    type Progress = NonNullable<SharedReconcileLease['watch']>[string];
     const lease = this.store.getSharedReconcileLease(this.tenantId, scope.integrationId)!;
-    const old = lease.watch?.[scope.scopeId];
-    const progress: Progress =
+    const old = lease.watch?.[scope.scopeId] as DiscoveryProgress | undefined;
+    const progress: DiscoveryProgress =
       old?.scopeRevision === scope.revision &&
       old.credentialId === credential.id &&
       old.installationId === scope.installationId &&
@@ -499,18 +651,49 @@ export class SharedReconciler {
             scanComplete: false,
             pending: [],
           };
+    let savedRetries = new Map(
+      progress.pending.map((candidate) => [candidate.input.requestId, candidate.retryAt]),
+    );
     const save = () => {
       fence();
       this.store.transaction(() => {
         fence();
         const current = this.store.getSharedReconcileLease(this.tenantId, scope.integrationId)!;
+        const currentCandidates = new Map(
+          current.watch?.[scope.scopeId]?.pending.map((candidate) => [
+            candidate.input.requestId,
+            candidate,
+          ]),
+        );
+        for (const candidate of progress.pending) {
+          const persisted = currentCandidates.get(candidate.input.requestId);
+          // Ingress can clear a stored deadline while this pass awaits GitHub. Preserve
+          // that change rather than restoring the deadline from our older snapshot.
+          if (savedRetries.get(candidate.input.requestId) && persisted && !persisted.retryAt)
+            delete candidate.retryAt;
+        }
         (current.watch ??= {})[scope.scopeId] = progress;
         this.store.putSharedReconcileLease(current);
+        savedRetries = new Map(
+          progress.pending.map((candidate) => [candidate.input.requestId, candidate.retryAt]),
+        );
       });
     };
-    const hints = this.store
-      .listSharedWebhooks(this.tenantId, scope.integrationId)
-      .filter((d) => d.repositoryIds.includes(scope.repositoryId));
+    const scopedHints = queuedWebhooks.filter(
+      (d) =>
+        d.installationId === scope.installationId && d.repositoryIds.includes(scope.repositoryId),
+    );
+    const appliedHints = new Set(progress.appliedHints);
+    const hints = scopedHints.filter((hint) => !appliedHints.has(hint.deliveryId));
+    // A hint arriving during a previous evaluation may predate its newly saved deadline.
+    if (
+      hints.some(
+        (hint) =>
+          (hint.event === 'issues' && hint.action === 'closed') ||
+          hint.event === 'issue_dependencies',
+      )
+    )
+      for (const candidate of progress.pending) delete candidate.retryAt;
     const mapped = (id: string) =>
       this.store.listSharedRuns(this.tenantId).find((r) => {
         const policy = this.store.getSharedScope(this.tenantId, r.scopeId);
@@ -595,7 +778,29 @@ export class SharedReconciler {
     }
     // A signed positive hint can be independently revalidated even when a full scan is partial.
     for (const hint of hints) if (hint.issue) add(hint.issue.id, hint.issue.number);
+    // Keep only the captured queued deliveries, including those retained for another scope.
+    // Arrivals during this evaluation are still unseen and will wake the next pass.
+    progress.appliedHints = scopedHints.map((hint) => hint.deliveryId);
+    progress.pending.sort((a, b) => a.input.parentIssueNumber - b.input.parentIssueNumber);
     save();
+    let dependencyChunk: { issues: GitHubIssue[]; nextPage?: number } | undefined;
+    const scanDependencies = async () => {
+      if (!dependencyChunk) {
+        dependencyChunk = await github.scanIssues(scope, progress.dependencyNextPage ?? 1, fence);
+        fence();
+        progress.dependencyNextPage = dependencyChunk.nextPage;
+        const numbers = new Map(dependencyChunk.issues.map(({ id, number }) => [id, number]));
+        // Staggered retry deadlines must not make a candidate miss every useful page.
+        // Retain matching numbers even for candidates that will be evaluated later.
+        for (const candidate of progress.pending) {
+          for (const reference of candidate.dependencyIssues ?? []) {
+            const number = numbers.get(reference.id);
+            if (number !== undefined) reference.number = number;
+          }
+        }
+      }
+      return dependencyChunk;
+    };
     let attempted = 0;
     for (const candidate of [...progress.pending]) {
       if (attempted >= budget) break;
@@ -609,7 +814,13 @@ export class SharedReconciler {
       }
       try {
         // An unavailable listed parent is scoped separately from global App/auth failures.
-        await github.getIssue(scope, candidate.input.parentIssueNumber);
+        const parent = await github.getIssue(scope, candidate.input.parentIssueNumber);
+        fence();
+        if (!(await this.blockersSatisfied(scope, parent, candidate, scanDependencies, fence))) {
+          candidate.retryAt = new Date(this.clock.now().getTime() + scanIntervalMs).toISOString();
+          save();
+          continue;
+        }
         fence();
         attempted++;
         candidate.admissionStarted = true;
@@ -804,6 +1015,19 @@ export class SharedReconciler {
           : {}),
         ...(correlationId ? { correlationId } : {}),
       });
+      if ((event === 'issues' && body.action === 'closed') || event === 'issue_dependencies') {
+        const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId);
+        if (lease) {
+          for (const progress of Object.values(lease.watch ?? {})) {
+            if (
+              progress.installationId === installationId &&
+              progress.repositoryId === repositoryId
+            )
+              for (const candidate of progress.pending) delete candidate.retryAt;
+          }
+          this.store.putSharedReconcileLease(lease);
+        }
+      }
       return { deliveryId: deliveryId as string, state: 'queued' };
     });
     if (result.state === 'conflict') throw new PostboxError('CONFLICT', 'webhook delivery changed');
