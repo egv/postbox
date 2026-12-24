@@ -8893,22 +8893,26 @@ describe.each(['memory', 'sqlite'] as const)('%s C2a review-1 regression control
       expect(st.status).toBe(200);
       const coord = (st.body.suspectVerificationJobs as Array<Record<string, unknown>>)[0]!;
 
-      // Inject an unrelated RunGitState.integrationSha advance right after the first snapshot
-      // resolution returns, before recoverAsync enters the committing transaction.
-      const sharedInternal = ctx.shared as unknown as {
-        resolveAuthoritativeStageSnapshot: (...args: unknown[]) => Promise<unknown>;
-      };
-      const origResolve = sharedInternal.resolveAuthoritativeStageSnapshot.bind(ctx.shared);
+      // Advance the persisted integration pin after the snapshot captures its original value,
+      // while Git resolution is awaiting I/O and before the committing transaction.
+      const readRunGitState = ctx.store.getRunGitState.bind(ctx.store);
+      let runGitReads = 0;
       let injected = false;
-      sharedInternal.resolveAuthoritativeStageSnapshot = async (...args: unknown[]) => {
-        const res = await origResolve(...args);
-        if (!injected) {
-          injected = true;
-          const runGit = ctx.store.getRunGitState(ctx.tenantId, 'run-c1b')!;
-          ctx.store.upsertRunGitState({ ...runGit, integrationSha: ctx.fx.qaShaB });
-        }
-        return res;
-      };
+      const runGitSpy = vi
+        .spyOn(ctx.store, 'getRunGitState')
+        .mockImplementation((tenantId, runId) => {
+          const runGit = readRunGitState(tenantId, runId);
+          if (tenantId === ctx.tenantId && runId === 'run-c1b' && runGit) {
+            runGitReads += 1;
+            if (runGitReads === 1) {
+              queueMicrotask(() => {
+                ctx.store.upsertRunGitState({ ...runGit, integrationSha: ctx.fx.qaShaB });
+                injected = true;
+              });
+            }
+          }
+          return runGit;
+        });
       try {
         const rec = await ctx.callHttp('/v1/shared/recoveries', ctx.operatorToken, {
           contractVersion: '1.0',
@@ -8924,9 +8928,11 @@ describe.each(['memory', 'sqlite'] as const)('%s C2a review-1 regression control
         });
         expect(rec.status, JSON.stringify(rec.body)).toBe(200);
       } finally {
-        sharedInternal.resolveAuthoritativeStageSnapshot = origResolve;
+        runGitSpy.mockRestore();
       }
       expect(injected).toBe(true);
+      // Both the stale snapshot and the retry must read and validate the run Git pins.
+      expect(runGitReads).toBeGreaterThanOrEqual(4);
 
       const afterRun = ctx.store.getSharedRun(ctx.tenantId, 'run-c1b')!;
       const afterJob = afterRun.coordination!.verificationJobs!.find(
