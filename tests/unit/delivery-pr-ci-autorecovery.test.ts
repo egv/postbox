@@ -161,6 +161,77 @@ function setup(optionalPermissions: Record<string, string> = { checks: 'read', a
 }
 
 describe('delivery PR CI check ordering', () => {
+  it.each([
+    ['failure', 'queued'],
+    ['failure', 'in_progress'],
+    ['failure', 'waiting'],
+    ['error', 'queued'],
+    ['error', 'in_progress'],
+    ['error', 'waiting'],
+  ])('defers a %s commit status while a check-run is %s', async (combinedState, checkStatus) => {
+    const { client, state, calls } = setup();
+    state.statuses.payload = {
+      state: combinedState,
+      total_count: 1,
+      statuses: [{ context: 'external build', state: combinedState }],
+    };
+    state.checks.payload.check_runs = [
+      failedCheck('fast failure'),
+      { name: 'slow sibling', status: checkStatus, conclusion: null },
+    ];
+    const authorize = vi.fn();
+
+    await expect(
+      client.mergePullRequestIfReady(scope, { prNumber: 42, expectedHeadSha: headSha }, authorize),
+    ).resolves.toEqual({ merged: false, reason: 'checks_pending' });
+
+    expect(calls.some((call) => call.path === `${repoPath}/commits/${headSha}/check-runs`)).toBe(
+      true,
+    );
+    expect(authorize).not.toHaveBeenCalled();
+    expect(calls.some((call) => call.path.endsWith('/merge'))).toBe(false);
+  });
+
+  it.each([
+    ['failure', true],
+    ['failure', false],
+    ['error', true],
+    ['error', false],
+  ] as const)(
+    'retains a %s commit-status failure when no check-run is pending (completed checks=%s)',
+    async (combinedState, hasChecks) => {
+      const { client, state, calls } = setup();
+      state.statuses.payload = { state: combinedState, total_count: 1 };
+      state.checks.payload.check_runs = hasChecks
+        ? [{ name: 'passed', status: 'completed', conclusion: 'success' }]
+        : [];
+
+      await expect(
+        client.mergePullRequestIfReady(scope, { prNumber: 42, expectedHeadSha: headSha }),
+      ).resolves.toEqual({ merged: false, reason: 'checks_failed' });
+
+      expect(calls.some((call) => call.path === `${repoPath}/commits/${headSha}/check-runs`)).toBe(
+        true,
+      );
+      expect(calls.some((call) => call.path.endsWith('/merge'))).toBe(false);
+    },
+  );
+
+  it.each([403, 404])(
+    'retains a failed commit status when check-run reads are unavailable with HTTP %i',
+    async (status) => {
+      const { client, state, calls } = setup();
+      state.statuses.payload = { state: 'failure', total_count: 1 };
+      state.checks = { status, payload: {} };
+
+      await expect(
+        client.mergePullRequestIfReady(scope, { prNumber: 42, expectedHeadSha: headSha }),
+      ).resolves.toEqual({ merged: false, reason: 'checks_failed' });
+
+      expect(calls.some((call) => call.path.endsWith('/merge'))).toBe(false);
+    },
+  );
+
   it.each(['queued', 'in_progress', 'waiting'])(
     'reports checks_pending when a failed check precedes a %s sibling',
     async (status) => {
@@ -805,6 +876,61 @@ describe('SharedDelivery CI autorecovery', () => {
     expect(f.refreshReady).not.toHaveBeenCalled();
     expect(f.store.getCrewRun(f.tenantId, f.runId)!.state).toBe('done');
   });
+
+  it.each([false, true])(
+    'waits for pending check-runs despite failed commit statuses (rerun already tracked=%s)',
+    async (tracked) => {
+      const { client, state, rerunCalls } = setup();
+      const f = deliveryFixture();
+      f.github.mergePullRequestIfReady = client.mergePullRequestIfReady.bind(client);
+      const rerun = vi.fn(client.rerunFailedCheckRuns.bind(client));
+      f.github.rerunFailedCheckRuns = rerun;
+      state.statuses.payload = {
+        state: 'failure',
+        total_count: 1,
+        statuses: [{ context: 'external build', state: 'failure' }],
+      };
+      state.checks.payload.check_runs = [
+        failedCheck('fast failure', '701'),
+        { name: 'slow sibling', status: 'in_progress', conclusion: null },
+      ];
+      if (tracked)
+        f.change((current) => {
+          current.deliveryPr!.ciRerunHeadSha = headSha;
+          current.deliveryPr!.ciRerunCount = 1;
+        });
+      const before = f.read();
+      const runBefore = f.store.getCrewRun(f.tenantId, f.runId);
+      f.clock.advanceMs(1000);
+
+      await f.reconcile();
+
+      expect(f.read()).toEqual(before);
+      expect(f.store.getCrewRun(f.tenantId, f.runId)).toEqual(runBefore);
+      expect(f.store.getTask(f.tenantId, f.task.id)).toEqual(f.task);
+      expect(rerun).not.toHaveBeenCalled();
+      expect(rerunCalls()).toHaveLength(0);
+      expect(f.refreshReady).not.toHaveBeenCalled();
+
+      state.checks.payload.check_runs = [
+        failedCheck('fast failure', '701'),
+        { name: 'slow sibling', status: 'completed', conclusion: 'success' },
+      ];
+      await f.reconcile();
+
+      expect(rerun.mock.calls.map((call) => call[1])).toEqual([{ headSha, rerun: !tracked }]);
+      expect(rerunCalls()).toHaveLength(tracked ? 0 : 1);
+      if (tracked) {
+        expect(f.read().deliveryPr).toBeUndefined();
+        expect(f.read().deliveryCiReworkCount).toBe(1);
+        expect(f.refreshReady).toHaveBeenCalledOnce();
+      } else {
+        expect(f.read().deliveryPr).toMatchObject({ ciRerunHeadSha: headSha, ciRerunCount: 1 });
+        expect(f.read().deliveryCiReworkCount).toBeUndefined();
+        expect(f.refreshReady).not.toHaveBeenCalled();
+      }
+    },
+  );
 
   it.each([500, 403])(
     'tracks a successful rerun when a later workflow returns HTTP %i',

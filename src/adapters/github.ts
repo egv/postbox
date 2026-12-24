@@ -1411,6 +1411,7 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
       const repoPath = this.repo(scope);
       let totalCount: number | undefined;
       let checkRuns: unknown[] = [];
+      let statusFailed = false;
       let statusReadBypassed = false;
       let checksReadBypassed = false;
       try {
@@ -1426,9 +1427,7 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
             : Array.isArray(statusObj.statuses)
               ? statusObj.statuses.length
               : undefined;
-        if (combinedState === 'failure' || combinedState === 'error') {
-          return { merged: false, reason: 'checks_failed' };
-        }
+        statusFailed = combinedState === 'failure' || combinedState === 'error';
         if (combinedState === 'pending' && (totalCount === undefined || totalCount > 0)) {
           return { merged: false, reason: 'checks_pending' };
         }
@@ -1472,6 +1471,9 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
           throw error;
         }
         checksReadBypassed = true;
+      }
+      if (statusFailed) {
+        return { merged: false, reason: 'checks_failed' };
       }
       if (
         !statusReadBypassed &&
