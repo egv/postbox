@@ -561,6 +561,7 @@ process.stdin.on("end", () => {
         await ordinary.verify(slot, slot.baseSha, longTest, new AbortController().signal);
         const ordinaryArgv = JSON.parse(await readFile(argvFile, 'utf8')) as string[];
         expect(ordinaryArgv).toContain('--timeout=420');
+        expect(ordinaryArgv).toContain('--pids-limit=512');
         expect(ordinaryArgv).not.toContain('--entrypoint=/bin/sh');
         expect(ordinaryArgv).toContain(longTest);
 
@@ -589,7 +590,7 @@ process.stdin.on("end", () => {
           '--network=none',
           '--cap-drop=ALL',
           '--security-opt=no-new-privileges',
-          '--pids-limit=512',
+          '--pids-limit=2048',
           '--memory=5g',
           '--cpus=3',
           '--timeout=2700',
