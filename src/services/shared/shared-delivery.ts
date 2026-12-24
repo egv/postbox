@@ -26,6 +26,22 @@ import {
 } from './shared-verification-authority';
 import { gitSha, validateQaStageAcceptedProofs } from './shared-verification-proofs';
 
+function projectedChildIssueNumbers(projection?: Coordination.SharedGitHubProjection): number[] {
+  if (!projection) return [];
+  const numbers = new Set<number>();
+  for (const task of Object.values(projection.tasks)) {
+    if (
+      typeof task.issueNumber === 'number' &&
+      Number.isSafeInteger(task.issueNumber) &&
+      task.issueNumber > 0 &&
+      task.issueNumber !== projection.parentIssueNumber
+    ) {
+      numbers.add(task.issueNumber);
+    }
+  }
+  return [...numbers].sort((a, b) => a - b);
+}
+
 /** Facade-owned callbacks connect delivery to QA, readiness and cross-crew coordination. */
 export interface SharedDeliveryCollaborators {
   github(): NonNullable<SharedConfiguration['github']>;
@@ -373,6 +389,7 @@ export class SharedDelivery {
     const checks = tasks.flatMap(
       (task) => this.collaborators.outcomeFor(metadata, task)?.checks ?? [],
     );
+    const childIssueNumbers = projectedChildIssueNumbers(metadata.projection);
     const result = await deliverVerifiedPullRequest(github, {
       tenantId: this.tenantId,
       store: this.store,
@@ -383,6 +400,7 @@ export class SharedDelivery {
       baseBranch,
       headSha: pin.integrationSha,
       parentIssueNumber: parent.number,
+      ...(childIssueNumbers.length > 0 ? { childIssueNumbers } : {}),
       findings: [
         ...reviews.flatMap((review) => review.findings ?? []),
         ...(metadata.qaReports ?? []).flatMap((report) => report.findings),
@@ -467,6 +485,8 @@ export class SharedDelivery {
       return;
     }
     if (!merged) return;
+    let recordedMerge = false;
+    let childIssuesToClose: number[] = [];
     this.store.transaction(() => {
       const current = authorize();
       const currentPr = current.metadata.deliveryPr;
@@ -486,6 +506,8 @@ export class SharedDelivery {
           updatedAt: now,
         };
         this.store.putSharedRun(current.metadata);
+        recordedMerge = true;
+        childIssuesToClose = projectedChildIssueNumbers(current.metadata.projection);
       }
       this.collaborators.satisfyDownstreamCrossCrewDependenciesInTx(
         current.scope.scopeId,
@@ -501,5 +523,32 @@ export class SharedDelivery {
       );
       this.collaborators.notify(current.scope.scopeId);
     });
+    if (
+      recordedMerge &&
+      childIssuesToClose.length > 0 &&
+      typeof github.updateIssue === 'function'
+    ) {
+      for (const childIssueNumber of childIssuesToClose) {
+        try {
+          await github.updateIssue(scope, childIssueNumber, { state: 'closed' }, () => {
+            authorize();
+          });
+        } catch (error) {
+          if (!(error instanceof PostboxError)) {
+            throw error;
+          }
+          logger.warn(
+            {
+              correlationId,
+              runId: context.run.id,
+              prNumber: pr.prNumber,
+              childIssueNumber,
+              code: error.code,
+            },
+            'Projected child issue closure deferred after delivery PR merge',
+          );
+        }
+      }
+    }
   }
 }

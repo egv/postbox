@@ -191,6 +191,7 @@ export function sanitizeSubtaskClosureKeywords(
 interface DeliveryBodyInput {
   summary: string;
   parentIssueNumber: number;
+  childIssueNumbers?: readonly number[];
   qaReport?: QaVerificationReport;
   checks?: readonly SharedCheck[];
   decisions: readonly TaskDecisionRecord[];
@@ -199,6 +200,15 @@ interface DeliveryBodyInput {
 
 export function renderDeliveryPrBody(input: DeliveryBodyInput): string {
   const { qaReport, decisions, followUpIssues } = input;
+  const childClosureLines = [
+    ...new Set(
+      (input.childIssueNumbers ?? []).filter(
+        (value) => Number.isSafeInteger(value) && value > 0 && value !== input.parentIssueNumber,
+      ),
+    ),
+  ]
+    .sort((a, b) => a - b)
+    .map((childIssueNumber) => `Closes #${childIssueNumber}`);
   const recordedEvidence = (evidence: string | undefined) =>
     evidence ? ` — ${markdown(evidence)}` : '';
   const verification = (input.checks ?? []).map(
@@ -238,6 +248,7 @@ export function renderDeliveryPrBody(input: DeliveryBodyInput): string {
       : ['None.']),
     '',
     `Closes #${input.parentIssueNumber}`,
+    ...childClosureLines,
   ].join('\n');
 }
 
