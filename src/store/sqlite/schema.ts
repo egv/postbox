@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS generated_storage_registry (
 
 CREATE TABLE IF NOT EXISTS shared_webhook (
   tenant_id TEXT NOT NULL, integration_id TEXT NOT NULL, delivery_id TEXT NOT NULL, payload TEXT NOT NULL,
+  state TEXT, received_at TEXT,
   PRIMARY KEY (tenant_id, integration_id, delivery_id)
 );
 CREATE TABLE IF NOT EXISTS shared_reconcile_lease (
@@ -44,6 +45,7 @@ CREATE TABLE IF NOT EXISTS shared_grant (
 );
 CREATE TABLE IF NOT EXISTS shared_session (
   tenant_id TEXT NOT NULL, session_id TEXT NOT NULL, payload TEXT NOT NULL,
+  scope_id TEXT, expires_at TEXT,
   PRIMARY KEY (tenant_id, session_id)
 );
 CREATE TABLE IF NOT EXISTS shared_request (
@@ -52,6 +54,7 @@ CREATE TABLE IF NOT EXISTS shared_request (
 );
 CREATE TABLE IF NOT EXISTS shared_run (
   tenant_id TEXT NOT NULL, run_id TEXT NOT NULL, payload TEXT NOT NULL,
+  scope_id TEXT, parent_issue_id TEXT, updated_at TEXT,
   PRIMARY KEY (tenant_id, run_id)
 );
 CREATE TABLE IF NOT EXISTS shared_cross_crew_pact (
