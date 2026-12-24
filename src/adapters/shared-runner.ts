@@ -108,9 +108,12 @@ import {
 } from '../domain/c3-headers';
 import { CHILD_RESULTS_PROTOCOL_V1 } from '../domain/shared';
 import { allowedFailureCause, workerFailure } from '../domain/worker-failure';
+import { computeCommittedSourceDigest } from './candidate-preservation';
 
 const PRESERVED_PROVIDER_CHECKS_DIR = 'verification-check-evidence';
 const MAX_PRESERVED_PROVIDER_CHECKS_BYTES = 64 * 1024;
+const MAX_WORKER_CHECK_REPAIRS = 2;
+const MAX_WORKER_CHECK_FEEDBACK_LENGTH = 512;
 
 interface PreservedProviderCheckEvidence {
   scopeId: string;
@@ -756,7 +759,7 @@ interface Assignment {
   designAuthorization?: SharedDesignAuthorization;
   projectBlackboard?: ProjectBlackboardSnapshot;
 }
-type CorrectionCode = GitGuardError['code'] | 'INVALID_INITIAL_PLAN';
+type CorrectionCode = GitGuardError['code'] | 'INVALID_INITIAL_PLAN' | 'WORKER_CHECK_FAILED';
 const CHILD_OBSERVATION_SETTLE_TIMEOUT_MS = 5_000;
 const CHILD_OBSERVATION_SETTLE_POLL_MS = 50;
 type ChildObservationReleaseCode =
@@ -825,7 +828,8 @@ interface Job {
   stopped?: () => void;
   outputDigest?: string;
   pulse?: SlotProgressPulse;
-  guardRetry?: { code: CorrectionCode; slot?: WorktreeSlot };
+  guardRetry?: { code: CorrectionCode; slot?: WorktreeSlot; feedback?: string };
+  workerCheckRepairs?: number;
   planCorrectionUsed?: boolean;
   emptyDeliveryCorrectionUsed?: boolean;
   restored?: boolean;
@@ -3417,7 +3421,8 @@ export class SharedRunner {
         await options.workerChecks.prepare(slot);
         if (!(await this.canStart(job))) return;
         if (assignment.kind === 'qa' && options.workerChecks.verifyQaFullSuite) {
-          const result = await options.workerChecks.verifyQaFullSuite(
+          const verify = options.workerChecks.verifyQaFullSuite.bind(
+            options.workerChecks,
             slot,
             sha,
             job.controller.signal,
@@ -3427,6 +3432,19 @@ export class SharedRunner {
               },
             },
           );
+          let result: QaFullSuiteResult;
+          try {
+            result = await verify();
+          } catch (error) {
+            if (!(error instanceof WorkerCheckError) || !this.executionOpen(job)) throw error;
+            await verifyReviewerTree(slot.path, sha);
+            if (!(await this.canStart(job)) || !this.executionOpen(job)) return;
+            this.event('qa_precheck_retried', {
+              assignmentId: assignment.assignmentId,
+              retry: 1,
+            });
+            result = await verify();
+          }
           ensure(
             result.reviewedIntegrationSha === sha &&
               ((result.status === 'pass' &&
@@ -3484,6 +3502,7 @@ export class SharedRunner {
           pinned,
           correction?.code === 'NO_FREE_WORKTREE_SLOT' ? undefined : correction?.code,
           qaFullSuiteEvidence,
+          correction?.feedback,
         ),
         resumeSessionId: resume,
         signal: job.controller.signal,
@@ -3555,6 +3574,7 @@ export class SharedRunner {
             previousReviewedSha,
           );
           slot = undefined;
+          if (!completed) return;
           outcome = completed;
           if (completed.outcome === 'completed' && result.sessionId)
             sessions.rememberWorkerSession(target, runnerId, driver.id, result.sessionId);
@@ -3872,6 +3892,7 @@ export class SharedRunner {
     charter?: string,
     correction?: CorrectionCode,
     qaFullSuiteEvidence?: QaFullSuiteResult,
+    correctionFeedback?: string,
   ) {
     const assignment = job.assignment;
     const blackboard = assignment.kind === 'planning' ? assignment.projectBlackboard : undefined;
@@ -3929,6 +3950,12 @@ export class SharedRunner {
       ...(correction
         ? [
             `The previous turn was rejected with ${correction}. Correct the issue and submit a fresh result for this attempt.`,
+            ...(correction === 'WORKER_CHECK_FAILED'
+              ? [
+                  `Runner verification feedback: ${workerFailure(correctionFeedback).slice(0, MAX_WORKER_CHECK_FEEDBACK_LENGTH)}.`,
+                  'Inspect and repair the preserved uncommitted edits. Do not stage, commit, or push. On implementation success return ONLY {"outcome":"completed","delivery":"runner"}.',
+                ]
+              : []),
             ...(correction === 'NO_COMMITS_PRODUCED' && this.options.turnkey?.workerChecks
               ? [
                   'No edits were found. Address any outstanding review findings with real changes or report failure. Do not create a commit yourself.',
@@ -4030,6 +4057,7 @@ export class SharedRunner {
       return { name, status: 'pass' as const };
     });
     let verifiedSha: string | undefined;
+    let preCheckSourceDigest: string | undefined;
     let preservedReceipt: VerificationCandidateReceipt | undefined;
     const isRunnerDelivery = Boolean(managed || result.delivery === 'runner');
     if (isRunnerDelivery || (optedInVerificationJobs && c3WorkChecks !== null)) {
@@ -4105,31 +4133,45 @@ export class SharedRunner {
             slot.baseSha,
             committedPaths,
           );
-          const preCheckSourceDigest = digest(canonicalCrewPayload(committedManifest));
+          preCheckSourceDigest = digest(canonicalCrewPayload(committedManifest));
           const originalProducerUserId = this.session?.userId;
           ensure(originalProducerUserId, 'session user identity required to preserve candidate');
           try {
-            const receipt = await this.pool!.preserveCandidate(slot, {
-              expectedCommitSha: verifiedSha,
-              repositoryId: workspace.repositoryId,
-              originalProducerMemberId: assignment.memberId,
-              originalProducerUserId,
-              sourceDigest: preCheckSourceDigest,
-              preservedAt: new Date(this.now()).toISOString(),
-            });
-            preservedReceipt = receipt;
-            this.event('candidate_preserved', {
-              assignmentId: assignment.assignmentId,
-              runId: receipt.candidate.runId,
-              taskId: receipt.candidate.taskId,
-              attempt: receipt.candidate.workAttempt,
-              commitSha: receipt.candidate.commitSha,
-              treeSha: receipt.candidate.treeSha,
-              sourceDigest: receipt.candidate.sourceDigest,
-              ref: receipt.ref,
-              durability: receipt.durability,
-              receiptDigest: receipt.receiptDigest,
-            });
+            if ((job.workerCheckRepairs ?? 0) > 0 && effectivePolicyWorkChecks.length === 0) {
+              // The first candidate receipt is immutable for this coordinator attempt.
+              // Keep it for recovery while validating the repaired snapshot independently.
+              ensure(
+                (await computeCommittedSourceDigest(
+                  slot.repositoryPath,
+                  workspace.repositoryId,
+                  slot.baseSha,
+                  verifiedSha,
+                )) === preCheckSourceDigest,
+                'repaired candidate source digest mismatch',
+              );
+            } else {
+              const receipt = await this.pool!.preserveCandidate(slot, {
+                expectedCommitSha: verifiedSha,
+                repositoryId: workspace.repositoryId,
+                originalProducerMemberId: assignment.memberId,
+                originalProducerUserId,
+                sourceDigest: preCheckSourceDigest,
+                preservedAt: new Date(this.now()).toISOString(),
+              });
+              preservedReceipt = receipt;
+              this.event('candidate_preserved', {
+                assignmentId: assignment.assignmentId,
+                runId: receipt.candidate.runId,
+                taskId: receipt.candidate.taskId,
+                attempt: receipt.candidate.workAttempt,
+                commitSha: receipt.candidate.commitSha,
+                treeSha: receipt.candidate.treeSha,
+                sourceDigest: receipt.candidate.sourceDigest,
+                ref: receipt.ref,
+                durability: receipt.durability,
+                receiptDigest: receipt.receiptDigest,
+              });
+            }
           } catch {
             throw new WorkerCheckError('candidate preservation failed');
           }
@@ -4220,6 +4262,26 @@ export class SharedRunner {
               error.unavailableCheckIds,
             );
           }
+          if (
+            assignment.kind === 'work' &&
+            error instanceof WorkerCheckError &&
+            !(error instanceof WorkerCheckUnavailableError) &&
+            this.executionOpen(job) &&
+            (job.workerCheckRepairs ?? 0) < MAX_WORKER_CHECK_REPAIRS
+          ) {
+            const repairAttempt = (job.workerCheckRepairs ?? 0) + 1;
+            job.workerCheckRepairs = repairAttempt;
+            const reason = workerFailure(error.message).slice(0, MAX_WORKER_CHECK_FEEDBACK_LENGTH);
+            await git(slot.path, ['reset', '--mixed', slot.baseSha]);
+            if (!this.executionOpen(job)) throw error;
+            job.guardRetry = { code: 'WORKER_CHECK_FAILED', slot, feedback: reason };
+            this.event('worker_check_repair_scheduled', {
+              assignmentId: assignment.assignmentId,
+              repairAttempt,
+              reason,
+            });
+            return;
+          }
           throw error instanceof WorkerCheckError
             ? error
             : new WorkerCheckError('verification failed');
@@ -4240,6 +4302,8 @@ export class SharedRunner {
       );
       const source = canonicalCrewPayload(manifest);
       const sourceDigest = digest(source);
+      if (preCheckSourceDigest && sourceDigest !== preCheckSourceDigest)
+        throw new WorkerCheckError('verification source digest changed');
       if (preservedReceipt) {
         if (baseSha !== preservedReceipt.candidate.baseSha)
           throw new WorkerCheckError('preserved candidate base mismatch');
