@@ -1924,9 +1924,14 @@ function createPr14File(path: string, seed?: (db: Database.Database) => void) {
   // 030 appends these declarations to the PR14 DDL. Open that inherited schema
   // before the 030 store has a chance to mark the file as pristine.
   const legacy = SCHEMA_SQL.replace(
-    /CREATE INDEX IF NOT EXISTS ix_crew_input_run_page[\s\S]*?(?=CREATE TABLE IF NOT EXISTS crew_supervision_record)/,
+    /CREATE TABLE IF NOT EXISTS crew_input_lineage[\s\S]*?(?=CREATE TABLE IF NOT EXISTS crew_supervision_record)/,
     '',
-  ).replace(/CREATE INDEX IF NOT EXISTS ix_input_legacy_origin_thread\n[^;]+;\n/, '');
+  )
+    .replace(
+      /CREATE INDEX IF NOT EXISTS ix_crew_input_run_page[\s\S]*?(?=CREATE UNIQUE INDEX IF NOT EXISTS ux_supervision_run_record)/,
+      '',
+    )
+    .replace(/CREATE INDEX IF NOT EXISTS ix_input_legacy_origin_thread\n[^;]+;\n/, '');
   const raw = new Database(path);
   try {
     raw.exec(legacy);
