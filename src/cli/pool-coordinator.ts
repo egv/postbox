@@ -169,45 +169,38 @@ function resolveVaultKeyPath(
 }
 
 /**
- * Merge a reloaded registry section into the live array IN PLACE: the shared services read
- * `shared.credentials` / `acceptedDesigns` by reference on every authenticate/authorize pass, so
- * identity must be preserved. Same-key entries are updated on their existing object (deleting
- * omitted optional properties so stale grants can never persist), new ones are appended, and
- * entries that left the file are dropped — while runtime entries that never came from the file
- * (pool-invite credentials) are kept untouched.
+ * Prepare a replacement registry without mutating the live array or its entries. Same-key
+ * entries are replaced at their existing positions (so omitted optional properties cannot
+ * preserve stale grants), new ones are appended, and entries that left the file are dropped.
+ * Runtime entries that never came from the file are kept untouched. Services read the current
+ * `shared.credentials` / `acceptedDesigns` on each pass; earlier snapshots remain unchanged.
  */
 function mergeRegistry<T extends object>(
-  live: T[],
-  next: T[],
-  configBacked: Set<string>,
+  live: readonly T[],
+  next: readonly T[],
+  configBacked: ReadonlySet<string>,
   keyOf: (entry: T) => string,
-): void {
-  const incoming = new Map(next.map((entry) => [keyOf(entry), entry]));
-  for (let index = live.length - 1; index >= 0; index--) {
-    const key = keyOf(live[index]!);
-    if (configBacked.has(key) && !incoming.has(key)) live.splice(index, 1);
-  }
+): T[] {
+  const incoming = new Set(next.map(keyOf));
+  const merged = live.filter((entry) => {
+    const key = keyOf(entry);
+    return !configBacked.has(key) || incoming.has(key);
+  });
   for (const entry of next) {
-    const current = live.find((candidate) => keyOf(candidate) === keyOf(entry));
-    if (current) {
-      for (const key of Object.keys(current)) {
-        if (!Object.prototype.hasOwnProperty.call(entry, key)) {
-          delete (current as Record<string, unknown>)[key];
-        }
-      }
-      Object.assign(current, entry);
-    } else live.push(entry);
+    const index = merged.findIndex((candidate) => keyOf(candidate) === keyOf(entry));
+    if (index === -1) merged.push(entry);
+    else merged[index] = entry;
   }
-  configBacked.clear();
-  for (const entry of next) configBacked.add(keyOf(entry));
+  return merged;
 }
 
 /**
  * Live hot-sync of `SHARED_CONFIG_FILE`: when the file changes (for example `postbox coordinator
  * repo add` adding a scope to the automation and operator credentials), the reloaded registry is
- * merged in place so the running coordinator starts polling the new repository without a restart
- * and existing scopes keep working. A file that fails strict validation is never applied; the
- * current registry stays and a warning is logged (paths and counts only, never contents).
+ * prepared as replacement arrays and published together so the running coordinator starts polling
+ * the new repository without a restart and existing scopes keep working. A file that fails strict
+ * validation is never applied; the current registry stays and a warning is logged (paths and
+ * counts only, never contents).
  * Changes to `approvedProfileManifests` or `verifierKeys` require a clean restart so trust is
  * never partially mixed at runtime.
  * Returns the stop function; the timer is unref'd so it never keeps the process alive.
@@ -226,7 +219,6 @@ export function watchSharedConfiguration(
   const bootApprovedProfileManifests = canonicalCrewPayload(shared.approvedProfileManifests);
   const bootVerifierKeys = canonicalCrewPayload(shared.verifierKeys);
   let stamp = configStamp(path);
-  let warned = stamp;
   const sync = () => {
     const next = configStamp(path);
     if (next === undefined || next === stamp) return;
@@ -234,26 +226,20 @@ export function watchSharedConfiguration(
     try {
       reloaded = loadSharedFile(path);
     } catch {
-      if (warned !== next) {
-        warned = next;
-        logger.warn(
-          { path },
-          'shared configuration changed but failed validation; keeping the current registry',
-        );
-      }
+      logger.warn(
+        { path },
+        'shared configuration changed but failed validation; keeping the current registry',
+      );
       return;
     }
     // Constitution II (tenant isolation): a valid file for ANOTHER collaboration must never be
     // merged into this registry. Services keep the original tenant, database and replay key, so
     // such a file is rejected before either array is touched; the last matching registry stays.
     if (reloaded.collaborationId !== shared.collaborationId) {
-      if (warned !== next) {
-        warned = next;
-        logger.warn(
-          { path },
-          'shared configuration belongs to a different collaboration; keeping the current registry',
-        );
-      }
+      logger.warn(
+        { path },
+        'shared configuration belongs to a different collaboration; keeping the current registry',
+      );
       return;
     }
     // Verification trust fields (manifests and public verifier keys) require a restart; reject
@@ -262,27 +248,38 @@ export function watchSharedConfiguration(
       canonicalCrewPayload(reloaded.approvedProfileManifests) !== bootApprovedProfileManifests ||
       canonicalCrewPayload(reloaded.verifierKeys) !== bootVerifierKeys
     ) {
-      if (warned !== next) {
-        warned = next;
-        logger.warn(
-          { path },
-          'shared verification trust configuration changed; restart required; keeping the current registry',
-        );
-      }
+      logger.warn(
+        { path },
+        'shared verification trust configuration changed; restart required; keeping the current registry',
+      );
       return;
     }
+    const credentials = mergeRegistry(
+      shared.credentials,
+      reloaded.credentials,
+      configBacked,
+      (entry) => entry.id,
+    );
+    const acceptedDesigns =
+      reloaded.acceptedDesigns || shared.acceptedDesigns
+        ? mergeRegistry(
+            shared.acceptedDesigns ?? [],
+            reloaded.acceptedDesigns ?? [],
+            designBacked,
+            (entry) => entry.receiptId,
+          )
+        : undefined;
+    const nextBacking = registryBacking(reloaded);
+
+    // Publish only after both registries and their backing keys are ready. Keep these assignments
+    // synchronous and adjacent so no authentication/authorization pass observes a mixed reload.
+    shared.credentials = credentials;
+    shared.acceptedDesigns = acceptedDesigns;
+    configBacked.clear();
+    for (const key of nextBacking.credentials) configBacked.add(key);
+    designBacked.clear();
+    for (const key of nextBacking.designs) designBacked.add(key);
     stamp = next;
-    warned = next;
-    mergeRegistry(shared.credentials, reloaded.credentials, configBacked, (entry) => entry.id);
-    if (reloaded.acceptedDesigns || shared.acceptedDesigns) {
-      shared.acceptedDesigns ??= [];
-      mergeRegistry(
-        shared.acceptedDesigns,
-        reloaded.acceptedDesigns ?? [],
-        designBacked,
-        (entry) => entry.receiptId,
-      );
-    }
     logger.info(
       {
         path,
