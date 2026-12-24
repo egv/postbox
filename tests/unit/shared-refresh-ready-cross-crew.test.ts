@@ -13,8 +13,9 @@ import type {
   SharedPlanInput,
   SharedPlanTask,
   SharedRunRecord,
+  SharedScopeRecord,
 } from '../../src/domain/shared';
-import type { CrewRun } from '../../src/domain/types';
+import type { CrewRun, Task } from '../../src/domain/types';
 import { buildServices } from '../../src/services/container';
 import type { SharedRunContext } from '../../src/services/shared/shared-context';
 import { SharedCrossCrewRuntime } from '../../src/services/shared/shared-cross-crew-runtime';
@@ -24,6 +25,7 @@ import type { Store } from '../../src/store/store';
 
 interface RefreshFacade {
   boundRun(credential: SharedCredential, runId: string): SharedRunContext;
+  prerequisites(metadata: SharedRunRecord, scope: SharedScopeRecord, task: Task): boolean;
   refreshReady(
     credential: SharedCredential,
     context: SharedRunContext,
@@ -328,7 +330,7 @@ async function harness(store: Store) {
       internal.refreshReady(credential, context, 'refresh-regression', 'reconcile');
       store.putSharedRun(context.metadata);
     });
-  return { store, clock, config, service, input, submit, seedRun, refresh };
+  return { store, clock, config, service, internal, input, submit, seedRun, refresh };
 }
 
 type Harness = Awaited<ReturnType<typeof harness>>;
@@ -432,6 +434,45 @@ describe.each(['memory', 'sqlite'] as const)(
       });
       assertReady(h);
       expect(put.mock.invocationCallOrder[0]).toBeLessThan(updateTask.mock.invocationCallOrder[0]!);
+    });
+
+    it('persists the current dependency before prerequisites without refreshing sibling runs', async () => {
+      const h = await setup();
+      setUpstream(h, 'done', { deliveryPr: deliveryPr() });
+      prepareDependent(h);
+      const sibling = h.seedRun('sibling', { taskCount: 1 });
+      store.putSharedRun({ ...sibling, waitReason: 'waiting_on_peer_run' });
+      const siblingDependency = dependency({
+        depId: 'sibling-dependency',
+        dependentRunId: 'sibling',
+      });
+      store.putCrossCrewDependency(siblingDependency);
+      const prerequisites = h.internal.prerequisites.bind(h.internal);
+      const prerequisiteReads = vi
+        .spyOn(h.internal, 'prerequisites')
+        .mockImplementation((metadata, scope, task) => {
+          expect(store.getCrossCrewDependency(tenantId, 'scope', 'dependency')).toEqual({
+            ...dependency(),
+            state: 'satisfied',
+            updatedAt: h.clock.now().toISOString(),
+            satisfiedBranch: 'main',
+            satisfiedSha: 'b'.repeat(40),
+          });
+          expect(store.getCrossCrewDependency(tenantId, 'scope', siblingDependency.depId)).toEqual(
+            siblingDependency,
+          );
+          return prerequisites(metadata, scope, task);
+        });
+
+      h.refresh();
+
+      expect(prerequisiteReads).toHaveBeenCalledOnce();
+      assertReady(h);
+      expect(store.getTask(tenantId, 'sibling:task-0')?.state).toBe('blocked');
+      expect(store.getSharedRun(tenantId, 'sibling')).toMatchObject({
+        waitReason: 'waiting_on_peer_run',
+        coordination: { invitations: [] },
+      });
     });
 
     it('satisfies a completed native upstream even when shared metadata is absent', async () => {
@@ -600,6 +641,70 @@ describe.each(['memory', 'sqlite'] as const)(
         invitations,
       );
       assertReady(h);
+    });
+
+    it('schedules a late task-scoped sequence while another task keeps waiting through repeated facade refreshes', async () => {
+      const h = await setup();
+      setUpstream(h, 'done', { deliveryPr: deliveryPr() });
+      h.seedRun('active-peer', { taskCount: 1 });
+      store.putSharedRun({
+        ...store.getSharedRun(tenantId, 'local')!,
+        waitReason: 'waiting_on_peer_run',
+      });
+      h.input.expectedRevision = store.getCrewRevision(tenantId, 'local');
+      h.input.peerRelations = [
+        { kind: 'sequence', targetRunId: 'peer', taskKeys: ['selected'], gitMode: 'wait_only' },
+        {
+          kind: 'sequence',
+          targetRunId: 'active-peer',
+          taskKeys: ['unrelated'],
+          gitMode: 'wait_only',
+        },
+      ];
+
+      await h.submit();
+
+      const metadata = store.getSharedRun(tenantId, 'local')!;
+      const taskId = (key: string) =>
+        Object.entries(metadata.taskLabels).find(([, label]) => label.key === key)![0];
+      const dependencies = store.listCrossCrewDependencies(tenantId, 'scope', {
+        dependentRunId: 'local',
+      });
+      expect(dependencies).toHaveLength(2);
+      expect(dependencies).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            dependentTaskId: taskId('selected'),
+            upstreamRunId: 'peer',
+            state: 'satisfied',
+            updatedAt: h.clock.now().toISOString(),
+            satisfiedBranch: 'main',
+            satisfiedSha: 'b'.repeat(40),
+          }),
+          expect.objectContaining({
+            dependentTaskId: taskId('unrelated'),
+            upstreamRunId: 'active-peer',
+            state: 'waiting',
+          }),
+        ]),
+      );
+      assertReady(h, 'local', taskId('selected'));
+      expect(store.getTask(tenantId, taskId('unrelated'))?.state).toBe('blocked');
+      expect(store.getTask(tenantId, taskId('integration'))?.state).toBe('blocked');
+
+      h.clock.advanceMs(1000);
+      h.refresh('local');
+      h.refresh('local');
+
+      expect(
+        store.listCrossCrewDependencies(tenantId, 'scope', { dependentRunId: 'local' }),
+      ).toEqual(dependencies);
+      expect(store.getSharedRun(tenantId, 'local')!.coordination!.invitations).toEqual(
+        metadata.coordination!.invitations,
+      );
+      assertReady(h, 'local', taskId('selected'));
+      expect(store.getTask(tenantId, taskId('unrelated'))?.state).toBe('blocked');
+      expect(store.getTask(tenantId, taskId('integration'))?.state).toBe('blocked');
     });
 
     it.each([
