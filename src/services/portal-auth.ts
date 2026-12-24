@@ -7,6 +7,7 @@ import {
   timingSafeEqual,
 } from 'node:crypto';
 import type Database from 'better-sqlite3';
+import { initializePortalAuthSchema } from '../store/sqlite/schema';
 import { remoteId } from '../adapters/github';
 import { getSharedPortalConfig, type SharedPortalConfiguration } from '../config/shared-file';
 import { systemClock, type Clock } from '../domain/clock';
@@ -402,42 +403,7 @@ function memoryPortalStorage(tenantId: string): PortalStorage {
 function sqlitePortalStorage(database: Database.Database, tenantId: string): PortalStorage {
   // Every row is bound to the shared tenant (composite keys) and every statement below scopes
   // by `tenant_id`, so portal records of one collaboration can never surface in another.
-  database.exec(`CREATE TABLE IF NOT EXISTS portal_session (
-    tenant_id TEXT NOT NULL,
-    session_id TEXT NOT NULL,
-    github_user_id TEXT NOT NULL,
-    github_login TEXT NOT NULL,
-    role TEXT NOT NULL CHECK (role IN ('operator', 'contributor')),
-    scopes TEXT NOT NULL,
-    token_ciphertext TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL,
-    verified_at TEXT NOT NULL,
-    revoked_at TEXT,
-    PRIMARY KEY (tenant_id, session_id)
-  );
-  CREATE INDEX IF NOT EXISTS ix_portal_session_expiry ON portal_session (tenant_id, expires_at);
-  CREATE TABLE IF NOT EXISTS portal_oauth_state (
-    tenant_id TEXT NOT NULL,
-    state_id TEXT NOT NULL,
-    state_hash TEXT NOT NULL,
-    nonce_hash TEXT NOT NULL,
-    verifier_ciphertext TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL,
-    consumed_at TEXT,
-    PRIMARY KEY (tenant_id, state_id)
-  );
-  CREATE TABLE IF NOT EXISTS portal_device_flow (
-    tenant_id TEXT NOT NULL,
-    handle_hash TEXT NOT NULL,
-    device_code_ciphertext TEXT NOT NULL,
-    interval INTEGER NOT NULL,
-    created_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL,
-    consumed_at TEXT,
-    PRIMARY KEY (tenant_id, handle_hash)
-  );`);
+  initializePortalAuthSchema(database);
   type SessionRow = Omit<StoredSession, 'scopes'> & { scopes: string };
   const sessionColumns = `session_id AS sessionId, github_user_id AS githubUserId,
     github_login AS githubLogin, role, scopes, token_ciphertext AS tokenCiphertext,

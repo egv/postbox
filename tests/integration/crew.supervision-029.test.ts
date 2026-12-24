@@ -87,7 +87,7 @@ describe.each(['memory', 'sqlite'] as const)('029 %s', (backend) => {
     await h.crew.stopReviewRecoveryLoop();
     for (const client of clients) await client.close();
     await h.app.close();
-    if (h.store instanceof SqliteStore) h.store.close();
+    h.store.close();
     rmSync(folder, { recursive: true, force: true });
   });
 
@@ -737,7 +737,7 @@ describe.each(['memory', 'sqlite'] as const)('029 %s', (backend) => {
     before.crew.supervision.stopMaintenance();
     await before.crew.stopReviewRecoveryLoop();
     await before.app.close();
-    if (before.store instanceof SqliteStore) before.store.close();
+    if (backend === 'sqlite') before.store.close();
     h = parts(backend === 'sqlite' ? new SqliteStore(join(folder, 'db.sqlite')) : before.store);
     expect(h.store.getSupervisionCursor()).toEqual(cursor);
     expect((await post('query', {}, headers(staleProof))).statusCode).toBe(403);

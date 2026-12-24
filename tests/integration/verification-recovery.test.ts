@@ -818,11 +818,11 @@ async function openHarness(
     if (closed) return;
     closed = true;
     await rt.app.close();
-    if (store instanceof SqliteStore) store.close();
+    store.close();
   };
 
   const reopenSqlite = async () => {
-    if (!(store instanceof SqliteStore)) {
+    if (kind !== 'sqlite') {
       throw new Error('reopenSqlite is only supported on sqlite harness');
     }
     await rt.app.close();

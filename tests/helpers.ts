@@ -45,6 +45,19 @@ export async function makeHarness(overrides: Partial<Config> = {}): Promise<Test
     new FakeProjectResolver(),
   );
   const app = buildApp(services);
+  // The harness owns its store; callers dispose the whole fixture through app.close().
+  app.addHook('onClose', async () => {
+    services.wakeup.close();
+    services.crew.supervision.stopMaintenance();
+    services.reaper.stop();
+    services.retention.stop();
+    try {
+      services.consultations.dispose();
+      await services.crew.stopReviewRecoveryLoop();
+    } finally {
+      store.close();
+    }
+  });
   await app.ready();
 
   async function registerActor(displayName: string): Promise<string> {
