@@ -12,6 +12,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import type { Database } from 'better-sqlite3';
+import { initializeCharterSchema } from '../store/sqlite/schema';
 import { parse as parseYaml } from 'yaml';
 import { systemClock, type Clock } from '../domain/clock';
 import { PostboxError } from '../domain/errors';
@@ -306,25 +307,7 @@ export class CharterSnapshots {
     private readonly db: Database,
     private readonly clock: Clock = systemClock,
   ) {
-    // The crew store initializes crew_run before the snapshot helper is constructed.
-    this.db
-      .transaction(() => {
-        this.db.exec(`
-        CREATE TABLE IF NOT EXISTS charter_snapshot (
-          sha256 TEXT PRIMARY KEY,
-          content TEXT NOT NULL,
-          sources_json TEXT NOT NULL,
-          created_at TEXT NOT NULL
-        )
-      `);
-        const columns = this.db.prepare<[], { name: string }>('PRAGMA table_info(crew_run)').all();
-        if (!columns.some(({ name }) => name === 'charter_sha256')) {
-          this.db.exec(
-            'ALTER TABLE crew_run ADD COLUMN charter_sha256 TEXT REFERENCES charter_snapshot(sha256)',
-          );
-        }
-      })
-      .immediate();
+    initializeCharterSchema(this.db);
   }
 
   pin(

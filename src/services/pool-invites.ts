@@ -17,6 +17,7 @@ import { resolveTrustedDiffPaths } from '../adapters/candidate-preservation';
 import { isAbsolute, join } from 'node:path';
 import { Value } from '@sinclair/typebox/value';
 import type Database from 'better-sqlite3';
+import { initializePoolInviteSchema } from '../store/sqlite/schema';
 import {
   SOURCE_BUNDLE_MAX_RAW_BYTES,
   assertAllowedSourceOnlyContent,
@@ -647,26 +648,7 @@ type InviteRow = Omit<StoredInvite, 'allowedRoles' | 'allowedCapabilities'> & {
 function sqliteInviteStorage(database: Database.Database): InviteStorage {
   // Onboarded credentials persist by hash alongside the existing shared grants.
   // SharedService still resolves all shared bearers using its existing registry.
-  database.exec(`CREATE TABLE IF NOT EXISTS pool_invite_scope (
-    invite_id TEXT PRIMARY KEY REFERENCES pool_invite(invite_id) ON DELETE CASCADE,
-    scope_id TEXT NOT NULL,
-    installation_id TEXT NOT NULL,
-    repository_id TEXT NOT NULL,
-    allowed_capabilities TEXT
-  );
-  CREATE TABLE IF NOT EXISTS pool_runner_credential (
-    tenant_id TEXT NOT NULL,
-    credential_id TEXT NOT NULL,
-    expires_at TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    PRIMARY KEY (tenant_id, credential_id)
-  )`);
-  const scopeCols = (
-    database.prepare('PRAGMA table_info(pool_invite_scope)').all() as Array<{ name: string }>
-  ).map((c) => c.name);
-  if (!scopeCols.includes('allowed_capabilities')) {
-    database.exec('ALTER TABLE pool_invite_scope ADD COLUMN allowed_capabilities TEXT');
-  }
+  initializePoolInviteSchema(database);
   const pin = database.prepare(`INSERT INTO pool_invite_scope
     (invite_id, scope_id, installation_id, repository_id, allowed_capabilities) VALUES (?, ?, ?, ?, ?)`);
   const insert = database.prepare(`INSERT INTO pool_invite (
@@ -873,32 +855,6 @@ export class PoolInvitesService {
       );
       if (!sharesTransaction)
         throw new Error('pool invite storage must share the coordinator store database connection');
-      options.database.exec(`CREATE TABLE IF NOT EXISTS pool_publication_intent (
-        tenant_id TEXT NOT NULL,
-        scope_id TEXT NOT NULL,
-        crew_run_id TEXT NOT NULL,
-        task_id TEXT NOT NULL,
-        attempt INTEGER NOT NULL,
-        assignment_id TEXT NOT NULL,
-        source_digest TEXT NOT NULL,
-        base_sha TEXT NOT NULL,
-        reviewed_sha TEXT NOT NULL,
-        integrated_sha TEXT,
-        state TEXT NOT NULL CHECK (state IN ('intent', 'published', 'conflict', 'retired')),
-        updated_at TEXT NOT NULL,
-        PRIMARY KEY (tenant_id, crew_run_id, task_id, attempt)
-      );
-      CREATE INDEX IF NOT EXISTS ix_pool_publication_pending
-        ON pool_publication_intent (tenant_id, scope_id, state);
-      CREATE TABLE IF NOT EXISTS pool_attempt_source (
-        tenant_id TEXT NOT NULL,
-        crew_run_id TEXT NOT NULL,
-        task_id TEXT NOT NULL,
-        attempt INTEGER NOT NULL,
-        assignment_id TEXT NOT NULL,
-        source_digest TEXT NOT NULL,
-        PRIMARY KEY (tenant_id, crew_run_id, task_id, attempt)
-      );`);
     }
     this.storage = options.database ? sqliteInviteStorage(options.database) : memoryInviteStorage();
     for (const credential of this.storage.loadCredentials(

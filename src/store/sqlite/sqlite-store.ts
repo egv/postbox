@@ -67,7 +67,7 @@ import {
   type StoredRunGitState,
   type StoredSlotQuota,
 } from '../store';
-import { SCHEMA_SQL } from './schema';
+import { initializeSqliteSchema, type SharedJsonColumns } from './schema';
 import { BUILTIN_ROLE_PRESETS } from '../../services/role-presets';
 import type { GeneratedStorageRegistry } from '../../storage/types';
 
@@ -456,10 +456,7 @@ export type OpenSqliteDatabase = (path: string) => DB;
 export class SqliteStore implements Store {
   private db: DB;
   private readonly statements = new Map<string, Statement>();
-  private readonly sharedJsonColumns: Record<
-    'shared_run' | 'shared_session' | 'shared_webhook',
-    'payload' | 'record_json'
-  > = { shared_run: 'payload', shared_session: 'payload', shared_webhook: 'payload' };
+  private readonly sharedJsonColumns: SharedJsonColumns;
   attributableCrewIdentity: boolean;
 
   private stmt(sql: string): Statement {
@@ -558,56 +555,16 @@ export class SqliteStore implements Store {
 
   constructor(dbPath: string, openDatabase: OpenSqliteDatabase = (path) => new Database(path)) {
     this.db = openDatabase(dbPath);
-    // WAL + a busy timeout so a file-backed DB tolerates concurrent access
-    // (e.g. the embedded engine plus any ad-hoc CLI/dev connection). Harmless
-    // no-ops for the in-memory DB used in tests.
     try {
-      // Preserve Date.parse's offset and submillisecond truncation semantics in
-      // the expiration index; SQLite's built-in date functions round fractions.
-      this.db.function('postbox_date_parse', { deterministic: true }, (value: unknown) => {
-        const milliseconds = typeof value === 'string' ? Date.parse(value) : NaN;
-        return Number.isNaN(milliseconds) ? null : milliseconds;
-      });
-      this.db.pragma('journal_mode = WAL');
-      this.db.pragma('busy_timeout = 5000');
-      this.attributableCrewIdentity = this.db
-        .transaction(() => {
-          const inherited = this.db
-            .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'crew_run'")
-            .get();
-          // Private evidence neither alters public crew revision nor replaces
-          // the original task/change revision transitions used by older stores.
-          const definition = this.db
-            .prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?")
-            .pluck();
-          const recordTrigger = definition.get('crew_record_revision_insert') as string | undefined;
-          if (recordTrigger && !recordTrigger.includes("WHEN NEW.kind <> 'embedded_capacity'"))
-            this.db.exec('DROP TRIGGER crew_record_revision_insert');
-          const taskTrigger = definition.get('task_revision_update') as string | undefined;
-          if (taskTrigger && !taskTrigger.includes('AFTER UPDATE OF'))
-            this.db.exec('DROP TRIGGER task_revision_update');
-          this.db.exec(SCHEMA_SQL);
-          if (!inherited) this.db.exec('INSERT OR IGNORE INTO crew_input_lineage VALUES (1)');
-          const attributable = !!this.db
-            .prepare('SELECT id FROM crew_input_lineage WHERE id = 1')
-            .get();
-          this.migrate();
-          this.seedBuiltinRoles(DEFAULT_TENANT);
-          return attributable;
-        })
-        .immediate();
+      const schema = initializeSqliteSchema(this.db, () => this.seedBuiltinRoles(DEFAULT_TENANT));
+      this.attributableCrewIdentity = schema.attributableCrewIdentity;
+      this.sharedJsonColumns = schema.sharedJsonColumns;
     } catch (error) {
       this.db.close();
       throw error;
     }
   }
 
-  /**
-   * Idempotent column additions for databases created before a column existed.
-   * `CREATE TABLE IF NOT EXISTS` never alters an existing table, so new columns
-   * added to an existing table (e.g. task.role in feature 006) must be applied
-   * here or pre-existing databases error with "no such column".
-   */
   getConsultation(tenantId: string, actorId: string, id: string): ConsultationRecord | undefined {
     const row = this.stmt(
       'SELECT record_json FROM consultation_preparation WHERE tenant_id=? AND actor_id=? AND id=?',
@@ -729,197 +686,6 @@ export class SqliteStore implements Store {
       ).run(next.revision, JSON.stringify(next));
       return structuredClone(next);
     });
-  }
-
-  private migrate(): void {
-    const runColumns = (
-      this.db.prepare('PRAGMA table_info(crew_run)').all() as Array<{ name: string }>
-    ).map((column) => column.name);
-    if (!runColumns.includes('territory'))
-      this.db.exec("ALTER TABLE crew_run ADD COLUMN territory TEXT NOT NULL DEFAULT '[]'");
-    if (!runColumns.includes('territory_updated'))
-      this.db.exec('ALTER TABLE crew_run ADD COLUMN territory_updated INTEGER NOT NULL DEFAULT 0');
-    const taskColumns = (
-      this.db.prepare('PRAGMA table_info(task)').all() as Array<{ name: string }>
-    ).map((c) => c.name);
-    if (!taskColumns.includes('role')) {
-      this.db.exec('ALTER TABLE task ADD COLUMN role TEXT');
-    }
-    if (!taskColumns.includes('worker_failure_proof'))
-      this.db.exec('ALTER TABLE task ADD COLUMN worker_failure_proof TEXT');
-    let addedTaskHostColumns = false;
-    if (!taskColumns.includes('host')) {
-      this.db.exec('ALTER TABLE task ADD COLUMN host TEXT');
-      addedTaskHostColumns = true;
-    }
-    if (!taskColumns.includes('worker_host')) {
-      this.db.exec('ALTER TABLE task ADD COLUMN worker_host TEXT');
-      addedTaskHostColumns = true;
-    }
-    if (!taskColumns.includes('worker_environment_id')) {
-      this.db.exec('ALTER TABLE task ADD COLUMN worker_environment_id TEXT');
-      addedTaskHostColumns = true;
-    }
-    if (addedTaskHostColumns) {
-      this.db.exec(
-        `DROP TRIGGER IF EXISTS task_revision_update;
-         CREATE TRIGGER task_revision_update
-         AFTER UPDATE OF description, depends_on, role, host, worker_host, worker_environment_id, state, claimed_by, attempt, updated_at ON task BEGIN
-           INSERT INTO crew_revision (tenant_id, run_id, revision) VALUES (NEW.tenant_id, NEW.crew_run_id, 1)
-           ON CONFLICT(tenant_id, run_id) DO UPDATE SET revision = revision + 1;
-         END;`,
-      );
-    }
-    const reviewColumns = (
-      this.db.prepare('PRAGMA table_info(review)').all() as Array<{ name: string }>
-    ).map((c) => c.name);
-    if (!reviewColumns.includes('findings_json'))
-      this.db.exec('ALTER TABLE review ADD COLUMN findings_json TEXT');
-    const roleColumns = (
-      this.db.prepare('PRAGMA table_info(crew_role)').all() as Array<{ name: string }>
-    ).map((c) => c.name);
-    if (!roleColumns.includes('tags')) {
-      this.db.exec("ALTER TABLE crew_role ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'");
-    }
-    if (!roleColumns.includes('project_path')) {
-      this.addCrewRoleProjectPath();
-    }
-    const updatedRoleColumns = (
-      this.db.prepare('PRAGMA table_info(crew_role)').all() as Array<{ name: string }>
-    ).map((c) => c.name);
-    if (!updatedRoleColumns.includes('host')) {
-      this.db.exec('ALTER TABLE crew_role ADD COLUMN host TEXT');
-    }
-    this.dropCrewMemberRoleCheck();
-    const memberColumns = (
-      this.db.prepare('PRAGMA table_info(crew_member)').all() as Array<{ name: string }>
-    ).map((c) => c.name);
-    if (!memberColumns.includes('host')) {
-      this.db.exec('ALTER TABLE crew_member ADD COLUMN host TEXT');
-    }
-    if (!memberColumns.includes('environment_id')) {
-      this.db.exec('ALTER TABLE crew_member ADD COLUMN environment_id TEXT');
-    }
-    this.rescopeHeldReservationIndex();
-    this.migrateSharedProjections();
-  }
-
-  private migrateSharedProjections(): void {
-    // Keep either legacy JSON column intact. Reads, writes and projections must
-    // agree on the source, including NULL for absent fields such as updatedAt.
-    const projections = {
-      shared_run: {
-        scope_id: 'scopeId',
-        parent_issue_id: 'parentIssueId',
-        updated_at: 'updatedAt',
-      },
-      shared_session: { scope_id: 'scopeId', expires_at: 'expiresAt' },
-      shared_webhook: { state: 'state', received_at: 'receivedAt' },
-    };
-    for (const table of ['shared_run', 'shared_session', 'shared_webhook'] as const) {
-      const fields = Object.entries(projections[table]);
-      const columns = new Set(
-        (this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(
-          (column) => column.name,
-        ),
-      );
-      const jsonColumn = columns.has('record_json') ? 'record_json' : 'payload';
-      this.sharedJsonColumns[table] = jsonColumn;
-      const missing = fields.filter(([column]) => !columns.has(column));
-      if (!missing.length) continue;
-      for (const [column] of missing)
-        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
-      // Complete a partial upgrade in one pass, including columns already added
-      // but not backfilled. Fully migrated databases need no UPDATE on reopen.
-      this.db.exec(
-        `UPDATE ${table} SET ${fields
-          .map(([column, field]) => `${column} = json_extract(${jsonColumn}, '$.${field}')`)
-          .join(', ')}`,
-      );
-    }
-    // SCHEMA_SQL runs before migration, so indexes on added columns belong here.
-    this.db.exec(`
-      CREATE INDEX IF NOT EXISTS ix_shared_run_scope ON shared_run(tenant_id, scope_id, run_id);
-      CREATE INDEX IF NOT EXISTS ix_shared_session_scope_expires ON shared_session(tenant_id, scope_id, expires_at);
-      CREATE INDEX IF NOT EXISTS ix_shared_session_active_expires
-        ON shared_session(tenant_id, postbox_date_parse(expires_at))
-        WHERE json_extract(${this.sharedJsonColumns.shared_session}, '$.status') = 'active';
-      CREATE INDEX IF NOT EXISTS ix_shared_webhook_queue ON shared_webhook(tenant_id, integration_id, state, received_at, delivery_id);
-    `);
-  }
-
-  /**
-   * Feature 017: older DBs have `ux_reservation_held` on `(tenant_id, path)`,
-   * which makes two crews in different worktrees collide on the same relative
-   * path. Re-scope it to include the crew run. Detected by the absence of
-   * COALESCE in the stored index SQL, so this runs once.
-   */
-  private rescopeHeldReservationIndex(): void {
-    const existing = this.db
-      .prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='ux_reservation_held'")
-      .get() as { sql: string | null } | undefined;
-    if (existing && existing.sql && !existing.sql.includes('COALESCE')) {
-      this.db.exec('DROP INDEX ux_reservation_held');
-      this.db.exec(
-        "CREATE UNIQUE INDEX ux_reservation_held ON reservation(tenant_id, COALESCE(crew_run_id, ''), path) WHERE state = 'held'",
-      );
-    }
-  }
-
-  /**
-   * Feature 009 FR-001: give `crew_role` a nullable `project_path` (stored as ''
-   * for global) and rebuild the primary key to `(tenant_id, project_path, key)`.
-   * SQLite cannot alter a primary key, so we rebuild the table (like
-   * `dropCrewMemberRoleCheck`). Existing rows copy over with `project_path = ''`,
-   * leaving them global per FR-001. Guarded on the column's absence so it runs
-   * once (after the rebuild `PRAGMA table_info` reports `project_path`).
-   */
-  private addCrewRoleProjectPath(): void {
-    this.db.transaction(() => {
-      this.db.exec(
-        `CREATE TABLE crew_role_new (
-           tenant_id TEXT NOT NULL, project_path TEXT NOT NULL DEFAULT '', key TEXT NOT NULL, label TEXT NOT NULL,
-           kind TEXT NOT NULL CHECK (kind IN ('coordinator','worker','reviewer')),
-           description TEXT NOT NULL, prompt TEXT NOT NULL, model TEXT,
-           tags TEXT NOT NULL DEFAULT '[]',
-           created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-           updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-           PRIMARY KEY (tenant_id, project_path, key)
-         );
-         INSERT INTO crew_role_new (tenant_id, project_path, key, label, kind, description, prompt, model, tags, created_at, updated_at)
-           SELECT tenant_id, '', key, label, kind, description, prompt, model, tags, created_at, updated_at FROM crew_role;
-         DROP TABLE crew_role;
-         ALTER TABLE crew_role_new RENAME TO crew_role;`,
-      );
-    })();
-  }
-
-  /**
-   * Feature 007 FR-003: drop the old `CHECK (role IN ('planner','worker',
-   * 'reviewer'))` on crew_member so custom role keys persist and run. SQLite
-   * cannot alter a column constraint, so we rebuild the table. Guarded on the
-   * stored DDL so it only runs once (idempotent): after the rebuild the new
-   * table's DDL no longer contains the CHECK.
-   */
-  private dropCrewMemberRoleCheck(): void {
-    const row = this.db
-      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'crew_member'")
-      .get() as { sql: string } | undefined;
-    if (!row || !row.sql.includes('CHECK (role IN')) return;
-    this.db.transaction(() => {
-      this.db.exec(
-        `CREATE TABLE crew_member_new (
-           id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, crew_run_id TEXT NOT NULL,
-           role TEXT NOT NULL, bb_thread_id TEXT,
-           state TEXT NOT NULL CHECK (state IN ('spawning','active','dead','finished')),
-           last_heartbeat_at TEXT, current_activity TEXT, created_at TEXT NOT NULL
-         );
-         INSERT INTO crew_member_new SELECT * FROM crew_member;
-         DROP TABLE crew_member;
-         ALTER TABLE crew_member_new RENAME TO crew_member;
-         CREATE INDEX IF NOT EXISTS ix_crew_member_run ON crew_member(crew_run_id, state);`,
-      );
-    })();
   }
 
   /** Seed the built-in role presets for a tenant, leaving any edited role intact. */
