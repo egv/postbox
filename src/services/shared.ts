@@ -1,6 +1,7 @@
 import { SharedCrossCrewRuntime } from './shared/shared-cross-crew-runtime';
 import { SharedLeases } from './shared/shared-leases';
 import { SharedInvitations } from './shared/shared-invitations';
+import { SharedQuestions, waitingOnAuthor } from './shared/shared-questions';
 import { SharedQa } from './shared/shared-qa';
 import {
   SharedPlacement,
@@ -131,15 +132,11 @@ import {
 import type { GitHubIssue } from '../adapters/github';
 import {
   SharedGitHubProjector,
-  createGitHubQuestionIntent,
   createCapabilityMissingNoticeIntent,
   createVerificationAlertIntent,
   deriveCapabilityMissingAlertKey,
   deriveVerificationAlertKey,
   escapeMarkdown,
-  fenceGitHubReplyAsData,
-  isAuthorizedQuestionResponder,
-  isGitHubLogin,
   renderCapabilityStarvationNotice,
   renderVerificationWaitNotices,
   type CapabilityStarvationNotice,
@@ -311,7 +308,6 @@ const assignmentRoles = {
   review: 'reviewer',
   qa: 'qa',
 } as const;
-const waitingOnAuthor = 'waiting_on_github_author';
 const isCrossCrewDecision = (decision: TaskDecisionRecord) =>
   decision.decisionClass === 'B' &&
   (decision.decidedBy === 'cross-crew:hybrid' || decision.decidedBy === 'cross-crew:team_lead');
@@ -349,6 +345,7 @@ export class SharedService {
   readonly webhooks: SharedReconciler;
   private readonly leases: SharedLeases<ReturnType<SharedService['assignmentView']>>;
   private readonly invitations: SharedInvitations;
+  private readonly questions: SharedQuestions;
   private readonly qa: SharedQa;
   private readonly placement: SharedPlacement;
   private readonly delivery: SharedDelivery;
@@ -650,6 +647,35 @@ export class SharedService {
         this.effectiveQaStage(metadata, scope, taskCount),
       completeRun: (context, verifiedQaChecksDigest, completionContext) =>
         this.delivery.completeRun(context, verifiedQaChecksDigest, completionContext),
+    });
+    this.questions = new SharedQuestions(store, clock, config, this.tenantId, {
+      asyncCredential: (bearer, principal) => this.asyncCredential(bearer, principal),
+      boundRun: (credential, runId) => this.boundRun(credential, runId),
+      currentSession: (credential, scopeId, sessionId, generation) =>
+        this.currentSession(credential, scopeId, sessionId, generation),
+      accepted: (metadata, scope, task) => this.accepted(metadata, scope, task),
+      hasRole,
+      leaseExpired: (assignment) => this.leaseExpired(assignment),
+      held: (assignment) => this.held(assignment),
+      fenceAssignment: (context, assignment, reason, at, workspace) =>
+        this.fenceAssignment(context, assignment, reason, at, workspace),
+      replay: (credential, operation, input, action) =>
+        this.replay(credential, operation, input, action),
+      reconcileAuthority: (bearer, principal, runId) =>
+        this.reconcileAuthority(bearer, principal, runId),
+      observeRemote: (runId, authorize) => this.observeRemote(runId, authorize),
+      github: () => this.github(),
+      withLease: (integrationId, action) => this.webhooks.withLease(integrationId, action),
+      project: async (runId, authorize) => {
+        await this.projector().reconcile(runId, authorize, (metadata, scope) =>
+          this.dashboard(metadata, scope),
+        );
+      },
+      resumePlanning: (credential, context, correlationId, operation, reason) =>
+        this.resumePlanning(credential, context, correlationId, operation, reason),
+      refreshReady: (credential, context, correlationId, operation) =>
+        this.refreshReady(credential, context, correlationId, operation),
+      notify: (scopeId) => this.notify(scopeId),
     });
     this.webhooks = new SharedReconciler(store, clock, config, {
       observe: () => this.observeConnections(),
@@ -2494,65 +2520,14 @@ export class SharedService {
     ].join('\n');
   }
   private questionBlocks(metadata: Coordination.SharedRunRecord, taskId?: string): boolean {
-    return (metadata.questions ?? []).some(
-      (question) => question.status === 'open' && (!question.taskId || question.taskId === taskId),
-    );
+    return this.questions.questionBlocks(metadata, taskId);
   }
 
   private questionAuthority(
     credential: SharedCredential,
     input: Coordination.SharedQuestionAskInput,
   ): string | undefined {
-    const context = this.boundRun(credential, input.runId);
-    reject(!context.metadata.reconciliation?.blocked, 'repository execution is quarantined');
-    if (input.taskId) {
-      const task = this.store.getTask(this.tenantId, input.taskId);
-      if (task?.crewRunId !== input.runId)
-        throw new PostboxError('NOT_FOUND', 'affected task not found');
-      if (this.accepted(context.metadata, context.scope, task))
-        throw new PostboxError('CONFLICT', 'accepted work cannot be parked for a question');
-    }
-    if (credential.permissions.includes('operator')) return undefined;
-    reject(input.sessionId !== undefined && input.generation !== undefined);
-    const session = this.currentSession(
-      credential,
-      context.scope.scopeId,
-      input.sessionId!,
-      input.generation!,
-    );
-    const owned = context.coordination.assignments.filter(
-      (assignment) =>
-        assignment.credentialId === credential.id &&
-        assignment.sessionId === session.sessionId &&
-        assignment.generation === session.generation &&
-        assignment.state === 'active' &&
-        session.workspaceIds.includes(assignment.workspaceId) &&
-        !this.leaseExpired(assignment),
-    );
-    const worker =
-      input.taskId &&
-      hasRole(session, 'worker') &&
-      owned.find(
-        (assignment) =>
-          assignment.kind === 'work' &&
-          assignment.taskId === input.taskId &&
-          this.store.getTask(this.tenantId, input.taskId!)?.attempt === assignment.attempt,
-      );
-    const planner =
-      hasRole(session, 'planner') &&
-      credential.permissions.includes('plan') &&
-      owned.find(
-        (assignment) =>
-          assignment.kind === 'planning' &&
-          assignment.planningAttempt === context.metadata.planningAttempt,
-      );
-    const assignment = worker || planner;
-    if (!assignment)
-      throw new PostboxError(
-        'FORBIDDEN',
-        'an active PM or Dev assignment is required to ask GitHub',
-      );
-    return assignment.assignmentId;
+    return this.questions.questionAuthority(credential, input);
   }
 
   private openQuestion(
@@ -2563,65 +2538,7 @@ export class SharedService {
     >,
     relinquishedAssignmentId?: string,
   ) {
-    const { metadata, run, coordination } = context;
-    if (!metadata.projection || ['done', 'failed', 'stopped'].includes(run.state))
-      throw new PostboxError('CONFLICT', 'run cannot accept a GitHub question');
-    if (
-      metadata.questions?.some(
-        (thread) => thread.status === 'open' && thread.taskId === input.taskId,
-      )
-    )
-      throw new PostboxError('CONFLICT', 'a GitHub question is already open for this work');
-    const now = this.clock.now().toISOString();
-    const question: Coordination.GitHubQuestionThread = {
-      questionId: newId(),
-      runId: run.id,
-      ...(input.taskId ? { taskId: input.taskId } : {}),
-      githubIssueNumber: metadata.projection.parentIssueNumber,
-      question: input.question.trim(),
-      ...(input.numberedQuestions
-        ? { numberedQuestions: input.numberedQuestions.map((text) => text.trim()) }
-        : {}),
-      reasonCategory: input.reasonCategory,
-      impactedBoundary: input.impactedBoundary.trim(),
-      askedAt: now,
-      status: 'open',
-    };
-    (metadata.questions ??= []).push(question);
-    metadata.projection.intents.push(
-      createGitHubQuestionIntent(question, this.store.getCrewRevision(this.tenantId, run.id)),
-    );
-    if (metadata.projectionState === 'confirmed') metadata.projectionState = 'pending';
-    metadata.waitReason = waitingOnAuthor;
-    metadata.ownerNeeded = true;
-    const held = coordination.assignments.filter(
-      (assignment) =>
-        this.held(assignment) &&
-        (input.taskId ? assignment.taskId === input.taskId : assignment.kind === 'planning'),
-    );
-    // A live owner's ask hands back their lease. It cannot release a different assignment.
-    for (const assignment of held)
-      this.fenceAssignment(
-        context,
-        assignment,
-        waitingOnAuthor,
-        now,
-        assignment.assignmentId === relinquishedAssignmentId ? 'released' : 'unconfirmed',
-      );
-    if (held.some((assignment) => assignment.kind === 'planning')) {
-      metadata.planningAttempt++;
-      metadata.planningState = 'queued';
-    }
-    if (input.taskId) {
-      const task = this.store.getTask(this.tenantId, input.taskId)!;
-      if (
-        held.some((assignment) => assignment.kind === 'work' && assignment.attempt === task.attempt)
-      )
-        this.store.updateTask({ ...task, state: 'blocked', claimedBy: null, updatedAt: now });
-    } else this.store.updateCrewRun({ ...run, state: 'paused', updatedAt: now });
-    this.store.putSharedRun(metadata);
-    this.notify(context.scope.scopeId);
-    return question;
+    return this.questions.openQuestion(context, input, relinquishedAssignmentId);
   }
 
   private async askQuestion(
@@ -2629,41 +2546,7 @@ export class SharedService {
     input: Coordination.SharedQuestionAskInput,
     principal: SharedPrincipal,
   ) {
-    const authorize = () => {
-      const credential = this.asyncCredential(bearer, principal);
-      const context = this.boundRun(credential, input.runId);
-      reject(!context.metadata.reconciliation?.blocked, 'repository execution is quarantined');
-      if (!credential.permissions.includes('operator')) {
-        reject(input.sessionId !== undefined && input.generation !== undefined);
-        this.currentSession(credential, context.scope.scopeId, input.sessionId!, input.generation!);
-      }
-      return { ...context, credential };
-    };
-    const { question, scope } = this.store.transaction(() => {
-      const context = authorize();
-      const { credential, scope } = context;
-      const question = this.replay(
-        credential,
-        'question_ask',
-        { ...input, scopeId: scope.scopeId },
-        () => {
-          const relinquishedAssignmentId = this.questionAuthority(credential, input);
-          return this.openQuestion(context, input, relinquishedAssignmentId);
-        },
-      );
-      return { question, scope };
-    });
-    await this.projectQuestion(input.runId, scope.integrationId, input.correlationId, () => {
-      reject(
-        authorize().scope.revision === scope.revision,
-        'scope changed during question projection',
-      );
-    });
-    return (
-      this.store
-        .getSharedRun(this.tenantId, input.runId)
-        ?.questions?.find((thread) => thread.questionId === question.questionId) ?? question
-    );
+    return this.questions.askQuestion(bearer, input, principal);
   }
 
   private async projectQuestion(
@@ -2672,27 +2555,7 @@ export class SharedService {
     correlationId: string,
     authorize: () => void,
   ) {
-    if (!this.config.github) return;
-    try {
-      await this.webhooks.withLease(integrationId, async (fence) => {
-        const current = () => {
-          fence();
-          authorize();
-        };
-        await this.projector().reconcile(runId, current, (metadata, scope) =>
-          this.dashboard(metadata, scope),
-        );
-      });
-    } catch (error) {
-      logger.warn(
-        {
-          correlationId,
-          runId,
-          code: error instanceof PostboxError ? error.code : 'EXTERNAL_UNAVAILABLE',
-        },
-        'GitHub question projection deferred',
-      );
-    }
+    return this.questions.projectQuestion(runId, integrationId, correlationId, authorize);
   }
 
   private projector() {
@@ -2700,12 +2563,7 @@ export class SharedService {
   }
 
   private questionView(metadata: Coordination.SharedRunRecord) {
-    return {
-      runId: metadata.runId,
-      questions: metadata.questions ?? [],
-      ...(metadata.waitReason ? { waitReason: metadata.waitReason } : {}),
-      ...(metadata.ownerNeeded !== undefined ? { ownerNeeded: metadata.ownerNeeded } : {}),
-    };
+    return this.questions.questionView(metadata);
   }
 
   private async syncQuestions(
@@ -2713,33 +2571,7 @@ export class SharedService {
     input: Coordination.SharedQuestionSyncInput,
     principal: SharedPrincipal,
   ) {
-    const authorize = () => this.reconcileAuthority(bearer, principal, input.runId);
-    const initial = authorize();
-    const envelope = { ...input, scopeId: initial.scope.scopeId };
-    const previous = this.store.getSharedRequest(
-      this.tenantId,
-      initial.credential.id,
-      'question_sync',
-      input.requestId,
-    );
-    const result = () => {
-      const { credential, metadata } = authorize();
-      return this.replay(credential, 'question_sync', envelope, () => this.questionView(metadata));
-    };
-    if (previous) return this.store.transaction(result);
-    await this.webhooks.withLease(initial.scope.integrationId, async (fence) => {
-      const current = () => {
-        fence();
-        return authorize();
-      };
-      if (await this.observeRemote(input.runId, current)) {
-        await this.ingestQuestionAnswers(current, input.correlationId, 'question_sync');
-        await this.projector().reconcile(input.runId, current, (metadata, scope) =>
-          this.dashboard(metadata, scope),
-        );
-      }
-    });
-    return this.store.transaction(result);
+    return this.questions.syncQuestions(bearer, input, principal);
   }
 
   private reconcileAuthority(
@@ -2761,146 +2593,7 @@ export class SharedService {
     correlationId: string,
     operation: 'reconcile' | 'question_sync',
   ) {
-    const { scope, metadata } = authorize();
-    const questions = metadata.questions?.filter(
-      (question) => question.status === 'open' && question.questionCommentId,
-    );
-    if (!questions?.length || !metadata.projection) return;
-    const github = this.github();
-    const number = metadata.projection.parentIssueNumber;
-    const currentAuthority = () => {
-      const current = authorize();
-      if (
-        current.scope.revision !== scope.revision ||
-        current.metadata.parentIssueId !== metadata.parentIssueId ||
-        current.metadata.projection?.parentIssueNumber !== number
-      )
-        throw new PostboxError('STALE_REVISION', 'GitHub question authority changed');
-      return current;
-    };
-    const details = await github.getIssueDetails?.(scope, number);
-    currentAuthority();
-    if (
-      details &&
-      (details.id !== metadata.parentIssueId ||
-        details.pullRequest ||
-        !details.labels.includes(scope.eligibleLabel))
-    )
-      throw new PostboxError('FORBIDDEN', 'GitHub question parent changed');
-    const hints = this.store
-      .listSharedWebhooks(this.tenantId, scope.integrationId)
-      .filter(
-        (delivery) =>
-          delivery.state !== 'blocked' &&
-          delivery.installationId === scope.installationId &&
-          delivery.repositoryIds.includes(scope.repositoryId) &&
-          delivery.issue?.id === metadata.parentIssueId &&
-          delivery.issue.number === number,
-      );
-    const comments = (await github.listIssueCommentsDetailed?.(scope, number)) ?? [];
-    currentAuthority();
-    type Candidate = {
-      comment: Coordination.SharedGitHubComment;
-      standing?: { authorLogin?: string; assigneeLogins?: string[] };
-      editedParentHash?: string;
-      observedAt?: string;
-    };
-    const candidates = new Map<string, Candidate>();
-    for (const comment of comments) candidates.set(comment.id, { comment, standing: details });
-    for (const hint of hints) {
-      if (hint.event !== 'issue_comment' || !hint.comment || !hint.issueActor) continue;
-      candidates.set(hint.comment.id, {
-        comment: hint.comment,
-        standing: { authorLogin: hint.issueAuthorLogin, assigneeLogins: hint.issueAssigneeLogins },
-        observedAt: hint.receivedAt,
-      });
-    }
-    // A removed label alone carries no answer. Require a changed issue and an
-    // authenticated actor who removed the label or edited the issue after removing it.
-    if (
-      hints.some(
-        (hint) =>
-          hint.event === 'issues' &&
-          hint.issueBodySha256 &&
-          hint.issueLabels &&
-          !hint.issueLabels.includes('needs-author'),
-      )
-    ) {
-      const parent = details ?? (await github.getIssue(scope, number));
-      currentAuthority();
-      const hash = sha256(canonicalCrewPayload({ title: parent.title, body: parent.body }));
-      if (
-        parent.id === metadata.parentIssueId &&
-        !parent.labels.includes('needs-author') &&
-        hash !== metadata.reconciliation?.parentHash
-      ) {
-        const bodyDigest = sha256(parent.body);
-        for (const hint of hints) {
-          if (
-            hint.event !== 'issues' ||
-            !hint.issueActor ||
-            hint.issueBodySha256 !== bodyDigest ||
-            !hint.issueLabels ||
-            hint.issueLabels.includes('needs-author')
-          )
-            continue;
-          candidates.set('issue:' + hint.deliveryId, {
-            comment: {
-              id: 'issue:' + hint.deliveryId,
-              ...hint.issueActor,
-              body: parent.body,
-              authorAssociation: 'NONE',
-            },
-            standing: {
-              authorLogin: hint.issueAuthorLogin,
-              assigneeLogins: hint.issueAssigneeLogins,
-            },
-            observedAt: hint.receivedAt,
-            editedParentHash: hash,
-          });
-        }
-      }
-    }
-    for (const question of questions) {
-      for (const candidate of candidates.values()) {
-        const { comment, editedParentHash } = candidate;
-        const time = Date.parse(comment.createdAt ?? candidate.observedAt ?? '');
-        if (
-          (Number.isFinite(time) &&
-            Math.floor(time / 1000) < Math.floor(Date.parse(question.askedAt) / 1000)) ||
-          (editedParentHash && !Number.isFinite(time)) ||
-          !comment.body.trim() ||
-          (!editedParentHash &&
-            (!/^[1-9][0-9]{0,29}$/.test(comment.id) ||
-              BigInt(comment.id) <= BigInt(question.questionCommentId!)))
-        )
-          continue;
-        let granted = isAuthorizedQuestionResponder(comment, candidate.standing);
-        if (
-          !granted &&
-          editedParentHash &&
-          isGitHubLogin(comment.userLogin) &&
-          github.checkCollaboratorStanding
-        ) {
-          const collaborator = await github.checkCollaboratorStanding(scope, comment.userLogin);
-          currentAuthority();
-          granted = isAuthorizedQuestionResponder(comment, candidate.standing, collaborator);
-        }
-        if (!granted) continue;
-        if (
-          this.store.transaction(() =>
-            this.recordQuestionAnswer(
-              currentAuthority(),
-              question,
-              candidate,
-              correlationId,
-              operation,
-            ),
-          )
-        )
-          break;
-      }
-    }
+    return this.questions.ingestQuestionAnswers(authorize, correlationId, operation);
   }
 
   private recordQuestionAnswer(
@@ -2910,72 +2603,7 @@ export class SharedService {
     correlationId: string,
     operation: 'reconcile' | 'question_sync',
   ): boolean {
-    const { metadata, run, credential, scope } = context;
-    const current = metadata.questions?.find((thread) => thread.questionId === question.questionId);
-    if (
-      !current ||
-      current.status !== 'open' ||
-      current.questionCommentId !== question.questionCommentId ||
-      metadata.reconciliation?.blocked
-    )
-      return false;
-    const { comment, editedParentHash } = answer;
-    if (editedParentHash && metadata.reconciliation?.parentHash === editedParentHash) return false;
-    const source = editedParentHash ? { editedParentHash } : { commentId: comment.id };
-    const decisionId = sha256(canonicalCrewPayload({ runId: run.id, ...source }));
-    if (
-      this.store.listTaskDecisions(this.tenantId, run.id).some((entry) => entry.id === decisionId)
-    )
-      return false;
-    const login = comment.userLogin.toLowerCase();
-    const now = this.clock.now().toISOString();
-    this.store.appendTaskDecisions(this.tenantId, [
-      {
-        id: decisionId,
-        tenantId: this.tenantId,
-        crewRunId: run.id,
-        taskId: current.taskId ?? null,
-        decisionClass: 'C',
-        question: current.question,
-        choice: fenceGitHubReplyAsData(login, comment.id, comment.body),
-        rationale: editedParentHash
-          ? 'Verified GitHub issue clarification'
-          : 'Verified GitHub issue reply',
-        alternativesRejected: [],
-        decidedBy: 'github:@' + login,
-        createdAt: now,
-      },
-    ]);
-    current.status = 'answered';
-    current.answeredByLogin = login;
-    if (!editedParentHash) current.answerCommentId = comment.id;
-    if (editedParentHash && metadata.reconciliation) {
-      metadata.reconciliation.parentHash = editedParentHash;
-      delete metadata.reconciliation.decisions.scope;
-    }
-    if (!metadata.questions?.some((thread) => thread.status === 'open')) {
-      metadata.ownerNeeded = false;
-      metadata.waitReason = 'none';
-    }
-    if (!current.taskId && run.state === 'paused' && !this.questionBlocks(metadata)) {
-      this.store.updateCrewRun({
-        ...run,
-        state: this.store.listTasks(run.id).length ? 'executing' : 'planning',
-        updatedAt: now,
-      });
-      if (metadata.planningState === 'queued')
-        this.resumePlanning(
-          credential,
-          context,
-          correlationId,
-          operation,
-          'GitHub clarification received',
-        );
-    }
-    this.refreshReady(credential, context, correlationId, operation);
-    this.store.putSharedRun(metadata);
-    this.notify(scope.scopeId);
-    return true;
+    return this.questions.recordQuestionAnswer(context, question, answer, correlationId, operation);
   }
 
   private async observeRemote(runId: string, authorize: () => void): Promise<boolean> {
