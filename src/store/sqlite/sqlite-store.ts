@@ -558,6 +558,12 @@ export class SqliteStore implements Store {
     // (e.g. the embedded engine plus any ad-hoc CLI/dev connection). Harmless
     // no-ops for the in-memory DB used in tests.
     try {
+      // Preserve Date.parse's offset and submillisecond truncation semantics in
+      // the expiration index; SQLite's built-in date functions round fractions.
+      this.db.function('postbox_date_parse', { deterministic: true }, (value: unknown) => {
+        const milliseconds = typeof value === 'string' ? Date.parse(value) : NaN;
+        return Number.isNaN(milliseconds) ? null : milliseconds;
+      });
       this.db.pragma('journal_mode = WAL');
       this.db.pragma('busy_timeout = 5000');
       this.attributableCrewIdentity = this.db
@@ -826,6 +832,9 @@ export class SqliteStore implements Store {
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS ix_shared_run_scope ON shared_run(tenant_id, scope_id, run_id);
       CREATE INDEX IF NOT EXISTS ix_shared_session_scope_expires ON shared_session(tenant_id, scope_id, expires_at);
+      CREATE INDEX IF NOT EXISTS ix_shared_session_active_expires
+        ON shared_session(tenant_id, postbox_date_parse(expires_at))
+        WHERE json_extract(payload, '$.status') = 'active';
       CREATE INDEX IF NOT EXISTS ix_shared_webhook_queue ON shared_webhook(tenant_id, integration_id, state, received_at, delivery_id);
     `);
   }
@@ -1239,16 +1248,13 @@ export class SqliteStore implements Store {
       .filter((row) => scopeId === undefined || row.scopeId === scopeId);
   }
   listActiveSharedSessions(tenantId: string, nowIso: string): SharedSessionRecord[] {
-    const nowMs = Date.parse(nowIso);
     const rows = this.stmt(
-      'SELECT payload, expires_at FROM shared_session WHERE tenant_id = ? ORDER BY session_id',
-    ).all(tenantId) as Array<{ payload: string; expires_at: string | null }>;
-    // Keep Date.parse's ISO offset and fractional-second semantics while skipping
-    // JSON parsing for expired sessions. SQLite date functions round milliseconds.
-    return rows
-      .filter((row) => row.expires_at !== null && Date.parse(row.expires_at) > nowMs)
-      .map((row) => JSON.parse(row.payload) as SharedSessionRecord)
-      .filter((row) => row.status === 'active');
+      `SELECT payload FROM shared_session
+       WHERE tenant_id = ? AND postbox_date_parse(expires_at) > postbox_date_parse(?)
+         AND json_extract(payload, '$.status') = 'active'
+       ORDER BY session_id`,
+    ).all(tenantId, nowIso) as Array<{ payload: string }>;
+    return rows.map((row) => JSON.parse(row.payload) as SharedSessionRecord);
   }
 
   getTenant(id: string): Tenant | undefined {

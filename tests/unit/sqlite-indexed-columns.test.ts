@@ -116,7 +116,7 @@ const LEGACY_SCHEMA = `
     payload TEXT NOT NULL, PRIMARY KEY (tenant_id, integration_id, delivery_id));
 `;
 
-describe('SQLite shared record projections', () => {
+describe('SQLite indexed shared record columns', () => {
   it.each([false, true])(
     'backfills populated legacy tables and safely reopens them (partial columns: %s)',
     (partial) => {
@@ -294,6 +294,13 @@ describe('SQLite shared record projections', () => {
     expect(store.listSharedRunsByScope(TENANT, 'missing')).toEqual([]);
     expect(store.listSharedRunsByScope('missing', SCOPE)).toEqual([]);
     expect(prepare).toHaveBeenCalledTimes(1);
+    const sql = prepare.mock.calls[0]![0];
+    const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(TENANT, SCOPE) as Array<{
+      detail: string;
+    }>;
+    expect(plan.map(({ detail }) => detail).join(' ')).toMatch(
+      /SEARCH shared_run USING INDEX .*tenant_id=\? AND scope_id=\?/,
+    );
     store.putSharedRun({ ...target, scopeId: 'scope-c' });
     expect(store.listSharedRunsByScope(TENANT, SCOPE)).toEqual([]);
     expect(store.listSharedRunsByScope(TENANT, 'scope-c')).toEqual([
@@ -322,6 +329,12 @@ describe('SQLite shared record projections', () => {
     expect(prepare).toHaveBeenCalledTimes(1);
     store.putSharedSession({ ...active, expiresAt: NOW });
     expect(store.listActiveSharedSessions(TENANT, NOW)).toEqual([otherScope]);
+    store.putSharedSession({ ...active, status: 'fenced' });
+    expect(store.listActiveSharedSessions(TENANT, NOW)).toEqual([otherScope]);
+    store.putSharedSession(active);
+    expect(store.listActiveSharedSessions(TENANT, NOW)).toEqual([active, otherScope]);
+    store.putSharedSession({ ...otherScope, status: 'suspect' });
+    expect(store.listActiveSharedSessions(TENANT, NOW)).toEqual([active]);
   });
 
   it('preserves parsed ISO expiration semantics for offsets and fractional seconds', () => {
@@ -334,15 +347,69 @@ describe('SQLite shared record projections', () => {
       session({ sessionId: 'future-seconds', expiresAt: '2026-12-24T12:00:01Z' }),
       session({ sessionId: 'same-fraction', expiresAt: '2026-12-24T12:00:00.0009Z' }),
       session({ sessionId: 'future-fraction', expiresAt: '2026-12-24T12:00:00.0011Z' }),
+      session({ sessionId: 'past-fraction', expiresAt: '2026-12-24T11:59:59.9999Z' }),
       session({ sessionId: 'invalid-expiry', expiresAt: 'not-a-date' }),
     ];
     for (const record of records) store.putSharedSession(record);
-    for (const now of [NOW, '2026-12-24T15:00:00+03:00', '2026-12-24T12:00:00.0009Z']) {
+    for (const now of [
+      NOW,
+      '2026-12-24T15:00:00+03:00',
+      '2026-12-24T12:00:00.0009Z',
+      '2026-12-24T12:00:00.0019Z',
+      'not-a-date',
+    ]) {
       const expected = records
         .filter((record) => Date.parse(record.expiresAt) > Date.parse(now))
         .sort((a, b) => a.sessionId.localeCompare(b.sessionId));
       expect(store.listActiveSharedSessions(TENANT, now)).toEqual(expected);
     }
+  });
+
+  it('fetches only two active session blobs using an expiration range over 1,000 expired sessions', () => {
+    const { store, db } = openStore();
+    const expired = new Set<string>();
+    const active = [
+      session({ sessionId: 'active-a', expiresAt: '2026-12-24T11:00:00.001-01:00' }),
+      session({ sessionId: 'active-z', scopeId: 'scope-b' }),
+    ];
+    store.transaction(() => {
+      for (let index = 0; index < 1_000; index++) {
+        const record = session({
+          sessionId: `expired-${index}`,
+          expiresAt: '2026-12-24T11:59:59.999Z',
+        });
+        expired.add(JSON.stringify(record));
+        store.putSharedSession(record);
+      }
+      for (const record of active.toReversed()) store.putSharedSession(record);
+    });
+    const prepare = vi.spyOn(db, 'prepare');
+    expect(store.listActiveSharedSessions(TENANT, NOW)).toEqual(active);
+    const statement = prepare.mock.results[0]!.value as Database.Statement;
+    const fetch = vi.spyOn(statement, 'all');
+    const parse = vi.spyOn(JSON, 'parse');
+    const dateParse = vi.spyOn(Date, 'parse');
+    const results = store.listActiveSharedSessions(TENANT, NOW);
+    const parsedBlobs = parse.mock.calls.map(([blob]) => blob);
+    expect(results).toEqual(active);
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.results[0]!.value).toEqual(
+      active.map((record) => ({ payload: JSON.stringify(record) })),
+    );
+    expect(parsedBlobs.filter((blob) => expired.has(blob))).toHaveLength(0);
+    expect(parsedBlobs).toEqual(active.map((record) => JSON.stringify(record)));
+    // The expiration index stores parsed expiry values: reads only parse now,
+    // rather than repeating timestamp work for historical sessions.
+    expect(dateParse).toHaveBeenCalledTimes(1);
+    expect(dateParse).toHaveBeenCalledWith(NOW);
+    const sql = prepare.mock.calls[0]![0];
+    const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(TENANT, NOW) as Array<{
+      detail: string;
+    }>;
+    expect(plan.map(({ detail }) => detail).join(' ')).toMatch(
+      /SEARCH shared_session USING INDEX .*tenant_id=\? AND <expr>>\?/,
+    );
   });
 
   it('reads two queued webhooks without parsing any of 1,000 processed blobs', () => {
