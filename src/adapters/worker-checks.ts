@@ -450,7 +450,7 @@ export function postboxChecks(
             '--network=none',
             '--cap-drop=ALL',
             '--security-opt=no-new-privileges',
-            '--pids-limit=512',
+            '--pids-limit=2048',
             '--memory=5g',
             '--cpus=3',
             `--timeout=${QA_FULL_SUITE_TIMEOUT_SECONDS}`,
