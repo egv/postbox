@@ -1,0 +1,398 @@
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { ProviderDriver } from '../../src/adapters/providers/types';
+import {
+  SharedRunner,
+  type RunnerConfiguration,
+  type RunnerOptions,
+} from '../../src/adapters/shared-runner';
+import { WorktreeSlotPool, type WorktreeSlot } from '../../src/adapters/worktree-slots';
+import {
+  QA_FULL_SUITE_COMMANDS,
+  QA_FULL_SUITE_FAILED_STAGE,
+} from '../../src/adapters/worker-checks';
+
+const baseSha = 'a'.repeat(40);
+const reviewedSha = 'b'.repeat(40);
+const roots: string[] = [];
+const runners: SharedRunner[] = [];
+type TestJob = Parameters<SharedRunner['startExecution']>[0];
+interface RunnerInternals {
+  initialized: boolean;
+  heartbeatAt: number;
+  session: { sessionId: string; generation: number; roles: string[] };
+  jobs: Map<string, TestJob>;
+  pool: WorktreeSlotPool;
+  turnkeyDrivers: Map<string, ProviderDriver>;
+  call(operation: string, body: Record<string, unknown>): Promise<Record<string, unknown>>;
+  prepareTurnkeyRun(runId: string): Promise<{ baseSha: string }>;
+  reconcilePublications(): Promise<boolean>;
+  startExecution: SharedRunner['startExecution'];
+  turnkeyPrompt: SharedRunner['turnkeyPrompt'];
+}
+
+async function fixture(overnight?: RunnerOptions['overnight']) {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'postbox-dogfood-unit-'));
+  roots.push(root);
+  let now = Date.parse('2026-12-24T00:00:00.000Z');
+  const config: RunnerConfiguration = {
+    coordinatorUrl: 'https://coordinator.invalid',
+    credentialFile: join(root, 'credential'),
+    scopeId: 'scope-1',
+    hostId: 'host-1',
+    agentId: 'agent-1',
+    maxConcurrent: 1,
+    capabilities: [],
+    artifactOrigins: [],
+    workspaces: [{ id: 'workspace-1', root, repositoryId: '20', isolation: 'isolated' }],
+    profiles: [
+      {
+        role: 'worker',
+        provider: 'codex',
+        transport: 'cli',
+        executable: process.execPath,
+        args: [],
+        allowedEnvKeys: [],
+      },
+    ],
+  };
+  const executeTurn = vi.fn(async () => {
+    throw new Error('ordinary provider failure');
+  });
+  const driver: ProviderDriver = {
+    id: 'codex',
+    detect: async () => process.execPath,
+    executeTurn,
+    classifyQuotaError: () => null,
+  };
+  const runner = new SharedRunner(config, {
+    now: () => now,
+    ...(overnight === undefined
+      ? {}
+      : {
+          overnight: {
+            ...overnight,
+            archivePath: join(root, 'overnight.json'),
+            env: { POSTBOX_OVERNIGHT_ARCHIVE_KEY: Buffer.alloc(32, 7).toString('hex') },
+          },
+        }),
+    turnkey: {
+      driver,
+      postboxHome: join(root, 'pool'),
+      repoScope: 'owner/repo',
+      remoteUrl: join(root, 'remote.git'),
+      loadCharter: async () => null,
+      publishArtifacts: async () => {
+        throw new Error('failed provider must not publish');
+      },
+      workerChecks: { prepare: async () => {}, verify: async () => {} },
+    },
+  });
+  runners.push(runner);
+  const internal = runner as unknown as RunnerInternals;
+  internal.turnkeyDrivers.set(driver.id, driver);
+  internal.initialized = true;
+  internal.heartbeatAt = now;
+  internal.session = { sessionId: 'session-1', generation: 1, roles: ['worker'] };
+  const job: TestJob = {
+    assignment: {
+      assignmentId: 'assignment-1',
+      kind: 'work',
+      runId: 'run-1',
+      taskId: 'task-1',
+      attempt: 0,
+      planningAttempt: 0,
+      memberId: 'member-1',
+      sessionId: 'session-1',
+      generation: 1,
+      workspaceId: 'workspace-1',
+      processInstanceId: 'process-1',
+      leaseExpiresAt: '2026-12-24T01:00:00.000Z',
+      renewBy: '2026-12-24T00:30:00.000Z',
+      noProgressDeadlineAt: '2026-12-24T01:00:00.000Z',
+      continuousDeadlineAt: '2026-12-24T01:00:00.000Z',
+      leaseRevision: 0,
+      token: 'fixture-token',
+      progressSequence: 0,
+      context: 'Implement the requested fix and regression tests.',
+      requiredChecks: ['test'],
+      artifacts: [],
+    },
+    invitation: {
+      messageId: 'message-1',
+      correlationId: 'correlation-1',
+      scopeId: config.scopeId,
+      runId: 'run-1',
+      kind: 'work_available',
+    },
+    profile: config.profiles[0]!,
+    workspace: config.workspaces[0]!,
+    starting: false,
+    live: false,
+    waiting: false,
+    fenced: false,
+    done: false,
+    acknowledged: true,
+    renewSequence: 0,
+    controller: new AbortController(),
+  };
+  const slot: WorktreeSlot = {
+    tenantId: config.scopeId,
+    runId: job.assignment.runId,
+    taskId: job.assignment.taskId!,
+    attempt: 0,
+    leaseId: 'slot-lease',
+    path: root,
+    repositoryPath: root,
+    role: 'worker',
+    branch: 'fixture',
+    baseSha,
+    reviewedSha,
+  };
+  // Keep the real provider execution/rejection and supervisor paths, replacing only I/O.
+  vi.spyOn(internal.pool, 'claimWork').mockResolvedValue(slot);
+  vi.spyOn(internal.pool, 'verifySlot').mockResolvedValue(undefined);
+  vi.spyOn(internal.pool, 'release').mockResolvedValue(null);
+  vi.spyOn(internal, 'prepareTurnkeyRun').mockResolvedValue({ baseSha });
+  vi.spyOn(internal, 'reconcilePublications').mockResolvedValue(true);
+  let leaseState = 'active';
+  let statusUnavailable = false;
+  const call = vi.spyOn(internal, 'call').mockImplementation(async (operation) => {
+    if (operation === 'status') {
+      if (statusUnavailable) throw new Error('coordinator unavailable');
+      return {
+        runId: job.assignment.runId,
+        scopeId: config.scopeId,
+        state: 'executing',
+        tasks: [{ taskId: job.assignment.taskId, attempt: 0 }],
+        leases: [{ ...job.assignment, state: leaseState }],
+      };
+    }
+    if (operation === 'inbox') return { deliveries: [] };
+    if (operation === 'heartbeat') return {};
+    throw new Error(`unexpected coordinator operation: ${operation}`);
+  });
+  return {
+    runner,
+    internal,
+    job,
+    slot,
+    call,
+    executeTurn,
+    setLeaseState: (state: string) => {
+      leaseState = state;
+    },
+    setStatusUnavailable: (value: boolean) => {
+      statusUnavailable = value;
+    },
+    advance: (ms: number) => {
+      now += ms;
+    },
+    rejectProvider: async () => {
+      internal.jobs.set(job.assignment.assignmentId, job);
+      internal.startExecution(job);
+      await runner.settle();
+      expect(executeTurn).toHaveBeenCalledOnce();
+      expect(runner.events).toContainEqual(
+        expect.objectContaining({
+          event: 'provider_result_rejected',
+          assignmentId: job.assignment.assignmentId,
+          reason: 'ordinary provider failure',
+        }),
+      );
+      expect(job).toMatchObject({ live: false, starting: false, fenced: false, done: false });
+    },
+  };
+}
+
+afterEach(async () => {
+  await Promise.all(runners.splice(0).map((runner) => runner.stop()));
+  vi.restoreAllMocks();
+  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+describe('shared runner inactive lease reconciliation', () => {
+  it.each([
+    { overnight: undefined, state: 'suspect' },
+    { overnight: undefined, state: 'fenced' },
+    { overnight: { enabled: false }, state: 'suspect' },
+    { overnight: { enabled: false }, state: 'fenced' },
+  ])(
+    'reclaims a rejected provider slot with overnight=$overnight and lease=$state',
+    async ({ overnight, state }) => {
+      const f = await fixture(overnight);
+      await f.rejectProvider();
+      await f.runner.step();
+      expect(f.runner.contributorStatus().busySlots).toBe(1);
+      expect(f.job.controller.signal.aborted).toBe(false);
+      f.setLeaseState(state);
+      f.setStatusUnavailable(true);
+      await f.runner.step();
+      expect(f.runner.contributorStatus().busySlots).toBe(1);
+      expect(f.job.fenced).toBe(false);
+      f.setStatusUnavailable(false);
+      await f.runner.step();
+      expect(f.runner.contributorStatus().busySlots).toBe(0);
+      expect(f.job.controller.signal.aborted).toBe(true);
+      expect(f.runner.events).toContainEqual(
+        expect.objectContaining({
+          event: 'overnight_lease_inactive',
+          assignmentId: 'assignment-1',
+          state,
+        }),
+      );
+      expect(f.executeTurn).toHaveBeenCalledOnce();
+      expect(
+        f.call.mock.calls.every(([operation]) =>
+          ['status', 'inbox', 'heartbeat'].includes(operation),
+        ),
+      ).toBe(true);
+      expect(await f.runner.finishOvernight()).toBe(false);
+    },
+  );
+
+  it('preserves overnight drain grace after an authoritative inactive lease and uncertain status', async () => {
+    const f = await fixture({ enabled: true, idleGraceMs: 100 });
+    await f.rejectProvider();
+    await f.runner.step();
+    expect(await f.runner.finishOvernight()).toBe(false);
+    f.setLeaseState('suspect');
+    f.setStatusUnavailable(true);
+    f.advance(100);
+    await f.runner.step();
+    expect(f.runner.contributorStatus().busySlots).toBe(1);
+    expect(await f.runner.finishOvernight()).toBe(false);
+    f.setStatusUnavailable(false);
+    await f.runner.step();
+    expect(f.runner.contributorStatus().busySlots).toBe(0);
+    expect(await f.runner.finishOvernight()).toBe(false);
+    f.advance(99);
+    await f.runner.step();
+    expect(await f.runner.finishOvernight()).toBe(false);
+    f.advance(1);
+    await f.runner.step();
+    expect(await f.runner.finishOvernight()).toBe(true);
+    expect(f.runner.events.map(({ event }) => event)).toEqual(
+      expect.arrayContaining(['overnight_lease_inactive', 'overnight_drained']),
+    );
+  });
+});
+
+describe('shared runner planning and read-only QA prompts', () => {
+  it.each([false, true])(
+    'requires explicit pool capability IDs for planning (change=%s)',
+    async (change) => {
+      const f = await fixture();
+      f.job.assignment.kind = 'planning';
+      if (change)
+        f.job.change = { requestId: 'change-1', affectedTaskIds: ['task-1'], blocker: {} };
+      const prompt = f.internal.turnkeyPrompt(f.job, f.slot);
+      expect(prompt).toContain(
+        'capabilities and reviewCapabilities are strict runner pool capability IDs',
+      );
+      expect(prompt).toContain(
+        'never free-form language/skill tags such as "typescript" or "unit-testing"',
+      );
+      expect(prompt).toContain(
+        'Both fields MUST be [] unless required pool capability IDs are explicitly specified.',
+      );
+      expect(prompt).toContain('"capabilities":[],"reviewCapabilities":[]');
+    },
+  );
+
+  it('uses runner command evidence and read-only inspection for QA without full-suite evidence', async () => {
+    const f = await fixture();
+    f.job.assignment.kind = 'qa';
+    const prompt = f.internal.turnkeyPrompt(f.job, f.slot);
+    expect(prompt).toContain(`Independent runner verification passed on ${reviewedSha}`);
+    expect(prompt).toContain(
+      'npm run typecheck, npm run lint, Vitest shared claims integration and changed/task-named test files',
+    );
+    expect(prompt).toContain(
+      'Cite the runner verification commands as runner evidence in commandEvidence and do not rerun them in this read-only checkout.',
+    );
+    expect(prompt).toContain(
+      'Do not launch supplemental ad hoc runtime scripts, heredocs, or extra tests in the read-only checkout.',
+    );
+    expect(prompt).toContain('Inspect the exact diff and requirements independently.');
+    expect(prompt).toContain(
+      'QA_PASS requires non-empty criteriaChecks and non-empty commandEvidence',
+    );
+    expect(prompt).toContain(
+      'Preserve real failures including nonzero command results; never suppress failures, invent commands or evidence, or coerce a verdict.',
+    );
+    expect(prompt).not.toContain('full-suite QA verification');
+    expect(prompt).not.toContain('Each listed runner command exited 0');
+  });
+
+  it('preserves accurate reviewer guidance without requesting QA-only commandEvidence', async () => {
+    const f = await fixture();
+    f.job.assignment.kind = 'review';
+    const prompt = f.internal.turnkeyPrompt(f.job, f.slot);
+    expect(prompt).toContain(
+      `Review ${baseSha}...${reviewedSha} without changing files or Git state.`,
+    );
+    expect(prompt).toContain('"decision":"SHIP"|"NEEDS_WORK"|"MAJOR_RETHINK"');
+    expect(prompt).toContain(`Independent runner verification passed on ${reviewedSha}`);
+    expect(prompt).toContain('Inspect the exact diff and requirements independently.');
+    expect(prompt).toContain(
+      'Do not write to this checkout or rerun listener tests in the read-only sandbox.',
+    );
+    expect(prompt).not.toContain('commandEvidence');
+    expect(prompt).not.toContain('QA_PASS');
+    expect(prompt).not.toContain('full-suite QA verification');
+  });
+
+  it('preserves full-suite pass evidence, SHA binding and independent QA verdict guidance', async () => {
+    const f = await fixture();
+    f.job.assignment.kind = 'qa';
+    const evidence = {
+      status: 'pass' as const,
+      reviewedIntegrationSha: reviewedSha,
+      commands: QA_FULL_SUITE_COMMANDS,
+    };
+    const prompt = f.internal.turnkeyPrompt(f.job, f.slot, undefined, undefined, evidence);
+    expect(prompt).toContain(
+      `Independent runner full-suite QA verification passed on ${reviewedSha}: ${QA_FULL_SUITE_COMMANDS.join(' && ')}`,
+    );
+    expect(prompt).toContain(
+      `Each listed runner command exited 0 at ${reviewedSha}; cite those commands as runner evidence in commandEvidence and do not rerun them in this read-only checkout.`,
+    );
+    expect(prompt).toContain(
+      'Do not launch supplemental ad hoc runtime scripts, heredocs, or extra tests in the read-only checkout.',
+    );
+    expect(prompt).toContain('passing runner checks never mandate QA_PASS or suppress failures');
+    expect(prompt).not.toContain('changed/task-named test files');
+    expect(() =>
+      f.internal.turnkeyPrompt(f.job, f.slot, undefined, undefined, {
+        ...evidence,
+        reviewedIntegrationSha: baseSha,
+      }),
+    ).toThrow('QA full-suite evidence SHA mismatch');
+  });
+
+  it('preserves full-suite failures and requires failed paths in criteria or findings', async () => {
+    const f = await fixture();
+    f.job.assignment.kind = 'qa';
+    const failingTest = 'tests/unit/required-behavior.test.ts';
+    const prompt = f.internal.turnkeyPrompt(f.job, f.slot, undefined, undefined, {
+      status: 'test_failure',
+      reviewedIntegrationSha: reviewedSha,
+      failedStage: QA_FULL_SUITE_FAILED_STAGE,
+      failingTests: [failingTest],
+    });
+    expect(prompt).toContain(
+      `Independent runner full-suite QA verification recorded completed Vitest assertion failures on ${reviewedSha}`,
+    );
+    expect(prompt).toContain(
+      `failed stage ${QA_FULL_SUITE_FAILED_STAGE}; failing test files: ${failingTest}`,
+    );
+    expect(prompt).toContain(
+      'if returning QA_FAIL, include the runner-provided failing relative test path(s) in a failed criterion name or finding detail (not only in evidence or commandEvidence)',
+    );
+    expect(prompt).toContain('Preserve real failures including nonzero command results');
+    expect(prompt).not.toContain('Independent runner verification passed');
+  });
+});
