@@ -74,14 +74,49 @@ const rule = (id: string, patch: Partial<PlacementRule> = {}): PlacementRule => 
   ...patch,
 });
 const pin = { profileVersion: '1', profileDigest: 'a'.repeat(64) };
+type ConfigurationCollaborators = Pick<
+  SharedPlacementCollaborators,
+  'repositoryPaths' | 'repositoryConfigReader' | 'placementRulesResolver'
+>;
+const createPlacement = (collaborators: ConfigurationCollaborators) => {
+  const unused = () => {
+    throw new Error('placement configuration must not call eligibility collaborators');
+  };
+  return new SharedPlacement(
+    { getCrewRun: unused, listSharedSessions: unused, listTasks: unused, getTask: unused },
+    { now: unused },
+    {
+      collaborationId: 'test',
+      keyId: 'key',
+      replayKey: new Uint8Array(32),
+      credentials: [],
+      verifyRepository: async (repository) => repository,
+    },
+    'shared:test',
+    {
+      currentSession: unused,
+      grant: unused,
+      held: unused,
+      leaseExpired: unused,
+      questionBlocks: unused,
+      prerequisites: unused,
+      accepted: unused,
+      outcomeFor: unused,
+      workspaceKey: unused,
+      independentQa: unused,
+      waitingCandidateBaseContext: unused,
+      ...collaborators,
+    },
+  );
+};
 const makePlacement = (
-  collaborators: Omit<SharedPlacementCollaborators, 'repositoryPaths'> = {
+  collaborators: Omit<ConfigurationCollaborators, 'repositoryPaths'> = {
     repositoryConfigReader: () => ({ read: () => ({}) }),
   },
   mapping = '',
 ) => {
   const paths = parseSharedRepoPaths(mapping);
-  return new SharedPlacement({ ...collaborators, repositoryPaths: () => paths });
+  return createPlacement({ ...collaborators, repositoryPaths: () => paths });
 };
 const tempPaths: string[] = [];
 afterEach(() => {
@@ -118,7 +153,7 @@ describe('SharedPlacement repository mapping and configuration', () => {
       .mockReturnValueOnce({ placement: { rules: [rule('first')] } })
       .mockReturnValueOnce({ placement: { rules: [rule('second')] } });
     const repositoryConfigReader = vi.fn(() => ({ read }));
-    const placement = new SharedPlacement({ repositoryConfigReader, repositoryPaths: () => paths });
+    const placement = createPlacement({ repositoryConfigReader, repositoryPaths: () => paths });
     expect(placement.getSharedRepoPath(scope())).toBe('/first');
     expect(placement.placementConfig(scope({ repository: 'unmapped' }))).toBeUndefined();
     expect(repositoryConfigReader).not.toHaveBeenCalled();
