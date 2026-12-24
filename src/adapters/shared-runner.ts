@@ -899,6 +899,8 @@ export interface TurnkeyRunnerOptions {
   postboxHome: string;
   repoScope: string;
   remoteUrl: string;
+  /** Omit source file artifacts when their manifest can be verified against a Git checkout. */
+  gitRefOnlyArtifacts?: boolean;
   baseBranch?: string;
   gitAuthentication?: GitAuthentication;
   quota?: QuotaRamGuardOptions;
@@ -4263,7 +4265,7 @@ export class SharedRunner {
         if (file.mode === 'deleted') continue;
         const bytes = await readFile(join(slot.path, file.path));
         ensure(digest(bytes) === file.digest, 'source changed after collection');
-        files.set(file.path, bytes);
+        if (!options.gitRefOnlyArtifacts) files.set(file.path, bytes);
       }
       ensure(await this.canStart(job), 'assignment fenced before publication');
       const published = await options.publishArtifacts!(
@@ -4718,7 +4720,7 @@ export class SharedRunner {
         if (file.mode === 'deleted') continue;
         const bytes = await readFile(join(slot.path, file.path));
         ensure(digest(bytes) === file.digest, 'source changed after collection');
-        files.set(file.path, bytes);
+        if (!options.gitRefOnlyArtifacts) files.set(file.path, bytes);
       }
       ensure(await this.canStart(job), 'assignment fenced before publication');
       const published = await options.publishArtifacts!(
@@ -5798,6 +5800,11 @@ export class SharedRunner {
         new Set(manifest.files.map((file) => file.path)).size === manifest.files.length,
       'noncanonical source manifest',
     );
+    for (const file of manifest.files) {
+      sourcePath(file.path);
+      if (file.mode === 'deleted') ensure(file.digest === digest(''), 'invalid deletion digest');
+    }
+    let verifiedWorkspace = false;
     if (workspace) {
       ensure(manifest.repositoryId === workspace.repositoryId, 'source repository mismatch');
       const manifestPaths = manifest.files.map((file) => file.path);
@@ -5809,6 +5816,7 @@ export class SharedRunner {
           manifest.baseRevision,
           manifestPaths,
         );
+        verifiedWorkspace = true;
       } catch (error) {
         if (
           !legacyReviewedSha ||
@@ -5838,11 +5846,11 @@ export class SharedRunner {
         'review repository not granted',
       );
     for (const file of manifest.files) {
-      sourcePath(file.path);
-      if (file.mode === 'deleted') {
-        ensure(file.digest === digest(''), 'invalid deletion digest');
+      if (
+        file.mode === 'deleted' ||
+        (this.options.turnkey?.gitRefOnlyArtifacts && verifiedWorkspace)
+      )
         continue;
-      }
       const uri = new URL(
         file.path.split('/').map(encodeURIComponent).join('/'),
         new URL('./', source.uri),

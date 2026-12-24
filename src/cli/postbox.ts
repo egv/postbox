@@ -758,6 +758,7 @@ async function assembleRunner(
     postboxHome: context.home,
     repoScope: settings.repoScope,
     remoteUrl,
+    gitRefOnlyArtifacts: Boolean(remoteUrl),
     baseBranch: settings.baseBranch,
     gitAuthentication:
       remoteUrl === defaultRemote ? { remoteUrl, token: gitToken(authPath(context)) } : undefined,
