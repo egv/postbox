@@ -1,7 +1,24 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { format, resolveConfig } from 'prettier';
+import type { GitHubIssue } from '../../src/adapters/github';
+import { FakeClock } from '../../src/domain/clock';
+import type { CrossCrewArbiter, CrossCrewPlanContext } from '../../src/domain/cross-crew';
+import { PostboxError } from '../../src/domain/errors';
+import type * as Coordination from '../../src/domain/shared';
+import type { CrewRun } from '../../src/domain/types';
+import type {
+  SharedAssignmentContext,
+  SharedRunContext,
+} from '../../src/services/shared/shared-context';
+import {
+  SharedPlanning,
+  type SharedPlanningCollaborators,
+} from '../../src/services/shared/shared-planning';
+import { MemoryStore } from '../../src/store/memory';
+import { canonicalCrewPayload } from '../../src/store/store';
 import { loadConfig } from '../../src/config/config';
 import {
   MAX_CAPABILITY_TAGS,
@@ -412,5 +429,817 @@ describe('SharedPlacement admission, task and QA derivation', () => {
     ]);
     expect(placement.requiredChecksForStage(run, 'qa')).toEqual(['qa-extra', 'qa']);
     expect(placement.requiredChecksForStage(metadata(), 'work', 'unknown')).toEqual([]);
+  });
+});
+
+it('keeps the normally formatted SharedService facade strictly below 6,500 lines', async () => {
+  const path = new URL('../../src/services/shared.ts', import.meta.url);
+  const source = readFileSync(path, 'utf8');
+  const formatted = await format(source, {
+    ...(await resolveConfig(path.pathname)),
+    filepath: path.pathname,
+  });
+  expect(source).toBe(formatted);
+  expect(formatted.trimEnd().split('\n').length).toBeLessThan(6_500);
+});
+
+const tenantId = 'shared:planning-plan';
+const now = '2026-12-24T12:00:00.000Z';
+const future = '2026-12-24T13:00:00.000Z';
+const stores: MemoryStore[] = [];
+afterEach(() => {
+  for (const store of stores.splice(0)) store.close();
+});
+interface PlanStatus {
+  runId: string;
+  ownerNeeded: boolean;
+  revision: number;
+  taskIds: string[];
+}
+const amendmentTask = (
+  key: string,
+  patch: Partial<Coordination.SharedPlanTask> = {},
+): Coordination.SharedPlanTask => ({
+  key,
+  title: `Implement ${key}`,
+  description: `Update src/${key}.ts`,
+  dependsOn: [],
+  substantial: true,
+  integration: false,
+  role: 'worker',
+  capabilities: ['planner-added'],
+  reviewCapabilities: ['reviewer-added'],
+  ...patch,
+});
+
+function amendmentFixture(arbiters: readonly CrossCrewArbiter[] = []) {
+  const store = new MemoryStore();
+  stores.push(store);
+  const clock = new FakeClock(new Date(now));
+  const scope: Coordination.SharedScopeRecord = {
+    tenantId,
+    scopeId: 'scope',
+    installationId: '1',
+    repositoryId: '2',
+    owner: 'owner',
+    repository: 'repo',
+    integrationId: 'integration',
+    eligibleLabel: 'crew',
+    allowedPoolIds: ['pool'],
+    plannerPoolIds: ['pool'],
+    requiredChecks: ['test'],
+    maxConcurrent: 2,
+    enabled: true,
+    acceptedDesignReceiptId: 'design',
+    revision: 1,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const credential: Coordination.SharedCredential = {
+    id: 'planner',
+    audience: 'shared-v1',
+    tokenHash: 'token',
+    userId: 'user',
+    poolId: 'pool',
+    scopeIds: ['scope'],
+    permissions: ['plan'],
+    repositories: [{ installationId: '1', repositoryId: '2' }],
+    roles: ['planner'],
+    capabilities: [],
+    workspaces: [{ id: 'workspace', repositoryId: '2', isolation: 'isolated' }],
+    maxConcurrent: 2,
+    expiresAt: future,
+    revokedAt: null,
+  };
+  const principal: Coordination.SharedPrincipal = {
+    credentialId: credential.id,
+    userId: credential.userId,
+    poolId: credential.poolId,
+    tenantId,
+  };
+  const design: Coordination.SharedDesignAuthorization = {
+    receiptId: 'design',
+    manifestDigest: 'a'.repeat(64),
+    registryRevision: 3,
+    scopeId: scope.scopeId,
+    runId: 'run',
+    designRunId: 'design-run',
+    designTaskId: 'design-task',
+    designTaskAttempt: 1,
+    reviewerMemberId: 'reviewer',
+    decision: 'SHIP',
+  };
+  const session: Coordination.SharedSessionRecord = {
+    tenantId,
+    scopeId: scope.scopeId,
+    sessionId: 'session',
+    credentialId: credential.id,
+    userId: credential.userId,
+    poolId: 'pool',
+    actorId: 'actor',
+    hostId: 'host',
+    agentId: 'agent',
+    bootId: 'boot',
+    generation: 1,
+    roles: ['planner'],
+    capabilities: [],
+    workspaceIds: ['workspace'],
+    maxConcurrent: 2,
+    runnerType: 'cli',
+    provider: 'test',
+    expiresAt: future,
+    status: 'active',
+    activity: 'idle',
+    createdAt: now,
+    updatedAt: now,
+  };
+  const assignment: Coordination.SharedAssignmentRecord = {
+    assignmentId: 'assignment',
+    kind: 'planning',
+    runId: 'run',
+    scopeId: scope.scopeId,
+    planningAttempt: 1,
+    credentialId: credential.id,
+    userId: credential.userId,
+    poolId: 'pool',
+    hostId: session.hostId,
+    agentId: session.agentId,
+    sessionId: session.sessionId,
+    generation: session.generation,
+    memberId: 'planner-member',
+    workspaceId: 'workspace',
+    tokenHash: 'token',
+    processInstanceId: 'process',
+    leaseRevision: 1,
+    renewSequence: 0,
+    progressSequence: 0,
+    progressDigest: null,
+    leaseExpiresAt: future,
+    renewBy: future,
+    noProgressDeadlineAt: future,
+    continuousDeadlineAt: future,
+    state: 'active',
+    requiredChecks: [],
+    designAuthorization: design,
+    createdAt: now,
+    updatedAt: now,
+    invitationMessageId: 'invitation',
+  };
+  const metadata: SharedRunWithPlacement = {
+    tenantId,
+    scopeId: scope.scopeId,
+    runId: 'run',
+    parentIssueId: 'parent',
+    planningAttempt: 1,
+    planningState: 'claimed',
+    projectionState: 'pending',
+    taskLabels: {},
+    qaCapabilities: ['existing-qa'],
+    qaChecks: ['existing-qa-check'],
+    memberIdentities: [],
+    coordination: {
+      coordinatorActorId: 'coordinator',
+      invitations: [],
+      assignments: [assignment],
+      outcomes: [],
+      reviewBindings: [],
+      quarantines: [],
+      recoveries: [],
+      invitationGeneration: 1,
+    },
+    projection: {
+      parentIssueNumber: 7,
+      tasks: {},
+      intents: [
+        {
+          key: 'dashboard',
+          kind: 'dashboard',
+          marker: '<!-- dashboard -->',
+          state: 'pending',
+          generation: 0,
+          retries: 0,
+          desiredRevision: 0,
+          payloadHash: 'a'.repeat(64),
+        },
+      ],
+    },
+  };
+  const run: CrewRun = {
+    id: metadata.runId,
+    tenantId,
+    brief: 'Implement the approved plan',
+    state: 'paused',
+    workingContext: { repoPath: 'shared:2', isolation: 'shared' },
+    config: { mode: 'autonomous', workerConcurrency: 2, reviewIterationCap: 3, models: {} },
+    summary: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+  store.insertCrewRun(run);
+  store.putSharedScope(scope);
+  store.putSharedRun(metadata);
+  const context = (): SharedRunContext => {
+    const current = store.getSharedRun(tenantId, run.id)!;
+    return {
+      metadata: current,
+      scope: store.getSharedScope(tenantId, scope.scopeId)!,
+      run: store.getCrewRun(tenantId, run.id)!,
+      coordination: current.coordination!,
+    };
+  };
+  const issue: GitHubIssue = {
+    id: 'existing',
+    number: 8,
+    title: 'Existing task',
+    body: 'Task details',
+    labels: [],
+    state: 'open',
+    pullRequest: false,
+    appCreator: false,
+  };
+  const github = {
+    findIssue: vi.fn(async () => issue),
+    parent: vi.fn<() => Promise<GitHubIssue | undefined>>(async () => undefined),
+  };
+  const config: Coordination.SharedConfiguration = {
+    collaborationId: 'planning-plan',
+    keyId: 'key',
+    replayKey: new Uint8Array(32),
+    credentials: [credential],
+    verifyRepository: async (repository) => repository,
+    github: github as unknown as NonNullable<Coordination.SharedConfiguration['github']>,
+    leasePolicy: { noProgressMs: 120_000 },
+  };
+  const replay: SharedPlanningCollaborators<PlanStatus>['replay'] = (
+    currentCredential,
+    operation,
+    input,
+    action,
+  ) => {
+    const fingerprint = canonicalCrewPayload(input);
+    const previous = store.getSharedRequest(
+      tenantId,
+      currentCredential.id,
+      operation,
+      input.requestId,
+    );
+    if (previous) {
+      if (previous.fingerprint !== fingerprint)
+        throw new PostboxError('CONFLICT', 'request ID reused with changed payload');
+      return structuredClone(previous.response) as ReturnType<typeof action>;
+    }
+    const response = action();
+    store.putSharedRequest({
+      tenantId,
+      credentialId: currentCredential.id,
+      operation,
+      ...input,
+      userId: currentCredential.userId,
+      poolId: currentCredential.poolId,
+      createdAt: clock.now().toISOString(),
+      fingerprint,
+      response,
+    });
+    return response;
+  };
+  const placement = makePlacement();
+  const control = {
+    changeNotice: vi.fn(
+      (_credential: Coordination.SharedCredential, _context: SharedRunContext, requestId: string) =>
+        `notice:${requestId}`,
+    ),
+    retireInvitation: vi.fn((invitation: Coordination.SharedInvitationRecord, reason: string) => {
+      invitation.state = 'retired';
+      invitation.retirementReason = reason;
+    }),
+    notify: vi.fn(),
+  };
+  const unused = () => {
+    throw new Error('unexpected admission-only callback');
+  };
+  const collaborators = {
+    asyncCredential: vi.fn(() => credential),
+    scope: () => scope,
+    github: () => config.github!,
+    authorized: <T>(
+      _credential: Coordination.SharedCredential,
+      _scopeId: string,
+      _operation: Coordination.SharedOperation,
+      action: () => T,
+    ) => action(),
+    replay,
+    boundRun: context,
+    currentSession: () => session,
+    currentAssignment: vi.fn(
+      (
+        _credential: Coordination.SharedCredential,
+        _input: Coordination.SharedPlanInput,
+        _kind: 'planning',
+      ): SharedAssignmentContext => {
+        const current = context();
+        return { ...current, session, assignment: current.coordination.assignments[0]! };
+      },
+    ),
+    designAuthorization: vi.fn(() => design),
+    planningPlacement: unused,
+    placementRules: vi.fn(() => []),
+    placedTask: vi.fn((metadata, definition, rules) =>
+      placement.placedTask(metadata, definition, rules),
+    ),
+    unionQaCapabilities: vi.fn((metadata, rules, paths) =>
+      placement.unionQaCapabilities(metadata, rules, paths),
+    ),
+    unionQaChecks: vi.fn((metadata, paths) => placement.unionQaChecks(metadata, paths)),
+    currentCandidateAuthority: unused,
+    evaluateSessionReadiness: unused,
+    held: (current: Coordination.SharedAssignmentRecord) => current.state === 'active',
+    dashboard: vi.fn(() => 'Plan dashboard'),
+    openQuestion: unused,
+    questionBlocks: vi.fn(() => false),
+    projectQuestion: unused,
+    publishInvitation: vi.fn(),
+    control: () => control,
+    status: vi.fn(
+      (
+        _credential: Coordination.SharedCredential,
+        input: Coordination.SharedStatusInput,
+      ): PlanStatus => ({
+        runId: input.runId,
+        ownerNeeded: false,
+        revision: store.getCrewRevision(tenantId, input.runId),
+        taskIds: store.listTasks(input.runId).map((current) => current.id),
+      }),
+    ),
+    refreshReady: vi.fn(),
+  } satisfies SharedPlanningCollaborators<PlanStatus>;
+  const planning = new SharedPlanning(
+    store,
+    clock,
+    config,
+    tenantId,
+    { register: unused },
+    collaborators,
+    arbiters,
+  );
+  const existing = [
+    { id: 'existing-work', key: 'work', dependsOn: [], integration: false },
+    { id: 'existing-sibling', key: 'sibling', dependsOn: [], integration: false },
+    {
+      id: 'existing-integration',
+      key: 'integration',
+      dependsOn: ['existing-work', 'existing-sibling'],
+      integration: true,
+    },
+  ];
+  for (const definition of existing) {
+    store.insertTask({
+      id: definition.id,
+      tenantId,
+      crewRunId: run.id,
+      description: `Update src/${definition.key}.ts`,
+      dependsOn: definition.dependsOn,
+      role: 'worker',
+      state: 'ready',
+      claimedBy: null,
+      attempt: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    metadata.taskLabels[definition.id] = {
+      key: definition.key,
+      title: definition.key,
+      integration: definition.integration,
+      capabilities: ['existing-worker'],
+      reviewCapabilities: ['existing-reviewer'],
+    };
+    metadata.projection!.tasks[definition.id] = { substantial: true, marker: definition.id };
+  }
+  metadata.coordination!.invitations.push({
+    messageId: 'sibling-work',
+    mailboxActorId: 'coordinator',
+    kind: 'work',
+    taskId: 'existing-sibling',
+    state: 'active',
+    eligibilityGeneration: 1,
+  });
+  store.putSharedRun(metadata);
+  function addChange(
+    key: string,
+    classification: Coordination.SharedBlocker['classification'] = 'in_scope_prerequisite',
+    state: Coordination.SharedChangeView['state'] = 'pending',
+  ) {
+    store.putCrewRecord({
+      tenantId,
+      crewRunId: run.id,
+      kind: 'request',
+      key,
+      payload: {
+        shared: true,
+        messageId: `old:${key}`,
+        blocker: {
+          classification,
+          reason: `Resolve ${key}`,
+          affectedTaskIds: ['existing-work'],
+          evidenceDigest: 'a'.repeat(64),
+        } satisfies Coordination.SharedBlocker,
+      },
+      result: {},
+    });
+    if (state === 'approved' || state === 'declined')
+      store.putCrewRecord({
+        tenantId,
+        crewRunId: run.id,
+        kind: 'decision',
+        key: `decision:${key}`,
+        payload: { changeRequestId: key, decision: state },
+        result: {},
+      });
+    if (state === 'applied')
+      store.putCrewRecord({
+        tenantId,
+        crewRunId: run.id,
+        kind: 'amendment',
+        key: `applied:${key}`,
+        payload: { changeRequestId: key },
+        result: {},
+      });
+  }
+  addChange('change');
+  const input: Coordination.SharedChangeAmendInput = {
+    contractVersion: '1.0',
+    requestId: 'plan',
+    correlationId: 'correlation',
+    runId: run.id,
+    sessionId: session.sessionId,
+    generation: session.generation,
+    processInstanceId: assignment.processInstanceId,
+    expectedRevision: store.getCrewRevision(tenantId, run.id),
+    designManifestDigest: design.manifestDigest,
+    designReviewReceiptId: design.receiptId,
+    expectedDesignRegistryRevision: design.registryRevision,
+    planningAttempt: 1,
+    assignmentId: assignment.assignmentId,
+    token: 'token',
+    changeRequestId: 'change',
+    newTasks: [amendmentTask('prerequisite')],
+    addDependencies: [{ taskId: 'existing-work', dependsOn: ['prerequisite'] }],
+    territory: ['src'],
+    contracts: ['public-api'],
+  };
+  return {
+    addChange,
+    control,
+    store,
+    clock,
+    scope,
+    credential,
+    principal,
+    design,
+    metadata,
+    run,
+    context,
+    issue,
+    github,
+    collaborators,
+    planning,
+    input,
+  };
+}
+
+describe('SharedPlanning direct amendment and resumption', () => {
+  it('arbitrates the full amended graph with stable existing IDs', async () => {
+    const evaluatePlan = vi.fn((_context: CrossCrewPlanContext) => ({ kind: 'allow' as const }));
+    const f = amendmentFixture([
+      { mode: 'hybrid', evaluatePlan, evaluateEvent: () => ({ kind: 'allow' }) },
+    ]);
+    const before = f.store.listTasks(f.run.id);
+    await f.planning.changeAmend('bearer', f.input, f.principal);
+    const tasks = f.store.listTasks(f.run.id);
+    const added = tasks.find((task) => !before.some((old) => old.id === task.id))!;
+    expect(tasks).toHaveLength(4);
+    expect(tasks.find((task) => task.id === 'existing-work')).toMatchObject({
+      dependsOn: [added.id],
+      state: 'blocked',
+    });
+    for (const old of before) expect(tasks.some((task) => task.id === old.id)).toBe(true);
+    expect(evaluatePlan).toHaveBeenCalledOnce();
+    const arbitration = evaluatePlan.mock.calls[0]![0];
+    expect(arbitration.plan.tasks.map((task) => task.key).sort()).toEqual([
+      'integration',
+      'prerequisite',
+      'sibling',
+      'work',
+    ]);
+    expect(arbitration.plan.tasks.find((task) => task.key === 'work')!.dependsOn).toEqual([
+      'prerequisite',
+    ]);
+    const local = arbitration.blackboard.entries.find((run) => run.runId === f.run.id)!;
+    expect(local.tasks.find((task) => task.key === 'work')).toMatchObject({
+      taskId: 'existing-work',
+      dependsOn: [added.id],
+    });
+    expect(local.tasks.find((task) => task.key === 'sibling')!.taskId).toBe('existing-sibling');
+  });
+
+  it('only adds pinned worker, reviewer and QA requirements across amendments', async () => {
+    const f = amendmentFixture();
+    f.metadata.effectiveVerificationPolicy = {
+      policyVersion: 'pinned',
+      policyDigest: 'a'.repeat(64),
+      checks: { work: pin, review: pin, qa: pin },
+      stageChecks: { work: [], review: [], qa: [] },
+      rules: [
+        rule('worker-required', {
+          match: { paths: ['src/**'], roles: ['dev'] },
+          requireChecks: ['work'],
+        }),
+        rule('review-required', {
+          match: { paths: ['src/**'], roles: ['reviewer'] },
+          requireChecks: ['review'],
+        }),
+        rule('qa-required', { match: { paths: ['src/**'], roles: ['qa'] }, requireChecks: ['qa'] }),
+      ],
+    };
+    f.store.putSharedRun(f.metadata);
+    await f.planning.changeAmend('bearer', f.input, f.principal);
+    const current = f.store.getSharedRun(tenantId, f.run.id)! as SharedRunWithPlacement;
+    const added = Object.values(current.taskLabels).find((label) => label.key === 'prerequisite')!;
+    expect(added).toMatchObject({
+      capabilities: ['worker-required', 'planner-added'],
+      reviewCapabilities: ['review-required', 'reviewer-added'],
+      workChecks: ['work'],
+      reviewChecks: ['review'],
+    });
+    expect(current.taskLabels['existing-work']).toEqual(f.metadata.taskLabels['existing-work']);
+    expect(current.qaCapabilities).toEqual(['existing-qa', 'qa-required']);
+    expect(current.qaChecks).toEqual(['existing-qa-check', 'qa']);
+    expect(f.collaborators.placementRules).not.toHaveBeenCalled();
+    expect(f.control.notify).toHaveBeenCalledWith(f.scope.scopeId);
+  });
+
+  it('replays without remote reads or duplicate graph writes and still checks current design authority', async () => {
+    const f = amendmentFixture();
+    f.input.newTasks[0]!.existingIssueId = f.issue.id;
+    const first = await f.planning.changeAmend('bearer', f.input, f.principal);
+    const revision = f.store.getCrewRevision(tenantId, f.run.id);
+    const tasks = f.store.listTasks(f.run.id);
+    const records = f.store.listCrewRecords(tenantId, f.run.id);
+    expect(await f.planning.changeAmend('bearer', f.input, f.principal)).toEqual(first);
+    expect(f.github.findIssue).toHaveBeenCalledOnce();
+    expect(f.github.parent).toHaveBeenCalledOnce();
+    expect(f.store.getCrewRevision(tenantId, f.run.id)).toBe(revision);
+    expect(f.store.listTasks(f.run.id)).toEqual(tasks);
+    expect(f.store.listCrewRecords(tenantId, f.run.id)).toEqual(records);
+    expect(f.control.notify).toHaveBeenCalledOnce();
+    f.collaborators.designAuthorization.mockReturnValue({
+      ...f.design,
+      registryRevision: f.design.registryRevision + 1,
+    });
+    await expect(f.planning.changeAmend('bearer', f.input, f.principal)).rejects.toMatchObject({
+      code: 'DESIGN_NOT_ACCEPTED',
+    });
+  });
+
+  it('withdraws newly peer-blocked ready work outside the affected amendment while paused', async () => {
+    const evaluatePlan: CrossCrewArbiter['evaluatePlan'] = (context) => {
+      const terms = {
+        dependentRunId: context.runId,
+        dependentTaskId: 'existing-sibling',
+        upstreamRunId: 'peer',
+        gitMode: 'wait_only' as const,
+      };
+      return {
+        kind: 'apply_pact',
+        pacts: [
+          {
+            pactId: 'pact',
+            tenantId,
+            scopeId: context.scopeId,
+            proposerRunId: context.runId,
+            targetRunId: 'peer',
+            arbiterMode: 'hybrid',
+            kind: 'sequence',
+            state: 'accepted',
+            round: 1,
+            expiresAt: future,
+            terms: { reason: 'Wait for peer', dependencies: [terms] },
+            createdAt: now,
+            updatedAt: now,
+          },
+        ],
+        dependencies: [
+          {
+            ...terms,
+            depId: 'dependency',
+            tenantId,
+            scopeId: context.scopeId,
+            state: 'waiting',
+            createdAt: now,
+            updatedAt: now,
+          },
+        ],
+      };
+    };
+    const f = amendmentFixture([
+      { mode: 'hybrid', evaluatePlan, evaluateEvent: () => ({ kind: 'allow' }) },
+    ]);
+    f.store.insertCrewRun({ ...f.run, id: 'peer', state: 'executing' });
+    f.store.putSharedRun({
+      ...f.metadata,
+      runId: 'peer',
+      parentIssueId: 'peer-parent',
+      taskLabels: {},
+      coordination: undefined,
+    });
+    await f.planning.changeAmend('bearer', f.input, f.principal);
+    expect(f.store.listTasks(f.run.id).find((task) => task.id === 'existing-sibling')!.state).toBe(
+      'blocked',
+    );
+    expect(f.control.retireInvitation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        messageId: 'sibling-work',
+        taskId: 'existing-sibling',
+        state: 'retired',
+      }),
+      'cross-crew dependency added',
+    );
+    expect(f.store.listCrossCrewDependencies(tenantId, f.scope.scopeId)).toEqual([
+      expect.objectContaining({ dependentTaskId: 'existing-sibling', state: 'waiting' }),
+    ]);
+    expect(f.store.getCrewRun(tenantId, f.run.id)!.state).toBe('paused');
+  });
+
+  it.each(
+    (['findIssue', 'parent'] as const).flatMap((lookup) =>
+      (['credential', 'assignment', 'design'] as const).map((authority) => ({ lookup, authority })),
+    ),
+  )(
+    'rechecks $authority authority after $lookup without replay or graph writes',
+    async ({ lookup, authority }) => {
+      const f = amendmentFixture();
+      f.input.newTasks[0]!.existingIssueId = f.issue.id;
+      const revoke = () => {
+        const forbidden = () => {
+          throw new PostboxError('FORBIDDEN', 'authority revoked');
+        };
+        if (authority === 'credential')
+          f.collaborators.asyncCredential.mockImplementation(forbidden);
+        else if (authority === 'assignment')
+          f.collaborators.currentAssignment.mockImplementation(forbidden);
+        else
+          f.collaborators.designAuthorization.mockReturnValue({
+            ...f.design,
+            registryRevision: f.design.registryRevision + 1,
+          });
+      };
+      if (lookup === 'findIssue')
+        f.github.findIssue.mockImplementation(async () => {
+          revoke();
+          return f.issue;
+        });
+      else
+        f.github.parent.mockImplementation(async () => {
+          revoke();
+          return undefined;
+        });
+      const revision = f.store.getCrewRevision(tenantId, f.run.id);
+      const tasks = f.store.listTasks(f.run.id);
+      const records = f.store.listCrewRecords(tenantId, f.run.id);
+      const metadata = f.store.getSharedRun(tenantId, f.run.id);
+      await expect(f.planning.changeAmend('bearer', f.input, f.principal)).rejects.toMatchObject({
+        code: authority === 'design' ? 'DESIGN_NOT_ACCEPTED' : 'FORBIDDEN',
+      });
+      expect(f.store.getCrewRevision(tenantId, f.run.id)).toBe(revision);
+      expect(f.store.listTasks(f.run.id)).toEqual(tasks);
+      expect(f.store.listCrewRecords(tenantId, f.run.id)).toEqual(records);
+      expect(f.store.getSharedRun(tenantId, f.run.id)).toEqual(metadata);
+      expect(
+        f.store.getSharedRequest(tenantId, f.credential.id, 'change_amend', f.input.requestId),
+      ).toBeUndefined();
+      expect(f.control.notify).not.toHaveBeenCalled();
+    },
+  );
+
+  it('retires pending control messages and republishes only actionable changes with a retirement ledger', () => {
+    const f = amendmentFixture();
+    f.addChange('approved', 'owner_decision', 'approved');
+    f.addChange('declined', 'in_scope_prerequisite', 'declined');
+    f.addChange('applied', 'in_scope_prerequisite', 'applied');
+    f.addChange('pending-operator', 'owner_decision', 'pending');
+    f.metadata.planningAttempt = 2;
+    f.store.putSharedRun(f.metadata);
+    for (const [key, sharedControl] of [
+      ['retry', true],
+      ['unrelated', false],
+    ] as const) {
+      f.store.putCrewRecord({
+        tenantId,
+        crewRunId: f.run.id,
+        kind: 'retry',
+        key,
+        payload: {
+          shared: true,
+          sharedControl,
+          messageId: `old:${key}`,
+          changeRequestId: 'change',
+          planningAttempt: 1,
+        },
+        result: {},
+      });
+    }
+    for (const [index, key] of [
+      'change',
+      'approved',
+      'declined',
+      'applied',
+      'pending-operator',
+      'retry',
+      'unrelated',
+    ].entries()) {
+      f.store.insertDelivery({
+        id: `delivery:${key}`,
+        tenantId,
+        messageId: `old:${key}`,
+        recipientActorId: 'coordinator',
+        state: index === 1 ? 'acknowledged' : 'pending',
+        createdAt: now,
+        ackedAt: null,
+      });
+    }
+    const acknowledged = f.store.getDeliveryForMessageAndRecipient(
+      tenantId,
+      'old:approved',
+      'coordinator',
+    );
+    expect(f.planning.controlNotices(f.run.id).map((notice) => notice.messageId)).toEqual([
+      'old:change',
+      'old:approved',
+      'old:declined',
+      'old:applied',
+      'old:pending-operator',
+      'old:retry',
+    ]);
+    f.planning.resumePlanning(
+      f.credential,
+      f.context(),
+      'resume-correlation',
+      'recover',
+      'operator resumed planning',
+    );
+    expect(f.collaborators.publishInvitation).toHaveBeenCalledWith(
+      f.credential,
+      expect.objectContaining({ run: expect.objectContaining({ id: f.run.id }) }),
+      'planning',
+      'resume-correlation',
+      'recover',
+    );
+    expect(f.collaborators.publishInvitation.mock.invocationCallOrder[0]).toBeLessThan(
+      f.control.changeNotice.mock.invocationCallOrder[0]!,
+    );
+    expect(
+      f.control.changeNotice.mock.calls.map((call) => call[1].metadata.planningAttempt),
+    ).toEqual([2, 2]);
+    expect(f.control.changeNotice.mock.calls.map((call) => call[2])).toEqual([
+      'change',
+      'approved',
+    ]);
+    expect(
+      f.store.getDeliveryForMessageAndRecipient(tenantId, 'old:change', 'coordinator')!.state,
+    ).toBe('aged_out');
+    expect(
+      f.store.getDeliveryForMessageAndRecipient(tenantId, 'old:approved', 'coordinator'),
+    ).toEqual(acknowledged);
+    expect(
+      f.store.getDeliveryForMessageAndRecipient(tenantId, 'old:retry', 'coordinator')!.state,
+    ).toBe('aged_out');
+    expect(
+      f.store.getDeliveryForMessageAndRecipient(tenantId, 'old:unrelated', 'coordinator')!.state,
+    ).toBe('pending');
+    const retries = f.store
+      .listCrewRecords(tenantId, f.run.id)
+      .filter(
+        (record) => record.kind === 'retry' && record.key !== 'retry' && record.key !== 'unrelated',
+      );
+    expect(retries).toHaveLength(2);
+    expect(retries.map((record) => record.payload.planningAttempt)).toEqual([2, 2]);
+    expect(retries.map((record) => record.payload)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          shared: true,
+          sharedControl: true,
+          changeRequestId: 'change',
+          messageId: 'notice:change',
+          planningAttempt: 2,
+          retirementReason: 'operator resumed planning',
+          retiredControlMessages: [
+            'old:change',
+            'old:declined',
+            'old:applied',
+            'old:pending-operator',
+            'old:retry',
+          ],
+        }),
+      ]),
+    );
   });
 });
