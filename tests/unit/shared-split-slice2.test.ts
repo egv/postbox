@@ -89,6 +89,7 @@ import {
   type SharedQuestionsCollaborators,
 } from '../../src/services/shared/shared-questions';
 
+// Direct coverage for the slice-2 placement, planning, projection, and question collaborators.
 const scope = (patch: Partial<SharedScopeRecord> = {}): SharedScopeRecord => ({
   tenantId: 'shared:test',
   scopeId: 'scope',
