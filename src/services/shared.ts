@@ -1,3 +1,5 @@
+import { SharedLeases } from './shared-leases';
+import { SharedInvitations } from './shared-invitations';
 import { SharedVerificationJobs, verificationGrantAllows } from './shared-verification-jobs';
 export { DEFAULT_VERIFICATION_JOB_MAX_REPLACEMENTS } from './shared-verification-jobs';
 import {
@@ -161,13 +163,7 @@ import type { BusService } from './bus';
 import { Value } from '@sinclair/typebox/value';
 import type { WakeupRegistry } from './wakeup';
 import { logger } from '../obs/logger';
-import {
-  createHash,
-  createCipheriv,
-  createDecipheriv,
-  randomBytes,
-  timingSafeEqual,
-} from 'node:crypto';
+import { createHash, createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import type { Clock } from '../domain/clock';
 import type {
   BlackboardRunEntry,
@@ -637,6 +633,8 @@ function sharedFields<T extends SharedEnvelope>(
 export class SharedService {
   readonly tenantId: string;
   readonly webhooks: SharedReconciler;
+  private readonly leases: SharedLeases<ReturnType<SharedService['assignmentView']>>;
+  private readonly invitations: SharedInvitations;
   private readonly verificationJobs: SharedVerificationJobs<ReturnType<SharedService['status']>>;
   constructor(
     private readonly store: Store,
@@ -662,6 +660,89 @@ export class SharedService {
       this.crossCrewArbiters.set(arbiter.mode, arbiter);
     this.sharedRepoPaths = parseSharedRepoPaths(process.env[SHARED_REPO_PATHS_ENV]);
     this.tenantId = `shared:${config.collaborationId}`;
+    this.leases = new SharedLeases(store, clock, config, this.tenantId, actors, bus, {
+      authenticate: (bearer) => this.authenticate(bearer),
+      authorized: (credential, scopeId, operation, action) =>
+        this.authorized(credential, scopeId, operation, action),
+      boundRun: (credential, runId) => this.boundRun(credential, runId),
+      currentSession: (credential, scopeId, sessionId, generation) =>
+        this.currentSession(credential, scopeId, sessionId, generation),
+      grant: (credential, scope) => this.grant(credential, scope),
+      replay: (credential, operation, input, action) =>
+        this.replay(credential, operation, input, action),
+      role: (kind) => this.role(kind),
+      eligible: (credential, session, scope, metadata, invitation, options) =>
+        this.eligible(credential, session, scope, metadata, invitation, options),
+      waitingCandidateBaseContext: (scope, metadata, wc) =>
+        this.waitingCandidateBaseContext(scope, metadata, wc),
+      designAuthorization: (scope, runId, selector) =>
+        this.designAuthorization(scope, runId, selector),
+      assignmentArtifacts: (context, assignment) => this.assignmentArtifacts(context, assignment),
+      assignmentView: (context, assignment, token, verifiedWaitingCandidateIds) =>
+        this.assignmentView(context, assignment, token, verifiedWaitingCandidateIds),
+      buildC3WorkHeaderLine: (
+        context,
+        task,
+        assignmentId,
+        verifiedWaitingCandidateIds,
+        explicitWc,
+      ) =>
+        this.buildC3WorkHeaderLine(
+          context,
+          task,
+          assignmentId,
+          verifiedWaitingCandidateIds,
+          explicitWc,
+        ),
+      isEvidenceOnlyTask: (metadata, taskId) => this.isEvidenceOnlyTask(metadata, taskId),
+      prerequisites: (metadata, scope, task) => this.prerequisites(metadata, scope, task),
+      outcomeFor: (metadata, task) => this.outcomeFor(metadata, task),
+      independentQa: (scope, metadata, userId) => this.independentQa(scope, metadata, userId),
+      requiredChecks: (metadata, scope) => this.requiredChecks(metadata, scope),
+      changes: (runId) => this.changes(runId),
+      syncVerificationAlertIntentsInTx: (metadata, nowIso, nowMs) =>
+        this.syncVerificationAlertIntentsInTx(metadata, nowIso, nowMs),
+      retireInvitation: (invitation, reason) => this.retireInvitation(invitation, reason),
+      notify: (scopeId) => this.notify(scopeId),
+      hasRole,
+    });
+    this.invitations = new SharedInvitations(store, clock, this.tenantId, actors, bus, wakeup, {
+      authenticate: (bearer) => this.authenticate(bearer),
+      authorized: (credential, scopeId, operation, action) =>
+        this.authorized(credential, scopeId, operation, action),
+      changes: (runId) => this.changes(runId),
+      childResultsDeliveryOpen: (metadata) => this.childResultsDeliveryOpen(metadata),
+      controlNotices: (runId) => this.controlNotices(runId),
+      currentSession: (credential, scopeId, sessionId, generation) =>
+        this.currentSession(credential, scopeId, sessionId, generation),
+      designAuthorization: (scope, runId, selector) =>
+        this.designAuthorization(scope, runId, selector),
+      eligible: (credential, session, scope, metadata, invitation, options) =>
+        this.eligible(credential, session, scope, metadata, invitation, options),
+      ensureChildResultNotice: (credential, scope, metadata, outcome, operation, correlationId) =>
+        this.ensureChildResultNotice(
+          credential,
+          scope,
+          metadata,
+          outcome,
+          operation,
+          correlationId,
+        ),
+      hasRole,
+      isOwnedActiveClaimedInvitation: (metadata, session, invitation) =>
+        this.isOwnedActiveClaimedInvitation(metadata, session, invitation),
+      leaseExpired: (assignment) => this.leaseExpired(assignment),
+      notify: (scopeId) => this.notify(scopeId),
+      observeLeases: (metadata) => this.observeLeases(metadata),
+      outcomeFor: (metadata, task) => this.outcomeFor(metadata, task),
+      qaCapabilitiesOf: (metadata) => this.qaCapabilitiesOf(metadata),
+      replay: (credential, operation, input, action) =>
+        this.replay(credential, operation, input, action),
+      role: (kind) => this.role(kind),
+      scope: (credential, scopeId) => this.scope(credential, scopeId),
+      waitingCandidateBaseContext: (scope, metadata, wc) =>
+        this.waitingCandidateBaseContext(scope, metadata, wc),
+    });
     this.verificationJobs = new SharedVerificationJobs(store, clock, config, this.tenantId, {
       authenticate: (bearer) => this.authenticate(bearer),
       boundRun: (credential, runId) => this.boundRun(credential, runId),
@@ -5468,94 +5549,14 @@ export class SharedService {
     return changed;
   }
   private held(assignment: Coordination.SharedAssignmentRecord) {
-    return assignment.state === 'active' || assignment.state === 'suspect';
+    return this.leases.held(assignment);
   }
   /** Observation fences unsafe authority; it never requeues native work or releases capacity. */
   private observeLeases(metadata: Coordination.SharedRunRecord) {
-    if (!metadata.coordination) return;
-    let changed = false;
-    for (const assignment of metadata.coordination.assignments) {
-      if (assignment.state !== 'active') continue;
-      const session = this.store.getSharedSession(this.tenantId, assignment.sessionId);
-      if (
-        !this.leaseExpired(assignment) &&
-        session?.status === 'active' &&
-        session.generation === assignment.generation &&
-        Date.parse(session.expiresAt) > this.clock.now().getTime()
-      )
-        continue;
-      assignment.state = 'suspect';
-      if (assignment.kind === 'planning') metadata.planningState = 'suspect';
-      assignment.updatedAt = this.clock.now().toISOString();
-      if (
-        !metadata.coordination.quarantines.some((q) => q.assignmentId === assignment.assignmentId)
-      )
-        metadata.coordination.quarantines.push({
-          assignmentId: assignment.assignmentId,
-          scopeId: assignment.scopeId,
-          poolId: assignment.poolId,
-          hostId: assignment.hostId,
-          workspaceId: assignment.workspaceId,
-          reason: 'lease or host session no longer current; explicit recovery required',
-        });
-      changed = true;
-    }
-    const nowMs = this.clock.now().getTime();
-    const nowIso = new Date(nowMs).toISOString();
-    for (const job of metadata.coordination.verificationJobs ?? []) {
-      for (const gen of job.generations) {
-        if (gen.state !== 'active') continue;
-        const session = this.store.getSharedSession(this.tenantId, gen.sessionId);
-        const expired = [
-          gen.leaseExpiresAt,
-          gen.noProgressDeadlineAt,
-          gen.continuousDeadlineAt,
-        ].some((time) => nowMs >= Date.parse(time));
-        if (
-          !expired &&
-          session?.status === 'active' &&
-          session.generation === gen.sessionGeneration &&
-          Date.parse(session.expiresAt) > nowMs
-        )
-          continue;
-        gen.state = 'suspect';
-        gen.updatedAt = nowIso;
-        if (
-          job.latestGeneration === gen.generation &&
-          (job.state === 'leased' || job.state === 'pending')
-        ) {
-          job.state = 'suspect';
-        }
-        job.eligibilityGeneration += 1;
-        job.updatedAt = nowIso;
-        const quarantineId = `vjob:${job.jobId}:g${gen.generation}`;
-        if (!metadata.coordination.quarantines.some((q) => q.assignmentId === quarantineId)) {
-          metadata.coordination.quarantines.push({
-            assignmentId: quarantineId,
-            scopeId: job.scopeId,
-            poolId: gen.poolId,
-            hostId: gen.hostId,
-            workspaceId: gen.workspaceId ?? `vjob-scratch:${job.jobId}`,
-            reason:
-              'verification job lease or host session no longer current; explicit recovery required',
-            recordKind: 'verification_job',
-            jobId: job.jobId,
-            generation: gen.generation,
-          });
-        }
-        changed = true;
-      }
-    }
-    if (this.syncVerificationAlertIntentsInTx(metadata, nowIso, nowMs)) changed = true;
-    if (changed) this.store.putSharedRun(metadata);
+    return this.leases.observeLeases(metadata);
   }
   private leaseExpired(assignment: Coordination.SharedAssignmentRecord): boolean {
-    const now = this.clock.now().getTime();
-    return [
-      assignment.leaseExpiresAt,
-      assignment.noProgressDeadlineAt,
-      assignment.continuousDeadlineAt,
-    ].some((time) => now >= Date.parse(time));
+    return this.leases.leaseExpired(assignment);
   }
   private designAuthorization(
     scope: SharedScopeRecord,
@@ -6626,81 +6627,16 @@ export class SharedService {
     context: SharedRunContext,
     kind: Coordination.SharedAssignmentKind,
   ) {
-    const role = this.role(kind);
-    const identity = context.metadata.memberIdentities.find(
-      (m) => m.sessionId === session.sessionId && m.role === role,
-    );
-    const now = this.clock.now().toISOString();
-    if (identity) {
-      const member = this.store.getCrewMember(this.tenantId, identity.memberId);
-      if (!member) throw new PostboxError('INTERNAL', 'member missing');
-      this.store.updateCrewMember({
-        ...member,
-        state: 'active',
-        currentActivity: role,
-        lastHeartbeatAt: now,
-      });
-      return identity;
-    }
-    const actor = this.authorized(credential, context.scope.scopeId, 'claim', () =>
-      this.actors.register(this.tenantId, { displayName: 'shared ' + role, kind: 'agent' }),
-    );
-    const created = {
-      memberId: actor.id,
-      sessionId: session.sessionId,
-      role,
-      number: Math.max(0, ...context.metadata.memberIdentities.map((m) => m.number)) + 1,
-    };
-    context.metadata.memberIdentities.push(created);
-    this.store.insertCrewMember({
-      id: actor.id,
-      tenantId: this.tenantId,
-      crewRunId: context.run.id,
-      role,
-      bbThreadId: null,
-      state: 'active',
-      lastHeartbeatAt: now,
-      currentActivity: role,
-      createdAt: now,
-    });
-    return created;
+    return this.leases.member(credential, session, context, kind);
   }
   private workspaceKey(kind: Coordination.SharedAssignmentKind, taskId?: string) {
-    return kind + ':' + (taskId ?? 'control');
+    return this.leases.workspaceKey(kind, taskId);
   }
   private heldVerificationGenerations() {
-    return this.store
-      .listSharedRuns(this.tenantId)
-      .flatMap((run) => run.coordination?.verificationJobs ?? [])
-      .flatMap((job) =>
-        job.generations
-          .filter((gen) => gen.state === 'active' || gen.state === 'suspect')
-          .map((gen) => ({ job, gen })),
-      );
+    return this.leases.heldVerificationGenerations();
   }
   private heldCapacityUnits(filter: { poolId?: string; hostId?: string; runId?: string }): number {
-    let count = 0;
-    for (const run of this.store.listSharedRuns(this.tenantId)) {
-      const coord = run.coordination;
-      if (!coord) continue;
-      for (const a of coord.assignments) {
-        if (!this.held(a)) continue;
-        if (filter.poolId !== undefined && a.poolId !== filter.poolId) continue;
-        if (filter.hostId !== undefined && a.hostId !== filter.hostId) continue;
-        if (filter.runId !== undefined && a.runId !== filter.runId) continue;
-        count += 1;
-      }
-      for (const job of coord.verificationJobs ?? []) {
-        for (const gen of job.generations) {
-          if (gen.state !== 'active' && gen.state !== 'suspect') continue;
-          if (filter.poolId !== undefined && gen.poolId !== filter.poolId) continue;
-          if (filter.hostId !== undefined && gen.hostId !== filter.hostId) continue;
-          if (filter.runId !== undefined && job.runId !== filter.runId) continue;
-          count += 1;
-        }
-      }
-    }
-    return count;
+    return this.leases.heldCapacityUnits(filter);
   }
   private chooseWorkspace(
     context: SharedRunContext,
@@ -6709,48 +6645,7 @@ export class SharedService {
     kind: Coordination.SharedAssignmentKind,
     taskId?: string,
   ): string {
-    const grant = this.grant(credential, context.scope);
-    const all = this.store
-      .listSharedRuns(this.tenantId)
-      .flatMap((run) => run.coordination?.assignments ?? [])
-      .filter((a) => this.held(a));
-    const heldVjobs = this.heldVerificationGenerations();
-    if (
-      this.heldCapacityUnits({ poolId: session.poolId }) >=
-        Math.min(grant.maxConcurrent, credential.maxConcurrent) ||
-      this.heldCapacityUnits({ poolId: session.poolId, hostId: session.hostId }) >=
-        session.maxConcurrent ||
-      this.heldCapacityUnits({ runId: context.run.id }) >= context.scope.maxConcurrent
-    )
-      throw new PostboxError('CAPACITY_EXCEEDED', 'pool, host or run capacity unavailable');
-    const pinned = context.coordination.replacementWorkspaces?.[this.workspaceKey(kind, taskId)];
-    const quarantines = this.store
-      .listSharedRuns(this.tenantId)
-      .flatMap((run) => run.coordination?.quarantines ?? []);
-    const workspace = grant.workspaces.find(
-      (w) =>
-        session.workspaceIds.includes(w.id) &&
-        w.repositoryId === context.scope.repositoryId &&
-        (kind !== 'qa' || w.isolation === 'isolated') &&
-        (!pinned || w.id === pinned) &&
-        !all.some(
-          (a) =>
-            a.poolId === session.poolId && a.hostId === session.hostId && a.workspaceId === w.id,
-        ) &&
-        !heldVjobs.some(
-          ({ gen }) =>
-            gen.poolId === session.poolId &&
-            gen.hostId === session.hostId &&
-            gen.workspaceId === w.id,
-        ) &&
-        !quarantines.some(
-          (q) =>
-            q.poolId === session.poolId && q.hostId === session.hostId && q.workspaceId === w.id,
-        ),
-    );
-    if (!workspace)
-      throw new PostboxError('CAPACITY_EXCEEDED', 'no safe granted workspace available');
-    return workspace.id;
+    return this.leases.chooseWorkspace(context, session, credential, kind, taskId);
   }
   private artifactAllowed(artifact: Coordination.SharedArtifact): boolean {
     try {
@@ -7085,446 +6980,14 @@ export class SharedService {
     input: Coordination.SharedClaimInput,
     principal: SharedPrincipal,
   ) {
-    const pre = this.store.transaction(() => {
-      const current = this.authenticate(bearer);
-      reject(
-        current.principal.userId === principal.userId &&
-          current.principal.poolId === principal.poolId,
-      );
-      const context = this.boundRun(current.credential, input.runId);
-      const invitation = context.coordination.invitations.find(
-        (i) => i.messageId === input.invitationMessageId,
-      );
-      if (!invitation || input.kind !== 'work' || !invitation.waitingCandidateId) {
-        return undefined;
-      }
-      const wc = context.coordination.waitingCandidates?.find(
-        (entry) => entry.waitingCandidateId === invitation.waitingCandidateId,
-      );
-      if (!wc || wc.resumeState !== 'checks_passed') return undefined;
-      const baseCtx = this.waitingCandidateBaseContext(context.scope, context.metadata, wc);
-      const baseAuth = evaluateWaitingCandidateBaseAuthoritySync(baseCtx.params);
-      if (baseAuth !== 'needs_ancestry_check') return undefined;
-      return {
-        waitingCandidateId: wc.waitingCandidateId,
-        driftKey: baseCtx.driftKey,
-        params: {
-          ...baseCtx.params,
-          scope: structuredClone(baseCtx.params.scope),
-          metadata: structuredClone(baseCtx.params.metadata),
-          wc: structuredClone(baseCtx.params.wc),
-          runGitState: baseCtx.params.runGitState
-            ? structuredClone(baseCtx.params.runGitState)
-            : undefined,
-          taskAttemptGit: baseCtx.params.taskAttemptGit
-            ? structuredClone(baseCtx.params.taskAttemptGit)
-            : undefined,
-          previousTaskAttemptGit: baseCtx.params.previousTaskAttemptGit
-            ? structuredClone(baseCtx.params.previousTaskAttemptGit)
-            : undefined,
-        },
-      };
-    });
-    const verifiedOk = pre ? await verifyWaitingCandidateBaseAuthority(pre.params) : false;
-    if (pre && !verifiedOk) {
-      throw new PostboxError(
-        'CONFLICT',
-        'preserved waiting candidate base SHA is no longer authorized',
-      );
-    }
-    return this.store.transaction(() => {
-      const current = this.authenticate(bearer);
-      reject(
-        current.principal.userId === principal.userId &&
-          current.principal.poolId === principal.poolId,
-      );
-      const verifiedIds = new Set<string>();
-      if (pre) {
-        const context = this.boundRun(current.credential, input.runId);
-        const wc = context.coordination.waitingCandidates?.find(
-          (entry) => entry.waitingCandidateId === pre.waitingCandidateId,
-        );
-        if (!wc) {
-          throw new PostboxError(
-            'CONFLICT',
-            'preserved waiting candidate drifted during claim verification',
-          );
-        }
-        const nowCtx = this.waitingCandidateBaseContext(context.scope, context.metadata, wc);
-        if (nowCtx.driftKey !== pre.driftKey) {
-          throw new PostboxError(
-            'CONFLICT',
-            'preserved waiting candidate base authority drifted during claim verification',
-          );
-        }
-        verifiedIds.add(pre.waitingCandidateId);
-      }
-      return this.claim(current.credential, input, verifiedIds);
-    });
+    return this.leases.claimAsync(bearer, input, principal);
   }
   private claim(
     credential: SharedCredential,
     input: Coordination.SharedClaimInput,
     verifiedWaitingCandidateIds?: ReadonlySet<string>,
   ) {
-    const context = this.boundRun(credential, input.runId);
-    reject(!context.metadata.reconciliation?.blocked, 'repository execution is quarantined');
-    if (['done', 'stopped', 'failed'].includes(context.run.state))
-      throw new PostboxError('STALE_ASSIGNMENT', 'run is closed');
-    const session = this.currentSession(
-      credential,
-      context.scope.scopeId,
-      input.sessionId,
-      input.generation,
-    );
-    reject(hasRole(session, this.role(input.kind)));
-    const invitation = context.coordination.invitations.find(
-      (i) => i.messageId === input.invitationMessageId,
-    );
-    if (!invitation || invitation.kind !== input.kind || invitation.state === 'retired')
-      throw new PostboxError('STALE_ASSIGNMENT', 'invitation is not current');
-    reject(
-      this.eligible(credential, session, context.scope, context.metadata, invitation, {
-        skipReadinessCheck: invitation.state === 'claimed',
-        verifiedWaitingCandidateIds,
-      }),
-    );
-    if (input.kind === 'planning') {
-      if (
-        invitation.planningAttempt !== input.expectedPlanningAttempt ||
-        context.metadata.planningAttempt !== input.expectedPlanningAttempt
-      )
-        throw new PostboxError('STALE_ASSIGNMENT', 'planning attempt changed');
-    } else if (input.kind === 'qa') {
-      if (
-        input.expectedAttempt !== invitation.attempt ||
-        input.expectedIntegrationSha !== invitation.reviewedIntegrationSha
-      )
-        throw new PostboxError('STALE_ASSIGNMENT', 'QA attempt or integration SHA changed');
-    } else if (
-      invitation.taskId !== input.taskId ||
-      invitation.attempt !== input.expectedAttempt ||
-      (input.kind === 'review' && invitation.sourceDigest !== input.expectedSourceDigest)
-    )
-      throw new PostboxError('STALE_ASSIGNMENT', 'task/source attempt changed');
-    if (input.kind === 'work' && this.isEvidenceOnlyTask(context.metadata, input.taskId))
-      throw new PostboxError(
-        'FORBIDDEN',
-        'evidence-only delivery fulfillment is disabled until A5/C2',
-      );
-    const design =
-      input.kind === 'planning'
-        ? this.designAuthorization(context.scope, input.runId, input.designReviewReceiptId)
-        : undefined;
-    if (invitation.state === 'claimed') {
-      const old = context.coordination.assignments.find(
-        (a) => a.assignmentId === invitation.assignmentId,
-      );
-      if (!old || old.sessionId !== session.sessionId || old.generation !== session.generation)
-        throw new PostboxError('CONFLICT', 'invitation already claimed');
-      if (old.state !== 'active' || this.leaseExpired(old))
-        throw new PostboxError('STALE_ASSIGNMENT', 'assignment is not active');
-      if (design && canonicalCrewPayload(old.designAuthorization) !== canonicalCrewPayload(design))
-        throw new PostboxError('DESIGN_NOT_ACCEPTED', 'design registry changed');
-      this.assignmentArtifacts(context, old);
-    }
-    return this.replay(credential, 'claim', { ...input, scopeId: context.scope.scopeId }, () => {
-      if (invitation.state !== 'active')
-        throw new PostboxError('CONFLICT', 'invitation already claimed');
-      if (['done', 'stopped', 'failed'].includes(context.run.state))
-        throw new PostboxError('STALE_ASSIGNMENT', 'run is closed');
-      let task: Task | undefined;
-      const resumingWc =
-        input.kind === 'work' && invitation.waitingCandidateId
-          ? context.coordination.waitingCandidates?.find(
-              (entry) => entry.waitingCandidateId === invitation.waitingCandidateId,
-            )
-          : undefined;
-      if (input.kind === 'work' || input.kind === 'review') {
-        task = this.store.getTask(this.tenantId, input.taskId);
-        if (!task || task.attempt !== input.expectedAttempt)
-          throw new PostboxError('STALE_ASSIGNMENT', 'task attempt changed');
-        if (resumingWc) {
-          if (
-            (resumingWc.resumeState !== 'checks_passed' &&
-              resumingWc.resumeState !== 'checks_failed') ||
-            task.state !== 'blocked'
-          ) {
-            throw new PostboxError(
-              'DEPENDENCY_BLOCKED',
-              'waiting candidate is not ready for producer resume',
-            );
-          }
-          if (resumingWc.resumeState === 'checks_passed') {
-            const baseCtx = this.waitingCandidateBaseContext(
-              context.scope,
-              context.metadata,
-              resumingWc,
-            );
-            const baseAuth = evaluateWaitingCandidateBaseAuthoritySync(baseCtx.params);
-            if (
-              baseAuth === 'unauthorized' ||
-              (baseAuth === 'needs_ancestry_check' &&
-                !verifiedWaitingCandidateIds?.has(resumingWc.waitingCandidateId))
-            ) {
-              throw new PostboxError(
-                'CONFLICT',
-                'preserved waiting candidate base SHA is no longer authorized',
-              );
-            }
-            validateWaitingCandidateAcceptedProofs({
-              config: this.config,
-              scope: context.scope,
-              metadata: context.metadata,
-              wc: resumingWc,
-              snapshotRequiredChecks: resumingWc.requiredChecks,
-              nowMs: this.clock.now().getTime(),
-            });
-          }
-        } else if (
-          input.kind === 'work' &&
-          (activeWaitingCandidateForTask(context.metadata, task) ||
-            task.state !== 'ready' ||
-            !this.prerequisites(context.metadata, context.scope, task))
-        ) {
-          throw new PostboxError('DEPENDENCY_BLOCKED', 'current accepted prerequisites required');
-        }
-        const claimRecheck =
-          input.kind === 'review' ? activeRecheckForTask(context.metadata, task) : undefined;
-        const reviewStateReady =
-          task.state === 'completed' ||
-          ((task.state === 'blocked' || task.state === 'needs_human') &&
-            claimRecheck?.state === 'review_ready' &&
-            invitation.attempt === task.attempt);
-        if (
-          input.kind === 'review' &&
-          (!reviewStateReady || !this.outcomeFor(context.metadata, task))
-        )
-          throw new PostboxError('DEPENDENCY_BLOCKED', 'current immutable outcome required');
-      }
-      if (
-        input.kind === 'qa' &&
-        context.coordination.assignments.some(
-          (prior) =>
-            prior.userId === credential.userId &&
-            prior.processInstanceId === input.processInstanceId,
-        )
-      )
-        throw new PostboxError('CONFLICT', 'QA requires a fresh process for each assignment');
-      const workspaceId = this.chooseWorkspace(context, session, credential, input.kind, task?.id);
-      if (input.kind === 'work' && task) {
-        this.buildC3WorkHeaderLine(
-          context,
-          task,
-          resumingWc?.originalAssignmentId,
-          verifiedWaitingCandidateIds,
-          resumingWc,
-        );
-      }
-      if (resumingWc && task) {
-        const orig = context.coordination.assignments.find(
-          (entry) => entry.assignmentId === resumingWc.originalAssignmentId,
-        );
-        if (
-          !orig ||
-          orig.kind !== 'work' ||
-          orig.state !== 'waiting_verification' ||
-          orig.userId !== credential.userId ||
-          orig.poolId !== session.poolId ||
-          orig.hostId !== session.hostId ||
-          orig.agentId !== session.agentId ||
-          orig.memberId !== resumingWc.originalProducerMemberId
-        ) {
-          throw new PostboxError(
-            'STALE_ASSIGNMENT',
-            'original waiting assignment cannot be resumed by this session',
-          );
-        }
-        const now = this.clock.now().getTime();
-        const time = new Date(now).toISOString();
-        const token = randomBytes(32).toString('base64url');
-        orig.credentialId = credential.id;
-        orig.sessionId = session.sessionId;
-        orig.generation = session.generation;
-        orig.workspaceId = workspaceId;
-        orig.tokenHash = sha256(token);
-        orig.processInstanceId = input.processInstanceId;
-        orig.leaseRevision += 1;
-        orig.renewSequence = 0;
-        orig.progressSequence = 0;
-        orig.progressDigest = null;
-        orig.leaseExpiresAt = new Date(now + 60_000).toISOString();
-        orig.renewBy = new Date(now + 20_000).toISOString();
-        orig.noProgressDeadlineAt = new Date(
-          now + (this.config.leasePolicy?.noProgressMs ?? 900_000),
-        ).toISOString();
-        orig.continuousDeadlineAt = new Date(
-          now + (this.config.leasePolicy?.continuousMs ?? 14_400_000),
-        ).toISOString();
-        orig.state = 'active';
-        orig.updatedAt = time;
-        orig.invitationMessageId = invitation.messageId;
-        invitation.state = 'claimed';
-        invitation.assignmentId = orig.assignmentId;
-        invitation.sessionId = session.sessionId;
-        resumingWc.resumeIncarnationId = newId();
-        resumingWc.resumedTokenHash = orig.tokenHash;
-        resumingWc.resumedProcessInstanceId = orig.processInstanceId;
-        resumingWc.resumedSessionId = orig.sessionId;
-        resumingWc.resumedGeneration = orig.generation;
-        delete resumingWc.recordedResumeIncarnationId;
-        delete resumingWc.recordedLeaseRevision;
-        delete resumingWc.recordedAt;
-        delete resumingWc.recordedProofDigest;
-        resumingWc.resumedAt = time;
-        resumingWc.updatedAt = time;
-        context.metadata.waitReason = 'none';
-        this.store.updateTask({
-          ...task,
-          state: 'claimed',
-          claimedBy: orig.memberId,
-          updatedAt: time,
-        });
-        orig.confirmationMessageId = this.authorized(
-          credential,
-          context.scope.scopeId,
-          'claim',
-          () =>
-            this.bus.send(
-              { tenantId: this.tenantId, actorId: context.coordination.coordinatorActorId },
-              {
-                destKind: 'actor',
-                dest: orig.memberId,
-                type: 'event',
-                correlationId: input.correlationId,
-                body: {
-                  scopeId: context.scope.scopeId,
-                  runId: input.runId,
-                  kind: 'assignment',
-                  summary: 'Authoritative resumed work assignment',
-                  taskId: task.id,
-                  attempt: task.attempt,
-                  assignmentId: orig.assignmentId,
-                  generation: session.generation,
-                  assignmentKind: 'work',
-                  createdAt: time,
-                },
-              },
-            ),
-        ).messageId;
-        this.store.putSharedRun(context.metadata);
-        this.notify(context.scope.scopeId);
-        return this.assignmentView(context, orig, token, verifiedWaitingCandidateIds);
-      }
-      const member = this.member(credential, session, context, input.kind);
-      const now = this.clock.now().getTime();
-      const time = new Date(now).toISOString();
-      const outcome = task && this.outcomeFor(context.metadata, task);
-      const token = randomBytes(32).toString('base64url');
-      context.metadata.requiredChecks ??= [...context.scope.requiredChecks];
-      const assignment: Coordination.SharedAssignmentRecord = {
-        assignmentId: newId(),
-        kind: input.kind,
-        runId: input.runId,
-        scopeId: context.scope.scopeId,
-        ...(input.kind === 'planning'
-          ? { planningAttempt: input.expectedPlanningAttempt, designAuthorization: design }
-          : input.kind === 'qa'
-            ? {
-                attempt: input.expectedAttempt,
-                reviewedIntegrationSha: input.expectedIntegrationSha,
-              }
-            : { taskId: task!.id, attempt: task!.attempt }),
-        credentialId: credential.id,
-        userId: credential.userId,
-        poolId: session.poolId,
-        hostId: session.hostId,
-        agentId: session.agentId,
-        sessionId: session.sessionId,
-        generation: session.generation,
-        memberId: member.memberId,
-        workspaceId,
-        tokenHash: sha256(token),
-        processInstanceId: input.processInstanceId,
-        leaseRevision: 0,
-        renewSequence: 0,
-        progressSequence: 0,
-        progressDigest: null,
-        leaseExpiresAt: new Date(now + 60_000).toISOString(),
-        renewBy: new Date(now + 20_000).toISOString(),
-        noProgressDeadlineAt: new Date(
-          now + (this.config.leasePolicy?.noProgressMs ?? 900_000),
-        ).toISOString(),
-        continuousDeadlineAt: new Date(
-          now + (this.config.leasePolicy?.continuousMs ?? 14_400_000),
-        ).toISOString(),
-        state: 'active',
-        requiredChecks: [...this.requiredChecks(context.metadata, context.scope)],
-        ...(input.kind === 'review'
-          ? { sourceDigest: outcome!.sourceDigest, checksDigest: outcome!.checksDigest }
-          : {}),
-        createdAt: time,
-        updatedAt: time,
-        invitationMessageId: invitation.messageId,
-      };
-      delete context.coordination.replacementWorkspaces?.[this.workspaceKey(input.kind, task?.id)];
-      context.coordination.assignments.push(assignment);
-      invitation.state = 'claimed';
-      invitation.assignmentId = assignment.assignmentId;
-      invitation.sessionId = session.sessionId;
-      if (input.kind === 'planning')
-        context.metadata.planningState = this.store.listTasks(input.runId).length
-          ? 'planned'
-          : 'claimed';
-      else if (input.kind === 'qa') context.metadata.waitReason = 'none';
-      else if (input.kind === 'work')
-        this.store.updateTask({
-          ...task!,
-          state: 'claimed',
-          claimedBy: member.memberId,
-          updatedAt: time,
-        });
-      if (input.kind !== 'planning')
-        assignment.confirmationMessageId = this.authorized(
-          credential,
-          context.scope.scopeId,
-          'claim',
-          () =>
-            this.bus.send(
-              { tenantId: this.tenantId, actorId: context.coordination.coordinatorActorId },
-              {
-                destKind: 'actor',
-                dest: member.memberId,
-                type: 'event',
-                correlationId: input.correlationId,
-                body: {
-                  scopeId: context.scope.scopeId,
-                  runId: input.runId,
-                  kind:
-                    input.kind === 'qa'
-                      ? 'qa_assigned'
-                      : input.kind === 'work'
-                        ? 'assignment'
-                        : 'review_assigned',
-                  summary: 'Authoritative ' + input.kind + ' assignment',
-                  ...(input.kind === 'qa'
-                    ? {
-                        attempt: input.expectedAttempt,
-                        reviewedIntegrationSha: input.expectedIntegrationSha,
-                      }
-                    : { taskId: task!.id, attempt: task!.attempt }),
-                  assignmentId: assignment.assignmentId,
-                  generation: session.generation,
-                  assignmentKind: input.kind,
-                  createdAt: time,
-                },
-              },
-            ),
-        ).messageId;
-      this.store.putSharedRun(context.metadata);
-      this.notify(context.scope.scopeId);
-      return this.assignmentView(context, assignment, token, verifiedWaitingCandidateIds);
-    });
+    return this.leases.claim(credential, input, verifiedWaitingCandidateIds);
   }
   private notify(scopeId: string) {
     this.store.afterCommit(() => {
@@ -7545,842 +7008,20 @@ export class SharedService {
     kind: Coordination.SharedAssignmentKind,
     terminal?: 'completed' | 'reviewed',
   ): SharedAssignmentContext {
-    const context = this.boundRun(credential, input.runId);
-    const session = this.currentSession(
-      credential,
-      context.scope.scopeId,
-      input.sessionId,
-      input.generation,
-    );
-    const assignment = context.coordination.assignments.find(
-      (a) => a.assignmentId === input.assignmentId,
-    );
-    if (
-      !assignment ||
-      assignment.kind !== kind ||
-      assignment.credentialId !== credential.id ||
-      assignment.userId !== credential.userId ||
-      assignment.poolId !== session.poolId ||
-      assignment.hostId !== session.hostId ||
-      assignment.agentId !== session.agentId ||
-      assignment.sessionId !== session.sessionId ||
-      assignment.generation !== session.generation ||
-      assignment.processInstanceId !== input.processInstanceId ||
-      !timingSafeEqual(
-        Buffer.from(assignment.tokenHash, 'hex'),
-        Buffer.from(sha256(input.token), 'hex'),
-      )
-    )
-      throw new PostboxError('STALE_ASSIGNMENT', 'assignment owner/process/token is not current');
-    if (assignment.state !== 'active' && assignment.state !== terminal)
-      throw new PostboxError('STALE_ASSIGNMENT', 'assignment is fenced or suspect');
-    if (
-      assignment.state === 'active' &&
-      (this.leaseExpired(assignment) || ['done', 'stopped', 'failed'].includes(context.run.state))
-    )
-      throw new PostboxError('STALE_ASSIGNMENT', 'assignment lease or run expired');
-    reject(
-      hasRole(session, this.role(kind)) && session.workspaceIds.includes(assignment.workspaceId),
-    );
-    if (kind === 'planning') {
-      if (
-        assignment.planningAttempt !== context.metadata.planningAttempt ||
-        input.planningAttempt !== assignment.planningAttempt
-      )
-        throw new PostboxError('STALE_ASSIGNMENT', 'planning attempt changed');
-      const design = this.designAuthorization(
-        context.scope,
-        input.runId,
-        assignment.designAuthorization!.receiptId,
-      );
-      if (canonicalCrewPayload(design) !== canonicalCrewPayload(assignment.designAuthorization))
-        throw new PostboxError('DESIGN_NOT_ACCEPTED', 'design authorization changed');
-    } else if (kind === 'qa') {
-      if (
-        input.attempt !== assignment.attempt ||
-        input.expectedIntegrationSha !== assignment.reviewedIntegrationSha ||
-        (assignment.state === 'active' &&
-          (context.metadata.qaState !== 'in_qa' ||
-            assignment.attempt !== context.metadata.qaAttempt ||
-            assignment.reviewedIntegrationSha !== context.metadata.reviewedIntegrationSha ||
-            !this.independentQa(context.scope, context.metadata, credential.userId)))
-      )
-        throw new PostboxError('STALE_ASSIGNMENT', 'QA attempt or integration SHA changed');
-    } else {
-      const task = this.store.getTask(this.tenantId, assignment.taskId!);
-      if (
-        !task ||
-        task.attempt !== assignment.attempt ||
-        input.taskId !== task.id ||
-        input.attempt !== task.attempt
-      )
-        throw new PostboxError('STALE_ASSIGNMENT', 'task attempt changed');
-      if (kind === 'review') {
-        const outcome = this.outcomeFor(context.metadata, task);
-        if (
-          !outcome ||
-          outcome.sourceDigest !== assignment.sourceDigest ||
-          outcome.checksDigest !== assignment.checksDigest
-        )
-          throw new PostboxError('STALE_ASSIGNMENT', 'review source/checks changed');
-      }
-    }
-    return { ...context, session, assignment };
+    return this.leases.currentAssignment(credential, input, kind, terminal);
   }
   private renewLease(credential: SharedCredential, input: Coordination.SharedLeaseRenewInput) {
-    const context = this.currentAssignment(credential, input, input.kind);
-    const assignment = context.assignment;
-    return this.replay(
-      credential,
-      'lease_renew',
-      { ...input, scopeId: context.scope.scopeId },
-      () => {
-        if (
-          input.expectedLeaseRevision !== assignment.leaseRevision ||
-          input.renewSequence !== assignment.renewSequence + 1
-        )
-          throw new PostboxError('STALE_REVISION', 'lease revision/sequence changed');
-        if (
-          !Number.isSafeInteger(input.progressSequence) ||
-          input.progressSequence < assignment.progressSequence ||
-          (input.progressSequence === assignment.progressSequence &&
-            (input.progressDigest ?? null) !== assignment.progressDigest) ||
-          (input.progressSequence > assignment.progressSequence &&
-            (!input.progressDigest || input.progressDigest === assignment.progressDigest))
-        )
-          throw new PostboxError('CONFLICT', 'progress sequence/digest mismatch');
-        const progressAdvanced = input.progressSequence > assignment.progressSequence;
-        const previous = assignment.progress;
-        const { phase, summary, lastProgressAt } = input;
-        const reportedAt = lastProgressAt === undefined ? undefined : Date.parse(lastProgressAt);
-        if (
-          !progressAdvanced &&
-          ((phase !== undefined && phase !== previous?.phase) ||
-            (summary !== undefined && summary !== previous?.summary) ||
-            (reportedAt !== undefined && reportedAt !== Date.parse(previous?.lastProgressAt ?? '')))
-        )
-          throw new PostboxError('CONFLICT', 'new progress metadata requires a new checkpoint');
-        const now = this.clock.now().getTime();
-        const noProgressWindow = this.config.leasePolicy?.noProgressMs ?? 900_000;
-        const idlePlannedStandby =
-          assignment.kind === 'planning' &&
-          context.metadata.planningState === 'planned' &&
-          input.processState === 'waiting' &&
-          !this.changes(context.metadata.runId).some(
-            (change) =>
-              change.view.state === 'approved' ||
-              (change.view.state === 'pending' &&
-                change.blocker.classification === 'in_scope_prerequisite'),
-          );
-        if (progressAdvanced) {
-          const previousAt = Date.parse(previous?.lastProgressAt ?? assignment.createdAt);
-          assignment.progress = {
-            ...previous,
-            ...(phase === undefined ? {} : { phase }),
-            ...(summary === undefined ? {} : { summary }),
-            lastProgressAt: new Date(
-              Math.min(now, Math.max(previousAt, reportedAt ?? now)),
-            ).toISOString(),
-          };
-          assignment.noProgressDeadlineAt = new Date(now + noProgressWindow).toISOString();
-        } else if (idlePlannedStandby) {
-          assignment.noProgressDeadlineAt = new Date(now + noProgressWindow).toISOString();
-        }
-        assignment.progressSequence = input.progressSequence;
-        assignment.progressDigest = input.progressDigest ?? null;
-        assignment.leaseRevision++;
-        assignment.renewSequence = input.renewSequence;
-        assignment.updatedAt = new Date(now).toISOString();
-        assignment.leaseExpiresAt = new Date(
-          Math.min(
-            now + 60_000,
-            Date.parse(assignment.noProgressDeadlineAt),
-            Date.parse(assignment.continuousDeadlineAt),
-          ),
-        ).toISOString();
-        assignment.renewBy = new Date(
-          Math.min(now + 20_000, Date.parse(assignment.leaseExpiresAt)),
-        ).toISOString();
-        this.store.putSharedRun(context.metadata);
-        return {
-          assignmentId: assignment.assignmentId,
-          kind: assignment.kind,
-          leaseRevision: assignment.leaseRevision,
-          leaseExpiresAt: assignment.leaseExpiresAt,
-          sessionExpiresAt: context.session.expiresAt,
-          processInstanceId: assignment.processInstanceId,
-          renewSequence: assignment.renewSequence,
-          progressSequence: assignment.progressSequence,
-          state: 'active',
-          noProgressDeadlineAt: assignment.noProgressDeadlineAt,
-          continuousDeadlineAt: assignment.continuousDeadlineAt,
-          renewBy: assignment.renewBy,
-        };
-      },
-    );
+    return this.leases.renewLease(credential, input);
   }
 
   private async inbox(bearer: string | undefined, input: Coordination.SharedInboxInput) {
-    const role = normalizeSharedRole(input.role);
-    const read = async () => {
-      const pending = this.store.transaction(() => {
-        const { credential } = this.authenticate(bearer);
-        const session = this.currentSession(
-          credential,
-          input.scopeId,
-          input.sessionId,
-          input.generation,
-        );
-        reject(hasRole(session, role));
-        const scope = this.scope(credential, input.scopeId);
-        const selected = new Map<string, string[]>();
-        const add = (actorId: string, messageId: string) => {
-          const ids = selected.get(actorId) ?? [];
-          ids.push(messageId);
-          selected.set(actorId, ids);
-        };
-        for (const metadata of this.store
-          .listSharedRuns(this.tenantId)
-          .filter((run) => run.scopeId === input.scopeId)) {
-          if (!metadata.coordination) continue;
-          this.observeLeases(metadata);
-          for (const invitation of metadata.coordination.invitations) {
-            if (invitation.state === 'retired' || this.role(invitation.kind) !== role) continue;
-            const ownedClaimed =
-              invitation.state === 'claimed'
-                ? this.isOwnedActiveClaimedInvitation(metadata, session, invitation)
-                : false;
-            if (invitation.state === 'claimed' && !ownedClaimed) continue;
-            const preWc =
-              invitation.kind === 'work' && invitation.waitingCandidateId
-                ? metadata.coordination.waitingCandidates?.find(
-                    (entry) => entry.waitingCandidateId === invitation.waitingCandidateId,
-                  )
-                : undefined;
-            const preCheckIds = new Set<string>();
-            if (preWc && preWc.resumeState === 'checks_passed') {
-              const preBaseCtx = this.waitingCandidateBaseContext(scope, metadata, preWc);
-              if (
-                evaluateWaitingCandidateBaseAuthoritySync(preBaseCtx.params) ===
-                'needs_ancestry_check'
-              ) {
-                preCheckIds.add(preWc.waitingCandidateId);
-              }
-            }
-            if (
-              !this.eligible(credential, session, scope, metadata, invitation, {
-                skipReadinessCheck: ownedClaimed,
-                verifiedWaitingCandidateIds: preCheckIds,
-              })
-            )
-              continue;
-            add(invitation.mailboxActorId, invitation.messageId);
-          }
-          if (role === 'planner') {
-            const control = metadata.coordination.assignments.find(
-              (a) =>
-                a.kind === 'planning' &&
-                a.sessionId === session.sessionId &&
-                a.generation === session.generation &&
-                a.planningAttempt === metadata.planningAttempt &&
-                a.state === 'active' &&
-                !this.leaseExpired(a),
-            );
-            if (control) {
-              const design = this.designAuthorization(
-                this.scope(credential, metadata.scopeId),
-                metadata.runId,
-                control.designAuthorization!.receiptId,
-              );
-              if (
-                canonicalCrewPayload(design) !== canonicalCrewPayload(control.designAuthorization)
-              )
-                throw new PostboxError(
-                  'DESIGN_NOT_ACCEPTED',
-                  'current coordinator design required',
-                );
-              for (const notice of this.controlNotices(metadata.runId)) {
-                const change = this.changes(metadata.runId).find(
-                  (c) => c.record.key === notice.changeRequestId,
-                );
-                if (
-                  !change ||
-                  !(
-                    change.view.state === 'approved' ||
-                    (change.view.state === 'pending' &&
-                      change.blocker.classification === 'in_scope_prerequisite')
-                  )
-                )
-                  continue;
-                const body = this.store.getMessage(this.tenantId, notice.messageId)?.body as
-                  Record<string, unknown> | undefined;
-                if (body?.planningAttempt === metadata.planningAttempt)
-                  add(metadata.coordination.coordinatorActorId, notice.messageId);
-              }
-              if (
-                session.protocolCapabilities?.includes(CHILD_RESULTS_PROTOCOL_V1) &&
-                this.childResultsDeliveryOpen(metadata)
-              ) {
-                const scopeForRun = this.scope(credential, metadata.scopeId);
-                let created = false;
-                for (const outcome of metadata.coordination.outcomes) {
-                  if (
-                    this.ensureChildResultNotice(
-                      credential,
-                      scopeForRun,
-                      metadata,
-                      outcome,
-                      'inbox',
-                      input.correlationId,
-                    )
-                  )
-                    created = true;
-                }
-                if (created) this.store.putSharedRun(metadata);
-                for (const notice of metadata.coordination.childResultNotices ?? []) {
-                  if (notice.planningAttempt === metadata.planningAttempt)
-                    add(metadata.coordination.coordinatorActorId, notice.messageId);
-                }
-              }
-            }
-          }
-          for (const assignment of metadata.coordination.assignments) {
-            if (
-              assignment.sessionId === session.sessionId &&
-              assignment.generation === session.generation &&
-              this.role(assignment.kind) === role &&
-              assignment.confirmationMessageId
-            )
-              add(assignment.memberId, assignment.confirmationMessageId);
-          }
-        }
-        const pendingBaseChecks: Array<{
-          waitingCandidateId: string;
-          runId: string;
-          driftKey: string;
-          params: Parameters<typeof verifyWaitingCandidateBaseAuthority>[0];
-        }> = [];
-        for (const metadata of this.store
-          .listSharedRuns(this.tenantId)
-          .filter((run) => run.scopeId === input.scopeId)) {
-          if (!metadata.coordination) continue;
-          for (const invitation of metadata.coordination.invitations) {
-            if (
-              invitation.state === 'retired' ||
-              invitation.kind !== 'work' ||
-              !invitation.waitingCandidateId
-            ) {
-              continue;
-            }
-            const wc = metadata.coordination.waitingCandidates?.find(
-              (entry) => entry.waitingCandidateId === invitation.waitingCandidateId,
-            );
-            if (!wc || wc.resumeState !== 'checks_passed') continue;
-            const baseCtx = this.waitingCandidateBaseContext(scope, metadata, wc);
-            if (
-              evaluateWaitingCandidateBaseAuthoritySync(baseCtx.params) === 'needs_ancestry_check'
-            ) {
-              pendingBaseChecks.push({
-                waitingCandidateId: wc.waitingCandidateId,
-                runId: metadata.runId,
-                driftKey: baseCtx.driftKey,
-                params: {
-                  ...baseCtx.params,
-                  scope: structuredClone(baseCtx.params.scope),
-                  metadata: structuredClone(baseCtx.params.metadata),
-                  wc: structuredClone(baseCtx.params.wc),
-                  runGitState: baseCtx.params.runGitState
-                    ? structuredClone(baseCtx.params.runGitState)
-                    : undefined,
-                  taskAttemptGit: baseCtx.params.taskAttemptGit
-                    ? structuredClone(baseCtx.params.taskAttemptGit)
-                    : undefined,
-                  previousTaskAttemptGit: baseCtx.params.previousTaskAttemptGit
-                    ? structuredClone(baseCtx.params.previousTaskAttemptGit)
-                    : undefined,
-                },
-              });
-            }
-          }
-        }
-        const reads = [...selected].map(([actorId, messageIds]) =>
-          this.authorized(credential, input.scopeId, 'inbox', () =>
-            this.bus.fetchSelected({ tenantId: this.tenantId, actorId }, messageIds),
-          ),
-        );
-        return { reads, actorId: session.actorId, pendingBaseChecks };
-      });
-      const items = (await Promise.all(pending.reads)).flat();
-      const verifiedBaseByWcId = new Map<string, { runId: string; driftKey: string }>();
-      for (const check of pending.pendingBaseChecks) {
-        if (await verifyWaitingCandidateBaseAuthority(check.params)) {
-          verifiedBaseByWcId.set(check.waitingCandidateId, {
-            runId: check.runId,
-            driftKey: check.driftKey,
-          });
-        }
-      }
-      const deliveries = this.store.transaction(() => {
-        const { credential } = this.authenticate(bearer);
-        const session = this.currentSession(
-          credential,
-          input.scopeId,
-          input.sessionId,
-          input.generation,
-        );
-        reject(hasRole(session, role));
-        const scope = this.scope(credential, input.scopeId);
-        const runs = this.store
-          .listSharedRuns(this.tenantId)
-          .filter((run) => run.scopeId === input.scopeId);
-        const result: Record<string, unknown>[] = [];
-        for (const item of items) {
-          const body = item.message.body as Record<string, unknown> | null;
-          if (!body || typeof body.runId !== 'string') continue;
-          const metadata = runs.find((run) => run.runId === body.runId);
-          if (!metadata?.coordination) continue;
-          const common = {
-            messageId: item.message.id,
-            correlationId: item.message.correlationId,
-            scopeId: input.scopeId,
-            runId: metadata.runId,
-            summary:
-              typeof body.summary === 'string'
-                ? body.summary.slice(0, 2048) || 'Shared coordination'
-                : 'Shared coordination',
-            createdAt: item.message.createdAt,
-          };
-          const invitation = metadata.coordination.invitations.find(
-            (i) => i.messageId === item.message.id,
-          );
-          const ownedClaimed =
-            invitation?.state === 'claimed'
-              ? this.isOwnedActiveClaimedInvitation(metadata, session, invitation)
-              : false;
-          if (
-            invitation &&
-            this.role(invitation.kind) === role &&
-            invitation.state !== 'retired' &&
-            (invitation.state !== 'claimed' || ownedClaimed) &&
-            this.eligible(credential, session, scope, metadata, invitation, {
-              skipReadinessCheck: ownedClaimed,
-              verifiedWaitingCandidateIds: (() => {
-                const ok = new Set<string>();
-                if (invitation.kind === 'work' && invitation.waitingCandidateId) {
-                  const rec = verifiedBaseByWcId.get(invitation.waitingCandidateId);
-                  const wc = metadata.coordination!.waitingCandidates?.find(
-                    (entry) => entry.waitingCandidateId === invitation.waitingCandidateId,
-                  );
-                  if (rec && rec.runId === metadata.runId && wc) {
-                    const nowCtx = this.waitingCandidateBaseContext(scope, metadata, wc);
-                    if (nowCtx.driftKey === rec.driftKey) ok.add(wc.waitingCandidateId);
-                  }
-                }
-                return ok;
-              })(),
-            })
-          ) {
-            if (invitation.kind === 'planning')
-              result.push({
-                ...common,
-                kind: 'planning_request',
-                planningAttempt: invitation.planningAttempt,
-              });
-            else if (invitation.kind === 'qa')
-              result.push({
-                ...common,
-                kind: 'qa_available',
-                attempt: invitation.attempt,
-                reviewedIntegrationSha: invitation.reviewedIntegrationSha,
-                capabilities: this.qaCapabilitiesOf(metadata),
-              });
-            else
-              result.push({
-                ...common,
-                kind: invitation.kind === 'work' ? 'work_available' : 'review_available',
-                taskId: invitation.taskId,
-                attempt: invitation.attempt,
-                capabilities:
-                  invitation.kind === 'work'
-                    ? metadata.taskLabels[invitation.taskId!]!.capabilities
-                    : metadata.taskLabels[invitation.taskId!]!.reviewCapabilities,
-                ...(invitation.kind === 'review'
-                  ? { sourceDigest: invitation.sourceDigest, checksDigest: invitation.checksDigest }
-                  : {}),
-              });
-            continue;
-          }
-          if (body.kind === 'change_request' && role === 'planner') {
-            const control = metadata.coordination.assignments.find(
-              (a) =>
-                a.kind === 'planning' &&
-                a.sessionId === session.sessionId &&
-                a.generation === session.generation &&
-                a.state === 'active' &&
-                a.planningAttempt === metadata.planningAttempt &&
-                !this.leaseExpired(a),
-            );
-            const notice = this.controlNotices(metadata.runId).find(
-              (n) => n.messageId === item.message.id,
-            );
-            const change = this.changes(metadata.runId).find(
-              (c) => c.record.key === notice?.changeRequestId,
-            );
-            if (
-              control &&
-              change &&
-              body.planningAttempt === metadata.planningAttempt &&
-              (change.view.state === 'approved' ||
-                (change.view.state === 'pending' &&
-                  change.blocker.classification === 'in_scope_prerequisite'))
-            ) {
-              const design = this.designAuthorization(
-                this.scope(credential, metadata.scopeId),
-                metadata.runId,
-                control.designAuthorization!.receiptId,
-              );
-              if (
-                canonicalCrewPayload(design) !== canonicalCrewPayload(control.designAuthorization)
-              )
-                throw new PostboxError(
-                  'DESIGN_NOT_ACCEPTED',
-                  'current coordinator design required',
-                );
-              result.push({
-                ...common,
-                kind: 'change_request',
-                planningAttempt: metadata.planningAttempt,
-                changeRequestId: change.record.key,
-                blocker: structuredClone(change.blocker),
-              });
-            }
-            continue;
-          }
-          if (body.kind === 'child_results_ready' && role === 'planner') {
-            if (
-              !session.protocolCapabilities?.includes(CHILD_RESULTS_PROTOCOL_V1) ||
-              !this.childResultsDeliveryOpen(metadata)
-            )
-              continue;
-            const control = metadata.coordination.assignments.find(
-              (a) =>
-                a.kind === 'planning' &&
-                a.sessionId === session.sessionId &&
-                a.generation === session.generation &&
-                a.state === 'active' &&
-                a.planningAttempt === metadata.planningAttempt &&
-                !this.leaseExpired(a),
-            );
-            const notice = metadata.coordination.childResultNotices?.find(
-              (n) =>
-                n.messageId === item.message.id && n.planningAttempt === metadata.planningAttempt,
-            );
-            const record =
-              notice &&
-              metadata.coordination.outcomes.find(
-                (o) =>
-                  o.taskId === notice.taskId &&
-                  o.attempt === notice.attempt &&
-                  o.assignmentId === notice.assignmentId,
-              );
-            if (control && notice && record && body.planningAttempt === metadata.planningAttempt) {
-              const design = this.designAuthorization(
-                this.scope(credential, metadata.scopeId),
-                metadata.runId,
-                control.designAuthorization!.receiptId,
-              );
-              if (
-                canonicalCrewPayload(design) !== canonicalCrewPayload(control.designAuthorization)
-              )
-                throw new PostboxError(
-                  'DESIGN_NOT_ACCEPTED',
-                  'current coordinator design required',
-                );
-              const checksPassed = record.checks.filter((c) => c.status === 'pass').length;
-              const checksFailed = record.checks.filter((c) => c.status === 'fail').length;
-              result.push({
-                ...common,
-                summary: 'Child outcome ready',
-                kind: 'child_results_ready',
-                planningAttempt: metadata.planningAttempt,
-                taskId: record.taskId,
-                attempt: record.attempt,
-                assignmentId: record.assignmentId,
-                outcome: record.outcome,
-                evidenceDigest: record.evidenceDigest,
-                ...(record.sourceDigest ? { sourceDigest: record.sourceDigest } : {}),
-                checksPassed,
-                checksFailed,
-                ...(record.outcome === 'failed'
-                  ? { failureCause: workerFailure(record.note).slice(0, 512) }
-                  : {}),
-                ...(record.blocker?.classification
-                  ? { blockerClassification: record.blocker.classification }
-                  : {}),
-                completedAt: record.completedAt,
-              });
-            }
-            continue;
-          }
-          if (
-            body.kind === 'assignment' ||
-            body.kind === 'review_assigned' ||
-            body.kind === 'qa_assigned' ||
-            body.kind === 'assignment_fenced'
-          ) {
-            const assignment = metadata.coordination.assignments.find(
-              (a) => a.assignmentId === body.assignmentId,
-            );
-            if (
-              !assignment ||
-              assignment.sessionId !== session.sessionId ||
-              assignment.generation !== session.generation ||
-              assignment.kind === 'planning' ||
-              this.role(assignment.kind) !== role
-            )
-              continue;
-            if (assignment.state === 'fenced' && body.kind !== 'assignment_fenced') continue;
-            const task = assignment.taskId && this.store.getTask(this.tenantId, assignment.taskId);
-            if (assignment.kind !== 'qa' && (!task || task.attempt !== assignment.attempt))
-              continue;
-            result.push({
-              ...common,
-              kind: body.kind,
-              ...(task
-                ? { taskId: task.id }
-                : { reviewedIntegrationSha: assignment.reviewedIntegrationSha }),
-              attempt: assignment.attempt,
-              assignmentId: assignment.assignmentId,
-              generation: assignment.generation,
-              assignmentKind: assignment.kind,
-            });
-          }
-        }
-        const batch: Record<string, unknown>[] = [];
-        const seen = new Set<unknown>();
-        let bytes = Buffer.byteLength(JSON.stringify({ deliveries: [] }), 'utf8');
-        for (const item of result) {
-          if (seen.has(item.messageId)) continue;
-          if (batch.length >= input.limit) break;
-          if (!Value.Check(sharedDefinition('InboxView'), { deliveries: [item] }))
-            throw new PostboxError('INTERNAL', 'invalid shared inbox notice');
-          const size = Buffer.byteLength(JSON.stringify(item), 'utf8') + (batch.length ? 1 : 0);
-          if (bytes + size > 512 * 1024) {
-            if (!batch.length)
-              throw new PostboxError('INTERNAL', 'shared inbox notice exceeds response budget');
-            break;
-          }
-          batch.push(item);
-          seen.add(item.messageId);
-          bytes += size;
-        }
-        return batch;
-      });
-      return { deliveries, actorId: pending.actorId };
-    };
-    let result = await read();
-    if (result.deliveries.length === 0 && input.waitMs > 0) {
-      const controller = new AbortController();
-      const waiting = this.wakeup.wait(result.actorId, input.waitMs, controller.signal);
-      try {
-        result = await read();
-        if (!result.deliveries.length) {
-          await waiting;
-          result = await read();
-        }
-      } finally {
-        controller.abort();
-      }
-    }
-    return { deliveries: result.deliveries };
+    return this.invitations.inbox(bearer, input);
   }
   private ackInbox(credential: SharedCredential, input: Coordination.SharedInboxAckInput) {
-    const role = normalizeSharedRole(input.role);
-    const session = this.currentSession(
-      credential,
-      input.scopeId,
-      input.sessionId,
-      input.generation,
-    );
-    reject(hasRole(session, role));
-    const scope = this.scope(credential, input.scopeId);
-    const runs = this.store
-      .listSharedRuns(this.tenantId)
-      .filter((run) => run.scopeId === scope.scopeId);
-    const recipients: Array<{ messageId: string; actorId: string }> = [];
-    for (const messageId of input.messageIds) {
-      let assignment: Coordination.SharedAssignmentRecord | undefined;
-      let actorId: string | undefined;
-      let metadata: Coordination.SharedRunRecord | undefined;
-      for (const run of runs) {
-        const childNotice = run.coordination?.childResultNotices?.find(
-          (n) => n.messageId === messageId,
-        );
-        if (childNotice && role === 'planner') {
-          if (!session.protocolCapabilities?.includes(CHILD_RESULTS_PROTOCOL_V1))
-            throw new PostboxError('FORBIDDEN', 'child-results-v1 capability required');
-          if (!this.childResultsDeliveryOpen(run))
-            throw new PostboxError('CONFLICT', 'run is not open for child result ack');
-          const body = this.store.getMessage(this.tenantId, messageId)?.body as
-            Record<string, unknown> | undefined;
-          const record = run.coordination?.outcomes.find(
-            (o) =>
-              o.taskId === childNotice.taskId &&
-              o.attempt === childNotice.attempt &&
-              o.assignmentId === childNotice.assignmentId,
-          );
-          assignment = run.coordination?.assignments.find(
-            (a) =>
-              a.kind === 'planning' &&
-              a.sessionId === session.sessionId &&
-              a.generation === session.generation &&
-              a.planningAttempt === run.planningAttempt &&
-              a.state === 'active',
-          );
-          if (
-            !record ||
-            body?.kind !== 'child_results_ready' ||
-            body?.planningAttempt !== run.planningAttempt ||
-            childNotice.planningAttempt !== run.planningAttempt
-          )
-            throw new PostboxError('CONFLICT', 'durable child outcome required before ack');
-          metadata = run;
-          actorId = run.coordination!.coordinatorActorId;
-          break;
-        }
-        const notice = this.controlNotices(run.runId).find((n) => n.messageId === messageId);
-        if (notice && role === 'planner') {
-          const body = this.store.getMessage(this.tenantId, messageId)?.body as
-            Record<string, unknown> | undefined;
-          const change = this.changes(run.runId).find(
-            (c) => c.record.key === notice.changeRequestId,
-          );
-          assignment = run.coordination?.assignments.find(
-            (a) =>
-              a.kind === 'planning' &&
-              a.sessionId === session.sessionId &&
-              a.generation === session.generation &&
-              a.planningAttempt === run.planningAttempt,
-          );
-          if (
-            !change ||
-            !['applied', 'declined'].includes(change.view.state) ||
-            body?.planningAttempt !== run.planningAttempt
-          )
-            throw new PostboxError('CONFLICT', 'durable change result required before ack');
-          metadata = run;
-          actorId = run.coordination!.coordinatorActorId;
-          break;
-        }
-        const invitation = run.coordination?.invitations.find(
-          (invite) => invite.messageId === messageId,
-        );
-        if (invitation) {
-          if (invitation.state !== 'claimed')
-            throw new PostboxError(
-              'STALE_ASSIGNMENT',
-              'only current invitation winner may acknowledge',
-            );
-          assignment = run.coordination!.assignments.find(
-            (a) => a.assignmentId === invitation.assignmentId,
-          );
-          actorId = invitation.mailboxActorId;
-          metadata = run;
-          break;
-        }
-        for (const member of run.memberIdentities.filter(
-          (m) => m.sessionId === session.sessionId && m.role === role,
-        )) {
-          if (
-            !this.store.getDeliveryForMessageAndRecipient(this.tenantId, messageId, member.memberId)
-          )
-            continue;
-          const message = this.store.getMessage(this.tenantId, messageId);
-          const body = message?.body as Record<string, unknown> | undefined;
-          if (
-            !body ||
-            !['assignment', 'review_assigned', 'qa_assigned', 'assignment_fenced'].includes(
-              String(body.kind),
-            )
-          )
-            continue;
-          assignment = run.coordination?.assignments.find(
-            (a) => a.assignmentId === body.assignmentId,
-          );
-          actorId = member.memberId;
-          metadata = run;
-          break;
-        }
-        if (assignment) break;
-      }
-      if (!assignment || !actorId || !metadata)
-        throw new PostboxError('FORBIDDEN', 'message not owned by this session');
-      if (
-        assignment.sessionId !== session.sessionId ||
-        assignment.generation !== session.generation ||
-        assignment.userId !== credential.userId ||
-        this.role(assignment.kind) !== role ||
-        assignment.state === 'fenced' ||
-        assignment.state === 'suspect'
-      )
-        throw new PostboxError('STALE_ASSIGNMENT', 'message assignment is not current');
-      if (assignment.kind === 'planning') {
-        if (
-          metadata.planningAttempt !== assignment.planningAttempt ||
-          metadata.planningState !== 'planned' ||
-          this.leaseExpired(assignment)
-        )
-          throw new PostboxError('STALE_ASSIGNMENT', 'planning result is not durably current');
-        const design = this.designAuthorization(
-          scope,
-          metadata.runId,
-          assignment.designAuthorization!.receiptId,
-        );
-        if (canonicalCrewPayload(design) !== canonicalCrewPayload(assignment.designAuthorization))
-          throw new PostboxError('DESIGN_NOT_ACCEPTED', 'design authorization changed');
-      } else if (assignment.kind === 'qa') {
-        if (
-          assignment.state !== 'reviewed' ||
-          !metadata.qaReports?.some(
-            (report) =>
-              report.attempt === assignment.attempt &&
-              report.reviewedIntegrationSha === assignment.reviewedIntegrationSha,
-          )
-        )
-          throw new PostboxError('CONFLICT', 'durable QA report required before acknowledgement');
-      } else {
-        const task = this.store.getTask(this.tenantId, assignment.taskId!);
-        if (!task || task.attempt !== assignment.attempt)
-          throw new PostboxError('STALE_ASSIGNMENT', 'message attempt changed');
-        if (assignment.state !== 'completed' && assignment.state !== 'reviewed')
-          throw new PostboxError('CONFLICT', 'durable result required before acknowledgement');
-        if (
-          assignment.kind === 'review' &&
-          this.outcomeFor(metadata, task)?.sourceDigest !== assignment.sourceDigest
-        )
-          throw new PostboxError('STALE_ASSIGNMENT', 'message source changed');
-      }
-      recipients.push({ messageId, actorId });
-    }
-    return this.replay(credential, 'inbox_ack', input, () => ({
-      acknowledged: recipients.flatMap((recipient) =>
-        this.authorized(credential, input.scopeId, 'inbox_ack', () =>
-          this.bus.ack({ tenantId: this.tenantId, actorId: recipient.actorId }, [
-            recipient.messageId,
-          ]),
-        ),
-      ),
-    }));
+    return this.invitations.ackInbox(credential, input);
   }
   private retireInvitation(invitation: Coordination.SharedInvitationRecord, reason: string) {
-    invitation.state = 'retired';
-    invitation.retirementReason = reason;
-    const delivery = this.store.getDeliveryForMessageAndRecipient(
-      this.tenantId,
-      invitation.messageId,
-      invitation.mailboxActorId,
-    );
-    if (delivery?.state === 'pending') this.store.setDeliveryState(delivery.id, 'aged_out', null);
+    return this.invitations.retireInvitation(invitation, reason);
   }
   private fenceAssignment(
     context: SharedRunContext,
@@ -8389,28 +7030,7 @@ export class SharedService {
     at: string,
     workspace: 'released' | 'unconfirmed' = 'unconfirmed',
   ) {
-    assignment.state = 'fenced';
-    assignment.updatedAt = at;
-    const { coordination } = context;
-    const member = this.store.getCrewMember(this.tenantId, assignment.memberId)!;
-    this.store.updateCrewMember({ ...member, state: 'dead', currentActivity: reason });
-    const invitation = coordination.invitations.find(
-      ({ messageId }) => messageId === assignment.invitationMessageId,
-    );
-    if (invitation && invitation.state !== 'retired') this.retireInvitation(invitation, reason);
-    const quarantine = coordination.quarantines.find(
-      (row) => row.assignmentId === assignment.assignmentId,
-    );
-    if (quarantine) quarantine.reason = reason;
-    else if (workspace === 'unconfirmed')
-      coordination.quarantines.push({
-        assignmentId: assignment.assignmentId,
-        scopeId: assignment.scopeId,
-        poolId: assignment.poolId,
-        hostId: assignment.hostId,
-        workspaceId: assignment.workspaceId,
-        reason,
-      });
+    return this.leases.fenceAssignment(context, assignment, reason, at, workspace);
   }
   private publishInvitation(
     credential: SharedCredential,
@@ -8420,93 +7040,14 @@ export class SharedService {
     operation: SharedOperation,
     task?: Task,
   ) {
-    const role = this.role(kind);
-    const outcome = task && this.outcomeFor(context.metadata, task);
-    const target =
-      kind === 'planning'
-        ? { planningAttempt: context.metadata.planningAttempt }
-        : kind === 'qa'
-          ? {
-              attempt: context.metadata.qaAttempt,
-              reviewedIntegrationSha: context.metadata.reviewedIntegrationSha,
-            }
-          : {
-              taskId: task!.id,
-              attempt: task!.attempt,
-              ...(kind === 'review'
-                ? { sourceDigest: outcome!.sourceDigest, checksDigest: outcome!.checksDigest }
-                : {}),
-            };
-    if (
-      context.coordination.invitations.some(
-        (invitation) =>
-          invitation.kind === kind &&
-          invitation.state !== 'retired' &&
-          Object.entries(target).every(
-            ([key, value]) => invitation[key as keyof typeof target] === value,
-          ),
-      )
-    )
-      return;
-    const mailbox = (role: string) =>
-      this.authorized(credential, context.scope.scopeId, operation, () =>
-        this.actors.register(this.tenantId, {
-          displayName: 'shared ' + role + ' discovery',
-          kind: 'agent',
-        }),
-      ).id;
-    if (role !== 'planner' && !context.scope.mailboxes?.[role]) {
-      context.scope.mailboxes ??= { worker: mailbox('worker'), reviewer: mailbox('reviewer') };
-      if (role === 'qa') context.scope.mailboxes.qa = mailbox('qa');
-      this.store.putSharedScope(context.scope);
-    }
-    const actorId =
-      role === 'planner'
-        ? context.coordination.coordinatorActorId
-        : context.scope.mailboxes![role]!;
-    const label = task && context.metadata.taskLabels[task.id];
-    const names = {
-      planning: 'planning_request',
-      work: 'work_available',
-      review: 'review_available',
-      qa: 'qa_available',
-    };
-    const body = {
-      scopeId: context.scope.scopeId,
-      runId: context.run.id,
-      kind: names[kind],
-      summary: label?.title ?? (kind === 'qa' ? 'Verify integrated run' : 'Scoped planning'),
-      createdAt: this.clock.now().toISOString(),
-      ...target,
-      ...(kind === 'planning'
-        ? {}
-        : {
-            capabilities:
-              kind === 'qa'
-                ? this.qaCapabilitiesOf(context.metadata)
-                : kind === 'review'
-                  ? label!.reviewCapabilities
-                  : (label?.capabilities ?? []),
-          }),
-    };
-    const sent = this.authorized(credential, context.scope.scopeId, operation, () =>
-      this.bus.send(
-        { tenantId: this.tenantId, actorId: context.coordination.coordinatorActorId },
-        { destKind: 'actor', dest: actorId, body, type: 'event', correlationId },
-      ),
-    );
-    context.coordination.invitations.push({
-      messageId: sent.messageId,
-      mailboxActorId: actorId,
+    return this.invitations.publishInvitation(
+      credential,
+      context,
       kind,
-      state: 'active',
-      eligibilityGeneration: ++context.coordination.invitationGeneration,
-      ...(kind === 'qa' && context.metadata.reviewedIntegrationTreeSha
-        ? { reviewedIntegrationTreeSha: context.metadata.reviewedIntegrationTreeSha }
-        : {}),
-      ...target,
-    });
-    this.notify(context.scope.scopeId);
+      correlationId,
+      operation,
+      task,
+    );
   }
   private publishWaitingCandidateResumeInvitation(
     credential: SharedCredential,
@@ -8516,66 +7057,14 @@ export class SharedService {
     correlationId: string,
     operation: SharedOperation,
   ) {
-    const coordination = metadata.coordination!;
-    const task = this.store.getTask(this.tenantId, wc.taskId);
-    if (!task || task.attempt !== wc.workAttempt) return;
-    if (
-      coordination.invitations.some(
-        (inv) =>
-          inv.kind === 'work' &&
-          inv.state !== 'retired' &&
-          inv.waitingCandidateId === wc.waitingCandidateId,
-      )
-    ) {
-      return;
-    }
-    const mailbox = () =>
-      this.authorized(credential, scope.scopeId, operation, () =>
-        this.actors.register(this.tenantId, {
-          displayName: 'shared worker discovery',
-          kind: 'agent',
-        }),
-      ).id;
-    if (!scope.mailboxes?.worker) {
-      scope.mailboxes ??= { worker: mailbox(), reviewer: mailbox() };
-      this.store.putSharedScope(scope);
-    }
-    const actorId = scope.mailboxes.worker;
-    const label = metadata.taskLabels[task.id];
-    const body = {
-      scopeId: scope.scopeId,
-      runId: metadata.runId,
-      kind: 'work_available',
-      summary: label?.title ?? 'Resume verified candidate',
-      createdAt: this.clock.now().toISOString(),
-      taskId: task.id,
-      attempt: task.attempt,
-      capabilities: label?.capabilities ?? [],
-    };
-    const sent = this.authorized(credential, scope.scopeId, operation, () =>
-      this.bus.send(
-        { tenantId: this.tenantId, actorId: coordination.coordinatorActorId },
-        { destKind: 'actor', dest: actorId, body, type: 'event', correlationId },
-      ),
+    return this.invitations.publishWaitingCandidateResumeInvitation(
+      credential,
+      scope,
+      metadata,
+      wc,
+      correlationId,
+      operation,
     );
-    coordination.invitations.push({
-      messageId: sent.messageId,
-      mailboxActorId: actorId,
-      kind: 'work',
-      state: 'active',
-      eligibilityGeneration: ++coordination.invitationGeneration,
-      taskId: task.id,
-      attempt: task.attempt,
-      waitingCandidateId: wc.waitingCandidateId,
-      originalAssignmentId: wc.originalAssignmentId,
-      originalProducerMemberId: wc.originalProducerMemberId,
-      originalProducerUserId: wc.originalProducerUserId,
-      baseSha: wc.baseSha,
-      commitSha: wc.commitSha,
-      treeSha: wc.treeSha,
-      requiredChecksDigest: wc.requiredChecksDigest,
-      workResumeState: wc.resumeState,
-    });
   }
   private publishRecoveredReviewInvitation(
     credential: SharedCredential,
@@ -8590,99 +7079,19 @@ export class SharedService {
     operation: SharedOperation,
     options: { invitationAttempt?: number; allowRecheckTaskStates?: boolean } = {},
   ) {
-    const coordination = metadata.coordination!;
-    const task = this.store.getTask(this.tenantId, target.taskId);
-    const inviteAttempt = options.invitationAttempt ?? target.workAttempt;
-    const validState = options.allowRecheckTaskStates
-      ? task &&
-        task.attempt === inviteAttempt &&
-        (task.state === 'blocked' || task.state === 'needs_human')
-      : task && task.attempt === target.workAttempt && task.state === 'completed';
-    if (!task || !validState) return;
-    if (
-      coordination.invitations.some(
-        (inv) =>
-          inv.kind === 'review' &&
-          inv.state !== 'retired' &&
-          inv.taskId === target.taskId &&
-          inv.attempt === inviteAttempt &&
-          inv.sourceDigest === target.sourceDigest &&
-          inv.checksDigest === outcome.checksDigest &&
-          inv.requiredChecksDigest === requiredChecksDigest &&
-          inv.stageCheckOutcomeSummary === summary,
-      )
-    ) {
-      return;
-    }
-    for (const inv of coordination.invitations) {
-      if (
-        inv.kind === 'review' &&
-        inv.state === 'active' &&
-        inv.taskId === target.taskId &&
-        inv.attempt === inviteAttempt &&
-        inv.sourceDigest === target.sourceDigest &&
-        inv.checksDigest === outcome.checksDigest &&
-        (inv.requiredChecksDigest !== requiredChecksDigest ||
-          inv.stageCheckOutcomeSummary !== summary)
-      ) {
-        inv.state = 'retired';
-        inv.retirementReason = 'verification_state_changed';
-      }
-    }
-    const mailbox = () =>
-      this.authorized(credential, scope.scopeId, operation, () =>
-        this.actors.register(this.tenantId, {
-          displayName: 'shared reviewer discovery',
-          kind: 'agent',
-        }),
-      ).id;
-    if (!scope.mailboxes?.reviewer) {
-      scope.mailboxes ??= { worker: mailbox(), reviewer: mailbox() };
-      this.store.putSharedScope(scope);
-    }
-    const actorId = scope.mailboxes.reviewer;
-    const label = metadata.taskLabels[task.id];
-    const body = {
-      scopeId: scope.scopeId,
-      runId: metadata.runId,
-      kind: 'review_available',
-      summary: label?.title ?? 'Independent review ready',
-      createdAt: this.clock.now().toISOString(),
-      taskId: task.id,
-      attempt: task.attempt,
-      sourceDigest: target.sourceDigest,
-      checksDigest: outcome.checksDigest,
-      capabilities: label?.reviewCapabilities ?? [],
-    };
-    const sent = this.authorized(credential, scope.scopeId, operation, () =>
-      this.bus.send(
-        { tenantId: this.tenantId, actorId: coordination.coordinatorActorId },
-        { destKind: 'actor', dest: actorId, body, type: 'event', correlationId },
-      ),
-    );
-    const failedJobIds = matchedJobs
-      .filter((entry) => entry.state === 'assertion_failed')
-      .map((entry) => entry.jobId);
-    coordination.invitations.push({
-      messageId: sent.messageId,
-      mailboxActorId: actorId,
-      kind: 'review',
-      state: 'active',
-      eligibilityGeneration: ++coordination.invitationGeneration,
-      taskId: task.id,
-      attempt: task.attempt,
-      sourceDigest: target.sourceDigest,
-      checksDigest: outcome.checksDigest,
-      originalProducerMemberId: target.originalProducerMemberId,
-      originalProducerUserId: target.originalProducerUserId,
-      baseSha: target.baseSha,
-      commitSha: target.commitSha,
-      treeSha: target.treeSha,
+    return this.invitations.publishRecoveredReviewInvitation(
+      credential,
+      scope,
+      metadata,
+      target,
+      outcome,
       requiredChecksDigest,
-      stageCheckOutcomeSummary: summary,
-      verificationJobIds: matchedJobs.map((entry) => entry.jobId),
-      ...(failedJobIds.length > 0 ? { failedJobIds } : {}),
-    });
+      summary,
+      matchedJobs,
+      correlationId,
+      operation,
+      options,
+    );
   }
   private evaluateReviewRecoveryJobsInTx(
     credential: SharedCredential,
@@ -8694,85 +7103,16 @@ export class SharedService {
     correlationId: string,
     operation: SharedOperation,
   ) {
-    if (metadata.effectiveVerificationPolicy?.policyDigest !== policyDigest) return;
-    const task = this.store.getTask(this.tenantId, target.taskId);
-    if (!task) return;
-    const activeRecheck = activeRecheckForTask(metadata, task);
-    const recheckMatched = Boolean(
-      activeRecheck &&
-      activeRecheck.sourceAttempt === target.workAttempt &&
-      activeRecheck.policyDigest === policyDigest &&
-      activeRecheck.requiredChecksDigest === requiredChecksDigest &&
-      (task.state === 'blocked' || task.state === 'needs_human'),
+    return this.invitations.evaluateReviewRecoveryJobsInTx(
+      credential,
+      scope,
+      metadata,
+      target,
+      policyDigest,
+      requiredChecksDigest,
+      correlationId,
+      operation,
     );
-    if (!recheckMatched && (task.attempt !== target.workAttempt || task.state !== 'completed')) {
-      return;
-    }
-    const outcome = this.outcomeFor(metadata, task);
-    if (!outcome || outcome.sourceDigest !== target.sourceDigest) return;
-    const matched = (metadata.coordination?.verificationJobs ?? []).filter(
-      (entry) =>
-        entry.stage === 'review' &&
-        entry.state !== 'superseded' &&
-        entry.scopeId === scope.scopeId &&
-        entry.runId === metadata.runId &&
-        entry.policyDigest === policyDigest &&
-        entry.requiredChecksDigest === requiredChecksDigest &&
-        sameTargetIdentity(entry.target, target),
-    );
-    if (matched.length === 0) return;
-    if (matched.some((entry) => entry.state === 'assertion_failed')) {
-      if (recheckMatched && activeRecheck) {
-        activeRecheck.state = 'failed';
-        activeRecheck.updatedAt = this.clock.now().toISOString();
-        return;
-      }
-      metadata.waitReason = 'waiting_on_reviewer_slot';
-      this.publishRecoveredReviewInvitation(
-        credential,
-        scope,
-        metadata,
-        target,
-        outcome,
-        requiredChecksDigest,
-        'assertion_failed',
-        matched,
-        correlationId,
-        operation,
-      );
-      return;
-    }
-    if (matched.every((entry) => entry.state === 'passed')) {
-      const entries: Coordination.VerificationRequiredCheck[] = [...matched]
-        .sort((a, b) => (a.checkId < b.checkId ? -1 : a.checkId > b.checkId ? 1 : 0))
-        .map((entry) => ({
-          checkId: entry.checkId,
-          stage: 'review',
-          profileVersion: entry.profileVersion,
-          profileDigest: entry.profileDigest,
-        }));
-      const recomputedDigest = sha256(canonicalCrewPayload(entries));
-      if (recomputedDigest === requiredChecksDigest) {
-        if (recheckMatched && activeRecheck) {
-          activeRecheck.state = 'review_ready';
-          activeRecheck.updatedAt = this.clock.now().toISOString();
-        }
-        metadata.waitReason = 'waiting_on_reviewer_slot';
-        this.publishRecoveredReviewInvitation(
-          credential,
-          scope,
-          metadata,
-          target,
-          outcome,
-          requiredChecksDigest,
-          'all_passed',
-          matched,
-          correlationId,
-          operation,
-          recheckMatched ? { invitationAttempt: task.attempt, allowRecheckTaskStates: true } : {},
-        );
-      }
-    }
   }
   private supersedePriorQaVerificationJobsInTx(
     metadata: Coordination.SharedRunRecord,
