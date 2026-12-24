@@ -327,6 +327,95 @@ describe('GitHubClient.getIssue conditional requests', () => {
       expect(mock.issueCalls().at(-1)!.headers.has('if-none-match')).toBe(false);
     },
   );
+  it.each(['updateIssue', 'setLabels'] as const)(
+    '%s preserves concurrent cache updates for unrelated issues and repository scopes',
+    async (method) => {
+      for (const target of [
+        { scope, number: 2 },
+        { scope: { ...scope, installationId: '11' }, number: 1 },
+        { scope: { ...scope, repositoryId: '21' }, number: 1 },
+      ]) {
+        for (const responseKind of ['new-etag', 'no-etag', 'not-modified'] as const) {
+          const mock = mockGitHub();
+          await mock.client.getIssue(scope, 1);
+          let release!: (response: Response) => void;
+          let started!: () => void;
+          const pendingResponse = new Promise<Response>((resolve) => {
+            release = resolve;
+          });
+          const requestStarted = new Promise<void>((resolve) => {
+            started = resolve;
+          });
+          mock.state.respond = (call) => {
+            if (call.method !== 'GET' || !call.path.endsWith('/issues/1')) return undefined;
+            started();
+            return pendingResponse;
+          };
+          const pendingIssue = mock.client.getIssue(scope, 1);
+          await requestStarted;
+          if (method === 'updateIssue')
+            await mock.client.updateIssue(target.scope, target.number, { title: 'Unrelated' });
+          else await mock.client.setLabels(target.scope, target.number, ['unrelated']);
+          release(
+            responseKind === 'not-modified'
+              ? new Response(null, { status: 304, headers: { etag: '"issue-v2"' } })
+              : json(
+                  mock.rawIssue(mock.issueCalls().at(-1)!, 1),
+                  200,
+                  responseKind === 'new-etag' ? { etag: '"issue-v2"' } : undefined,
+                ),
+          );
+          await pendingIssue;
+          mock.state.respond = undefined;
+          await mock.client.getIssue(scope, 1);
+          expect(mock.issueCalls().at(-1)!.headers.get('if-none-match')).toBe(
+            responseKind === 'no-etag' ? null : '"issue-v2"',
+          );
+        }
+      }
+    },
+  );
+  it.each(['updateIssue', 'setLabels'] as const)(
+    '%s invalidates the cache when the mutation response cannot be parsed',
+    async (method) => {
+      const mock = mockGitHub();
+      await mock.client.getIssue(scope, 1);
+      mock.state.respond = (call) =>
+        call.method === 'PATCH' || call.method === 'PUT'
+          ? new Response('{', { status: 200 })
+          : undefined;
+      const mutation =
+        method === 'updateIssue'
+          ? mock.client.updateIssue(scope, 1, { title: 'Updated remotely' })
+          : mock.client.setLabels(scope, 1, ['updated-remotely']);
+      await expect(mutation).rejects.toMatchObject({
+        code: 'EXTERNAL_UNAVAILABLE',
+        definitive: false,
+      });
+      mock.state.respond = undefined;
+      await mock.client.getIssue(scope, 1);
+      expect(mock.issueCalls().at(-1)!.headers.has('if-none-match')).toBe(false);
+    },
+  );
+  it.each(['updateIssue', 'setLabels'] as const)(
+    '%s keeps cached data when authorization rejects the mutation before dispatch',
+    async (method) => {
+      const mock = mockGitHub();
+      await mock.client.getIssue(scope, 1);
+      const authorize = () => {
+        throw new Error('Authorization revoked');
+      };
+      const callsBefore = mock.calls.length;
+      const mutation =
+        method === 'updateIssue'
+          ? mock.client.updateIssue(scope, 1, { title: 'Rejected' }, authorize)
+          : mock.client.setLabels(scope, 1, ['rejected'], authorize);
+      await expect(mutation).rejects.toThrow('Authorization revoked');
+      expect(mock.calls).toHaveLength(callsBefore);
+      await mock.client.getIssue(scope, 1);
+      expect(mock.issueCalls().at(-1)!.headers.get('if-none-match')).toBe('"issue-v1"');
+    },
+  );
   it.each([
     ['repository identity', { repository_url: baseUrl + '/repos/another/repo' }, 'FORBIDDEN'],
     ['issue number', { number: 2 }, 'FORBIDDEN'],
@@ -490,7 +579,63 @@ async function repositoryState(repository: string, bare: boolean) {
       : (await runGit(repository, ['status', '--porcelain=v1', '-z'])).stdout,
   };
 }
+function mockMergeTreeOutput(stdout: string, code = 0) {
+  vi.spyOn(childProcess, 'execFile').mockImplementation(((...args: unknown[]) => {
+    const command = args[1] as string[];
+    const callback = args.at(-1) as (error: Error | null, stdout: Buffer) => void;
+    queueMicrotask(() => {
+      if (command.includes('merge-tree')) {
+        callback(
+          code ? Object.assign(new Error('Merge failed'), { code }) : null,
+          Buffer.from(stdout),
+        );
+      } else callback(null, Buffer.from('a'.repeat(40) + '\n'));
+    });
+    return { stdin: new PassThrough() };
+  }) as unknown as typeof childProcess.execFile);
+}
 describe('probeCleanMergeTree', () => {
+  it.each([
+    ['unterminated clean output', 'a'.repeat(40), 0, 'returned incomplete output'],
+    ['empty output', '', 0, 'did not return a tree SHA'],
+    ['invalid tree SHA', 'invalid\0', 0, 'did not return a tree SHA'],
+    [
+      'truncated conflict section',
+      'a'.repeat(40) + '\0path\0',
+      1,
+      'did not return conflict records',
+    ],
+  ] as const)('rejects %s as an execution failure', async (_name, stdout, code, message) => {
+    mockMergeTreeOutput(stdout, code);
+    await expect(
+      probeCleanMergeTree({ repoPath: '/unused', baseRefOrSha: 'left', headRefOrSha: 'right' }),
+    ).rejects.toThrow('Git merge-tree ' + message);
+  });
+  it.each([40, 64])('accepts a complete clean %i-character tree SHA', async (length) => {
+    const treeSha = 'a'.repeat(length);
+    mockMergeTreeOutput(treeSha + '\0');
+    await expect(
+      probeCleanMergeTree({ repoPath: '/unused', baseRefOrSha: 'left', headRefOrSha: 'right' }),
+    ).resolves.toEqual({ clean: true, treeSha, conflictingPaths: [] });
+  });
+  it.each([{ paths: [] }, { paths: [conflictPath, 'second.txt', conflictPath] }])(
+    'parses complete conflict records and excludes informational messages (paths=$paths)',
+    async ({ paths }) => {
+      const records = [
+        'a'.repeat(40),
+        ...paths,
+        '',
+        '1',
+        conflictPath,
+        'CONFLICT (contents)',
+        'Conflict message\n',
+      ];
+      mockMergeTreeOutput(records.join('\0') + '\0', 1);
+      await expect(
+        probeCleanMergeTree({ repoPath: '/unused', baseRefOrSha: 'left', headRefOrSha: 'right' }),
+      ).resolves.toEqual({ clean: false, conflictingPaths: [...new Set(paths)] });
+    },
+  );
   it.each([false, true])(
     'accepts commit SHAs and refs and returns a clean tree without changing repository state (bare=%s)',
     async (bare) => {

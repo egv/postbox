@@ -194,8 +194,11 @@ export async function probeCleanMergeTree({
     ['merge-tree', '--write-tree', '--name-only', '-z', baseSha, headSha],
     { allow: [1], timeoutMs },
   );
-  const [tree, ...entries] = stdout.split('\0');
-  const treeSha = tree?.trim();
+  const records = stdout.split('\0');
+  // Every record is NUL-terminated. Discard only the terminator so truncated
+  // paths cannot be mistaken for the blank separator before conflict messages.
+  if (records.pop() !== '') throw new Error('Git merge-tree returned incomplete output');
+  const [treeSha, ...entries] = records;
   if (!treeSha || !validSha(treeSha)) throw new Error('Git merge-tree did not return a tree SHA');
   if (code === 0) return { clean: true, treeSha, conflictingPaths: [] };
 

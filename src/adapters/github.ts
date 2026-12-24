@@ -121,7 +121,7 @@ export class GitHubClient {
   private readonly tokenInFlight = new Map<string, Promise<string>>();
   private readonly eligibleScanEtagCache = new Map<string, CachedEligibleIssuePage>();
   private readonly issueEtagCache = new Map<string, CachedIssue>();
-  private issueMutationVersion = 0;
+  private readonly issueEtagReads = new Map<string, { pending: number; version: number }>();
   constructor(
     protected readonly config: GitHubConfiguration,
     protected readonly clock: Clock = systemClock,
@@ -620,43 +620,56 @@ export class GitHubClient {
       this.issueEtagCache.delete(oldest);
     }
   }
+  private invalidateIssueEtag(key: string): void {
+    this.issueEtagCache.delete(key);
+    const reads = this.issueEtagReads.get(key);
+    if (reads) reads.version++;
+  }
   async getIssue(scope: SharedRepositoryIdentity, number: number): Promise<GitHubIssue> {
     const path = this.repo(scope) + '/issues/' + number;
     const etagKey = this.issueEtagKey(scope, number);
     return this.withIssuesToken(scope, async (token) => {
-      const mutationVersion = this.issueMutationVersion;
-      const cached = this.getIssueEtag(etagKey, path);
-      let reply: Awaited<ReturnType<GitHubClient['request']>>;
+      // Track mutations only while this issue has pending reads, without retaining keys.
+      const reads = this.issueEtagReads.get(etagKey) ?? { pending: 0, version: 0 };
+      this.issueEtagReads.set(etagKey, reads);
+      reads.pending++;
+      const mutationVersion = reads.version;
       try {
-        reply = await this.request(
-          path,
-          token,
-          'GET',
-          undefined,
-          cached ? { 'if-none-match': cached.etag } : undefined,
-        );
-      } catch (error) {
-        if (error instanceof GitHubFailure && error.code === 'NOT_FOUND')
-          throw new GitHubIssueUnavailable();
-        throw error;
-      }
-      if (reply.notModified && cached) {
-        if (mutationVersion === this.issueMutationVersion)
-          this.setIssueEtag(etagKey, { ...cached, etag: reply.etag ?? cached.etag });
-        return cloneIssue(cached.issue);
-      }
-      const issue = await this.issue(reply.value, scope, token);
-      if (issue.number !== number) throw new GitHubFailure('FORBIDDEN', true);
-      if (issue.pullRequest) throw new GitHubIssueUnavailable();
-      // An overlapping mutation must not have its invalidation undone by an older read.
-      if (mutationVersion === this.issueMutationVersion) {
-        if (reply.etag) {
-          this.setIssueEtag(etagKey, { etag: reply.etag, path, issue: cloneIssue(issue) });
-        } else {
-          this.issueEtagCache.delete(etagKey);
+        const cached = this.getIssueEtag(etagKey, path);
+        let reply: Awaited<ReturnType<GitHubClient['request']>>;
+        try {
+          reply = await this.request(
+            path,
+            token,
+            'GET',
+            undefined,
+            cached ? { 'if-none-match': cached.etag } : undefined,
+          );
+        } catch (error) {
+          if (error instanceof GitHubFailure && error.code === 'NOT_FOUND')
+            throw new GitHubIssueUnavailable();
+          throw error;
         }
+        if (reply.notModified && cached) {
+          if (mutationVersion === reads.version)
+            this.setIssueEtag(etagKey, { ...cached, etag: reply.etag ?? cached.etag });
+          return cloneIssue(cached.issue);
+        }
+        const issue = await this.issue(reply.value, scope, token);
+        if (issue.number !== number) throw new GitHubFailure('FORBIDDEN', true);
+        if (issue.pullRequest) throw new GitHubIssueUnavailable();
+        // An overlapping mutation must not have its invalidation undone by an older read.
+        if (mutationVersion === reads.version) {
+          if (reply.etag) {
+            this.setIssueEtag(etagKey, { etag: reply.etag, path, issue: cloneIssue(issue) });
+          } else {
+            this.issueEtagCache.delete(etagKey);
+          }
+        }
+        return issue;
+      } finally {
+        if (--reads.pending === 0) this.issueEtagReads.delete(etagKey);
       }
-      return issue;
     });
   }
   async updateIssue(
@@ -674,8 +687,7 @@ export class GitHubClient {
         reply = await this.request(path, token, 'PATCH', JSON.stringify(patch));
       } finally {
         // A failed readback can still follow a successful remote mutation.
-        this.issueMutationVersion++;
-        this.issueEtagCache.delete(etagKey);
+        this.invalidateIssueEtag(etagKey);
       }
       const issue = await this.issue(reply.value, scope, token);
       if (issue.number !== number) throw new GitHubFailure('FORBIDDEN', true);
@@ -696,8 +708,7 @@ export class GitHubClient {
       try {
         await this.request(path, token, 'PUT', JSON.stringify({ labels }));
       } finally {
-        this.issueMutationVersion++;
-        this.issueEtagCache.delete(etagKey);
+        this.invalidateIssueEtag(etagKey);
       }
     });
   }
