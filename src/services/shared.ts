@@ -1,10 +1,10 @@
-import { SharedCrossCrewRuntime } from './shared-cross-crew-runtime';
-import { SharedLeases } from './shared-leases';
-import { SharedInvitations } from './shared-invitations';
-import { SharedQa } from './shared-qa';
-import { SharedDelivery } from './shared-delivery';
-import { SharedVerificationJobs, verificationGrantAllows } from './shared-verification-jobs';
-export { DEFAULT_VERIFICATION_JOB_MAX_REPLACEMENTS } from './shared-verification-jobs';
+import { SharedCrossCrewRuntime } from './shared/shared-cross-crew-runtime';
+import { SharedLeases } from './shared/shared-leases';
+import { SharedInvitations } from './shared/shared-invitations';
+import { SharedQa } from './shared/shared-qa';
+import { SharedDelivery } from './shared/shared-delivery';
+import { SharedVerificationJobs, verificationGrantAllows } from './shared/shared-verification-jobs';
+export { DEFAULT_VERIFICATION_JOB_MAX_REPLACEMENTS } from './shared/shared-verification-jobs';
 import {
   sha256,
   gitSha,
@@ -31,7 +31,7 @@ import {
   waitingCandidateBaseAuthorityDriftKey,
   hasValidResumedRecordBinding,
   validateWaitingCandidateAcceptedProofs,
-} from './shared-verification-proofs';
+} from './shared/shared-verification-proofs';
 export {
   computeVerificationReprobeReceiptDigest,
   computeVerificationEvidenceDigest,
@@ -58,12 +58,12 @@ import {
   isDeliveryEnabled,
   resolveTrustedStageChecks,
   stageVerificationGateBlocked,
-} from './shared-verification-authority';
+} from './shared/shared-verification-authority';
 export { isDeliveryEnabled, resolveTrustedStageChecks };
 import {
   VerificationAuthorityUnavailableError,
   VerificationGitResolutionError,
-} from './shared-verification-errors';
+} from './shared/shared-verification-errors';
 export { VerificationAuthorityUnavailableError, VerificationGitResolutionError };
 import type {
   SharedRunContext,
@@ -79,12 +79,12 @@ import type {
   AuthoritativeStageSnapshotParams,
   AuthoritativeStageSnapshot,
   ResolvedTrustedStageChecks,
-} from './shared-context';
+} from './shared/shared-context';
 export type {
   PlacementRulesResolver,
   ResolveTrustedStageChecksInput,
   ResolvedTrustedStageChecks,
-} from './shared-context';
+} from './shared/shared-context';
 import {
   MAX_C3_HEADER_CONTEXT_BYTES,
   MAX_C3_HEADER_RAW_BYTES,

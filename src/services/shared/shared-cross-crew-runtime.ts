@@ -1,14 +1,14 @@
-import type { Clock } from '../domain/clock';
-import { activeRecheckForTask } from '../domain/factory-legacy-recovery';
-import type * as Coordination from '../domain/shared';
+import type { Clock } from '../../domain/clock';
+import { activeRecheckForTask } from '../../domain/factory-legacy-recovery';
+import type * as Coordination from '../../domain/shared';
 import type {
   SharedConfiguration,
   SharedCredential,
   SharedOperation,
   SharedScopeRecord,
-} from '../domain/shared';
-import type { Task } from '../domain/types';
-import type { Store } from '../store/store';
+} from '../../domain/shared';
+import type { Task } from '../../domain/types';
+import type { Store } from '../../store/store';
 import type { SharedRunContext } from './shared-context';
 import { stageVerificationGateBlocked } from './shared-verification-authority';
 import { activeWaitingCandidateForTask } from './shared-verification-proofs';

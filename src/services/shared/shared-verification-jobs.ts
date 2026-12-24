@@ -28,21 +28,21 @@ import type {
   AuthoritativeStageSnapshotParams,
   AuthoritativeStageSnapshot,
 } from './shared-context';
-import { activeRecheckForTask } from '../domain/factory-legacy-recovery';
-import { VERIFICATION_JOBS_PROTOCOL_V1 } from '../domain/shared';
-import { sameTargetIdentity } from '../domain/verification-diff';
-import type * as Coordination from '../domain/shared';
-import type { Task } from '../domain/types';
+import { activeRecheckForTask } from '../../domain/factory-legacy-recovery';
+import { VERIFICATION_JOBS_PROTOCOL_V1 } from '../../domain/shared';
+import { sameTargetIdentity } from '../../domain/verification-diff';
+import type * as Coordination from '../../domain/shared';
+import type { Task } from '../../domain/types';
 import { randomBytes } from 'node:crypto';
 import {
   classifyVerificationObservation,
   isPassVerificationReason,
   isUnavailableVerificationReason,
   isUnknownVerificationReason,
-} from '../domain/verification';
-import type { Clock } from '../domain/clock';
-import { PostboxError } from '../domain/errors';
-import { newId } from '../domain/ids';
+} from '../../domain/verification';
+import type { Clock } from '../../domain/clock';
+import { PostboxError } from '../../domain/errors';
+import { newId } from '../../domain/ids';
 import type {
   SharedConfiguration,
   SharedCredential,
@@ -52,26 +52,26 @@ import type {
   SharedScopeRecord,
   SharedSessionRecord,
   SharedStatusInput,
-} from '../domain/shared';
-import { canonicalCrewPayload, type Store } from '../store/store';
+} from '../../domain/shared';
+import { canonicalCrewPayload, type Store } from '../../store/store';
 import {
   type EffectiveVerificationPolicy,
   type VerificationStage,
-} from '../domain/placement-rules';
+} from '../../domain/placement-rules';
 import { isAbsolute } from 'node:path';
 import {
   MAX_READINESS_CLOCK_SKEW_MS,
   MAX_READINESS_TTL_MS,
   evaluateVerificationReadinessEligibility,
   parseStrictIsoTimestampMs,
-} from '../domain/verification-eligibility';
+} from '../../domain/verification-eligibility';
 import {
   DEFAULT_VERIFICATION_MAX_REPLACEMENTS,
   applyReportToRecoveryState,
   currentEnvironmentRepairEpoch,
   deriveVerificationEnvironmentId,
   isEnvironmentBlockedByFailure,
-} from '../domain/verification-recovery';
+} from '../../domain/verification-recovery';
 
 // Match Store.transaction's synchronous result constraint for facade recovery/status views.
 type SynchronousResult<T> = T & (T extends PromiseLike<unknown> ? never : unknown);

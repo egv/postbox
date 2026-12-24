@@ -1,19 +1,19 @@
-import { type C3AcceptedCheckProof } from '../domain/c3-headers';
-import { runGit } from '../adapters/git-guards';
+import { type C3AcceptedCheckProof } from '../../domain/c3-headers';
+import { runGit } from '../../adapters/git-guards';
 import {
   isValidCandidateIdentity,
   isValidQaIdentity,
   sameTargetIdentity,
-} from '../domain/verification-diff';
-import { isCommitOnAncestryRange } from '../adapters/candidate-preservation';
-import type * as Coordination from '../domain/shared';
-import type { RunGitState, TaskAttemptGitRecord } from '../domain/wave1-types';
-import type { Task } from '../domain/types';
+} from '../../domain/verification-diff';
+import { isCommitOnAncestryRange } from '../../adapters/candidate-preservation';
+import type * as Coordination from '../../domain/shared';
+import type { RunGitState, TaskAttemptGitRecord } from '../../domain/wave1-types';
+import type { Task } from '../../domain/types';
 import { createHash, createPublicKey, timingSafeEqual, verify as cryptoVerify } from 'node:crypto';
-import { isPassVerificationReason } from '../domain/verification';
-import { PostboxError } from '../domain/errors';
-import type { SharedConfiguration, SharedScopeRecord } from '../domain/shared';
-import { canonicalCrewPayload } from '../store/store';
+import { isPassVerificationReason } from '../../domain/verification';
+import { PostboxError } from '../../domain/errors';
+import type { SharedConfiguration, SharedScopeRecord } from '../../domain/shared';
+import { canonicalCrewPayload } from '../../store/store';
 import {
   evaluateStageRequiredChecks,
   isValidCheckId,
@@ -21,9 +21,9 @@ import {
   type EffectiveVerificationPolicy,
   type PlacementRole,
   type VerificationStage,
-} from '../domain/placement-rules';
+} from '../../domain/placement-rules';
 import { isAbsolute } from 'node:path';
-import { parseStrictIsoTimestampMs } from '../domain/verification-eligibility';
+import { parseStrictIsoTimestampMs } from '../../domain/verification-eligibility';
 
 export const gitSha = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
 

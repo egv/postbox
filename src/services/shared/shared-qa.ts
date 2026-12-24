@@ -1,15 +1,15 @@
 import { randomBytes } from 'node:crypto';
-import { GitGuardError } from '../adapters/git-guards';
-import type { Clock } from '../domain/clock';
-import { PostboxError } from '../domain/errors';
+import { GitGuardError } from '../../adapters/git-guards';
+import type { Clock } from '../../domain/clock';
+import { PostboxError } from '../../domain/errors';
 import {
   evaluatePlacementCapabilities,
   evaluateStageRequiredChecks,
   mergeRequiredCapabilities,
   mergeRequiredChecks,
   type PlacementRule,
-} from '../domain/placement-rules';
-import type * as Coordination from '../domain/shared';
+} from '../../domain/placement-rules';
+import type * as Coordination from '../../domain/shared';
 import type {
   SharedConfiguration,
   SharedCredential,
@@ -17,12 +17,12 @@ import type {
   SharedPrincipal,
   SharedScopeRecord,
   SharedSessionRecord,
-} from '../domain/shared';
-import type { Task } from '../domain/types';
-import { sameTargetIdentity } from '../domain/verification-diff';
-import { canonicalCrewPayload, type Store } from '../store/store';
-import type { ActorService } from './actors';
-import type { BusService } from './bus';
+} from '../../domain/shared';
+import type { Task } from '../../domain/types';
+import { sameTargetIdentity } from '../../domain/verification-diff';
+import { canonicalCrewPayload, type Store } from '../../store/store';
+import type { ActorService } from '../actors';
+import type { BusService } from '../bus';
 import type {
   AuthoritativeStageSnapshot,
   AuthoritativeStageSnapshotParams,
@@ -32,7 +32,7 @@ import type {
   SharedRunContext,
   SharedRunWithPlacement,
 } from './shared-context';
-import { assertQaVerificationCoordinates, validateQaSubmission } from './shared-qa-pr';
+import { assertQaVerificationCoordinates, validateQaSubmission } from '../shared-qa-pr';
 import {
   QA_COMPLETION_GATE_MESSAGE,
   stageVerificationGateBlocked,

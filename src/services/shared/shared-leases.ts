@@ -1,9 +1,9 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import type { Clock } from '../domain/clock';
-import { PostboxError } from '../domain/errors';
-import { activeRecheckForTask } from '../domain/factory-legacy-recovery';
-import { newId } from '../domain/ids';
-import type * as Coordination from '../domain/shared';
+import type { Clock } from '../../domain/clock';
+import { PostboxError } from '../../domain/errors';
+import { activeRecheckForTask } from '../../domain/factory-legacy-recovery';
+import { newId } from '../../domain/ids';
+import type * as Coordination from '../../domain/shared';
 import type {
   SharedConfiguration,
   SharedCredential,
@@ -12,11 +12,11 @@ import type {
   SharedPrincipal,
   SharedScopeRecord,
   SharedSessionRecord,
-} from '../domain/shared';
-import type { Task } from '../domain/types';
-import { canonicalCrewPayload, type Store } from '../store/store';
-import type { ActorService } from './actors';
-import type { BusService } from './bus';
+} from '../../domain/shared';
+import type { Task } from '../../domain/types';
+import { canonicalCrewPayload, type Store } from '../../store/store';
+import type { ActorService } from '../actors';
+import type { BusService } from '../bus';
 import type {
   SharedAssignmentContext,
   SharedAuthenticationContext,

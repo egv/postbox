@@ -1,24 +1,24 @@
-import type { Clock } from '../domain/clock';
-import { PostboxError } from '../domain/errors';
-import { activeOrClearedRecheckForTask } from '../domain/factory-legacy-recovery';
-import type * as Coordination from '../domain/shared';
+import type { Clock } from '../../domain/clock';
+import { PostboxError } from '../../domain/errors';
+import { activeOrClearedRecheckForTask } from '../../domain/factory-legacy-recovery';
+import type * as Coordination from '../../domain/shared';
 import type {
   SharedConfiguration,
   SharedCredential,
   SharedOperation,
   SharedScopeRecord,
-} from '../domain/shared';
-import type { Task } from '../domain/types';
-import type { TaskDecisionRecord } from '../domain/wave1-types';
-import { logger } from '../obs/logger';
-import type { Store } from '../store/store';
+} from '../../domain/shared';
+import type { Task } from '../../domain/types';
+import type { TaskDecisionRecord } from '../../domain/wave1-types';
+import { logger } from '../../obs/logger';
+import type { Store } from '../../store/store';
 import type {
   AuthoritativeStageSnapshot,
   AuthoritativeStageSnapshotParams,
   SharedReconcileContext,
   SharedRunContext,
 } from './shared-context';
-import { deliverVerifiedPullRequest } from './shared-qa-pr';
+import { deliverVerifiedPullRequest } from '../shared-qa-pr';
 import {
   QA_COMPLETION_GATE_MESSAGE,
   isDeliveryEnabled,

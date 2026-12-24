@@ -5,18 +5,18 @@ import {
   resolveTrustedCandidateDiff,
   resolveTrustedDiffPaths,
   resolveTrustedQaDiff,
-} from '../adapters/candidate-preservation';
-import { runGit } from '../adapters/git-guards';
-import { PostboxError } from '../domain/errors';
-import type { VerificationStage } from '../domain/placement-rules';
-import type * as Coordination from '../domain/shared';
-import type { SharedScopeRecord } from '../domain/shared';
+} from '../../adapters/candidate-preservation';
+import { runGit } from '../../adapters/git-guards';
+import { PostboxError } from '../../domain/errors';
+import type { VerificationStage } from '../../domain/placement-rules';
+import type * as Coordination from '../../domain/shared';
+import type { SharedScopeRecord } from '../../domain/shared';
 import {
   isValidCandidateIdentity,
   isValidQaIdentity,
   sameTargetIdentity,
   validateActualDiffStructureForTarget,
-} from '../domain/verification-diff';
+} from '../../domain/verification-diff';
 import type {
   ResolveTrustedStageChecksInput,
   ResolvedTrustedStageChecks,

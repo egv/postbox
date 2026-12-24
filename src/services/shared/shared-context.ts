@@ -3,13 +3,13 @@ import type {
   CrossCrewArbiterMode,
   CrossCrewDependency,
   CrossCrewPact,
-} from '../domain/cross-crew';
+} from '../../domain/cross-crew';
 import type {
   PlacementRule,
   PlacementRunMetadata,
   VerificationStage,
-} from '../domain/placement-rules';
-import type * as Coordination from '../domain/shared';
+} from '../../domain/placement-rules';
+import type * as Coordination from '../../domain/shared';
 import type {
   SharedAssignmentRecord,
   SharedCoordinationState,
@@ -18,9 +18,9 @@ import type {
   SharedScopeInput,
   SharedScopeRecord,
   SharedSessionRecord,
-} from '../domain/shared';
-import type { CrewRun } from '../domain/types';
-import type { RunGitState, TaskAttemptGitRecord } from '../domain/wave1-types';
+} from '../../domain/shared';
+import type { CrewRun } from '../../domain/types';
+import type { RunGitState, TaskAttemptGitRecord } from '../../domain/wave1-types';
 
 /** Structural state shared by run operations; it carries no service implementation. */
 export interface SharedRunContext {

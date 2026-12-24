@@ -1,4 +1,4 @@
-import { PostboxError } from '../domain/errors';
+import { PostboxError } from '../../domain/errors';
 
 export class VerificationSnapshotDriftError extends PostboxError {
   constructor(message: string) {

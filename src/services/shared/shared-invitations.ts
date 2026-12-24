@@ -1,22 +1,22 @@
 import { Value } from '@sinclair/typebox/value';
-import { sharedDefinition } from '../contracts/shared';
-import type { Clock } from '../domain/clock';
-import { PostboxError } from '../domain/errors';
-import { activeRecheckForTask } from '../domain/factory-legacy-recovery';
-import { CHILD_RESULTS_PROTOCOL_V1, normalizeSharedRole } from '../domain/shared';
-import type * as Coordination from '../domain/shared';
+import { sharedDefinition } from '../../contracts/shared';
+import type { Clock } from '../../domain/clock';
+import { PostboxError } from '../../domain/errors';
+import { activeRecheckForTask } from '../../domain/factory-legacy-recovery';
+import { CHILD_RESULTS_PROTOCOL_V1, normalizeSharedRole } from '../../domain/shared';
+import type * as Coordination from '../../domain/shared';
 import type {
   SharedCredential,
   SharedOperation,
   SharedScopeRecord,
   SharedSessionRecord,
-} from '../domain/shared';
-import type { Task } from '../domain/types';
-import { sameTargetIdentity } from '../domain/verification-diff';
-import { workerFailure } from '../domain/worker-failure';
-import { canonicalCrewPayload, type Store } from '../store/store';
-import type { ActorService } from './actors';
-import type { BusService } from './bus';
+} from '../../domain/shared';
+import type { Task } from '../../domain/types';
+import { sameTargetIdentity } from '../../domain/verification-diff';
+import { workerFailure } from '../../domain/worker-failure';
+import { canonicalCrewPayload, type Store } from '../../store/store';
+import type { ActorService } from '../actors';
+import type { BusService } from '../bus';
 import type { SharedAuthenticationContext, SharedRunContext } from './shared-context';
 import {
   evaluateWaitingCandidateBaseAuthoritySync,
@@ -24,7 +24,7 @@ import {
   verifyWaitingCandidateBaseAuthority,
   type WaitingCandidateBaseAuthorityParams,
 } from './shared-verification-proofs';
-import type { WakeupRegistry } from './wakeup';
+import type { WakeupRegistry } from '../wakeup';
 
 /** Policy and authority stay on the facade; transaction callbacks remain synchronous. */
 export interface SharedInvitationsCollaborators {

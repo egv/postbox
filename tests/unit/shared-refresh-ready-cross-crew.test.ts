@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { loadConfig } from '../../src/config/config';
 import { FakeClock } from '../../src/domain/clock';
@@ -15,7 +16,8 @@ import type {
 } from '../../src/domain/shared';
 import type { CrewRun } from '../../src/domain/types';
 import { buildServices } from '../../src/services/container';
-import type { SharedRunContext } from '../../src/services/shared-context';
+import type { SharedRunContext } from '../../src/services/shared/shared-context';
+import { SharedCrossCrewRuntime } from '../../src/services/shared/shared-cross-crew-runtime';
 import { MemoryStore } from '../../src/store/memory';
 import { SqliteStore } from '../../src/store/sqlite/sqlite-store';
 import type { Store } from '../../src/store/store';
@@ -40,7 +42,15 @@ const envelope = (requestId: string) => ({
 });
 const workspace = { id: 'workspace', repositoryId: '20', isolation: 'isolated' as const };
 const identity = { installationId: '10', repositoryId: '20', owner: 'owner', repository: 'repo' };
-const task = (key: string, patch: Partial<SharedPlanTask> = {}): SharedPlanTask => ({
+const taskTerritories = {
+  selected: ['src/services/shared/shared-cross-crew-runtime.ts'],
+  unrelated: ['tests/unit/shared-refresh-ready-cross-crew.test.ts'],
+  integration: ['src/services/shared.ts'],
+};
+const task = (
+  key: keyof typeof taskTerritories,
+  patch: Partial<SharedPlanTask> = {},
+): SharedPlanTask => ({
   key,
   title: key,
   description: 'Implement ' + key,
@@ -50,6 +60,7 @@ const task = (key: string, patch: Partial<SharedPlanTask> = {}): SharedPlanTask 
   role: 'worker',
   capabilities: [],
   reviewCapabilities: [],
+  territory: taskTerritories[key],
   ...patch,
 });
 
@@ -370,6 +381,30 @@ function assertReady(h: Harness, runId = 'dependent', taskId = 'dependent:task-0
   });
 }
 
+it('keeps all ten extracted subsystems under src/services/shared/', () => {
+  for (const subsystem of [
+    'context',
+    'cross-crew-runtime',
+    'delivery',
+    'invitations',
+    'leases',
+    'qa',
+    'verification-authority',
+    'verification-errors',
+    'verification-jobs',
+    'verification-proofs',
+  ]) {
+    const filename = `shared-${subsystem}.ts`;
+    expect(
+      existsSync(new URL(`../../src/services/shared/${filename}`, import.meta.url)),
+      filename,
+    ).toBe(true);
+    expect(existsSync(new URL(`../../src/services/${filename}`, import.meta.url)), filename).toBe(
+      false,
+    );
+  }
+});
+
 describe.each(['memory', 'sqlite'] as const)(
   'refreshReady cross-crew dependencies (%s)',
   (kind) => {
@@ -567,41 +602,66 @@ describe.each(['memory', 'sqlite'] as const)(
       assertReady(h);
     });
 
-    it('immediately schedules a sequence declared through the facade after upstream completion', async () => {
-      const h = await setup();
-      setUpstream(h, 'done');
-      store.putSharedRun({
-        ...store.getSharedRun(tenantId, 'local')!,
-        waitReason: 'waiting_on_peer_run',
-      });
-      h.input.expectedRevision = store.getCrewRevision(tenantId, 'local');
-      h.input.tasks = [
-        task('selected'),
-        task('integration', { integration: true, dependsOn: ['selected'] }),
-      ];
-      h.input.peerRelations = [{ kind: 'sequence', targetRunId: 'peer', gitMode: 'wait_only' }];
-      await h.submit();
-      const dependencies = store.listCrossCrewDependencies(tenantId, 'scope', {
-        dependentRunId: 'local',
-      });
-      expect(dependencies).toEqual([
-        expect.objectContaining({
-          upstreamRunId: 'peer',
-          state: 'satisfied',
-          updatedAt: h.clock.now().toISOString(),
-        }),
-      ]);
-      expect(store.listCrossCrewPacts(tenantId, 'scope')).toEqual([
-        expect.objectContaining({ kind: 'sequence', state: 'accepted' }),
-      ]);
-      const metadata = store.getSharedRun(tenantId, 'local')!;
-      const selected = Object.entries(metadata.taskLabels).find(
-        ([, label]) => label.key === 'selected',
-      )![0];
-      assertReady(h, 'local', selected);
-      expect(store.listTasks('local').find((entry) => entry.id !== selected)?.state).toBe(
-        'blocked',
-      );
-    });
+    it.each([
+      ['no PR metadata', undefined],
+      ['merged PR', deliveryPr()],
+      ['head SHA fallback', deliveryPr({ mergeCommitSha: undefined })],
+    ] as const)(
+      'immediately schedules a late sequence through the facade with %s',
+      async (_label, pr) => {
+        const h = await setup();
+        setUpstream(h, 'done', { deliveryPr: pr });
+        store.putSharedRun({
+          ...store.getSharedRun(tenantId, 'local')!,
+          waitReason: 'waiting_on_peer_run',
+        });
+        h.input.expectedRevision = store.getCrewRevision(tenantId, 'local');
+        h.input.tasks = [
+          task('selected'),
+          task('integration', { integration: true, dependsOn: ['selected'] }),
+        ];
+        h.input.peerRelations = [{ kind: 'sequence', targetRunId: 'peer', gitMode: 'wait_only' }];
+        const refreshReady = vi.spyOn(SharedCrossCrewRuntime.prototype, 'refreshReady');
+        await h.submit();
+        expect(refreshReady).toHaveBeenCalledWith(
+          h.config.credentials[0],
+          expect.objectContaining({ run: expect.objectContaining({ id: 'local' }) }),
+          h.input.correlationId,
+          'plan',
+        );
+        const dependencies = store.listCrossCrewDependencies(tenantId, 'scope', {
+          dependentRunId: 'local',
+        });
+        expect(dependencies).toEqual([
+          expect.objectContaining({
+            upstreamRunId: 'peer',
+            state: 'satisfied',
+            updatedAt: h.clock.now().toISOString(),
+          }),
+        ]);
+        expect(dependencies[0]?.satisfiedBranch).toBe(pr?.baseBranch);
+        expect(dependencies[0]?.satisfiedSha).toBe(pr?.mergeCommitSha ?? pr?.headSha);
+        expect(store.listCrossCrewPacts(tenantId, 'scope')).toEqual([
+          expect.objectContaining({ kind: 'sequence', state: 'accepted' }),
+        ]);
+        const metadata = store.getSharedRun(tenantId, 'local')!;
+        for (const planned of h.input.tasks) {
+          expect(
+            Object.values(metadata.taskLabels).find((label) => label.key === planned.key),
+          ).toMatchObject({
+            capabilities: [],
+            reviewCapabilities: [],
+            territory: planned.territory,
+          });
+        }
+        const selected = Object.entries(metadata.taskLabels).find(
+          ([, label]) => label.key === 'selected',
+        )![0];
+        assertReady(h, 'local', selected);
+        expect(store.listTasks('local').find((entry) => entry.id !== selected)?.state).toBe(
+          'blocked',
+        );
+      },
+    );
   },
 );
