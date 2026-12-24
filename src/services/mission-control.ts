@@ -117,6 +117,11 @@ type MissionControlSnapshot = Omit<MissionControlResponse, 'buckets'> & {
 };
 type Wait = { waitReason: BoardWaitReason; waitDiagnostic?: MissionControlWaitDiagnostic };
 type Entry = { run: CrewRun; shared?: SharedRunRecord; scope?: SharedScopeRecord; project: string };
+type SessionLookup = (
+  tenantId: string,
+  scopeId: string,
+  selection: 'active' | 'all',
+) => readonly SharedSessionRecord[];
 /** A shared run carrying the rule-derived capabilities the 056 FR-003 wiring records on it. */
 type SharedRunWithPlacement = SharedRunRecord & PlacementRunMetadata;
 /**
@@ -964,6 +969,40 @@ export class MissionControlService {
     private readonly shared?: SharedService,
   ) {}
 
+  private sessionLookup(now: number): SessionLookup {
+    const cache = new Map<
+      string,
+      { active?: SharedSessionRecord[]; all?: SharedSessionRecord[] }
+    >();
+    const activeByTenant = new Map<string, SharedSessionRecord[]>();
+    const store = this.store as Store & {
+      listActiveSharedSessions?: (tenantId: string, nowIso: string) => SharedSessionRecord[];
+    };
+    return (tenantId, scopeId, selection) => {
+      const key = JSON.stringify([tenantId, scopeId]);
+      let sessions = cache.get(key);
+      if (!sessions) {
+        sessions = {};
+        cache.set(key, sessions);
+      }
+      if (selection === 'active' && store.listActiveSharedSessions) {
+        if (!sessions.active) {
+          // The indexed query spans a tenant; share it across all of this pass's scopes.
+          let active = activeByTenant.get(tenantId);
+          if (!active) {
+            active = store.listActiveSharedSessions(tenantId, new Date(now).toISOString());
+            activeByTenant.set(tenantId, active);
+          }
+          sessions.active = active.filter((session) => session.scopeId === scopeId);
+        }
+        return sessions.active;
+      }
+      // Pool visibility also needs suspect sessions and expired sessions with live work.
+      // Without the optional index, capacity checks reuse this same scoped query.
+      return (sessions.all ??= store.listSharedSessions(tenantId, scopeId));
+    };
+  }
+
   invalidateStageTelemetry(tenantId?: string, project?: string): void {
     if (!tenantId) {
       this.telemetryCache.clear();
@@ -1004,6 +1043,7 @@ export class MissionControlService {
     scopes?: ReadonlySet<string>,
   ): MissionControlSnapshot {
     const now = this.clock.now().getTime();
+    const sessions = this.sessionLookup(now);
     const cutoff = now - (query.recentHours ?? 24) * HOUR_MS;
     const cutoffIso = new Date(cutoff).toISOString();
     const eligibleScopes = this.sharedScopes(tenantId, query.projectPath, scopes);
@@ -1041,7 +1081,7 @@ export class MissionControlService {
         samples.get(entry.project) ??
         this.cachedStageTelemetry(tenantId, entry.project, now, eligibleScopes);
       samples.set(entry.project, telemetry);
-      const result = this.project(entry, state, bucket, telemetry, now, globalLive);
+      const result = this.project(entry, state, bucket, telemetry, now, globalLive, sessions);
       live.push(...result.nodes);
       if (result.board.bucket === 'needs_attention') buckets.needsAttention.push(result.board);
       else if (bucket === 'active') buckets.active.push(result.board);
@@ -1059,6 +1099,7 @@ export class MissionControlService {
         eligibleScopes,
         entries.filter(({ run }) => !['done', 'stopped', 'failed'].includes(run.state)),
         now,
+        sessions,
       ),
     );
     const visible = [...buckets.needsAttention, ...buckets.active];
@@ -1100,6 +1141,7 @@ export class MissionControlService {
       telemetry,
       now,
       this.store.countLiveCrewWorkers(tenantId),
+      this.sessionLookup(now),
     ).board;
   }
 
@@ -1332,6 +1374,7 @@ export class MissionControlService {
     telemetry: StageDurationTelemetry[],
     now: number,
     globalLive: number,
+    sessions: SessionLookup,
   ) {
     const { run, shared, scope } = entry;
     const stalled =
@@ -1361,6 +1404,15 @@ export class MissionControlService {
     const byId = new Map(members.map((member) => [member.id, member]));
     const local = shared ? [] : live.map((member) => this.localSlot(run, member, data, now, state));
     const assignments = shared?.coordination?.assignments.filter((a) => a.state === 'active') ?? [];
+    const sharedSessions =
+      shared && assignments.length
+        ? new Map(
+            sessions(run.tenantId, shared.scopeId, 'all').map((session) => [
+              session.sessionId,
+              session,
+            ]),
+          )
+        : undefined;
     const sharedPulses = new Map(
       assignments.map((assignment) => [assignment.assignmentId, this.sharedPulse(assignment, now)]),
     );
@@ -1391,7 +1443,7 @@ export class MissionControlService {
       records,
       now,
     );
-    const eligible = this.capabilityHosts(entry, now);
+    const eligible = this.capabilityHosts(entry, now, sessions);
     const readiness = this.readiness(entry, data, records, now);
     const qaWait = qaVerificationWaitForRun(entry, now);
     const verificationWaits: { jobId: string; display: VerificationWaitDisplay }[] = qaWait
@@ -1404,7 +1456,7 @@ export class MissionControlService {
         (assignment) => assignment.taskId === task.id && assignment.attempt === task.attempt,
       );
       const assignee = byId.get(lease?.memberId ?? task.claimedBy ?? '');
-      const session = lease && this.store.getSharedSession(run.tenantId, lease.sessionId);
+      const session = lease && sharedSessions?.get(lease.sessionId);
       const stage: PipelineStage = data.shipped.has(task.id)
         ? 'delivered'
         : task.state === 'completed'
@@ -1657,10 +1709,8 @@ export class MissionControlService {
    * projection. Draining sessions stay visible in `sharedNodes()` but never
    * count as capacity here.
    */
-  private capabilityHosts(entry: Entry, now: number): EligibleHosts {
-    const sessions = entry.shared
-      ? this.store.listSharedSessions(entry.run.tenantId, entry.shared.scopeId)
-      : [];
+  private capabilityHosts(entry: Entry, now: number, lookup: SessionLookup): EligibleHosts {
+    const sessions = entry.shared ? lookup(entry.run.tenantId, entry.shared.scopeId, 'active') : [];
     const cache = new Map<PlacementRole, PlacementHostCandidate[]>();
     return (role) => {
       let hosts = cache.get(role);
@@ -2029,13 +2079,16 @@ export class MissionControlService {
     scopes: ReadonlyMap<string, SharedScopeRecord>,
     entries: Entry[],
     now: number,
+    lookup: SessionLookup,
   ): ContributorPoolNodeView[] {
     if (!scopes.size) return [];
+    const sessions = [...scopes.keys()].flatMap((scopeId) => lookup(tenantId, scopeId, 'all'));
+    const byId = new Map(sessions.map((session) => [session.sessionId, session]));
     const assignments = new Map<string, Slot[]>();
     for (const { shared } of entries) {
       for (const assignment of shared?.coordination?.assignments ?? []) {
         if (assignment.state !== 'active') continue;
-        const session = this.store.getSharedSession(tenantId, assignment.sessionId);
+        const session = byId.get(assignment.sessionId);
         if (!session || session.scopeId !== shared?.scopeId) continue;
         const list = assignments.get(session.sessionId) ?? [];
         list.push({
@@ -2052,9 +2105,6 @@ export class MissionControlService {
         assignments.set(session.sessionId, list);
       }
     }
-    const sessions = [...scopes.keys()].flatMap((scopeId) =>
-      this.store.listSharedSessions(tenantId, scopeId),
-    );
     return sessions.flatMap((session): ContributorPoolNodeView[] => {
       if (session.status === 'fenced') return [];
       const activeAssignments = assignments.get(session.sessionId) ?? [];
