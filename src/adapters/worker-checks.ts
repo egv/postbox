@@ -45,11 +45,12 @@ const QA_FULL_SUITE_SCRIPT = [
   'for root in . bb-plugin-postbox; do',
   '  cp -a --no-preserve=ownership "/deps/$root/node_modules" "$root/" || exit 21',
   'done',
+  'export NODE_OPTIONS=--max-old-space-size=3072',
   'npm run build:plugin-engine || exit 22',
   'npm run lint || exit 23',
   'npm run typecheck || exit 24',
   'npm run build:client || exit 25',
-  'npm test -- --minWorkers=1 --maxWorkers=2 || exit 26',
+  'for shard in 1/4 2/4 3/4 4/4; do npm test -- --shard="$shard" --minWorkers=1 --maxWorkers=2 || exit 26; done',
 ].join('\n');
 
 export interface QaFullSuitePassResult {
@@ -354,7 +355,7 @@ export function postboxChecks(
             '--security-opt=no-new-privileges',
             '--pids-limit=512',
             '--memory=5g',
-            '--cpus=3',
+            '--cpus=2',
             '--timeout=420',
             image,
             tree,
@@ -451,8 +452,8 @@ export function postboxChecks(
             '--cap-drop=ALL',
             '--security-opt=no-new-privileges',
             '--pids-limit=2048',
-            '--memory=5g',
-            '--cpus=3',
+            '--memory=8g',
+            '--cpus=6',
             `--timeout=${QA_FULL_SUITE_TIMEOUT_SECONDS}`,
             '--entrypoint=/bin/sh',
             image,
