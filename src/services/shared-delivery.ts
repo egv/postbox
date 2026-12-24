@@ -1,0 +1,505 @@
+import type { Clock } from '../domain/clock';
+import { PostboxError } from '../domain/errors';
+import { activeOrClearedRecheckForTask } from '../domain/factory-legacy-recovery';
+import type * as Coordination from '../domain/shared';
+import type {
+  SharedConfiguration,
+  SharedCredential,
+  SharedOperation,
+  SharedScopeRecord,
+} from '../domain/shared';
+import type { Task } from '../domain/types';
+import type { TaskDecisionRecord } from '../domain/wave1-types';
+import { logger } from '../obs/logger';
+import type { Store } from '../store/store';
+import type {
+  AuthoritativeStageSnapshot,
+  AuthoritativeStageSnapshotParams,
+  SharedReconcileContext,
+  SharedRunContext,
+} from './shared-context';
+import { deliverVerifiedPullRequest } from './shared-qa-pr';
+import {
+  QA_COMPLETION_GATE_MESSAGE,
+  isDeliveryEnabled,
+  stageVerificationGateBlocked,
+} from './shared-verification-authority';
+import { gitSha, validateQaStageAcceptedProofs } from './shared-verification-proofs';
+
+/** Facade-owned callbacks connect delivery to QA, readiness and cross-crew coordination. */
+export interface SharedDeliveryCollaborators {
+  github(): NonNullable<SharedConfiguration['github']>;
+  accepted(metadata: Coordination.SharedRunRecord, scope: SharedScopeRecord, task: Task): boolean;
+  held(assignment: Coordination.SharedAssignmentRecord): boolean;
+  outcomeFor(
+    metadata: Coordination.SharedRunRecord,
+    task: Task,
+  ): Coordination.SharedOutcomeRecord | undefined;
+  decisionsDigest(metadata: Coordination.SharedRunRecord): TaskDecisionRecord[];
+  effectiveQaStage(
+    metadata: Coordination.SharedRunRecord,
+    scope: SharedScopeRecord,
+    taskCount: number,
+  ): 'required' | 'off';
+  supersedePriorQaVerificationJobsInTx(
+    metadata: Coordination.SharedRunRecord,
+    now: string,
+    keep?: { qaAttempt: number; integratedCommitSha: string; integratedTreeSha: string },
+  ): boolean;
+  resolveAuthoritativeStageSnapshot(
+    params: AuthoritativeStageSnapshotParams,
+  ): Promise<AuthoritativeStageSnapshot>;
+  publishInvitation(
+    credential: SharedCredential,
+    context: SharedRunContext,
+    kind: 'qa',
+    correlationId: string,
+    operation: SharedOperation,
+  ): void;
+  satisfyDownstreamCrossCrewDependenciesInTx(
+    scopeId: string,
+    upstreamRunId: string,
+    options: {
+      now: string;
+      upstreamTaskId?: string;
+      satisfiedBranch?: string;
+      satisfiedSha?: string;
+      credential?: SharedCredential;
+      correlationId: string;
+      operation: SharedOperation;
+    },
+  ): boolean;
+  notifyTelemetryInvalidated(): void;
+  notify(scopeId: string): void;
+}
+
+type DeliveryConfiguration = Pick<
+  SharedConfiguration,
+  'github' | 'autoMergePullRequests' | 'approvedProfileManifests' | 'verifierKeys'
+>;
+
+/** Owns delivery and completion, retaining authorization around asynchronous GitHub operations. */
+export class SharedDelivery {
+  constructor(
+    private readonly store: Store,
+    private readonly clock: Clock,
+    private readonly config: DeliveryConfiguration,
+    private readonly tenantId: string,
+    private readonly collaborators: SharedDeliveryCollaborators,
+  ) {}
+
+  deliveryPrView(deliveryPr: Coordination.DeliveryPullRequest): Coordination.DeliveryPullRequest {
+    return {
+      runId: deliveryPr.runId,
+      prNumber: deliveryPr.prNumber,
+      prUrl: deliveryPr.prUrl,
+      headBranch: deliveryPr.headBranch,
+      headSha: deliveryPr.headSha,
+      baseBranch: deliveryPr.baseBranch,
+      updatedAt: deliveryPr.updatedAt,
+    };
+  }
+
+  deliveryEnabled(metadata: Coordination.SharedRunRecord, scope: SharedScopeRecord) {
+    return isDeliveryEnabled(metadata, scope, Boolean(this.config.github?.upsertPullRequest));
+  }
+
+  completeRun(
+    context: SharedRunContext,
+    verifiedQaChecksDigest?: string,
+    completionContext?: {
+      credential: SharedCredential;
+      correlationId: string;
+      operation: SharedOperation;
+    },
+  ) {
+    const now = this.clock.now().toISOString();
+    const { metadata, coordination, run } = context;
+    const taskCount = this.store.listTasks(run.id).length;
+    if (
+      stageVerificationGateBlocked(metadata, 'qa') &&
+      (this.collaborators.effectiveQaStage(metadata, context.scope, taskCount) === 'off' ||
+        !verifiedQaChecksDigest)
+    )
+      throw new PostboxError('DEPENDENCY_BLOCKED', QA_COMPLETION_GATE_MESSAGE);
+    this.store.updateCrewRun({ ...run, state: 'done', updatedAt: now });
+    this.collaborators.notifyTelemetryInvalidated();
+    if (metadata.deliveryPr) metadata.stage = 'delivered';
+    else delete metadata.stage;
+    metadata.planningState = 'complete';
+    for (const assignment of coordination.assignments)
+      if (assignment.kind === 'planning' && assignment.state === 'active')
+        assignment.state = 'completed';
+    if (!this.deliveryEnabled(metadata, context.scope)) {
+      const pin = this.store.getRunGitState(this.tenantId, run.id);
+      this.collaborators.satisfyDownstreamCrossCrewDependenciesInTx(context.scope.scopeId, run.id, {
+        now,
+        satisfiedBranch: pin?.integrationBranch,
+        satisfiedSha: pin?.integrationSha,
+        credential: completionContext?.credential,
+        correlationId: completionContext?.correlationId ?? 'cross-crew-complete',
+        operation: completionContext?.operation ?? 'review',
+      });
+    }
+  }
+
+  private publishedRun(context: SharedRunContext) {
+    const { metadata, scope, run } = context;
+    const pin = this.store.getRunGitState(this.tenantId, run.id);
+    const tasks = this.store.listTasks(run.id);
+    if (
+      !pin ||
+      !gitSha.test(pin.integrationSha) ||
+      pin.integrationSha === pin.baseSha ||
+      pin.integrationBranch !== 'postbox/run-' + run.id ||
+      !tasks.length ||
+      tasks.some(
+        (task) =>
+          !this.collaborators.accepted(metadata, scope, task) ||
+          !this.store.getTaskAttemptGit(
+            this.tenantId,
+            run.id,
+            task.id,
+            activeOrClearedRecheckForTask(metadata, task)?.sourceAttempt ?? task.attempt,
+          )?.integratedSha,
+      )
+    )
+      return undefined;
+    return pin;
+  }
+
+  async advanceDelivery(
+    authorize: () => SharedReconcileContext,
+    correlationId: string,
+    operation: SharedOperation,
+  ) {
+    const context = authorize();
+    const { metadata, scope, run } = context;
+    if (
+      !this.deliveryEnabled(metadata, scope) ||
+      !metadata.projection ||
+      metadata.deliveryPr ||
+      metadata.reconciliation?.blocked ||
+      metadata.ownerNeeded ||
+      ['uncertain', 'blocked'].includes(metadata.projectionState) ||
+      ['done', 'failed', 'stopped'].includes(run.state)
+    )
+      return;
+    const pin = this.publishedRun(context);
+    if (!pin) return;
+    const github = this.collaborators.github();
+    if (!github.getIntegrationRevision)
+      throw new PostboxError(
+        'UNSUPPORTED_CAPABILITY',
+        'GitHub integration commit and tree readback is unavailable',
+      );
+    const observed = await github.getIntegrationRevision(scope, pin.integrationBranch);
+    const assertReady = () => {
+      const current = authorize();
+      if (
+        current.scope.revision !== scope.revision ||
+        current.metadata.reconciliation?.blocked ||
+        current.metadata.ownerNeeded ||
+        current.metadata.deliveryPr ||
+        ['uncertain', 'blocked'].includes(current.metadata.projectionState) ||
+        ['done', 'failed', 'stopped'].includes(current.run.state) ||
+        this.publishedRun(current)?.integrationSha !== pin.integrationSha
+      )
+        throw new PostboxError('STALE_REVISION', 'integrated run changed during delivery');
+      const { qaState, reviewedIntegrationSha, reviewedIntegrationTreeSha } = current.metadata;
+      if (
+        (qaState === 'in_qa' || qaState === 'passed') &&
+        (reviewedIntegrationSha !== observed.headSha ||
+          reviewedIntegrationTreeSha !== observed.treeSha)
+      )
+        throw new PostboxError(
+          'STALE_REVISION',
+          'verified QA revision or tree changed during delivery',
+        );
+      return current;
+    };
+    try {
+      assertReady();
+    } catch (error) {
+      if (error instanceof PostboxError && error.code === 'STALE_REVISION') {
+        this.store.transaction(() => {
+          const current = authorize();
+          const { qaState, reviewedIntegrationSha, reviewedIntegrationTreeSha } = current.metadata;
+          if (
+            (qaState === 'in_qa' || qaState === 'passed') &&
+            (reviewedIntegrationSha !== observed.headSha ||
+              reviewedIntegrationTreeSha !== observed.treeSha)
+          ) {
+            const changed = this.collaborators.supersedePriorQaVerificationJobsInTx(
+              current.metadata,
+              this.clock.now().toISOString(),
+              {
+                qaAttempt: current.metadata.qaAttempt ?? 0,
+                integratedCommitSha: observed.headSha,
+                integratedTreeSha: observed.treeSha,
+              },
+            );
+            if (changed) this.store.putSharedRun(current.metadata);
+          }
+        });
+      }
+      throw error;
+    }
+    if (observed.headSha !== pin.integrationSha || !gitSha.test(observed.treeSha))
+      throw new PostboxError(
+        'STALE_REVISION',
+        'remote integration branch differs from confirmed publication',
+      );
+    const stage = this.collaborators.effectiveQaStage(
+      metadata,
+      scope,
+      this.store.listTasks(run.id).length,
+    );
+    const baseBranch = metadata.baseBranch ?? scope.baseBranch ?? pin.baseBranch;
+    if (baseBranch !== pin.baseBranch)
+      throw new PostboxError('CONFLICT', 'configured base branch differs from published run base');
+    if (stage === 'required' && metadata.qaState !== 'passed') {
+      this.store.transaction(() => {
+        const current = assertReady();
+        const fresh = current.metadata;
+        if (fresh.qaState === 'passed') return;
+        fresh.stage = 'in_qa';
+        fresh.qaState = 'in_qa';
+        fresh.qaAttempt ??= 0;
+        fresh.reviewedIntegrationSha = observed.headSha;
+        fresh.reviewedIntegrationTreeSha = observed.treeSha;
+        this.collaborators.supersedePriorQaVerificationJobsInTx(
+          fresh,
+          this.clock.now().toISOString(),
+          {
+            qaAttempt: fresh.qaAttempt,
+            integratedCommitSha: observed.headSha,
+            integratedTreeSha: observed.treeSha,
+          },
+        );
+        if (
+          !current.coordination.assignments.some(
+            (assignment) =>
+              assignment.kind === 'qa' &&
+              assignment.attempt === fresh.qaAttempt &&
+              this.collaborators.held(assignment),
+          )
+        )
+          fresh.waitReason = 'waiting_on_qa_slot';
+        this.collaborators.publishInvitation(
+          current.credential,
+          current,
+          'qa',
+          correlationId,
+          operation,
+        );
+        this.store.putSharedRun(fresh);
+      });
+      return;
+    }
+    let verifiedQaChecksDigest: string | undefined;
+    if (stageVerificationGateBlocked(metadata, 'qa')) {
+      if (stage === 'off' || !metadata.effectiveVerificationPolicy) {
+        throw new PostboxError('DEPENDENCY_BLOCKED', QA_COMPLETION_GATE_MESSAGE);
+      }
+      if (
+        metadata.qaState !== 'passed' ||
+        typeof metadata.qaAttempt !== 'number' ||
+        metadata.reviewedIntegrationSha !== pin.integrationSha ||
+        metadata.reviewedIntegrationTreeSha !== observed.treeSha
+      ) {
+        throw new PostboxError('DEPENDENCY_BLOCKED', QA_COMPLETION_GATE_MESSAGE);
+      }
+      const target: Coordination.VerificationQaIdentity = {
+        kind: 'integrated_qa',
+        scopeId: scope.scopeId,
+        runId: run.id,
+        qaAttempt: metadata.qaAttempt,
+        integratedCommitSha: observed.headSha,
+        integratedTreeSha: observed.treeSha,
+      };
+      const snapshot = await this.collaborators.resolveAuthoritativeStageSnapshot({
+        scopeId: scope.scopeId,
+        runId: run.id,
+        stage: 'qa',
+        target,
+        policyDigest: metadata.effectiveVerificationPolicy.policyDigest,
+      });
+      verifiedQaChecksDigest = validateQaStageAcceptedProofs({
+        config: this.config,
+        scope,
+        metadata,
+        target,
+        policyDigest: metadata.effectiveVerificationPolicy.policyDigest,
+        snapshotRequiredChecks: snapshot.resolved.requiredChecks,
+        nowMs: this.clock.now().getTime(),
+      }).expectedRequiredChecksDigest;
+    }
+    const qaReport = metadata.qaReports?.findLast(
+      (report) =>
+        report.attempt === metadata.qaAttempt &&
+        report.verdict === 'QA_PASS' &&
+        report.reviewedIntegrationSha === pin.integrationSha,
+    );
+    const assertDelivery = () => {
+      const current = assertReady();
+      if (stageVerificationGateBlocked(current.metadata, 'qa') && !verifiedQaChecksDigest)
+        throw new PostboxError('DEPENDENCY_BLOCKED', QA_COMPLETION_GATE_MESSAGE);
+      if (
+        this.collaborators.effectiveQaStage(
+          current.metadata,
+          current.scope,
+          this.store.listTasks(current.run.id).length,
+        ) !== stage ||
+        (stage === 'required' &&
+          (current.metadata.qaState !== 'passed' ||
+            current.metadata.qaAttempt !== qaReport?.attempt ||
+            current.metadata.reviewedIntegrationSha !== pin.integrationSha ||
+            current.metadata.reviewedIntegrationTreeSha !== observed.treeSha))
+      )
+        throw new PostboxError('STALE_REVISION', 'verified QA attempt changed during delivery');
+      return current;
+    };
+    const parent = await github.getIssue(scope, metadata.projection.parentIssueNumber);
+    assertDelivery();
+    if (
+      parent.id !== metadata.parentIssueId ||
+      parent.pullRequest ||
+      !parent.labels.includes(scope.eligibleLabel)
+    )
+      throw new PostboxError('FORBIDDEN', 'delivery parent no longer opted in');
+    const tasks = this.store.listTasks(run.id);
+    const reviews = tasks.flatMap((task) => this.store.listReviewsForTask(task.id));
+    const checks = tasks.flatMap(
+      (task) => this.collaborators.outcomeFor(metadata, task)?.checks ?? [],
+    );
+    const result = await deliverVerifiedPullRequest(github, {
+      tenantId: this.tenantId,
+      store: this.store,
+      runId: run.id,
+      scope,
+      title: parent.title,
+      summary: tasks.map((task) => metadata.taskLabels[task.id]!.title).join(', '),
+      baseBranch,
+      headSha: pin.integrationSha,
+      parentIssueNumber: parent.number,
+      findings: [
+        ...reviews.flatMap((review) => review.findings ?? []),
+        ...(metadata.qaReports ?? []).flatMap((report) => report.findings),
+      ],
+      decisions: this.collaborators.decisionsDigest(metadata),
+      checks,
+      qaStage: stage,
+      qaReport,
+      verifiedQaChecksDigest,
+      clock: this.clock,
+      authorize: assertDelivery,
+    });
+    this.store.transaction(() => {
+      const current = assertDelivery();
+      Object.assign(current.metadata, result);
+      current.metadata.waitReason = 'none';
+      this.completeRun(current, verifiedQaChecksDigest);
+      this.store.putSharedRun(current.metadata);
+      this.collaborators.notify(scope.scopeId);
+    });
+  }
+
+  async reconcileDeliveryPullRequest(
+    authorize: () => SharedReconcileContext,
+    correlationId: string,
+  ): Promise<void> {
+    const context = authorize();
+    const { metadata, scope } = context;
+    if (!metadata.deliveryPr || metadata.deliveryPr.mergedAt || metadata.reconciliation?.blocked) {
+      return;
+    }
+    const shouldAutoMerge = Boolean(this.config.autoMergePullRequests);
+    const hasDownstreamWaiters =
+      shouldAutoMerge ||
+      this.store.listCrossCrewDependencies(this.tenantId, scope.scopeId, {
+        upstreamRunId: context.run.id,
+        state: 'waiting',
+      }).length > 0;
+    if (!shouldAutoMerge && !hasDownstreamWaiters) {
+      return;
+    }
+    const pr = metadata.deliveryPr;
+    const github = this.collaborators.github();
+    let merged = false;
+    let mergeCommitSha: string | undefined;
+    try {
+      if (shouldAutoMerge && github.mergePullRequestIfReady) {
+        const mergeResult = await github.mergePullRequestIfReady(
+          scope,
+          {
+            prNumber: pr.prNumber,
+            expectedHeadSha: pr.headSha,
+            mergeMethod: 'squash',
+          },
+          authorize,
+        );
+        if (mergeResult.merged) {
+          merged = true;
+          mergeCommitSha = mergeResult.sha;
+        }
+      }
+      if (!merged && github.getPullRequestStatus) {
+        authorize();
+        const status = await github.getPullRequestStatus(scope, pr.prNumber);
+        authorize();
+        if (status.merged) {
+          merged = true;
+          mergeCommitSha = status.mergeCommitSha;
+        }
+      }
+    } catch (error) {
+      if (
+        !(error instanceof PostboxError) ||
+        !['NOT_FOUND', 'EXTERNAL_UNAVAILABLE'].includes(error.code)
+      ) {
+        throw error;
+      }
+      logger.warn(
+        { correlationId, runId: context.run.id, prNumber: pr.prNumber, code: error.code },
+        'Delivery PR merge status poll deferred',
+      );
+      return;
+    }
+    if (!merged) return;
+    this.store.transaction(() => {
+      const current = authorize();
+      const currentPr = current.metadata.deliveryPr;
+      if (
+        !currentPr ||
+        currentPr.prNumber !== pr.prNumber ||
+        current.metadata.reconciliation?.blocked
+      ) {
+        return;
+      }
+      const now = this.clock.now().toISOString();
+      if (!currentPr.mergedAt) {
+        current.metadata.deliveryPr = {
+          ...currentPr,
+          mergedAt: now,
+          ...(mergeCommitSha ? { mergeCommitSha } : {}),
+          updatedAt: now,
+        };
+        this.store.putSharedRun(current.metadata);
+      }
+      this.collaborators.satisfyDownstreamCrossCrewDependenciesInTx(
+        current.scope.scopeId,
+        current.run.id,
+        {
+          now,
+          satisfiedBranch: current.metadata.deliveryPr!.baseBranch,
+          satisfiedSha: mergeCommitSha ?? current.metadata.deliveryPr!.headSha,
+          credential: current.credential,
+          correlationId,
+          operation: 'reconcile',
+        },
+      );
+      this.collaborators.notify(current.scope.scopeId);
+    });
+  }
+}
