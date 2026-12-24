@@ -3,6 +3,7 @@ import { poolInviteContract } from '../../contracts/runner-pool';
 import { sharedCorrelationId } from '../../contracts/shared';
 import type { ToolDef } from '../../mcp/tools/registry';
 import type { PoolInvitesService } from '../../services/pool-invites';
+import { applyPrivateNoStoreHeaders } from './portal-http';
 
 function readBearer({ headers }: FastifyRequest): string | undefined {
   const authorization = headers.authorization;
@@ -40,7 +41,7 @@ export function registerPoolJoinRoutes(app: FastifyInstance, service: PoolInvite
   });
   const privateResponse = {
     onRequest: async (_request: FastifyRequest, reply: FastifyReply) => {
-      void reply.header('Cache-Control', 'no-store').header('Referrer-Policy', 'no-referrer');
+      applyPrivateNoStoreHeaders(reply);
     },
   };
   app.post(
@@ -146,18 +147,16 @@ export function registerPoolJoinRoutes(app: FastifyInstance, service: PoolInvite
   );
   const artifact = poolInviteContract.artifactRead;
   app.get(artifact.path, privateResponse, async (request, reply) =>
-    reply
+    applyPrivateNoStoreHeaders(reply, { nosniff: true })
       .type(artifact.contentType)
-      .header('X-Content-Type-Options', 'nosniff')
       .send(await service.readArtifact(request.params)),
   );
   app.get(poolInviteContract.installer.path, privateResponse, async (request, reply) => {
     const script = service.installer(request.params);
     const clientId = service.githubClientId();
     if (clientId) void reply.header('X-Postbox-GitHub-Client-ID', clientId);
-    return reply
+    return applyPrivateNoStoreHeaders(reply, { nosniff: true })
       .type(poolInviteContract.installer.contentType)
-      .header('X-Content-Type-Options', 'nosniff')
       .send(script);
   });
 }

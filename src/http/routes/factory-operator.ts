@@ -6,6 +6,7 @@ import { newCorrelationId } from '../../domain/ids';
 import type { Services } from '../../services/container';
 import { FactoryOperatorService } from '../../services/factory-operator';
 import type { FactoryOperatorServiceOptions } from '../../services/factory-operator';
+import { applyPrivateNoStoreHeaders } from './portal-http';
 
 /** Every catalog path is `/v1/factory/<tool>`; the prefix scopes the hooks and the 404 below. */
 const PREFIX = '/v1/factory';
@@ -97,7 +98,7 @@ export function registerFactoryOperatorRoutes(
     async (scope) => {
       // Set before any handler or body parsing, so every response, errors included, is private.
       scope.addHook('onRequest', async (request: FastifyRequest, reply: FastifyReply) => {
-        void reply.header('Cache-Control', 'no-store').header('Referrer-Policy', 'no-referrer');
+        applyPrivateNoStoreHeaders(reply);
         // The app hook derives this from `x-correlation-id` under the length-only contract.
         // Make it reflectable now, before an early error or the 404 can echo it.
         if (!reflectable(request.correlationId)) request.correlationId = newCorrelationId();

@@ -15,6 +15,7 @@ import {
   type PortalAuthService,
   type PortalDeviceFlowPoll,
 } from '../../services/portal-auth';
+import { applyPrivateNoStoreHeaders, firstHeaderValue, readCookieToken } from './portal-http';
 
 export {
   requirePortalMutationSession,
@@ -49,40 +50,6 @@ const unauthenticated = (message: string) => new PostboxError('UNAUTHENTICATED',
 const unconfigured = () =>
   new PostboxError('UNSUPPORTED_CAPABILITY', 'factory portal is not configured');
 
-function readCookies(request: FastifyRequest): Record<string, string> {
-  const header = request.headers.cookie;
-  const cookies: Record<string, string> = {};
-  if (typeof header !== 'string') return cookies;
-  for (const part of header.split(';')) {
-    const separator = part.indexOf('=');
-    if (separator <= 0) continue;
-    const name = part.slice(0, separator).trim();
-    const raw = part.slice(separator + 1).trim();
-    try {
-      cookies[name] = decodeURIComponent(raw);
-    } catch {
-      // A malformed pair is ignored; the signed cookie is a strict token anyway.
-    }
-  }
-  return cookies;
-}
-const headerValue = (value: string | string[] | undefined): string | undefined =>
-  Array.isArray(value) ? value[0] : value;
-
-/** Every `/v1/portal/*` and `/factory` response, including errors thrown from handlers. */
-function privateHeaders(_request: FastifyRequest, reply: FastifyReply, done: () => void): void {
-  void reply
-    .header('Cache-Control', 'no-store')
-    .header('X-Content-Type-Options', 'nosniff')
-    .header('Referrer-Policy', 'no-referrer');
-  done();
-}
-
-const cookieTokenOf = (request: FastifyRequest, name: string): string | undefined => {
-  const token = readCookies(request)[name];
-  return typeof token === 'string' && token ? token : undefined;
-};
-
 /**
  * Pure (store-free) mutation gate shared by logout and the Spec 055 guard: `Origin` first (403),
  * then the signed cookie (401), then the per-session CSRF token (403). Nothing here touches the
@@ -93,10 +60,10 @@ function mutationGate(
   expectedOrigin: string,
   request: FastifyRequest,
 ): void {
-  const cookie = portalAuth.verifySessionCookie(cookieTokenOf(request, PORTAL_SESSION_COOKIE));
+  const cookie = portalAuth.verifySessionCookie(readCookieToken(request, PORTAL_SESSION_COOKIE));
   validatePortalOriginAndCsrf({
-    origin: headerValue(request.headers.origin),
-    csrfToken: headerValue(request.headers[PORTAL_CSRF_HEADER]),
+    origin: firstHeaderValue(request.headers.origin),
+    csrfToken: firstHeaderValue(request.headers[PORTAL_CSRF_HEADER]),
     expectedOrigin,
     expectedCsrfToken: portalAuth.csrfTokenFor(cookie),
   });
@@ -112,12 +79,12 @@ export interface PortalSessionGuard {
 export function createPortalSessionGuard(portalAuth: PortalAuthService): PortalSessionGuard {
   return {
     requireSession: (request) =>
-      requirePortalSession(portalAuth, cookieTokenOf(request, PORTAL_SESSION_COOKIE)),
+      requirePortalSession(portalAuth, readCookieToken(request, PORTAL_SESSION_COOKIE)),
     requireMutation: (request) =>
       requirePortalMutationSession(portalAuth, {
-        origin: headerValue(request.headers.origin),
-        csrfToken: headerValue(request.headers[PORTAL_CSRF_HEADER]),
-        cookieToken: cookieTokenOf(request, PORTAL_SESSION_COOKIE),
+        origin: firstHeaderValue(request.headers.origin),
+        csrfToken: firstHeaderValue(request.headers[PORTAL_CSRF_HEADER]),
+        cookieToken: readCookieToken(request, PORTAL_SESSION_COOKIE),
       }),
   };
 }
@@ -158,8 +125,9 @@ export function registerFactoryPortalRoutes(
   const expectedOrigin = options.coordinatorUrl
     ? originOf(options.coordinatorUrl)
     : portalAuth?.coordinatorOrigin;
-  const onRequest = (request: FastifyRequest, reply: FastifyReply, done: () => void) => {
-    privateHeaders(request, reply, done);
+  const onRequest = (_request: FastifyRequest, reply: FastifyReply, done: () => void) => {
+    applyPrivateNoStoreHeaders(reply, { nosniff: true });
+    done();
   };
 
   /** `Origin` is checked before the body is parsed, so a cross-site caller never reaches JSON parsing. */
@@ -168,11 +136,11 @@ export function registerFactoryPortalRoutes(
     reply: FastifyReply,
     done: (error?: Error) => void,
   ) => {
-    privateHeaders(request, reply, () => undefined);
+    applyPrivateNoStoreHeaders(reply, { nosniff: true });
     try {
       if (!portalAuth || !expectedOrigin) throw unconfigured();
       validatePortalOriginAndCsrf({
-        origin: headerValue(request.headers.origin),
+        origin: firstHeaderValue(request.headers.origin),
         csrfToken: undefined,
         expectedOrigin,
         expectedCsrfToken: undefined,
@@ -210,9 +178,9 @@ export function registerFactoryPortalRoutes(
       const login = await requireConfigured().completeOAuthCallback({
         code,
         state,
-        cookieToken: cookieTokenOf(request, PORTAL_OAUTH_STATE_COOKIE),
+        cookieToken: readCookieToken(request, PORTAL_OAUTH_STATE_COOKIE),
       });
-      const accept = headerValue(request.headers.accept) ?? '';
+      const accept = firstHeaderValue(request.headers.accept) ?? '';
       const wantsJson = request.query.format === 'json' || accept.includes('application/json');
       const { cookie, ...identity } = login;
       void reply.header('Set-Cookie', [cookie, portalClearOAuthStateCookie()]);
@@ -265,7 +233,7 @@ export function registerFactoryPortalRoutes(
     { onRequest: originChecked, bodyLimit: PORTAL_BODY_LIMIT },
     (request, reply) => {
       const auth = requireConfigured();
-      const token = cookieTokenOf(request, PORTAL_SESSION_COOKIE);
+      const token = readCookieToken(request, PORTAL_SESSION_COOKIE);
       if (token === undefined) throw unauthenticated('portal session required');
       mutationGate(auth, expectedOrigin!, request);
       auth.logout(token);
@@ -277,13 +245,12 @@ export function registerFactoryPortalRoutes(
   app.get(PORTAL_ME_PATH, { onRequest }, async (request, reply) =>
     reply
       .status(200)
-      .send(await requireConfigured().me(cookieTokenOf(request, PORTAL_SESSION_COOKIE))),
+      .send(await requireConfigured().me(readCookieToken(request, PORTAL_SESSION_COOKIE))),
   );
 
   app.get(FACTORY_PORTAL_PATH, { onRequest }, (_request, reply) =>
     reply
       .header('Content-Security-Policy', FACTORY_PORTAL_CSP)
-      .header('Referrer-Policy', 'no-referrer')
       .type('text/html; charset=utf-8')
       .send(FACTORY_PORTAL_HTML),
   );
