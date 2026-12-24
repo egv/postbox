@@ -19,7 +19,7 @@ import type {
   SharedScopeRecord,
   SharedSessionRecord,
 } from '../../domain/shared';
-import type { CrewRun } from '../../domain/types';
+import type { CrewChangeRecord, CrewRun } from '../../domain/types';
 import type { RunGitState, TaskAttemptGitRecord } from '../../domain/wave1-types';
 
 /** Structural state shared by run operations; it carries no service implementation. */
@@ -48,6 +48,14 @@ export interface SharedPlanArbitration {
   pacts: CrossCrewPact[];
   dependencies: CrossCrewDependency[];
   coordinationMode: CrossCrewArbiterMode;
+}
+
+/** Planning ledger view shared without depending on the facade's inferred status type. */
+export interface SharedPlanningChange {
+  record: CrewChangeRecord;
+  blocker: Coordination.SharedBlocker;
+  decisionReason: string | undefined;
+  view: Coordination.SharedChangeView;
 }
 
 export type SharedIssueGate = { strictIssueSections?: boolean };
