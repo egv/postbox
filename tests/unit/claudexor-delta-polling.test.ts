@@ -23,7 +23,11 @@ type Poll =
   | Error
   | ((signal: AbortSignal) => unknown | Promise<unknown>);
 
-function driverFixture(polls: Poll[], options: Partial<ClaudexorDriverOptions> = {}) {
+function driverFixture(
+  polls: Poll[],
+  options: Partial<ClaudexorDriverOptions> = {},
+  legacyRouting = false,
+) {
   const requests: Array<{ path: string; method: string; signal: AbortSignal }> = [];
   let index = 0;
   let run = 0;
@@ -44,6 +48,9 @@ function driverFixture(polls: Poll[], options: Partial<ClaudexorDriverOptions> =
       return Response.json({});
     }
     if (cancelled) return Response.json({ status: 'cancelled' });
+    // Older routers match the raw request target, including its query string.
+    if (legacyRouting && !/^\/v2\/runs\/[\w.-]+$/.test(path))
+      return Response.json({ error: 'not found' }, { status: 404 });
     if (index >= polls.length) throw new Error('Unexpected extra poll');
     const next = polls[index++];
     const value = typeof next === 'function' ? await next(signal) : next;
@@ -126,7 +133,7 @@ describe('ClaudexorDriver delta polling', () => {
     expect(onPulse).toHaveBeenCalledTimes(4);
   });
 
-  it('retains the ordinal fallback for unsequenced histories and sends zero after an empty poll', async () => {
+  it('retains full-history polling and the ordinal fallback until a sequence is observed', async () => {
     const text = { type: 'text' };
     const h = driverFixture([
       { status: 'running', events: [] },
@@ -138,11 +145,81 @@ describe('ClaudexorDriver delta polling', () => {
     await h.driver.executeTurn({ ...turn, onPulse });
     expect(h.eventPolls().map(({ path }) => path)).toEqual([
       '/v2/runs/run-1',
-      '/v2/runs/run-1?afterSeq=0',
-      '/v2/runs/run-1?afterSeq=0',
-      '/v2/runs/run-1?afterSeq=0',
+      '/v2/runs/run-1',
+      '/v2/runs/run-1',
+      '/v2/runs/run-1',
     ]);
     expect(onPulse).toHaveBeenCalledTimes(3);
+  });
+
+  it('starts the cursor when sequence zero arrives after an empty snapshot', async () => {
+    const h = driverFixture([
+      { status: 'running', events: [] },
+      { status: 'running', events: [event(0), event(0)] },
+      { status: 'running', events: [event(0), event(3)] },
+      { ...completed, events: [event(0), event(3)] },
+    ]);
+    const onPulse = vi.fn();
+    await h.driver.executeTurn({ ...turn, onPulse });
+    expect(h.eventPolls().map(({ path }) => path)).toEqual([
+      '/v2/runs/run-1',
+      '/v2/runs/run-1',
+      '/v2/runs/run-1?afterSeq=0',
+      '/v2/runs/run-1?afterSeq=3',
+    ]);
+    expect(onPulse).toHaveBeenCalledTimes(3);
+  });
+
+  it('falls back once for legacy raw-URL routes and deduplicates full histories', async () => {
+    const h = driverFixture(
+      [
+        { status: 'running', events: [event(2)] },
+        { status: 'running', events: [event(2), event(2)] },
+        { status: 'running', events: [event(2), event(4)] },
+        { ...completed, events: [event(2), event(4)] },
+      ],
+      { maxDaemonFailures: 1 },
+      true,
+    );
+    const onPulse = vi.fn();
+    const recordProcess = vi.fn();
+    await expect(h.driver.executeTurn({ ...turn, onPulse, recordProcess })).resolves.toMatchObject({
+      kind: 'completed',
+    });
+    expect(h.eventPolls().map(({ path }) => path)).toEqual([
+      '/v2/runs/run-1',
+      '/v2/runs/run-1?afterSeq=2',
+      '/v2/runs/run-1',
+      '/v2/runs/run-1',
+      '/v2/runs/run-1',
+    ]);
+    expect(onPulse).toHaveBeenCalledTimes(3);
+    expect(recordProcess.mock.calls).toEqual([['starting'], [undefined]]);
+  });
+
+  it('does not carry legacy polling mode into the next turn', async () => {
+    const h = driverFixture([
+      { status: 'running', events: [event(20)] },
+      Response.json({}, { status: 404 }),
+      { status: 'running', events: [event(20)] },
+      { ...completed, events: [event(20), event(21)] },
+      { status: 'running', events: [event(1)] },
+      { ...completed, events: [event(2)] },
+    ]);
+    const first = vi.fn();
+    const second = vi.fn();
+    await h.driver.executeTurn({ ...turn, onPulse: first });
+    await h.driver.executeTurn({ ...turn, resumeSessionId: 'thread-1', onPulse: second });
+    expect(h.eventPolls().map(({ path }) => path)).toEqual([
+      '/v2/runs/run-1',
+      '/v2/runs/run-1?afterSeq=20',
+      '/v2/runs/run-1',
+      '/v2/runs/run-1',
+      '/v2/runs/run-2',
+      '/v2/runs/run-2?afterSeq=1',
+    ]);
+    expect(first).toHaveBeenCalledTimes(3);
+    expect(second).toHaveBeenCalledTimes(3);
   });
 
   it('starts a new cursor for each turn on the same driver, including resumed turns', async () => {
@@ -272,6 +349,63 @@ describe('ClaudexorDriver delta polling', () => {
     expect(recordProcess.mock.calls).toEqual([['starting'], [undefined]]);
   });
 
+  it('honors cancellation before retrying a rejected cursor without its query', async () => {
+    const controller = new AbortController();
+    const reason = new Error('cancel during cursor rejection');
+    const h = driverFixture([
+      { status: 'running', events: [event(6)] },
+      () => {
+        controller.abort(reason);
+        return Response.json({}, { status: 404 });
+      },
+    ]);
+    const recordProcess = vi.fn();
+    await expect(
+      h.driver.executeTurn({ ...turn, signal: controller.signal, recordProcess }),
+    ).rejects.toBe(reason);
+    expect(h.requests.map(({ method, path }) => `${method} ${path}`)).toEqual([
+      'POST /v2/threads',
+      'POST /v2/threads/thread-1/turns',
+      'GET /v2/runs/run-1',
+      'GET /v2/runs/run-1?afterSeq=6',
+      'POST /v2/runs/run-1/cancel',
+      'GET /v2/runs/run-1',
+    ]);
+    expect(recordProcess.mock.calls).toEqual([['starting'], [undefined]]);
+  });
+
+  it('keeps the request timeout and failure limit on a legacy fallback', async () => {
+    const h = driverFixture(
+      [{ status: 'running', events: [event(6)] }, Response.json({}, { status: 404 }), untilAborted],
+      { requestTimeoutMs: 10, maxDaemonFailures: 1 },
+    );
+    const recordProcess = vi.fn();
+    await expect(h.driver.executeTurn({ ...turn, recordProcess })).rejects.toThrow(
+      'daemon unavailable',
+    );
+    expect(h.eventPolls().map(({ path }) => path)).toEqual([
+      '/v2/runs/run-1',
+      '/v2/runs/run-1?afterSeq=6',
+      '/v2/runs/run-1',
+      '/v2/runs/run-1',
+    ]);
+    expect(h.eventPolls()[2]!.signal.reason).toMatchObject({ name: 'TimeoutError' });
+    expect(recordProcess.mock.calls).toEqual([['starting'], [undefined]]);
+  });
+
+  it('classifies a quota diagnostic on a 404 before considering cursor fallback', async () => {
+    const h = driverFixture([
+      { status: 'running', events: [event(6)] },
+      Response.json({ code: 'subscription_window_exhausted', resetsAt: reset }, { status: 404 }),
+    ]);
+    await expect(h.driver.executeTurn(turn)).resolves.toMatchObject({
+      kind: 'quota',
+      quota: { state: 'paused_limit', resetsAt: reset },
+    });
+    expect(h.eventPolls()).toHaveLength(2);
+    expect(h.requests.some(({ path }) => path.endsWith('/cancel'))).toBe(false);
+  });
+
   it.each(['http', 'snapshot'] as const)(
     'classifies a %s quota after earlier events without retrying',
     async (kind) => {
@@ -310,6 +444,36 @@ describe('ClaudexorDriver delta polling', () => {
         '/v2/runs/run-1?afterSeq=4',
         '/v2/runs/run-1',
       ]);
+    },
+  );
+
+  it.each([
+    ['missing run', () => Response.json({}, { status: 404 }), 'daemon unavailable'],
+    ['transport error', () => new Error('connection reset'), 'daemon unavailable'],
+    ['malformed JSON', () => new Response('{'), 'daemon unavailable'],
+    ['invalid envelope', () => ({ events: [event(100)] }), 'invalid run'],
+  ] as const)(
+    'bounds %s failures after falling back to the bare run path',
+    async (_label, failure, message) => {
+      const h = driverFixture(
+        [
+          { status: 'running', events: [event(4)] },
+          Response.json({}, { status: 404 }),
+          failure(),
+          failure(),
+        ],
+        { maxDaemonFailures: 2 },
+      );
+      const recordProcess = vi.fn();
+      await expect(h.driver.executeTurn({ ...turn, recordProcess })).rejects.toThrow(message);
+      expect(h.eventPolls().map(({ path }) => path)).toEqual([
+        '/v2/runs/run-1',
+        '/v2/runs/run-1?afterSeq=4',
+        '/v2/runs/run-1',
+        '/v2/runs/run-1',
+        '/v2/runs/run-1',
+      ]);
+      expect(recordProcess.mock.calls).toEqual([['starting'], [undefined]]);
     },
   );
 

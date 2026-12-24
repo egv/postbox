@@ -681,18 +681,17 @@ async function fakeClaudexord(): Promise<FakeDaemon> {
     req.on('end', () => {
       const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : undefined;
       const url = req.url ?? '';
-      const pathname = new URL(url, 'http://127.0.0.1').pathname;
       requests.push({ method: req.method ?? '', url, body });
       daemon.onRequest?.({ method: req.method ?? '', url });
       const json = (status: number, value: unknown) => {
         res.writeHead(status, { 'content-type': 'application/json' });
         res.end(JSON.stringify(value));
       };
-      if (req.method === 'GET' && pathname === '/v2/handshake')
+      if (req.method === 'GET' && url === '/v2/handshake')
         return json(200, { version: '__VERSION__', buildSha: '__BUILD__' });
-      if (req.method === 'GET' && pathname === '/v2/account-pools') return json(200, daemon.pools);
-      if (req.method === 'GET' && pathname === '/v2/quota') return json(200, daemon.quota);
-      if (req.method === 'POST' && pathname === '/v2/threads') {
+      if (req.method === 'GET' && url === '/v2/account-pools') return json(200, daemon.pools);
+      if (req.method === 'GET' && url === '/v2/quota') return json(200, daemon.quota);
+      if (req.method === 'POST' && url === '/v2/threads') {
         if (daemon.gates?.threads) {
           void daemon.gates.threads.then(() => json(201, { id: 'thr_gated' }));
           return;
@@ -701,7 +700,7 @@ async function fakeClaudexord(): Promise<FakeDaemon> {
           typeof body?.resumeThreadId === 'string' ? body.resumeThreadId : `thr_${++sequence}`;
         return json(201, { id });
       }
-      const turn = /^\/v2\/threads\/([\w.-]+)\/turns$/.exec(pathname);
+      const turn = /^\/v2\/threads\/([\w.-]+)\/turns$/.exec(url);
       if (req.method === 'POST' && turn) {
         const respond = () => {
           const scripted = daemon.turnResponses?.shift();
@@ -718,7 +717,7 @@ async function fakeClaudexord(): Promise<FakeDaemon> {
         }
         return respond();
       }
-      const thread = /^\/v2\/threads\/([\w.-]+)$/.exec(pathname);
+      const thread = /^\/v2\/threads\/([\w.-]+)$/.exec(url);
       if (req.method === 'GET' && thread) {
         if (daemon.threadProbes?.length) {
           const seen = probeSeen.get(thread[1] as string) ?? 0;
@@ -739,7 +738,7 @@ async function fakeClaudexord(): Promise<FakeDaemon> {
         );
         return json(200, { id: thread[1], activeRunId: active ? active[0] : null });
       }
-      const cancel = /^\/v2\/runs\/([\w.-]+)\/cancel$/.exec(pathname);
+      const cancel = /^\/v2\/runs\/([\w.-]+)\/cancel$/.exec(url);
       if (req.method === 'POST' && cancel) {
         if (daemon.cancelStatus !== undefined)
           return json(daemon.cancelStatus, { error: 'cancel refused' });
@@ -747,7 +746,7 @@ async function fakeClaudexord(): Promise<FakeDaemon> {
         if (state && daemon.cancelMode !== 'ignore') state.cancelled = true;
         return json(202, { accepted: true });
       }
-      const run = /^\/v2\/runs\/([\w.-]+)$/.exec(pathname);
+      const run = /^\/v2\/runs\/([\w.-]+)$/.exec(url);
       if (req.method === 'GET' && run) {
         const state = live.get(run[1] as string);
         if (!state) return json(404, { error: 'unknown run' });
@@ -869,11 +868,6 @@ describe('ClaudexorDriver (loopback fake claudexord)', () => {
       prompt: 'Ship it',
       role: 'worker',
     });
-    expect(
-      daemon.requests
-        .filter((r) => r.method === 'GET' && r.url.startsWith('/v2/runs/'))
-        .map((r) => r.url),
-    ).toEqual(['/v2/runs/run_2', '/v2/runs/run_2?afterSeq=3', '/v2/runs/run_2?afterSeq=5']);
     // The slot lease is held (`starting`: no local child, no stop proof) through
     // every poll, including the terminal one, and released exactly once after it.
     expect(lease.calls).toEqual(['starting', undefined]);
