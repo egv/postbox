@@ -548,6 +548,8 @@ export class SharedService {
         this.publishInvitation(credential, context, kind, correlationId, operation),
       satisfyDownstreamCrossCrewDependenciesInTx: (scopeId, upstreamRunId, options) =>
         this.satisfyDownstreamCrossCrewDependenciesInTx(scopeId, upstreamRunId, options),
+      refreshReady: (credential, context, correlationId, operation) =>
+        this.refreshReady(credential, context, correlationId, operation),
       notifyTelemetryInvalidated: () => this.notifyTelemetryInvalidated(),
       notify: (scopeId) => this.notify(scopeId),
     });
