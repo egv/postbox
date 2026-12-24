@@ -113,7 +113,7 @@ async function fixture(
     services.crew.supervision.stopMaintenance();
     await services.crew.stopReviewRecoveryLoop();
     await app.close();
-    if (store instanceof SqliteStore) store.close();
+    if (store instanceof SqliteStore && store !== options.store) store.close();
     if (!options.directory) rmSync(dir, { recursive: true, force: true });
   }
 }
@@ -4227,7 +4227,7 @@ for (const backend of ['memory', 'sqlite'] as const) {
             lostObservation.mockRestore();
             peer.crew.supervision.stopMaintenance();
             await peer.crew.stopReviewRecoveryLoop();
-            if (peerStore instanceof SqliteStore) peerStore.close();
+            if (peerStore instanceof SqliteStore && peerStore !== store) peerStore.close();
           }
         },
         { native: true },
