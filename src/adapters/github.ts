@@ -73,6 +73,13 @@ type TokenProfile = 'issues' | 'pipeline';
 const DEFAULT_TOKEN_CACHE_TTL_MS = 55 * 60_000;
 const TOKEN_EXPIRY_SAFETY_MARGIN_MS = 5 * 60_000;
 const MAX_ETAG_CACHE_ENTRIES = 256;
+const FAILED_CHECK_CONCLUSIONS = new Set([
+  'failure',
+  'timed_out',
+  'cancelled',
+  'action_required',
+  'startup_failure',
+]);
 const failureHttpStatus = new WeakMap<GitHubFailure, number>();
 
 export class GitHubFailure extends PostboxError {
@@ -1065,6 +1072,10 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
       contents: permissions.contents === 'write' ? 'write' : 'read',
       pull_requests: 'write',
       ...(['read', 'write'].includes(text(permissions.statuses)) ? { statuses: 'read' } : {}),
+      ...(['read', 'write'].includes(text(permissions.checks)) ? { checks: 'read' } : {}),
+      ...(['read', 'write'].includes(text(permissions.actions))
+        ? { actions: text(permissions.actions) }
+        : {}),
     };
     const result = object(
       (
@@ -1439,20 +1450,15 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
         );
         const checksObj = object(checksReply.value);
         checkRuns = Array.isArray(checksObj.check_runs) ? checksObj.check_runs : [];
-        const failedConclusions = new Set([
-          'failure',
-          'timed_out',
-          'cancelled',
-          'action_required',
-          'startup_failure',
-        ]);
         for (const item of checkRuns) {
           const run = object(item);
           if (text(run.status) !== 'completed') {
             return { merged: false, reason: 'checks_pending' };
           }
-          const conclusion = text(run.conclusion);
-          if (conclusion && failedConclusions.has(conclusion)) {
+        }
+        for (const item of checkRuns) {
+          const conclusion = text(object(item).conclusion);
+          if (FAILED_CHECK_CONCLUSIONS.has(conclusion)) {
             return { merged: false, reason: 'checks_failed' };
           }
         }
@@ -1511,6 +1517,108 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
         this.invalidateRepoPullListEtags(scope);
         this.invalidateRepoIntegrationRevisionEtags(scope);
       }
+    });
+  }
+
+  async rerunFailedCheckRuns(
+    scope: SharedRepositoryIdentity,
+    input: { headSha: string; rerun?: boolean },
+    authorize: () => void = () => {},
+  ): Promise<{ rerunTriggered: boolean; workflowRunIds: string[]; failedChecks: string[] }> {
+    if (
+      typeof input.headSha !== 'string' ||
+      input.headSha.length !== 40 ||
+      !/^[a-f0-9]{40}$/i.test(input.headSha)
+    )
+      throw new PostboxError('BAD_REQUEST', 'invalid pull request head sha');
+    // Token refresh can retry the callback after a later request returns 401.
+    const triggeredIds = new Set<string>();
+    return this.withPipelineToken(scope, async (token) => {
+      const repoPath = this.repo(scope);
+      const failedChecks: string[] = [];
+      const workflowIds = new Set<string>();
+      const addFailure = (name: unknown, conclusion: string, fallback: string): void => {
+        if (failedChecks.length >= 10) return;
+        const label = text(name).replace(/\s+/g, ' ').trim().slice(0, 200) || fallback;
+        failedChecks.push(`${label}: ${conclusion}`);
+      };
+      const readCiResource = async (path: string): Promise<Record<string, unknown>> => {
+        try {
+          return object((await this.request(path, token)).value);
+        } catch (error) {
+          const statusCode =
+            error instanceof GitHubFailure ? failureHttpStatus.get(error) : undefined;
+          if (
+            error instanceof GitHubFailure &&
+            (error.code === 'NOT_FOUND' || (error.code === 'FORBIDDEN' && statusCode === 403))
+          ) {
+            return {};
+          }
+          throw error;
+        }
+      };
+      const checks = await readCiResource(
+        repoPath + '/commits/' + input.headSha + '/check-runs?per_page=100',
+      );
+      for (const item of Array.isArray(checks.check_runs) ? checks.check_runs : []) {
+        const run = object(item);
+        const conclusion = text(run.conclusion);
+        if (text(run.status) !== 'completed' || !FAILED_CHECK_CONCLUSIONS.has(conclusion)) continue;
+        addFailure(run.name, conclusion, 'check');
+        const runId = text(run.details_url).match(/\/actions\/runs\/(\d+)(?:\/|$)/)?.[1];
+        if (runId) workflowIds.add(runId);
+      }
+      const status = await readCiResource(repoPath + '/commits/' + input.headSha + '/status');
+      for (const item of Array.isArray(status.statuses) ? status.statuses : []) {
+        const commitStatus = object(item);
+        const state = text(commitStatus.state);
+        if (state === 'failure' || state === 'error') {
+          addFailure(commitStatus.context, state, 'status');
+        }
+      }
+      if (workflowIds.size === 0) {
+        const runs = await readCiResource(
+          repoPath + '/actions/runs?head_sha=' + input.headSha + '&per_page=20',
+        );
+        for (const item of Array.isArray(runs.workflow_runs) ? runs.workflow_runs : []) {
+          const run = object(item);
+          if (
+            text(run.status) !== 'completed' ||
+            !FAILED_CHECK_CONCLUSIONS.has(text(run.conclusion)) ||
+            (run.head_sha !== undefined &&
+              text(run.head_sha).toLowerCase() !== input.headSha.toLowerCase())
+          )
+            continue;
+          const runId = parseRemoteId(run.id);
+          if (runId) workflowIds.add(runId);
+        }
+      }
+      const workflowRunIds = [...new Set([...triggeredIds, ...workflowIds])];
+      if (input.rerun !== false) {
+        for (const runId of workflowRunIds) {
+          if (triggeredIds.has(runId)) continue;
+          authorize();
+          try {
+            await this.request(
+              repoPath + '/actions/runs/' + runId + '/rerun-failed-jobs',
+              token,
+              'POST',
+            );
+            triggeredIds.add(runId);
+          } catch (error) {
+            const statusCode =
+              error instanceof GitHubFailure ? failureHttpStatus.get(error) : undefined;
+            if (
+              error instanceof GitHubFailure &&
+              error.code !== 'RATE_LIMITED' &&
+              (statusCode === 403 || statusCode === 404 || statusCode === 422)
+            )
+              continue;
+            throw error;
+          }
+        }
+      }
+      return { rerunTriggered: triggeredIds.size > 0, workflowRunIds, failedChecks };
     });
   }
 

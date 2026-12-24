@@ -95,6 +95,8 @@ export interface DeliveryPullRequest {
   updatedAt: string;
   mergedAt?: string;
   mergeCommitSha?: string;
+  ciRerunHeadSha?: string;
+  ciRerunCount?: number;
 }
 export interface FollowUpIssueRecord {
   findingId: string;
@@ -181,7 +183,13 @@ export interface SharedGitHubExtendedApi {
     },
     authorize?: () => void,
   ): Promise<SharedGitHubMergeResult>;
+  rerunFailedCheckRuns?(
+    scope: SharedRepositoryIdentity,
+    input: { headSha: string; rerun?: boolean },
+    authorize?: () => void,
+  ): Promise<{ rerunTriggered: boolean; workflowRunIds: string[]; failedChecks: string[] }>;
 }
+export type SharedGitHubAdapter = GitHubClient & SharedGitHubExtendedApi;
 export interface SharedGitHubPullRequestStatus extends SharedGitHubPullRequest {
   state: 'open' | 'closed';
   merged: boolean;
@@ -230,7 +238,7 @@ export interface SharedConfiguration {
   automationCredentialFile?: string;
   /** Trusted App webhook origin secret; never a contributor/owner credential. */
   webhookSecret?: Uint8Array;
-  github?: GitHubClient & SharedGitHubExtendedApi;
+  github?: SharedGitHubAdapter;
   collaborationId: string;
   keyId: string;
   replayKey: Uint8Array;
@@ -532,6 +540,7 @@ export interface SharedRunRecord {
   questions?: GitHubQuestionThread[];
   qaReports?: QaVerificationReport[];
   deliveryPr?: DeliveryPullRequest;
+  deliveryCiReworkCount?: number;
   followUpIssues?: FollowUpIssueRecord[];
   coordination?: SharedCoordinationState;
   memberIdentities: Array<{
