@@ -1062,9 +1062,9 @@ export class SqliteStore implements Store {
     );
   }
   listSharedRuns(tenantId: string): SharedRunRecord[] {
-    const rows = this.stmt('SELECT payload FROM shared_run WHERE tenant_id = ?').all(
-      tenantId,
-    ) as Array<{ payload: string }>;
+    const rows = this.stmt(
+      'SELECT payload FROM shared_run WHERE tenant_id = ? ORDER BY run_id',
+    ).all(tenantId) as Array<{ payload: string }>;
     return rows.map((row) => JSON.parse(row.payload) as SharedRunRecord);
   }
   listSharedRunsByScope(tenantId: string, scopeId: string): SharedRunRecord[] {

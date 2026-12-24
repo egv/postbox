@@ -223,6 +223,44 @@ describe('SQLite indexed shared record columns', () => {
     expectIndexes(openStore().db);
   });
 
+  it('preserves public run ordering across scopes after migration and reopening', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'postbox-shared-run-order-'));
+    cleanup.push(() => rmSync(directory, { recursive: true, force: true }));
+    const path = join(directory, 'store.sqlite');
+    const legacy = new Database(path);
+    cleanup.push(() => {
+      if (legacy.open) legacy.close();
+    });
+    legacy.exec(LEGACY_SCHEMA);
+    const records = [
+      run({ runId: 'run-a', scopeId: 'scope-z' }),
+      run({ runId: 'run-z', scopeId: 'scope-a' }),
+    ];
+    const insert = legacy.prepare('INSERT INTO shared_run VALUES (?, ?, ?)');
+    for (const record of [...records.toReversed(), run({ tenantId: 'tenant-b' })])
+      insert.run(record.tenantId, record.runId, JSON.stringify(record));
+    // Capture the public query's order before the scope index exists.
+    const rows = legacy
+      .prepare('SELECT payload FROM shared_run WHERE tenant_id = ?')
+      .all(TENANT) as Array<{ payload: string }>;
+    const beforeMigration = rows.map((row) => JSON.parse(row.payload) as SharedRunRecord);
+    expect(beforeMigration).toEqual(records);
+    legacy.close();
+
+    for (let initialization = 0; initialization < 2; initialization++) {
+      const { store, db } = openStore(path);
+      expectIndexes(db);
+      expect(store.listSharedRuns(TENANT)).toEqual(beforeMigration);
+      expect(store.listSharedRuns('tenant-b')).toEqual([run({ tenantId: 'tenant-b' })]);
+      expect(store.listSharedRuns('missing')).toEqual([]);
+      store.close();
+    }
+    const { store } = openStore(path);
+    const updated = { ...records[1]!, scopeId: 'scope-zz', updatedAt: LATER };
+    store.putSharedRun(updated);
+    expect(store.listSharedRuns(TENANT)).toEqual([records[0], updated]);
+  });
+
   it('keeps projected columns synchronized on inserts and conflict updates', () => {
     const { store, db } = openStore();
     for (const records of [
