@@ -423,6 +423,7 @@ describe.each(['memory', 'sqlite'] as const)(
     it('satisfies a late dependency without PR metadata before evaluating task prerequisites', async () => {
       const h = await setup();
       setUpstream(h, 'done');
+      // Declaring the dependency after completion leaves no upstream completion event to satisfy it.
       prepareDependent(h);
       const put = vi.spyOn(store, 'putCrossCrewDependency');
       const updateTask = vi.spyOn(store, 'updateTask');
