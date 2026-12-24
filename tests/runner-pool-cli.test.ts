@@ -119,6 +119,23 @@ process.stdin.on('end', () => {
       await git('clone', '--bare', repository, remote);
       if (pinState !== 'unpinned') {
         const pin = hash(charterMarkdown);
+        if (pinState !== 'missing snapshot') {
+          database.exec(`
+          CREATE TABLE IF NOT EXISTS charter_snapshot (
+            sha256 TEXT PRIMARY KEY, content TEXT NOT NULL, sources_json TEXT NOT NULL, created_at TEXT NOT NULL
+          )
+        `);
+          database
+            .prepare(
+              'INSERT INTO charter_snapshot (sha256, content, sources_json, created_at) VALUES (?, ?, ?, ?)',
+            )
+            .run(
+              pin,
+              pinState === 'mismatched' ? 'Different charter bytes' : charterMarkdown,
+              '[]',
+              fixture.clock.now().toISOString(),
+            );
+        }
         if (pinState === 'valid') {
           if (
             !database
@@ -146,23 +163,6 @@ process.stdin.on('end', () => {
               `postbox/run-${fixture.runId}`,
               baseSha,
               pin,
-              fixture.clock.now().toISOString(),
-            );
-        }
-        if (pinState !== 'missing snapshot') {
-          database.exec(`
-          CREATE TABLE IF NOT EXISTS charter_snapshot (
-            sha256 TEXT PRIMARY KEY, content TEXT NOT NULL, sources_json TEXT NOT NULL, created_at TEXT NOT NULL
-          )
-        `);
-          database
-            .prepare(
-              'INSERT INTO charter_snapshot (sha256, content, sources_json, created_at) VALUES (?, ?, ?, ?)',
-            )
-            .run(
-              pin,
-              pinState === 'mismatched' ? 'Different charter bytes' : charterMarkdown,
-              '[]',
               fixture.clock.now().toISOString(),
             );
         }
