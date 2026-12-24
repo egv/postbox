@@ -44,7 +44,6 @@ import type {
   SharedDesignAuthorization,
   SharedPlannerProposal,
   SharedRole,
-  SharedPlanTask,
   SharedVerificationReadinessOffer,
   VerificationCandidateReceipt,
 } from '../domain/shared';
@@ -3714,7 +3713,15 @@ export class SharedRunner {
         if (!job.change && !job.childResults) {
           // Preflight only fresh plans. Never retry a rejected or ambiguous coordinator write.
           try {
-            const proposal = checked<{ tasks: SharedPlanTask[] }>('PlannerProposal', outcome);
+            const proposal = checked<SharedPlannerProposal>('PlannerProposal', outcome);
+            const peerRelations = [
+              ...(proposal.peerRelations ?? []),
+              ...proposal.tasks.flatMap((task) => task.peerRelations ?? []),
+            ];
+            ensure(
+              !peerRelations.some(({ kind }) => kind === 'partition' || kind === 'shared_contract'),
+              'unsupported initial plan peer relation',
+            );
             sharedInitialPlan(proposal.tasks);
           } catch {
             return this.correctInitialPlan(job);
@@ -3921,7 +3928,7 @@ export class SharedRunner {
       instructions,
       ...(assignment.kind === 'planning' && !(job.childResults && !job.change)
         ? [
-            'Optional planning declarations on the proposal and individual tasks: territory (affected repository paths), contracts (shared interface identifiers), and peerRelations (intended relationships with peer runs). Each peerRelations entry requires kind (sequence, deduplicate, partition, or shared_contract) and targetRunId. Optional taskKeys are proposal-local task keys; omission applies to the whole run. Optional upstreamTaskId is a persisted task ID in the peer run. These declarations express intent only; they do not negotiate or apply a pact.',
+            'Optional planning declarations on the proposal and individual tasks: territory (affected repository paths), contracts (shared interface identifiers), and peerRelations (intended relationships with peer runs). Each peerRelations entry requires kind (sequence or deduplicate) and targetRunId. Omit peerRelations when peer runs have disjoint file territories. Optional taskKeys are proposal-local task keys; omission applies to the whole run. Optional upstreamTaskId is a persisted task ID in the peer run. These declarations express intent only; they do not negotiate or apply a pact.',
           ]
         : []),
       ...(assignment.kind === 'planning' && !job.change && !job.childResults

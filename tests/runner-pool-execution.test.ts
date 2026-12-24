@@ -685,8 +685,8 @@ describe('Planner project blackboard prompt with a fake spawner', () => {
     expect(prompt).toContain('proposal and individual tasks');
     for (const field of ['territory', 'contracts', 'peerRelations', 'targetRunId', 'taskKeys'])
       expect(prompt).toContain(field);
-    for (const kind of ['sequence', 'deduplicate', 'partition', 'shared_contract'])
-      expect(prompt).toContain(kind);
+    for (const kind of ['sequence', 'deduplicate']) expect(prompt).toContain(kind);
+    for (const kind of ['partition', 'shared_contract']) expect(prompt).not.toContain(kind);
     expect(prompt).toContain('intent');
   }
 
