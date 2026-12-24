@@ -73,7 +73,7 @@ export class GitHubFailure extends PostboxError {
     super(code, 'GitHub operation unavailable or not authorized');
   }
 }
-/** A missing issue or a pull request, after installation authentication succeeded. */
+/** A direct issue-resource 404 response, after installation authentication succeeded. */
 export class GitHubIssueUnavailable extends GitHubFailure {
   constructor() {
     super('NOT_FOUND', true);
@@ -657,7 +657,6 @@ export class GitHubClient {
         }
         const issue = await this.issue(reply.value, scope, token);
         if (issue.number !== number) throw new GitHubFailure('FORBIDDEN', true);
-        if (issue.pullRequest) throw new GitHubIssueUnavailable();
         // An older read must not undo a newer read's cache update or a mutation's invalidation.
         if (requestVersion === reads.version) {
           if (reply.etag) {
@@ -1224,9 +1223,15 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
     scope: SharedRepositoryIdentity,
     prNumber: number,
     token: string,
-  ): Promise<SharedGitHubPullRequestStatus> {
+  ): Promise<SharedGitHubPullRequestStatus & { createdAt?: string }> {
     const reply = await this.request(this.repo(scope) + '/pulls/' + prNumber, token);
-    return this.pullRequestStatus(reply.value, scope, prNumber);
+    const createdAt = object(reply.value).created_at;
+    return {
+      ...this.pullRequestStatus(reply.value, scope, prNumber),
+      ...(typeof createdAt === 'string' && Number.isFinite(Date.parse(createdAt))
+        ? { createdAt }
+        : {}),
+    };
   }
 
   async getPullRequestStatus(
@@ -1273,6 +1278,10 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
         return { merged: false, reason: 'not_mergeable' };
       }
       const repoPath = this.repo(scope);
+      let totalCount: number | undefined;
+      let checkRuns: unknown[] = [];
+      let statusReadBypassed = false;
+      let checksReadBypassed = false;
       try {
         const statusReply = await this.request(
           repoPath + '/commits/' + input.expectedHeadSha + '/status',
@@ -1280,7 +1289,7 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
         );
         const statusObj = object(statusReply.value);
         const combinedState = text(statusObj.state);
-        const totalCount =
+        totalCount =
           typeof statusObj.total_count === 'number'
             ? statusObj.total_count
             : Array.isArray(statusObj.statuses)
@@ -1301,6 +1310,7 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
         if (!canBypassStatusRead) {
           throw error;
         }
+        statusReadBypassed = true;
       }
       try {
         const checksReply = await this.request(
@@ -1308,7 +1318,7 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
           token,
         );
         const checksObj = object(checksReply.value);
-        const checkRuns = Array.isArray(checksObj.check_runs) ? checksObj.check_runs : [];
+        checkRuns = Array.isArray(checksObj.check_runs) ? checksObj.check_runs : [];
         const failedConclusions = new Set([
           'failure',
           'timed_out',
@@ -1334,6 +1344,20 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
           (error.code === 'NOT_FOUND' || (error.code === 'FORBIDDEN' && statusCode === 403));
         if (!canBypassChecksRead) {
           throw error;
+        }
+        checksReadBypassed = true;
+      }
+      if (
+        !statusReadBypassed &&
+        !checksReadBypassed &&
+        (totalCount ?? 0) === 0 &&
+        checkRuns.length === 0 &&
+        status.createdAt !== undefined
+      ) {
+        // Give newly opened PRs time to register CI, allowing a small amount of clock skew.
+        const ageMs = this.clock.now().getTime() - Date.parse(status.createdAt);
+        if (ageMs >= -5_000 && ageMs < 30_000) {
+          return { merged: false, reason: 'checks_pending' };
         }
       }
       authorize();
