@@ -1,0 +1,11 @@
+{
+  "name": "@postbox/verification-packs",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./specguard": "./specguard/index.ts",
+    "./android": "./android/index.ts",
+    "./browser": "./browser/index.ts",
+    "./go": "./go/index.ts"
+  }
+}
