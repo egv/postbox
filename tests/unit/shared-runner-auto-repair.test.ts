@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { computeCommittedSourceDigest } from '../../src/adapters/candidate-preservation';
 import * as gitGuards from '../../src/adapters/git-guards';
 import type { ProviderDriver } from '../../src/adapters/providers/types';
 import {
@@ -18,6 +19,7 @@ import {
   WorkerCheckError,
   type WorkerChecks,
 } from '../../src/adapters/worker-checks';
+import { encodeC3WorkChecksHeader } from '../../src/domain/c3-headers';
 
 const execute = promisify(execFile);
 const roots: string[] = [];
@@ -26,7 +28,13 @@ type TestJob = Parameters<SharedRunner['startExecution']>[0];
 interface RunnerInternals {
   initialized: boolean;
   heartbeatAt: number;
-  session: { sessionId: string; generation: number; roles: string[]; userId: string };
+  session: {
+    sessionId: string;
+    generation: number;
+    roles: string[];
+    userId: string;
+    protocolCapabilities?: string[];
+  };
   jobs: Map<string, TestJob>;
   pool: WorktreeSlotPool;
   turnkeyDrivers: Map<string, ProviderDriver>;
@@ -292,6 +300,29 @@ async function fixture(kind: 'work' | 'qa' = 'work') {
   };
 }
 
+function enablePathOnlyChecks(f: Awaited<ReturnType<typeof fixture>>) {
+  f.internal.session.protocolCapabilities = ['verification-jobs-v1'];
+  f.job.assignment.context = `${encodeC3WorkChecksHeader({
+    checkIds: [],
+    policyDigest: 'a'.repeat(64),
+    pathRules: [{ paths: ['gated.txt'], checkIds: ['gated.check'] }],
+  })}\n\n${f.job.assignment.context}`;
+  const coordinator = f.call.getMockImplementation()!;
+  f.call.mockImplementation(async (operation, body, signal) => {
+    if (operation === 'verification_bundle_upload') {
+      return {
+        baseSha: body.baseSha,
+        commitSha: body.commitSha,
+        treeSha: body.treeSha,
+        sourceDigest: body.sourceDigest,
+        transferKey: 'candidate-transfer',
+        bundleDigest: 'b'.repeat(64),
+      };
+    }
+    return coordinator(operation, body, signal);
+  });
+}
+
 afterEach(async () => {
   await Promise.all(runners.splice(0).map((runner) => runner.stop()));
   vi.restoreAllMocks();
@@ -299,6 +330,152 @@ afterEach(async () => {
 });
 
 describe('shared runner managed check repairs', () => {
+  it.each([1, 2])(
+    'defers the repaired candidate when repair %i activates an initially unmatched C3 path rule',
+    async (activationRepair) => {
+      const f = await fixture();
+      enablePathOnlyChecks(f);
+      f.verify.mockRejectedValue(new WorkerCheckError('verification tests failed'));
+      const candidateIdentity = {
+        scopeId: 'scope-1',
+        runId: 'run-1',
+        taskId: 'task-1',
+        workAttempt: 0,
+      };
+      await f.runTurn();
+      for (let repair = 1; repair <= activationRepair; repair++) {
+        expect(f.job.workerCheckRepairs).toBe(repair);
+        expect(f.job.guardRetry).toMatchObject({ code: 'WORKER_CHECK_FAILED', slot: f.slot });
+        expect(f.release).not.toHaveBeenCalled();
+        expect(f.preserveCandidate).not.toHaveBeenCalled();
+        expect(await f.internal.pool.readPreservedCandidate(candidateIdentity)).toBeNull();
+        expect(await git(f.repository, 'rev-parse', 'HEAD')).toBe(f.baseSha);
+        f.executeTurn.mockImplementationOnce(async ({ cwd }) => {
+          await writeFile(join(cwd, 'tracked.txt'), `repair ${repair}\n`);
+          if (repair === activationRepair)
+            await writeFile(join(cwd, 'gated.txt'), 'gated repair\n');
+          return {
+            kind: 'completed',
+            sessionId: null,
+            outcome: { outcome: 'completed', delivery: 'runner' },
+          };
+        });
+        await f.retryTurn();
+      }
+      const sha = await git(f.repository, 'rev-parse', 'HEAD');
+      const receipt = await f.internal.pool.readPreservedCandidate(candidateIdentity);
+      expect(receipt?.candidate).toMatchObject({
+        ...candidateIdentity,
+        commitSha: sha,
+        baseSha: f.baseSha,
+        sourceDigest: await computeCommittedSourceDigest(f.repository, '20', f.baseSha, sha),
+      });
+      expect(f.preserveCandidate).toHaveBeenCalledOnce();
+      expect(f.verify).toHaveBeenCalledTimes(activationRepair);
+      expect(f.executeTurn).toHaveBeenCalledTimes(activationRepair + 1);
+      expect(f.claimWork).toHaveBeenCalledOnce();
+      expect(f.prepare).toHaveBeenCalledOnce();
+      expect(f.slot.leaseId).toBe('slot-lease');
+      expect(f.job.assignment.attempt).toBe(0);
+      expect(f.job.guardRetry).toBeUndefined();
+      expect(f.completeWork).not.toHaveBeenCalled();
+      expect(f.publishArtifacts).not.toHaveBeenCalled();
+      expect(f.release).toHaveBeenCalledOnce();
+      expect(f.release).toHaveBeenCalledWith(f.slot, { interrupted: true });
+      const uploads = f.call.mock.calls.filter(
+        ([operation]) => operation === 'verification_bundle_upload',
+      );
+      expect(uploads).toHaveLength(1);
+      expect(uploads[0]![1]).toMatchObject({
+        assignmentId: 'assignment-1',
+        attempt: 0,
+        commitSha: sha,
+        sourceDigest: receipt!.candidate.sourceDigest,
+        files: expect.arrayContaining([
+          {
+            path: 'gated.txt',
+            bytes: Buffer.from('gated repair\n').toString('base64'),
+            mode: 'file',
+          },
+          {
+            path: 'tracked.txt',
+            bytes: Buffer.from(`repair ${activationRepair}\n`).toString('base64'),
+            mode: 'file',
+          },
+        ]),
+      });
+      expect(f.submissions).toEqual([
+        {
+          operation: 'outcome',
+          body: expect.objectContaining({
+            assignmentId: 'assignment-1',
+            attempt: 0,
+            outcome: 'deferred_verification',
+            commitSha: sha,
+            sourceDigest: receipt!.candidate.sourceDigest,
+            unavailableCheckIds: ['gated.check'],
+          }),
+        },
+      ]);
+      expect(f.runner.events).toContainEqual(
+        expect.objectContaining({
+          event: 'verification_deferred',
+          assignmentId: 'assignment-1',
+          commitSha: sha,
+          unavailableCheckIds: ['gated.check'],
+        }),
+      );
+    },
+  );
+
+  it.each([0, 1])(
+    'preserves an unmatched C3 candidate only after successful verification with %i repair(s)',
+    async (repairs) => {
+      const f = await fixture();
+      enablePathOnlyChecks(f);
+      if (repairs)
+        f.verify.mockRejectedValueOnce(new WorkerCheckError('verification tests failed'));
+      f.verify.mockImplementation(async () => {
+        expect(f.preserveCandidate).not.toHaveBeenCalled();
+      });
+      await f.runTurn();
+      if (repairs) {
+        expect(f.preserveCandidate).not.toHaveBeenCalled();
+        await f.retryTurn();
+      }
+      const sha = await git(f.repository, 'rev-parse', 'HEAD');
+      const receipt = await f.internal.pool.readPreservedCandidate({
+        scopeId: 'scope-1',
+        runId: 'run-1',
+        taskId: 'task-1',
+        workAttempt: 0,
+      });
+      expect(receipt?.candidate.commitSha).toBe(sha);
+      expect(f.preserveCandidate).toHaveBeenCalledOnce();
+      expect(f.verify).toHaveBeenCalledTimes(repairs + 1);
+      expect(f.submissions[0]?.body.outcome).toBe('completed');
+      expect(f.publishArtifacts.mock.calls[0]![0].reviewedSha).toBe(sha);
+      expect(f.publishArtifacts.mock.calls[0]![0].files.size).toBe(0);
+      expect(
+        f.call.mock.calls.some(([operation]) => operation === 'verification_bundle_upload'),
+      ).toBe(false);
+    },
+  );
+
+  it('does not repair a delayed C3 candidate preservation failure', async () => {
+    const f = await fixture();
+    enablePathOnlyChecks(f);
+    f.preserveCandidate.mockRejectedValue(new WorkerCheckError('candidate preservation failed'));
+    await f.runTurn();
+    expect(f.verify).toHaveBeenCalledOnce();
+    expect(f.preserveCandidate).toHaveBeenCalledOnce();
+    expect(f.job.guardRetry).toBeUndefined();
+    expect(f.job.workerCheckRepairs ?? 0).toBe(0);
+    expect(f.release).toHaveBeenCalledWith(f.slot, { interrupted: true });
+    expect(f.submissions[0]?.body.outcome).toBe('failed');
+    expect(f.publishArtifacts).not.toHaveBeenCalled();
+  });
+
   it('repairs preserved edits on the second turn in the same lease and coordinator attempt', async () => {
     const f = await fixture();
     const diagnostic = `typecheck failed: /private/source.ts SECRET_TOKEN\n${'raw source '.repeat(1000)}`;

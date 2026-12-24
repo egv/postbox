@@ -4059,6 +4059,7 @@ export class SharedRunner {
     let verifiedSha: string | undefined;
     let preCheckSourceDigest: string | undefined;
     let preservedReceipt: VerificationCandidateReceipt | undefined;
+    let preserveAfterVerification: (() => Promise<void>) | undefined;
     const isRunnerDelivery = Boolean(managed || result.delivery === 'runner');
     if (isRunnerDelivery || (optedInVerificationJobs && c3WorkChecks !== null)) {
       await this.pool!.verifySlot(slot);
@@ -4136,26 +4137,17 @@ export class SharedRunner {
           preCheckSourceDigest = digest(canonicalCrewPayload(committedManifest));
           const originalProducerUserId = this.session?.userId;
           ensure(originalProducerUserId, 'session user identity required to preserve candidate');
-          try {
-            if ((job.workerCheckRepairs ?? 0) > 0 && effectivePolicyWorkChecks.length === 0) {
-              // The first candidate receipt is immutable for this coordinator attempt.
-              // Keep it for recovery while validating the repaired snapshot independently.
-              ensure(
-                (await computeCommittedSourceDigest(
-                  slot.repositoryPath,
-                  workspace.repositoryId,
-                  slot.baseSha,
-                  verifiedSha,
-                )) === preCheckSourceDigest,
-                'repaired candidate source digest mismatch',
-              );
-            } else {
+          const candidate = {
+            expectedCommitSha: verifiedSha,
+            repositoryId: workspace.repositoryId,
+            originalProducerMemberId: assignment.memberId,
+            originalProducerUserId,
+            sourceDigest: preCheckSourceDigest,
+          };
+          const preserveCandidate = async () => {
+            try {
               const receipt = await this.pool!.preserveCandidate(slot, {
-                expectedCommitSha: verifiedSha,
-                repositoryId: workspace.repositoryId,
-                originalProducerMemberId: assignment.memberId,
-                originalProducerUserId,
-                sourceDigest: preCheckSourceDigest,
+                ...candidate,
                 preservedAt: new Date(this.now()).toISOString(),
               });
               preservedReceipt = receipt;
@@ -4171,9 +4163,35 @@ export class SharedRunner {
                 durability: receipt.durability,
                 receiptDigest: receipt.receiptDigest,
               });
+            } catch {
+              throw new WorkerCheckError('candidate preservation failed');
             }
-          } catch {
-            throw new WorkerCheckError('candidate preservation failed');
+          };
+          const hasUnmatchedPathRules = Boolean(
+            managed && c3WorkChecks?.pathRules?.length && effectivePolicyWorkChecks.length === 0,
+          );
+          if (
+            hasUnmatchedPathRules ||
+            ((job.workerCheckRepairs ?? 0) > 0 && effectivePolicyWorkChecks.length === 0)
+          ) {
+            // Validate without replacing an earlier immutable receipt. For unmatched C3
+            // rules, wait to seal the attempt: a repair may activate a rule for a new SHA.
+            try {
+              ensure(
+                (await computeCommittedSourceDigest(
+                  slot.repositoryPath,
+                  workspace.repositoryId,
+                  slot.baseSha,
+                  verifiedSha,
+                )) === preCheckSourceDigest,
+                'candidate source digest mismatch',
+              );
+            } catch {
+              throw new WorkerCheckError('candidate preservation failed');
+            }
+            if (hasUnmatchedPathRules) preserveAfterVerification = preserveCandidate;
+          } else {
+            await preserveCandidate();
           }
         }
       } catch (error) {
@@ -4287,6 +4305,7 @@ export class SharedRunner {
             : new WorkerCheckError('verification failed');
         }
       }
+      await preserveAfterVerification?.();
     }
     let outcome: Record<string, unknown> | undefined;
     await this.pool!.completeWork(slot, async ({ reviewedSha, baseSha }) => {
