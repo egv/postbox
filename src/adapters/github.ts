@@ -57,6 +57,17 @@ interface CachedIssue {
   readonly path: string;
   readonly issue: GitHubIssue;
 }
+interface CachedIntegrationRevision {
+  readonly etag: string;
+  readonly path: string;
+  readonly headSha: string;
+  readonly treeSha: string;
+}
+interface CachedPullRequestPage {
+  readonly etag: string;
+  readonly prs: readonly SharedGitHubPullRequest[];
+  readonly next: boolean;
+}
 type TokenProfile = 'issues' | 'pipeline';
 
 const DEFAULT_TOKEN_CACHE_TTL_MS = 55 * 60_000;
@@ -113,7 +124,7 @@ export class GitHubClient {
   private readonly key: KeyObject;
   protected readonly base: URL;
   private readonly version: string;
-  private readonly maxPages: number;
+  protected readonly maxPages: number;
   private readonly tokenCacheTtlMs: number;
   private readonly trustedBotCache = new Map<string, TrustedBotIdentity>();
   private readonly trustedBotInFlight = new Map<string, Promise<TrustedBotIdentity>>();
@@ -957,6 +968,76 @@ function validGitBranch(branch: string): boolean {
 
 /** Opt-in GitHub App adapter adding two-way Q&A, stage labels, integration revision readback, and verified PR delivery (045). */
 export class PipelineGitHubClient extends GitHubClient implements SharedGitHubExtendedApi {
+  private readonly integrationRevisionEtagCache = new Map<string, CachedIntegrationRevision>();
+  private readonly integrationRevisionEtagReads = new Map<
+    string,
+    { pending: number; version: number }
+  >();
+  private readonly pullListEtagCache = new Map<string, CachedPullRequestPage>();
+  private readonly pullListEtagEpochs = new Map<string, number>();
+
+  private repoEtagPrefix(scope: SharedRepositoryIdentity): string {
+    return `${remoteId(scope.installationId)}:${remoteId(scope.repositoryId)}`;
+  }
+
+  private getIntegrationRevisionEtag(
+    key: string,
+    path: string,
+  ): CachedIntegrationRevision | undefined {
+    const entry = this.integrationRevisionEtagCache.get(key);
+    if (!entry || entry.path !== path) return undefined;
+    this.integrationRevisionEtagCache.delete(key);
+    this.integrationRevisionEtagCache.set(key, entry);
+    return entry;
+  }
+
+  private setIntegrationRevisionEtag(key: string, entry: CachedIntegrationRevision): void {
+    this.integrationRevisionEtagCache.delete(key);
+    this.integrationRevisionEtagCache.set(key, entry);
+    while (this.integrationRevisionEtagCache.size > MAX_ETAG_CACHE_ENTRIES) {
+      const oldest = this.integrationRevisionEtagCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.integrationRevisionEtagCache.delete(oldest);
+    }
+  }
+
+  private invalidateRepoIntegrationRevisionEtags(scope: SharedRepositoryIdentity): void {
+    const prefix = `${this.repoEtagPrefix(scope)}:`;
+    for (const key of [...this.integrationRevisionEtagCache.keys()]) {
+      if (key.startsWith(prefix)) this.integrationRevisionEtagCache.delete(key);
+    }
+    for (const [key, reads] of this.integrationRevisionEtagReads.entries()) {
+      if (key.startsWith(prefix)) reads.version++;
+    }
+  }
+
+  private getPullListEtag(key: string): CachedPullRequestPage | undefined {
+    const entry = this.pullListEtagCache.get(key);
+    if (!entry) return undefined;
+    this.pullListEtagCache.delete(key);
+    this.pullListEtagCache.set(key, entry);
+    return entry;
+  }
+
+  private setPullListEtag(key: string, entry: CachedPullRequestPage): void {
+    this.pullListEtagCache.delete(key);
+    this.pullListEtagCache.set(key, entry);
+    while (this.pullListEtagCache.size > MAX_ETAG_CACHE_ENTRIES) {
+      const oldest = this.pullListEtagCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.pullListEtagCache.delete(oldest);
+    }
+  }
+
+  private invalidateRepoPullListEtags(scope: SharedRepositoryIdentity): void {
+    const repoPrefix = this.repoEtagPrefix(scope);
+    this.pullListEtagEpochs.set(repoPrefix, (this.pullListEtagEpochs.get(repoPrefix) ?? 0) + 1);
+    const keyPrefix = `${repoPrefix}:`;
+    for (const key of [...this.pullListEtagCache.keys()]) {
+      if (key.startsWith(keyPrefix)) this.pullListEtagCache.delete(key);
+    }
+  }
+
   private async mintPipelineToken(
     scope: SharedRepositoryIdentity,
   ): Promise<{ token: string; expiresAtMs: number }> {
@@ -1158,15 +1239,54 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
     if (!validGitBranch(branch))
       throw new PostboxError('BAD_REQUEST', 'invalid integration branch');
     const encoded = branch.split('/').map(encodeURIComponent).join('/');
+    const path = this.repo(scope) + '/commits/heads/' + encoded;
+    const etagKey = `${this.repoEtagPrefix(scope)}:${path}`;
     return this.withPipelineToken(scope, async (token) => {
-      const reply = await this.request(this.repo(scope) + '/commits/heads/' + encoded, token);
-      const v = object(reply.value);
-      const commit = object(v.commit);
-      const tree = object(commit.tree);
-      return {
-        headSha: gitObjectSha(v.sha),
-        treeSha: gitObjectSha(tree.sha),
-      };
+      const reads = this.integrationRevisionEtagReads.get(etagKey) ?? { pending: 0, version: 0 };
+      this.integrationRevisionEtagReads.set(etagKey, reads);
+      reads.pending++;
+      const requestVersion = ++reads.version;
+      try {
+        const cached = this.getIntegrationRevisionEtag(etagKey, path);
+        const reply = await this.request(
+          path,
+          token,
+          'GET',
+          undefined,
+          cached ? { 'if-none-match': cached.etag } : undefined,
+        );
+        if (reply.notModified && cached) {
+          if (requestVersion === reads.version) {
+            this.setIntegrationRevisionEtag(etagKey, {
+              ...cached,
+              etag: reply.etag ?? cached.etag,
+            });
+          }
+          return { headSha: cached.headSha, treeSha: cached.treeSha };
+        }
+        const v = object(reply.value);
+        const commit = object(v.commit);
+        const tree = object(commit.tree);
+        const result = {
+          headSha: gitObjectSha(v.sha),
+          treeSha: gitObjectSha(tree.sha),
+        };
+        if (requestVersion === reads.version) {
+          if (reply.etag) {
+            this.setIntegrationRevisionEtag(etagKey, {
+              etag: reply.etag,
+              path,
+              headSha: result.headSha,
+              treeSha: result.treeSha,
+            });
+          } else {
+            this.integrationRevisionEtagCache.delete(etagKey);
+          }
+        }
+        return result;
+      } finally {
+        if (--reads.pending === 0) this.integrationRevisionEtagReads.delete(etagKey);
+      }
     });
   }
 
@@ -1387,6 +1507,9 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
           return { merged: false, reason: 'not_mergeable' };
         }
         throw error;
+      } finally {
+        this.invalidateRepoPullListEtags(scope);
+        this.invalidateRepoIntegrationRevisionEtags(scope);
       }
     });
   }
@@ -1398,15 +1521,53 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
   ): Promise<SharedGitHubPullRequest[]> {
     if (!validGitBranch(headBranch) || !validGitBranch(baseBranch))
       throw new PostboxError('BAD_REQUEST', 'invalid pull request branch');
-    const path =
+    const basePath =
       this.repo(scope) +
       '/pulls?state=open&head=' +
       encodeURIComponent(`${scope.owner}:${headBranch}`) +
       '&base=' +
       encodeURIComponent(baseBranch);
-    return this.withPipelineToken(scope, async (token) =>
-      (await this.pages(path, token)).map((entry) => this.pullRequest(entry, scope)),
-    );
+    const repoPrefix = this.repoEtagPrefix(scope);
+    return this.withPipelineToken(scope, async (token) => {
+      const result: SharedGitHubPullRequest[] = [];
+      for (let page = 1; page <= this.maxPages; page++) {
+        const pagePath = `${basePath}&per_page=100&page=${page}`;
+        const etagKey = `${repoPrefix}:${pagePath}`;
+        const epochBefore = this.pullListEtagEpochs.get(repoPrefix) ?? 0;
+        const cached = this.getPullListEtag(etagKey);
+        const reply = await this.request(
+          pagePath,
+          token,
+          'GET',
+          undefined,
+          cached ? { 'if-none-match': cached.etag } : undefined,
+        );
+        if (reply.notModified && cached) {
+          if ((this.pullListEtagEpochs.get(repoPrefix) ?? 0) === epochBefore) {
+            this.setPullListEtag(etagKey, { ...cached, etag: reply.etag ?? cached.etag });
+          }
+          result.push(...cached.prs.map((pr) => ({ ...pr })));
+          if (!cached.next) return result;
+          continue;
+        }
+        if (!Array.isArray(reply.value)) throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
+        const mapped = reply.value.map((entry) => this.pullRequest(entry, scope));
+        if ((this.pullListEtagEpochs.get(repoPrefix) ?? 0) === epochBefore) {
+          if (reply.etag) {
+            this.setPullListEtag(etagKey, {
+              etag: reply.etag,
+              prs: mapped.map((pr) => ({ ...pr })),
+              next: reply.next,
+            });
+          } else {
+            this.pullListEtagCache.delete(etagKey);
+          }
+        }
+        result.push(...mapped);
+        if (!reply.next) return result;
+      }
+      throw new GitHubFailure('UNCERTAIN', false);
+    });
   }
 
   async upsertPullRequest(
@@ -1420,31 +1581,35 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
       throw new PostboxError('BAD_REQUEST', 'invalid pull request number');
     return this.withPipelineToken(scope, async (token) => {
       authorize();
-      if (input.number !== undefined) {
+      try {
+        if (input.number !== undefined) {
+          const reply = await this.request(
+            this.repo(scope) + '/pulls/' + input.number,
+            token,
+            'PATCH',
+            JSON.stringify({
+              title: input.title,
+              body: input.body,
+              base: input.baseBranch,
+            }),
+          );
+          return this.pullRequest(reply.value, scope);
+        }
         const reply = await this.request(
-          this.repo(scope) + '/pulls/' + input.number,
+          this.repo(scope) + '/pulls',
           token,
-          'PATCH',
+          'POST',
           JSON.stringify({
             title: input.title,
             body: input.body,
+            head: input.headBranch,
             base: input.baseBranch,
           }),
         );
         return this.pullRequest(reply.value, scope);
+      } finally {
+        this.invalidateRepoPullListEtags(scope);
       }
-      const reply = await this.request(
-        this.repo(scope) + '/pulls',
-        token,
-        'POST',
-        JSON.stringify({
-          title: input.title,
-          body: input.body,
-          head: input.headBranch,
-          base: input.baseBranch,
-        }),
-      );
-      return this.pullRequest(reply.value, scope);
     });
   }
 }
