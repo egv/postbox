@@ -1,4 +1,91 @@
 import {
+  sha256,
+  gitSha,
+  assertNonEmptyToken,
+  assertSha256Digest,
+  assertStrictIsoTimestamp,
+  timingSafeEqualHex,
+  verifyEd25519AttestationSignature,
+  validateReviewStageAcceptedProofs,
+  validateQaStageAcceptedProofs,
+  computeVerificationReprobeReceiptDigest,
+  computeVerificationEvidenceDigest,
+  buildVerificationAttestationPayload,
+  computeVerificationReportDigest,
+  deriveVerificationJobIdentity,
+  deriveStageChecksWithActualPaths,
+  hasUnverifiablePathChecks,
+  pinnedStageChecks,
+  assertApprovedManifestEvidenceEntries,
+  resolveAuthoritativeWorkInputsDigest,
+  activeWaitingCandidateForTask,
+  computeWaitingCandidateProofDigest,
+  hasConflictingWaitingCandidateTaskAttemptGit,
+  type WaitingCandidateBaseAuthorityStatus,
+  type WaitingCandidateBaseAuthorityParams,
+  evaluateWaitingCandidateBaseAuthoritySync,
+  verifyWaitingCandidateBaseAuthority,
+  waitingCandidateBaseAuthorityDriftKey,
+  hasValidResumedRecordBinding,
+  validateWaitingCandidateAcceptedProofs,
+} from './shared-verification-proofs';
+export {
+  computeVerificationReprobeReceiptDigest,
+  computeVerificationEvidenceDigest,
+  buildVerificationAttestationPayload,
+  computeVerificationReportDigest,
+  deriveVerificationJobIdentity,
+  deriveStageChecksWithActualPaths,
+  hasUnverifiablePathChecks,
+  pinnedStageChecks,
+  assertApprovedManifestEvidenceEntries,
+  resolveAuthoritativeWorkInputsDigest,
+  activeWaitingCandidateForTask,
+  computeWaitingCandidateProofDigest,
+  hasConflictingWaitingCandidateTaskAttemptGit,
+  type WaitingCandidateBaseAuthorityStatus,
+  type WaitingCandidateBaseAuthorityParams,
+  evaluateWaitingCandidateBaseAuthoritySync,
+  verifyWaitingCandidateBaseAuthority,
+  waitingCandidateBaseAuthorityDriftKey,
+  hasValidResumedRecordBinding,
+  validateWaitingCandidateAcceptedProofs,
+};
+import {
+  QA_COMPLETION_GATE_MESSAGE,
+  isDeliveryEnabled,
+  resolveTrustedStageChecks,
+  stageVerificationGateBlocked,
+} from './shared-verification-authority';
+export { isDeliveryEnabled, resolveTrustedStageChecks };
+import {
+  VerificationSnapshotDriftError,
+  VerificationAuthorityUnavailableError,
+  VerificationGitResolutionError,
+  VerificationTargetObsoleteError,
+} from './shared-verification-errors';
+export { VerificationAuthorityUnavailableError, VerificationGitResolutionError };
+import type {
+  SharedRunContext,
+  SharedAuthenticationContext,
+  SharedReconcileContext,
+  SharedAssignmentContext,
+  SharedPlanArbitration,
+  SharedIssueGate,
+  SharedRunWithPlacement,
+  PlacementRulesResolver,
+  CrossCrewScopeSettings,
+  ResolvedCrossCrewCoordination,
+  AuthoritativeStageSnapshotParams,
+  AuthoritativeStageSnapshot,
+  ResolvedTrustedStageChecks,
+} from './shared-context';
+export type {
+  PlacementRulesResolver,
+  ResolveTrustedStageChecksInput,
+  ResolvedTrustedStageChecks,
+} from './shared-context';
+import {
   MAX_C3_HEADER_CONTEXT_BYTES,
   MAX_C3_HEADER_RAW_BYTES,
   POSTBOX_C3_RESUME_PREFIX,
@@ -64,26 +151,14 @@ import {
   normalizeSharedRole,
 } from '../domain/shared';
 import { workerFailure } from '../domain/worker-failure';
+import { sameTargetIdentity } from '../domain/verification-diff';
 import {
-  isValidCandidateIdentity,
-  isValidQaIdentity,
-  sameTargetIdentity,
-  validateActualDiffStructureForTarget,
-} from '../domain/verification-diff';
-import {
-  isCommitOnAncestryRange,
   resolveCommittedTreeSha,
   resolveTrustedCandidateDiff,
   resolveTrustedDiffPaths,
-  resolveTrustedQaDiff,
 } from '../adapters/candidate-preservation';
 import type * as Coordination from '../domain/shared';
-import type {
-  PipelineStage,
-  RunGitState,
-  TaskAttemptGitRecord,
-  TaskDecisionRecord,
-} from '../domain/wave1-types';
+import type { PipelineStage, TaskDecisionRecord } from '../domain/wave1-types';
 import type { Review, Task } from '../domain/types';
 import type { BusService } from './bus';
 import { Value } from '@sinclair/typebox/value';
@@ -93,10 +168,8 @@ import {
   createHash,
   createCipheriv,
   createDecipheriv,
-  createPublicKey,
   randomBytes,
   timingSafeEqual,
-  verify as cryptoVerify,
 } from 'node:crypto';
 import {
   classifyVerificationObservation,
@@ -168,7 +241,6 @@ import {
   type PlacementConfig,
   type PlacementRole,
   type PlacementRule,
-  type PlacementRunMetadata,
   type VerificationStage,
 } from '../domain/placement-rules';
 import { delimiter, isAbsolute } from 'node:path';
@@ -202,37 +274,7 @@ import {
   type SanitizedVerificationEscalation,
 } from '../domain/verification-recovery';
 
-const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
-const SHA256_DIGEST_RE = /^[a-f0-9]{64}$/;
-const PROFILE_VERSION_RE = /^[A-Za-z0-9._:/-]{1,128}$/;
-
 export const DEFAULT_VERIFICATION_JOB_MAX_REPLACEMENTS = DEFAULT_VERIFICATION_MAX_REPLACEMENTS;
-
-function assertNonEmptyToken(value: unknown, label: string, maxLength = 128): string {
-  if (typeof value !== 'string' || value.trim().length === 0 || value.length > maxLength) {
-    throw new PostboxError('BAD_REQUEST', `invalid ${label}`);
-  }
-  return value;
-}
-
-function assertSha256Digest(value: unknown, label: string): string {
-  if (typeof value !== 'string' || !SHA256_DIGEST_RE.test(value)) {
-    throw new PostboxError('BAD_REQUEST', `invalid SHA-256 digest for ${label}`);
-  }
-  return value;
-}
-
-function assertStrictIsoTimestamp(value: unknown, label: string): string {
-  if (typeof value !== 'string' || parseStrictIsoTimestampMs(value) === undefined) {
-    throw new PostboxError('BAD_REQUEST', `invalid ISO timestamp for ${label}`);
-  }
-  return value;
-}
-
-function timingSafeEqualHex(a: string, b: string): boolean {
-  if (!SHA256_DIGEST_RE.test(a) || !SHA256_DIGEST_RE.test(b)) return false;
-  return timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'));
-}
 
 function verificationGrantAllows(
   grant: Coordination.SharedVerificationGrant | undefined,
@@ -263,299 +305,6 @@ function isVerificationGrantSubset(
     (!requested.allowBundleUpload || ceiling.allowBundleUpload)
   );
 }
-
-export function computeVerificationReprobeReceiptDigest(
-  reprobe: Omit<Coordination.VerificationReprobeReceipt, 'receiptDigest'>,
-): string {
-  return sha256(
-    canonicalCrewPayload({
-      probeDigest: reprobe.probeDigest,
-      probedAt: reprobe.probedAt,
-      expiresAt: reprobe.expiresAt,
-      profileDigest: reprobe.profileDigest,
-      inputsDigest: reprobe.inputsDigest,
-      status: reprobe.status,
-      outcome: reprobe.outcome,
-      reason: reprobe.reason,
-      trusted: reprobe.trusted,
-    }),
-  );
-}
-
-export function computeVerificationEvidenceDigest(
-  evidence: readonly Coordination.VerificationEvidenceManifestEntry[],
-): string {
-  return sha256(canonicalCrewPayload(evidence));
-}
-
-export function buildVerificationAttestationPayload(params: {
-  jobId: string;
-  generation: number;
-  leaseId: string;
-  nonce: string;
-  result: Coordination.VerificationCheckResult;
-  inputsDigest: string;
-  inputBundleDigest: string;
-  reprobe: Coordination.VerificationReprobeReceipt;
-  executorRef: string;
-  sandboxBoundaryId: string;
-  environmentId: string;
-  evidenceBundleDigest: string;
-  issuedAt: string;
-}): Record<string, unknown> {
-  return {
-    jobId: params.jobId,
-    generation: params.generation,
-    leaseId: params.leaseId,
-    nonce: params.nonce,
-    stage: params.result.stage,
-    target: params.result.target,
-    checkId: params.result.checkId,
-    profileVersion: params.result.profileVersion,
-    profileDigest: params.result.profileDigest,
-    policyDigest: params.result.policyDigest,
-    inputsDigest: params.inputsDigest,
-    inputDigest: params.result.inputDigest,
-    requiredChecksDigest: params.result.requiredChecksDigest,
-    inputBundleDigest: params.inputBundleDigest,
-    reprobeReceiptDigest: params.reprobe.receiptDigest,
-    reprobeProbeDigest: params.reprobe.probeDigest,
-    reprobeProbedAt: params.reprobe.probedAt,
-    reprobeExpiresAt: params.reprobe.expiresAt,
-    reprobeStatus: params.reprobe.status,
-    reprobeOutcome: params.reprobe.outcome,
-    reprobeReason: params.reprobe.reason,
-    reprobeTrusted: params.reprobe.trusted,
-    executorRef: params.executorRef,
-    sandboxBoundaryId: params.sandboxBoundaryId,
-    environmentId: params.environmentId,
-    resultOutcome: params.result.outcome,
-    resultReason: params.result.reason,
-    resultEvidenceDigest: params.result.evidenceDigest,
-    evidenceBundleDigest: params.evidenceBundleDigest,
-    issuedAt: params.issuedAt,
-  };
-}
-
-export function computeVerificationReportDigest(
-  envelope: Pick<
-    Coordination.VerificationReportEnvelope,
-    'result' | 'reprobe' | 'attestation' | 'evidence'
-  >,
-): string {
-  return sha256(
-    canonicalCrewPayload({
-      result: envelope.result,
-      reprobe: envelope.reprobe,
-      attestation: envelope.attestation,
-      evidence: envelope.evidence,
-    }),
-  );
-}
-
-function verifyEd25519AttestationSignature(
-  publicKeyPem: string,
-  canonicalPayload: string,
-  signatureBase64: string,
-): boolean {
-  try {
-    const publicKey = createPublicKey(publicKeyPem);
-    if (publicKey.asymmetricKeyType !== 'ed25519') return false;
-    const signature = Buffer.from(signatureBase64, 'base64');
-    if (signature.length !== 64 || signature.toString('base64') !== signatureBase64) return false;
-    return cryptoVerify(null, Buffer.from(canonicalPayload), publicKey, signature);
-  } catch {
-    return false;
-  }
-}
-
-export function deriveVerificationJobIdentity(
-  input: Coordination.SharedPendingVerificationJobInput,
-): {
-  identityKey: Coordination.SharedVerificationJobIdentityKey;
-  jobId: string;
-  inputDigest: string;
-  requiredChecksDigest: string;
-  transferKey?: string;
-} {
-  const scopeId = assertNonEmptyToken(input.scopeId, 'scopeId');
-  const runId = assertNonEmptyToken(input.runId, 'runId');
-  if (!isValidCheckId(input.checkId)) {
-    throw new PostboxError('BAD_REQUEST', 'invalid verification job checkId');
-  }
-  if (typeof input.profileVersion !== 'string' || !PROFILE_VERSION_RE.test(input.profileVersion)) {
-    throw new PostboxError('BAD_REQUEST', 'invalid verification job profileVersion');
-  }
-  const profileDigest = assertSha256Digest(input.profileDigest, 'profileDigest');
-  const policyDigest = assertSha256Digest(input.policyDigest, 'policyDigest');
-  const inputsDigest = assertSha256Digest(input.inputsDigest, 'inputsDigest');
-  const requiredChecksDigest = assertSha256Digest(
-    input.requiredChecksDigest,
-    'requiredChecksDigest',
-  );
-  const transferKey =
-    input.transferKey === undefined
-      ? undefined
-      : assertNonEmptyToken(input.transferKey, 'transferKey', 256);
-
-  let normalizedTarget: Coordination.VerificationTargetIdentity;
-  if (input.stage === 'qa') {
-    if (!isValidQaIdentity(input.target)) {
-      throw new PostboxError(
-        'BAD_REQUEST',
-        'qa verification job requires integrated_qa target identity',
-      );
-    }
-    normalizedTarget = {
-      kind: 'integrated_qa',
-      scopeId: input.target.scopeId,
-      runId: input.target.runId,
-      qaAttempt: input.target.qaAttempt,
-      integratedCommitSha: input.target.integratedCommitSha,
-      integratedTreeSha: input.target.integratedTreeSha,
-    };
-  } else if (input.stage === 'work' || input.stage === 'review') {
-    if (!isValidCandidateIdentity(input.target)) {
-      throw new PostboxError(
-        'BAD_REQUEST',
-        `${input.stage} verification job requires candidate target identity`,
-      );
-    }
-    normalizedTarget = {
-      kind: 'candidate',
-      scopeId: input.target.scopeId,
-      runId: input.target.runId,
-      taskId: input.target.taskId,
-      workAttempt: input.target.workAttempt,
-      originalProducerMemberId: input.target.originalProducerMemberId,
-      originalProducerUserId: input.target.originalProducerUserId,
-      baseSha: input.target.baseSha,
-      commitSha: input.target.commitSha,
-      treeSha: input.target.treeSha,
-      sourceDigest: input.target.sourceDigest,
-    };
-  } else {
-    throw new PostboxError('BAD_REQUEST', 'invalid verification job stage');
-  }
-
-  if (normalizedTarget.scopeId !== scopeId || normalizedTarget.runId !== runId) {
-    throw new PostboxError(
-      'BAD_REQUEST',
-      'verification job target scopeId/runId must match job scopeId/runId',
-    );
-  }
-
-  const identityKey: Coordination.SharedVerificationJobIdentityKey = {
-    scopeId,
-    runId,
-    stage: input.stage,
-    target: normalizedTarget,
-    checkId: input.checkId,
-    profileVersion: input.profileVersion,
-    profileDigest,
-    policyDigest,
-    inputsDigest,
-  };
-  const jobId = sha256(canonicalCrewPayload(identityKey));
-  const inputDigest = sha256(
-    canonicalCrewPayload({
-      stage: input.stage,
-      target: normalizedTarget,
-      checkId: input.checkId,
-      profileVersion: input.profileVersion,
-      profileDigest,
-      policyDigest,
-      inputsDigest,
-    }),
-  );
-
-  return {
-    identityKey,
-    jobId,
-    inputDigest,
-    requiredChecksDigest,
-    ...(transferKey !== undefined ? { transferKey } : {}),
-  };
-}
-const STAGE_TO_PLACEMENT_ROLE: Readonly<Record<VerificationStage, PlacementRole>> = {
-  work: 'dev',
-  review: 'reviewer',
-  qa: 'qa',
-};
-
-/**
- * Pure, monotonic per-stage check derivation against an admission-pinned
- * effective verification policy when verified actual changed paths are
- * supplied (for task `work`/`review` or integrated `qa`).
- *
- * NOTE: Authoritative actual-diff/receipt ingestion is deferred to Phase C and
- * is intentionally NOT performed by SharedService in B1b.
- */
-export function deriveStageChecksWithActualPaths(
-  policy: EffectiveVerificationPolicy,
-  input: {
-    issueLabels?: readonly string[];
-    plannedPaths?: readonly string[];
-    actualPaths: readonly string[];
-    currentChecks?: readonly string[];
-    stage: VerificationStage;
-  },
-): string[] {
-  const evaluated = evaluateStageRequiredChecks(policy, {
-    issueLabels: input.issueLabels,
-    plannedPaths: input.plannedPaths,
-    actualPaths: input.actualPaths,
-    stage: input.stage,
-  });
-  return mergeRequiredChecks(input.currentChecks ?? [], evaluated);
-}
-
-/**
- * True when an admission-pinned policy contains at least one path-matched
- * `requireChecks` rule that could apply to `stage`. Because B1b has no
- * authoritative actual-diff/receipt ingestion (deferred to Phase C), opted-in
- * stages with potentially applicable path-based checks must fail closed before
- * positive advancement rather than treating unobserved actual paths as empty
- * or planned paths as exhaustive.
- */
-export function hasUnverifiablePathChecks(
-  policy: EffectiveVerificationPolicy | undefined,
-  stage: VerificationStage,
-): boolean {
-  if (!policy) return false;
-  const role = STAGE_TO_PLACEMENT_ROLE[stage];
-  return policy.rules.some(
-    (rule) =>
-      Boolean(rule.requireChecks?.length) &&
-      Boolean(rule.match.paths?.length) &&
-      (!rule.match.roles?.length || rule.match.roles.includes(role)),
-  );
-}
-
-/**
- * Deduplicated union of pinned mandatory checks attached to a stage (task/run
- * stage check fields plus the admission-pinned effective policy stage list).
- */
-export function pinnedStageChecks(
-  metadata: Coordination.SharedRunRecord,
-  stage: VerificationStage,
-  taskId?: string,
-): string[] {
-  const taskLabel = taskId ? metadata.taskLabels[taskId] : undefined;
-  const stageChecks =
-    stage === 'work'
-      ? taskLabel?.workChecks
-      : stage === 'review'
-        ? taskLabel?.reviewChecks
-        : metadata.qaChecks;
-  return mergeRequiredChecks(
-    stageChecks ?? [],
-    metadata.effectiveVerificationPolicy?.stageChecks[stage] ?? [],
-  );
-}
-
-const QA_COMPLETION_GATE_MESSAGE =
-  'trusted verification check receipt authority is unavailable (deferred to Phase C); cannot complete or deliver run when pinned QA checks or path-based QA check rules apply';
 
 /**
  * True when an opted-in run stage must fail closed because mandatory pinned
@@ -596,1837 +345,6 @@ function sliceToMaxUtf8Bytes(text: string, maxBytes: number): string {
   return text.slice(0, end);
 }
 
-export function assertApprovedManifestEvidenceEntries(
-  expectedEvidence: readonly {
-    readonly kind: string;
-    readonly requiredDigests: readonly string[];
-  }[],
-  evidence: readonly Coordination.VerificationEvidenceManifestEntry[],
-): void {
-  if (evidence.length === 0) {
-    throw new PostboxError('CONFLICT', 'passing verification report requires evidence entries');
-  }
-  const byKind = new Map<string, Record<string, string>>();
-  for (const entry of evidence) {
-    if (byKind.has(entry.kind)) {
-      throw new PostboxError(
-        'CONFLICT',
-        'verification report evidence contains duplicate kind entries',
-      );
-    }
-    byKind.set(entry.kind, entry.digests);
-  }
-  const sha256Hex = /^[0-9a-f]{64}$/;
-  for (const expected of expectedEvidence) {
-    const actualDigests = byKind.get(expected.kind);
-    if (!actualDigests) {
-      throw new PostboxError(
-        'CONFLICT',
-        `verification report evidence missing required kind ${expected.kind}`,
-      );
-    }
-    for (const digestName of expected.requiredDigests) {
-      const value = actualDigests[digestName];
-      if (typeof value !== 'string' || !sha256Hex.test(value)) {
-        throw new PostboxError(
-          'CONFLICT',
-          `verification report evidence missing required digest ${expected.kind}.${digestName}`,
-        );
-      }
-    }
-  }
-}
-
-export function resolveAuthoritativeWorkInputsDigest(
-  config: Pick<SharedConfiguration, 'approvedProfileManifests'>,
-  pin: {
-    readonly profileVersion: string;
-    readonly profileDigest: string;
-    readonly inputsDigest?: string;
-  },
-  checkId: string,
-): string {
-  const matches = (config.approvedProfileManifests ?? []).filter(
-    (entry) =>
-      entry.checkId === checkId &&
-      entry.profileVersion === pin.profileVersion &&
-      entry.profileDigest === pin.profileDigest,
-  );
-  if (pin.inputsDigest !== undefined) {
-    if (matches.length > 0 && !matches.some((entry) => entry.inputsDigest === pin.inputsDigest)) {
-      throw new PostboxError(
-        'CONFLICT',
-        `policy inputsDigest does not match approved profile manifest for ${checkId}`,
-      );
-    }
-    return pin.inputsDigest;
-  }
-  const uniqueInputs = [...new Set(matches.map((entry) => entry.inputsDigest))];
-  if (uniqueInputs.length === 1 && uniqueInputs[0]) {
-    return uniqueInputs[0];
-  }
-  throw new PostboxError(
-    'DEPENDENCY_BLOCKED',
-    `missing unique approved profile manifest inputsDigest for mandatory work check ${checkId}`,
-  );
-}
-
-export function activeWaitingCandidateForTask(
-  metadata: Coordination.SharedRunRecord,
-  task: Pick<Task, 'id' | 'attempt'>,
-): Coordination.SharedWaitingCandidateRecord | undefined {
-  return metadata.coordination?.waitingCandidates?.find(
-    (entry) => entry.taskId === task.id && entry.workAttempt === task.attempt && !entry.completedAt,
-  );
-}
-
-export function computeWaitingCandidateProofDigest(
-  metadata: Coordination.SharedRunRecord,
-  wc: Coordination.SharedWaitingCandidateRecord,
-): string {
-  const jobsById = new Map(
-    (metadata.coordination?.verificationJobs ?? []).map((j) => [j.jobId, j]),
-  );
-  const evidence = metadata.coordination?.verificationEvidence ?? [];
-  const bundles = metadata.coordination?.verificationBundles ?? [];
-  const jobSnapshots = [...wc.verificationJobIds].sort().map((jobId) => {
-    const job = jobsById.get(jobId);
-    if (!job) return { jobId, missing: true };
-    const gen =
-      job.acceptedGeneration !== undefined
-        ? job.generations.find((g) => g.generation === job.acceptedGeneration)
-        : undefined;
-    const retained = job.acceptedEvidenceRef
-      ? evidence.find((e) => e.evidenceRef === job.acceptedEvidenceRef)
-      : undefined;
-    const bundle = job.transferKey
-      ? bundles.find((b) => b.transferKey === job.transferKey)
-      : undefined;
-    return {
-      jobId: job.jobId,
-      state: job.state,
-      checkId: job.checkId,
-      profileVersion: job.profileVersion,
-      profileDigest: job.profileDigest,
-      policyDigest: job.policyDigest,
-      inputsDigest: job.inputsDigest,
-      inputDigest: job.inputDigest,
-      requiredChecksDigest: job.requiredChecksDigest,
-      transferKey: job.transferKey ?? null,
-      latestGeneration: job.latestGeneration ?? null,
-      generationsCount: job.generations.length,
-      maxGeneration: job.generations.reduce((m, entry) => Math.max(m, entry.generation), 0),
-      acceptedGeneration: job.acceptedGeneration ?? null,
-      acceptedAt: job.acceptedAt ?? null,
-      acceptedReportDigest: job.acceptedReportDigest ?? null,
-      acceptedEvidenceRef: job.acceptedEvidenceRef ?? null,
-      acceptedResult: job.acceptedResult ?? null,
-      acceptedAttestation: job.acceptedAttestation ?? null,
-      genState: gen?.state ?? null,
-      genFailureReason: gen?.failureReason ?? null,
-      genEvidenceDigest: gen?.evidenceDigest ?? null,
-      genNonceHash: gen?.claimNonceHash ?? null,
-      genEnvironmentId: gen?.environmentId ?? null,
-      retainedDigest: retained?.evidenceDigest ?? null,
-      retainedEntriesDigest: retained ? computeVerificationEvidenceDigest(retained.entries) : null,
-      bundleDigest: bundle?.bundleDigest ?? null,
-    };
-  });
-  return sha256(
-    canonicalCrewPayload({
-      waitingCandidateId: wc.waitingCandidateId,
-      resumeState: wc.resumeState,
-      baseSha: wc.baseSha,
-      commitSha: wc.commitSha,
-      treeSha: wc.treeSha,
-      sourceDigest: wc.sourceDigest,
-      policyDigest: wc.policyDigest,
-      requiredChecks: [...wc.requiredChecks].sort(),
-      requiredChecksDigest: wc.requiredChecksDigest,
-      verificationJobIds: [...wc.verificationJobIds].sort(),
-      transferKey: wc.transferKey,
-      updatedAt: wc.updatedAt,
-      jobSnapshots,
-    }),
-  );
-}
-
-export function hasConflictingWaitingCandidateTaskAttemptGit(
-  wc: Pick<Coordination.SharedWaitingCandidateRecord, 'baseSha' | 'commitSha'>,
-  taskAttemptGit:
-    Pick<TaskAttemptGitRecord, 'baseSha' | 'reviewedSha' | 'integratedSha'> | undefined,
-): boolean {
-  if (!taskAttemptGit) return false;
-  return (
-    taskAttemptGit.baseSha !== wc.baseSha ||
-    (taskAttemptGit.reviewedSha !== null && taskAttemptGit.reviewedSha !== wc.commitSha) ||
-    (taskAttemptGit.integratedSha ?? null) !== null
-  );
-}
-
-export type WaitingCandidateBaseAuthorityStatus =
-  'authorized' | 'needs_ancestry_check' | 'unauthorized';
-
-export interface WaitingCandidateBaseAuthorityParams {
-  tenantId: string;
-  scope: SharedScopeRecord;
-  metadata: Coordination.SharedRunRecord;
-  wc: Pick<
-    Coordination.SharedWaitingCandidateRecord,
-    'taskId' | 'workAttempt' | 'baseSha' | 'commitSha' | 'policyDigest' | 'resumeState'
-  >;
-  runGitState: RunGitState | undefined;
-  taskAttemptGit: TaskAttemptGitRecord | undefined;
-  previousTaskAttemptGit: TaskAttemptGitRecord | undefined;
-}
-
-export function evaluateWaitingCandidateBaseAuthoritySync(
-  params: WaitingCandidateBaseAuthorityParams,
-): WaitingCandidateBaseAuthorityStatus {
-  const { tenantId, scope, metadata, wc, runGitState, taskAttemptGit, previousTaskAttemptGit } =
-    params;
-  if (
-    !runGitState ||
-    runGitState.tenantId !== tenantId ||
-    runGitState.tenantId !== scope.tenantId ||
-    runGitState.crewRunId !== metadata.runId ||
-    !gitSha.test(runGitState.baseSha)
-  ) {
-    return 'unauthorized';
-  }
-  if (hasConflictingWaitingCandidateTaskAttemptGit(wc, taskAttemptGit)) {
-    return 'unauthorized';
-  }
-  if (
-    !gitSha.test(wc.baseSha) ||
-    wc.policyDigest !== metadata.effectiveVerificationPolicy?.policyDigest ||
-    (wc.resumeState !== 'waiting_checks' &&
-      wc.resumeState !== 'checks_passed' &&
-      wc.resumeState !== 'checks_failed')
-  ) {
-    return 'unauthorized';
-  }
-  if (wc.baseSha === runGitState.baseSha) return 'authorized';
-  if (
-    gitSha.test(runGitState.integrationSha) &&
-    runGitState.integrationSha !== runGitState.baseSha &&
-    wc.baseSha === runGitState.integrationSha
-  ) {
-    return 'authorized';
-  }
-  if (
-    wc.workAttempt > 0 &&
-    previousTaskAttemptGit &&
-    previousTaskAttemptGit.tenantId === tenantId &&
-    previousTaskAttemptGit.crewRunId === metadata.runId &&
-    previousTaskAttemptGit.taskId === wc.taskId &&
-    previousTaskAttemptGit.attempt === wc.workAttempt - 1 &&
-    previousTaskAttemptGit.reviewedSha !== null &&
-    gitSha.test(previousTaskAttemptGit.reviewedSha) &&
-    wc.baseSha === previousTaskAttemptGit.reviewedSha
-  ) {
-    return 'authorized';
-  }
-  if (
-    gitSha.test(runGitState.integrationSha) &&
-    runGitState.integrationSha !== runGitState.baseSha
-  ) {
-    return 'needs_ancestry_check';
-  }
-  return 'unauthorized';
-}
-
-export async function verifyWaitingCandidateBaseAuthority(
-  params: WaitingCandidateBaseAuthorityParams & { repositoryPath: string | undefined },
-): Promise<boolean> {
-  const sync = evaluateWaitingCandidateBaseAuthoritySync(params);
-  if (sync === 'authorized') return true;
-  if (sync === 'unauthorized') return false;
-  const { repositoryPath, runGitState, wc } = params;
-  if (
-    typeof repositoryPath !== 'string' ||
-    repositoryPath.trim().length === 0 ||
-    !isAbsolute(repositoryPath) ||
-    !runGitState ||
-    !gitSha.test(runGitState.integrationSha)
-  ) {
-    return false;
-  }
-  try {
-    const { stdout: isShallow } = await runGit(repositoryPath, [
-      'rev-parse',
-      '--is-shallow-repository',
-    ]);
-    if (isShallow.trim() !== 'false') return false;
-    return await isCommitOnAncestryRange(
-      repositoryPath,
-      runGitState.baseSha,
-      wc.baseSha,
-      runGitState.integrationSha,
-    );
-  } catch {
-    return false;
-  }
-}
-
-export function waitingCandidateBaseAuthorityDriftKey(params: {
-  scopeRevision: number;
-  runGitState: RunGitState | undefined;
-  taskAttemptGit: TaskAttemptGitRecord | undefined;
-  previousTaskAttemptGit: TaskAttemptGitRecord | undefined;
-  wc: Pick<
-    Coordination.SharedWaitingCandidateRecord,
-    'waitingCandidateId' | 'baseSha' | 'commitSha' | 'policyDigest' | 'resumeState'
-  >;
-}): string {
-  return sha256(
-    canonicalCrewPayload({
-      scopeRevision: params.scopeRevision,
-      waitingCandidateId: params.wc.waitingCandidateId,
-      wcBaseSha: params.wc.baseSha,
-      wcCommitSha: params.wc.commitSha,
-      wcPolicyDigest: params.wc.policyDigest,
-      wcResumeState: params.wc.resumeState,
-      runGitBaseSha: params.runGitState?.baseSha ?? null,
-      runGitIntegrationSha: params.runGitState?.integrationSha ?? null,
-      taskAttemptGit: params.taskAttemptGit
-        ? {
-            baseSha: params.taskAttemptGit.baseSha,
-            reviewedSha: params.taskAttemptGit.reviewedSha,
-            integratedSha: params.taskAttemptGit.integratedSha,
-          }
-        : null,
-      previousTaskAttemptGit: params.previousTaskAttemptGit
-        ? {
-            baseSha: params.previousTaskAttemptGit.baseSha,
-            reviewedSha: params.previousTaskAttemptGit.reviewedSha,
-            integratedSha: params.previousTaskAttemptGit.integratedSha,
-          }
-        : null,
-    }),
-  );
-}
-
-export function hasValidResumedRecordBinding(
-  wc: Coordination.SharedWaitingCandidateRecord,
-  assignment: Pick<
-    Coordination.SharedAssignmentRecord,
-    'tokenHash' | 'processInstanceId' | 'sessionId' | 'generation'
-  >,
-  currentProofDigest: string,
-): boolean {
-  return Boolean(
-    wc.resumedAt &&
-    wc.resumeIncarnationId &&
-    wc.resumedTokenHash &&
-    wc.resumedProcessInstanceId &&
-    wc.resumedSessionId &&
-    typeof wc.resumedGeneration === 'number' &&
-    wc.recordedAt &&
-    wc.recordedResumeIncarnationId === wc.resumeIncarnationId &&
-    wc.resumedTokenHash === assignment.tokenHash &&
-    wc.resumedProcessInstanceId === assignment.processInstanceId &&
-    wc.resumedSessionId === assignment.sessionId &&
-    wc.resumedGeneration === assignment.generation &&
-    wc.recordedProofDigest === currentProofDigest,
-  );
-}
-
-export function validateWaitingCandidateAcceptedProofs(params: {
-  config: Pick<SharedConfiguration, 'approvedProfileManifests' | 'verifierKeys'>;
-  scope: SharedScopeRecord;
-  metadata: Coordination.SharedRunRecord;
-  wc: Coordination.SharedWaitingCandidateRecord;
-  snapshotRequiredChecks: readonly string[];
-  nowMs: number;
-  callerRequiredChecksDigest?: string;
-}): {
-  expectedRequiredChecks: string[];
-  expectedRequiredChecksDigest: string;
-  acceptedCheckProofs: C3AcceptedCheckProof[];
-} {
-  const { config, scope, metadata, wc, snapshotRequiredChecks, nowMs, callerRequiredChecksDigest } =
-    params;
-  const policy = metadata.effectiveVerificationPolicy;
-  if (!policy || policy.policyDigest !== wc.policyDigest) {
-    throw new PostboxError('CONFLICT', 'verification policy drifted since candidate deferral');
-  }
-  const canonicalList = (values: readonly string[]) =>
-    [...new Set(values)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  const expectedRequiredChecks = canonicalList([
-    ...pinnedStageChecks(metadata, 'work', wc.taskId),
-    ...snapshotRequiredChecks,
-  ]);
-  if (expectedRequiredChecks.length === 0) {
-    throw new PostboxError('CONFLICT', 'derived mandatory work check set is empty');
-  }
-  const wcSorted = canonicalList(wc.requiredChecks);
-  if (
-    wcSorted.length !== expectedRequiredChecks.length ||
-    wcSorted.some((id, idx) => id !== expectedRequiredChecks[idx])
-  ) {
-    throw new PostboxError(
-      'CONFLICT',
-      'waiting candidate requiredChecks does not match independently derived mandatory work checks',
-    );
-  }
-  const expectedEntries: Coordination.VerificationRequiredCheck[] = expectedRequiredChecks.map(
-    (id) => {
-      const pin = policy.checks[id];
-      if (!pin) {
-        throw new PostboxError(
-          'CONFLICT',
-          'mandatory work check is missing profile pin in effectiveVerificationPolicy',
-        );
-      }
-      return {
-        checkId: id,
-        stage: 'work',
-        profileVersion: pin.profileVersion,
-        profileDigest: pin.profileDigest,
-      };
-    },
-  );
-  const expectedRequiredChecksDigest = sha256(canonicalCrewPayload(expectedEntries));
-  if (
-    wc.requiredChecksDigest !== expectedRequiredChecksDigest ||
-    (callerRequiredChecksDigest !== undefined &&
-      callerRequiredChecksDigest !== expectedRequiredChecksDigest)
-  ) {
-    throw new PostboxError('CONFLICT', 'waiting candidate requiredChecksDigest mismatch');
-  }
-  if (wc.verificationJobIds.length === 0) {
-    throw new PostboxError('CONFLICT', 'preserved waiting candidate has no verification jobs');
-  }
-  const expectedTarget: Coordination.VerificationCandidateIdentity = {
-    kind: 'candidate',
-    scopeId: scope.scopeId,
-    runId: metadata.runId,
-    taskId: wc.taskId,
-    workAttempt: wc.workAttempt,
-    originalProducerMemberId: wc.originalProducerMemberId,
-    originalProducerUserId: wc.originalProducerUserId,
-    baseSha: wc.baseSha,
-    commitSha: wc.commitSha,
-    treeSha: wc.treeSha,
-    sourceDigest: wc.sourceDigest,
-  };
-  const jobsById = new Map(
-    (metadata.coordination?.verificationJobs ?? []).map((job) => [job.jobId, job]),
-  );
-  const bundles = metadata.coordination?.verificationBundles ?? [];
-  const retainedEvidence = metadata.coordination?.verificationEvidence ?? [];
-  const passedChecks = new Set<string>();
-  const acceptedCheckProofs: C3AcceptedCheckProof[] = [];
-
-  for (const jobId of wc.verificationJobIds) {
-    const job = jobsById.get(jobId);
-    if (
-      !job ||
-      job.stage !== 'work' ||
-      job.state !== 'passed' ||
-      job.transferKey !== wc.transferKey ||
-      job.policyDigest !== wc.policyDigest ||
-      job.requiredChecksDigest !== expectedRequiredChecksDigest ||
-      !sameTargetIdentity(job.target, expectedTarget)
-    ) {
-      throw new PostboxError(
-        'CONFLICT',
-        'preserved waiting candidate lacks accepted passed work verification job',
-      );
-    }
-    const pin = policy.checks[job.checkId];
-    if (
-      !pin ||
-      pin.profileVersion !== job.profileVersion ||
-      pin.profileDigest !== job.profileDigest ||
-      (pin.inputsDigest !== undefined && pin.inputsDigest !== job.inputsDigest)
-    ) {
-      throw new PostboxError(
-        'CONFLICT',
-        'verification job policy pin does not match effectiveVerificationPolicy',
-      );
-    }
-    const approvedManifest = config.approvedProfileManifests?.find(
-      (entry) =>
-        entry.checkId === job.checkId &&
-        entry.profileVersion === job.profileVersion &&
-        entry.profileDigest === job.profileDigest &&
-        entry.inputsDigest === job.inputsDigest,
-    );
-    if (!approvedManifest) {
-      throw new PostboxError(
-        'CONFLICT',
-        'verification job lacks matching approved profile manifest',
-      );
-    }
-    const bundle = bundles.find(
-      (entry) =>
-        entry.transferKey === job.transferKey &&
-        entry.scopeId === scope.scopeId &&
-        entry.runId === metadata.runId &&
-        entry.stage === 'work' &&
-        sameTargetIdentity(entry.target, expectedTarget),
-    );
-    if (!bundle) {
-      throw new PostboxError(
-        'CONFLICT',
-        'verification job lacks matching coordinator-verified source-only bundle',
-      );
-    }
-    if (
-      job.acceptedGeneration === undefined ||
-      job.latestGeneration !== job.acceptedGeneration ||
-      !job.generations.every((entry) => entry.generation <= job.acceptedGeneration!) ||
-      typeof job.acceptedAt !== 'string' ||
-      parseStrictIsoTimestampMs(job.acceptedAt) === null ||
-      !job.acceptedResult ||
-      !job.acceptedAttestation ||
-      !job.acceptedReportDigest ||
-      !SHA256_DIGEST_RE.test(job.acceptedReportDigest) ||
-      !job.acceptedEvidenceRef
-    ) {
-      throw new PostboxError(
-        'CONFLICT',
-        'verification job lacks complete current accepted result, generation, attestation, report digest, or evidenceRef',
-      );
-    }
-    const gen = job.generations.find((entry) => entry.generation === job.acceptedGeneration);
-    if (!gen || gen.state !== 'passed' || !gen.evidenceDigest) {
-      throw new PostboxError(
-        'CONFLICT',
-        'verification job accepted generation is missing or not passed',
-      );
-    }
-    const expectedRef = `vjob-evidence:${job.jobId}:g${gen.generation}:${job.acceptedResult.evidenceDigest}`;
-    if (job.acceptedEvidenceRef !== expectedRef) {
-      throw new PostboxError(
-        'CONFLICT',
-        'verification job acceptedEvidenceRef does not match accepted job/generation/digest',
-      );
-    }
-    const res = job.acceptedResult;
-    if (
-      res.outcome !== 'pass' ||
-      !isPassVerificationReason(res.reason) ||
-      res.stage !== 'work' ||
-      !sameTargetIdentity(res.target, expectedTarget) ||
-      res.checkId !== job.checkId ||
-      res.profileVersion !== job.profileVersion ||
-      res.profileDigest !== job.profileDigest ||
-      res.policyDigest !== job.policyDigest ||
-      res.inputDigest !== job.inputDigest ||
-      res.requiredChecksDigest !== expectedRequiredChecksDigest ||
-      res.assignmentGeneration !== gen.generation ||
-      !timingSafeEqualHex(res.evidenceDigest, gen.evidenceDigest)
-    ) {
-      throw new PostboxError(
-        'CONFLICT',
-        'verification job acceptedResult does not match passed job/generation coordinates',
-      );
-    }
-    const att = job.acceptedAttestation;
-    const validAttSig =
-      typeof att.signature === 'string' &&
-      att.signature.length > 0 &&
-      (() => {
-        const buf = Buffer.from(att.signature, 'base64');
-        return buf.length === 64 && buf.toString('base64') === att.signature;
-      })();
-    if (
-      att.algorithm !== 'ed25519' ||
-      typeof att.keyId !== 'string' ||
-      att.keyId.length === 0 ||
-      typeof att.issuedAt !== 'string' ||
-      parseStrictIsoTimestampMs(att.issuedAt) === null ||
-      typeof att.reprobeReceiptDigest !== 'string' ||
-      !SHA256_DIGEST_RE.test(att.reprobeReceiptDigest) ||
-      typeof att.attestationDigest !== 'string' ||
-      !SHA256_DIGEST_RE.test(att.attestationDigest) ||
-      !validAttSig ||
-      typeof att.nonceHash !== 'string' ||
-      !SHA256_DIGEST_RE.test(att.nonceHash) ||
-      !timingSafeEqualHex(att.nonceHash, gen.claimNonceHash) ||
-      att.environmentId !== gen.environmentId ||
-      !timingSafeEqualHex(att.inputBundleDigest, bundle.bundleDigest) ||
-      !timingSafeEqualHex(att.evidenceBundleDigest, res.evidenceDigest) ||
-      att.executorRef !== approvedManifest.executorRef ||
-      att.sandboxBoundaryId !== approvedManifest.isolation.sandboxBoundary
-    ) {
-      throw new PostboxError(
-        'CONFLICT',
-        'verification job acceptedAttestation is incomplete or does not match generation/bundle/manifest',
-      );
-    }
-    const verifierKey = config.verifierKeys?.find(
-      (entry) =>
-        entry.keyId === att.keyId &&
-        entry.tenantId === metadata.tenantId &&
-        entry.scopeId === scope.scopeId &&
-        entry.poolId === gen.poolId &&
-        entry.hostId === gen.hostId &&
-        entry.revokedAt === null &&
-        Date.parse(entry.expiresAt) > nowMs &&
-        entry.allowedProfileDigests.includes(job.profileDigest) &&
-        entry.allowedSandboxBoundaryIds.includes(approvedManifest.isolation.sandboxBoundary),
-    );
-    if (!verifierKey) {
-      throw new PostboxError(
-        'CONFLICT',
-        'verification job acceptedAttestation signer key is missing, revoked, or expired',
-      );
-    }
-    const retained = retainedEvidence.find(
-      (entry) =>
-        entry.evidenceRef === job.acceptedEvidenceRef &&
-        entry.jobId === job.jobId &&
-        entry.generation === gen.generation,
-    );
-    if (
-      !retained ||
-      !timingSafeEqualHex(retained.evidenceDigest, res.evidenceDigest) ||
-      !timingSafeEqualHex(computeVerificationEvidenceDigest(retained.entries), res.evidenceDigest)
-    ) {
-      throw new PostboxError(
-        'CONFLICT',
-        'retained verification evidence missing or digest mismatch for accepted job',
-      );
-    }
-    assertApprovedManifestEvidenceEntries(approvedManifest.expectedEvidence, retained.entries);
-    passedChecks.add(job.checkId);
-    acceptedCheckProofs.push({
-      checkId: job.checkId,
-      jobId: job.jobId,
-      generation: gen.generation,
-      evidenceRef: job.acceptedEvidenceRef,
-      evidenceDigest: res.evidenceDigest,
-    });
-  }
-
-  if (expectedRequiredChecks.some((checkId) => !passedChecks.has(checkId))) {
-    throw new PostboxError(
-      'CONFLICT',
-      'preserved waiting candidate is missing passed mandatory work check',
-    );
-  }
-  acceptedCheckProofs.sort((a, b) => (a.checkId < b.checkId ? -1 : a.checkId > b.checkId ? 1 : 0));
-  return { expectedRequiredChecks, expectedRequiredChecksDigest, acceptedCheckProofs };
-}
-
-function validateReviewStageAcceptedProofs(params: {
-  config: Pick<SharedConfiguration, 'approvedProfileManifests' | 'verifierKeys'>;
-  scope: SharedScopeRecord;
-  metadata: Coordination.SharedRunRecord;
-  target: Coordination.VerificationCandidateIdentity;
-  policyDigest: string;
-  snapshotRequiredChecks: readonly string[];
-  nowMs: number;
-  callerRequiredChecksDigest?: string;
-}): {
-  expectedRequiredChecks: string[];
-  expectedRequiredChecksDigest: string;
-} {
-  const {
-    config,
-    scope,
-    metadata,
-    target,
-    policyDigest,
-    snapshotRequiredChecks,
-    nowMs,
-    callerRequiredChecksDigest,
-  } = params;
-  const policy = metadata.effectiveVerificationPolicy;
-  if (!policy || policy.policyDigest !== policyDigest) {
-    throw new PostboxError('DEPENDENCY_BLOCKED', 'verification policy drifted for review approval');
-  }
-  const canonicalList = (values: readonly string[]) =>
-    [...new Set(values)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  const expectedRequiredChecks = canonicalList([
-    ...pinnedStageChecks(metadata, 'review', target.taskId),
-    ...snapshotRequiredChecks,
-  ]);
-  if (expectedRequiredChecks.length === 0) {
-    throw new PostboxError('DEPENDENCY_BLOCKED', 'derived mandatory review check set is empty');
-  }
-  const expectedEntries: Coordination.VerificationRequiredCheck[] = expectedRequiredChecks.map(
-    (id) => {
-      const pin = policy.checks[id];
-      if (!pin) {
-        throw new PostboxError(
-          'DEPENDENCY_BLOCKED',
-          'mandatory review check is missing profile pin in effectiveVerificationPolicy',
-        );
-      }
-      return {
-        checkId: id,
-        stage: 'review',
-        profileVersion: pin.profileVersion,
-        profileDigest: pin.profileDigest,
-      };
-    },
-  );
-  const expectedRequiredChecksDigest = sha256(canonicalCrewPayload(expectedEntries));
-  if (
-    callerRequiredChecksDigest !== undefined &&
-    callerRequiredChecksDigest !== expectedRequiredChecksDigest
-  ) {
-    throw new PostboxError(
-      'DEPENDENCY_BLOCKED',
-      'requiredChecksDigest mismatch for review approval',
-    );
-  }
-  const matchingJobs = (metadata.coordination?.verificationJobs ?? []).filter(
-    (job) =>
-      job.stage === 'review' &&
-      job.state !== 'superseded' &&
-      job.scopeId === scope.scopeId &&
-      job.runId === metadata.runId &&
-      job.policyDigest === policyDigest &&
-      job.requiredChecksDigest === expectedRequiredChecksDigest &&
-      sameTargetIdentity(job.target, target),
-  );
-  const bundles = metadata.coordination?.verificationBundles ?? [];
-  const retainedEvidence = metadata.coordination?.verificationEvidence ?? [];
-  const passedChecks = new Set<string>();
-
-  for (const job of matchingJobs) {
-    if (job.state !== 'passed') continue;
-    const pin = policy.checks[job.checkId];
-    if (
-      !pin ||
-      pin.profileVersion !== job.profileVersion ||
-      pin.profileDigest !== job.profileDigest ||
-      (pin.inputsDigest !== undefined && pin.inputsDigest !== job.inputsDigest)
-    ) {
-      throw new PostboxError(
-        'DEPENDENCY_BLOCKED',
-        'review verification job policy pin does not match effectiveVerificationPolicy',
-      );
-    }
-    const approvedManifest = config.approvedProfileManifests?.find(
-      (entry) =>
-        entry.checkId === job.checkId &&
-        entry.profileVersion === job.profileVersion &&
-        entry.profileDigest === job.profileDigest &&
-        entry.inputsDigest === job.inputsDigest,
-    );
-    if (!approvedManifest) {
-      throw new PostboxError(
-        'DEPENDENCY_BLOCKED',
-        'review verification job lacks matching approved profile manifest',
-      );
-    }
-    const bundle = bundles.find(
-      (entry) =>
-        entry.transferKey === job.transferKey &&
-        entry.scopeId === scope.scopeId &&
-        entry.runId === metadata.runId &&
-        entry.stage === 'review' &&
-        sameTargetIdentity(entry.target, target),
-    );
-    if (!bundle) {
-      throw new PostboxError(
-        'DEPENDENCY_BLOCKED',
-        'review verification job lacks matching coordinator-verified bundle',
-      );
-    }
-    if (
-      job.acceptedGeneration === undefined ||
-      job.latestGeneration !== job.acceptedGeneration ||
-      !job.generations.every((entry) => entry.generation <= job.acceptedGeneration!) ||
-      typeof job.acceptedAt !== 'string' ||
-      parseStrictIsoTimestampMs(job.acceptedAt) === null ||
-      !job.acceptedResult ||
-      !job.acceptedAttestation ||
-      !job.acceptedReportDigest ||
-      !SHA256_DIGEST_RE.test(job.acceptedReportDigest) ||
-      !job.acceptedEvidenceRef
-    ) {
-      throw new PostboxError(
-        'DEPENDENCY_BLOCKED',
-        'review verification job lacks complete accepted result, generation, attestation, or evidenceRef',
-      );
-    }
-    const gen = job.generations.find((entry) => entry.generation === job.acceptedGeneration);
-    if (!gen || gen.state !== 'passed' || !gen.evidenceDigest) {
-      throw new PostboxError(
-        'DEPENDENCY_BLOCKED',
-        'review verification job accepted generation is missing or not passed',
-      );
-    }
-    const expectedRef = `vjob-evidence:${job.jobId}:g${gen.generation}:${job.acceptedResult.evidenceDigest}`;
-    if (job.acceptedEvidenceRef !== expectedRef) {
-      throw new PostboxError(
-        'DEPENDENCY_BLOCKED',
-        'review verification job acceptedEvidenceRef mismatch',
-      );
-    }
-    const res = job.acceptedResult;
-    if (
-      res.outcome !== 'pass' ||
-      !isPassVerificationReason(res.reason) ||
-      res.stage !== 'review' ||
-      !sameTargetIdentity(res.target, target) ||
-      res.checkId !== job.checkId ||
-      res.profileVersion !== job.profileVersion ||
-      res.profileDigest !== job.profileDigest ||
-      res.policyDigest !== job.policyDigest ||
-      res.inputDigest !== job.inputDigest ||
-      res.requiredChecksDigest !== expectedRequiredChecksDigest ||
-      res.assignmentGeneration !== gen.generation ||
-      !timingSafeEqualHex(res.evidenceDigest, gen.evidenceDigest)
-    ) {
-      throw new PostboxError(
-        'DEPENDENCY_BLOCKED',
-        'review verification job acceptedResult coordinates mismatch',
-      );
-    }
-    const att = job.acceptedAttestation;
-    const validAttSig =
-      typeof att.signature === 'string' &&
-      att.signature.length > 0 &&
-      (() => {
-        const buf = Buffer.from(att.signature, 'base64');
-        return buf.length === 64 && buf.toString('base64') === att.signature;
-      })();
-    if (
-      att.algorithm !== 'ed25519' ||
-      typeof att.keyId !== 'string' ||
-      att.keyId.length === 0 ||
-      typeof att.issuedAt !== 'string' ||
-      parseStrictIsoTimestampMs(att.issuedAt) === null ||
-      typeof att.reprobeReceiptDigest !== 'string' ||
-      !SHA256_DIGEST_RE.test(att.reprobeReceiptDigest) ||
-      typeof att.attestationDigest !== 'string' ||
-      !SHA256_DIGEST_RE.test(att.attestationDigest) ||
-      !validAttSig ||
-      typeof att.nonceHash !== 'string' ||
-      !SHA256_DIGEST_RE.test(att.nonceHash) ||
-      !timingSafeEqualHex(att.nonceHash, gen.claimNonceHash) ||
-      att.environmentId !== gen.environmentId ||
-      !timingSafeEqualHex(att.inputBundleDigest, bundle.bundleDigest) ||
-      !timingSafeEqualHex(att.evidenceBundleDigest, res.evidenceDigest) ||
-      att.executorRef !== approvedManifest.executorRef ||
-      att.sandboxBoundaryId !== approvedManifest.isolation.sandboxBoundary
-    ) {
-      throw new PostboxError(
-        'DEPENDENCY_BLOCKED',
-        'review verification job acceptedAttestation mismatch',
-      );
-    }
-    const verifierKey = config.verifierKeys?.find(
-      (entry) =>
-        entry.keyId === att.keyId &&
-        entry.tenantId === metadata.tenantId &&
-        entry.scopeId === scope.scopeId &&
-        entry.poolId === gen.poolId &&
-        entry.hostId === gen.hostId &&
-        entry.revokedAt === null &&
-        Date.parse(entry.expiresAt) > nowMs &&
-        entry.allowedProfileDigests.includes(job.profileDigest) &&
-        entry.allowedSandboxBoundaryIds.includes(approvedManifest.isolation.sandboxBoundary),
-    );
-    if (!verifierKey) {
-      throw new PostboxError(
-        'DEPENDENCY_BLOCKED',
-        'review verification job attestation signer key is missing, revoked, or expired',
-      );
-    }
-    const retained = retainedEvidence.find(
-      (entry) =>
-        entry.evidenceRef === job.acceptedEvidenceRef &&
-        entry.jobId === job.jobId &&
-        entry.generation === gen.generation,
-    );
-    if (
-      !retained ||
-      !timingSafeEqualHex(retained.evidenceDigest, res.evidenceDigest) ||
-      !timingSafeEqualHex(computeVerificationEvidenceDigest(retained.entries), res.evidenceDigest)
-    ) {
-      throw new PostboxError(
-        'DEPENDENCY_BLOCKED',
-        'retained verification evidence missing or digest mismatch for review job',
-      );
-    }
-    assertApprovedManifestEvidenceEntries(approvedManifest.expectedEvidence, retained.entries);
-    passedChecks.add(job.checkId);
-  }
-
-  if (expectedRequiredChecks.some((checkId) => !passedChecks.has(checkId))) {
-    throw new PostboxError(
-      'DEPENDENCY_BLOCKED',
-      'cannot SHIP review until all required review-stage verification checks pass',
-    );
-  }
-  return { expectedRequiredChecks, expectedRequiredChecksDigest };
-}
-
-function validateQaStageAcceptedProofs(params: {
-  config: Pick<SharedConfiguration, 'approvedProfileManifests' | 'verifierKeys'>;
-  scope: SharedScopeRecord;
-  metadata: Coordination.SharedRunRecord;
-  target: Coordination.VerificationQaIdentity;
-  policyDigest: string;
-  snapshotRequiredChecks: readonly string[];
-  nowMs: number;
-  callerRequiredChecksDigest?: string;
-}): {
-  expectedRequiredChecks: string[];
-  expectedRequiredChecksDigest: string;
-} {
-  const {
-    config,
-    scope,
-    metadata,
-    target,
-    policyDigest,
-    snapshotRequiredChecks,
-    nowMs,
-    callerRequiredChecksDigest,
-  } = params;
-  const policy = metadata.effectiveVerificationPolicy;
-  if (!policy || policy.policyDigest !== policyDigest) {
-    throw new PostboxError('DEPENDENCY_BLOCKED', 'verification policy drifted for QA pass');
-  }
-  const canonicalList = (values: readonly string[]) =>
-    [...new Set(values)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  const expectedRequiredChecks = canonicalList([
-    ...pinnedStageChecks(metadata, 'qa'),
-    ...snapshotRequiredChecks,
-  ]);
-  if (expectedRequiredChecks.length === 0) {
-    throw new PostboxError('DEPENDENCY_BLOCKED', 'derived mandatory QA check set is empty');
-  }
-  const expectedEntries: Coordination.VerificationRequiredCheck[] = expectedRequiredChecks.map(
-    (id) => {
-      const pin = policy.checks[id];
-      if (!pin) {
-        throw new PostboxError(
-          'DEPENDENCY_BLOCKED',
-          'mandatory QA check is missing profile pin in effectiveVerificationPolicy',
-        );
-      }
-      return {
-        checkId: id,
-        stage: 'qa',
-        profileVersion: pin.profileVersion,
-        profileDigest: pin.profileDigest,
-      };
-    },
-  );
-  const expectedRequiredChecksDigest = sha256(canonicalCrewPayload(expectedEntries));
-  if (
-    callerRequiredChecksDigest !== undefined &&
-    callerRequiredChecksDigest !== expectedRequiredChecksDigest
-  ) {
-    throw new PostboxError('DEPENDENCY_BLOCKED', 'requiredChecksDigest mismatch for QA pass');
-  }
-  const matchingJobs = (metadata.coordination?.verificationJobs ?? []).filter(
-    (job) =>
-      job.stage === 'qa' &&
-      job.state !== 'superseded' &&
-      job.scopeId === scope.scopeId &&
-      job.runId === metadata.runId &&
-      job.policyDigest === policyDigest &&
-      job.requiredChecksDigest === expectedRequiredChecksDigest &&
-      sameTargetIdentity(job.target, target),
-  );
-  const bundles = metadata.coordination?.verificationBundles ?? [];
-  const retainedEvidence = metadata.coordination?.verificationEvidence ?? [];
-  const passedChecks = new Set<string>();
-
-  for (const job of matchingJobs) {
-    if (job.state !== 'passed') continue;
-    const pin = policy.checks[job.checkId];
-    if (
-      !pin ||
-      pin.profileVersion !== job.profileVersion ||
-      pin.profileDigest !== job.profileDigest ||
-      (pin.inputsDigest !== undefined && pin.inputsDigest !== job.inputsDigest)
-    ) {
-      throw new PostboxError(
-        'DEPENDENCY_BLOCKED',
-        'QA verification job policy pin does not match effectiveVerificationPolicy',
-      );
-    }
-    const approvedManifest = config.approvedProfileManifests?.find(
-      (entry) =>
-        entry.checkId === job.checkId &&
-        entry.profileVersion === job.profileVersion &&
-        entry.profileDigest === job.profileDigest &&
-        entry.inputsDigest === job.inputsDigest,
-    );
-    if (!approvedManifest) {
-      throw new PostboxError(
-        'DEPENDENCY_BLOCKED',
-        'QA verification job lacks matching approved profile manifest',
-      );
-    }
-    const bundle = bundles.find(
-      (entry) =>
-        entry.transferKey === job.transferKey &&
-        entry.scopeId === scope.scopeId &&
-        entry.runId === metadata.runId &&
-        entry.stage === 'qa' &&
-        sameTargetIdentity(entry.target, target),
-    );
-    if (!bundle) {
-      throw new PostboxError(
-        'DEPENDENCY_BLOCKED',
-        'QA verification job lacks matching coordinator-verified bundle',
-      );
-    }
-    if (
-      job.acceptedGeneration === undefined ||
-      job.latestGeneration !== job.acceptedGeneration ||
-      !job.generations.every((entry) => entry.generation <= job.acceptedGeneration!) ||
-      typeof job.acceptedAt !== 'string' ||
-      parseStrictIsoTimestampMs(job.acceptedAt) === null ||
-      !job.acceptedResult ||
-      !job.acceptedAttestation ||
-      !job.acceptedReportDigest ||
-      !SHA256_DIGEST_RE.test(job.acceptedReportDigest) ||
-      !job.acceptedEvidenceRef
-    ) {
-      throw new PostboxError(
-        'DEPENDENCY_BLOCKED',
-        'QA verification job lacks complete accepted result, generation, attestation, or evidenceRef',
-      );
-    }
-    const gen = job.generations.find((entry) => entry.generation === job.acceptedGeneration);
-    if (!gen || gen.state !== 'passed' || !gen.evidenceDigest) {
-      throw new PostboxError(
-        'DEPENDENCY_BLOCKED',
-        'QA verification job accepted generation is missing or not passed',
-      );
-    }
-    const expectedRef = `vjob-evidence:${job.jobId}:g${gen.generation}:${job.acceptedResult.evidenceDigest}`;
-    if (job.acceptedEvidenceRef !== expectedRef) {
-      throw new PostboxError(
-        'DEPENDENCY_BLOCKED',
-        'QA verification job acceptedEvidenceRef mismatch',
-      );
-    }
-    const res = job.acceptedResult;
-    if (
-      res.outcome !== 'pass' ||
-      !isPassVerificationReason(res.reason) ||
-      res.stage !== 'qa' ||
-      !sameTargetIdentity(res.target, target) ||
-      res.checkId !== job.checkId ||
-      res.profileVersion !== job.profileVersion ||
-      res.profileDigest !== job.profileDigest ||
-      res.policyDigest !== job.policyDigest ||
-      res.inputDigest !== job.inputDigest ||
-      res.requiredChecksDigest !== expectedRequiredChecksDigest ||
-      res.assignmentGeneration !== gen.generation ||
-      !timingSafeEqualHex(res.evidenceDigest, gen.evidenceDigest)
-    ) {
-      throw new PostboxError(
-        'DEPENDENCY_BLOCKED',
-        'QA verification job acceptedResult coordinates mismatch',
-      );
-    }
-    const att = job.acceptedAttestation;
-    const validAttSig =
-      typeof att.signature === 'string' &&
-      att.signature.length > 0 &&
-      (() => {
-        const buf = Buffer.from(att.signature, 'base64');
-        return buf.length === 64 && buf.toString('base64') === att.signature;
-      })();
-    if (
-      att.algorithm !== 'ed25519' ||
-      typeof att.keyId !== 'string' ||
-      att.keyId.length === 0 ||
-      typeof att.issuedAt !== 'string' ||
-      parseStrictIsoTimestampMs(att.issuedAt) === null ||
-      typeof att.reprobeReceiptDigest !== 'string' ||
-      !SHA256_DIGEST_RE.test(att.reprobeReceiptDigest) ||
-      typeof att.attestationDigest !== 'string' ||
-      !SHA256_DIGEST_RE.test(att.attestationDigest) ||
-      !validAttSig ||
-      typeof att.nonceHash !== 'string' ||
-      !SHA256_DIGEST_RE.test(att.nonceHash) ||
-      !timingSafeEqualHex(att.nonceHash, gen.claimNonceHash) ||
-      att.environmentId !== gen.environmentId ||
-      !timingSafeEqualHex(att.inputBundleDigest, bundle.bundleDigest) ||
-      !timingSafeEqualHex(att.evidenceBundleDigest, res.evidenceDigest) ||
-      att.executorRef !== approvedManifest.executorRef ||
-      att.sandboxBoundaryId !== approvedManifest.isolation.sandboxBoundary
-    ) {
-      throw new PostboxError(
-        'DEPENDENCY_BLOCKED',
-        'QA verification job acceptedAttestation mismatch',
-      );
-    }
-    const verifierKey = config.verifierKeys?.find(
-      (entry) =>
-        entry.keyId === att.keyId &&
-        entry.tenantId === metadata.tenantId &&
-        entry.scopeId === scope.scopeId &&
-        entry.poolId === gen.poolId &&
-        entry.hostId === gen.hostId &&
-        entry.revokedAt === null &&
-        Date.parse(entry.expiresAt) > nowMs &&
-        entry.allowedProfileDigests.includes(job.profileDigest) &&
-        entry.allowedSandboxBoundaryIds.includes(approvedManifest.isolation.sandboxBoundary),
-    );
-    if (!verifierKey) {
-      throw new PostboxError(
-        'DEPENDENCY_BLOCKED',
-        'QA verification job attestation signer key is missing, revoked, or expired',
-      );
-    }
-    const retained = retainedEvidence.find(
-      (entry) =>
-        entry.evidenceRef === job.acceptedEvidenceRef &&
-        entry.jobId === job.jobId &&
-        entry.generation === gen.generation,
-    );
-    if (
-      !retained ||
-      !timingSafeEqualHex(retained.evidenceDigest, res.evidenceDigest) ||
-      !timingSafeEqualHex(computeVerificationEvidenceDigest(retained.entries), res.evidenceDigest)
-    ) {
-      throw new PostboxError(
-        'DEPENDENCY_BLOCKED',
-        'retained verification evidence missing or digest mismatch for QA job',
-      );
-    }
-    assertApprovedManifestEvidenceEntries(approvedManifest.expectedEvidence, retained.entries);
-    passedChecks.add(job.checkId);
-  }
-
-  if (expectedRequiredChecks.some((checkId) => !passedChecks.has(checkId))) {
-    throw new PostboxError(
-      'DEPENDENCY_BLOCKED',
-      'cannot pass QA until all required QA-stage verification checks pass',
-    );
-  }
-  return { expectedRequiredChecks, expectedRequiredChecksDigest };
-}
-
-const SOURCE_DIGEST_HEX = /^[a-f0-9]{64}$/;
-
-/**
- * Shared delivery-enablement predicate matching `SharedService.deliveryEnabled`.
- * False when no QA stage, base branch, `postbox` eligible label, or PR adapter is configured.
- */
-export function isDeliveryEnabled(
-  metadata: Coordination.SharedRunRecord,
-  scope: SharedScopeRecord,
-  hasPullRequestAdapter = false,
-): boolean {
-  return Boolean(
-    metadata.qaStage ||
-    scope.qaStage ||
-    scope.eligibleLabel.toLowerCase() === 'postbox' ||
-    (metadata as SharedRunWithPlacement).issueLabels?.some(
-      (label) => label.toLowerCase() === 'postbox',
-    ) ||
-    metadata.baseBranch ||
-    scope.baseBranch ||
-    hasPullRequestAdapter,
-  );
-}
-
-export interface ResolveTrustedStageChecksInput {
-  readonly stage: VerificationStage;
-  readonly taskId?: string;
-  /** Authorized coordinator checkout path (e.g. from `POSTBOX_SHARED_REPO_PATHS`). */
-  readonly repositoryPath?: string;
-  /** Authoritative run Git state pin from store (`store.getRunGitState`). */
-  readonly runGitState?: RunGitState;
-  /** Authoritative task-attempt Git record from store (`store.getTaskAttemptGit`). Required for `review`. */
-  readonly taskAttemptGit?: TaskAttemptGitRecord;
-  /** Previous task-attempt Git record from store (`store.getTaskAttemptGit` for `attempt - 1`) authorizing rework base. */
-  readonly previousTaskAttemptGit?: TaskAttemptGitRecord;
-  /** Current coordinator task attempt from store (`task.attempt`). Required for `work` and `review`. */
-  readonly expectedTaskAttempt?: number;
-  /** Coordinator-only opt-in for D3b legacy verification recheck bound to the exact fenced producer assignment. */
-  readonly allowLegacyRecheckProducerAssignmentId?: string;
-  /** Whether the coordinator has PR delivery adapter (`Boolean(config.github?.upsertPullRequest)`). */
-  readonly hasPullRequestAdapter?: boolean;
-  /** Optional caller-supplied target identity; when provided, every coordinate must match coordinator pins. */
-  readonly target?: unknown;
-  /** Rejected when supplied: diff authority must come from the coordinator's authorized Git read. */
-  readonly diff?: unknown;
-  readonly policyDigest?: unknown;
-  readonly issueLabels?: readonly string[];
-  readonly plannedPaths?: readonly string[];
-  readonly waitingCandidate?: Coordination.SharedWaitingCandidateRecord;
-  readonly waitingBundle?: Coordination.SharedVerificationBundleRecord;
-}
-
-export type ResolvedTrustedStageChecks =
-  | {
-      readonly optedIn: false;
-      readonly stage: VerificationStage;
-      readonly pinnedChecks: readonly string[];
-      readonly requiredChecks: readonly string[];
-    }
-  | {
-      readonly optedIn: true;
-      readonly stage: VerificationStage;
-      readonly target: Coordination.VerificationTargetIdentity;
-      readonly baseSha: string;
-      readonly commitSha: string;
-      readonly treeSha: string;
-      readonly sourceDigest?: string;
-      readonly diffDigest: string;
-      readonly actualPaths: readonly string[];
-      readonly pinnedChecks: readonly string[];
-      readonly requiredChecks: readonly string[];
-      readonly policyDigest?: string;
-    };
-
-/**
- * Resolve stage verification checks monotonically from an authorized coordinator
- * immutable Git diff read bound strictly to coordinator-pinned run/attempt Git
- * state, work assignment (for `work`), completed outcome -> work assignment and
- * `taskAttemptGit.reviewedSha` (for `review`), and complete current QA
- * integration pins (for `qa`). Rejects caller-supplied diffs, missing authority
- * or pins, wrong ancestors, producer/attempt mismatches, disabled A5 evidence-only
- * delivery, disabled delivery, and `qaStage: 'off'` scopes when mandatory or
- * path-triggered QA rules apply. Legacy non-opted-in scopes stay untouched.
- */
-export async function resolveTrustedStageChecks(
-  metadata: Coordination.SharedRunRecord,
-  scope: SharedScopeRecord,
-  input: ResolveTrustedStageChecksInput,
-): Promise<ResolvedTrustedStageChecks> {
-  const { stage, taskId } = input;
-  if (
-    (stage === 'work' || stage === 'review') &&
-    taskId &&
-    metadata.taskLabels[taskId]?.deliveryMode === 'evidence_only'
-  ) {
-    throw new VerificationTargetObsoleteError(
-      'FORBIDDEN',
-      'evidence-only delivery fulfillment is disabled until A5/C2',
-    );
-  }
-
-  const pinnedChecks = pinnedStageChecks(metadata, stage, taskId);
-  const policy = metadata.effectiveVerificationPolicy;
-  if (!policy && pinnedChecks.length === 0) {
-    return { optedIn: false, stage, pinnedChecks: [], requiredChecks: [] };
-  }
-
-  const qaOff = (metadata.qaStage ?? scope.qaStage) === 'off';
-  const deliveryDisabled = !isDeliveryEnabled(
-    metadata,
-    scope,
-    input.hasPullRequestAdapter ?? false,
-  );
-  if (
-    stage === 'qa' &&
-    (qaOff || deliveryDisabled) &&
-    stageVerificationGateBlocked(metadata, 'qa')
-  ) {
-    throw new VerificationTargetObsoleteError('DEPENDENCY_BLOCKED', QA_COMPLETION_GATE_MESSAGE);
-  }
-
-  if (metadata.tenantId !== scope.tenantId) {
-    throw new VerificationTargetObsoleteError('CONFLICT', 'run tenant does not match scope tenant');
-  }
-  if (metadata.scopeId !== scope.scopeId) {
-    throw new VerificationTargetObsoleteError('CONFLICT', 'run scope does not match scope record');
-  }
-
-  if (input.diff !== undefined) {
-    throw new PostboxError(
-      'DEPENDENCY_BLOCKED',
-      'caller-supplied actual diff is not accepted; coordinator must resolve diff from authorized repository',
-    );
-  }
-
-  if (policy && input.policyDigest !== policy.policyDigest) {
-    throw new VerificationTargetObsoleteError('CONFLICT', 'verification policy digest mismatch');
-  }
-
-  if (
-    typeof input.repositoryPath !== 'string' ||
-    input.repositoryPath.trim().length === 0 ||
-    !isAbsolute(input.repositoryPath)
-  ) {
-    throw new VerificationAuthorityUnavailableError(
-      'authorized repository path is required for trusted actual diff',
-    );
-  }
-
-  const repositoryPath = input.repositoryPath;
-  const runGitState = input.runGitState;
-  if (
-    !runGitState ||
-    runGitState.tenantId !== metadata.tenantId ||
-    runGitState.tenantId !== scope.tenantId ||
-    runGitState.crewRunId !== metadata.runId ||
-    !gitSha.test(runGitState.baseSha)
-  ) {
-    throw new VerificationAuthorityUnavailableError(
-      'pinned run Git state base SHA is required for trusted actual diff',
-    );
-  }
-  const pinnedBaseSha = runGitState.baseSha;
-  const assignments = metadata.coordination?.assignments ?? [];
-  const outcomes = metadata.coordination?.outcomes ?? [];
-
-  const isAuthorizedAttemptBase = async (
-    candidateBaseSha: string,
-    targetTaskId: string,
-    currentAttempt: number,
-  ): Promise<boolean> => {
-    if (candidateBaseSha === pinnedBaseSha) return true;
-    if (
-      gitSha.test(runGitState.integrationSha) &&
-      runGitState.integrationSha !== pinnedBaseSha &&
-      candidateBaseSha === runGitState.integrationSha
-    ) {
-      return true;
-    }
-    const prev = input.previousTaskAttemptGit;
-    if (
-      currentAttempt > 0 &&
-      prev &&
-      prev.tenantId === metadata.tenantId &&
-      prev.crewRunId === metadata.runId &&
-      prev.taskId === targetTaskId &&
-      prev.attempt === currentAttempt - 1 &&
-      prev.reviewedSha !== null &&
-      gitSha.test(prev.reviewedSha) &&
-      candidateBaseSha === prev.reviewedSha
-    ) {
-      return true;
-    }
-    const attemptGit = input.taskAttemptGit;
-    const wcPin = input.waitingCandidate;
-    const wcMatchesAttemptBase = Boolean(
-      wcPin &&
-      wcPin.taskId === targetTaskId &&
-      wcPin.workAttempt === currentAttempt &&
-      wcPin.baseSha === candidateBaseSha &&
-      wcPin.policyDigest === metadata.effectiveVerificationPolicy?.policyDigest &&
-      (wcPin.resumeState === 'waiting_checks' ||
-        wcPin.resumeState === 'checks_passed' ||
-        wcPin.resumeState === 'checks_failed') &&
-      isValidCandidateIdentity(input.target) &&
-      wcPin.commitSha === input.target.commitSha &&
-      wcPin.treeSha === input.target.treeSha &&
-      wcPin.sourceDigest === input.target.sourceDigest &&
-      wcPin.originalProducerMemberId === input.target.originalProducerMemberId &&
-      wcPin.originalProducerUserId === input.target.originalProducerUserId,
-    );
-    const hasPinnedHistoricalBase = Boolean(
-      (attemptGit &&
-        attemptGit.tenantId === metadata.tenantId &&
-        attemptGit.crewRunId === metadata.runId &&
-        attemptGit.taskId === targetTaskId &&
-        attemptGit.attempt === currentAttempt &&
-        attemptGit.baseSha === candidateBaseSha) ||
-      wcMatchesAttemptBase,
-    );
-    if (
-      hasPinnedHistoricalBase &&
-      gitSha.test(candidateBaseSha) &&
-      gitSha.test(runGitState.integrationSha) &&
-      runGitState.integrationSha !== pinnedBaseSha
-    ) {
-      let onRange: boolean;
-      try {
-        onRange = await isCommitOnAncestryRange(
-          repositoryPath,
-          pinnedBaseSha,
-          candidateBaseSha,
-          runGitState.integrationSha,
-        );
-      } catch (error) {
-        throw new VerificationGitResolutionError(
-          error instanceof Error ? error.message : 'failed to verify candidate base ancestry',
-        );
-      }
-      if (onRange) return true;
-      let isShallow: string;
-      try {
-        ({ stdout: isShallow } = await runGit(repositoryPath, [
-          'rev-parse',
-          '--is-shallow-repository',
-        ]));
-      } catch (error) {
-        throw new VerificationGitResolutionError(
-          error instanceof Error
-            ? error.message
-            : 'failed to verify repository history completeness',
-        );
-      }
-      if (isShallow.trim() !== 'false') {
-        throw new VerificationGitResolutionError(
-          'cannot disprove candidate base ancestry from shallow repository history',
-        );
-      }
-      return false;
-    }
-    return false;
-  };
-
-  let pinnedTarget: Coordination.VerificationTargetIdentity;
-  let resolvedDiff: unknown;
-  let runPolicyPaths: string[] = [];
-
-  if (stage === 'work') {
-    if (!taskId) {
-      throw new VerificationTargetObsoleteError(
-        'CONFLICT',
-        'taskId is required for work stage verification',
-      );
-    }
-    if (
-      typeof input.expectedTaskAttempt !== 'number' ||
-      !Number.isSafeInteger(input.expectedTaskAttempt) ||
-      input.expectedTaskAttempt < 0
-    ) {
-      throw new VerificationTargetObsoleteError(
-        'DEPENDENCY_BLOCKED',
-        'current task attempt pin is required for work stage verification',
-      );
-    }
-    const currentAttempt = input.expectedTaskAttempt;
-    if (!isValidCandidateIdentity(input.target)) {
-      throw new VerificationTargetObsoleteError(
-        'CONFLICT',
-        'invalid candidate target identity for work stage',
-      );
-    }
-    const candidate = input.target;
-    if (candidate.scopeId !== scope.scopeId || candidate.scopeId !== metadata.scopeId) {
-      throw new VerificationTargetObsoleteError('CONFLICT', 'verified diff scope mismatch');
-    }
-    if (candidate.runId !== metadata.runId) {
-      throw new VerificationTargetObsoleteError('CONFLICT', 'verified diff run mismatch');
-    }
-    if (candidate.taskId !== taskId) {
-      throw new VerificationTargetObsoleteError('CONFLICT', 'verified diff task mismatch');
-    }
-    if (candidate.workAttempt !== currentAttempt) {
-      throw new VerificationTargetObsoleteError('CONFLICT', 'candidate work attempt mismatch');
-    }
-    if (!(await isAuthorizedAttemptBase(candidate.baseSha, taskId, currentAttempt))) {
-      throw new VerificationTargetObsoleteError(
-        'CONFLICT',
-        'candidate base SHA does not match an authorized run, integration, or rework base',
-      );
-    }
-    if (input.taskAttemptGit) {
-      if (
-        input.taskAttemptGit.tenantId !== metadata.tenantId ||
-        input.taskAttemptGit.crewRunId !== metadata.runId ||
-        input.taskAttemptGit.taskId !== taskId ||
-        input.taskAttemptGit.attempt !== currentAttempt
-      ) {
-        throw new VerificationTargetObsoleteError(
-          'CONFLICT',
-          'task attempt Git record coordinates mismatch',
-        );
-      }
-      if (input.taskAttemptGit.baseSha !== candidate.baseSha) {
-        throw new VerificationTargetObsoleteError(
-          'CONFLICT',
-          'candidate base SHA does not match pinned task attempt Git base',
-        );
-      }
-      if (input.taskAttemptGit.reviewedSha !== null) {
-        if (!gitSha.test(input.taskAttemptGit.reviewedSha)) {
-          throw new VerificationTargetObsoleteError(
-            'CONFLICT',
-            'task attempt Git reviewed SHA is invalid',
-          );
-        }
-        if (candidate.commitSha !== input.taskAttemptGit.reviewedSha) {
-          throw new VerificationTargetObsoleteError(
-            'CONFLICT',
-            'candidate commit SHA does not match recorded task attempt reviewed SHA',
-          );
-        }
-      }
-    }
-    const wc = input.waitingCandidate;
-    const wcMatchesCandidate = Boolean(
-      wc &&
-      wc.taskId === taskId &&
-      wc.workAttempt === currentAttempt &&
-      wc.baseSha === candidate.baseSha &&
-      wc.commitSha === candidate.commitSha &&
-      wc.treeSha === candidate.treeSha &&
-      wc.sourceDigest === candidate.sourceDigest &&
-      wc.originalProducerMemberId === candidate.originalProducerMemberId &&
-      wc.originalProducerUserId === candidate.originalProducerUserId,
-    );
-    const workAssignment = assignments.find(
-      (assignment) =>
-        assignment.kind === 'work' &&
-        assignment.scopeId === scope.scopeId &&
-        assignment.runId === metadata.runId &&
-        assignment.taskId === taskId &&
-        assignment.attempt === currentAttempt &&
-        (assignment.state === 'active' ||
-          (assignment.state === 'waiting_verification' &&
-            wcMatchesCandidate &&
-            wc?.originalAssignmentId === assignment.assignmentId)),
-    );
-    if (!workAssignment) {
-      throw new VerificationTargetObsoleteError(
-        'DEPENDENCY_BLOCKED',
-        'active work assignment pin is required for work stage verification',
-      );
-    }
-    if (
-      candidate.originalProducerMemberId !== workAssignment.memberId ||
-      candidate.originalProducerUserId !== workAssignment.userId
-    ) {
-      throw new VerificationTargetObsoleteError(
-        'CONFLICT',
-        'verified diff original producer mismatch',
-      );
-    }
-    if (
-      workAssignment.sourceDigest !== undefined &&
-      candidate.sourceDigest !== workAssignment.sourceDigest
-    ) {
-      throw new VerificationTargetObsoleteError(
-        'CONFLICT',
-        'candidate source digest does not match pinned work assignment',
-      );
-    }
-    pinnedTarget = candidate;
-    const bundle = input.waitingBundle;
-    const bundleMatches = Boolean(
-      bundle &&
-      bundle.stage === 'work' &&
-      bundle.scopeId === scope.scopeId &&
-      bundle.runId === metadata.runId &&
-      sameTargetIdentity(bundle.target, candidate) &&
-      (!wc || bundle.transferKey === wc.transferKey) &&
-      Array.isArray(bundle.diffEntries) &&
-      Array.isArray(bundle.actualPaths) &&
-      typeof bundle.diffDigest === 'string',
-    );
-    try {
-      if (bundleMatches && bundle) {
-        resolvedDiff = {
-          trusted: true,
-          complete: true,
-          target: candidate,
-          baseSha: candidate.baseSha,
-          commitSha: candidate.commitSha,
-          treeSha: candidate.treeSha,
-          sourceDigest: candidate.sourceDigest,
-          entries: bundle.diffEntries,
-          actualPaths: bundle.actualPaths,
-          diffDigest: bundle.diffDigest,
-        };
-        if (candidate.baseSha !== pinnedBaseSha) {
-          runPolicyPaths = await resolveTrustedDiffPaths(
-            input.repositoryPath,
-            pinnedBaseSha,
-            candidate.baseSha,
-            { allowEmpty: true },
-          );
-        }
-      } else {
-        resolvedDiff = await resolveTrustedCandidateDiff(
-          input.repositoryPath,
-          scope.repositoryId,
-          candidate,
-        );
-        if (candidate.baseSha !== pinnedBaseSha) {
-          runPolicyPaths = await resolveTrustedDiffPaths(
-            input.repositoryPath,
-            pinnedBaseSha,
-            candidate.commitSha,
-            { allowEmpty: true },
-          );
-        }
-      }
-    } catch (error) {
-      throw new VerificationGitResolutionError(
-        error instanceof Error ? error.message : 'failed to resolve trusted candidate diff',
-      );
-    }
-  } else if (stage === 'review') {
-    if (!taskId) {
-      throw new VerificationTargetObsoleteError(
-        'CONFLICT',
-        'taskId is required for review stage verification',
-      );
-    }
-    if (
-      typeof input.expectedTaskAttempt !== 'number' ||
-      !Number.isSafeInteger(input.expectedTaskAttempt) ||
-      input.expectedTaskAttempt < 0
-    ) {
-      throw new VerificationTargetObsoleteError(
-        'DEPENDENCY_BLOCKED',
-        'current task attempt pin is required for review stage verification',
-      );
-    }
-    const currentAttempt = input.expectedTaskAttempt;
-    const suppliedCandidate = input.target !== undefined ? input.target : undefined;
-    if (suppliedCandidate !== undefined && !isValidCandidateIdentity(suppliedCandidate)) {
-      throw new VerificationTargetObsoleteError(
-        'CONFLICT',
-        'invalid candidate target identity for review stage',
-      );
-    }
-    if (suppliedCandidate !== undefined && suppliedCandidate.workAttempt !== currentAttempt) {
-      throw new VerificationTargetObsoleteError(
-        'CONFLICT',
-        'review candidate attempt does not match current task attempt',
-      );
-    }
-    const outcome = outcomes.find(
-      (entry) =>
-        entry.taskId === taskId &&
-        entry.attempt === currentAttempt &&
-        entry.outcome === 'completed',
-    );
-    if (!outcome) {
-      throw new VerificationTargetObsoleteError(
-        'DEPENDENCY_BLOCKED',
-        'current completed work outcome is required for review stage verification',
-      );
-    }
-    if (!outcome.sourceDigest || !SOURCE_DIGEST_HEX.test(outcome.sourceDigest)) {
-      throw new VerificationTargetObsoleteError(
-        'DEPENDENCY_BLOCKED',
-        'completed work outcome source digest pin is required for review stage verification',
-      );
-    }
-    const workAssignment = assignments.find(
-      (assignment) =>
-        assignment.assignmentId === outcome.assignmentId &&
-        assignment.kind === 'work' &&
-        assignment.scopeId === scope.scopeId &&
-        assignment.runId === metadata.runId &&
-        assignment.taskId === taskId &&
-        assignment.attempt === currentAttempt &&
-        (assignment.state === 'completed' ||
-          (input.allowLegacyRecheckProducerAssignmentId !== undefined &&
-            assignment.assignmentId === input.allowLegacyRecheckProducerAssignmentId &&
-            assignment.state === 'fenced')),
-    );
-    if (!workAssignment) {
-      throw new VerificationTargetObsoleteError(
-        'DEPENDENCY_BLOCKED',
-        'completed work assignment referenced by outcome is required for review stage verification',
-      );
-    }
-    const taskAttemptGit = input.taskAttemptGit;
-    if (
-      !taskAttemptGit ||
-      taskAttemptGit.tenantId !== metadata.tenantId ||
-      taskAttemptGit.crewRunId !== metadata.runId ||
-      taskAttemptGit.taskId !== taskId ||
-      taskAttemptGit.attempt !== currentAttempt
-    ) {
-      throw new VerificationTargetObsoleteError(
-        'DEPENDENCY_BLOCKED',
-        'pinned task attempt Git record is required for review stage verification',
-      );
-    }
-    if (!(await isAuthorizedAttemptBase(taskAttemptGit.baseSha, taskId, currentAttempt))) {
-      throw new VerificationTargetObsoleteError(
-        'CONFLICT',
-        'task attempt Git base SHA does not match an authorized run, integration, or rework base',
-      );
-    }
-    if (!taskAttemptGit.reviewedSha || !gitSha.test(taskAttemptGit.reviewedSha)) {
-      throw new VerificationTargetObsoleteError(
-        'DEPENDENCY_BLOCKED',
-        'pinned reviewed SHA is required for review stage verification',
-      );
-    }
-    const reviewedTreeSha =
-      suppliedCandidate !== undefined
-        ? suppliedCandidate.treeSha
-        : await resolveCommittedTreeSha(input.repositoryPath, taskAttemptGit.reviewedSha).catch(
-            (error) => {
-              throw new VerificationGitResolutionError(
-                error instanceof Error ? error.message : 'failed to resolve reviewed tree SHA',
-              );
-            },
-          );
-    const candidatePin: Coordination.VerificationCandidateIdentity = {
-      kind: 'candidate',
-      scopeId: scope.scopeId,
-      runId: metadata.runId,
-      taskId,
-      workAttempt: currentAttempt,
-      originalProducerMemberId: workAssignment.memberId,
-      originalProducerUserId: workAssignment.userId,
-      baseSha: taskAttemptGit.baseSha,
-      commitSha: taskAttemptGit.reviewedSha,
-      treeSha: reviewedTreeSha,
-      sourceDigest: outcome.sourceDigest,
-    };
-    if (suppliedCandidate !== undefined) {
-      if (
-        suppliedCandidate.originalProducerMemberId !== candidatePin.originalProducerMemberId ||
-        suppliedCandidate.originalProducerUserId !== candidatePin.originalProducerUserId
-      ) {
-        throw new VerificationTargetObsoleteError(
-          'CONFLICT',
-          'verified diff original producer mismatch',
-        );
-      }
-      if (suppliedCandidate.baseSha !== candidatePin.baseSha) {
-        throw new VerificationTargetObsoleteError(
-          'CONFLICT',
-          'candidate base SHA does not match pinned task attempt Git base',
-        );
-      }
-      if (suppliedCandidate.commitSha !== candidatePin.commitSha) {
-        throw new VerificationTargetObsoleteError(
-          'CONFLICT',
-          'candidate commit SHA does not match pinned reviewed SHA',
-        );
-      }
-      if (!sameTargetIdentity(suppliedCandidate, candidatePin)) {
-        throw new VerificationTargetObsoleteError(
-          'CONFLICT',
-          'review candidate coordinates do not match pinned state',
-        );
-      }
-    }
-    pinnedTarget = candidatePin;
-    try {
-      resolvedDiff = await resolveTrustedCandidateDiff(
-        input.repositoryPath,
-        scope.repositoryId,
-        candidatePin,
-      );
-      if (candidatePin.baseSha !== pinnedBaseSha) {
-        runPolicyPaths = await resolveTrustedDiffPaths(
-          input.repositoryPath,
-          pinnedBaseSha,
-          candidatePin.commitSha,
-          { allowEmpty: true },
-        );
-      }
-    } catch (error) {
-      throw new VerificationGitResolutionError(
-        error instanceof Error ? error.message : 'failed to resolve trusted review diff',
-      );
-    }
-  } else {
-    if (
-      !metadata.reviewedIntegrationSha ||
-      !gitSha.test(metadata.reviewedIntegrationSha) ||
-      !metadata.reviewedIntegrationTreeSha ||
-      !gitSha.test(metadata.reviewedIntegrationTreeSha) ||
-      typeof metadata.qaAttempt !== 'number' ||
-      !Number.isSafeInteger(metadata.qaAttempt) ||
-      metadata.qaAttempt < 0
-    ) {
-      throw new VerificationTargetObsoleteError(
-        'DEPENDENCY_BLOCKED',
-        'complete current QA integration pins are required for QA stage verification',
-      );
-    }
-    if (
-      !gitSha.test(runGitState.integrationSha) ||
-      runGitState.integrationSha === pinnedBaseSha ||
-      runGitState.integrationSha !== metadata.reviewedIntegrationSha
-    ) {
-      throw new VerificationTargetObsoleteError(
-        'CONFLICT',
-        'reviewed integration commit does not match pinned run Git integration SHA',
-      );
-    }
-    const qaPin: Coordination.VerificationQaIdentity = {
-      kind: 'integrated_qa',
-      scopeId: scope.scopeId,
-      runId: metadata.runId,
-      qaAttempt: metadata.qaAttempt,
-      integratedCommitSha: metadata.reviewedIntegrationSha,
-      integratedTreeSha: metadata.reviewedIntegrationTreeSha,
-    };
-    if (input.target !== undefined) {
-      if (!isValidQaIdentity(input.target) || !sameTargetIdentity(input.target, qaPin)) {
-        throw new VerificationTargetObsoleteError(
-          'CONFLICT',
-          'QA target coordinates do not match pinned integration',
-        );
-      }
-    }
-    pinnedTarget = qaPin;
-    try {
-      resolvedDiff = await resolveTrustedQaDiff(input.repositoryPath, pinnedBaseSha, qaPin);
-    } catch (error) {
-      throw new VerificationGitResolutionError(
-        error instanceof Error ? error.message : 'failed to resolve trusted QA diff',
-      );
-    }
-  }
-
-  const checked = validateActualDiffStructureForTarget(resolvedDiff, stage, pinnedTarget);
-  if (!checked.ok) {
-    throw new PostboxError(checked.code, checked.reason);
-  }
-  const { diff } = checked;
-
-  const policyActualPaths =
-    runPolicyPaths.length > 0
-      ? [...new Set([...diff.actualPaths, ...runPolicyPaths])].sort((a, b) =>
-          a < b ? -1 : a > b ? 1 : 0,
-        )
-      : diff.actualPaths;
-
-  const requiredChecks = policy
-    ? deriveStageChecksWithActualPaths(policy, {
-        issueLabels: input.issueLabels ?? (metadata as SharedRunWithPlacement).issueLabels ?? [],
-        plannedPaths: input.plannedPaths,
-        actualPaths: policyActualPaths,
-        currentChecks: pinnedChecks,
-        stage,
-      })
-    : [...pinnedChecks];
-
-  if (!pinnedChecks.every((checkId) => requiredChecks.includes(checkId))) {
-    throw new PostboxError('CONFLICT', 'stage verification policy violated monotonicity');
-  }
-
-  if (stage === 'qa' && (qaOff || deliveryDisabled) && requiredChecks.length > 0) {
-    throw new VerificationTargetObsoleteError('DEPENDENCY_BLOCKED', QA_COMPLETION_GATE_MESSAGE);
-  }
-
-  return {
-    optedIn: true,
-    stage,
-    target: diff.target,
-    baseSha: diff.baseSha,
-    commitSha: diff.commitSha,
-    treeSha: diff.treeSha,
-    ...(diff.sourceDigest !== undefined ? { sourceDigest: diff.sourceDigest } : {}),
-    diffDigest: diff.diffDigest,
-    actualPaths: diff.actualPaths,
-    pinnedChecks,
-    requiredChecks,
-    ...(policy ? { policyDigest: policy.policyDigest } : {}),
-  };
-}
-
-function stageVerificationGateBlocked(
-  metadata: Coordination.SharedRunRecord,
-  stage: VerificationStage,
-  taskId?: string,
-): boolean {
-  return (
-    hasUnverifiablePathChecks(metadata.effectiveVerificationPolicy, stage) ||
-    pinnedStageChecks(metadata, stage, taskId).length > 0
-  );
-}
 const subset = <T>(values: T[], ceiling: T[]) => values.every((value) => ceiling.includes(value));
 const canonicalRoles = (roles: Coordination.SharedTeamRole[]) => roles.map(normalizeSharedRole);
 const hasRole = (
@@ -2441,7 +359,6 @@ const assignmentRoles = {
   review: 'reviewer',
   qa: 'qa',
 } as const;
-const gitSha = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
 const waitingOnAuthor = 'waiting_on_github_author';
 const isCrossCrewDecision = (decision: TaskDecisionRecord) =>
   decision.decisionClass === 'B' &&
@@ -2456,22 +373,6 @@ function declarationView(declarations: CrossCrewDeclarations) {
       ? { peerRelations: declarations.peerRelations }
       : {}),
   };
-}
-
-type SharedIssueGate = { strictIssueSections?: boolean };
-/** Run placement metadata (056 FR-003) rides on the shared record next to `taskLabels`. */
-type SharedRunWithPlacement = Coordination.SharedRunRecord &
-  PlacementRunMetadata & { planningChecks?: string[] };
-/** Resolves a scope's declarative placement rules when none were set explicitly. */
-export type PlacementRulesResolver = (
-  scope: SharedScopeRecord,
-) => readonly PlacementRule[] | undefined;
-
-type CrossCrewScopeSettings = Pick<SharedScopeInput, 'coordinationMode' | 'pactTimeoutSeconds'>;
-interface ResolvedCrossCrewCoordination {
-  coordinationMode: CrossCrewArbiterMode;
-  pactTimeoutSeconds: number;
-  arbiter: CrossCrewArbiter;
 }
 
 /**
@@ -2489,33 +390,6 @@ export const SHARED_REPO_PATHS_ENV = 'POSTBOX_SHARED_REPO_PATHS';
 
 const VERIFICATION_INBOX_MAX_ITEMS = 200;
 const MAX_RECOVERY_SNAPSHOT_RETRIES = 2;
-
-class VerificationSnapshotDriftError extends PostboxError {
-  constructor(message: string) {
-    super('CONFLICT', message);
-  }
-}
-
-export class VerificationAuthorityUnavailableError extends PostboxError {
-  constructor(message: string) {
-    super('DEPENDENCY_BLOCKED', message);
-  }
-}
-
-export class VerificationGitResolutionError extends PostboxError {
-  constructor(message: string) {
-    super('CONFLICT', message);
-  }
-}
-
-class VerificationTargetObsoleteError extends PostboxError {
-  constructor(
-    code: 'CONFLICT' | 'FORBIDDEN' | 'DEPENDENCY_BLOCKED' | 'NOT_FOUND',
-    message: string,
-  ) {
-    super(code, message);
-  }
-}
 
 /**
  * Parse {@link SHARED_REPO_PATHS_ENV} into `owner/repository` (lower-case, as
@@ -2867,7 +741,7 @@ export class SharedService {
     metadata: Coordination.SharedRunRecord,
     scope: SharedScopeRecord,
     derivedList: readonly ReturnType<typeof deriveVerificationJobIdentity>[],
-    snapshot: Awaited<ReturnType<SharedService['resolveAuthoritativeStageSnapshot']>>,
+    snapshot: AuthoritativeStageSnapshot,
     now: string,
   ): { jobIds: string[]; createdCount: number } {
     const jobIds: string[] = [];
@@ -3554,10 +1428,7 @@ export class SharedService {
     ];
   }
 
-  private authenticate(bearer: string | undefined): {
-    principal: SharedPrincipal;
-    credential: SharedCredential;
-  } {
+  private authenticate(bearer: string | undefined): SharedAuthenticationContext {
     const credential =
       bearer && this.config.credentials.find((c) => c.tokenHash === sha256(bearer));
     if (
@@ -4562,11 +2433,11 @@ export class SharedService {
   }
   /** Called only within the final authorized plan/amendment transaction, before its first write. */
   private arbitratePlan(
-    context: ReturnType<SharedService['boundRun']>,
+    context: SharedRunContext,
     plan: Coordination.SharedPlannerProposal,
     ids: ReadonlyMap<string, string>,
     now: string,
-  ) {
+  ): SharedPlanArbitration {
     const { scope, run } = context;
     const { arbiter, coordinationMode, pactTimeoutSeconds } =
       this.resolveCrossCrewCoordination(scope);
@@ -4850,11 +2721,7 @@ export class SharedService {
       throw new PostboxError('CONFLICT', 'Cross-crew dependency cycle');
     return { pacts, dependencies, coordinationMode };
   }
-  private persistPlanCoordination(
-    runId: string,
-    arbitration: ReturnType<SharedService['arbitratePlan']>,
-    now: string,
-  ) {
+  private persistPlanCoordination(runId: string, arbitration: SharedPlanArbitration, now: string) {
     const decidedBy = `cross-crew:${arbitration.coordinationMode}`;
     for (const pact of arbitration.pacts) {
       this.store.putCrossCrewPact({ ...pact, decidedBy });
@@ -5359,7 +3226,7 @@ export class SharedService {
   }
 
   private openQuestion(
-    context: ReturnType<SharedService['boundRun']>,
+    context: SharedRunContext,
     input: Pick<
       Coordination.SharedQuestionAskInput,
       'taskId' | 'question' | 'numberedQuestions' | 'reasonCategory' | 'impactedBoundary'
@@ -5549,7 +3416,7 @@ export class SharedService {
     bearer: string | undefined,
     principal: SharedPrincipal,
     runId: string,
-  ) {
+  ): SharedReconcileContext {
     const credential = this.asyncCredential(bearer, principal);
     reject(
       credential.permissions.some(
@@ -5560,7 +3427,7 @@ export class SharedService {
   }
 
   private async ingestQuestionAnswers(
-    authorize: () => ReturnType<SharedService['reconcileAuthority']>,
+    authorize: () => SharedReconcileContext,
     correlationId: string,
     operation: 'reconcile' | 'question_sync',
   ) {
@@ -5707,7 +3574,7 @@ export class SharedService {
   }
 
   private recordQuestionAnswer(
-    context: ReturnType<SharedService['reconcileAuthority']>,
+    context: SharedReconcileContext,
     question: Coordination.GitHubQuestionThread,
     answer: { comment: Coordination.SharedGitHubComment; editedParentHash?: string },
     correlationId: string,
@@ -5928,10 +3795,7 @@ export class SharedService {
     await this.runProjectionPass(authorize, 'automatic-reconcile');
   }
 
-  private async runProjectionPass(
-    authorize: () => ReturnType<SharedService['reconcileAuthority']>,
-    correlationId: string,
-  ) {
+  private async runProjectionPass(authorize: () => SharedReconcileContext, correlationId: string) {
     const runId = authorize().run.id;
     if (!(await this.observeRemote(runId, authorize))) {
       return {
@@ -6732,7 +4596,7 @@ export class SharedService {
       );
     }
   }
-  private boundRun(credential: SharedCredential, runId: string) {
+  private boundRun(credential: SharedCredential, runId: string): SharedRunContext {
     const metadata = this.store.getSharedRun(this.tenantId, runId);
     if (!metadata) throw new PostboxError('NOT_FOUND', 'run not found');
     const scope = this.scope(credential, metadata.scopeId);
@@ -8719,7 +6583,7 @@ export class SharedService {
   private member(
     credential: SharedCredential,
     session: SharedSessionRecord,
-    context: ReturnType<SharedService['boundRun']>,
+    context: SharedRunContext,
     kind: Coordination.SharedAssignmentKind,
   ) {
     const role = this.role(kind);
@@ -8799,7 +6663,7 @@ export class SharedService {
     return count;
   }
   private chooseWorkspace(
-    context: ReturnType<SharedService['boundRun']>,
+    context: SharedRunContext,
     session: SharedSessionRecord,
     credential: SharedCredential,
     kind: Coordination.SharedAssignmentKind,
@@ -8864,7 +6728,7 @@ export class SharedService {
     }
   }
   private assignmentArtifacts(
-    context: ReturnType<SharedService['boundRun']>,
+    context: SharedRunContext,
     assignment: Coordination.SharedAssignmentRecord,
   ): Coordination.SharedArtifact[] {
     if (assignment.kind === 'planning' || assignment.kind === 'qa') return [];
@@ -8893,7 +6757,7 @@ export class SharedService {
     return artifacts;
   }
   private assignmentView(
-    context: ReturnType<SharedService['boundRun']>,
+    context: SharedRunContext,
     assignment: Coordination.SharedAssignmentRecord,
     token: string,
     verifiedWaitingCandidateIds?: ReadonlySet<string>,
@@ -9084,7 +6948,7 @@ export class SharedService {
     };
   }
   private buildC3WorkHeaderLine(
-    context: ReturnType<SharedService['boundRun']>,
+    context: SharedRunContext,
     task: Task,
     assignmentId: string | undefined,
     verifiedWaitingCandidateIds?: ReadonlySet<string>,
@@ -9640,7 +7504,7 @@ export class SharedService {
     },
     kind: Coordination.SharedAssignmentKind,
     terminal?: 'completed' | 'reviewed',
-  ) {
+  ): SharedAssignmentContext {
     const context = this.boundRun(credential, input.runId);
     const session = this.currentSession(
       credential,
@@ -10479,7 +8343,7 @@ export class SharedService {
     if (delivery?.state === 'pending') this.store.setDeliveryState(delivery.id, 'aged_out', null);
   }
   private fenceAssignment(
-    context: ReturnType<SharedService['boundRun']>,
+    context: SharedRunContext,
     assignment: Coordination.SharedAssignmentRecord,
     reason: string,
     at: string,
@@ -10510,7 +8374,7 @@ export class SharedService {
   }
   private publishInvitation(
     credential: SharedCredential,
-    context: ReturnType<SharedService['boundRun']>,
+    context: SharedRunContext,
     kind: Coordination.SharedAssignmentKind,
     correlationId: string,
     operation: SharedOperation,
@@ -11238,7 +9102,7 @@ export class SharedService {
 
   private refreshReady(
     credential: SharedCredential,
-    context: ReturnType<SharedService['boundRun']>,
+    context: SharedRunContext,
     correlationId: string,
     operation: SharedOperation,
   ) {
@@ -11457,7 +9321,7 @@ export class SharedService {
   }
 
   private completeRun(
-    context: ReturnType<SharedService['boundRun']>,
+    context: SharedRunContext,
     verifiedQaChecksDigest?: string,
     completionContext?: {
       credential: SharedCredential;
@@ -11495,7 +9359,7 @@ export class SharedService {
     }
   }
 
-  private publishedRun(context: ReturnType<SharedService['boundRun']>) {
+  private publishedRun(context: SharedRunContext) {
     const { metadata, scope, run } = context;
     const pin = this.store.getRunGitState(this.tenantId, run.id);
     const tasks = this.store.listTasks(run.id);
@@ -11521,7 +9385,7 @@ export class SharedService {
   }
 
   private async advanceDelivery(
-    authorize: () => ReturnType<SharedService['reconcileAuthority']>,
+    authorize: () => SharedReconcileContext,
     correlationId: string,
     operation: SharedOperation,
   ) {
@@ -11742,7 +9606,7 @@ export class SharedService {
   }
 
   private async reconcileDeliveryPullRequest(
-    authorize: () => ReturnType<SharedService['reconcileAuthority']>,
+    authorize: () => SharedReconcileContext,
     correlationId: string,
   ): Promise<void> {
     const context = authorize();
@@ -12219,7 +10083,7 @@ export class SharedService {
       integratedCommitSha: pre.integratedCommitSha,
       integratedTreeSha: pre.integratedTreeSha,
     };
-    let snapshot: Awaited<ReturnType<SharedService['resolveAuthoritativeStageSnapshot']>>;
+    let snapshot: AuthoritativeStageSnapshot;
     try {
       snapshot = await this.resolveAuthoritativeStageSnapshot({
         scopeId: pre.scopeId,
@@ -12423,7 +10287,7 @@ export class SharedService {
   }
 
   private validateWaitingCandidateForCompletion(
-    context: ReturnType<SharedService['boundRun']>,
+    context: SharedRunContext,
     assignment: Coordination.SharedAssignmentRecord,
     task: Task,
     wc: Coordination.SharedWaitingCandidateRecord,
@@ -13408,7 +11272,7 @@ export class SharedService {
     return response;
   }
   private validateOutcome(
-    context: ReturnType<SharedService['boundRun']>,
+    context: SharedRunContext,
     assignment: Coordination.SharedAssignmentRecord,
     task: Task,
     input: Coordination.SharedOutcomeInput,
@@ -14141,7 +12005,7 @@ export class SharedService {
       treeSha,
       sourceDigest: pre.sourceDigest,
     };
-    let snapshot: Awaited<ReturnType<SharedService['resolveAuthoritativeStageSnapshot']>>;
+    let snapshot: AuthoritativeStageSnapshot;
     try {
       snapshot = await this.resolveAuthoritativeStageSnapshot({
         scopeId: pre.scopeId,
@@ -14392,7 +12256,7 @@ export class SharedService {
   }
   private changeNotice(
     credential: SharedCredential,
-    context: ReturnType<SharedService['boundRun']>,
+    context: SharedRunContext,
     requestId: string,
     summary: string,
     operation: SharedOperation,
@@ -15286,7 +13150,7 @@ export class SharedService {
   }
   private resumePlanning(
     credential: SharedCredential,
-    context: ReturnType<SharedService['boundRun']>,
+    context: SharedRunContext,
     correlationId: string,
     operation: SharedOperation,
     reason: string,
@@ -15656,30 +13520,9 @@ export class SharedService {
     return job ? structuredClone(job) : undefined;
   }
 
-  private async resolveAuthoritativeStageSnapshot(params: {
-    scopeId: string;
-    runId: string;
-    stage: VerificationStage;
-    target: Coordination.VerificationTargetIdentity;
-    policyDigest: string;
-    recheckSourceAttempt?: number;
-    recheckProducerAssignmentId?: string;
-  }): Promise<{
-    resolved: Extract<ResolvedTrustedStageChecks, { optedIn: true }>;
-    pinnedChecks: string[];
-    issueLabels: string[];
-    qaStage: Coordination.SharedRunRecord['qaStage'] | SharedScopeRecord['qaStage'];
-    deliveryEnabled: boolean;
-    repositoryPath: string;
-    runGitBaseSha: string;
-    runGitIntegrationSha: string | null;
-    taskAttemptBaseSha?: string;
-    taskAttemptReviewedSha?: string | null;
-    previousTaskAttemptReviewedSha?: string | null;
-    waitingCandidateId?: string;
-    waitingCandidateBaseSha?: string;
-    workAssignmentSourceDigest?: string;
-  }> {
+  private async resolveAuthoritativeStageSnapshot(
+    params: AuthoritativeStageSnapshotParams,
+  ): Promise<AuthoritativeStageSnapshot> {
     const metadata = this.store.getSharedRun(this.tenantId, params.runId);
     if (!metadata) {
       throw new VerificationTargetObsoleteError(
@@ -15918,22 +13761,7 @@ export class SharedService {
       inputsDigest: string;
       requiredChecksDigest: string;
     },
-    snapshot: {
-      resolved: Extract<ResolvedTrustedStageChecks, { optedIn: true }>;
-      pinnedChecks: string[];
-      issueLabels: string[];
-      qaStage: Coordination.SharedRunRecord['qaStage'] | SharedScopeRecord['qaStage'];
-      deliveryEnabled: boolean;
-      repositoryPath: string;
-      runGitBaseSha: string;
-      runGitIntegrationSha: string | null;
-      taskAttemptBaseSha?: string;
-      taskAttemptReviewedSha?: string | null;
-      previousTaskAttemptReviewedSha?: string | null;
-      waitingCandidateId?: string;
-      waitingCandidateBaseSha?: string;
-      workAssignmentSourceDigest?: string;
-    },
+    snapshot: AuthoritativeStageSnapshot,
   ): void {
     const { resolved } = snapshot;
     const canonicalList = (values: readonly string[]) =>
@@ -16447,7 +14275,7 @@ export class SharedService {
     metadata: Coordination.SharedRunRecord,
     scope: SharedScopeRecord,
     derived: ReturnType<typeof deriveVerificationJobIdentity>,
-    snapshot: Awaited<ReturnType<SharedService['resolveAuthoritativeStageSnapshot']>>,
+    snapshot: AuthoritativeStageSnapshot,
     now: string,
   ): {
     job: Coordination.SharedVerificationJobRecord;
@@ -16783,7 +14611,7 @@ export class SharedService {
   }
 
   private assertCandidateVerificationCoordinates(
-    context: ReturnType<SharedService['boundRun']>,
+    context: SharedRunContext,
     task: Task,
     producer: Coordination.SharedAssignmentRecord,
     stage: 'work' | 'review',
@@ -17088,7 +14916,7 @@ export class SharedService {
       let snapshotOutcome:
         | {
             kind: 'resolved';
-            snapshot: Awaited<ReturnType<SharedService['resolveAuthoritativeStageSnapshot']>>;
+            snapshot: AuthoritativeStageSnapshot;
           }
         | { kind: 'obsolete' }
         | { kind: 'not_needed' } = { kind: 'not_needed' };
@@ -17136,12 +14964,12 @@ export class SharedService {
 
   private recoverVerificationJob(
     credential: SharedCredential,
-    context: ReturnType<SharedService['boundRun']>,
+    context: SharedRunContext,
     input: Coordination.SharedRecoverInput,
     snapshotOutcome:
       | {
           kind: 'resolved';
-          snapshot: Awaited<ReturnType<SharedService['resolveAuthoritativeStageSnapshot']>>;
+          snapshot: AuthoritativeStageSnapshot;
         }
       | { kind: 'obsolete' }
       | { kind: 'not_needed' },
@@ -17546,10 +15374,7 @@ export class SharedService {
       return { scopeId: scope.scopeId, candidates };
     });
 
-    const snapshots = new Map<
-      string,
-      Awaited<ReturnType<SharedService['resolveAuthoritativeStageSnapshot']>> | undefined
-    >();
+    const snapshots = new Map<string, AuthoritativeStageSnapshot | undefined>();
     for (const candidate of pre.candidates) {
       if (snapshots.has(candidate.snapshotKey)) continue;
       try {
