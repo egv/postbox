@@ -49,6 +49,17 @@ interface DelegatedOperations {
   project(bearer: string, runId: string, fence: () => void): Promise<void>;
 }
 
+type WatchProgress = NonNullable<SharedReconcileLease['watch']>[string];
+type AdmissionCandidate = WatchProgress['pending'][number] & {
+  dependencyIssues?: Array<{ id: string; number?: number }>;
+};
+/** Private watcher metadata is persisted with the existing lease JSON. */
+interface DiscoveryProgress extends WatchProgress {
+  pending: AdmissionCandidate[];
+  dependencyNextPage?: number;
+  appliedHints?: string[];
+}
+
 const idSchema = sharedDefinition('Id');
 const object = (v: unknown): Record<string, unknown> | undefined =>
   v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
@@ -431,14 +442,20 @@ export class SharedReconciler {
               authorize();
               this.delegated.sweepVerificationRecovery?.();
             }
-            if (watch) consumedScopes.add(scope.scopeId);
+            if (
+              watch &&
+              this.store.getSharedReconcileLease(this.tenantId, integrationId)?.watch?.[
+                scope.scopeId
+              ]?.scanComplete
+            )
+              consumedScopes.add(scope.scopeId);
           }
           if (!authorized)
             throw new PostboxError('FORBIDDEN', 'delegated scope permissions required');
           verifyCredential();
           this.store.transaction(() => {
             fence();
-            // Captured hints are durable in discovery progress even while admissions wait.
+            // Completed scans retain captured hints even while admissions wait on blockers.
             // Leave arrivals during this pass queued for the next discovery/projection pass.
             for (const delivery of queuedWebhooks) {
               if (
@@ -525,6 +542,8 @@ export class SharedReconciler {
   private async blockersSatisfied(
     scope: SharedScopeRecord,
     parent: GitHubIssue,
+    candidate: AdmissionCandidate,
+    scanDependencies: () => Promise<{ issues: GitHubIssue[]; nextPage?: number }>,
     fence: () => void,
   ): Promise<boolean> {
     const github = this.config.github!;
@@ -543,24 +562,40 @@ export class SharedReconciler {
       fence();
     }
     const blockers = new Map<string, GitHubIssue>();
+    const dependencyIdsSet = new Set(dependencyIds);
+    const knownNumbers = new Map(candidate.dependencyIssues?.map(({ id, number }) => [id, number]));
+    candidate.dependencyIssues = [...dependencyIdsSet].map((id) => ({
+      id,
+      number: knownNumbers.get(id),
+    }));
     try {
       for (const number of numbers) {
         const issue = await github.getIssue(scope, number);
         fence();
         blockers.set(issue.id, issue);
       }
-      // Native relationships carry remote IDs. Partial scans can resolve them without
-      // requiring listIssues/findIssue to enumerate the entire repository successfully.
+      // Persist only ID/number mappings; state must be observed again on every retry.
+      for (const reference of candidate.dependencyIssues) {
+        if (reference.number === undefined || blockers.has(reference.id)) continue;
+        const issue = await github.getIssue(scope, reference.number);
+        fence();
+        if (issue.id === reference.id) blockers.set(issue.id, issue);
+        else delete reference.number;
+      }
+      // Native relationships carry remote IDs. Share one bounded adapter chunk across
+      // candidates and resume its cursor next pass instead of draining all continuations.
       const unresolved = new Set(dependencyIds.filter((id) => !blockers.has(id)));
-      let nextPage: number | undefined = 1;
-      while (unresolved.size && nextPage !== undefined) {
-        const chunk = await github.scanIssues(scope, nextPage, fence);
+      if (unresolved.size) {
+        const chunk = await scanDependencies();
         fence();
         for (const issue of chunk.issues) {
           if (!unresolved.delete(issue.id)) continue;
           blockers.set(issue.id, issue);
         }
-        nextPage = chunk.nextPage;
+      }
+      for (const reference of candidate.dependencyIssues) {
+        const issue = blockers.get(reference.id);
+        if (issue) reference.number = issue.number;
       }
       if (unresolved.size) return false;
     } catch (error) {
@@ -600,10 +635,9 @@ export class SharedReconciler {
     const github = this.config.github;
     if (!github) throw new PostboxError('UNSUPPORTED_CAPABILITY', 'GitHub integration unavailable');
     const scanIntervalMs = this.config.discoveryScanIntervalMs ?? 60_000;
-    type Progress = NonNullable<SharedReconcileLease['watch']>[string];
     const lease = this.store.getSharedReconcileLease(this.tenantId, scope.integrationId)!;
-    const old = lease.watch?.[scope.scopeId];
-    const progress: Progress =
+    const old = lease.watch?.[scope.scopeId] as DiscoveryProgress | undefined;
+    const progress: DiscoveryProgress =
       old?.scopeRevision === scope.revision &&
       old.credentialId === credential.id &&
       old.installationId === scope.installationId &&
@@ -645,10 +679,12 @@ export class SharedReconciler {
         );
       });
     };
-    const hints = queuedWebhooks.filter(
+    const scopedHints = queuedWebhooks.filter(
       (d) =>
         d.installationId === scope.installationId && d.repositoryIds.includes(scope.repositoryId),
     );
+    const appliedHints = new Set(progress.appliedHints);
+    const hints = scopedHints.filter((hint) => !appliedHints.has(hint.deliveryId));
     // A hint arriving during a previous evaluation may predate its newly saved deadline.
     if (
       hints.some(
@@ -742,8 +778,29 @@ export class SharedReconciler {
     }
     // A signed positive hint can be independently revalidated even when a full scan is partial.
     for (const hint of hints) if (hint.issue) add(hint.issue.id, hint.issue.number);
+    // Keep only the captured queued deliveries, including those retained for another scope.
+    // Arrivals during this evaluation are still unseen and will wake the next pass.
+    progress.appliedHints = scopedHints.map((hint) => hint.deliveryId);
     progress.pending.sort((a, b) => a.input.parentIssueNumber - b.input.parentIssueNumber);
     save();
+    let dependencyChunk: { issues: GitHubIssue[]; nextPage?: number } | undefined;
+    const scanDependencies = async () => {
+      if (!dependencyChunk) {
+        dependencyChunk = await github.scanIssues(scope, progress.dependencyNextPage ?? 1, fence);
+        fence();
+        progress.dependencyNextPage = dependencyChunk.nextPage;
+        const numbers = new Map(dependencyChunk.issues.map(({ id, number }) => [id, number]));
+        // Staggered retry deadlines must not make a candidate miss every useful page.
+        // Retain matching numbers even for candidates that will be evaluated later.
+        for (const candidate of progress.pending) {
+          for (const reference of candidate.dependencyIssues ?? []) {
+            const number = numbers.get(reference.id);
+            if (number !== undefined) reference.number = number;
+          }
+        }
+      }
+      return dependencyChunk;
+    };
     let attempted = 0;
     for (const candidate of [...progress.pending]) {
       if (attempted >= budget) break;
@@ -759,7 +816,7 @@ export class SharedReconciler {
         // An unavailable listed parent is scoped separately from global App/auth failures.
         const parent = await github.getIssue(scope, candidate.input.parentIssueNumber);
         fence();
-        if (!(await this.blockersSatisfied(scope, parent, fence))) {
+        if (!(await this.blockersSatisfied(scope, parent, candidate, scanDependencies, fence))) {
           candidate.retryAt = new Date(this.clock.now().getTime() + scanIntervalMs).toISOString();
           save();
           continue;

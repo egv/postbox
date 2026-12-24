@@ -104,9 +104,17 @@ async function harness(discovered: GitHubIssue[], options: { reconcile?: boolean
   };
   const issues = new Map(discovered.map((candidate) => [candidate.number, candidate]));
   const nativeDependencies = new Map<number, string[]>();
+  const deniedScopeIds = new Set<string>();
   const github = {
     verifyRepository: vi.fn(async () => scope),
-    scanEligibleIssues: vi.fn(async () => ({ issues: discovered })),
+    scanEligibleIssues: vi.fn(
+      async (
+        _scope: SharedScopeRecord,
+        _label: string,
+        _firstPage = 1,
+        _authorize?: () => void,
+      ): Promise<{ issues: GitHubIssue[]; nextPage?: number }> => ({ issues: discovered }),
+    ),
     scanIssues: vi.fn(
       async (
         _scope: SharedScopeRecord,
@@ -144,16 +152,19 @@ async function harness(discovered: GitHubIssue[], options: { reconcile?: boolean
   };
   const admit = vi.fn(async (_bearer: string, _input: SharedAdmitInput) => ({}));
   const project = vi.fn(async (_bearer: string, _runId: string) => {});
-  const reconciler = new SharedReconciler(store, clock, config, {
-    observe() {},
-    authorize(_bearer, scopeId, permission) {
-      if (permission !== 'watch' && !options.reconcile)
-        throw new PostboxError('FORBIDDEN', 'watch only');
-      return { credential, scope: store.getSharedScope(tenantId, scopeId)! };
-    },
-    admit,
-    project,
-  });
+  const createReconciler = () =>
+    new SharedReconciler(store, clock, config, {
+      observe() {},
+      authorize(_bearer, scopeId, permission) {
+        if (deniedScopeIds.has(scopeId)) throw new PostboxError('FORBIDDEN', 'scope not delegated');
+        if (permission !== 'watch' && !options.reconcile)
+          throw new PostboxError('FORBIDDEN', 'watch only');
+        return { credential, scope: store.getSharedScope(tenantId, scopeId)! };
+      },
+      admit,
+      project,
+    });
+  const reconciler = createReconciler();
   store.putSharedReconcileLease({
     tenantId,
     integrationId: scope.integrationId,
@@ -222,7 +233,13 @@ async function harness(discovered: GitHubIssue[], options: { reconcile?: boolean
     store.putSharedRun(run);
     return run;
   };
-  const ingest = (event: string, action: string, policy = scope, number = 119) => {
+  const ingest = (
+    event: string,
+    action: string,
+    policy = scope,
+    number = 119,
+    deliveryId = `delivery-${event}-${action}-${policy.scopeId}`,
+  ) => {
     const raw = Buffer.from(
       JSON.stringify({
         action,
@@ -236,7 +253,7 @@ async function harness(discovered: GitHubIssue[], options: { reconcile?: boolean
     );
     return reconciler.ingest(
       scope.integrationId,
-      `delivery-${event}-${action}-${policy.scopeId}`,
+      deliveryId,
       event,
       'sha256=' + createHmac('sha256', secret).update(raw).digest('hex'),
       raw,
@@ -249,7 +266,13 @@ async function harness(discovered: GitHubIssue[], options: { reconcile?: boolean
     issues,
     github,
     nativeDependencies,
+    deniedScopeIds,
     reconciler,
+    createReconciler() {
+      const restarted = createReconciler();
+      cleanups.push(() => restarted.stop());
+      return restarted;
+    },
     admit,
     project,
     progress,
@@ -434,6 +457,78 @@ describe('dependency-aware wave admission', () => {
     expect(h.github.scanIssues).not.toHaveBeenCalled();
   });
 
+  it.each(['late', 'missing'] as const)(
+    'bounds native dependency scans and resumes a %s blocker lookup across passes',
+    async (location) => {
+      const h = await harness([issue(130), issue(126), issue(125)], { reconcile: true });
+      const blocker = issue(119, '', 'closed');
+      h.issues.set(119, blocker);
+      h.nativeDependencies.set(125, [blocker.id]);
+      h.nativeDependencies.set(126, [blocker.id]);
+      const projected = h.putRun(issue(110));
+      const adapter = Object.create(GitHubClient.prototype) as GitHubClient;
+      const request = vi.fn(async (path: string) => {
+        const page = Number(/&page=(\d+)$/.exec(path)![1]);
+        return {
+          value:
+            page === 3
+              ? location === 'late'
+                ? [blocker]
+                : []
+              : Array.from({ length: 100 }, (_, index) =>
+                  issue(2_000 + page * 100 + index, '', 'closed'),
+                ),
+          next: page < 3,
+        };
+      });
+      Reflect.set(adapter, 'maxPages', 1);
+      Reflect.set(adapter, 'request', request);
+      Reflect.set(
+        adapter,
+        'withIssuesToken',
+        async (_scope: SharedScopeRecord, read: (token: string) => Promise<unknown>) =>
+          read('token'),
+      );
+      Reflect.set(adapter, 'issue', async (value: GitHubIssue) => value);
+      h.github.scanIssues.mockImplementation((...args) => adapter.scanIssues(...args));
+      h.reconciler.start();
+      await h.reconciler.runOnce();
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(h.admissions()).toEqual([130]);
+      expect(h.project).toHaveBeenCalledWith(
+        expect.any(String),
+        projected.runId,
+        expect.any(Function),
+      );
+      expect(h.progress().pending[0]).toMatchObject({
+        input: { parentIssueNumber: 125 },
+        retryAt: new Date(h.clock.now().getTime() + scanIntervalMs).toISOString(),
+      });
+      expect(h.progress().unavailable).toBeUndefined();
+      h.github.scanEligibleIssues.mockResolvedValue({ issues: [] });
+      h.clock.advanceMs(1_000);
+      await h.reconciler.runOnce();
+      expect(request).toHaveBeenCalledTimes(1);
+      await h.reconciler.stop();
+      const restarted = h.createReconciler();
+      restarted.start();
+      for (let page = 2; page <= 3; page++) {
+        h.clock.advanceMs(scanIntervalMs);
+        await restarted.runOnce();
+        expect(request).toHaveBeenCalledTimes(page);
+        expect(request.mock.calls[page - 1]?.[0]).toBe(
+          `/repos/owner/repo/issues?state=all&per_page=100&page=${page}`,
+        );
+      }
+      expect(h.admissions()).toEqual(location === 'late' ? [130, 125, 126] : [130]);
+      expect(h.progress().pending.map((candidate) => candidate.input.parentIssueNumber)).toEqual(
+        location === 'late' ? [] : [125, 126],
+      );
+      expect(h.github.findIssue).not.toHaveBeenCalled();
+      expect(h.progress().unavailable).toBeUndefined();
+    },
+  );
+
   it('keeps blocked candidates pending without spending the budget for independent candidates', async () => {
     const h = await harness([
       issue(130),
@@ -454,6 +549,66 @@ describe('dependency-aware wave admission', () => {
     const reads = h.github.getIssue.mock.calls.length;
     expect((await h.discover(2)).attempted).toBe(0);
     expect(h.github.getIssue).toHaveBeenCalledTimes(reads);
+  });
+
+  it('revalidates resolved native blockers while continuing the remaining dependency lookup', async () => {
+    const h = await harness([issue(125)]);
+    const first = issue(119, '', 'closed');
+    const second = issue(118, '', 'closed');
+    h.issues.set(first.number, first);
+    h.issues.set(second.number, second);
+    h.nativeDependencies.set(125, [first.id, second.id]);
+    h.github.scanIssues
+      .mockResolvedValueOnce({ issues: [{ ...first }], nextPage: 2 })
+      .mockResolvedValueOnce({ issues: [{ ...second }] });
+    expect((await h.discover()).attempted).toBe(0);
+    expect(h.admissions()).toEqual([]);
+    first.state = 'open';
+    h.clock.advanceMs(scanIntervalMs);
+    expect((await h.discover()).attempted).toBe(0);
+    expect(h.admissions()).toEqual([]);
+    expect(h.github.scanIssues.mock.calls.map((call) => call[1])).toEqual([1, 2]);
+    expect(h.github.getIssue.mock.calls.map((call) => call[1])).toEqual([125, 125, 119]);
+    first.state = 'closed';
+    h.clock.advanceMs(scanIntervalMs);
+    expect((await h.discover()).attempted).toBe(1);
+    expect(h.admissions()).toEqual([125]);
+    expect(h.github.scanIssues).toHaveBeenCalledTimes(2);
+    expect(h.github.getIssue.mock.calls.slice(-3).map((call) => call[1])).toEqual([125, 119, 118]);
+  });
+
+  it('shares native lookup results with candidates whose retry deadlines are staggered', async () => {
+    const h = await harness([issue(125)]);
+    const blocker = issue(119, '', 'closed');
+    h.issues.set(119, blocker);
+    h.nativeDependencies.set(125, [issue(117).id]);
+    h.github.scanIssues.mockImplementation(async (_scope, firstPage = 1) =>
+      firstPage === 1 ? { issues: [{ ...blocker }], nextPage: 2 } : { issues: [] },
+    );
+    expect((await h.discover()).attempted).toBe(0);
+    h.clock.advanceMs(1_000);
+    h.issues.set(126, issue(126));
+    h.nativeDependencies.set(126, [blocker.id]);
+    const lease = h.store.getSharedReconcileLease(tenantId, h.scope.integrationId)!;
+    lease.watch![h.scope.scopeId]!.pending.push({ input: input(126) });
+    h.store.putSharedReconcileLease(lease);
+    expect((await h.discover()).attempted).toBe(0);
+    expect(h.github.scanIssues.mock.calls.map((call) => call[1])).toEqual([1, 2]);
+    const retryAt = h.progress().pending[1]!.retryAt;
+    h.github.scanEligibleIssues.mockResolvedValue({ issues: [] });
+    h.clock.advanceMs(scanIntervalMs - 1_000);
+    expect((await h.discover()).attempted).toBe(0);
+    expect(h.admissions()).toEqual([]);
+    expect(h.progress().pending[1]!.retryAt).toBe(retryAt);
+    expect(h.github.scanIssues.mock.calls.map((call) => call[1])).toEqual([1, 2, 1]);
+    h.clock.advanceMs(1_000);
+    expect((await h.discover()).attempted).toBe(1);
+    expect(h.admissions()).toEqual([126]);
+    expect(h.github.getIssue.mock.calls.slice(-2).map((call) => call[1])).toEqual([126, 119]);
+    expect(h.github.scanIssues).toHaveBeenCalledTimes(3);
+    expect(h.progress().pending.map((candidate) => candidate.input.parentIssueNumber)).toEqual([
+      125,
+    ]);
   });
 
   it.each(['parentIssueId', 'projection'] as const)(
@@ -603,6 +758,82 @@ describe('dependency-aware wave admission', () => {
     expect(h.clock.now().getTime()).toBeLessThan(Date.parse(retryAt));
     expect(h.admissions()).toEqual([130, 125]);
     expect(h.progress().pending).toEqual([]);
+  });
+
+  it.each([false, true])(
+    'retains a partial discovery hint until its scan completes (blocked: %s)',
+    async (blocked) => {
+      const parent = issue(125, blocked ? 'Blocked-by: #119' : '');
+      const h = await harness([parent]);
+      h.issues.set(119, issue(119));
+      h.github.scanEligibleIssues
+        .mockResolvedValueOnce({ issues: [], nextPage: 2 })
+        .mockResolvedValue({ issues: [] });
+      const hint = h.ingest('issues', 'edited', h.scope, 125);
+      h.reconciler.start();
+      await h.reconciler.runOnce();
+      expect(h.progress()).toMatchObject({ scanComplete: false, nextPage: 2 });
+      expect(h.admissions()).toEqual(blocked ? [] : [125]);
+      expect(
+        h.store.getSharedWebhook(tenantId, h.scope.integrationId, hint.deliveryId)?.state,
+      ).toBe('queued');
+      if (!blocked) h.putRun(parent);
+      const issueReads = h.github.getIssue.mock.calls.length;
+      h.clock.advanceMs(1_000);
+      await h.reconciler.runOnce();
+      expect(h.github.scanEligibleIssues.mock.calls.map((call) => call[2])).toEqual([1, 2]);
+      expect(h.progress().scanComplete).toBe(true);
+      expect(h.admissions()).toEqual(blocked ? [] : [125]);
+      expect(h.github.getIssue).toHaveBeenCalledTimes(issueReads);
+      expect(
+        h.store.getSharedWebhook(tenantId, h.scope.integrationId, hint.deliveryId)?.state,
+      ).toBe('processed');
+      expect(h.progress().pending.map((candidate) => candidate.input.parentIssueNumber)).toEqual(
+        blocked ? [125] : [],
+      );
+    },
+  );
+
+  it.each([
+    ['issues', 'closed'],
+    ['issue_dependencies', 'added'],
+    ['issue_dependencies', 'removed'],
+  ])('applies a retained %s.%s wakeup once per authorized scope', async (event, action) => {
+    const h = await harness([issue(125, 'Blocked-by: #119')]);
+    const blocker = issue(119);
+    h.issues.set(119, blocker);
+    h.putRun(blocker, 'done');
+    const unauthorized = { ...h.scope, scopeId: 'without-watch' };
+    h.store.putSharedScope(unauthorized);
+    h.deniedScopeIds.add(unauthorized.scopeId);
+    const hint = h.ingest(event, action);
+    h.reconciler.start();
+    await h.reconciler.runOnce();
+    const retryAt = h.progress().pending[0]!.retryAt!;
+    expect(h.admissions()).toEqual([]);
+    expect(h.github.getIssue.mock.calls.map((call) => call[1])).toEqual([125, 119]);
+    expect(h.store.getSharedWebhook(tenantId, h.scope.integrationId, hint.deliveryId)?.state).toBe(
+      'queued',
+    );
+    await h.reconciler.stop();
+    const restarted = h.createReconciler();
+    restarted.start();
+    for (let tick = 0; tick < 2; tick++) {
+      h.clock.advanceMs(1_000);
+      await restarted.runOnce();
+      expect(h.github.getIssue.mock.calls.map((call) => call[1])).toEqual([125, 119]);
+      expect(h.progress().pending[0]?.retryAt).toBe(retryAt);
+    }
+    blocker.state = 'closed';
+    const nextHint = h.ingest(event, action, h.scope, 119, `new-${event}-${action}`);
+    h.clock.advanceMs(1_000);
+    await restarted.runOnce();
+    expect(h.clock.now().getTime()).toBeLessThan(Date.parse(retryAt));
+    expect(h.admissions()).toEqual([125]);
+    expect(h.progress().pending).toEqual([]);
+    expect(
+      h.store.getSharedWebhook(tenantId, h.scope.integrationId, nextHint.deliveryId)?.state,
+    ).toBe('queued');
   });
 
   it('replays a webhook wakeup that arrives before the first blocker retry is saved', async () => {
