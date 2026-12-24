@@ -14,7 +14,7 @@ import {
   sharedSchemaDefinitions,
 } from './shared-schema';
 import { validateApprovedProfileManifest } from '../adapters/verification-profiles';
-import { conforms } from './validation';
+import { compileCheck, conforms } from './validation';
 
 export { sharedCatalog, sharedOperations, sharedSchemaDefinitions };
 
@@ -157,6 +157,9 @@ const schemas = Object.fromEntries(
 export function sharedSchema(operation: SharedOperation): TSchema {
   return schemas[operation];
 }
+const checks = Object.fromEntries(
+  sharedOperations.map((operation) => [operation, compileCheck(schemas[operation])]),
+) as Record<SharedOperation, (value: unknown) => boolean>;
 
 function normalizedTerritory<T extends { territory?: string[] }>(input: T): T {
   if (input.territory === undefined) return input;
@@ -201,10 +204,7 @@ export function parseSharedInput<K extends SharedOperation>(
     'decisions' in input
   ) {
     const { decisions, ...outcome } = input;
-    if (
-      !Value.Check(sharedSchema(operation), outcome) ||
-      !conforms(sharedDefinition('TacticalDecisions'), decisions)
-    )
+    if (!checks[operation](outcome) || !conforms(sharedDefinition('TacticalDecisions'), decisions))
       throw new PostboxError('BAD_REQUEST', 'invalid shared request');
     return {
       ...outcome,
@@ -219,7 +219,7 @@ export function parseSharedInput<K extends SharedOperation>(
   const valid =
     operation === 'plan' || operation === 'change_amend'
       ? conforms(sharedSchema(operation), input)
-      : Value.Check(sharedSchema(operation), input);
+      : checks[operation](input);
   if (!valid || (operation === 'scope_put' && !hasValidVerificationPolicyKeys(input))) {
     const message =
       operation === 'question_ask'
@@ -243,9 +243,10 @@ export function parseSharedInput<K extends SharedOperation>(
 
 /** Private provisioning is validated before opening/seeding application state. */
 const idSchema = toTypeBox(catalog.$defs.Id);
+const checkId = compileCheck(idSchema);
 /** Accept only correlation IDs that satisfy the reviewed shared Id contract. */
 export function sharedCorrelationId(value: unknown): string | undefined {
-  return typeof value === 'string' && Value.Check(idSchema, value) ? value : undefined;
+  return typeof value === 'string' && checkId(value) ? value : undefined;
 }
 const workspaceSchema = toTypeBox(resolveSchema(catalog.$defs.Workspace));
 const repositorySchema = Type.Object(
