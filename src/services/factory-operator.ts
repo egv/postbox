@@ -1290,11 +1290,27 @@ export class FactoryOperatorService {
     return session;
   }
 
-  private activeAssignments(): Map<string, SlotAssignment[]> {
+  private activeAssignments(scopeIds: ReadonlySet<string>): Map<string, SlotAssignment[]> {
     const index = new Map<string, SlotAssignment[]>();
-    for (const metadata of this.store.listSharedRuns(this.tenantId)) {
-      for (const assignment of metadata.coordination?.assignments ?? []) {
-        if (assignment.state !== 'active' && assignment.state !== 'suspect') continue;
+    if (!scopeIds.size) return index;
+    const store = this.store as Store & {
+      listSharedRunsByScope?(tenantId: string, scopeId: string): SharedRunRecord[];
+    };
+    const runs = store.listSharedRunsByScope
+      ? [...scopeIds]
+          .flatMap((scopeId) => store.listSharedRunsByScope!(this.tenantId, scopeId))
+          // Keep the tenant-wide query's run ordering when combining scopes.
+          .sort((a, b) => (a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : 0))
+      : store.listSharedRuns(this.tenantId);
+    for (const metadata of runs) {
+      if (!scopeIds.has(metadata.scopeId)) continue;
+      const live = (metadata.coordination?.assignments ?? []).filter(
+        (assignment) => assignment.state === 'active' || assignment.state === 'suspect',
+      );
+      // Settled terminal runs have no live slots. Do not discard live assignments
+      // solely because a run has already reached done, stopped, or failed.
+      if (!live.length) continue;
+      for (const assignment of live) {
         const list = index.get(assignment.sessionId) ?? [];
         list.push({
           runId: assignment.runId,
@@ -1335,10 +1351,14 @@ export class FactoryOperatorService {
     now: number,
   ): FactoryRunner[] {
     const authorized = this.authorizedScopeIds(credential);
-    const assignments = this.activeAssignments();
+    const scopeIds =
+      scopeId === undefined ? authorized : new Set(authorized.has(scopeId) ? [scopeId] : []);
+    if (!scopeIds.size) return [];
+    const assignments = this.activeAssignments(scopeIds);
+    // Session listing scans the tenant, so fetch once even when several scopes are authorized.
     return this.store
       .listSharedSessions(this.tenantId, scopeId)
-      .filter((session) => session.status !== 'fenced' && authorized.has(session.scopeId))
+      .filter((session) => session.status !== 'fenced' && scopeIds.has(session.scopeId))
       .map((session) =>
         this.runnerView(session as DrainableSession, assignments.get(session.sessionId) ?? [], now),
       )
@@ -1448,7 +1468,7 @@ export class FactoryOperatorService {
     ) as DrainableSession;
     return this.runnerView(
       current,
-      this.activeAssignments().get(session.sessionId) ?? [],
+      this.activeAssignments(new Set([session.scopeId])).get(session.sessionId) ?? [],
       this.clock.now().getTime(),
     );
   }
