@@ -365,7 +365,7 @@ export class ClaudexorDriver implements ProviderDriver {
       let cursor = { seq: 0, unsequenced: 0 };
       for (let first = true; ; first = false) {
         if (!first) await abortableSleep(this.options.pollIntervalMs ?? 1_000, turn.signal);
-        const run = await this.poll(base, runId, turn, failures);
+        const run = await this.poll(base, runId, turn, failures, first ? undefined : cursor.seq);
         cursor = this.replay(run, cursor, progress.report);
         const usage = run.usage === undefined ? undefined : usageOf(run.usage);
         if (usage) progress.report({ usage: { sample: usage, mode: 'cumulative' } });
@@ -527,12 +527,14 @@ export class ClaudexorDriver implements ProviderDriver {
     runId: string,
     turn: ProviderTurnRequest,
     failures: { count: number },
+    afterSeq?: number,
   ): Promise<RunView> {
+    const path = `/v2/runs/${runId}${afterSeq === undefined ? '' : `?afterSeq=${encodeURIComponent(afterSeq)}`}`;
     for (;;) {
       turn.signal?.throwIfAborted();
       let raw: Record<string, unknown> | undefined;
       try {
-        raw = record(await this.request(base, 'GET', `/v2/runs/${runId}`, undefined, turn.signal));
+        raw = record(await this.request(base, 'GET', path, undefined, turn.signal));
       } catch (error) {
         // A hard quota on the poll is final: reported, never retried.
         if (error instanceof ClaudexorQuotaError) throw error;
@@ -666,9 +668,10 @@ export class ClaudexorDriver implements ProviderDriver {
 
   /**
    * Report every event newer than `cursor`, in bounded batches through the end.
-   * Cumulative snapshots repeat their history on every poll, so sequenced
-   * events advance by `seq` and unsequenced ones by their stable 1-based
-   * ordinal among the unsequenced events; an unchanged snapshot reports nothing.
+   * Older daemons may ignore `afterSeq` and repeat their full history. Keep a
+   * monotonic sequence high-water mark and ignore duplicates within each snapshot,
+   * including when events arrive out of order. Unsequenced events advance by
+   * their stable 1-based ordinal; an unchanged snapshot reports nothing.
    */
   private replay(
     run: RunView,
@@ -676,6 +679,7 @@ export class ClaudexorDriver implements ProviderDriver {
     report: (event: StreamEvent) => void,
   ): { seq: number; unsequenced: number } {
     const next = { ...cursor };
+    const seen = new Set<number>();
     let ordinal = 0;
     for (let offset = 0; offset < run.events.length; offset += EVENT_BATCH) {
       for (const value of run.events.slice(offset, offset + EVENT_BATCH)) {
@@ -683,7 +687,8 @@ export class ClaudexorDriver implements ProviderDriver {
         if (!event) continue;
         const seq = typeof event.seq === 'number' && Number.isFinite(event.seq) ? event.seq : null;
         if (seq !== null) {
-          if (seq <= cursor.seq) continue;
+          if (seq <= cursor.seq || seen.has(seq)) continue;
+          seen.add(seq);
           next.seq = Math.max(next.seq, seq);
         } else {
           ordinal += 1;

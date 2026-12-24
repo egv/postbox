@@ -765,9 +765,13 @@ function first(value: Record<string, unknown>, keys: string[]): unknown {
 }
 
 function isoTimestamp(value: unknown): string | null {
-  if (typeof value === 'number' && Number.isFinite(value) && value > 0)
-    return new Date(value).toISOString();
-  return typeof value === 'string' && ISO_TIMESTAMP.test(value) ? value : null;
+  const date =
+    typeof value === 'number' && Number.isFinite(value) && value > 0
+      ? new Date(value)
+      : typeof value === 'string' && ISO_TIMESTAMP.test(value)
+        ? new Date(value)
+        : null;
+  return date && Number.isFinite(date.getTime()) ? date.toISOString() : null;
 }
 
 function parseQuotaState(value: unknown): ManagedOAuthQuotaState {
@@ -1504,11 +1508,44 @@ export class ClaudexorManager {
     return { hostId: state.host.hostId, fetchedAt: this.clock.now().toISOString(), entries };
   }
 
+  /**
+   * Refresh one host, or every configured host, without publishing a partial
+   * refresh. Quota entries take precedence over the same account-pool profile;
+   * every response is fetched and normalized before any account is updated.
+   */
+  async refreshAccounts(hostId?: string): Promise<ClaudexorQuotaSnapshot[]> {
+    const states = hostId === undefined ? [...this.states.values()] : [this.state(hostId)];
+    const snapshots: ClaudexorQuotaSnapshot[] = [];
+    for (const state of states) {
+      const pools = parseAccountPools(await this.daemonGet(state, '/v2/account-pools'));
+      const quota = parseAccountPools(await this.daemonGet(state, '/v2/quota'));
+      const entries = new Map<string, ClaudexorAccountPoolEntry>();
+      for (const entry of [...pools, ...quota]) {
+        const key = this.profileKey(state.host.hostId, entry.harness, entry.profileId);
+        const previous = entries.get(key);
+        entries.set(key, {
+          ...entry,
+          enabled: entry.enabled ?? previous?.enabled ?? null,
+        });
+      }
+      snapshots.push({
+        hostId: state.host.hostId,
+        fetchedAt: this.clock.now().toISOString(),
+        entries: [...entries.values()],
+      });
+    }
+    for (const snapshot of snapshots) this.syncAccounts(snapshot.hostId, snapshot.entries);
+    return snapshots;
+  }
+
   private syncAccounts(hostId: string, entries: ClaudexorAccountPoolEntry[]): void {
     const now = this.clock.now().toISOString();
     for (const entry of entries) {
       const existing = this.store.findByProfile(hostId, entry.harness, entry.profileId);
-      if (existing)
+      if (
+        existing &&
+        (existing.quotaState !== entry.state || isoTimestamp(existing.resetsAt) !== entry.resetsAt)
+      )
         this.store.update(
           existing.accountId,
           { quotaState: entry.state, resetsAt: entry.resetsAt },
