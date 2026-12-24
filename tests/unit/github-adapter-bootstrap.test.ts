@@ -1,7 +1,4 @@
 import { generateKeyPairSync, verify } from 'node:crypto';
-import { once } from 'node:events';
-import { createServer, type IncomingHttpHeaders } from 'node:http';
-import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GitHubClient, GitHubFailure, PipelineGitHubClient } from '../../src/adapters/github';
 import { FakeClock } from '../../src/domain/clock';
@@ -21,17 +18,12 @@ interface RecordedRequest {
   method: string;
   path: string;
   search: string;
-  headers: IncomingHttpHeaders;
+  headers: Record<string, string | undefined>;
   body: Record<string, unknown>;
 }
 
-const cleanups: Array<() => Promise<void>> = [];
-
-afterEach(async () => {
+afterEach(() => {
   vi.restoreAllMocks();
-  while (cleanups.length > 0) {
-    await cleanups.pop()!();
-  }
 });
 
 interface MockGitHubOptions {
@@ -50,7 +42,7 @@ async function startMockGitHub(options: MockGitHubOptions) {
   const validPipelineTokens = new Set<string>();
   let currentEtag = '"etag-v1"';
   let botLookupCount = 0;
-  let baseUrl = '';
+  const baseUrl = 'https://github.example.test';
 
   const state = {
     tokenExpiresInMs: options.tokenExpiresInMs ?? 60 * 60_000,
@@ -78,6 +70,7 @@ async function startMockGitHub(options: MockGitHubOptions) {
     pr: {
       number: 42,
       state: 'open',
+      created_at: undefined as unknown,
       merged: false,
       merge_commit_sha: null as string | null,
       mergeable: true as boolean | null,
@@ -101,6 +94,10 @@ async function startMockGitHub(options: MockGitHubOptions) {
         statuses: [{ context: 'ci/test', state: 'success' }],
       } as Record<string, unknown>,
     },
+    checkRuns: {
+      httpStatus: 200,
+      payload: { check_runs: [] } as Record<string, unknown>,
+    },
     mergeResponse: {
       httpStatus: 200,
       payload: {
@@ -111,31 +108,34 @@ async function startMockGitHub(options: MockGitHubOptions) {
     },
   };
 
-  const server = createServer(async (req, res) => {
-    let raw = '';
-    for await (const chunk of req) raw += String(chunk);
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const request = new Request(input, init);
+    const raw = await request.text();
     const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
-    const url = new URL(req.url ?? '/', baseUrl || 'http://127.0.0.1');
+    const url = new URL(request.url);
     const path = url.pathname;
-    const method = req.method ?? 'GET';
+    const method = request.method;
+    const headers = Object.fromEntries(request.headers);
     calls.push({
       method,
       path,
       search: url.search,
-      headers: req.headers,
+      headers,
       body,
     });
 
     const send = (status: number, payload?: unknown, extraHeaders?: Record<string, string>) => {
-      res.writeHead(status, {
-        ...(payload !== undefined ? { 'content-type': 'application/json' } : {}),
-        ...extraHeaders,
+      return new Response(payload !== undefined ? JSON.stringify(payload) : null, {
+        status,
+        headers: {
+          ...(payload !== undefined ? { 'content-type': 'application/json' } : {}),
+          ...extraHeaders,
+        },
       });
-      res.end(payload !== undefined ? JSON.stringify(payload) : undefined);
     };
 
     if (path === '/app' || path.startsWith('/app/installations/')) {
-      const parts = req.headers.authorization?.slice(7).split('.') ?? [];
+      const parts = headers.authorization?.slice(7).split('.') ?? [];
       const verified =
         parts.length === 3 &&
         verify(
@@ -177,8 +177,8 @@ async function startMockGitHub(options: MockGitHubOptions) {
       return send(404, {});
     }
 
-    const bearer = req.headers.authorization?.startsWith('Bearer ')
-      ? req.headers.authorization.slice('Bearer '.length)
+    const bearer = headers.authorization?.startsWith('Bearer ')
+      ? headers.authorization.slice('Bearer '.length)
       : '';
     if (
       !bearer ||
@@ -218,7 +218,7 @@ async function startMockGitHub(options: MockGitHubOptions) {
     if (repoIssueMatch && method === 'GET') {
       const owner = decodeURIComponent(repoIssueMatch[1]!);
       const repository = decodeURIComponent(repoIssueMatch[2]!);
-      const ifNoneMatch = req.headers['if-none-match'];
+      const ifNoneMatch = headers['if-none-match'];
       if (currentEtag && ifNoneMatch === currentEtag) {
         return send(304, undefined, { etag: currentEtag });
       }
@@ -252,6 +252,14 @@ async function startMockGitHub(options: MockGitHubOptions) {
       return send(state.commitStatus.httpStatus, state.commitStatus.payload);
     }
 
+    const checkRunsMatch = path.match(
+      /^\/repos\/owner\/repo\/commits\/([a-f0-9]{40})\/check-runs$/,
+    );
+    if (checkRunsMatch && method === 'GET') {
+      if (!validPipelineTokens.has(bearer)) return send(403, {});
+      return send(state.checkRuns.httpStatus, state.checkRuns.payload);
+    }
+
     const mergeMatch = path.match(/^\/repos\/owner\/repo\/pulls\/(\d+)\/merge$/);
     if (mergeMatch && method === 'PUT') {
       if (!validPipelineTokens.has(bearer)) return send(403, {});
@@ -260,17 +268,6 @@ async function startMockGitHub(options: MockGitHubOptions) {
 
     return send(404, {});
   });
-
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  cleanups.push(
-    () =>
-      new Promise<void>((resolve) => {
-        server.closeAllConnections();
-        server.close(() => resolve());
-      }),
-  );
 
   return {
     baseUrl,
@@ -752,4 +749,179 @@ describe('PipelineGitHubClient PR status & auto-merge (getPullRequestStatus / me
     });
     expect(mock.mintCount()).toBe(1);
   });
+});
+
+describe('PipelineGitHubClient CI registration grace window', () => {
+  const now = new Date('2026-07-01T12:00:00.000Z');
+  const input = { prNumber: 42, expectedHeadSha: 'a'.repeat(40) };
+  const merged = { merged: true, sha: 'c'.repeat(40) };
+  const pending = { merged: false, reason: 'checks_pending' };
+
+  async function setup() {
+    const clock = new FakeClock(now);
+    const mock = await startMockGitHub({ clock });
+    mock.state.pr.created_at = new Date(now.getTime() - 5_000).toISOString();
+    mock.state.commitStatus.payload = { state: 'pending', total_count: 0, statuses: [] };
+    const client = new PipelineGitHubClient(
+      { baseUrl: mock.baseUrl, appId: '1', appSlug: 'fixture-app', privateKey: pem },
+      clock,
+    );
+    const authorize = vi.fn();
+    const mergeCalls = () => mock.calls.filter((call) => call.path.endsWith('/merge'));
+    return { clock, mock, client, authorize, mergeCalls };
+  }
+
+  it.each(['the grace window expires', 'a passing check appears'])(
+    'waits for a five-second-old PR, then merges when %s',
+    async (release) => {
+      const { clock, mock, client, authorize, mergeCalls } = await setup();
+      await expect(
+        client.getPullRequestStatus(defaultScope, input.prNumber),
+      ).resolves.toMatchObject({
+        createdAt: '2026-07-01T11:59:55.000Z',
+      });
+      await expect(client.mergePullRequestIfReady(defaultScope, input, authorize)).resolves.toEqual(
+        pending,
+      );
+      expect(authorize).not.toHaveBeenCalled();
+      expect(mergeCalls()).toHaveLength(0);
+
+      if (release === 'the grace window expires') {
+        clock.advanceMs(25_000);
+      } else {
+        clock.advanceMs(1_000);
+        mock.state.checkRuns.payload = {
+          check_runs: [{ status: 'completed', conclusion: 'success' }],
+        };
+      }
+      await expect(client.mergePullRequestIfReady(defaultScope, input, authorize)).resolves.toEqual(
+        merged,
+      );
+      expect(authorize).toHaveBeenCalledTimes(1);
+      expect(mergeCalls()).toMatchObject([
+        { method: 'PUT', body: { sha: input.expectedHeadSha, merge_method: 'squash' } },
+      ]);
+      expect(mock.calls.filter((call) => call.path.endsWith('/status'))).toHaveLength(2);
+      expect(mock.calls.filter((call) => call.path.endsWith('/check-runs'))).toHaveLength(2);
+    },
+  );
+
+  it.each([
+    [-5_001, true],
+    [-5_000, false],
+    [-4_999, false],
+    [0, false],
+    [29_999, false],
+    [30_000, true],
+    [30_001, true],
+    [60_000, true],
+  ] as const)('handles age %i ms with merged=%s', async (ageMs, shouldMerge) => {
+    const { mock, client, authorize, mergeCalls } = await setup();
+    mock.state.pr.created_at = new Date(now.getTime() - ageMs).toISOString();
+    await expect(client.mergePullRequestIfReady(defaultScope, input, authorize)).resolves.toEqual(
+      shouldMerge ? merged : pending,
+    );
+    expect(authorize).toHaveBeenCalledTimes(shouldMerge ? 1 : 0);
+    expect(mergeCalls()).toHaveLength(shouldMerge ? 1 : 0);
+  });
+
+  it.each([undefined, null, '', 'not-a-date', '2026-99-99T12:00:00Z', 5_000, {}])(
+    'preserves merging without a valid creation timestamp: %j',
+    async (createdAt) => {
+      const { mock, client, authorize, mergeCalls } = await setup();
+      mock.state.pr.created_at = createdAt;
+      await expect(
+        client.getPullRequestStatus(defaultScope, input.prNumber),
+      ).resolves.not.toHaveProperty('createdAt');
+      await expect(client.mergePullRequestIfReady(defaultScope, input, authorize)).resolves.toEqual(
+        merged,
+      );
+      expect(authorize).toHaveBeenCalledTimes(1);
+      expect(mergeCalls()).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    { state: 'success', total_count: 0 },
+    { state: 'success', statuses: [] },
+    { state: 'success' },
+  ])('waits with zero or absent status count: %j', async (payload) => {
+    const { mock, client, authorize, mergeCalls } = await setup();
+    mock.state.commitStatus.payload = payload;
+    await expect(client.mergePullRequestIfReady(defaultScope, input, authorize)).resolves.toEqual(
+      pending,
+    );
+    expect(authorize).not.toHaveBeenCalled();
+    expect(mergeCalls()).toHaveLength(0);
+  });
+
+  it.each([
+    { state: 'success', total_count: 1 },
+    { state: 'success', statuses: [{ context: 'ci/test', state: 'success' }] },
+  ])('merges immediately with registered passing statuses: %j', async (payload) => {
+    const { mock, client, authorize, mergeCalls } = await setup();
+    mock.state.commitStatus.payload = payload;
+    await expect(client.mergePullRequestIfReady(defaultScope, input, authorize)).resolves.toEqual(
+      merged,
+    );
+    expect(authorize).toHaveBeenCalledTimes(1);
+    expect(mergeCalls()).toHaveLength(1);
+  });
+
+  it.each([
+    [403, 200],
+    [404, 200],
+    [200, 403],
+    [200, 404],
+    [403, 403],
+    [404, 404],
+  ])(
+    'skips the grace window for status HTTP %i and checks HTTP %i',
+    async (statusCode, checksCode) => {
+      const { mock, client, authorize, mergeCalls } = await setup();
+      mock.state.commitStatus.httpStatus = statusCode;
+      mock.state.checkRuns.httpStatus = checksCode;
+      await expect(client.mergePullRequestIfReady(defaultScope, input, authorize)).resolves.toEqual(
+        merged,
+      );
+      expect(authorize).toHaveBeenCalledTimes(1);
+      expect(mergeCalls()).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    ['pending', 'checks_pending'],
+    ['failure', 'checks_failed'],
+    ['error', 'checks_failed'],
+  ] as const)('preserves registered %s status handling', async (state, reason) => {
+    const { mock, client, authorize, mergeCalls } = await setup();
+    mock.state.commitStatus.payload = { state, total_count: 1 };
+    mock.state.checkRuns.httpStatus = 403;
+    await expect(client.mergePullRequestIfReady(defaultScope, input, authorize)).resolves.toEqual({
+      merged: false,
+      reason,
+    });
+    expect(authorize).not.toHaveBeenCalled();
+    expect(mergeCalls()).toHaveLength(0);
+  });
+
+  it.each([
+    ['in_progress', null, 'checks_pending'],
+    ['completed', 'failure', 'checks_failed'],
+  ] as const)(
+    'preserves %s/%s check handling despite a status bypass',
+    async (status, conclusion, reason) => {
+      const { mock, client, authorize, mergeCalls } = await setup();
+      mock.state.commitStatus.httpStatus = 403;
+      mock.state.checkRuns.payload = { check_runs: [{ status, conclusion }] };
+      await expect(client.mergePullRequestIfReady(defaultScope, input, authorize)).resolves.toEqual(
+        {
+          merged: false,
+          reason,
+        },
+      );
+      expect(authorize).not.toHaveBeenCalled();
+      expect(mergeCalls()).toHaveLength(0);
+    },
+  );
 });

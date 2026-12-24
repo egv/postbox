@@ -470,13 +470,32 @@ describe('GitHubClient.getIssue conditional requests', () => {
     await mock.client.getIssue(scope, 1);
     expect(mock.issueCalls().at(-1)!.headers.has('if-none-match')).toBe(false);
   });
-  it('rejects pull requests as unavailable and never caches them', async () => {
+  it('preserves pull request identity through ETag caching, 304 reuse, and defensive clones', async () => {
     const mock = mockGitHub();
     mock.state.overrides = { pull_request: { url: baseUrl + '/repos/owner/repo/pulls/1' } };
-    await expect(mock.client.getIssue(scope, 1)).rejects.toBeInstanceOf(GitHubIssueUnavailable);
+    const first = await mock.client.getIssue(scope, 1);
+    expect(first).toMatchObject({ number: 1, pullRequest: true, labels: ['postbox:ready'] });
+    expect(mock.issueCalls()[0]!.headers.has('if-none-match')).toBe(false);
+    first.pullRequest = false;
+    first.labels.push('caller label');
     mock.state.overrides = {};
-    await mock.client.getIssue(scope, 1);
-    expect(mock.issueCalls().at(-1)!.headers.has('if-none-match')).toBe(false);
+    const mapping = vi.spyOn(
+      mock.client as unknown as { issue: (...args: unknown[]) => Promise<unknown> },
+      'issue',
+    );
+    const second = await mock.client.getIssue(scope, 1);
+    expect(mock.issueCalls()[1]!.headers.get('if-none-match')).toBe('"issue-v1"');
+    expect(mapping).not.toHaveBeenCalled();
+    expect(second).toMatchObject({ number: 1, pullRequest: true, labels: ['postbox:ready'] });
+    expect(second).not.toBe(first);
+    expect(second.labels).not.toBe(first.labels);
+    second.pullRequest = false;
+    second.labels.splice(0);
+    const third = await mock.client.getIssue(scope, 1);
+    expect(mock.issueCalls()[2]!.headers.get('if-none-match')).toBe('"issue-v1"');
+    expect(third).toMatchObject({ number: 1, pullRequest: true, labels: ['postbox:ready'] });
+    expect(third).not.toBe(second);
+    expect(third.labels).not.toBe(second.labels);
   });
   it.each([
     [404, 'NOT_FOUND', true],
