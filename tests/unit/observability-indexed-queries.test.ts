@@ -439,6 +439,71 @@ describe('Factory Operator scoped assignment projections', () => {
     },
   );
 
+  it.each([
+    [0, 0],
+    [4, 25],
+    [16, 250],
+  ])(
+    'fetches sessions once for %i additional scopes and %i historical sessions',
+    async (additionalScopes, historySize) => {
+      const { store, credential, factory, runners } = fixture();
+      const expectedScopeIds = ['alpha', 'beta'];
+      const template = store.getSharedScope(tenantId, 'alpha')!;
+      for (let index = 0; index < additionalScopes; index++) {
+        const scopeId = `authorized-${index}`;
+        credential.scopeIds.push(scopeId);
+        expectedScopeIds.push(scopeId);
+        store.putSharedScope({ ...template, scopeId, repository: scopeId });
+        addSession(store, `${scopeId}-runner`, scopeId);
+      }
+      for (let index = 0; index < historySize; index++) {
+        const authorized = index % 2 === 0;
+        addSession(store, `historical-${index}`, authorized ? 'alpha' : 'hidden', {
+          status: authorized ? 'fenced' : 'active',
+          expiresAt: past,
+        });
+      }
+      const sessions = vi.spyOn(store, 'listSharedSessions');
+      const quotas = vi.spyOn(store, 'listSlotQuotaStates');
+      const expectedNodeIds = expectedScopeIds.map((scopeId) => `${scopeId}-runner`).sort();
+
+      const result = await runners();
+      expect(sessions.mock.calls).toEqual([[tenantId, undefined]]);
+      expect(result.runners.map((runner) => runner.nodeId)).toEqual(expectedNodeIds);
+      expect(result.runners.every((runner) => expectedScopeIds.includes(runner.scopeId))).toBe(
+        true,
+      );
+      expect(quotas.mock.calls.map(([, nodeId]) => nodeId).sort()).toEqual(expectedNodeIds);
+      expect(quotas.mock.calls.every(([tenant]) => tenant === tenantId)).toBe(true);
+
+      sessions.mockClear();
+      quotas.mockClear();
+      const overview = await factory.execute('factory_overview', token, {}, 'overview-test');
+      expect(sessions.mock.calls).toEqual([[tenantId, undefined]]);
+      expect(overview.scopes).toEqual({
+        total: expectedScopeIds.length,
+        enabled: expectedScopeIds.length,
+      });
+      expect(overview.runners).toMatchObject({ online: expectedNodeIds.length, offline: 0 });
+      expect(quotas.mock.calls.map(([, nodeId]) => nodeId).sort()).toEqual(expectedNodeIds);
+
+      sessions.mockClear();
+      quotas.mockClear();
+      expect((await runners('alpha')).runners.map((runner) => runner.nodeId)).toEqual([
+        'alpha-runner',
+      ]);
+      expect(sessions.mock.calls).toEqual([[tenantId, 'alpha']]);
+      expect(quotas.mock.calls).toEqual([[tenantId, 'alpha-runner']]);
+
+      sessions.mockClear();
+      quotas.mockClear();
+      credential.scopeIds = [];
+      expect(await runners()).toEqual({ runners: [] });
+      expect(sessions).not.toHaveBeenCalled();
+      expect(quotas).not.toHaveBeenCalled();
+    },
+  );
+
   it('limits drain response assignments to the runner scope and refreshes subsequent views', async () => {
     const { store, factory, runners } = fixture();
     addRun(store, 'live', 'alpha', 'executing', [assignment('live')]);
@@ -490,7 +555,7 @@ describe('Factory Operator scoped assignment projections', () => {
       [tenantId, 'alpha'],
       [tenantId, 'beta'],
     ]);
-    expect(sessions.mock.calls).toEqual(scoped.mock.calls);
+    expect(sessions.mock.calls).toEqual([[tenantId, undefined]]);
     expect(indexed.runners.map((runner) => runner.scopeId)).toEqual(['alpha', 'beta']);
     const indexedAlpha = await runners('alpha');
     Reflect.set(store, 'listSharedRunsByScope', undefined);

@@ -1353,9 +1353,11 @@ export class FactoryOperatorService {
     const authorized = this.authorizedScopeIds(credential);
     const scopeIds =
       scopeId === undefined ? authorized : new Set(authorized.has(scopeId) ? [scopeId] : []);
+    if (!scopeIds.size) return [];
     const assignments = this.activeAssignments(scopeIds);
-    return [...scopeIds]
-      .flatMap((id) => this.store.listSharedSessions(this.tenantId, id))
+    // Session listing scans the tenant, so fetch once even when several scopes are authorized.
+    return this.store
+      .listSharedSessions(this.tenantId, scopeId)
       .filter((session) => session.status !== 'fenced' && scopeIds.has(session.scopeId))
       .map((session) =>
         this.runnerView(session as DrainableSession, assignments.get(session.sessionId) ?? [], now),
