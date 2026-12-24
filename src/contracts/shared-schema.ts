@@ -1,3 +1,4 @@
+import { Type, type TProperties, type TSchema } from '@sinclair/typebox';
 import catalog from '../../specs/026-github-crosshost-crews/contracts/mcp.schema.json';
 import { PEER_RELATION_KINDS } from '../domain/cross-crew';
 import {
@@ -30,40 +31,41 @@ import {
 } from '../domain/verification';
 
 const legacy = catalog.$defs;
-const ref = (name: string) => ({ $ref: '#/$defs/' + name });
-const values = (...choices: string[]) => ({ type: 'string', enum: choices });
-const string = (maxLength: number) => ({ type: 'string', minLength: 1, maxLength, pattern: '\\S' });
-const count = { type: 'integer', minimum: 0 };
-const issueNumber = { type: 'integer', minimum: 1 };
-const flag = { type: 'boolean' };
-const gitSha = { type: 'string', pattern: '^[a-f0-9]{40}([a-f0-9]{24})?$' };
+// Keep references local to the catalog root. Unsafe leaves resolution to the
+// existing #/$defs adapter without adding standalone identities or Ref metadata.
+const ref = (name: string) => Type.Unsafe({ $ref: '#/$defs/' + name });
+const values = (...choices: string[]) => Type.Union(choices.map((choice) => Type.Literal(choice)));
+const string = (maxLength: number) => Type.String({ minLength: 1, maxLength, pattern: '\\S' });
+const count = Type.Integer({ minimum: 0 });
+const issueNumber = Type.Integer({ minimum: 1 });
+const flag = Type.Boolean();
+const gitSha = Type.String({ pattern: '^[a-f0-9]{40}([a-f0-9]{24})?$' });
 const token = legacy.LeaseRenewInput.properties.token;
-const list = (items: object, maxItems: number) => ({ type: 'array', items, maxItems });
+const list = (items: TSchema, maxItems: number) => Type.Array(items, { maxItems });
 const object = (properties: Record<string, unknown>, required = Object.keys(properties)) => ({
-  type: 'object',
-  additionalProperties: false,
-  properties,
+  ...Type.Object(properties as TProperties, { additionalProperties: false }),
+  // Required keys are explicit in the reviewed catalog. Do not retain Optional
+  // symbols on reused properties when a later definition changes this list.
   required,
 });
-const territory = { type: 'array', items: { type: 'string' } };
+const territory = Type.Array(Type.String());
 // JSON Schema lengths count code points, but the bridge's Value.Check counts UTF-16
 // units. Count pairs and unpaired units explicitly, with disjoint alternatives so
 // oversized astral strings cannot backtrack into individual surrogate halves.
 const contracts = list(
-  {
-    type: 'string',
+  Type.String({
     minLength: 1,
     pattern:
       '^(?=[\\s\\S]*\\S)' +
       '(?:[\\uD800-\\uDBFF][\\uDC00-\\uDFFF]|[^\\uD800-\\uDBFF]|[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])){1,256}' +
       '(?![\\s\\S])',
-  },
+  }),
   32,
 );
 const crossCrewDeclarations = {
   territory,
   contracts,
-  peerRelations: { type: 'array', items: ref('PeerRelationDeclaration') },
+  peerRelations: Type.Array(ref('PeerRelationDeclaration')),
 };
 const roles = { ...legacy.GrantPutInput.properties.roles, minItems: 0, maxItems: 4 };
 const qaOnlyRoles = [
@@ -74,7 +76,7 @@ const qaOnlyRoles = [
         properties: {
           capabilities: {
             ...legacy.GrantPutInput.properties.capabilities,
-            contains: { const: 'qa' },
+            contains: Type.Literal('qa'),
           },
         },
       },
@@ -87,12 +89,7 @@ const scopeOptions = {
   baseBranch: string(255),
   strictIssueSections: flag,
   coordinationMode: { ...values('hybrid', 'team_lead'), default: 'hybrid' },
-  pactTimeoutSeconds: {
-    type: 'integer',
-    minimum: 1,
-    maximum: Number.MAX_SAFE_INTEGER,
-    default: 600,
-  },
+  pactTimeoutSeconds: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER, default: 600 }),
   evidenceOnlyPolicy: ref('EvidenceOnlyPolicy'),
   verificationPolicy: ref('VerificationPolicy'),
 };
@@ -124,7 +121,7 @@ const questionProperties = {
   impactedBoundary: string(512),
 };
 const envelope = {
-  contractVersion: { type: 'string', const: '1.0' },
+  contractVersion: Type.Literal('1.0'),
   correlationId: ref('Id'),
   requestId: ref('Id'),
 };
@@ -132,29 +129,27 @@ const reviewFinding = object(
   {
     id: ref('Id'),
     severity: values('P1', 'P2', 'P3'),
-    filePath: { anyOf: [string(4096), { type: 'null' }] },
-    line: { anyOf: [issueNumber, { type: 'null' }] },
+    filePath: Type.Union([string(4096), Type.Null()]),
+    line: Type.Union([issueNumber, Type.Null()]),
     inDiff: flag,
     title: string(200),
     detail: string(8192),
-    class: { anyOf: [values('security', 'data_loss', 'auth', 'standard'), { type: 'null' }] },
+    class: Type.Union([values('security', 'data_loss', 'auth', 'standard'), Type.Null()]),
     disposition: values('blocking', 'advisory', 'deferred'),
-    deleteOrSimplifyTarget: { anyOf: [string(4096), { type: 'null' }] },
-    sourceRedFlagCode: {
-      anyOf: [
-        values(
-          'SKIPPED_OR_FOCUSED_TEST',
-          'TYPE_OR_LINT_SUPPRESSION',
-          'EMPTY_CATCH_OR_SWALLOWED_ERROR',
-          'NEW_SOURCE_WITHOUT_TESTS',
-          'SUSPECTED_SECRET_LITERAL',
-          'SECRET_LEAK_DETECTED',
-          'UNSAFE_CLOSURE_KEYWORD',
-          'CUSTOM_QUALITY_CHECK_WARNING',
-        ),
-        { type: 'null' },
-      ],
-    },
+    deleteOrSimplifyTarget: Type.Union([string(4096), Type.Null()]),
+    sourceRedFlagCode: Type.Union([
+      values(
+        'SKIPPED_OR_FOCUSED_TEST',
+        'TYPE_OR_LINT_SUPPRESSION',
+        'EMPTY_CATCH_OR_SWALLOWED_ERROR',
+        'NEW_SOURCE_WITHOUT_TESTS',
+        'SUSPECTED_SECRET_LITERAL',
+        'SECRET_LEAK_DETECTED',
+        'UNSAFE_CLOSURE_KEYWORD',
+        'CUSTOM_QUALITY_CHECK_WARNING',
+      ),
+      Type.Null(),
+    ]),
   },
   ['id', 'severity', 'filePath', 'line', 'inDiff', 'title', 'detail'],
 );
@@ -171,7 +166,7 @@ const qaReportProperties = {
     100,
   ),
   commandEvidence: list(
-    object({ command: string(2048), exitCode: { type: 'integer' }, evidence: string(8192) }, [
+    object({ command: string(2048), exitCode: Type.Integer(), evidence: string(8192) }, [
       'command',
       'exitCode',
     ]),
@@ -183,23 +178,22 @@ const decisionProperties = {
   id: ref('Id'),
   tenantId: ref('Id'),
   crewRunId: ref('Id'),
-  taskId: { anyOf: [ref('Id'), { type: 'null' }] },
+  taskId: Type.Union([ref('Id'), Type.Null()]),
   decisionClass: values('A', 'B', 'C'),
-  question: { type: 'string' },
-  choice: { type: 'string' },
-  rationale: { type: 'string' },
-  alternativesRejected: { type: 'array', items: { type: 'string' } },
+  question: Type.String(),
+  choice: Type.String(),
+  rationale: Type.String(),
+  alternativesRejected: Type.Array(Type.String()),
   decidedBy: ref('Id'),
   createdAt: ref('Time'),
   attempt: count,
 };
-const taskDecisions = {
-  type: 'array',
-  items: object(
+const taskDecisions = Type.Array(
+  object(
     decisionProperties,
     Object.keys(decisionProperties).filter((key) => key !== 'attempt'),
   ),
-};
+);
 const crossCrewDependencyTerms = {
   dependentRunId: ref('Id'),
   dependentTaskId: ref('Id'),
@@ -216,7 +210,7 @@ const crossCrewPactProperties = {
   targetRunId: ref('Id'),
   arbiterMode: values('hybrid', 'team_lead'),
   state: values('proposed', 'countered', 'accepted', 'rejected', 'escalated', 'superseded'),
-  round: { type: 'integer', minimum: 1, maximum: 2 },
+  round: Type.Integer({ minimum: 1, maximum: 2 }),
   expiresAt: ref('Time'),
   decidedBy: ref('Id'),
   createdAt: ref('Time'),
@@ -225,42 +219,41 @@ const crossCrewPactProperties = {
 const crossCrewPactRequired = Object.keys(crossCrewPactProperties).filter(
   (key) => key !== 'decidedBy',
 );
-const pactDependencies = { type: 'array', items: ref('CrossCrewDependencyTerms') };
+const pactDependencies = Type.Array(ref('CrossCrewDependencyTerms'));
 const crossCrewPactTerms = {
-  sequence: object({ reason: { type: 'string' }, dependencies: pactDependencies }),
+  sequence: object({ reason: Type.String(), dependencies: pactDependencies }),
   deduplicate: object(
     {
-      reason: { type: 'string' },
-      taskIds: { type: 'array', items: ref('Id') },
+      reason: Type.String(),
+      taskIds: Type.Array(ref('Id')),
       dependencies: pactDependencies,
     },
     ['reason', 'taskIds'],
   ),
   partition: object({
-    reason: { type: 'string' },
-    partitions: {
-      type: 'array',
-      items: object({ runId: ref('Id'), taskIds: { type: 'array', items: ref('Id') }, territory }, [
+    reason: Type.String(),
+    partitions: Type.Array(
+      object({ runId: ref('Id'), taskIds: Type.Array(ref('Id')), territory }, [
         'runId',
         'territory',
       ]),
-    },
+    ),
   }),
   shared_contract: object({
-    reason: { type: 'string' },
-    contracts: { type: 'array', items: { type: 'string' } },
+    reason: Type.String(),
+    contracts: Type.Array(Type.String()),
   }),
   escalate: object({
-    reason: { type: 'string' },
+    reason: Type.String(),
     reasonCategory,
-    question: { type: 'string' },
-    impactedBoundary: { type: 'string' },
+    question: Type.String(),
+    impactedBoundary: Type.String(),
   }),
 };
 function forbid(...fields: string[]) {
   return { not: { anyOf: fields.map((field) => ({ required: [field] })) } };
 }
-const isQa = { properties: { kind: { const: 'qa' } } };
+const isQa = { properties: { kind: Type.Literal('qa') } };
 function withQaBinding(
   schema: typeof legacy.ClaimInput | typeof legacy.LeaseRenewInput | typeof legacy.LeaseSummary,
   shaField: 'expectedIntegrationSha' | 'reviewedIntegrationSha',
@@ -277,7 +270,7 @@ function withQaBinding(
           required: [attemptField, shaField],
           ...forbid(...qaForbidden),
           ...(schema === legacy.LeaseRenewInput
-            ? { properties: { processState: { const: 'running' } } }
+            ? { properties: { processState: Type.Literal('running') } }
             : {}),
         },
         else: { ...forbid(shaField), allOf: schema.allOf },
@@ -293,21 +286,21 @@ const statusView = {
     stage: values('clarifying', 'queued', 'in_dev', 'in_review', 'in_qa', 'delivered'),
     waitReason,
     ownerNeeded: flag,
-    questions: { type: 'array', items: ref('QuestionThreadView') },
+    questions: Type.Array(ref('QuestionThreadView')),
     qaAttempt: count,
     qaState: values('idle', 'in_qa', 'passed', 'failed'),
     reviewedIntegrationSha: gitSha,
-    qaReports: { type: 'array', items: ref('QaVerificationReport') },
+    qaReports: Type.Array(ref('QaVerificationReport')),
     deliveryPr: ref('DeliveryPullRequest'),
-    followUpIssues: { type: 'array', items: ref('FollowUpIssueRecord') },
+    followUpIssues: Type.Array(ref('FollowUpIssueRecord')),
     decisionsDigest: taskDecisions,
     ...crossCrewDeclarations,
     coordinationMode: scopeOptions.coordinationMode,
     pactTimeoutSeconds: scopeOptions.pactTimeoutSeconds,
-    pacts: { type: 'array', items: ref('CrossCrewPact') },
-    dependencies: { type: 'array', items: ref('CrossCrewDependency') },
+    pacts: Type.Array(ref('CrossCrewPact')),
+    dependencies: Type.Array(ref('CrossCrewDependency')),
     effectiveVerificationPolicy: ref('EffectiveVerificationPolicy'),
-    qaChecks: { type: 'array', items: ref('VerificationCheckId'), uniqueItems: true },
+    qaChecks: Type.Array(ref('VerificationCheckId'), { uniqueItems: true }),
     suspectVerificationJobs: list(ref('SuspectVerificationJobView'), 200),
   },
 };
@@ -321,70 +314,49 @@ const qaBusProperties = {
   attempt: count,
   reviewedIntegrationSha: gitSha,
 };
-const candidateRef = {
-  type: 'string',
+const candidateRef = Type.String({
   minLength: 73,
   maxLength: 512,
   pattern:
     '^refs/postbox/candidates/(?!.*(?:\\.\\.|\\.lock(?:/|$)))[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?/[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?/[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?/a(?:0|[1-9][0-9]*)/[a-f0-9]{40}(?:[a-f0-9]{24})?$',
-};
+});
 const verificationStageTargetRules = [
   {
-    if: { properties: { stage: { const: 'qa' } } },
+    if: { properties: { stage: Type.Literal('qa') } },
     then: {
       properties: {
-        target: {
-          type: 'object',
-          required: ['kind'],
-          properties: { kind: { const: 'integrated_qa' } },
-        },
+        target: Type.Object({ kind: Type.Literal('integrated_qa') }),
       },
     },
     else: {
       properties: {
-        target: {
-          type: 'object',
-          required: ['kind'],
-          properties: { kind: { const: 'candidate' } },
-        },
+        target: Type.Object({ kind: Type.Literal('candidate') }),
       },
     },
   },
 ];
 const checkVerificationRules = [
   {
-    if: { required: ['verification'], properties: { status: { const: 'pass' } } },
+    if: { required: ['verification'], properties: { status: Type.Literal('pass') } },
     then: {
       properties: {
-        verification: {
-          type: 'object',
-          required: ['outcome'],
-          properties: { outcome: { const: 'pass' } },
-        },
+        verification: Type.Object({ outcome: Type.Literal('pass') }),
       },
     },
   },
   {
-    if: { required: ['verification'], properties: { status: { const: 'fail' } } },
+    if: { required: ['verification'], properties: { status: Type.Literal('fail') } },
     then: {
       properties: {
-        verification: {
-          type: 'object',
-          required: ['outcome'],
-          properties: { outcome: { const: 'assertion_failure' } },
-        },
+        verification: Type.Object({ outcome: Type.Literal('assertion_failure') }),
       },
     },
   },
   {
-    if: { required: ['verification'], properties: { status: { const: 'pending' } } },
+    if: { required: ['verification'], properties: { status: Type.Literal('pending') } },
     then: {
       properties: {
-        verification: {
-          type: 'object',
-          required: ['outcome'],
-          properties: { outcome: values('unavailable', 'unknown') },
-        },
+        verification: Type.Object({ outcome: values('unavailable', 'unknown') }),
       },
     },
   },
@@ -394,14 +366,7 @@ function verificationStageRule(stage: 'work' | 'review' | 'qa') {
     if: { required: ['verificationResults'] },
     then: {
       properties: {
-        verificationResults: {
-          type: 'array',
-          items: {
-            type: 'object',
-            required: ['stage'],
-            properties: { stage: { const: stage } },
-          },
-        },
+        verificationResults: Type.Array(Type.Object({ stage: Type.Literal(stage) })),
       },
     },
   };
@@ -412,17 +377,12 @@ function positiveVerificationPassRule(
   stage: 'work' | 'review' | 'qa',
 ) {
   return {
-    if: { required: ['verificationResults'], properties: { [field]: { const: positiveValue } } },
+    if: { required: ['verificationResults'], properties: { [field]: Type.Literal(positiveValue) } },
     then: {
       properties: {
-        verificationResults: {
-          type: 'array',
-          items: {
-            type: 'object',
-            required: ['outcome', 'stage'],
-            properties: { outcome: { const: 'pass' }, stage: { const: stage } },
-          },
-        },
+        verificationResults: Type.Array(
+          Type.Object({ outcome: Type.Literal('pass'), stage: Type.Literal(stage) }),
+        ),
       },
     },
   };
@@ -440,19 +400,19 @@ const verificationCheckInputProperties = {
 };
 const verificationOutcomeReasonRules = [
   {
-    if: { properties: { outcome: { const: 'pass' } } },
+    if: { properties: { outcome: Type.Literal('pass') } },
     then: { properties: { reason: values(...PASS_VERIFICATION_REASONS) } },
   },
   {
-    if: { properties: { outcome: { const: 'assertion_failure' } } },
+    if: { properties: { outcome: Type.Literal('assertion_failure') } },
     then: { properties: { reason: values(...ASSERTION_FAILURE_REASONS) } },
   },
   {
-    if: { properties: { outcome: { const: 'unavailable' } } },
+    if: { properties: { outcome: Type.Literal('unavailable') } },
     then: { properties: { reason: values(...UNAVAILABLE_VERIFICATION_REASONS) } },
   },
   {
-    if: { properties: { outcome: { const: 'unknown' } } },
+    if: { properties: { outcome: Type.Literal('unknown') } },
     then: { properties: { reason: values(...UNKNOWN_VERIFICATION_REASONS) } },
   },
 ];
@@ -467,7 +427,7 @@ const optionalVerificationBindings = {
 const extendedDefinitions: Record<string, unknown> = {
   VerificationStage: values(...VERIFICATION_STAGES),
   VerificationCandidateIdentity: object({
-    kind: { type: 'string', const: 'candidate' },
+    kind: Type.Literal('candidate'),
     scopeId: ref('Id'),
     runId: ref('Id'),
     taskId: ref('Id'),
@@ -480,16 +440,16 @@ const extendedDefinitions: Record<string, unknown> = {
     sourceDigest: ref('Digest'),
   }),
   VerificationQaIdentity: object({
-    kind: { type: 'string', const: 'integrated_qa' },
+    kind: Type.Literal('integrated_qa'),
     scopeId: ref('Id'),
     runId: ref('Id'),
     qaAttempt: count,
     integratedCommitSha: gitSha,
     integratedTreeSha: gitSha,
   }),
-  VerificationTargetIdentity: {
+  VerificationTargetIdentity: Type.Unsafe({
     oneOf: [ref('VerificationCandidateIdentity'), ref('VerificationQaIdentity')],
-  },
+  }),
   VerificationRequiredCheck: object({
     checkId: string(128),
     stage: ref('VerificationStage'),
@@ -516,7 +476,7 @@ const extendedDefinitions: Record<string, unknown> = {
   VerificationCandidateReceipt: object({
     candidate: ref('VerificationCandidateIdentity'),
     ref: candidateRef,
-    durability: { type: 'string', const: 'local_only' },
+    durability: Type.Literal('local_only'),
     preservedAt: ref('Time'),
     receiptDigest: ref('Digest'),
   }),
@@ -537,7 +497,7 @@ const extendedDefinitions: Record<string, unknown> = {
       tenantId: ref('Id'),
       scopeId: ref('Id'),
       state: values('waiting', 'satisfied', 'upstream_failed', 'cancelled'),
-      satisfiedBranch: { type: 'string' },
+      satisfiedBranch: Type.String(),
       satisfiedSha: gitSha,
       createdAt: ref('Time'),
       updatedAt: ref('Time'),
@@ -552,15 +512,15 @@ const extendedDefinitions: Record<string, unknown> = {
       'updatedAt',
     ],
   ),
-  CrossCrewPact: {
+  CrossCrewPact: Type.Unsafe({
     oneOf: Object.entries(crossCrewPactTerms).map(([kind, terms]) =>
-      object({ ...crossCrewPactProperties, kind: { type: 'string', const: kind }, terms }, [
+      object({ ...crossCrewPactProperties, kind: Type.Literal(kind), terms }, [
         ...crossCrewPactRequired,
         'kind',
         'terms',
       ]),
     ),
-  },
+  }),
   BlackboardInput: {
     ...object(
       {
@@ -584,8 +544,8 @@ const extendedDefinitions: Record<string, unknown> = {
     {
       taskId: ref('Id'),
       key: ref('Id'),
-      title: { type: 'string', maxLength: 256 },
-      description: { type: 'string', maxLength: 768 },
+      title: Type.String({ maxLength: 256 }),
+      description: Type.String({ maxLength: 768 }),
       state: values(
         'blocked',
         'ready',
@@ -595,8 +555,8 @@ const extendedDefinitions: Record<string, unknown> = {
         'failed',
         'needs_human',
       ),
-      territory: list({ type: 'string', maxLength: 1024 }, 32),
-      contracts: list({ type: 'string', maxLength: 1024 }, 32),
+      territory: list(Type.String({ maxLength: 1024 }), 32),
+      contracts: list(Type.String({ maxLength: 1024 }), 32),
       dependsOn: list(ref('Id'), 32),
     },
     ['taskId', 'key', 'title', 'state', 'territory', 'contracts', 'dependsOn'],
@@ -608,11 +568,11 @@ const extendedDefinitions: Record<string, unknown> = {
   BlackboardRunEntry: object(
     {
       runId: ref('Id'),
-      title: { type: 'string', maxLength: 256 },
+      title: Type.String({ maxLength: 256 }),
       state: legacy.RunView.properties.state,
       stage: statusView.properties.stage,
-      territory: list({ type: 'string', maxLength: 1024 }, 32),
-      contracts: list({ type: 'string', maxLength: 1024 }, 32),
+      territory: list(Type.String({ maxLength: 1024 }), 32),
+      contracts: list(Type.String({ maxLength: 1024 }), 32),
       tasks: list(ref('BlackboardTaskEntry'), 20),
       decisions: list(ref('BlackboardDecisionEntry'), 20),
       integrationBranch: string(1024),
@@ -636,7 +596,7 @@ const extendedDefinitions: Record<string, unknown> = {
   ProjectBlackboardSnapshot: object({
     scopeId: ref('Id'),
     generatedAt: ref('Time'),
-    entries: { type: 'array', items: ref('BlackboardRunEntry') },
+    entries: Type.Array(ref('BlackboardRunEntry')),
   }),
   PeerRelationDeclaration: object(
     {
@@ -675,7 +635,7 @@ const extendedDefinitions: Record<string, unknown> = {
     }),
     allOf: [
       {
-        if: { properties: { enabled: { const: true } } },
+        if: { properties: { enabled: Type.Literal(true) } },
         then: {
           properties: {
             allowedCategories: {
@@ -696,17 +656,16 @@ const extendedDefinitions: Record<string, unknown> = {
     requiredChecks: { ...list(string(128), 32), minItems: 1, uniqueItems: true },
   }),
   PlacementRole: values(...PLACEMENT_ROLES),
-  VerificationCheckId: {
-    type: 'string',
+  VerificationCheckId: Type.String({
     minLength: 1,
     maxLength: MAX_CHECK_ID_LENGTH,
     pattern: '^[A-Za-z0-9._:/-]+$',
-  },
+  }),
   VerificationRuleMatch: {
     ...object(
       {
-        labels: { type: 'array', items: string(128) },
-        paths: { type: 'array', items: string(MAX_GLOB_PATTERN_LENGTH) },
+        labels: Type.Array(string(128)),
+        paths: Type.Array(string(MAX_GLOB_PATTERN_LENGTH)),
         roles: {
           ...list(ref('PlacementRole'), PLACEMENT_ROLES.length),
           minItems: 1,
@@ -737,23 +696,20 @@ const extendedDefinitions: Record<string, unknown> = {
     ),
     anyOf: [{ required: ['requireCapabilities'] }, { required: ['requireChecks'] }],
   },
-  ReadinessTime: {
-    type: 'string',
+  ReadinessTime: Type.String({
     format: 'date-time',
     pattern: '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,9})?(?:Z|[+-]\\d{2}:\\d{2})$',
-  },
-  VerificationVersionToken: {
-    type: 'string',
+  }),
+  VerificationVersionToken: Type.String({
     minLength: 1,
     maxLength: 128,
     pattern: '^[A-Za-z0-9._:/-]+$',
-  },
-  CapabilityTag: {
-    type: 'string',
+  }),
+  CapabilityTag: Type.String({
     minLength: 1,
     maxLength: MAX_CAPABILITY_TAG_LENGTH,
     pattern: '^[A-Za-z0-9._:/-]+$',
-  },
+  }),
   VerificationReadinessOffer: object({
     scopeId: ref('Id'),
     checkId: ref('VerificationCheckId'),
@@ -785,15 +741,17 @@ const extendedDefinitions: Record<string, unknown> = {
     {
       policyVersion: string(128),
       rules: list(ref('VerificationRule'), MAX_PLACEMENT_RULES),
-      checks: {
-        type: 'object',
-        additionalProperties: false,
-        maxProperties: MAX_CHECK_PINS,
-        patternProperties: {
-          [`^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9._:/-]{1,${MAX_CHECK_ID_LENGTH}}$`]:
-            ref('VerificationCheckPin'),
+      checks: Type.Object(
+        {},
+        {
+          additionalProperties: false,
+          maxProperties: MAX_CHECK_PINS,
+          patternProperties: {
+            [`^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9._:/-]{1,${MAX_CHECK_ID_LENGTH}}$`]:
+              ref('VerificationCheckPin'),
+          },
         },
-      },
+      ),
     },
     ['rules'],
   ),
@@ -801,19 +759,21 @@ const extendedDefinitions: Record<string, unknown> = {
     policyVersion: string(128),
     policyDigest: ref('Digest'),
     rules: list(ref('VerificationRule'), MAX_PLACEMENT_RULES),
-    checks: {
-      type: 'object',
-      additionalProperties: false,
-      maxProperties: MAX_CHECK_PINS,
-      patternProperties: {
-        [`^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9._:/-]{1,${MAX_CHECK_ID_LENGTH}}$`]:
-          ref('VerificationCheckPin'),
+    checks: Type.Object(
+      {},
+      {
+        additionalProperties: false,
+        maxProperties: MAX_CHECK_PINS,
+        patternProperties: {
+          [`^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9._:/-]{1,${MAX_CHECK_ID_LENGTH}}$`]:
+            ref('VerificationCheckPin'),
+        },
       },
-    },
+    ),
     stageChecks: object({
-      work: { type: 'array', items: ref('VerificationCheckId'), uniqueItems: true },
-      review: { type: 'array', items: ref('VerificationCheckId'), uniqueItems: true },
-      qa: { type: 'array', items: ref('VerificationCheckId'), uniqueItems: true },
+      work: Type.Array(ref('VerificationCheckId'), { uniqueItems: true }),
+      review: Type.Array(ref('VerificationCheckId'), { uniqueItems: true }),
+      qa: Type.Array(ref('VerificationCheckId'), { uniqueItems: true }),
     }),
   }),
   RunnerConfiguration: {
@@ -838,7 +798,7 @@ const extendedDefinitions: Record<string, unknown> = {
     allOf: [
       {
         if: {
-          properties: { deliveryMode: { const: 'evidence_only' } },
+          properties: { deliveryMode: Type.Literal('evidence_only') },
           required: ['deliveryMode'],
         },
         then: { required: ['evidenceOnlyDeclaration'] },
@@ -937,7 +897,7 @@ const extendedDefinitions: Record<string, unknown> = {
     allOf: [
       ...legacy.OutcomeInput.allOf,
       {
-        if: { properties: { outcome: { const: 'deferred_verification' } } },
+        if: { properties: { outcome: Type.Literal('deferred_verification') } },
         then: {
           required: [
             'baseSha',
@@ -971,24 +931,22 @@ const extendedDefinitions: Record<string, unknown> = {
       verificationStageRule('work'),
       positiveVerificationPassRule('outcome', 'completed', 'work'),
       {
-        if: { required: ['checks'], properties: { outcome: { const: 'completed' } } },
+        if: { required: ['checks'], properties: { outcome: Type.Literal('completed') } },
         then: {
           properties: {
-            checks: {
-              type: 'array',
-              items: {
+            checks: Type.Array(
+              Type.Unsafe({
                 if: { required: ['verification'] },
                 then: {
                   properties: {
-                    verification: {
-                      type: 'object',
-                      required: ['outcome', 'stage'],
-                      properties: { outcome: { const: 'pass' }, stage: { const: 'work' } },
-                    },
+                    verification: Type.Object({
+                      outcome: Type.Literal('pass'),
+                      stage: Type.Literal('work'),
+                    }),
                   },
                 },
-              },
-            },
+              }),
+            ),
           },
         },
       },
@@ -1013,7 +971,7 @@ const extendedDefinitions: Record<string, unknown> = {
     },
     allOf: [
       {
-        if: { properties: { decision: { const: 'BLOCKED_VERIFICATION' } } },
+        if: { properties: { decision: Type.Literal('BLOCKED_VERIFICATION') } },
         then: {
           required: ['unavailableCheckIds'],
           properties: {
@@ -1022,7 +980,7 @@ const extendedDefinitions: Record<string, unknown> = {
         },
       },
       {
-        if: { properties: { decision: { const: 'SHIP' } } },
+        if: { properties: { decision: Type.Literal('SHIP') } },
         then: {
           not: { required: ['unavailableCheckIds'] },
         },
@@ -1044,8 +1002,8 @@ const extendedDefinitions: Record<string, unknown> = {
       decisions: taskDecisions,
       deliveryMode: ref('TaskDeliveryMode'),
       evidenceOnlyDeclaration: ref('EvidenceOnlyDeclaration'),
-      workChecks: { type: 'array', items: ref('VerificationCheckId'), uniqueItems: true },
-      reviewChecks: { type: 'array', items: ref('VerificationCheckId'), uniqueItems: true },
+      workChecks: Type.Array(ref('VerificationCheckId'), { uniqueItems: true }),
+      reviewChecks: Type.Array(ref('VerificationCheckId'), { uniqueItems: true }),
     },
   },
   ExecutionAssignment: {
@@ -1069,7 +1027,7 @@ const extendedDefinitions: Record<string, unknown> = {
   },
   QaAssignment: object({
     assignmentId: ref('Id'),
-    kind: { const: 'qa' },
+    kind: Type.Literal('qa'),
     runId: ref('Id'),
     attempt: count,
     reviewedIntegrationSha: gitSha,
@@ -1089,7 +1047,7 @@ const extendedDefinitions: Record<string, unknown> = {
     continuousDeadlineAt: ref('Time'),
     renewBy: ref('Time'),
   }),
-  AssignmentView: { oneOf: [...legacy.AssignmentView.oneOf, ref('QaAssignment')] },
+  AssignmentView: Type.Unsafe({ oneOf: [...legacy.AssignmentView.oneOf, ref('QaAssignment')] }),
   RunView: statusView,
   StatusView: statusView,
   ChildResultBinding: object(
@@ -1129,8 +1087,8 @@ const extendedDefinitions: Record<string, unknown> = {
           properties: {
             blocker: {
               properties: {
-                classification: { const: 'in_scope_prerequisite' },
-                affectedTaskIds: { type: 'array', items: ref('Id'), minItems: 1, maxItems: 1 },
+                classification: Type.Literal('in_scope_prerequisite'),
+                affectedTaskIds: Type.Array(ref('Id'), { minItems: 1, maxItems: 1 }),
               },
             },
           },
@@ -1145,9 +1103,9 @@ const extendedDefinitions: Record<string, unknown> = {
         correlationId: ref('Id'),
         scopeId: ref('Id'),
         runId: ref('Id'),
-        summary: { type: 'string', minLength: 1, maxLength: 2048 },
+        summary: Type.String({ minLength: 1, maxLength: 2048 }),
         createdAt: ref('Time'),
-        kind: { const: 'child_results_ready' },
+        kind: Type.Literal('child_results_ready'),
         planningAttempt: count,
         taskId: ref('Id'),
         attempt: count,
@@ -1187,29 +1145,29 @@ const extendedDefinitions: Record<string, unknown> = {
     ),
     allOf: [
       {
-        if: { properties: { outcome: { const: 'completed' } } },
+        if: { properties: { outcome: Type.Literal('completed') } },
         then: forbid('failureCause'),
       },
     ],
   },
-  BusEnvelope: {
+  BusEnvelope: Type.Unsafe({
     oneOf: [
       ...legacy.BusEnvelope.oneOf,
       object({
         ...qaBusProperties,
-        kind: { const: 'qa_available' },
+        kind: Type.Literal('qa_available'),
         capabilities: legacy.DiscoveryBusEnvelope.properties.capabilities,
       }),
       object({
         ...qaBusProperties,
         kind: values('qa_assigned', 'assignment_fenced'),
-        assignmentKind: { const: 'qa' },
+        assignmentKind: Type.Literal('qa'),
         assignmentId: ref('Id'),
         generation: count,
       }),
       ref('ChildResultsReadyBusEnvelope'),
     ],
-  },
+  }),
   QuestionAskInput: {
     ...object({ ...envelope, ...questionProperties, sessionId: ref('Id'), generation: count }, [
       ...Object.keys(envelope),
@@ -1252,7 +1210,7 @@ const extendedDefinitions: Record<string, unknown> = {
   QuestionSyncView: object(
     {
       runId: ref('Id'),
-      questions: { type: 'array', items: ref('QuestionThreadView') },
+      questions: Type.Array(ref('QuestionThreadView')),
       waitReason,
       ownerNeeded: flag,
     },
@@ -1294,7 +1252,7 @@ const extendedDefinitions: Record<string, unknown> = {
     ),
     allOf: [
       {
-        if: { properties: { verdict: { const: 'QA_BLOCKED_VERIFICATION' } } },
+        if: { properties: { verdict: Type.Literal('QA_BLOCKED_VERIFICATION') } },
         then: {
           required: ['unavailableCheckIds'],
           properties: {
@@ -1303,7 +1261,7 @@ const extendedDefinitions: Record<string, unknown> = {
         },
       },
       {
-        if: { properties: { verdict: { const: 'QA_PASS' } } },
+        if: { properties: { verdict: Type.Literal('QA_PASS') } },
         then: {
           not: { required: ['unavailableCheckIds'] },
         },
@@ -1329,7 +1287,7 @@ const extendedDefinitions: Record<string, unknown> = {
   DeliveryPullRequest: object({
     runId: ref('Id'),
     prNumber: issueNumber,
-    prUrl: { type: 'string', format: 'uri' },
+    prUrl: Type.String({ format: 'uri' }),
     headBranch: string(255),
     headSha: gitSha,
     baseBranch: string(255),
@@ -1339,7 +1297,7 @@ const extendedDefinitions: Record<string, unknown> = {
     findingId: ref('Id'),
     issueId: ref('RemoteId'),
     issueNumber,
-    issueUrl: { type: 'string', format: 'uri' },
+    issueUrl: Type.String({ format: 'uri' }),
   }),
   VerificationJobState: values(...VERIFICATION_JOB_STATES),
   VerificationJobGenerationState: values(...VERIFICATION_JOB_GENERATION_STATES),
@@ -1374,7 +1332,7 @@ const extendedDefinitions: Record<string, unknown> = {
   ),
   AcceptedVerificationAttestation: object({
     keyId: string(128),
-    algorithm: { type: 'string', const: 'ed25519' },
+    algorithm: Type.Literal('ed25519'),
     nonceHash: ref('Digest'),
     issuedAt: ref('ReadinessTime'),
     executorRef: string(256),
@@ -1524,19 +1482,21 @@ const extendedDefinitions: Record<string, unknown> = {
     allowedProfileDigests: { ...list(ref('Digest'), MAX_CHECK_PINS), uniqueItems: true },
     allowedSandboxBoundaryIds: { ...list(string(256), 64), uniqueItems: true },
     expiresAt: ref('ReadinessTime'),
-    revokedAt: { anyOf: [ref('ReadinessTime'), { type: 'null' }] },
+    revokedAt: Type.Union([ref('ReadinessTime'), Type.Null()]),
   }),
   VerificationEvidenceManifestEntry: object({
     kind: string(128),
-    digests: {
-      type: 'object',
-      additionalProperties: false,
-      minProperties: 1,
-      maxProperties: 64,
-      patternProperties: {
-        '^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9._:/-]{1,128}$': ref('Digest'),
+    digests: Type.Object(
+      {},
+      {
+        additionalProperties: false,
+        minProperties: 1,
+        maxProperties: 64,
+        patternProperties: {
+          '^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9._:/-]{1,128}$': ref('Digest'),
+        },
       },
-    },
+    ),
   }),
   VerificationReprobeReceipt: {
     ...object({
@@ -1553,28 +1513,28 @@ const extendedDefinitions: Record<string, unknown> = {
     }),
     allOf: [
       {
-        if: { properties: { status: { const: 'ready' } } },
+        if: { properties: { status: Type.Literal('ready') } },
         then: {
           properties: {
-            outcome: { const: 'pass' },
+            outcome: Type.Literal('pass'),
             reason: values(...PASS_VERIFICATION_REASONS),
           },
         },
       },
       {
-        if: { properties: { status: { const: 'unavailable' } } },
+        if: { properties: { status: Type.Literal('unavailable') } },
         then: {
           properties: {
-            outcome: { const: 'unavailable' },
+            outcome: Type.Literal('unavailable'),
             reason: values(...UNAVAILABLE_VERIFICATION_REASONS),
           },
         },
       },
       {
-        if: { properties: { status: { const: 'unknown' } } },
+        if: { properties: { status: Type.Literal('unknown') } },
         then: {
           properties: {
-            outcome: { const: 'unknown' },
+            outcome: Type.Literal('unknown'),
             reason: values(...UNKNOWN_VERIFICATION_REASONS),
           },
         },
@@ -1583,7 +1543,7 @@ const extendedDefinitions: Record<string, unknown> = {
   },
   VerificationAttestation: object({
     keyId: string(128),
-    algorithm: { type: 'string', const: 'ed25519' },
+    algorithm: Type.Literal('ed25519'),
     nonce: string(256),
     issuedAt: ref('ReadinessTime'),
     executorRef: string(256),
@@ -1844,10 +1804,88 @@ const extendedDefinitions: Record<string, unknown> = {
   ),
 };
 
-export const sharedSchemaDefinitions: Record<string, unknown> = {
-  ...legacy,
-  ...extendedDefinitions,
-};
+/** Build the inherited catalog and constraint fragments with the same TypeBox
+ * primitives as the extensions. Walk schema keywords only, leaving annotations
+ * and literal data intact. Object.entries deliberately drops source symbols so
+ * each builder supplies its own kind, without stale Optional or Union metadata.
+ *
+ * Conditional fragments rely on types enforced by their enclosing contracts.
+ * Make those types and required-key declarations explicit for strict Ajv, while
+ * keeping fragments open and preserving anyOf/oneOf and local references.
+ */
+function catalogSchema(value: unknown): TSchema {
+  const schema = Object.fromEntries(Object.entries(value as Record<string, unknown>));
+  for (const keyword of ['properties', 'patternProperties'] as const) {
+    if (schema[keyword]) {
+      schema[keyword] = Object.fromEntries(
+        Object.entries(schema[keyword] as Record<string, unknown>).map(([key, child]) => [
+          key,
+          catalogSchema(child),
+        ]),
+      );
+    }
+  }
+  for (const keyword of [
+    'items',
+    'contains',
+    'additionalProperties',
+    'propertyNames',
+    'not',
+    'if',
+    'then',
+    'else',
+  ]) {
+    if (schema[keyword] && typeof schema[keyword] === 'object')
+      schema[keyword] = catalogSchema(schema[keyword]);
+  }
+  for (const keyword of ['allOf', 'anyOf', 'oneOf']) {
+    if (Array.isArray(schema[keyword])) schema[keyword] = schema[keyword].map(catalogSchema);
+  }
+  if (typeof schema.$ref === 'string') return Type.Unsafe(schema);
+  if (schema.const !== undefined)
+    return Type.Literal(schema.const as string | number | boolean, schema);
+  if (Array.isArray(schema.enum)) {
+    const { enum: choices, ...options } = schema;
+    return Type.Union(
+      (choices as (string | number | boolean)[]).map((choice) => Type.Literal(choice)),
+      options,
+    );
+  }
+  const type =
+    schema.type ??
+    (schema.properties || schema.required
+      ? 'object'
+      : schema.minimum !== undefined || schema.maximum !== undefined
+        ? 'number'
+        : schema.contains
+          ? 'array'
+          : undefined);
+  if (type === 'object') {
+    const required = (schema.required as string[]) ?? [];
+    const properties = {
+      ...Object.fromEntries(required.map((key) => [key, Type.Unsafe({})])),
+      ...(schema.properties as TProperties),
+    };
+    return { ...Type.Object(properties, schema), required };
+  }
+  if (type === 'array') return Type.Array((schema.items as TSchema) ?? Type.Unsafe({}), schema);
+  if (type === 'string') return Type.String(schema);
+  if (type === 'integer') return Type.Integer(schema);
+  if (type === 'number') return Type.Number(schema);
+  if (type === 'boolean') return Type.Boolean(schema);
+  if (type === 'null') return Type.Null(schema);
+  if (Array.isArray(schema.anyOf)) return Type.Union(schema.anyOf as TSchema[], schema);
+  // TypeBox unions emit anyOf; preserve exclusive oneOf and conditional-only
+  // fragments verbatim for the existing shared.ts adapter and JSON Schema tools.
+  return Type.Unsafe(schema);
+}
+
+export const sharedSchemaDefinitions: Record<string, TSchema> = Object.fromEntries(
+  Object.entries({ ...legacy, ...extendedDefinitions }).map(([name, schema]) => [
+    name,
+    catalogSchema(schema),
+  ]),
+);
 
 export const sharedOperationDefinitions = {
   admit: 'AdmitInput',
