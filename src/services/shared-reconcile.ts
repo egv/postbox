@@ -376,6 +376,8 @@ export class SharedReconciler {
             leader();
           };
           const allowed = scopes.filter((s) => s.integrationId === integrationId);
+          const queuedWebhooks = this.store.listSharedWebhooks(this.tenantId, integrationId);
+          const consumedScopes = new Set<string>();
           let complete = true;
           let authorized = false;
           for (const scope of allowed) {
@@ -412,13 +414,13 @@ export class SharedReconciler {
                 watch.credential,
                 authorize,
                 budget,
+                queuedWebhooks,
               );
               budget -= result.attempted;
               complete = complete && result.complete;
             } else complete = false;
             if (project) {
               const authorize = guard('reconcile', project.credential);
-              const queuedWebhooks = this.store.listSharedWebhooks(this.tenantId, integrationId);
               for (const run of this.store
                 .listSharedRuns(this.tenantId)
                 .filter((r) => r.scopeId === scope.scopeId)) {
@@ -429,17 +431,36 @@ export class SharedReconciler {
               authorize();
               this.delegated.sweepVerificationRecovery?.();
             }
+            if (watch) consumedScopes.add(scope.scopeId);
           }
           if (!authorized)
             throw new PostboxError('FORBIDDEN', 'delegated scope permissions required');
           verifyCredential();
           this.store.transaction(() => {
             fence();
-            if (complete)
-              for (const delivery of this.store.listSharedWebhooks(this.tenantId, integrationId)) {
-                delivery.state = 'processed';
-                this.store.putSharedWebhook(delivery);
+            // Captured hints are durable in discovery progress even while admissions wait.
+            // Leave arrivals during this pass queued for the next discovery/projection pass.
+            for (const delivery of queuedWebhooks) {
+              if (
+                !allowed
+                  .filter(
+                    (scope) =>
+                      scope.installationId === delivery.installationId &&
+                      delivery.repositoryIds.includes(scope.repositoryId),
+                  )
+                  .every((scope) => consumedScopes.has(scope.scopeId))
+              )
+                continue;
+              const current = this.store.getSharedWebhook(
+                this.tenantId,
+                integrationId,
+                delivery.deliveryId,
+              );
+              if (current?.state === 'queued') {
+                current.state = 'processed';
+                this.store.putSharedWebhook(current);
               }
+            }
             const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId)!;
             const rateLimited =
               lease.lastError === 'RATE_LIMITED' &&
@@ -528,13 +549,20 @@ export class SharedReconciler {
         fence();
         blockers.set(issue.id, issue);
       }
-      for (const id of new Set(dependencyIds)) {
-        if (blockers.has(id)) continue;
-        // Native relationships carry remote issue IDs, not repository issue numbers.
-        const issue = await github.findIssue(scope, id);
+      // Native relationships carry remote IDs. Partial scans can resolve them without
+      // requiring listIssues/findIssue to enumerate the entire repository successfully.
+      const unresolved = new Set(dependencyIds.filter((id) => !blockers.has(id)));
+      let nextPage: number | undefined = 1;
+      while (unresolved.size && nextPage !== undefined) {
+        const chunk = await github.scanIssues(scope, nextPage, fence);
         fence();
-        blockers.set(issue.id, issue);
+        for (const issue of chunk.issues) {
+          if (!unresolved.delete(issue.id)) continue;
+          blockers.set(issue.id, issue);
+        }
+        nextPage = chunk.nextPage;
       }
+      if (unresolved.size) return false;
     } catch (error) {
       // An unavailable blocker is not evidence that the candidate parent is unavailable.
       if (error instanceof GitHubIssueUnavailable) return false;
@@ -564,6 +592,10 @@ export class SharedReconciler {
     credential: SharedCredential,
     fence: () => void,
     budget: number,
+    queuedWebhooks: readonly SharedWebhookRecord[] = this.store.listSharedWebhooks(
+      this.tenantId,
+      scope.integrationId,
+    ),
   ) {
     const github = this.config.github;
     if (!github) throw new PostboxError('UNSUPPORTED_CAPABILITY', 'GitHub integration unavailable');
@@ -585,18 +617,47 @@ export class SharedReconciler {
             scanComplete: false,
             pending: [],
           };
+    let savedRetries = new Map(
+      progress.pending.map((candidate) => [candidate.input.requestId, candidate.retryAt]),
+    );
     const save = () => {
       fence();
       this.store.transaction(() => {
         fence();
         const current = this.store.getSharedReconcileLease(this.tenantId, scope.integrationId)!;
+        const currentCandidates = new Map(
+          current.watch?.[scope.scopeId]?.pending.map((candidate) => [
+            candidate.input.requestId,
+            candidate,
+          ]),
+        );
+        for (const candidate of progress.pending) {
+          const persisted = currentCandidates.get(candidate.input.requestId);
+          // Ingress can clear a stored deadline while this pass awaits GitHub. Preserve
+          // that change rather than restoring the deadline from our older snapshot.
+          if (savedRetries.get(candidate.input.requestId) && persisted && !persisted.retryAt)
+            delete candidate.retryAt;
+        }
         (current.watch ??= {})[scope.scopeId] = progress;
         this.store.putSharedReconcileLease(current);
+        savedRetries = new Map(
+          progress.pending.map((candidate) => [candidate.input.requestId, candidate.retryAt]),
+        );
       });
     };
-    const hints = this.store
-      .listSharedWebhooks(this.tenantId, scope.integrationId)
-      .filter((d) => d.repositoryIds.includes(scope.repositoryId));
+    const hints = queuedWebhooks.filter(
+      (d) =>
+        d.installationId === scope.installationId && d.repositoryIds.includes(scope.repositoryId),
+    );
+    // A hint arriving during a previous evaluation may predate its newly saved deadline.
+    if (
+      hints.some(
+        (hint) =>
+          (hint.event === 'issues' && hint.action === 'closed') ||
+          hint.event === 'issue_dependencies',
+      )
+    )
+      for (const candidate of progress.pending) delete candidate.retryAt;
     const mapped = (id: string) =>
       this.store.listSharedRuns(this.tenantId).find((r) => {
         const policy = this.store.getSharedScope(this.tenantId, r.scopeId);
