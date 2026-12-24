@@ -307,7 +307,7 @@ export class ClaudexorDriver implements ProviderDriver {
     const [base, cwd] = await Promise.all([this.resolveBase(), checkedCwd(turn.cwd)]);
     if (!base) throw new Error('claudexor daemon unavailable');
     const progress = trackProgress(turn, this.id, this.options.pulseIntervalMs);
-    const failures = { count: 0 };
+    const polling = { failures: 0, cursorSupported: true };
     // What the daemon may be running: a thread, then a run inside it. The run is
     // only uncertain once the turn was actually sent to the daemon.
     const dispatched = { threadId: null as string | null, runId: null as string | null };
@@ -362,10 +362,10 @@ export class ClaudexorDriver implements ProviderDriver {
       if (!runId) throw new Error('claudexord did not return a run id');
       dispatched.runId = runId;
 
-      let cursor = { seq: 0, unsequenced: 0 };
+      let cursor = { seq: undefined as number | undefined, unsequenced: 0 };
       for (let first = true; ; first = false) {
         if (!first) await abortableSleep(this.options.pollIntervalMs ?? 1_000, turn.signal);
-        const run = await this.poll(base, runId, turn, failures);
+        const run = await this.poll(base, runId, turn, polling, cursor.seq);
         cursor = this.replay(run, cursor, progress.report);
         const usage = run.usage === undefined ? undefined : usageOf(run.usage);
         if (usage) progress.report({ usage: { sample: usage, mode: 'cumulative' } });
@@ -526,18 +526,31 @@ export class ClaudexorDriver implements ProviderDriver {
     base: string,
     runId: string,
     turn: ProviderTurnRequest,
-    failures: { count: number },
+    polling: { failures: number; cursorSupported: boolean },
+    afterSeq?: number,
   ): Promise<RunView> {
+    const runPath = `/v2/runs/${runId}`;
+    let path =
+      polling.cursorSupported && afterSeq !== undefined
+        ? `${runPath}?afterSeq=${encodeURIComponent(afterSeq)}`
+        : runPath;
     for (;;) {
       turn.signal?.throwIfAborted();
       let raw: Record<string, unknown> | undefined;
       try {
-        raw = record(await this.request(base, 'GET', `/v2/runs/${runId}`, undefined, turn.signal));
+        raw = record(await this.request(base, 'GET', path, undefined, turn.signal));
       } catch (error) {
         // A hard quota on the poll is final: reported, never retried.
         if (error instanceof ClaudexorQuotaError) throw error;
         turn.signal?.throwIfAborted();
-        if (++failures.count >= (this.options.maxDaemonFailures ?? 3))
+        // Older endpoints may route the raw URL and reject cursor queries.
+        // Try the known run path once; a failed fallback still uses the normal
+        // failure budget and never proves that the run stopped.
+        if (error instanceof DaemonHttpError && error.status === 404 && path !== runPath) {
+          path = runPath;
+          continue;
+        }
+        if (++polling.failures >= (this.options.maxDaemonFailures ?? 3))
           throw new DaemonUnavailableError();
         await abortableSleep(this.options.pollIntervalMs ?? 1_000, turn.signal);
         continue;
@@ -546,12 +559,14 @@ export class ClaudexorDriver implements ProviderDriver {
       // and is bounded exactly like a failed request.
       const status = raw?.status ?? raw?.state;
       if (!raw || typeof status !== 'string') {
-        if (++failures.count >= (this.options.maxDaemonFailures ?? 3))
+        if (++polling.failures >= (this.options.maxDaemonFailures ?? 3))
           throw new Error('claudexor turn failed: daemon returned an invalid run');
         await abortableSleep(this.options.pollIntervalMs ?? 1_000, turn.signal);
         continue;
       }
-      failures.count = 0;
+      polling.failures = 0;
+      // Only a valid full-history response confirms compatibility for this turn.
+      if (afterSeq !== undefined && path === runPath) polling.cursorSupported = false;
       return {
         status,
         output: raw.output ?? raw.result ?? raw.structuredOutput ?? raw.structured_output,
@@ -666,16 +681,19 @@ export class ClaudexorDriver implements ProviderDriver {
 
   /**
    * Report every event newer than `cursor`, in bounded batches through the end.
-   * Cumulative snapshots repeat their history on every poll, so sequenced
-   * events advance by `seq` and unsequenced ones by their stable 1-based
-   * ordinal among the unsequenced events; an unchanged snapshot reports nothing.
+   * Older daemons may ignore `afterSeq` and repeat their full history. Keep a
+   * monotonic sequence high-water mark and ignore duplicates within each snapshot,
+   * including when events arrive out of order. Until a sequence is observed,
+   * polling uses the full history. Unsequenced events advance by their stable
+   * 1-based ordinal; an unchanged snapshot reports nothing.
    */
   private replay(
     run: RunView,
-    cursor: { seq: number; unsequenced: number },
+    cursor: { seq: number | undefined; unsequenced: number },
     report: (event: StreamEvent) => void,
-  ): { seq: number; unsequenced: number } {
+  ): { seq: number | undefined; unsequenced: number } {
     const next = { ...cursor };
+    const seen = new Set<number>();
     let ordinal = 0;
     for (let offset = 0; offset < run.events.length; offset += EVENT_BATCH) {
       for (const value of run.events.slice(offset, offset + EVENT_BATCH)) {
@@ -683,8 +701,9 @@ export class ClaudexorDriver implements ProviderDriver {
         if (!event) continue;
         const seq = typeof event.seq === 'number' && Number.isFinite(event.seq) ? event.seq : null;
         if (seq !== null) {
-          if (seq <= cursor.seq) continue;
-          next.seq = Math.max(next.seq, seq);
+          if ((cursor.seq !== undefined && seq <= cursor.seq) || seen.has(seq)) continue;
+          seen.add(seq);
+          next.seq = next.seq === undefined ? seq : Math.max(next.seq, seq);
         } else {
           ordinal += 1;
           if (ordinal <= cursor.unsequenced) continue;
