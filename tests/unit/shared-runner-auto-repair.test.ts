@@ -1,0 +1,751 @@
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { computeCommittedSourceDigest } from '../../src/adapters/candidate-preservation';
+import * as gitGuards from '../../src/adapters/git-guards';
+import type { ProviderDriver } from '../../src/adapters/providers/types';
+import {
+  SharedRunner,
+  type RunnerConfiguration,
+  type TurnkeyRunnerOptions,
+} from '../../src/adapters/shared-runner';
+import type { WorktreeSlot, WorktreeSlotPool } from '../../src/adapters/worktree-slots';
+import {
+  QA_FULL_SUITE_COMMANDS,
+  QA_FULL_SUITE_FAILED_STAGE,
+  WorkerCheckError,
+  type WorkerChecks,
+} from '../../src/adapters/worker-checks';
+import { encodeC3WorkChecksHeader } from '../../src/domain/c3-headers';
+
+const execute = promisify(execFile);
+const roots: string[] = [];
+const runners: SharedRunner[] = [];
+type TestJob = Parameters<SharedRunner['startExecution']>[0];
+interface RunnerInternals {
+  initialized: boolean;
+  heartbeatAt: number;
+  session: {
+    sessionId: string;
+    generation: number;
+    roles: string[];
+    userId: string;
+    protocolCapabilities?: string[];
+  };
+  jobs: Map<string, TestJob>;
+  pool: WorktreeSlotPool;
+  turnkeyDrivers: Map<string, ProviderDriver>;
+  call: SharedRunner['call'];
+  prepareTurnkeyRun: SharedRunner['prepareTurnkeyRun'];
+  reconcilePublications: SharedRunner['reconcilePublications'];
+  executeTurnkey: SharedRunner['executeTurnkey'];
+  submitPending: SharedRunner['submitPending'];
+  verifyArtifacts: SharedRunner['verifyArtifacts'];
+}
+
+async function git(root: string, ...args: string[]) {
+  const { stdout } = await execute('git', args, { cwd: root, shell: false });
+  return stdout.trim();
+}
+
+async function fixture(kind: 'work' | 'qa' = 'work') {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'postbox-auto-repair-')));
+  roots.push(root);
+  const repository = join(root, 'repo');
+  await mkdir(repository);
+  await mkdir(join(root, 'pool'), { mode: 0o700 });
+  await git(repository, 'init', '-b', 'fixture');
+  await git(repository, 'config', 'user.name', 'Fixture');
+  await git(repository, 'config', 'user.email', 'fixture@example.test');
+  await git(repository, 'config', 'commit.gpgSign', 'false');
+  await writeFile(join(repository, 'tracked.txt'), 'original\n');
+  await git(repository, 'add', '.');
+  await git(repository, 'commit', '-m', 'Initial fixture');
+  const baseSha = await git(repository, 'rev-parse', 'HEAD');
+  const now = Date.parse('2026-12-24T00:00:00.000Z');
+  const role = kind === 'qa' ? 'qa' : 'worker';
+  const config: RunnerConfiguration = {
+    coordinatorUrl: 'https://coordinator.invalid',
+    credentialFile: join(root, 'credential'),
+    scopeId: 'scope-1',
+    hostId: 'host-1',
+    agentId: 'agent-1',
+    maxConcurrent: 1,
+    capabilities: [],
+    artifactOrigins: [],
+    workspaces: [
+      { id: 'workspace-1', root: repository, repositoryId: '20', isolation: 'isolated' },
+    ],
+    profiles: [
+      {
+        role,
+        provider: 'codex',
+        transport: 'cli',
+        executable: process.execPath,
+        args: [],
+        allowedEnvKeys: [],
+      },
+    ],
+  };
+  const executeTurn = vi.fn<ProviderDriver['executeTurn']>(async () => {
+    if (kind === 'work') {
+      await writeFile(join(repository, 'tracked.txt'), 'candidate\n');
+      await writeFile(join(repository, 'added.txt'), 'new file\n');
+    }
+    return {
+      kind: 'completed',
+      sessionId: null,
+      outcome:
+        kind === 'work'
+          ? { outcome: 'completed', delivery: 'runner' }
+          : {
+              verdict: 'QA_PASS',
+              criteriaChecks: [{ criterion: 'Required behavior', passed: true, evidence: 'OK' }],
+              commandEvidence: [{ command: 'npm test', exitCode: 0, evidence: 'Runner checks' }],
+              findings: [],
+            },
+    };
+  });
+  const driver: ProviderDriver = {
+    id: 'codex',
+    detect: async () => process.execPath,
+    executeTurn,
+    classifyQuotaError: () => null,
+  };
+  const prepare = vi.fn<WorkerChecks['prepare']>(async () => {});
+  const verify = vi.fn<WorkerChecks['verify']>(async () => {});
+  const verifyQaFullSuite = vi.fn<NonNullable<WorkerChecks['verifyQaFullSuite']>>(
+    async (_slot, sha) => ({
+      status: 'pass',
+      reviewedIntegrationSha: sha,
+      commands: QA_FULL_SUITE_COMMANDS,
+    }),
+  );
+  const publishArtifacts = vi.fn<NonNullable<TurnkeyRunnerOptions['publishArtifacts']>>(
+    async () => ({
+      sourceUri: 'https://artifacts.invalid/manifest.json',
+      evidenceUri: 'https://artifacts.invalid/evidence.json',
+    }),
+  );
+  const options: TurnkeyRunnerOptions = {
+    driver,
+    postboxHome: join(root, 'pool'),
+    repoScope: 'owner/repo',
+    remoteUrl: join(root, 'remote.git'),
+    loadCharter: async () => null,
+    publishArtifacts,
+    gitRefOnlyArtifacts: true,
+    workerChecks: { prepare, verify, verifyQaFullSuite },
+  };
+  const runner = new SharedRunner(config, { now: () => now, turnkey: options });
+  runners.push(runner);
+  const internal = runner as unknown as RunnerInternals;
+  internal.turnkeyDrivers.set(driver.id, driver);
+  internal.initialized = true;
+  internal.heartbeatAt = now;
+  internal.session = { sessionId: 'session-1', generation: 1, roles: [role], userId: 'user-1' };
+  const job: TestJob = {
+    assignment: {
+      assignmentId: 'assignment-1',
+      kind,
+      runId: 'run-1',
+      taskId: 'task-1',
+      attempt: 0,
+      planningAttempt: 0,
+      memberId: 'member-1',
+      sessionId: 'session-1',
+      generation: 1,
+      workspaceId: 'workspace-1',
+      processInstanceId: 'process-1',
+      leaseExpiresAt: '2026-12-24T01:00:00.000Z',
+      renewBy: '2026-12-24T00:30:00.000Z',
+      noProgressDeadlineAt: '2026-12-24T01:00:00.000Z',
+      continuousDeadlineAt: '2026-12-24T01:00:00.000Z',
+      leaseRevision: 0,
+      token: 't'.repeat(43),
+      progressSequence: 0,
+      context: 'Implement the requested fix and regression tests.',
+      requiredChecks: ['test'],
+      artifacts: [],
+      ...(kind === 'qa' ? { reviewedIntegrationSha: baseSha } : {}),
+    },
+    invitation: {
+      messageId: 'message-1',
+      correlationId: 'correlation-1',
+      scopeId: config.scopeId,
+      runId: 'run-1',
+      kind: kind === 'qa' ? 'qa_available' : 'work_available',
+    },
+    profile: config.profiles[0]!,
+    workspace: config.workspaces[0]!,
+    starting: false,
+    live: false,
+    waiting: false,
+    fenced: false,
+    done: false,
+    acknowledged: true,
+    renewSequence: 0,
+    controller: new AbortController(),
+  };
+  internal.jobs.set(job.assignment.assignmentId, job);
+  const slot: WorktreeSlot = {
+    tenantId: config.scopeId,
+    runId: job.assignment.runId,
+    taskId: kind === 'qa' ? 'qa-run-1' : job.assignment.taskId!,
+    attempt: 0,
+    leaseId: 'slot-lease',
+    path: repository,
+    repositoryPath: repository,
+    role: kind === 'qa' ? 'reviewer' : 'worker',
+    branch: 'fixture',
+    baseSha,
+    reviewedSha: kind === 'qa' ? baseSha : null,
+  };
+  // Keep real runner commits and immutable candidate receipts; replace lease storage and I/O.
+  const heldPool = internal.pool as unknown as { held: WorktreeSlotPool['held'] };
+  vi.spyOn(heldPool, 'held').mockResolvedValue({ slot } as Awaited<
+    ReturnType<WorktreeSlotPool['held']>
+  >);
+  const claimWork = vi.spyOn(internal.pool, 'claimWork').mockResolvedValue(slot);
+  const claimReview = vi.spyOn(internal.pool, 'claimReview').mockResolvedValue(slot);
+  const release = vi.spyOn(internal.pool, 'release').mockResolvedValue(null);
+  const preserveCandidate = vi.spyOn(internal.pool, 'preserveCandidate');
+  const completeWork = vi
+    .spyOn(internal.pool, 'completeWork')
+    .mockImplementation(async (_slot, observe) => {
+      const record = {
+        tenantId: config.scopeId,
+        crewRunId: slot.runId,
+        taskId: slot.taskId,
+        attempt: slot.attempt,
+        baseSha,
+        reviewedSha: await git(repository, 'rev-parse', 'HEAD'),
+        integratedSha: null,
+        rescueRef: null,
+        updatedAt: new Date(now).toISOString(),
+      };
+      await observe?.(record);
+      return record;
+    });
+  vi.spyOn(internal, 'prepareTurnkeyRun').mockResolvedValue({
+    crewRunId: slot.runId,
+    tenantId: slot.tenantId,
+    baseBranch: 'fixture',
+    baseSha,
+    integrationBranch: 'fixture',
+    integrationSha: baseSha,
+    updatedAt: new Date(now).toISOString(),
+  });
+  vi.spyOn(internal, 'reconcilePublications').mockResolvedValue(true);
+  vi.spyOn(internal, 'verifyArtifacts').mockResolvedValue(undefined);
+  const submissions: Array<NonNullable<TestJob['pending']>> = [];
+  vi.spyOn(internal, 'submitPending').mockImplementation(async (pendingJob) => {
+    submissions.push(pendingJob.pending!);
+    pendingJob.pending = undefined;
+    pendingJob.done = true;
+  });
+  let leaseState = 'active';
+  const call = vi.spyOn(internal, 'call').mockImplementation(async (operation) => {
+    if (operation === 'status')
+      return {
+        runId: job.assignment.runId,
+        scopeId: config.scopeId,
+        state: kind === 'qa' ? 'reviewing' : 'executing',
+        tasks: [{ taskId: job.assignment.taskId, attempt: 0 }],
+        leases: [{ ...job.assignment, state: leaseState }],
+        ...(kind === 'qa'
+          ? { qaState: 'in_qa', qaAttempt: 0, reviewedIntegrationSha: baseSha }
+          : {}),
+      };
+    if (operation === 'inbox') return { deliveries: [] };
+    if (operation === 'heartbeat' || operation === 'git_state') return {};
+    throw new Error(`unexpected coordinator operation: ${operation}`);
+  });
+  const realRunGit = gitGuards.runGit;
+  vi.spyOn(gitGuards, 'runGit').mockImplementation(async (cwd, args, settings) => {
+    if (args[0] === 'push') return { stdout: '', code: 0 };
+    return realRunGit(cwd, args, settings);
+  });
+  return {
+    runner,
+    internal,
+    options,
+    job,
+    slot,
+    repository,
+    baseSha,
+    prepare,
+    verify,
+    verifyQaFullSuite,
+    executeTurn,
+    publishArtifacts,
+    claimWork,
+    claimReview,
+    release,
+    preserveCandidate,
+    completeWork,
+    submissions,
+    call,
+    setLeaseState: (state: string) => {
+      leaseState = state;
+    },
+    runTurn: () => internal.executeTurnkey(job, options),
+    retryTurn: async () => {
+      await runner.step();
+      await runner.settle();
+    },
+  };
+}
+
+function enablePathOnlyChecks(f: Awaited<ReturnType<typeof fixture>>) {
+  f.internal.session.protocolCapabilities = ['verification-jobs-v1'];
+  f.job.assignment.context = `${encodeC3WorkChecksHeader({
+    checkIds: [],
+    policyDigest: 'a'.repeat(64),
+    pathRules: [{ paths: ['gated.txt'], checkIds: ['gated.check'] }],
+  })}\n\n${f.job.assignment.context}`;
+  const coordinator = f.call.getMockImplementation()!;
+  f.call.mockImplementation(async (operation, body, signal) => {
+    if (operation === 'verification_bundle_upload') {
+      return {
+        baseSha: body.baseSha,
+        commitSha: body.commitSha,
+        treeSha: body.treeSha,
+        sourceDigest: body.sourceDigest,
+        transferKey: 'candidate-transfer',
+        bundleDigest: 'b'.repeat(64),
+      };
+    }
+    return coordinator(operation, body, signal);
+  });
+}
+
+afterEach(async () => {
+  await Promise.all(runners.splice(0).map((runner) => runner.stop()));
+  vi.restoreAllMocks();
+  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+describe('shared runner managed check repairs', () => {
+  it.each([1, 2])(
+    'defers the repaired candidate when repair %i activates an initially unmatched C3 path rule',
+    async (activationRepair) => {
+      const f = await fixture();
+      enablePathOnlyChecks(f);
+      f.verify.mockRejectedValue(new WorkerCheckError('verification tests failed'));
+      const candidateIdentity = {
+        scopeId: 'scope-1',
+        runId: 'run-1',
+        taskId: 'task-1',
+        workAttempt: 0,
+      };
+      await f.runTurn();
+      for (let repair = 1; repair <= activationRepair; repair++) {
+        expect(f.job.workerCheckRepairs).toBe(repair);
+        expect(f.job.guardRetry).toMatchObject({ code: 'WORKER_CHECK_FAILED', slot: f.slot });
+        expect(f.release).not.toHaveBeenCalled();
+        expect(f.preserveCandidate).not.toHaveBeenCalled();
+        expect(await f.internal.pool.readPreservedCandidate(candidateIdentity)).toBeNull();
+        expect(await git(f.repository, 'rev-parse', 'HEAD')).toBe(f.baseSha);
+        f.executeTurn.mockImplementationOnce(async ({ cwd }) => {
+          await writeFile(join(cwd, 'tracked.txt'), `repair ${repair}\n`);
+          if (repair === activationRepair)
+            await writeFile(join(cwd, 'gated.txt'), 'gated repair\n');
+          return {
+            kind: 'completed',
+            sessionId: null,
+            outcome: { outcome: 'completed', delivery: 'runner' },
+          };
+        });
+        await f.retryTurn();
+      }
+      const sha = await git(f.repository, 'rev-parse', 'HEAD');
+      const receipt = await f.internal.pool.readPreservedCandidate(candidateIdentity);
+      expect(receipt?.candidate).toMatchObject({
+        ...candidateIdentity,
+        commitSha: sha,
+        baseSha: f.baseSha,
+        sourceDigest: await computeCommittedSourceDigest(f.repository, '20', f.baseSha, sha),
+      });
+      expect(f.preserveCandidate).toHaveBeenCalledOnce();
+      expect(f.verify).toHaveBeenCalledTimes(activationRepair);
+      expect(f.executeTurn).toHaveBeenCalledTimes(activationRepair + 1);
+      expect(f.claimWork).toHaveBeenCalledOnce();
+      expect(f.prepare).toHaveBeenCalledOnce();
+      expect(f.slot.leaseId).toBe('slot-lease');
+      expect(f.job.assignment.attempt).toBe(0);
+      expect(f.job.guardRetry).toBeUndefined();
+      expect(f.completeWork).not.toHaveBeenCalled();
+      expect(f.publishArtifacts).not.toHaveBeenCalled();
+      expect(f.release).toHaveBeenCalledOnce();
+      expect(f.release).toHaveBeenCalledWith(f.slot, { interrupted: true });
+      const uploads = f.call.mock.calls.filter(
+        ([operation]) => operation === 'verification_bundle_upload',
+      );
+      expect(uploads).toHaveLength(1);
+      expect(uploads[0]![1]).toMatchObject({
+        assignmentId: 'assignment-1',
+        attempt: 0,
+        commitSha: sha,
+        sourceDigest: receipt!.candidate.sourceDigest,
+        files: expect.arrayContaining([
+          {
+            path: 'gated.txt',
+            bytes: Buffer.from('gated repair\n').toString('base64'),
+            mode: 'file',
+          },
+          {
+            path: 'tracked.txt',
+            bytes: Buffer.from(`repair ${activationRepair}\n`).toString('base64'),
+            mode: 'file',
+          },
+        ]),
+      });
+      expect(f.submissions).toEqual([
+        {
+          operation: 'outcome',
+          body: expect.objectContaining({
+            assignmentId: 'assignment-1',
+            attempt: 0,
+            outcome: 'deferred_verification',
+            commitSha: sha,
+            sourceDigest: receipt!.candidate.sourceDigest,
+            unavailableCheckIds: ['gated.check'],
+          }),
+        },
+      ]);
+      expect(f.runner.events).toContainEqual(
+        expect.objectContaining({
+          event: 'verification_deferred',
+          assignmentId: 'assignment-1',
+          commitSha: sha,
+          unavailableCheckIds: ['gated.check'],
+        }),
+      );
+    },
+  );
+
+  it.each([0, 1])(
+    'preserves an unmatched C3 candidate only after successful verification with %i repair(s)',
+    async (repairs) => {
+      const f = await fixture();
+      enablePathOnlyChecks(f);
+      if (repairs)
+        f.verify.mockRejectedValueOnce(new WorkerCheckError('verification tests failed'));
+      f.verify.mockImplementation(async () => {
+        expect(f.preserveCandidate).not.toHaveBeenCalled();
+      });
+      await f.runTurn();
+      if (repairs) {
+        expect(f.preserveCandidate).not.toHaveBeenCalled();
+        await f.retryTurn();
+      }
+      const sha = await git(f.repository, 'rev-parse', 'HEAD');
+      const receipt = await f.internal.pool.readPreservedCandidate({
+        scopeId: 'scope-1',
+        runId: 'run-1',
+        taskId: 'task-1',
+        workAttempt: 0,
+      });
+      expect(receipt?.candidate.commitSha).toBe(sha);
+      expect(f.preserveCandidate).toHaveBeenCalledOnce();
+      expect(f.verify).toHaveBeenCalledTimes(repairs + 1);
+      expect(f.submissions[0]?.body.outcome).toBe('completed');
+      expect(f.publishArtifacts.mock.calls[0]![0].reviewedSha).toBe(sha);
+      expect(f.publishArtifacts.mock.calls[0]![0].files.size).toBe(0);
+      expect(
+        f.call.mock.calls.some(([operation]) => operation === 'verification_bundle_upload'),
+      ).toBe(false);
+    },
+  );
+
+  it('does not repair a delayed C3 candidate preservation failure', async () => {
+    const f = await fixture();
+    enablePathOnlyChecks(f);
+    f.preserveCandidate.mockRejectedValue(new WorkerCheckError('candidate preservation failed'));
+    await f.runTurn();
+    expect(f.verify).toHaveBeenCalledOnce();
+    expect(f.preserveCandidate).toHaveBeenCalledOnce();
+    expect(f.job.guardRetry).toBeUndefined();
+    expect(f.job.workerCheckRepairs ?? 0).toBe(0);
+    expect(f.release).toHaveBeenCalledWith(f.slot, { interrupted: true });
+    expect(f.submissions[0]?.body.outcome).toBe('failed');
+    expect(f.publishArtifacts).not.toHaveBeenCalled();
+  });
+
+  it('repairs preserved edits on the second turn in the same lease and coordinator attempt', async () => {
+    const f = await fixture();
+    const diagnostic = `typecheck failed: /private/source.ts SECRET_TOKEN\n${'raw source '.repeat(1000)}`;
+    f.verify.mockRejectedValueOnce(new WorkerCheckError(diagnostic));
+    await f.runTurn();
+    expect(await git(f.repository, 'rev-parse', 'HEAD')).toBe(f.baseSha);
+    expect(await readFile(join(f.repository, 'tracked.txt'), 'utf8')).toBe('candidate\n');
+    expect(await readFile(join(f.repository, 'added.txt'), 'utf8')).toBe('new file\n');
+    expect(await git(f.repository, 'diff', '--cached', '--name-only')).toBe('');
+    expect(await git(f.repository, 'ls-files', '--others', '--exclude-standard')).toBe('added.txt');
+    expect(f.job.guardRetry).toMatchObject({ code: 'WORKER_CHECK_FAILED', slot: f.slot });
+    expect(f.job.workerCheckRepairs).toBe(1);
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.submissions).toEqual([]);
+    const receipt = await f.internal.pool.readPreservedCandidate({
+      scopeId: 'scope-1',
+      runId: 'run-1',
+      taskId: 'task-1',
+      workAttempt: 0,
+    });
+    expect(receipt).not.toBeNull();
+    const repairEvent = f.runner.events.find(
+      ({ event }) => event === 'worker_check_repair_scheduled',
+    );
+    expect(repairEvent).toMatchObject({
+      assignmentId: f.job.assignment.assignmentId,
+      repairAttempt: 1,
+      reason: 'typecheck failed',
+    });
+    expect(String(repairEvent?.reason).length).toBeLessThanOrEqual(512);
+    f.executeTurn.mockImplementationOnce(async ({ cwd, prompt }) => {
+      expect(cwd).toBe(f.slot.path);
+      expect(await git(cwd, 'rev-parse', 'HEAD')).toBe(f.baseSha);
+      expect(await readFile(join(cwd, 'tracked.txt'), 'utf8')).toBe('candidate\n');
+      expect(prompt).toContain('WORKER_CHECK_FAILED');
+      expect(prompt).toContain('typecheck failed');
+      expect(prompt).toMatch(/inspect/i);
+      expect(prompt).toMatch(/repair/i);
+      expect(prompt).toContain('uncommitted edits');
+      expect(prompt).toContain('Do not stage, commit, or push');
+      expect(prompt).toContain('{"outcome":"completed","delivery":"runner"}');
+      expect(prompt).not.toContain('/private/source.ts');
+      expect(prompt).not.toContain('SECRET_TOKEN');
+      expect(prompt).not.toContain('raw source');
+      await writeFile(join(cwd, 'tracked.txt'), 'repaired\n');
+      return {
+        kind: 'completed',
+        sessionId: null,
+        outcome: { outcome: 'completed', delivery: 'runner' },
+      };
+    });
+    await f.retryTurn();
+    expect(f.executeTurn).toHaveBeenCalledTimes(2);
+    expect(f.verify).toHaveBeenCalledTimes(2);
+    expect(f.prepare).toHaveBeenCalledOnce();
+    expect(f.claimWork).toHaveBeenCalledOnce();
+    expect(f.job.guardRetry).toBeUndefined();
+    expect(f.job.assignment.attempt).toBe(0);
+    expect(f.slot.leaseId).toBe('slot-lease');
+    expect(f.completeWork).toHaveBeenCalledOnce();
+    expect(f.submissions).toEqual([
+      {
+        operation: 'outcome',
+        body: expect.objectContaining({
+          assignmentId: 'assignment-1',
+          attempt: 0,
+          outcome: 'completed',
+        }),
+      },
+    ]);
+    expect(await readFile(join(f.repository, 'tracked.txt'), 'utf8')).toBe('repaired\n');
+    expect(f.publishArtifacts.mock.calls[0]![0].files.size).toBe(0);
+    expect(f.publishArtifacts.mock.calls[0]![0].reviewedSha).not.toBe(receipt!.candidate.commitSha);
+    expect(await f.internal.pool.readPreservedCandidate(receipt!.candidate)).toEqual(receipt);
+    expect(JSON.stringify(f.runner.events)).not.toContain('SECRET_TOKEN');
+  });
+
+  it('exhausts two repairs after three checks and releases the slot before reporting failure', async () => {
+    const f = await fixture();
+    f.verify.mockRejectedValue(new WorkerCheckError('verification tests failed: secret detail'));
+    await f.runTurn();
+    await f.retryTurn();
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.submissions).toEqual([]);
+    await f.retryTurn();
+    expect(f.executeTurn).toHaveBeenCalledTimes(3);
+    expect(f.verify).toHaveBeenCalledTimes(3);
+    expect(f.job.workerCheckRepairs).toBe(2);
+    expect(f.claimWork).toHaveBeenCalledOnce();
+    expect(f.release).toHaveBeenCalledOnce();
+    expect(f.release).toHaveBeenCalledWith(f.slot, { interrupted: true });
+    expect(f.completeWork).not.toHaveBeenCalled();
+    expect(f.submissions).toEqual([
+      {
+        operation: 'outcome',
+        body: expect.objectContaining({
+          assignmentId: 'assignment-1',
+          attempt: 0,
+          outcome: 'failed',
+          note: 'tests failed; isolated verification failed',
+        }),
+      },
+    ]);
+    expect(
+      f.runner.events
+        .filter(({ event }) => event === 'worker_check_repair_scheduled')
+        .map((event) => event.repairAttempt),
+    ).toEqual([1, 2]);
+    await f.retryTurn();
+    expect(f.verify).toHaveBeenCalledTimes(3);
+  });
+
+  it('rejects repaired working files that differ from their committed normalized contents', async () => {
+    const f = await fixture();
+    f.verify.mockRejectedValueOnce(new WorkerCheckError('verification tests failed'));
+    await f.runTurn();
+    f.executeTurn.mockImplementationOnce(async ({ cwd }) => {
+      await writeFile(join(cwd, '.gitattributes'), 'tracked.txt text eol=lf\n');
+      await writeFile(join(cwd, 'tracked.txt'), 'repaired\r\n');
+      return {
+        kind: 'completed',
+        sessionId: null,
+        outcome: { outcome: 'completed', delivery: 'runner' },
+      };
+    });
+    await f.retryTurn();
+    expect(await git(f.repository, 'show', 'HEAD:tracked.txt')).toBe('repaired');
+    expect(await readFile(join(f.repository, 'tracked.txt'), 'utf8')).toBe('repaired\r\n');
+    expect(f.verify).toHaveBeenCalledOnce();
+    expect(f.job.workerCheckRepairs).toBe(1);
+    expect(f.job.guardRetry).toBeUndefined();
+    expect(f.publishArtifacts).not.toHaveBeenCalled();
+    expect(f.release).toHaveBeenCalledOnce();
+    expect(f.submissions[0]?.body.outcome).toBe('failed');
+  });
+
+  it.each(['preparation', 'rescue', 'preservation', 'ordinary error'] as const)(
+    'does not repair a failure from %s',
+    async (failure) => {
+      const f = await fixture();
+      const error = new WorkerCheckError('verification failed');
+      if (failure === 'preparation') f.prepare.mockRejectedValue(error);
+      if (failure === 'rescue') {
+        f.options.rescueSha = f.baseSha;
+        vi.spyOn(f.internal.pool, 'restoreRescue').mockRejectedValue(error);
+      }
+      if (failure === 'preservation') f.preserveCandidate.mockRejectedValue(error);
+      if (failure === 'ordinary error')
+        f.verify.mockRejectedValue(new Error('verification failed'));
+      await f.runTurn();
+      expect(f.job.guardRetry).toBeUndefined();
+      expect(f.job.workerCheckRepairs ?? 0).toBe(0);
+      expect(f.release).toHaveBeenCalledOnce();
+      expect(f.release).toHaveBeenCalledWith(f.slot, { interrupted: true });
+      expect(f.submissions[0]?.body.outcome).toBe('failed');
+      expect(f.runner.events.some(({ event }) => event === 'worker_check_repair_scheduled')).toBe(
+        false,
+      );
+    },
+  );
+});
+
+describe('shared runner QA precheck retry', () => {
+  it('retries one transient infrastructure failure in the same lease after tree and authority checks', async () => {
+    const f = await fixture('qa');
+    const reviewerTree = vi.spyOn(gitGuards, 'verifyReviewerTree');
+    f.verifyQaFullSuite.mockRejectedValueOnce(new WorkerCheckError('full-suite QA timed out'));
+    f.verifyQaFullSuite.mockImplementationOnce(async (slot, sha, signal, options) => {
+      expect(slot).toBe(f.slot);
+      expect(signal.aborted).toBe(false);
+      expect(reviewerTree).toHaveBeenCalledWith(f.slot.path, f.baseSha);
+      expect(f.call.mock.calls.at(-1)?.[0]).toBe('status');
+      expect(f.runner.events).toContainEqual(
+        expect.objectContaining({
+          event: 'qa_precheck_retried',
+          assignmentId: 'assignment-1',
+          retry: 1,
+        }),
+      );
+      options?.onOutputDigest?.('retry-output-digest');
+      return { status: 'pass', reviewedIntegrationSha: sha, commands: QA_FULL_SUITE_COMMANDS };
+    });
+    await f.runTurn();
+    expect(f.verifyQaFullSuite).toHaveBeenCalledTimes(2);
+    expect(f.prepare).toHaveBeenCalledOnce();
+    expect(f.claimReview).toHaveBeenCalledOnce();
+    expect(f.executeTurn).toHaveBeenCalledOnce();
+    expect(f.executeTurn.mock.calls[0]![0].prompt).toContain(
+      'Independent runner full-suite QA verification passed',
+    );
+    expect(f.job.outputDigest).toBe('retry-output-digest');
+    expect(f.submissions[0]).toMatchObject({
+      operation: 'qa_submit',
+      body: { assignmentId: 'assignment-1', attempt: 0, verdict: 'QA_PASS' },
+    });
+  });
+
+  it('propagates a repeated infrastructure failure without starting a provider', async () => {
+    const f = await fixture('qa');
+    const error = new WorkerCheckError('full-suite QA timed out');
+    f.verifyQaFullSuite.mockRejectedValue(error);
+    await expect(f.runTurn()).rejects.toBe(error);
+    expect(f.verifyQaFullSuite).toHaveBeenCalledTimes(2);
+    expect(f.executeTurn).not.toHaveBeenCalled();
+    expect(f.submissions).toEqual([]);
+    expect(f.release).toHaveBeenCalledOnce();
+    expect(f.release).toHaveBeenCalledWith(f.slot, { interrupted: true });
+    expect(f.runner.events.filter(({ event }) => event === 'qa_precheck_retried')).toHaveLength(1);
+  });
+
+  it('rejects mismatched-SHA evidence immediately without retrying', async () => {
+    const f = await fixture('qa');
+    f.verifyQaFullSuite.mockResolvedValue({
+      status: 'pass',
+      reviewedIntegrationSha: 'b'.repeat(40),
+      commands: QA_FULL_SUITE_COMMANDS,
+    });
+    await expect(f.runTurn()).rejects.toThrow('invalid QA full-suite precheck result');
+    expect(f.verifyQaFullSuite).toHaveBeenCalledOnce();
+    expect(f.executeTurn).not.toHaveBeenCalled();
+    expect(f.runner.events.some(({ event }) => event === 'qa_precheck_retried')).toBe(false);
+  });
+
+  it('passes completed test failures directly to QA without an infrastructure retry', async () => {
+    const f = await fixture('qa');
+    f.verifyQaFullSuite.mockResolvedValue({
+      status: 'test_failure',
+      reviewedIntegrationSha: f.baseSha,
+      failedStage: QA_FULL_SUITE_FAILED_STAGE,
+      failingTests: ['tests/unit/required-behavior.test.ts'],
+    });
+    f.executeTurn.mockResolvedValue({
+      kind: 'completed',
+      sessionId: null,
+      outcome: {
+        verdict: 'QA_FAIL',
+        criteriaChecks: [
+          { criterion: 'Required behavior', passed: false, evidence: 'Tests failed' },
+        ],
+        commandEvidence: [
+          { command: QA_FULL_SUITE_FAILED_STAGE, exitCode: 1, evidence: 'Runner checks' },
+        ],
+        findings: [],
+      },
+    });
+    await f.runTurn();
+    expect(f.verifyQaFullSuite).toHaveBeenCalledOnce();
+    expect(f.executeTurn).toHaveBeenCalledOnce();
+    expect(f.executeTurn.mock.calls[0]![0].prompt).toContain('completed Vitest assertion failures');
+    expect(f.submissions[0]?.body.verdict).toBe('QA_FAIL');
+    expect(f.runner.events.some(({ event }) => event === 'qa_precheck_retried')).toBe(false);
+  });
+
+  it.each(['aborted', 'fenced', 'dirty tree'] as const)(
+    'does not retry infrastructure failure with %s',
+    async (state) => {
+      const f = await fixture('qa');
+      const error = new WorkerCheckError('full-suite QA timed out');
+      f.verifyQaFullSuite.mockImplementation(async () => {
+        if (state === 'aborted') f.job.controller.abort();
+        if (state === 'fenced') f.setLeaseState('fenced');
+        if (state === 'dirty tree') await writeFile(join(f.repository, 'tracked.txt'), 'changed\n');
+        throw error;
+      });
+      // Fencing can end execution normally; the original abort or tree failure may propagate.
+      await f.runTurn().catch(() => {});
+      expect(f.verifyQaFullSuite).toHaveBeenCalledOnce();
+      expect(f.executeTurn).not.toHaveBeenCalled();
+      expect(f.submissions).toEqual([]);
+      expect(f.runner.events.some(({ event }) => event === 'qa_precheck_retried')).toBe(false);
+    },
+  );
+});
