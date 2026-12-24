@@ -629,11 +629,11 @@ export class GitHubClient {
     const path = this.repo(scope) + '/issues/' + number;
     const etagKey = this.issueEtagKey(scope, number);
     return this.withIssuesToken(scope, async (token) => {
-      // Track mutations only while this issue has pending reads, without retaining keys.
+      // Track overlapping reads and mutations only while requests are pending.
       const reads = this.issueEtagReads.get(etagKey) ?? { pending: 0, version: 0 };
       this.issueEtagReads.set(etagKey, reads);
       reads.pending++;
-      const mutationVersion = reads.version;
+      const requestVersion = ++reads.version;
       try {
         const cached = this.getIssueEtag(etagKey, path);
         let reply: Awaited<ReturnType<GitHubClient['request']>>;
@@ -651,15 +651,15 @@ export class GitHubClient {
           throw error;
         }
         if (reply.notModified && cached) {
-          if (mutationVersion === reads.version)
+          if (requestVersion === reads.version)
             this.setIssueEtag(etagKey, { ...cached, etag: reply.etag ?? cached.etag });
           return cloneIssue(cached.issue);
         }
         const issue = await this.issue(reply.value, scope, token);
         if (issue.number !== number) throw new GitHubFailure('FORBIDDEN', true);
         if (issue.pullRequest) throw new GitHubIssueUnavailable();
-        // An overlapping mutation must not have its invalidation undone by an older read.
-        if (mutationVersion === reads.version) {
+        // An older read must not undo a newer read's cache update or a mutation's invalidation.
+        if (requestVersion === reads.version) {
           if (reply.etag) {
             this.setIssueEtag(etagKey, { etag: reply.etag, path, issue: cloneIssue(issue) });
           } else {

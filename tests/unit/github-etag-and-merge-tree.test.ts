@@ -203,6 +203,47 @@ describe('GitHubClient.getIssue conditional requests', () => {
     await mock.client.getIssue(scope, 1);
     expect(mock.issueCalls().at(-1)!.headers.get('if-none-match')).toBe('"issue-v2"');
   });
+  it.each(['not-modified', 'new-etag', 'no-etag'] as const)(
+    'does not let a delayed %s response overwrite a newer completed read',
+    async (responseKind) => {
+      for (const newerEtag of ['"issue-v2"', undefined]) {
+        const mock = mockGitHub();
+        await mock.client.getIssue(scope, 1);
+        let release!: (response: Response) => void;
+        let started!: () => void;
+        const pendingResponse = new Promise<Response>((resolve) => {
+          release = resolve;
+        });
+        const requestStarted = new Promise<void>((resolve) => {
+          started = resolve;
+        });
+        mock.state.respond = (call) => {
+          if (call.method !== 'GET' || !call.path.endsWith('/issues/1')) return undefined;
+          started();
+          return pendingResponse;
+        };
+        const pendingIssue = mock.client.getIssue(scope, 1);
+        await requestStarted;
+        const olderIssue = mock.rawIssue(mock.issueCalls().at(-1)!, 1);
+        mock.state.respond = undefined;
+        mock.state.etag = newerEtag;
+        mock.state.title = 'Newer issue';
+        expect(await mock.client.getIssue(scope, 1)).toHaveProperty('title', 'Newer issue');
+        release(
+          responseKind === 'not-modified'
+            ? new Response(null, { status: 304 })
+            : json(
+                olderIssue,
+                200,
+                responseKind === 'new-etag' ? { etag: '"older-issue"' } : undefined,
+              ),
+        );
+        expect(await pendingIssue).toHaveProperty('title', 'Initial issue');
+        expect(await mock.client.getIssue(scope, 1)).toHaveProperty('title', 'Newer issue');
+        expect(mock.issueCalls().at(-1)!.headers.get('if-none-match')).toBe(newerEtag ?? null);
+      }
+    },
+  );
   it('rejects an unsolicited 304 when no validated issue is cached', async () => {
     const mock = mockGitHub();
     mock.state.respond = (call) =>
@@ -599,6 +640,13 @@ describe('probeCleanMergeTree', () => {
     ['unterminated clean output', 'a'.repeat(40), 0, 'returned incomplete output'],
     ['empty output', '', 0, 'did not return a tree SHA'],
     ['invalid tree SHA', 'invalid\0', 0, 'did not return a tree SHA'],
+    [
+      'unexpected clean records',
+      'a'.repeat(40) + '\0path\0\0',
+      0,
+      'returned unexpected clean records',
+    ],
+    ['extra clean terminator', 'a'.repeat(40) + '\0\0', 0, 'returned unexpected clean records'],
     [
       'truncated conflict section',
       'a'.repeat(40) + '\0path\0',

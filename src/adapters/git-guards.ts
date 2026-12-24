@@ -200,7 +200,12 @@ export async function probeCleanMergeTree({
   if (records.pop() !== '') throw new Error('Git merge-tree returned incomplete output');
   const [treeSha, ...entries] = records;
   if (!treeSha || !validSha(treeSha)) throw new Error('Git merge-tree did not return a tree SHA');
-  if (code === 0) return { clean: true, treeSha, conflictingPaths: [] };
+  if (code === 0) {
+    // Without --messages, a clean merge contains only the tree object ID.
+    // Reject unexpected records instead of discarding possible conflict data.
+    if (entries.length > 0) throw new Error('Git merge-tree returned unexpected clean records');
+    return { clean: true, treeSha, conflictingPaths: [] };
+  }
 
   // A blank NUL-delimited record separates unmerged paths from conflict messages.
   const recordsEnd = entries.indexOf('');
