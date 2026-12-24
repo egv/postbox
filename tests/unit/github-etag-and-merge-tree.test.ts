@@ -191,6 +191,30 @@ describe('GitHubClient.getIssue conditional requests', () => {
     await mock.client.getIssue(scope, 1);
     expect(mock.issueCalls().at(-1)!.headers.has('if-none-match')).toBe(false);
   });
+  it('uses the replacement ETag returned with a 304 for the next conditional request', async () => {
+    const mock = mockGitHub();
+    await mock.client.getIssue(scope, 1);
+    mock.state.respond = (call) =>
+      call.path.endsWith('/issues/1')
+        ? new Response(null, { status: 304, headers: { etag: '"issue-v2"' } })
+        : undefined;
+    expect(await mock.client.getIssue(scope, 1)).toHaveProperty('title', 'Initial issue');
+    expect(mock.issueCalls().at(-1)!.headers.get('if-none-match')).toBe('"issue-v1"');
+    await mock.client.getIssue(scope, 1);
+    expect(mock.issueCalls().at(-1)!.headers.get('if-none-match')).toBe('"issue-v2"');
+  });
+  it('rejects an unsolicited 304 when no validated issue is cached', async () => {
+    const mock = mockGitHub();
+    mock.state.respond = (call) =>
+      call.path.endsWith('/issues/1') ? new Response(null, { status: 304 }) : undefined;
+    await expect(mock.client.getIssue(scope, 1)).rejects.toMatchObject({
+      code: 'EXTERNAL_UNAVAILABLE',
+      definitive: false,
+    });
+    mock.state.respond = undefined;
+    expect(await mock.client.getIssue(scope, 1)).toHaveProperty('title', 'Initial issue');
+    expect(mock.issueCalls().at(-1)!.headers.has('if-none-match')).toBe(false);
+  });
   it('isolates cache entries by installation, repository ID, and issue number', async () => {
     const mock = mockGitHub();
     const coordinates = [
@@ -468,27 +492,39 @@ async function repositoryState(repository: string, bare: boolean) {
 }
 describe('probeCleanMergeTree', () => {
   it.each([false, true])(
-    'returns a clean tree without changing repository state (bare=%s)',
+    'accepts commit SHAs and refs and returns a clean tree without changing repository state (bare=%s)',
     async (bare) => {
       const fixture = await mergeFixture(bare, false);
       const before = await repositoryState(fixture.repository, bare);
-      const options: CleanMergeTreeOptions = { timeoutMs: 10_000 };
-      const result: CleanMergeTreeResult = await probeCleanMergeTree(
-        fixture.repository,
-        fixture.left,
-        fixture.right,
-        options,
-      );
-      expect(result.kind).toBe('clean');
-      if (result.kind !== 'clean') throw new Error('Expected a clean merge');
-      expect(result.treeSha).toMatch(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/);
-      expect(await git(fixture.repository, 'cat-file', '-t', result.treeSha)).toBe('tree');
-      expect(await git(fixture.repository, 'show', `${result.treeSha}:left.txt`)).toBe(
-        'left addition',
-      );
-      expect(await git(fixture.repository, 'show', `${result.treeSha}:right.txt`)).toBe(
-        'right addition',
-      );
+      let expectedTree: string | undefined;
+      for (const [baseRefOrSha, headRefOrSha] of [
+        [fixture.left, fixture.right],
+        ['left', 'HEAD'],
+        ['refs/heads/left', 'refs/heads/right'],
+      ] as const) {
+        const options: CleanMergeTreeOptions = {
+          repoPath: fixture.repository,
+          baseRefOrSha,
+          headRefOrSha,
+          timeoutMs: 10_000,
+        };
+        const result: CleanMergeTreeResult = await probeCleanMergeTree(options);
+        expect(result).toEqual({
+          clean: true,
+          treeSha: expect.stringMatching(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/),
+          conflictingPaths: [],
+        });
+        if (!result.clean || !result.treeSha) throw new Error('Expected a clean merge tree');
+        if (expectedTree) expect(result.treeSha).toBe(expectedTree);
+        expectedTree = result.treeSha;
+        expect(await git(fixture.repository, 'cat-file', '-t', result.treeSha)).toBe('tree');
+        expect(await git(fixture.repository, 'show', `${result.treeSha}:left.txt`)).toBe(
+          'left addition',
+        );
+        expect(await git(fixture.repository, 'show', `${result.treeSha}:right.txt`)).toBe(
+          'right addition',
+        );
+      }
       expect(await repositoryState(fixture.repository, bare)).toEqual(before);
     },
   );
@@ -497,53 +533,105 @@ describe('probeCleanMergeTree', () => {
     async (bare) => {
       const fixture = await mergeFixture(bare, true);
       const before = await repositoryState(fixture.repository, bare);
-      expect(await probeCleanMergeTree(fixture.repository, fixture.left, fixture.right)).toEqual({
-        kind: 'conflict',
-        paths: [conflictPath],
-      });
+      for (const [baseRefOrSha, headRefOrSha] of [
+        [fixture.left, fixture.right],
+        ['left', 'HEAD'],
+        ['refs/heads/left', 'refs/heads/right'],
+      ] as const) {
+        expect(
+          await probeCleanMergeTree({ repoPath: fixture.repository, baseRefOrSha, headRefOrSha }),
+        ).toEqual({ clean: false, conflictingPaths: [conflictPath] });
+      }
       expect(await repositoryState(fixture.repository, bare)).toEqual(before);
     },
   );
   it('rejects execution failures and invalid inputs instead of classifying them as conflicts', async () => {
     const fixture = await mergeFixture(false, false);
     const before = await repositoryState(fixture.repository, false);
+    const tree = await git(fixture.repository, 'rev-parse', 'HEAD^{tree}');
+    for (const revision of ['f'.repeat(40), 'missing-branch', '--help', tree]) {
+      for (const refs of [
+        { baseRefOrSha: revision, headRefOrSha: 'HEAD' },
+        { baseRefOrSha: 'left', headRefOrSha: revision },
+      ]) {
+        await expect(
+          probeCleanMergeTree({ repoPath: fixture.repository, ...refs }),
+        ).rejects.toThrow('git rev-parse failed');
+      }
+    }
     await expect(
-      probeCleanMergeTree(fixture.repository, fixture.left, 'f'.repeat(40)),
-    ).rejects.toThrow(/merge-tree/i);
-    await expect(probeCleanMergeTree(fixture.repository, '--help', fixture.right)).rejects.toThrow(
-      'Invalid Git',
-    );
-    await expect(probeCleanMergeTree(fixture.root, fixture.left, fixture.right)).rejects.toThrow(
-      'git merge-tree failed',
-    );
+      probeCleanMergeTree({
+        repoPath: fixture.root,
+        baseRefOrSha: fixture.left,
+        headRefOrSha: fixture.right,
+      }),
+    ).rejects.toThrow('git rev-parse failed');
+    const unrelated = await git(fixture.repository, 'commit-tree', tree, '-m', 'Unrelated root');
+    await expect(
+      probeCleanMergeTree({
+        repoPath: fixture.repository,
+        baseRefOrSha: fixture.left,
+        headRefOrSha: unrelated,
+      }),
+    ).rejects.toThrow('git merge-tree failed');
     expect(await repositoryState(fixture.repository, false)).toEqual(before);
   });
 
-  it('forwards the optional timeout and rejects a killed Git process instead of returning a conflict', async () => {
-    const execute = vi.spyOn(childProcess, 'execFile').mockImplementation(((...args: unknown[]) => {
-      const callback = args.at(-1) as (error: Error, stdout: Buffer) => void;
-      queueMicrotask(() =>
-        callback(
-          Object.assign(new Error('Timed out'), { signal: 'SIGKILL', killed: true }),
-          Buffer.alloc(0),
-        ),
+  it.each(['rev-parse', 'merge-tree'])(
+    'forwards the optional timeout and rejects a killed %s process instead of returning a conflict',
+    async (timedOutCommand) => {
+      const execute = vi.spyOn(childProcess, 'execFile').mockImplementation(((
+        ...args: unknown[]
+      ) => {
+        const command = args[1] as string[];
+        const callback = args.at(-1) as (error: Error | null, stdout: Buffer) => void;
+        queueMicrotask(() => {
+          if (!command.includes(timedOutCommand)) {
+            const sha = command.at(-1) === 'left^{commit}' ? 'a'.repeat(40) : 'b'.repeat(40);
+            callback(null, Buffer.from(sha + '\n'));
+            return;
+          }
+          callback(
+            Object.assign(new Error('Timed out'), { signal: 'SIGKILL', killed: true }),
+            Buffer.alloc(0),
+          );
+        });
+        return { stdin: new PassThrough() };
+      }) as unknown as typeof childProcess.execFile);
+      await expect(
+        probeCleanMergeTree({
+          repoPath: '/unused',
+          baseRefOrSha: 'left',
+          headRefOrSha: 'HEAD',
+          timeoutMs: 42,
+        }),
+      ).rejects.toThrow(`git ${timedOutCommand} failed (SIGKILL)`);
+      for (const call of execute.mock.calls) {
+        expect(call[2]).toMatchObject({ timeout: 42, killSignal: 'SIGKILL' });
+      }
+      expect(execute.mock.calls[0]![1]).toEqual(
+        expect.arrayContaining(['rev-parse', '--verify', '--end-of-options', 'left^{commit}']),
       );
-      return { stdin: new PassThrough() };
-    }) as unknown as typeof childProcess.execFile);
-    await expect(
-      probeCleanMergeTree('/unused', 'a'.repeat(40), 'b'.repeat(40), { timeoutMs: 42 }),
-    ).rejects.toThrow('git merge-tree failed (SIGKILL)');
-    expect(execute).toHaveBeenCalledOnce();
-    expect(execute.mock.calls[0]![1]).toEqual(
-      expect.arrayContaining([
-        'merge-tree',
-        '--write-tree',
-        '--name-only',
-        '-z',
-        'a'.repeat(40),
-        'b'.repeat(40),
-      ]),
-    );
-    expect(execute.mock.calls[0]![2]).toMatchObject({ timeout: 42, killSignal: 'SIGKILL' });
-  });
+      if (timedOutCommand === 'merge-tree') {
+        expect(execute).toHaveBeenCalledTimes(3);
+        expect(execute.mock.calls[1]![1]).toEqual(
+          expect.arrayContaining(['rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}']),
+        );
+        expect(execute.mock.calls[2]![1]).toEqual(
+          expect.arrayContaining([
+            'merge-tree',
+            '--write-tree',
+            '--name-only',
+            '-z',
+            'a'.repeat(40),
+            'b'.repeat(40),
+          ]),
+        );
+      } else {
+        expect(
+          execute.mock.calls.every((call) => !(call[1] as string[]).includes('merge-tree')),
+        ).toBe(true);
+      }
+    },
+  );
 });

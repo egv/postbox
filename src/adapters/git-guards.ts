@@ -133,13 +133,16 @@ export function validSha(sha: string): boolean {
   return /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha);
 }
 
-export async function resolveGitCommit(cwd: string, revision: string): Promise<string> {
-  const { stdout } = await runGit(cwd, [
-    'rev-parse',
-    '--verify',
-    '--end-of-options',
-    `${revision}^{commit}`,
-  ]);
+export async function resolveGitCommit(
+  cwd: string,
+  revision: string,
+  options: Pick<GitOptions, 'timeoutMs'> = {},
+): Promise<string> {
+  const { stdout } = await runGit(
+    cwd,
+    ['rev-parse', '--verify', '--end-of-options', `${revision}^{commit}`],
+    options,
+  );
   const sha = stdout.trim();
   if (!validSha(sha)) throw new Error('Git did not resolve a commit SHA');
   return sha;
@@ -165,34 +168,41 @@ export async function gitIsAncestor(cwd: string, base: string, head: string): Pr
 }
 
 export interface CleanMergeTreeOptions {
+  repoPath: string;
+  baseRefOrSha: string;
+  headRefOrSha: string;
   timeoutMs?: number;
 }
 
-export type CleanMergeTreeResult =
-  { kind: 'clean'; treeSha: string } | { kind: 'conflict'; paths: string[] };
+export interface CleanMergeTreeResult {
+  clean: boolean;
+  treeSha?: string;
+  conflictingPaths: string[];
+}
 
 /** Writes merge objects only, leaving HEAD, refs, the index and working tree unchanged. */
-export async function probeCleanMergeTree(
-  repositoryPath: string,
-  baseSha: string,
-  headSha: string,
-  options: CleanMergeTreeOptions = {},
-): Promise<CleanMergeTreeResult> {
-  if (!validSha(baseSha) || !validSha(headSha)) throw new Error('Invalid Git commit SHA');
+export async function probeCleanMergeTree({
+  repoPath,
+  baseRefOrSha,
+  headRefOrSha,
+  timeoutMs,
+}: CleanMergeTreeOptions): Promise<CleanMergeTreeResult> {
+  const baseSha = await resolveGitCommit(repoPath, baseRefOrSha, { timeoutMs });
+  const headSha = await resolveGitCommit(repoPath, headRefOrSha, { timeoutMs });
   const { stdout, code } = await runGit(
-    repositoryPath,
+    repoPath,
     ['merge-tree', '--write-tree', '--name-only', '-z', baseSha, headSha],
-    { allow: [1], timeoutMs: options.timeoutMs },
+    { allow: [1], timeoutMs },
   );
   const [tree, ...entries] = stdout.split('\0');
   const treeSha = tree?.trim();
   if (!treeSha || !validSha(treeSha)) throw new Error('Git merge-tree did not return a tree SHA');
-  if (code === 0) return { kind: 'clean', treeSha };
+  if (code === 0) return { clean: true, treeSha, conflictingPaths: [] };
 
   // A blank NUL-delimited record separates unmerged paths from conflict messages.
   const recordsEnd = entries.indexOf('');
   if (recordsEnd < 0) throw new Error('Git merge-tree did not return conflict records');
-  return { kind: 'conflict', paths: [...new Set(entries.slice(0, recordsEnd))] };
+  return { clean: false, conflictingPaths: [...new Set(entries.slice(0, recordsEnd))] };
 }
 
 async function dirty(cwd: string): Promise<boolean> {
