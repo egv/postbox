@@ -549,6 +549,14 @@ export type SharedJsonColumns = Record<
   'payload' | 'record_json'
 >;
 
+// SQLite retains this callback through a native strong reference. Keep it outside
+// initialization so its closure cannot retain the database or the role seeder.
+// Date.parse preserves offset and submillisecond truncation semantics that SQLite rounds.
+function parseStoredDate(value: unknown): number | null {
+  const milliseconds = typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isNaN(milliseconds) ? null : milliseconds;
+}
+
 /** Initialize the whole store atomically, including caller-owned seed data. */
 export function initializeSqliteSchema(
   db: Database,
@@ -558,11 +566,7 @@ export function initializeSqliteSchema(
   sharedJsonColumns: SharedJsonColumns;
 } {
   // Register before reading schema: an existing expression index also needs this function.
-  // Date.parse preserves offset and submillisecond truncation semantics that SQLite rounds.
-  db.function('postbox_date_parse', { deterministic: true }, (value: unknown) => {
-    const milliseconds = typeof value === 'string' ? Date.parse(value) : NaN;
-    return Number.isNaN(milliseconds) ? null : milliseconds;
-  });
+  db.function('postbox_date_parse', { deterministic: true }, parseStoredDate);
   // Connection settings must precede the immediate initialization transaction.
   db.pragma('journal_mode = WAL');
   db.pragma('busy_timeout = 5000');

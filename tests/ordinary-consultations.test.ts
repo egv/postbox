@@ -78,7 +78,7 @@ function fixture(kind: 'memory' | 'sqlite') {
   };
   const prep = service.prepare(owner, body);
   const start = { id: prep.id, ...context };
-  return { clock, store, path, dir, runtime, service, body, prep, start, build, snapshot };
+  return { kind, clock, store, path, dir, runtime, service, body, prep, start, build, snapshot };
 }
 for (const kind of ['memory', 'sqlite'] as const) {
   it(
@@ -739,7 +739,7 @@ it('a valid answer from an old generation cannot overwrite a takeover with the s
 async function independent(f: Fixture, withAdapter = true) {
   vi.resetModules();
   const { buildServices: build } = await import('../src/services/container');
-  const store = f.store instanceof SqliteStore ? new SqliteStore(f.path) : f.store;
+  const store = f.kind === 'sqlite' ? new SqliteStore(f.path) : f.store;
   if (store !== f.store) cleanups.push(() => store.close());
   return build(
     loadConfig({ AUTH_MODE: 'local' }),

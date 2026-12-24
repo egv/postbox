@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
+import type { Database } from 'better-sqlite3';
 import { loadConfig } from '../../src/config/config';
 import { FakeClock } from '../../src/domain/clock';
 import { buildServices } from '../../src/services/container';
@@ -52,18 +52,8 @@ function fixture(backend: string) {
     member,
     forgetProof(taskId: string) {
       // Reproduce the value the old writer leaves on an untouched row; keep the real activity ledger.
-      if (store instanceof MemoryStore)
-        (store as unknown as { taskFailureProofs: Map<string, string> }).taskFailureProofs.delete(
-          taskId,
-        );
-      else {
-        const raw = new Database(path);
-        try {
-          raw.prepare('UPDATE task SET worker_failure_proof=NULL WHERE id=?').run(taskId);
-        } finally {
-          raw.close();
-        }
-      }
+      const raw = (store as unknown as { db: Database }).db;
+      raw.prepare('UPDATE task SET worker_failure_proof=NULL WHERE id=?').run(taskId);
       expect(store.getTaskFailureProof(tenantId, taskId)).toBeNull();
     },
     async afterRestart(check: (successor: typeof crew, store: SqliteStore | MemoryStore) => void) {
@@ -74,12 +64,12 @@ function fixture(backend: string) {
         check(successor, reopened);
       } finally {
         await successor.stopReviewRecoveryLoop();
-        if (reopened !== store && reopened instanceof SqliteStore) reopened.close();
+        if (reopened !== store) reopened.close();
       }
     },
     async close() {
       await crew.stopReviewRecoveryLoop();
-      if (store instanceof SqliteStore) store.close();
+      store.close();
       rmSync(dir, { recursive: true, force: true });
     },
   };
@@ -1175,7 +1165,7 @@ describe.each(['sqlite', 'memory'])('%s approval proof', (backend) => {
       await crew.submitPlan(caller('planner'), r.id, [{ id: 'work', description: 'fixture' }]);
       const task = crew.claimTask(caller('worker'), r.id)!;
       await crew.stopReviewRecoveryLoop();
-      if (store instanceof SqliteStore) {
+      if (backend === 'sqlite') {
         store.close();
         store = new SqliteStore(path);
       }
@@ -1241,7 +1231,7 @@ describe.each(['sqlite', 'memory'])('%s approval proof', (backend) => {
       ).toHaveLength(1);
     } finally {
       await crew.stopReviewRecoveryLoop();
-      if (store instanceof SqliteStore) store.close();
+      store.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });

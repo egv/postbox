@@ -30,6 +30,18 @@ export async function makeParityHarness(overrides: Partial<Config> = {}): Promis
   const store = new MemoryStore();
   const services = buildServices(config, store, clock, new FakeSpawner());
   const app = buildApp(services);
+  app.addHook('onClose', async () => {
+    services.wakeup.close();
+    services.crew.supervision.stopMaintenance();
+    services.reaper.stop();
+    services.retention.stop();
+    try {
+      services.consultations.dispose();
+      await services.crew.stopReviewRecoveryLoop();
+    } finally {
+      store.close();
+    }
+  });
   await app.ready();
 
   const clients: Client[] = [];
@@ -45,8 +57,11 @@ export async function makeParityHarness(overrides: Partial<Config> = {}): Promis
   }
 
   async function closeAll(): Promise<void> {
-    for (const c of clients) await c.close();
-    await app.close();
+    try {
+      for (const c of clients) await c.close();
+    } finally {
+      await app.close();
+    }
   }
 
   return { services, app, clock, mcpFor, closeAll };
