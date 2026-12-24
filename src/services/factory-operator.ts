@@ -2188,6 +2188,24 @@ export class FactoryOperatorService {
       } else if (!TERMINAL_RUN_STATES.has(run.state)) {
         const fenced = this.fenceAssignments(metadata, 'run cancelled by operator', now);
         const withdrawn = this.retireActiveInvitations(metadata, 'run cancelled by operator');
+        for (const job of metadata.coordination?.verificationJobs ?? []) {
+          let changed = false;
+          for (const generation of job.generations) {
+            if (generation.state !== 'active' && generation.state !== 'suspect') continue;
+            generation.state = 'fenced';
+            generation.updatedAt = now;
+            changed = true;
+          }
+          if (job.state === 'pending' || job.state === 'leased' || job.state === 'suspect') {
+            job.state = 'superseded';
+            changed = true;
+          }
+          if (changed) {
+            job.eligibilityGeneration += 1;
+            job.updatedAt = now;
+          }
+        }
+        if (metadata.coordination?.quarantines.length) metadata.coordination.quarantines = [];
         this.store.putSharedRun(metadata);
         this.finishRunMembers(run, now);
         for (const task of this.tasksOf(run))

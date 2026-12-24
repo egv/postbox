@@ -132,6 +132,7 @@ export interface SharedLeasesCollaborators<AssignmentView> {
 type LeasesStore = Pick<
   Store,
   | 'getSharedSession'
+  | 'getCrewRun'
   | 'putSharedRun'
   | 'getCrewMember'
   | 'updateCrewMember'
@@ -171,10 +172,59 @@ export class SharedLeases<AssignmentView> {
     return assignment.state === 'active' || assignment.state === 'suspect';
   }
 
-  /** Observation fences unsafe authority; it never requeues native work or releases capacity. */
+  /** Live runs retain suspect capacity until recovery; terminal runs release residual leases. */
   observeLeases(metadata: Coordination.SharedRunRecord) {
     if (!metadata.coordination) return;
+    const crewRun = this.store.getCrewRun(this.tenantId, metadata.runId);
+    const delivered =
+      crewRun?.state === 'done' ||
+      metadata.stage === 'delivered' ||
+      metadata.deliveryPr?.mergedAt !== undefined;
     let changed = false;
+    if (delivered || crewRun?.state === 'stopped') {
+      const now = this.clock.now().toISOString();
+      if (delivered && metadata.planningState !== 'complete') {
+        metadata.planningState = 'complete';
+        changed = true;
+      }
+      for (const assignment of metadata.coordination.assignments) {
+        if (!this.held(assignment)) continue;
+        assignment.state = delivered && assignment.kind === 'planning' ? 'completed' : 'fenced';
+        assignment.updatedAt = now;
+        const member = this.store.getCrewMember(this.tenantId, assignment.memberId);
+        if (member?.state === 'active')
+          this.store.updateCrewMember({
+            ...member,
+            state: 'finished',
+            currentActivity: delivered ? 'run completed' : 'run stopped',
+          });
+        changed = true;
+      }
+      for (const job of metadata.coordination.verificationJobs ?? []) {
+        let jobChanged = false;
+        for (const gen of job.generations) {
+          if (gen.state !== 'active' && gen.state !== 'suspect') continue;
+          gen.state = 'fenced';
+          gen.updatedAt = now;
+          jobChanged = true;
+        }
+        if (job.state === 'pending' || job.state === 'leased' || job.state === 'suspect') {
+          job.state = 'superseded';
+          jobChanged = true;
+        }
+        if (jobChanged) {
+          job.eligibilityGeneration += 1;
+          job.updatedAt = now;
+          changed = true;
+        }
+      }
+      if (metadata.coordination.quarantines.length) {
+        metadata.coordination.quarantines = [];
+        changed = true;
+      }
+      if (changed) this.store.putSharedRun(metadata);
+      return;
+    }
     for (const assignment of metadata.coordination.assignments) {
       if (assignment.state !== 'active') continue;
       const session = this.store.getSharedSession(this.tenantId, assignment.sessionId);
