@@ -17,6 +17,7 @@ import type { PortalSession, PortalSessionGuard } from '../../domain/credential-
 import { PostboxError } from '../../domain/errors';
 import type { ClaudexorManager } from '../../services/claudexor-manager';
 import type { KeyVaultService } from '../../services/key-vault';
+import { applyPrivateNoStoreHeaders } from './portal-http';
 
 /**
  * Portal credential routes (spec 055 FR-007).
@@ -48,11 +49,6 @@ type KeyParams = { Params: { keyId: string } };
 type JobParams = { Params: { jobId: string } };
 
 type AccountParams = { Params: { accountId: string } };
-
-const SECURE_HEADERS = {
-  'cache-control': 'no-store',
-  'referrer-policy': 'no-referrer',
-} as const;
 
 /** Contributors may only act on records they own; operators may act on any. */
 function requireOwned(session: PortalSession, ownerGithubUserId: string, what: string): void {
@@ -93,7 +89,7 @@ export function registerCredentialPortalRoutes(
 
   app.register(async (scope) => {
     scope.addHook('onRequest', async (_request, reply) => {
-      reply.headers(SECURE_HEADERS);
+      applyPrivateNoStoreHeaders(reply);
     });
 
     /** Authenticate the Portal session (and CSRF on mutations) for one request. */
