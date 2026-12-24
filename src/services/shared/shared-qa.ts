@@ -2,13 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { GitGuardError } from '../../adapters/git-guards';
 import type { Clock } from '../../domain/clock';
 import { PostboxError } from '../../domain/errors';
-import {
-  evaluatePlacementCapabilities,
-  evaluateStageRequiredChecks,
-  mergeRequiredCapabilities,
-  mergeRequiredChecks,
-  type PlacementRule,
-} from '../../domain/placement-rules';
+import type { PlacementRule } from '../../domain/placement-rules';
 import type * as Coordination from '../../domain/shared';
 import type {
   SharedConfiguration,
@@ -30,7 +24,6 @@ import type {
   SharedAuthenticationContext,
   SharedReconcileContext,
   SharedRunContext,
-  SharedRunWithPlacement,
 } from './shared-context';
 import { assertQaVerificationCoordinates, validateQaSubmission } from '../shared-qa-pr';
 import {
@@ -50,6 +43,17 @@ import {
 
 /** Facade-owned collaborators keep QA independent of delivery and readiness orchestration. */
 export interface SharedQaCollaborators {
+  qaCapabilitiesOf(metadata: Coordination.SharedRunRecord): string[];
+  unionQaCapabilities(
+    metadata: Coordination.SharedRunRecord,
+    rules: readonly PlacementRule[],
+    paths: readonly string[],
+  ): void;
+  unionQaChecks(
+    metadata: Coordination.SharedRunRecord,
+    plannedPaths: readonly string[],
+    actualPaths?: readonly string[],
+  ): void;
   authenticate(bearer: string | undefined): SharedAuthenticationContext;
   asyncCredential(bearer: string | undefined, principal: SharedPrincipal): SharedCredential;
   authorized<T>(
@@ -163,7 +167,7 @@ export class SharedQa {
   ) {}
 
   qaCapabilitiesOf(metadata: Coordination.SharedRunRecord): string[] {
-    return (metadata as SharedRunWithPlacement).qaCapabilities ?? [];
+    return this.collaborators.qaCapabilitiesOf(metadata);
   }
 
   /**
@@ -175,13 +179,7 @@ export class SharedQa {
     rules: readonly PlacementRule[],
     paths: readonly string[],
   ): void {
-    const derived = evaluatePlacementCapabilities(rules, {
-      issueLabels: (metadata as SharedRunWithPlacement).issueLabels ?? [],
-      paths,
-      role: 'qa',
-    });
-    const qaCapabilities = mergeRequiredCapabilities(this.qaCapabilitiesOf(metadata), derived);
-    if (qaCapabilities.length) (metadata as SharedRunWithPlacement).qaCapabilities = qaCapabilities;
+    this.collaborators.unionQaCapabilities(metadata, rules, paths);
   }
 
   /**
@@ -194,16 +192,7 @@ export class SharedQa {
     plannedPaths: readonly string[],
     actualPaths: readonly string[] = [],
   ): void {
-    const policy = metadata.effectiveVerificationPolicy;
-    if (!policy) return;
-    const evaluated = evaluateStageRequiredChecks(policy, {
-      issueLabels: (metadata as SharedRunWithPlacement).issueLabels ?? [],
-      plannedPaths,
-      actualPaths,
-      stage: 'qa',
-    });
-    const qaChecks = mergeRequiredChecks(metadata.qaChecks ?? [], evaluated);
-    if (qaChecks.length) metadata.qaChecks = qaChecks;
+    this.collaborators.unionQaChecks(metadata, plannedPaths, actualPaths);
   }
 
   independentQa(

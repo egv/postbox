@@ -2,6 +2,13 @@ import { SharedCrossCrewRuntime } from './shared/shared-cross-crew-runtime';
 import { SharedLeases } from './shared/shared-leases';
 import { SharedInvitations } from './shared/shared-invitations';
 import { SharedQa } from './shared/shared-qa';
+import {
+  SharedPlacement,
+  parseSharedRepoPaths,
+  SHARED_REPO_PATHS_ENV,
+  validateScopeVerificationPolicy,
+} from './shared/shared-placement';
+export { parseSharedRepoPaths, SHARED_REPO_PATHS_ENV } from './shared/shared-placement';
 import { SharedDelivery } from './shared/shared-delivery';
 import { SharedVerificationJobs, verificationGrantAllows } from './shared/shared-verification-jobs';
 export { DEFAULT_VERIFICATION_JOB_MAX_REPLACEMENTS } from './shared/shared-verification-jobs';
@@ -208,24 +215,16 @@ import {
   CAPABILITY_TAG_PATTERN,
   CHECK_ID_PATTERN,
   MAX_CAPABILITY_TAG_LENGTH,
-  MAX_CAPABILITY_TAGS,
-  deriveEffectiveVerificationPolicy,
   evaluateCapabilityStarvation,
-  evaluatePlacementCapabilities,
-  evaluatePlacementChecks,
-  evaluateStageRequiredChecks,
-  extractPathsFromText,
   isValidCheckId,
-  mergeRequiredCapabilities,
   mergeRequiredChecks,
-  validatePlacementConfig,
   type EffectiveVerificationPolicy,
   type PlacementConfig,
   type PlacementRole,
   type PlacementRule,
   type VerificationStage,
 } from '../domain/placement-rules';
-import { delimiter, isAbsolute } from 'node:path';
+import { isAbsolute } from 'node:path';
 import { loadConfig } from '../config/config';
 import { ProjectConfigService } from './project-config';
 import {
@@ -335,140 +334,6 @@ function declarationView(declarations: CrossCrewDeclarations) {
   };
 }
 
-/**
- * `POSTBOX_SHARED_REPO_PATHS` maps a shared scope's GitHub `owner/repository` to
- * a local checkout of that repository, so the coordinator reads the repository's
- * own `.postbox/crew.yaml` placement rules (056 FR-002/FR-003) exactly as a
- * legacy crew would — e.g. `owner/repo=/srv/checkouts/repo:owner/other=/srv/other`
- * (entries separated like `POSTBOX_REPO_ROOTS`, by the OS path-list delimiter).
- * A scope without an entry has no placement rules; the mapping is the operator's
- * statement of which checkout is authoritative for which repository, never the
- * coordinator's working directory. Parsed once when the coordinator is built, so
- * a malformed mapping fails at startup rather than at the first admission.
- */
-export const SHARED_REPO_PATHS_ENV = 'POSTBOX_SHARED_REPO_PATHS';
-
-/**
- * Parse {@link SHARED_REPO_PATHS_ENV} into `owner/repository` (lower-case, as
- * GitHub compares names) -> checkout. A malformed entry or a relative path is an
- * operator error that must never degrade into "no rules" for the scope it was
- * meant to pin, so the whole mapping is rejected with a typed error naming the
- * variable instead of skipping the entry; the first entry for a repository wins.
- * Values are never echoed: they are configuration, and the message reaches API
- * and webhook diagnostics.
- */
-export function parseSharedRepoPaths(value: string | undefined): ReadonlyMap<string, string> {
-  const mapped = new Map<string, string>();
-  for (const entry of (value ?? '').split(delimiter)) {
-    if (entry.trim() === '') continue;
-    const separator = entry.indexOf('=');
-    const key = separator > 0 ? entry.slice(0, separator).trim().toLowerCase() : '';
-    const path = separator > 0 ? entry.slice(separator + 1).trim() : '';
-    const [owner, repository, ...rest] = key.split('/');
-    if (!owner || !repository || rest.length || !isAbsolute(path))
-      throw new PostboxError(
-        'INVALID_BODY',
-        `${SHARED_REPO_PATHS_ENV} entries must be owner/repository=absolute-path`,
-      );
-    if (!mapped.has(key)) mapped.set(key, path);
-  }
-  return mapped;
-}
-
-function isVerificationPolicyOptedIn(
-  config: PlacementConfig | undefined,
-): config is PlacementConfig {
-  if (!config) return false;
-  if (config.policyVersion !== undefined) return true;
-  if (config.checks !== undefined && Object.keys(config.checks).length > 0) return true;
-  return config.rules.some((rule) => (rule.requireChecks?.length ?? 0) > 0);
-}
-
-function validateScopeVerificationPolicy(value: unknown): PlacementConfig {
-  try {
-    return validatePlacementConfig(value, 'verificationPolicy');
-  } catch (error) {
-    if (error instanceof PostboxError && error.code === 'INVALID_BODY')
-      throw new PostboxError('BAD_REQUEST', error.message);
-    throw error;
-  }
-}
-
-/** Placement config attached to a scope record by an older settings client or the operator. */
-function attachedPlacementConfig(scope: SharedScopeRecord): PlacementConfig | undefined {
-  const holders: unknown[] = [
-    (scope as { placement?: unknown }).placement,
-    (scope as { config?: unknown }).config,
-  ];
-  for (const holder of holders) {
-    if (!holder || typeof holder !== 'object') continue;
-    const placement = 'rules' in holder ? holder : (holder as { placement?: unknown }).placement;
-    if (placement && typeof placement === 'object' && 'rules' in placement)
-      return validatePlacementConfig(placement);
-  }
-  return undefined;
-}
-
-/**
- * Combine repository/base placement config with an explicit scope-level
- * verification policy without allowing colliding rule IDs or check pin merges
- * to silently drop mandatory checks.
- */
-function combinePlacementConfigs(
-  base: PlacementConfig | undefined,
-  override: PlacementConfig | undefined,
-): PlacementConfig | undefined {
-  if (!base) return override;
-  if (!override) return base;
-  const rules: PlacementRule[] = [...override.rules];
-  const seenIds = new Set(rules.map((rule) => rule.id));
-  const seenJson = new Set(rules.map((rule) => canonicalCrewPayload(rule)));
-  for (const rule of base.rules) {
-    if (seenJson.has(canonicalCrewPayload(rule))) continue;
-    let id = rule.id;
-    if (seenIds.has(id)) {
-      const baseId = rule.id.slice(0, 120);
-      let suffix = 0;
-      do {
-        id = suffix === 0 ? `repo:${baseId}` : `repo:${suffix}:${baseId}`.slice(0, 128);
-        suffix += 1;
-      } while (seenIds.has(id));
-    }
-    seenIds.add(id);
-    seenJson.add(canonicalCrewPayload(rule));
-    rules.push(id === rule.id ? rule : { ...rule, id });
-  }
-  const normalizedBaseChecks =
-    base.checks !== undefined
-      ? validatePlacementConfig({ checks: base.checks, rules: [] }, 'verificationPolicy').checks
-      : undefined;
-  const normalizedOverrideChecks =
-    override.checks !== undefined
-      ? validatePlacementConfig({ checks: override.checks, rules: [] }, 'verificationPolicy').checks
-      : undefined;
-  const checks: NonNullable<PlacementConfig['checks']> = { ...(normalizedBaseChecks ?? {}) };
-  for (const [checkId, overridePin] of Object.entries(normalizedOverrideChecks ?? {})) {
-    if (
-      Object.hasOwn(checks, checkId) &&
-      canonicalCrewPayload(checks[checkId]) !== canonicalCrewPayload(overridePin)
-    ) {
-      throw new PostboxError(
-        'CONFLICT',
-        `verificationPolicy.checks[${checkId}] conflicts with repository check pin`,
-      );
-    }
-    checks[checkId] = overridePin;
-  }
-  const policyVersion = override.policyVersion ?? base.policyVersion;
-  return validatePlacementConfig(
-    {
-      ...(policyVersion !== undefined ? { policyVersion } : {}),
-      ...(Object.keys(checks).length > 0 ? { checks } : {}),
-      rules,
-    },
-    'verificationPolicy',
-  );
-}
 const MAX_SEEN_PROBE_DIGESTS = 64;
 
 function appendUniqueDigest(existing: readonly string[], digest: string): string[] {
@@ -631,6 +496,7 @@ export class SharedService {
   private readonly leases: SharedLeases<ReturnType<SharedService['assignmentView']>>;
   private readonly invitations: SharedInvitations;
   private readonly qa: SharedQa;
+  private readonly placement: SharedPlacement;
   private readonly delivery: SharedDelivery;
   private readonly crossCrewRuntime: SharedCrossCrewRuntime;
   private readonly verificationJobs: SharedVerificationJobs<ReturnType<SharedService['status']>>;
@@ -643,7 +509,7 @@ export class SharedService {
     private readonly bus: BusService,
     private readonly wakeup: WakeupRegistry,
     private readonly missionControlUrl?: string,
-    private readonly placementRulesResolver?: PlacementRulesResolver,
+    placementRulesResolver?: PlacementRulesResolver,
     crossCrewArbiters: readonly CrossCrewArbiter[] = [],
   ) {
     validateSharedConfiguration(config);
@@ -657,6 +523,11 @@ export class SharedService {
     ])
       this.crossCrewArbiters.set(arbiter.mode, arbiter);
     this.sharedRepoPaths = parseSharedRepoPaths(process.env[SHARED_REPO_PATHS_ENV]);
+    this.placement = new SharedPlacement({
+      repositoryPaths: () => this.sharedRepoPaths,
+      placementRulesResolver,
+      repositoryConfigReader: () => new ProjectConfigService(loadConfig(process.env, config)),
+    });
     this.tenantId = `shared:${config.collaborationId}`;
     this.leases = new SharedLeases(store, clock, config, this.tenantId, actors, bus, {
       authenticate: (bearer) => this.authenticate(bearer),
@@ -822,6 +693,11 @@ export class SharedService {
       notify: (scopeId) => this.notify(scopeId),
     });
     this.qa = new SharedQa(store, clock, config, this.tenantId, actors, bus, {
+      qaCapabilitiesOf: (metadata) => this.placement.qaCapabilitiesOf(metadata),
+      unionQaCapabilities: (metadata, rules, paths) =>
+        this.placement.unionQaCapabilities(metadata, rules, paths),
+      unionQaChecks: (metadata, plannedPaths, actualPaths) =>
+        this.placement.unionQaChecks(metadata, plannedPaths, actualPaths),
       authenticate: (bearer) => this.authenticate(bearer),
       asyncCredential: (bearer, principal) => this.asyncCredential(bearer, principal),
       authorized: (credential, scopeId, operation, action) =>
@@ -928,14 +804,12 @@ export class SharedService {
 
   private readonly telemetryInvalidationListeners = new Set<(tenantId: string) => void>();
   private readonly crossCrewArbiters = new Map<CrossCrewArbiterMode, CrossCrewArbiter>();
-  /** Explicit per-scope placement rules; they take precedence over any resolver. */
-  private readonly scopePlacementRules = new Map<string, readonly PlacementRule[]>();
-  /** Checkouts the operator mapped to repositories, keyed by lower-case `owner/repository`. */
+  /** Operator-authorized checkouts, captured once at coordinator startup. */
   private readonly sharedRepoPaths: ReadonlyMap<string, string>;
 
   /** Read-only lookup for coordinator-authorized local checkout path (owner/repository). */
   getSharedRepoPath(scope: Pick<SharedScopeRecord, 'owner' | 'repository'>): string | undefined {
-    return this.sharedRepoPaths.get(`${scope.owner}/${scope.repository}`.toLowerCase());
+    return this.placement.getSharedRepoPath(scope);
   }
   /** Narrow coordinator seam for D3b legacy verification recheck snapshot resolution. */
   resolveLegacyRecheckStageSnapshot(params: {
@@ -964,9 +838,6 @@ export class SharedService {
       now,
     );
   }
-  /** Built on first mapped use from the process configuration, like every other crew-file reader. */
-  private crewFileReader: ProjectConfigService | undefined;
-
   /** Resolve both new and persisted scope settings without writing or invoking policy. */
   resolveCrossCrewCoordination(scope: CrossCrewScopeSettings): ResolvedCrossCrewCoordination {
     const coordinationMode =
@@ -986,139 +857,33 @@ export class SharedService {
     return { coordinationMode, pactTimeoutSeconds, arbiter };
   }
 
-  /**
-   * Pins the declarative placement rules for one scope (056 FR-003). Rules are
-   * validated like `.postbox/crew.yaml`; invalid input names the offending rule.
-   */
+  /** Pins validated scope rules ahead of resolver and repository configuration. */
   setScopePlacementRules(scopeId: string, rules: readonly PlacementRule[]): void {
-    this.scopePlacementRules.set(scopeId, validatePlacementConfig({ rules }).rules);
+    this.placement.setScopePlacementRules(scopeId, rules);
   }
 
-  /**
-   * Precedence: explicit rules -> resolver -> the mapped repository's own
-   * `.postbox/crew.yaml` -> rules attached to the scope -> none.
-   */
   private placementConfig(scope: SharedScopeRecord): PlacementConfig | undefined {
-    const explicit = this.scopePlacementRules.get(scope.scopeId);
-    let base: PlacementConfig | undefined;
-    if (explicit) {
-      base = { rules: [...explicit] };
-    } else {
-      const resolved = this.placementRulesResolver?.(scope);
-      base = resolved
-        ? { rules: [...resolved] }
-        : (this.repositoryPlacementConfig(scope) ?? attachedPlacementConfig(scope));
-    }
-    if (scope.verificationPolicy === undefined) return base;
-    const scopePolicy = validateScopeVerificationPolicy(scope.verificationPolicy);
-    return combinePlacementConfigs(base, scopePolicy);
+    return this.placement.placementConfig(scope);
   }
 
   private placementRules(scope: SharedScopeRecord): readonly PlacementRule[] {
-    return this.placementConfig(scope)?.rules ?? [];
+    return this.placement.placementRules(scope);
   }
 
-  /**
-   * Placement config from the repository's own `.postbox/crew.yaml` (056
-   * FR-002/FR-003), read through the same confined reader a legacy crew uses —
-   * `lstat` + `O_NOFOLLOW`, the size bound, full validation, and the
-   * `POSTBOX_REPO_ROOTS` allowlist in multi-tenant mode — whenever the operator
-   * mapped this scope to a local checkout through {@link SHARED_REPO_PATHS_ENV}.
-   * A symlinked, oversized or malformed file therefore fails closed with its
-   * typed error instead of silently routing specialist work to any host. The
-   * file is read afresh at every admission, plan and amendment, so a coordinator
-   * restart or an edited rule needs no cache to expire. `undefined` when the
-   * operator mapped no checkout for the scope.
-   */
-  private repositoryPlacementConfig(scope: SharedScopeRecord): PlacementConfig | undefined {
-    const repoPath = this.sharedRepoPaths.get(`${scope.owner}/${scope.repository}`.toLowerCase());
-    if (repoPath === undefined) return undefined;
-    // Honors the engine's crew-file byte limit; the reader takes the repo-root
-    // allowlist and auth mode from the environment itself, as every other
-    // ProjectConfigService does.
-    this.crewFileReader ??= new ProjectConfigService(loadConfig(process.env, this.config));
-    return this.crewFileReader.read(repoPath).placement;
-  }
-
-  /**
-   * Rule-derived tags first, then the planner's own, so a planner can only add
-   * requirements. A planner tag the merge rejects (not a registrable capability
-   * tag, e.g. `qa`) was honored by the plan contract before placement rules
-   * existed; it is kept, because a rule may only ever add a requirement. The
-   * result stays within the 31-tag ceiling every capability list shares.
-   */
-  private static unionCapabilities(derived: readonly string[], planner: readonly string[]) {
-    if (!derived.length) return [...planner];
-    const merged = mergeRequiredCapabilities(derived, planner);
-    for (const tag of planner)
-      if (!merged.includes(tag) && merged.length < MAX_CAPABILITY_TAGS) merged.push(tag);
-    return merged;
-  }
-
-  /**
-   * The capabilities a planned task requires: rule-derived tags for the task's
-   * own paths and the run's issue labels, unioned with the planner's own tags so
-   * a planner can only add requirements. Reviewer tags follow the same rule for
-   * the `reviewer` role (unrestricted unless a rule names it). When no rule
-   * matches, the planner's tags are kept exactly as submitted.
-   */
   private placedTask(
     metadata: Coordination.SharedRunRecord,
     task: Coordination.SharedPlanTask,
     rules: readonly PlacementRule[],
-  ): {
-    capabilities: string[];
-    reviewCapabilities: string[];
-    workChecks: string[];
-    reviewChecks: string[];
-    paths: string[];
-  } {
-    const paths = extractPathsFromText(`${task.title}\n${task.description}`);
-    const context = {
-      issueLabels: (metadata as SharedRunWithPlacement).issueLabels ?? [],
-      paths,
-    };
-    const policy = metadata.effectiveVerificationPolicy;
-    const capabilityRules = policy?.rules ?? rules;
-    const union = (role: 'dev' | 'reviewer', planner: string[]) =>
-      SharedService.unionCapabilities(
-        evaluatePlacementCapabilities(capabilityRules, { ...context, role }),
-        planner,
-      );
-    const workChecks = policy
-      ? evaluateStageRequiredChecks(policy, {
-          issueLabels: context.issueLabels,
-          plannedPaths: paths,
-          stage: 'work',
-        })
-      : [];
-    const reviewChecks = policy
-      ? evaluateStageRequiredChecks(policy, {
-          issueLabels: context.issueLabels,
-          plannedPaths: paths,
-          stage: 'review',
-        })
-      : [];
-    return {
-      paths,
-      capabilities: union('dev', task.capabilities),
-      reviewCapabilities: union('reviewer', task.reviewCapabilities),
-      workChecks,
-      reviewChecks,
-    };
+  ) {
+    return this.placement.placedTask(metadata, task, rules);
   }
 
-  /** Rule-derived `pm` capabilities recorded at admission (056 FR-003); empty when no rule matched. */
   private planningCapabilitiesOf(metadata: Coordination.SharedRunRecord): string[] {
-    return (metadata as SharedRunWithPlacement).planningCapabilities ?? [];
-  }
-
-  private planningChecksOf(metadata: Coordination.SharedRunRecord): string[] {
-    return (metadata as SharedRunWithPlacement).planningChecks ?? [];
+    return this.placement.planningCapabilitiesOf(metadata);
   }
 
   private qaCapabilitiesOf(metadata: Coordination.SharedRunRecord): string[] {
-    return this.qa.qaCapabilitiesOf(metadata);
+    return this.placement.qaCapabilitiesOf(metadata);
   }
 
   /**
@@ -1214,8 +979,7 @@ export class SharedService {
     kind: Coordination.SharedAssignmentKind,
     taskId?: string,
   ): string[] {
-    if (kind === 'planning') return this.planningChecksOf(metadata);
-    return pinnedStageChecks(metadata, kind, taskId);
+    return this.placement.requiredChecksForStage(metadata, kind, taskId);
   }
 
   private activeCredentialForSession(
@@ -1519,7 +1283,7 @@ export class SharedService {
     rules: readonly PlacementRule[],
     paths: readonly string[],
   ): void {
-    this.qa.unionQaCapabilities(metadata, rules, paths);
+    this.placement.unionQaCapabilities(metadata, rules, paths);
   }
 
   private unionQaChecks(
@@ -1527,7 +1291,7 @@ export class SharedService {
     plannedPaths: readonly string[],
     actualPaths: readonly string[] = [],
   ): void {
-    this.qa.unionQaChecks(metadata, plannedPaths, actualPaths);
+    this.placement.unionQaChecks(metadata, plannedPaths, actualPaths);
   }
 
   onTelemetryInvalidated(listener: (tenantId: string) => void): void {
@@ -2396,32 +2160,8 @@ export class SharedService {
         // 056 FR-003: decide placement once, at admission, from the issue's own
         // labels and body. `pm` capabilities gate planning; `issueLabels` stay on
         // the run so later tasks evaluate against the same admission context.
-        const placementCfg = this.placementConfig(scope);
-        const placement = placementCfg?.rules ?? [];
-        const issueLabels = [
-          ...new Set(parent.labels.map((label) => label.trim().toLowerCase()).filter(Boolean)),
-        ];
-        const issuePaths = extractPathsFromText(`${parent.title}\n${parent.body}`);
-        const planningCapabilities = evaluatePlacementCapabilities(placement, {
-          issueLabels,
-          paths: issuePaths,
-          role: 'pm',
-        });
-        const effectiveVerificationPolicy =
-          placementCfg &&
-          (scope.verificationPolicy !== undefined || isVerificationPolicyOptedIn(placementCfg))
-            ? deriveEffectiveVerificationPolicy(placementCfg, {
-                issueLabels,
-                paths: issuePaths,
-              })
-            : undefined;
-        const planningChecks = effectiveVerificationPolicy
-          ? evaluatePlacementChecks(effectiveVerificationPolicy.rules, {
-              issueLabels,
-              paths: issuePaths,
-              role: 'pm',
-            })
-          : [];
+        const { issueLabels, planningCapabilities, planningChecks, effectiveVerificationPolicy } =
+          this.placement.planningPlacement(scope, parent);
         this.store.insertCrewRun({
           id: runId,
           tenantId: this.tenantId,
@@ -4424,9 +4164,7 @@ export class SharedService {
       wc.workAttempt > 0
         ? this.store.getTaskAttemptGit(this.tenantId, metadata.runId, wc.taskId, wc.workAttempt - 1)
         : undefined;
-    const repositoryPath = this.sharedRepoPaths.get(
-      `${scope.owner}/${scope.repository}`.toLowerCase(),
-    );
+    const repositoryPath = this.getSharedRepoPath(scope);
     return {
       params: {
         tenantId: this.tenantId,
@@ -7452,9 +7190,7 @@ export class SharedService {
               'trusted verification check receipt authority is unavailable (deferred to Phase C); cannot advance work stage when pinned checks or path-based check rules apply',
             );
           }
-          const repositoryPath = this.sharedRepoPaths.get(
-            `${context.scope.owner}/${context.scope.repository}`.toLowerCase(),
-          );
+          const repositoryPath = this.getSharedRepoPath(context.scope);
           if (
             typeof repositoryPath !== 'string' ||
             repositoryPath.trim().length === 0 ||
@@ -7583,9 +7319,7 @@ export class SharedService {
       if (!policy || policy.policyDigest !== wc.policyDigest) {
         throw new PostboxError('CONFLICT', 'verification policy drifted since candidate deferral');
       }
-      const repositoryPath = this.sharedRepoPaths.get(
-        `${context.scope.owner}/${context.scope.repository}`.toLowerCase(),
-      );
+      const repositoryPath = this.getSharedRepoPath(context.scope);
       if (
         typeof repositoryPath !== 'string' ||
         repositoryPath.trim().length === 0 ||
@@ -8659,9 +8393,7 @@ export class SharedService {
       ) {
         throw new PostboxError('STALE_ASSIGNMENT', 'review recheck git or outcome drifted');
       }
-      const repositoryPath = this.sharedRepoPaths.get(
-        `${authed.scope.owner}/${authed.scope.repository}`.toLowerCase(),
-      );
+      const repositoryPath = this.getSharedRepoPath(authed.scope);
       if (
         typeof repositoryPath !== 'string' ||
         repositoryPath.trim().length === 0 ||
@@ -8981,9 +8713,7 @@ export class SharedService {
         task.id,
         reviewWorkAttempt,
       );
-      const repositoryPath = this.sharedRepoPaths.get(
-        `${context.scope.owner}/${context.scope.repository}`.toLowerCase(),
-      );
+      const repositoryPath = this.getSharedRepoPath(context.scope);
       if (
         !attemptGit?.reviewedSha ||
         typeof repositoryPath !== 'string' ||
