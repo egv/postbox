@@ -562,6 +562,8 @@ process.stdin.on("end", () => {
         const ordinaryArgv = JSON.parse(await readFile(argvFile, 'utf8')) as string[];
         expect(ordinaryArgv).toContain('--timeout=420');
         expect(ordinaryArgv).toContain('--pids-limit=512');
+        expect(ordinaryArgv).toContain('--memory=5g');
+        expect(ordinaryArgv).toContain('--cpus=2');
         expect(ordinaryArgv).not.toContain('--entrypoint=/bin/sh');
         expect(ordinaryArgv).toContain(longTest);
 
@@ -591,8 +593,8 @@ process.stdin.on("end", () => {
           '--cap-drop=ALL',
           '--security-opt=no-new-privileges',
           '--pids-limit=2048',
-          '--memory=5g',
-          '--cpus=3',
+          '--memory=8g',
+          '--cpus=6',
           '--timeout=2700',
           '--entrypoint=/bin/sh',
         ]) {
@@ -625,11 +627,12 @@ process.stdin.on("end", () => {
         expect(copyIdx).toBeGreaterThan(cmpIdx);
         let cursor = copyIdx;
         for (const gate of [
+          'export NODE_OPTIONS=--max-old-space-size=3072',
           'npm run build:plugin-engine || exit 22',
           'npm run lint || exit 23',
           'npm run typecheck || exit 24',
           'npm run build:client || exit 25',
-          'npm test -- --minWorkers=1 --maxWorkers=2 || exit 26',
+          'for shard in 1/4 2/4 3/4 4/4; do npm test -- --shard="$shard" --minWorkers=1 --maxWorkers=2 || exit 26; done',
         ]) {
           const idx = script.indexOf(gate, cursor);
           expect(idx).toBeGreaterThan(cursor);
