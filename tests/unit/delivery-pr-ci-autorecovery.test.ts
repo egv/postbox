@@ -1037,6 +1037,67 @@ describe('SharedDelivery CI autorecovery', () => {
     },
   );
 
+  it.each([403, 404, 422, 'no eligible workflow'] as const)(
+    'records a non-triggered first rerun at the rework cap (%s)',
+    async (response) => {
+      const { client, state, rerunCalls } = setup();
+      const f = deliveryFixture();
+      const mutationAuthorizations = vi.fn();
+      const rerun = vi.fn<NonNullable<SharedGitHubExtendedApi['rerunFailedCheckRuns']>>(
+        (repository, input, authorizeWrite) =>
+          client.rerunFailedCheckRuns(repository, input, () => {
+            mutationAuthorizations();
+            authorizeWrite?.();
+          }),
+      );
+      f.github.rerunFailedCheckRuns = rerun;
+      const hasWorkflow = typeof response === 'number';
+      state.checks.payload.check_runs = [failedCheck('test', hasWorkflow ? '701' : undefined)];
+      if (hasWorkflow) state.reruns.set('701', { status: response, payload: {} });
+      f.change((current) => {
+        current.deliveryCiReworkCount = 2;
+      });
+      const before = f.read();
+      const runBefore = f.store.getCrewRun(f.tenantId, f.runId);
+      f.clock.advanceMs(1000);
+
+      await f.reconcile();
+
+      const tracked = {
+        ...before,
+        deliveryPr: {
+          ...before.deliveryPr!,
+          ciRerunHeadSha: headSha,
+          ciRerunCount: 1,
+          updatedAt: f.clock.now().toISOString(),
+        },
+      };
+      expect(await rerun.mock.results[0]!.value).toMatchObject({ rerunTriggered: false });
+      expect(f.read()).toEqual(tracked);
+      expect(rerunCalls()).toHaveLength(hasWorkflow ? 1 : 0);
+      expect(mutationAuthorizations).toHaveBeenCalledTimes(hasWorkflow ? 1 : 0);
+
+      for (let tick = 0; tick < 2; tick++) {
+        f.clock.advanceMs(1000);
+        await f.reconcile();
+        expect(f.read()).toEqual(tracked);
+      }
+
+      expect(rerun.mock.calls.map((call) => call[1])).toEqual([
+        { headSha, rerun: true },
+        { headSha, rerun: false },
+        { headSha, rerun: false },
+      ]);
+      expect(rerunCalls()).toHaveLength(hasWorkflow ? 1 : 0);
+      expect(mutationAuthorizations).toHaveBeenCalledTimes(hasWorkflow ? 1 : 0);
+      expect(f.store.getTask(f.tenantId, f.task.id)).toEqual(f.task);
+      expect(f.store.getCrewRun(f.tenantId, f.runId)).toEqual(runBefore);
+      expect(f.refreshReady).not.toHaveBeenCalled();
+      expect(f.notifyTelemetryInvalidated).not.toHaveBeenCalled();
+      expect(f.notify).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([true, false])(
     're-authorizes inside the transaction after rerunTriggered=%s',
     async (rerunTriggered) => {

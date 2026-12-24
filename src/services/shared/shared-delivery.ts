@@ -490,10 +490,8 @@ export class SharedDelivery {
           throw error;
         });
       failedChecks = result.failedChecks;
-      if (result.rerunTriggered) {
-        recordRerun();
-        return;
-      }
+      if (rerun) recordRerun();
+      if (result.rerunTriggered) return;
     }
     this.store.transaction(() => {
       const current = currentDelivery();
