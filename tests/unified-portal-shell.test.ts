@@ -237,6 +237,14 @@ const withClass = (root: BrowserNode, className: string) =>
 async function settle() {
   for (let round = 0; round < 8; round++) await new Promise((resolve) => setImmediate(resolve));
 }
+function response(status: number, body: unknown = {}) {
+  return { ok: status === 200, status, json: async () => structuredClone(body) };
+}
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => (resolve = done));
+  return { promise, resolve };
+}
 
 const runId = '01J00000000000000000000000';
 const stages = ['clarifying', 'queued', 'in_dev', 'in_review', 'in_qa', 'delivered'];
@@ -290,7 +298,11 @@ function snapshot() {
   };
 }
 
-async function browser(html: string, path: string, signedIn = true) {
+async function browser(
+  html: string,
+  path: string,
+  options: { signedIn?: boolean; bearerToken?: string } = {},
+) {
   const root = new BrowserNode('document');
   const stack = [root];
   const nodes = new Map<string, BrowserNode>();
@@ -357,7 +369,11 @@ async function browser(html: string, path: string, signedIn = true) {
       getItem: (key: string) => storage.get(key) ?? null,
       setItem: (key: string, value: string) => storage.set(key, value),
     },
-    sessionStorage: { getItem: () => null, setItem: vi.fn(), removeItem: vi.fn() },
+    sessionStorage: {
+      getItem: () => options.bearerToken ?? null,
+      setItem: vi.fn(),
+      removeItem: vi.fn(),
+    },
     addEventListener(event: string, callback: () => void) {
       events.set(event, [...(events.get(event) ?? []), callback]);
     },
@@ -367,6 +383,17 @@ async function browser(html: string, path: string, signedIn = true) {
   const timers = new Map<number, { callback: () => unknown; delay: number }>();
   const calls: string[] = [];
   const data = snapshot();
+  const identity = {
+    githubLogin: 'fixture-user',
+    githubUserId: '42',
+    role: 'operator',
+    csrfToken: 'fixture-csrf',
+    scopes: [],
+    authorizedScopeIds: ['scope'],
+    verifiedAt: data.generatedAt,
+    expiresAt: '2099-01-01T00:00:00.000Z',
+  };
+  const replies = new Map<string, () => Promise<ReturnType<typeof response>>>();
   const unexpected: string[] = [];
   const context = {
     window,
@@ -384,40 +411,37 @@ async function browser(html: string, path: string, signedIn = true) {
     clearTimeout(id: number) {
       timers.delete(id);
     },
-    fetch: async (url: string) => {
+    fetch: vi.fn(async (url: string, init?: { headers?: Record<string, string> }) => {
       calls.push(url);
       let status = 200;
       let body: unknown;
       const pathname = new URL(url, location).pathname;
+      const reply = replies.get(pathname);
+      if (reply) return reply();
       if (pathname === '/mission-control/data') body = data;
       else if (/^\/mission-control\/runs\/[^/]+\/board$/.test(pathname))
         body = data.buckets.active[0];
       else if (pathname === '/v1/crew/now') {
+        if (options.bearerToken && init?.headers?.authorization === 'Bearer ' + options.bearerToken)
+          return response(200, data);
+        status = 401;
+        body = {};
+      } else if (/^\/v1\/crew\/runs\/[^/]+$/.test(pathname)) {
         status = 401;
         body = {};
       } else if (pathname === '/v1/portal/me') {
-        status = signedIn ? 200 : 401;
-        body = signedIn
-          ? {
-              githubLogin: 'fixture-user',
-              githubUserId: '42',
-              role: 'operator',
-              csrfToken: 'fixture-csrf',
-              scopes: [],
-              authorizedScopeIds: ['scope'],
-              verifiedAt: data.generatedAt,
-              expiresAt: '2099-01-01T00:00:00.000Z',
-            }
-          : {};
-      } else if (pathname === '/v1/portal/keys') body = { keys: [] };
-      else if (pathname === '/v1/portal/oauth-accounts') body = { accounts: [] };
+        status = options.signedIn === false ? 401 : 200;
+        body = identity;
+      } else if (pathname === '/v1/portal/keys') body = { keys: [{ label: 'fixture-key' }] };
+      else if (pathname === '/v1/portal/oauth-accounts')
+        body = { accounts: [{ profileId: 'fixture-account' }] };
       else {
         unexpected.push(url);
         status = 404;
         body = {};
       }
-      return { ok: status === 200, status, json: async () => structuredClone(body) };
-    },
+      return response(status, body);
+    }),
   };
   runInNewContext(blocks(html, 'script')[0]!, context);
   await settle();
@@ -447,6 +471,9 @@ async function browser(html: string, path: string, signedIn = true) {
     timers,
     calls,
     data,
+    identity,
+    replies,
+    fetch: context.fetch,
     reload,
     unexpected,
     storage,
@@ -534,12 +561,115 @@ describe('unified emitted browser script', () => {
     expect(b.calls.filter((url) => url.startsWith('/mission-control/'))).toHaveLength(
       initialDataCalls,
     );
-    expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(1);
+    expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(notifications.length);
     expect(b.calls.filter((url) => url === '/v1/portal/keys')).toHaveLength(1);
     expect(b.calls.filter((url) => url === '/v1/portal/oauth-accounts')).toHaveLength(1);
     expect(b.history.pushState).toHaveBeenCalledTimes(5);
     expect(b.timers.size).toBe(1);
     expect(b.reload).not.toHaveBeenCalled();
+  });
+
+  it.each([401, 403])(
+    'clears expired Factory identity and resources on navigation (HTTP %s)',
+    async (status) => {
+      const b = await browser(
+        (await (await fixture()).app.inject('/factory')).body,
+        '/factory#keys',
+      );
+      expect(b.node('factory-keys-list').textContent).toContain('fixture-key');
+      expect(b.node('factory-accounts-list').textContent).toContain('fixture-account');
+      b.replies.set('/v1/portal/me', async () => response(status));
+      b.dispatch(b.node('tab-kanban'));
+      await settle();
+      b.data.portalAccess = 'signed-out';
+      await b.poll();
+      expect(b.node('factory-link').textContent).toBe('Sign in via Factory');
+      b.dispatch(b.node('factory-link'));
+      await settle();
+      selectedView(b, 'factory');
+      expect(b.node('factory-panel-signin').hidden).toBe(false);
+      expect(b.node('factory-panel-session').hidden).toBe(true);
+      expect(b.node('factory-badge-login').hidden).toBe(true);
+      for (const resource of ['keys', 'accounts', 'hosts'])
+        expect(b.node(`factory-${resource}-list`).textContent).toBe('');
+      expect(b.node('factory-status').textContent).toBe('Not signed in.');
+      expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(4);
+      expect(b.timers.size).toBe(1);
+      expect(b.reload).not.toHaveBeenCalled();
+    },
+  );
+
+  it('revalidates Factory identity on polling and manual refresh without reloading cached resources', async () => {
+    const b = await browser((await (await fixture()).app.inject('/factory')).body, '/factory#keys');
+    b.identity.verifiedAt = '2026-01-02T00:00:00.000Z';
+    await b.poll();
+    expect(b.node('factory-session-meta').textContent).toContain('Fri, 02 Jan 2026');
+    expect(b.node('factory-keys-list').textContent).toContain('fixture-key');
+    expect(b.calls.filter((url) => url === '/v1/portal/keys')).toHaveLength(1);
+    expect(b.calls.filter((url) => url === '/v1/portal/oauth-accounts')).toHaveLength(1);
+    b.replies.set('/v1/portal/me', async () => response(401));
+    b.dispatch(b.node('btn-refresh'));
+    await settle();
+    expect(b.node('factory-keys-list').textContent).toBe('');
+    expect(b.node('factory-accounts-list').textContent).toBe('');
+    expect(b.node('factory-status').textContent).toBe('Not signed in.');
+    expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(3);
+    expect(b.calls.filter((url) => url === '/mission-control/data')).toHaveLength(3);
+    expect(b.timers.size).toBe(1);
+  });
+
+  it('completes bearer polling and manual refresh while Factory identity checks are pending', async () => {
+    const b = await browser(
+      (await (await fixture()).app.inject('/factory')).body,
+      '/factory#keys',
+      {
+        bearerToken: 'fixture-operator',
+      },
+    );
+    expect(b.node('mode-badge').getAttribute('data-mode')).toBe('operator');
+    expect(b.node('factory-keys-list').textContent).toContain('fixture-key');
+    const pollIdentity = deferred<ReturnType<typeof response>>();
+    const manualIdentity = deferred<ReturnType<typeof response>>();
+    b.replies.set('/v1/portal/me', () => pollIdentity.promise);
+    b.data.buckets.active[0]!.title = 'Updated by poll';
+    const polling = b.poll();
+    await settle();
+    // Neither identity response has resolved. The bearer data and busy state must advance.
+    expect(b.node('running').textContent).toContain('Updated by poll');
+    expect(b.node('mc-progress').getAttribute('data-busy')).toBe('false');
+    expect([...b.timers.values()].map(({ delay }) => delay)).toEqual([3000]);
+    await polling;
+
+    b.replies.set('/v1/portal/me', () => manualIdentity.promise);
+    b.data.buckets.active[0]!.title = 'Updated by manual refresh';
+    b.dispatch(b.node('btn-refresh'));
+    await settle();
+    expect(b.node('running').textContent).toContain('Updated by manual refresh');
+    expect(b.node('mc-progress').getAttribute('data-busy')).toBe('false');
+    expect([...b.timers.values()].map(({ delay }) => delay)).toEqual([3000]);
+    expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(3);
+    const operatorReads = b.fetch.mock.calls.filter(([url]) => url === '/v1/crew/now');
+    expect(operatorReads).toHaveLength(3);
+    for (const [, init] of operatorReads)
+      expect(init?.headers).toMatchObject({ authorization: 'Bearer fixture-operator' });
+    expect(b.calls.some((url) => url.startsWith('/mission-control/data'))).toBe(false);
+    expect(b.node('factory-badge-login').textContent).toBe('fixture-user');
+    expect(b.node('factory-keys-list').textContent).toContain('fixture-key');
+
+    // The latest revalidation still applies, and the older reply cannot restore stale identity.
+    manualIdentity.resolve(response(401));
+    await settle();
+    expect(b.node('factory-status').textContent).toBe('Not signed in.');
+    expect(b.node('factory-badge-login').hidden).toBe(true);
+    for (const resource of ['keys', 'accounts', 'hosts'])
+      expect(b.node(`factory-${resource}-list`).textContent).toBe('');
+    pollIdentity.resolve(response(200, b.identity));
+    await settle();
+    expect(b.node('factory-status').textContent).toBe('Not signed in.');
+    expect(b.node('factory-badge-login').hidden).toBe(true);
+    expect(b.timers.size).toBe(1);
+    expect(b.reload).not.toHaveBeenCalled();
+    expect(b.unexpected).toEqual([]);
   });
 
   it('preserves selected run/task, wave and pool filters, scroll positions and theme across Factory and polls', async () => {
@@ -609,7 +739,7 @@ describe('unified emitted browser script', () => {
     await b.poll();
     expect(b.node('factory-link').hidden).toBe(true);
     expect(b.calls.filter((url) => url.startsWith('/mission-control/data'))).toHaveLength(3);
-    expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(1);
+    expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(3);
     expect(b.timers.size).toBe(1);
   });
 

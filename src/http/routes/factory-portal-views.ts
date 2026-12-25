@@ -144,7 +144,8 @@ window.createFactoryPortalController = function (options) {
   'use strict';
   options = options || {};
   var state = { session: null, device: null, timer: null, view: 'factory', snapshot: null };
-  // Every authentication attempt/loss invalidates both requests and pending JSON parsing.
+  // Identity checks race independently from resource reads for the current authorization.
+  var identityRequestVersion = 0;
   var sessionVersion = 0;
   var authenticating = false;
   var resources = {};
@@ -265,6 +266,7 @@ window.createFactoryPortalController = function (options) {
     render();
   }
   function clearSession() {
+    identityRequestVersion++;
     sessionVersion++;
     authenticating = false;
     resources = {};
@@ -321,28 +323,31 @@ window.createFactoryPortalController = function (options) {
       (me.authorizedScopeIds || []).slice().sort(), scopes]);
   }
   async function loadMe() {
-    var version = ++sessionVersion;
-    authenticating = true;
-    resources = {};
+    var version = ++identityRequestVersion;
+    authenticating = !state.session;
     render();
     try {
       var res = await fetch('/v1/portal/me', { cache: 'no-store', credentials: 'same-origin' });
-      if (version !== sessionVersion) return;
+      if (version !== identityRequestVersion) return;
       if (res.status === 422) { clearSession(); note('Factory Portal is not configured on this coordinator.', true); render(); return; }
       if (res.status === 401 || res.status === 403) { clearSession(); note('Not signed in.', false); render(); return; }
       if (!res.ok) { clearSession(); note('Cannot read the session (HTTP ' + res.status + ').', true); render(); return; }
       var me = await res.json();
-      if (version !== sessionVersion) return;
+      if (version !== identityRequestVersion) return;
       if (!record(me) || typeof me.githubLogin !== 'string' || ['contributor', 'operator'].indexOf(me.role) < 0) {
         clearSession(); note('Cannot read the session: unsupported response.', true); render(); return;
       }
-      if (state.session && authorization(state.session) !== authorization(me)) state.snapshot = null;
+      if (!state.session || authorization(state.session) !== authorization(me)) {
+        sessionVersion++;
+        resources = {};
+        if (state.session) state.snapshot = null;
+      }
       authenticating = false;
       renderSession(me);
       note('Signed in as ' + el('factory-badge-login').textContent + '.', false);
       render();
     } catch (e) {
-      if (version !== sessionVersion) return;
+      if (version !== identityRequestVersion) return;
       clearSession();
       note('Cannot reach the coordinator.', true);
       render();
@@ -440,7 +445,12 @@ ${FACTORY_PORTAL_CONTROLLER_SCRIPT}
   if (document.documentElement?.getAttribute('data-portal-enabled') === 'true') {
     const factory = window.createFactoryPortalController();
     window.postboxFactoryPortal = factory;
-    window.postboxPortalShell.onNavigate(view => factory.selectView(view));
+    let initialView = true;
+    window.postboxPortalShell.onNavigate(view => {
+      factory.selectView(view);
+      if (!initialView) void factory.loadMe();
+      initialView = false;
+    });
     void factory.loadMe();
   }
 }

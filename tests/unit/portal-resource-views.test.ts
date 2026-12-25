@@ -468,6 +468,44 @@ describe('Portal resource views', () => {
     expect(client.node('factory-keys-status').textContent).toMatch(/no .*keys/i);
   });
 
+  it.each(
+    resources.flatMap((resource) =>
+      (['response', 'JSON'] as const).map((stage) => ({ ...resource, stage })),
+    ),
+  )(
+    'preserves pending $name $stage and cached resources across unchanged identity checks',
+    async ({ name, path, field, row, other, stage }) => {
+      const client = browser();
+      const pendingResponse = deferred<ReturnType<typeof response>>();
+      const pendingJson = deferred<unknown>();
+      client.replies.set(path, () =>
+        stage === 'response'
+          ? pendingResponse.promise
+          : Promise.resolve({ ...response(200), json: vi.fn(() => pendingJson.promise) }),
+      );
+      await client.openKeys();
+      for (let poll = 0; poll < 2; poll++) await client.controller.loadMe();
+      expect(client.node('factory-' + name + '-status').textContent).toMatch(/loading/i);
+      expect(client.node('factory-' + other + '-list').children).toHaveLength(1);
+
+      const pendingIdentity = deferred<ReturnType<typeof response>>();
+      client.replies.set('/v1/portal/me', () => pendingIdentity.promise);
+      const checking = client.controller.loadMe();
+      pendingResponse.resolve(response(200, { [field]: [row] }));
+      pendingJson.resolve({ [field]: [row] });
+      await flush();
+      expect(client.node('factory-' + name + '-list').children).toHaveLength(1);
+      expect(client.node('factory-' + other + '-list').children).toHaveLength(1);
+
+      pendingIdentity.resolve(response(200, { ...identity, verifiedAt: '2026-12-25T11:00:00Z' }));
+      await checking;
+      for (const resource of resources) {
+        expect(client.fetch.mock.calls.filter(([url]) => url === resource.path)).toHaveLength(1);
+        expect(client.node('factory-' + resource.name + '-list').children).toHaveLength(1);
+      }
+    },
+  );
+
   it.each([401, 403, 404, 422, 500, 'offline'] as const)(
     'clears all authenticated content when /me becomes %s',
     async (status) => {
@@ -568,6 +606,25 @@ describe('Portal resource views', () => {
     await flush();
     expect(client.node('factory-badge-login').textContent).toBe('');
     expect(client.fetch.mock.calls.map(([url]) => url)).toEqual(['/v1/portal/me', '/v1/portal/me']);
+  });
+
+  it('ignores a pending identity response after a resource reports session loss', async () => {
+    const client = browser();
+    const pendingResource = deferred<ReturnType<typeof response>>();
+    client.replies.set('/v1/portal/keys', () => pendingResource.promise);
+    await client.openKeys();
+    const pendingIdentity = deferred<ReturnType<typeof response>>();
+    client.replies.set('/v1/portal/me', () => pendingIdentity.promise);
+    const checking = client.controller.loadMe();
+    pendingResource.resolve(response(401));
+    await flush();
+    pendingIdentity.resolve(response(200, identity));
+    await checking;
+    expect(client.node('factory-badge-login').textContent).toBe('');
+    for (const resource of resources) {
+      expect(client.node('factory-' + resource.name + '-list').children).toHaveLength(0);
+      expect(client.node('factory-' + resource.name + '-status').textContent).toMatch(/sign in/i);
+    }
   });
 
   it('renders host snapshot updates as allowlisted text, without host requests or timers', async () => {

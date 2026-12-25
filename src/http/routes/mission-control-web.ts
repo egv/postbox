@@ -2088,6 +2088,8 @@ async function refresh() {
   if (historyPanel?.open) dataQuery.set('history', 'true');
 
   try {
+    // Cookie-session verification must not delay bearer-authenticated updates or hold busy.
+    if (hasWindow) void window.postboxFactoryPortal?.loadMe();
     let snapshot = null;
     let historyItems = [];
     const portalView = document.documentElement?.dataset?.portal === 'true' && !bearerToken;
