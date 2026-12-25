@@ -235,7 +235,9 @@ const shellScript = `
   function activate(route, url) {
     if (!enabled(route)) return false;
     if (url.href !== window.location.href) {
-      window.history.pushState(window.history.state, '', url.pathname + url.search + url.hash);
+      // Canonicalizing the active view must not leave a stale selection in history.
+      const method = route.id === currentView ? 'replaceState' : 'pushState';
+      window.history[method](window.history.state, '', url.pathname + url.search + url.hash);
     }
     select(route.id);
     return true;

@@ -629,6 +629,49 @@ describe('unified emitted browser script', () => {
     expect(b.timers.size).toBe(1);
   });
 
+  it.each(['/mission-control#kanban', '/mission-control/#kanban'])(
+    'replaces the same-view alias %s so Back cannot restore a stale task selection',
+    async (alias) => {
+      const b = await browser(
+        (await (await fixture()).app.inject('/mission-control')).body,
+        `/mission-control?run=${runId}&task=${encodeURIComponent(`${runId}:1:1`)}#pool`,
+      );
+      const notifications: string[] = [];
+      b.shell.onNavigate((view) => notifications.push(view));
+      const kanban = b.node('tab-kanban');
+      // Enter through a supported alias, leaving a previous view for the Back button.
+      kanban.setAttribute('href', alias);
+      b.dispatch(kanban);
+      expect(b.location.hash).toBe('#kanban');
+      kanban.setAttribute('href', '/mission-control');
+      b.dispatch(kanban);
+      expect(b.location.pathname + b.location.hash).toBe('/mission-control');
+
+      const task = b.data.buckets.active[0]!.tasks[2]!;
+      b.dispatch(
+        withClass(b.node('board'), 'card').find((node) => node.textContent.includes(task.title))!,
+      );
+      expect(b.node('inspector').textContent).toContain(task.description);
+      expect(b.location.searchParams.get('task')).toBe(task.taskId);
+
+      b.travel(-1);
+      expect(b.location.searchParams.get('task')).toBe(task.taskId);
+      selectedView(b, 'pool');
+      b.travel(1);
+      selectedView(b, 'kanban');
+      expect(b.location.searchParams.get('run')).toBe(runId);
+      expect(b.location.searchParams.get('task')).toBe(task.taskId);
+      expect(b.node('inspector').textContent).toContain(task.description);
+      expect(b.history.pushState).toHaveBeenCalledTimes(1);
+      expect(notifications).toEqual(['pool', 'kanban', 'pool', 'kanban']);
+      expect(b.events.get('popstate')).toHaveLength(1);
+      expect(b.events.get('hashchange')).toHaveLength(1);
+      expect(b.calls.filter((url) => url === '/mission-control/data')).toHaveLength(1);
+      expect(b.timers.size).toBe(1);
+      expect(b.reload).not.toHaveBeenCalled();
+    },
+  );
+
   it('keeps a changed run and task selected when Back and Forward cross earlier view entries', async () => {
     const b = await browser(
       (await (await fixture()).app.inject('/mission-control')).body,
