@@ -237,6 +237,14 @@ const withClass = (root: BrowserNode, className: string) =>
 async function settle() {
   for (let round = 0; round < 8; round++) await new Promise((resolve) => setImmediate(resolve));
 }
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => (resolve = done));
+  return { promise, resolve };
+}
+function response(body: unknown, status = 200) {
+  return { ok: status === 200, status, json: async (): Promise<unknown> => structuredClone(body) };
+}
 
 const runId = '01J00000000000000000000000';
 const stages = ['clarifying', 'queued', 'in_dev', 'in_review', 'in_qa', 'delivered'];
@@ -290,7 +298,12 @@ function snapshot() {
   };
 }
 
-async function browser(html: string, path: string, signedIn = true) {
+async function browser(
+  html: string,
+  path: string,
+  signedIn = true,
+  replies = new Map<string, () => Promise<ReturnType<typeof response>>>(),
+) {
   const root = new BrowserNode('document');
   const stack = [root];
   const nodes = new Map<string, BrowserNode>();
@@ -389,6 +402,8 @@ async function browser(html: string, path: string, signedIn = true) {
       let status = 200;
       let body: unknown;
       const pathname = new URL(url, location).pathname;
+      const reply = replies.get(pathname);
+      if (reply) return reply();
       if (pathname === '/mission-control/data') body = data;
       else if (/^\/mission-control\/runs\/[^/]+\/board$/.test(pathname))
         body = data.buckets.active[0];
@@ -416,7 +431,7 @@ async function browser(html: string, path: string, signedIn = true) {
         status = 404;
         body = {};
       }
-      return { ok: status === 200, status, json: async () => structuredClone(body) };
+      return response(body, status);
     },
   };
   runInNewContext(blocks(html, 'script')[0]!, context);
@@ -450,6 +465,10 @@ async function browser(html: string, path: string, signedIn = true) {
     reload,
     unexpected,
     storage,
+    replies,
+    setSignedIn(value: boolean) {
+      signedIn = value;
+    },
     node(id: string) {
       const node = nodes.get(id);
       expect(node, `DOM contract ${id}`).toBeDefined();
@@ -534,7 +553,7 @@ describe('unified emitted browser script', () => {
     expect(b.calls.filter((url) => url.startsWith('/mission-control/'))).toHaveLength(
       initialDataCalls,
     );
-    expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(1);
+    expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(10);
     expect(b.calls.filter((url) => url === '/v1/portal/keys')).toHaveLength(1);
     expect(b.calls.filter((url) => url === '/v1/portal/oauth-accounts')).toHaveLength(1);
     expect(b.history.pushState).toHaveBeenCalledTimes(5);
@@ -609,7 +628,180 @@ describe('unified emitted browser script', () => {
     await b.poll();
     expect(b.node('factory-link').hidden).toBe(true);
     expect(b.calls.filter((url) => url.startsWith('/mission-control/data'))).toHaveLength(3);
-    expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(1);
+    expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(3);
+    expect(b.timers.size).toBe(1);
+  });
+
+  it.each(['response', 'JSON'] as const)(
+    'preserves slow resource %s reads across unchanged polls, navigation and manual refresh',
+    async (phase) => {
+      const keyBody = { keys: [{ label: 'Retained key' }] };
+      const accountBody = { accounts: [{ profileId: 'Retained account' }] };
+      const pendingKeys = deferred<ReturnType<typeof response>>();
+      const pendingAccounts = deferred<ReturnType<typeof response>>();
+      const keysJson = deferred<unknown>();
+      const accountsJson = deferred<unknown>();
+      const replies = new Map<string, () => Promise<ReturnType<typeof response>>>([
+        [
+          '/v1/portal/keys',
+          () =>
+            phase === 'response'
+              ? pendingKeys.promise
+              : Promise.resolve({ ...response({}), json: () => keysJson.promise }),
+        ],
+        [
+          '/v1/portal/oauth-accounts',
+          () =>
+            phase === 'response'
+              ? pendingAccounts.promise
+              : Promise.resolve({ ...response({}), json: () => accountsJson.promise }),
+        ],
+      ]);
+      const b = await browser(
+        (await (await fixture()).app.inject('/factory')).body,
+        '/factory#keys',
+        true,
+        replies,
+      );
+      for (let cycle = 0; cycle < 3; cycle++) await b.poll();
+      b.dispatch(b.node('tab-hosts'));
+      await settle();
+      b.dispatch(b.node('tab-keys'));
+      await settle();
+      b.dispatch(b.node('btn-refresh'));
+      await settle();
+      expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(7);
+      for (const name of ['keys', 'accounts'])
+        expect(b.node(`factory-${name}-status`).textContent).toMatch(/loading/i);
+      expect(b.node('factory-hosts-list').textContent).toContain('Shared test host');
+
+      pendingKeys.resolve(response(keyBody));
+      pendingAccounts.resolve(response(accountBody));
+      keysJson.resolve(keyBody);
+      accountsJson.resolve(accountBody);
+      await settle();
+      expect(b.node('factory-keys-list').textContent).toContain('Retained key');
+      expect(b.node('factory-accounts-list').textContent).toContain('Retained account');
+      for (const name of ['keys', 'accounts'])
+        expect(b.node(`factory-${name}-status`).textContent).not.toMatch(/loading/i);
+
+      // Completed resources are also reused by every shared refresh/navigation entry point.
+      await b.poll();
+      b.dispatch(b.node('tab-factory'));
+      await settle();
+      b.dispatch(b.node('tab-keys'));
+      b.dispatch(b.node('btn-refresh'));
+      await settle();
+      expect(b.node('factory-keys-list').textContent).toContain('Retained key');
+      expect(b.node('factory-accounts-list').textContent).toContain('Retained account');
+      expect(b.calls.filter((url) => url === '/v1/portal/keys')).toHaveLength(1);
+      expect(b.calls.filter((url) => url === '/v1/portal/oauth-accounts')).toHaveLength(1);
+      expect(b.timers.size).toBe(1);
+      expect(b.reload).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['navigation', 'poll', 'refresh'] as const)(
+    'revalidates session loss during %s, exposes sign-in and clears caches before re-login',
+    async (trigger) => {
+      const b = await browser(
+        (await (await fixture()).app.inject('/factory')).body,
+        '/factory#keys',
+        true,
+        new Map([
+          ['/v1/portal/keys', async () => response({ keys: [{ label: 'Old key' }] })],
+          [
+            '/v1/portal/oauth-accounts',
+            async () => response({ accounts: [{ profileId: 'Old account' }] }),
+          ],
+        ]),
+      );
+      expect(b.node('factory-keys-list').textContent).toContain('Old key');
+      expect(b.node('factory-accounts-list').textContent).toContain('Old account');
+      expect(b.node('factory-hosts-list').textContent).toContain('Shared test host');
+      b.setSignedIn(false);
+      b.data.portalAccess = 'signed-out';
+      const identityCalls = b.calls.filter((url) => url === '/v1/portal/me').length;
+      if (trigger === 'navigation') b.dispatch(b.node('factory-link'));
+      else if (trigger === 'poll') await b.poll();
+      else b.dispatch(b.node('btn-refresh'));
+      await settle();
+      expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(identityCalls + 1);
+      for (const name of ['keys', 'accounts', 'hosts']) {
+        expect(b.node(`factory-${name}-list`).childElementCount).toBe(0);
+        expect(b.node(`factory-${name}-status`).textContent).toMatch(/sign in/i);
+      }
+      expect(b.node('factory-badge-login').textContent).toBe('');
+      b.dispatch(b.node('factory-link'));
+      await settle();
+      selectedView(b, 'factory');
+      expect(b.node('factory-panel-signin').hidden).toBe(false);
+      expect(b.node('factory-panel-session').hidden).toBe(true);
+
+      b.setSignedIn(true);
+      b.replies.set('/v1/portal/keys', async () => response({ keys: [{ label: 'New key' }] }));
+      b.replies.set('/v1/portal/oauth-accounts', async () =>
+        response({ accounts: [{ profileId: 'New account' }] }),
+      );
+      b.dispatch(b.node('tab-keys'));
+      await settle();
+      expect(b.node('factory-badge-login').textContent).toBe('fixture-user');
+      expect(b.node('factory-keys-list').textContent).toContain('New key');
+      expect(b.node('factory-keys-list').textContent).not.toContain('Old key');
+      expect(b.node('factory-accounts-list').textContent).toContain('New account');
+      expect(b.node('factory-accounts-list').textContent).not.toContain('Old account');
+      expect(b.calls.filter((url) => url === '/v1/portal/keys')).toHaveLength(2);
+      expect(b.calls.filter((url) => url === '/v1/portal/oauth-accounts')).toHaveLength(2);
+      b.dispatch(b.node('tab-hosts'));
+      await settle();
+      expect(b.node('factory-hosts-list').childElementCount).toBe(0);
+      expect(b.node('factory-hosts-status').textContent).toMatch(/unavailable/i);
+      b.data.portalAccess = 'observer';
+      b.data.contributorPool[0]!.hostLabel = 'New authorized host';
+      await b.poll();
+      expect(b.node('factory-hosts-list').textContent).toContain('New authorized host');
+      expect(b.timers.size).toBe(1);
+      expect(b.reload).not.toHaveBeenCalled();
+    },
+  );
+
+  it('discards pre-expiry resource responses and JSON after navigation signs the same user in again', async () => {
+    const pendingKeys = deferred<ReturnType<typeof response>>();
+    const pendingAccountsJson = deferred<unknown>();
+    const b = await browser(
+      (await (await fixture()).app.inject('/factory')).body,
+      '/factory#keys',
+      true,
+      new Map([
+        ['/v1/portal/keys', () => pendingKeys.promise],
+        [
+          '/v1/portal/oauth-accounts',
+          async () => ({ ...response({}), json: () => pendingAccountsJson.promise }),
+        ],
+      ]),
+    );
+    b.setSignedIn(false);
+    await b.poll();
+    b.dispatch(b.node('factory-link'));
+    await settle();
+    expect(b.node('factory-panel-signin').hidden).toBe(false);
+    b.setSignedIn(true);
+    b.replies.set('/v1/portal/keys', async () => response({ keys: [{ label: 'Current key' }] }));
+    b.replies.set('/v1/portal/oauth-accounts', async () =>
+      response({ accounts: [{ profileId: 'Current account' }] }),
+    );
+    b.dispatch(b.node('tab-keys'));
+    await settle();
+    pendingKeys.resolve(response({ keys: [{ label: 'Stale key' }] }));
+    pendingAccountsJson.resolve({ accounts: [{ profileId: 'Stale account' }] });
+    await settle();
+    expect(b.node('factory-keys-list').textContent).toContain('Current key');
+    expect(b.node('factory-keys-list').textContent).not.toContain('Stale key');
+    expect(b.node('factory-accounts-list').textContent).toContain('Current account');
+    expect(b.node('factory-accounts-list').textContent).not.toContain('Stale account');
+    expect(b.node('factory-hosts-list').childElementCount).toBe(0);
+    expect(b.calls.filter((url) => url === '/v1/portal/keys')).toHaveLength(2);
+    expect(b.calls.filter((url) => url === '/v1/portal/oauth-accounts')).toHaveLength(2);
     expect(b.timers.size).toBe(1);
   });
 

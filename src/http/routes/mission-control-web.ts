@@ -2088,6 +2088,8 @@ async function refresh() {
   if (historyPanel?.open) dataQuery.set('history', 'true');
 
   try {
+    // Keep Factory identity current on the shared polling and manual-refresh lifecycle.
+    if (hasWindow) await window.postboxFactoryPortal?.loadMe();
     let snapshot = null;
     let historyItems = [];
     const portalView = document.documentElement?.dataset?.portal === 'true' && !bearerToken;

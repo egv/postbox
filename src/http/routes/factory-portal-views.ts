@@ -144,9 +144,10 @@ window.createFactoryPortalController = function (options) {
   'use strict';
   options = options || {};
   var state = { session: null, device: null, timer: null, view: 'factory', snapshot: null };
-  // Every authentication attempt/loss invalidates both requests and pending JSON parsing.
+  // Identity checks supersede older checks without interrupting resource reads for the same session.
+  var identityRequestVersion = 0;
+  // Only session loss or changed authorization invalidates resource requests and JSON parsing.
   var sessionVersion = 0;
-  var authenticating = false;
   var resources = {};
   function el(id) { return document.getElementById(id); }
   function record(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
@@ -207,7 +208,7 @@ window.createFactoryPortalController = function (options) {
     var version = sessionVersion;
     var resource = { message: 'Loading ' + label + '…', rows: [] };
     resources[name] = resource;
-    function current() { return version === sessionVersion && state.session && !authenticating; }
+    function current() { return version === sessionVersion && state.session; }
     try {
       var res = await fetch(path, { cache: 'no-store', credentials: 'same-origin' });
       if (!current()) return;
@@ -236,7 +237,7 @@ window.createFactoryPortalController = function (options) {
     if (current()) renderResources();
   }
   function render() {
-    if (state.view === 'keys' && state.session && !authenticating) {
+    if (state.view === 'keys' && state.session) {
       if (!resources.keys) loadResource('keys', '/v1/portal/keys', 'API keys', keyMetadata);
       if (!resources.accounts) loadResource('accounts', '/v1/portal/oauth-accounts', 'subscription accounts', accountMetadata);
     }
@@ -265,8 +266,8 @@ window.createFactoryPortalController = function (options) {
     render();
   }
   function clearSession() {
+    identityRequestVersion++;
     sessionVersion++;
-    authenticating = false;
     resources = {};
     state.session = null;
     state.snapshot = null;
@@ -321,28 +322,28 @@ window.createFactoryPortalController = function (options) {
       (me.authorizedScopeIds || []).slice().sort(), scopes]);
   }
   async function loadMe() {
-    var version = ++sessionVersion;
-    authenticating = true;
-    resources = {};
-    render();
+    var version = ++identityRequestVersion;
     try {
       var res = await fetch('/v1/portal/me', { cache: 'no-store', credentials: 'same-origin' });
-      if (version !== sessionVersion) return;
+      if (version !== identityRequestVersion) return;
       if (res.status === 422) { clearSession(); note('Factory Portal is not configured on this coordinator.', true); render(); return; }
       if (res.status === 401 || res.status === 403) { clearSession(); note('Not signed in.', false); render(); return; }
       if (!res.ok) { clearSession(); note('Cannot read the session (HTTP ' + res.status + ').', true); render(); return; }
       var me = await res.json();
-      if (version !== sessionVersion) return;
+      if (version !== identityRequestVersion) return;
       if (!record(me) || typeof me.githubLogin !== 'string' || ['contributor', 'operator'].indexOf(me.role) < 0) {
         clearSession(); note('Cannot read the session: unsupported response.', true); render(); return;
       }
-      if (state.session && authorization(state.session) !== authorization(me)) state.snapshot = null;
-      authenticating = false;
+      if (!state.session || authorization(state.session) !== authorization(me)) {
+        sessionVersion++;
+        resources = {};
+        state.snapshot = null;
+      }
       renderSession(me);
       note('Signed in as ' + el('factory-badge-login').textContent + '.', false);
       render();
     } catch (e) {
-      if (version !== sessionVersion) return;
+      if (version !== identityRequestVersion) return;
       clearSession();
       note('Cannot reach the coordinator.', true);
       render();
@@ -440,8 +441,10 @@ ${FACTORY_PORTAL_CONTROLLER_SCRIPT}
   if (document.documentElement?.getAttribute('data-portal-enabled') === 'true') {
     const factory = window.createFactoryPortalController();
     window.postboxFactoryPortal = factory;
-    window.postboxPortalShell.onNavigate(view => factory.selectView(view));
-    void factory.loadMe();
+    window.postboxPortalShell.onNavigate(view => {
+      factory.selectView(view);
+      void factory.loadMe();
+    });
   }
 }
 `,
