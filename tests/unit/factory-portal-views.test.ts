@@ -316,7 +316,7 @@ describe('Factory portal fragments and controller', () => {
     expect(location.reload).not.toHaveBeenCalled();
   });
 
-  it('preserves device start, pending/slow-down polling and authorized reload', async () => {
+  it('preserves device start and pending/slow-down polling, then refreshes authorized identity in place', async () => {
     const { node, fetch, timers, setTimeout, location } = browser();
     fetch
       .mockResolvedValueOnce(
@@ -351,9 +351,20 @@ describe('Factory portal fragments and controller', () => {
     await timers.get(1)!();
     expect(setTimeout.mock.calls.at(-1)?.[1]).toBe(10000);
     expect(node('factory-status').textContent).toContain('slow down');
-    fetch.mockResolvedValueOnce(response(200, { status: 'authorized' }));
+    fetch
+      .mockResolvedValueOnce(response(200, { status: 'authorized' }))
+      .mockResolvedValueOnce(response(200, identity));
     await timers.get(2)!();
-    expect(location.reload).toHaveBeenCalledOnce();
+    await flush();
+    expect(fetch).toHaveBeenLastCalledWith('/v1/portal/me', {
+      cache: 'no-store',
+      credentials: 'same-origin',
+    });
+    expect(node('factory-panel-session').hidden).toBe(false);
+    expect(node('factory-badge-login').textContent).toBe(identity.githubLogin);
+    expect(node('factory-status').textContent).toBe('Signed in as octocat.');
+    expect(node('factory-device-panel').hidden).toBe(true);
+    expect(location.reload).not.toHaveBeenCalled();
   });
 
   it.each([403, 410])(
@@ -467,10 +478,12 @@ describe('Factory portal fragments and controller', () => {
         sharedShell: true,
       });
       await flush();
+      expect(client.fetch).toHaveBeenCalledOnce();
       expect(client.fetch).toHaveBeenCalledWith('/v1/portal/me', {
         cache: 'no-store',
         credentials: 'same-origin',
       });
+      expect(client.node('factory-status').textContent).toBe('Not signed in.');
       expect(client.window.postboxPortalShell.onNavigate).toHaveBeenCalledOnce();
       expect(client.window.addEventListener).not.toHaveBeenCalled();
     } finally {

@@ -237,6 +237,9 @@ const withClass = (root: BrowserNode, className: string) =>
 async function settle() {
   for (let round = 0; round < 8; round++) await new Promise((resolve) => setImmediate(resolve));
 }
+function reply(status: number, body: unknown = {}) {
+  return { ok: status >= 200 && status < 300, status, json: async () => structuredClone(body) };
+}
 
 const runId = '01J00000000000000000000000';
 const stages = ['clarifying', 'queued', 'in_dev', 'in_review', 'in_qa', 'delivered'];
@@ -366,6 +369,10 @@ async function browser(html: string, path: string, signedIn = true) {
   let timerId = 0;
   const timers = new Map<number, { callback: () => unknown; delay: number }>();
   const calls: string[] = [];
+  const replies = new Map<
+    string,
+    (init?: { body?: string }) => Promise<ReturnType<typeof reply>>
+  >();
   const data = snapshot();
   const unexpected: string[] = [];
   const context = {
@@ -384,11 +391,13 @@ async function browser(html: string, path: string, signedIn = true) {
     clearTimeout(id: number) {
       timers.delete(id);
     },
-    fetch: async (url: string) => {
+    fetch: async (url: string, init?: { body?: string }) => {
       calls.push(url);
       let status = 200;
       let body: unknown;
       const pathname = new URL(url, location).pathname;
+      const override = replies.get(pathname);
+      if (override) return override(init);
       if (pathname === '/mission-control/data') body = data;
       else if (/^\/mission-control\/runs\/[^/]+\/board$/.test(pathname))
         body = data.buckets.active[0];
@@ -409,14 +418,15 @@ async function browser(html: string, path: string, signedIn = true) {
               expiresAt: '2099-01-01T00:00:00.000Z',
             }
           : {};
-      } else if (pathname === '/v1/portal/keys') body = { keys: [] };
-      else if (pathname === '/v1/portal/oauth-accounts') body = { accounts: [] };
+      } else if (pathname === '/v1/portal/keys') body = { keys: [{ label: 'Fixture API key' }] };
+      else if (pathname === '/v1/portal/oauth-accounts')
+        body = { accounts: [{ profileId: 'Fixture subscription' }] };
       else {
         unexpected.push(url);
         status = 404;
         body = {};
       }
-      return { ok: status === 200, status, json: async () => structuredClone(body) };
+      return reply(status, body);
     },
   };
   runInNewContext(blocks(html, 'script')[0]!, context);
@@ -446,6 +456,7 @@ async function browser(html: string, path: string, signedIn = true) {
     history,
     timers,
     calls,
+    replies,
     data,
     reload,
     unexpected,
@@ -472,9 +483,10 @@ async function browser(html: string, path: string, signedIn = true) {
       location.hash = hash;
       emit('hashchange');
     },
-    async poll() {
-      expect(timers.size).toBe(1);
-      const [id, timer] = [...timers][0]!;
+    async poll(delay = 3000) {
+      const matching = [...timers].filter(([, timer]) => timer.delay === delay);
+      expect(matching, `one poll timer at ${delay}ms`).toHaveLength(1);
+      const [id, timer] = matching[0]!;
       timers.delete(id);
       await timer.callback();
       await settle();
@@ -534,7 +546,7 @@ describe('unified emitted browser script', () => {
     expect(b.calls.filter((url) => url.startsWith('/mission-control/'))).toHaveLength(
       initialDataCalls,
     );
-    expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(1);
+    expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(2);
     expect(b.calls.filter((url) => url === '/v1/portal/keys')).toHaveLength(1);
     expect(b.calls.filter((url) => url === '/v1/portal/oauth-accounts')).toHaveLength(1);
     expect(b.history.pushState).toHaveBeenCalledTimes(5);
@@ -609,9 +621,176 @@ describe('unified emitted browser script', () => {
     await b.poll();
     expect(b.node('factory-link').hidden).toBe(true);
     expect(b.calls.filter((url) => url.startsWith('/mission-control/data'))).toHaveLength(3);
-    expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(1);
+    expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(3);
     expect(b.timers.size).toBe(1);
   });
+
+  it.each(['navigation', 'poll', 'refresh'] as const)(
+    'clears expired Factory identity and cached resources during %s',
+    async (trigger) => {
+      const b = await browser(
+        (await (await fixture()).app.inject('/factory')).body,
+        '/factory#keys',
+      );
+      expect(b.node('factory-keys-list').textContent).toContain('Fixture API key');
+      expect(b.node('factory-accounts-list').textContent).toContain('Fixture subscription');
+      expect(b.node('factory-hosts-list').textContent).toContain('Shared test host');
+      b.replies.set('/v1/portal/me', async () => reply(401));
+      b.data.portalAccess = 'signed-out';
+      if (trigger === 'navigation') b.dispatch(b.node('factory-link'));
+      else if (trigger === 'poll') await b.poll();
+      else b.dispatch(b.node('btn-refresh'));
+      await settle();
+
+      expect(b.node('factory-status').textContent).toBe('Not signed in.');
+      expect(b.node('factory-badge-login').textContent).toBe('');
+      expect(b.node('factory-badge-role').hidden).toBe(true);
+      expect(b.node('factory-scopes').textContent).toBe('');
+      expect(b.node('factory-session-meta').textContent).toBe('');
+      for (const resource of ['keys', 'accounts', 'hosts'])
+        expect(b.node(`factory-${resource}-list`).textContent).toBe('');
+      b.dispatch(b.node('tab-factory'));
+      await settle();
+      expect(b.node('factory-panel-signin').hidden).toBe(false);
+      expect(b.node('factory-panel-session').hidden).toBe(true);
+      expect(b.reload).not.toHaveBeenCalled();
+      expect(b.timers.size).toBe(1);
+    },
+  );
+
+  it('keeps snapshots polling while slow identity checks coalesce and still clears an expired session', async () => {
+    const b = await browser((await (await fixture()).app.inject('/factory')).body, '/factory#keys');
+    let complete!: (response: ReturnType<typeof reply>) => void;
+    const pending = new Promise<ReturnType<typeof reply>>((resolve) => (complete = resolve));
+    b.replies.set('/v1/portal/me', () => pending);
+    b.data.contributorPool[0]!.hostLabel = 'Snapshot during slow identity check';
+    const polling = b.poll();
+    await settle();
+    try {
+      expect(b.calls.filter((url) => url === '/mission-control/data')).toHaveLength(2);
+      expect(b.node('factory-hosts-list').textContent).toContain(
+        'Snapshot during slow identity check',
+      );
+      expect(b.timers.size).toBe(1);
+      await b.poll();
+      b.dispatch(b.node('tab-hosts'));
+      await settle();
+      expect(b.calls.filter((url) => url === '/mission-control/data')).toHaveLength(3);
+      expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(2);
+      expect(b.node('factory-keys-list').textContent).toContain('Fixture API key');
+      expect(b.node('factory-accounts-list').textContent).toContain('Fixture subscription');
+    } finally {
+      complete(reply(401));
+      await polling;
+      await settle();
+    }
+    expect(b.node('factory-status').textContent).toBe('Not signed in.');
+    for (const resource of ['keys', 'accounts', 'hosts'])
+      expect(b.node(`factory-${resource}-list`).textContent).toBe('');
+    expect(b.timers.size).toBe(1);
+    expect(b.reload).not.toHaveBeenCalled();
+  });
+
+  it.each([401, 403])(
+    'preserves pending and slow-down device guidance while background identity returns %s',
+    async (identityStatus) => {
+      const b = await browser(
+        (await (await fixture()).app.inject('/factory')).body,
+        '/factory',
+        false,
+      );
+      b.replies.set('/v1/portal/me', async () => reply(identityStatus));
+      let deviceStatus = 'authorization_pending';
+      const devicePolls: string[] = [];
+      b.replies.set('/v1/portal/auth/device', async (init) => {
+        const request = JSON.parse(init!.body!) as { action: string; deviceCode?: string };
+        if (request.action === 'start')
+          return reply(200, {
+            deviceCode: 'fixture-device-code',
+            userCode: 'TEST-CODE',
+            verificationUri: 'https://github.com/login/device',
+            interval: 7,
+          });
+        devicePolls.push(request.deviceCode!);
+        return reply(200, { status: deviceStatus, interval: 7 });
+      });
+      b.dispatch(b.node('factory-btn-device'));
+      await settle();
+      for (const [status, message] of [
+        ['authorization_pending', 'Waiting for authorization…'],
+        ['slow_down', 'Waiting (GitHub asked to slow down)…'],
+      ]) {
+        if (status === 'slow_down') {
+          deviceStatus = status!;
+          await b.poll(7000);
+        }
+        expect(b.node('factory-status').textContent).toBe(message);
+        for (let count = 0; count < 2; count++) {
+          const checks = b.calls.filter((url) => url === '/v1/portal/me').length;
+          await b.poll();
+          expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(checks + 1);
+          expect(b.node('factory-status').textContent).toBe(message);
+          expect(b.node('factory-status').className).toBe('factory-status');
+          expect(b.node('factory-device-panel').hidden).toBe(false);
+          expect(b.node('factory-device-code').textContent).toBe('TEST-CODE');
+          expect(b.node('factory-device-link').href).toBe('https://github.com/login/device');
+          expect([...b.timers.values()].map(({ delay }) => delay).sort()).toEqual([3000, 7000]);
+        }
+        b.dispatch(b.node('tab-kanban'));
+        await settle();
+        b.dispatch(b.node('tab-factory'));
+        await settle();
+        expect(b.node('factory-status').textContent).toBe(message);
+      }
+      expect(devicePolls).toEqual(['fixture-device-code', 'fixture-device-code']);
+      expect(b.reload).not.toHaveBeenCalled();
+      expect(b.unexpected).toEqual([]);
+    },
+  );
+
+  it.each([
+    [403, 'This GitHub account has no standing on an enabled factory scope.'],
+    [503, 'Device sign-in failed (HTTP 503).'],
+  ] as const)(
+    'preserves device sign-in failure %s across repeated Mission Control polls and navigation',
+    async (status, message) => {
+      const b = await browser(
+        (await (await fixture()).app.inject('/factory')).body,
+        '/factory',
+        false,
+      );
+      b.replies.set('/v1/portal/auth/device', async (init) =>
+        JSON.parse(init!.body!).action === 'start'
+          ? reply(200, {
+              deviceCode: 'denied-device-code',
+              userCode: 'DENIED-CODE',
+              verificationUri: 'https://github.com/login/device',
+              interval: 7,
+            })
+          : reply(status),
+      );
+      b.dispatch(b.node('factory-btn-device'));
+      await settle();
+      expect(b.node('factory-status').textContent).toBe(message);
+      for (let count = 0; count < 3; count++) {
+        const checks = b.calls.filter((url) => url === '/v1/portal/me').length;
+        await b.poll();
+        expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(checks + 1);
+        expect(b.node('factory-status').textContent).toBe(message);
+        expect(b.node('factory-status').className).toBe('factory-status factory-status-error');
+      }
+      b.dispatch(b.node('tab-kanban'));
+      await settle();
+      b.dispatch(b.node('tab-factory'));
+      await settle();
+      expect(b.node('factory-status').textContent).toBe(message);
+      expect(b.node('factory-panel-signin').hidden).toBe(false);
+      expect(b.timers.size).toBe(1);
+      expect(b.calls.filter((url) => url === '/v1/portal/auth/device')).toHaveLength(2);
+      expect(b.reload).not.toHaveBeenCalled();
+      expect(b.unexpected).toEqual([]);
+    },
+  );
 
   it('loads a deep-linked board from the canonical base while the URL remains Factory', async () => {
     const archivedRun = '01J00000000000000000000001';

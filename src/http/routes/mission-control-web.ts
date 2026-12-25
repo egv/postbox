@@ -2087,6 +2087,8 @@ async function refresh() {
   const dataQuery = new URLSearchParams(query);
   if (historyPanel?.open) dataQuery.set('history', 'true');
 
+  if (hasWindow) void window.postboxFactoryPortal?.loadMe({ background: true });
+
   try {
     let snapshot = null;
     let historyItems = [];

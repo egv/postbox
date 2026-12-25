@@ -137,8 +137,10 @@ function browser() {
   });
   const setTimeout = vi.fn();
   const setInterval = vi.fn();
+  const reload = vi.fn();
   const window = {} as { createFactoryPortalController(): FactoryPortalController };
   runInNewContext(FACTORY_PORTAL_CONTROLLER_SCRIPT, {
+    URL,
     window,
     document: {
       getElementById: (id: string) => elements.get(id),
@@ -148,7 +150,7 @@ function browser() {
     setTimeout,
     setInterval,
     clearTimeout: vi.fn(),
-    location: { reload: vi.fn() },
+    location: { reload },
   });
   const controller = window.createFactoryPortalController();
   return {
@@ -158,6 +160,7 @@ function browser() {
     fetch,
     setTimeout,
     setInterval,
+    reload,
     text: () => [...elements.values()].map((element) => element.textContent).join('\n'),
     async openKeys() {
       controller.selectView('keys');
@@ -468,6 +471,220 @@ describe('Portal resource views', () => {
     expect(client.node('factory-keys-status').textContent).toMatch(/no .*keys/i);
   });
 
+  it.each([401, 403])(
+    'preserves pending and slow-down device guidance through repeated background /me %s checks',
+    async (status) => {
+      const client = browser();
+      client.replies.set('/v1/portal/me', async () => response(status));
+      await client.controller.loadMe();
+      let deviceRequests = 0;
+      let pollStatus = 'authorization_pending';
+      client.replies.set('/v1/portal/auth/device', async () =>
+        response(
+          200,
+          deviceRequests++ === 0
+            ? {
+                deviceCode: 'device-code',
+                userCode: 'ABCD-EFGH',
+                verificationUri: 'https://github.com/login/device',
+                interval: 5,
+              }
+            : { status: pollStatus, interval: 10 },
+        ),
+      );
+      await client.node('factory-btn-device').dispatch('click');
+      await flush();
+      for (const message of [
+        'Waiting for authorization…',
+        'Waiting (GitHub asked to slow down)…',
+      ]) {
+        expect(client.node('factory-status').textContent).toBe(message);
+        const scheduled = client.setTimeout.mock.calls.length;
+        for (let poll = 0; poll < 3; poll++) {
+          await client.controller.loadMe({ background: true });
+          expect(client.node('factory-status').textContent).toBe(message);
+          expect(client.node('factory-status').className).toBe('factory-status');
+          expect(client.node('factory-device-panel').hidden).toBe(false);
+          expect(client.node('factory-device-code').textContent).toBe('ABCD-EFGH');
+          expect(client.node('factory-badge-login').textContent).toBe('');
+          expect(client.setTimeout).toHaveBeenCalledTimes(scheduled);
+        }
+        pollStatus = 'slow_down';
+        const devicePoll = client.setTimeout.mock.lastCall![0] as () => Promise<void>;
+        await devicePoll();
+        expect(client.fetch).toHaveBeenLastCalledWith(
+          '/v1/portal/auth/device',
+          expect.objectContaining({
+            body: JSON.stringify({ action: 'poll', deviceCode: 'device-code' }),
+          }),
+        );
+      }
+    },
+  );
+
+  it.each([
+    {
+      status: 403,
+      message: 'This GitHub account has no standing on an enabled factory scope.',
+    },
+    { status: 500, message: 'Device sign-in failed (HTTP 500).' },
+  ])(
+    'preserves device failure feedback after HTTP $status during background checks',
+    async ({ status, message }) => {
+      const client = browser();
+      client.replies.set('/v1/portal/me', async () => response(401));
+      await client.controller.loadMe();
+      let deviceRequests = 0;
+      client.replies.set('/v1/portal/auth/device', async () =>
+        deviceRequests++ === 0
+          ? response(200, {
+              deviceCode: 'device-code',
+              userCode: 'ABCD-EFGH',
+              verificationUri: 'https://github.com/login/device',
+              interval: 5,
+            })
+          : response(status),
+      );
+      await client.node('factory-btn-device').dispatch('click');
+      await flush();
+      expect(client.node('factory-status').textContent).toBe(message);
+      for (const identityStatus of [401, 403, 401]) {
+        client.replies.set('/v1/portal/me', async () => response(identityStatus));
+        await client.controller.loadMe({ background: true });
+        expect(client.node('factory-status').textContent).toBe(message);
+        expect(client.node('factory-status').className).toBe('factory-status factory-status-error');
+        expect(client.node('factory-panel-signin').hidden).toBe(false);
+        expect(client.node('factory-badge-login').textContent).toBe('');
+      }
+      expect(deviceRequests).toBe(2);
+      expect(client.setTimeout).not.toHaveBeenCalled();
+    },
+  );
+
+  it('loads fresh identity after device approval during a pending background signed-out check', async () => {
+    const client = browser();
+    client.replies.set('/v1/portal/me', async () => response(401));
+    await client.controller.loadMe();
+    let deviceRequests = 0;
+    let pollStatus = 'authorization_pending';
+    client.replies.set('/v1/portal/auth/device', async () =>
+      response(
+        200,
+        deviceRequests++ === 0
+          ? {
+              deviceCode: 'device-code',
+              userCode: 'ABCD-EFGH',
+              verificationUri: 'https://github.com/login/device',
+              interval: 5,
+            }
+          : { status: pollStatus },
+      ),
+    );
+    await client.node('factory-btn-device').dispatch('click');
+    await flush();
+    const pendingIdentity = deferred<ReturnType<typeof response>>();
+    client.replies.set('/v1/portal/me', () => pendingIdentity.promise);
+    const checking = client.controller.loadMe({ background: true });
+    expect(client.node('factory-status').textContent).toBe('Waiting for authorization…');
+    client.replies.set('/v1/portal/me', async () => response(200, identity));
+    pollStatus = 'authorized';
+    const devicePoll = client.setTimeout.mock.lastCall![0] as () => Promise<void>;
+    await devicePoll();
+    await flush();
+    expect(client.node('factory-status').textContent).toBe('Signed in as octocat.');
+    expect(client.node('factory-panel-session').hidden).toBe(false);
+    expect(client.node('factory-device-panel').hidden).toBe(true);
+    expect(client.reload).not.toHaveBeenCalled();
+    pendingIdentity.resolve(response(401));
+    await checking;
+    expect(client.node('factory-status').textContent).toBe('Signed in as octocat.');
+    expect(client.node('factory-panel-session').hidden).toBe(false);
+    await devicePoll();
+    expect(deviceRequests).toBe(3);
+  });
+
+  it('preserves a sign-out error on unchanged background identity checks', async () => {
+    const client = browser();
+    await client.openKeys();
+    client.replies.set('/v1/portal/auth/logout', async () => response(403));
+    await client.node('factory-logout-form').dispatch('submit');
+    for (let poll = 0; poll < 3; poll++) {
+      await client.controller.loadMe({ background: true });
+      expect(client.node('factory-status').textContent).toBe('Sign out failed (HTTP 403).');
+      expect(client.node('factory-status').className).toBe('factory-status factory-status-error');
+      expect(client.node('factory-keys-list').children).toHaveLength(1);
+      expect(client.node('factory-accounts-list').children).toHaveLength(1);
+    }
+    await client.controller.loadMe();
+    expect(client.node('factory-status').textContent).toBe('Signed in as octocat.');
+    expect(client.node('factory-status').className).toBe('factory-status');
+    client.replies.set('/v1/portal/me', async () =>
+      response(200, { ...identity, githubLogin: 'next-user' }),
+    );
+    await client.controller.loadMe({ background: true });
+    expect(client.node('factory-status').textContent).toBe('Signed in as next-user.');
+  });
+
+  it.each([401, 403])(
+    'clears a previously signed-in session and cached resources on background /me %s',
+    async (status) => {
+      const client = browser();
+      await client.openKeys();
+      client.controller.updateSnapshot({ contributorPool: [host] });
+      client.controller.selectView('factory');
+      client.replies.set('/v1/portal/me', async () => response(status));
+      await client.controller.loadMe({ background: true });
+      expect(client.node('factory-status').textContent).toBe('Not signed in.');
+      expect(client.node('factory-panel-signin').hidden).toBe(false);
+      expect(client.node('factory-panel-session').hidden).toBe(true);
+      expect(client.node('factory-badge-login').textContent).toBe('');
+      for (const name of ['keys', 'accounts', 'hosts']) {
+        expect(client.node('factory-' + name + '-list').children).toHaveLength(0);
+        expect(client.node('factory-' + name + '-status').textContent).toMatch(/sign in/i);
+      }
+      client.replies.set('/v1/portal/me', async () => response(200, identity));
+      await client.controller.loadMe({ background: true });
+      expect(client.node('factory-hosts-status').textContent).toMatch(/unavailable/i);
+      client.controller.selectView('keys');
+      await flush();
+      for (const { path } of resources)
+        expect(client.fetch.mock.calls.filter(([url]) => url === path)).toHaveLength(2);
+    },
+  );
+
+  it.each(['response', 'json'] as const)(
+    'retains a slow resource %s across unchanged background identity checks',
+    async (stage) => {
+      const client = browser();
+      const pending = deferred<ReturnType<typeof response>>();
+      const pendingJson = deferred<unknown>();
+      client.replies.set('/v1/portal/keys', async () =>
+        stage === 'response'
+          ? pending.promise
+          : { ...response(200), json: vi.fn(() => pendingJson.promise) },
+      );
+      await client.openKeys();
+      for (let poll = 0; poll < 3; poll++) {
+        await client.controller.loadMe({ background: true });
+        expect(client.node('factory-keys-status').textContent).toMatch(/loading/i);
+        expect(client.node('factory-accounts-list').children).toHaveLength(1);
+      }
+      const pendingIdentity = deferred<ReturnType<typeof response>>();
+      client.replies.set('/v1/portal/me', () => pendingIdentity.promise);
+      const checking = client.controller.loadMe({ background: true });
+      pending.resolve(response(200, { keys: [key] }));
+      pendingJson.resolve({ keys: [key] });
+      await flush();
+      expect(client.node('factory-keys-list').children).toHaveLength(1);
+      expect(client.node('factory-keys-list').textContent).toContain(key.label);
+      pendingIdentity.resolve(response(200, identity));
+      await checking;
+      expect(client.node('factory-keys-list').textContent).toContain(key.label);
+      for (const { path } of resources)
+        expect(client.fetch.mock.calls.filter(([url]) => url === path)).toHaveLength(1);
+    },
+  );
+
   it.each([401, 403, 404, 422, 500, 'offline'] as const)(
     'clears all authenticated content when /me becomes %s',
     async (status) => {
@@ -555,19 +772,35 @@ describe('Portal resource views', () => {
     },
   );
 
-  it('ignores an older successful /me response after a newer signed-out response', async () => {
+  it('coalesces overlapping background identity checks without discarding a slow response', async () => {
     const client = browser();
     client.controller.selectView('keys');
     const pending = deferred<ReturnType<typeof response>>();
     client.replies.set('/v1/portal/me', () => pending.promise);
-    const stale = client.controller.loadMe();
-    client.replies.set('/v1/portal/me', async () => response(401));
-    await client.controller.loadMe();
+    const loading = client.controller.loadMe();
+    const checks = Array.from({ length: 3 }, () => client.controller.loadMe({ background: true }));
+    expect(client.fetch.mock.calls.map(([url]) => url)).toEqual(['/v1/portal/me']);
+    pending.resolve(response(200, identity));
+    await Promise.all([loading, ...checks]);
+    await flush();
+    expect(client.node('factory-badge-login').textContent).toBe(identity.githubLogin);
+    expect(client.node('factory-keys-list').children).toHaveLength(1);
+    expect(client.node('factory-accounts-list').children).toHaveLength(1);
+  });
+
+  it('ignores a pending successful identity response after sign-out', async () => {
+    const client = browser();
+    await client.openKeys();
+    const pending = deferred<ReturnType<typeof response>>();
+    client.replies.set('/v1/portal/me', () => pending.promise);
+    const stale = client.controller.loadMe({ background: true });
+    await client.node('factory-logout-form').dispatch('submit');
     pending.resolve(response(200, identity));
     await stale;
     await flush();
     expect(client.node('factory-badge-login').textContent).toBe('');
-    expect(client.fetch.mock.calls.map(([url]) => url)).toEqual(['/v1/portal/me', '/v1/portal/me']);
+    expect(client.node('factory-keys-list').children).toHaveLength(0);
+    expect(client.node('factory-accounts-list').children).toHaveLength(0);
   });
 
   it('renders host snapshot updates as allowlisted text, without host requests or timers', async () => {
