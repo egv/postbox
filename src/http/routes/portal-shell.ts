@@ -6,6 +6,8 @@ export type PortalViewId = 'kanban' | 'pool' | 'decisions' | 'factory' | 'keys' 
 
 export interface PortalViewFragment {
   id: PortalViewId;
+  /** Optional classes on the stable view container. */
+  className?: string;
   /** Trusted application markup, without style/script tags or inline styles/handlers. */
   html: string;
   css?: string;
@@ -15,6 +17,11 @@ export interface PortalViewFragment {
 
 export interface PortalDocumentOptions {
   title?: string;
+  heading?: string;
+  /** Trusted application markup added to the shared brand, actions, and toolbar. */
+  brandHtml?: string;
+  actionsHtml?: string;
+  commonHtml?: string;
   /** Availability of Factory, keys and hosts; independent of authentication mode. */
   portalEnabled?: boolean;
   /** Preserve Mission Control's existing data-portal authentication-mode marker. */
@@ -35,6 +42,8 @@ export interface PortalShellNavigation {
   navigate(view: PortalViewId): boolean;
   /** Calls back immediately, then once per view change; returns an unsubscribe function. */
   onNavigate(callback: (view: PortalViewId) => void): () => void;
+  /** Runs before hiding the previous view, while its scroll layout is still available. */
+  onBeforeNavigate(callback: (view: PortalViewId) => void): () => void;
 }
 
 export const PORTAL_NAVIGATION = [
@@ -146,22 +155,33 @@ button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visibl
 const shellScript = `
 (() => {
   'use strict';
+  if (typeof window === 'undefined') return;
   const root = document.documentElement;
-  const portalEnabled = root.getAttribute('data-portal-enabled') === 'true';
+  const portalEnabled = root?.getAttribute('data-portal-enabled') === 'true';
   const routes = ${JSON.stringify(PORTAL_NAVIGATION)};
-  const panels = Array.from(document.querySelectorAll('[data-portal-view]'));
-  const links = Array.from(document.querySelectorAll('[data-portal-nav]'));
+  const browserNavigation = Boolean(window.location && document.querySelectorAll);
+  const fallbackNodes = (prefix, attribute) => routes.filter(route => !route.portal || portalEnabled).flatMap(route => {
+    const node = document.getElementById(prefix + route.id);
+    if (!node) return [];
+    node.setAttribute(attribute, route.id);
+    return [node];
+  });
+  const panels = browserNavigation ? Array.from(document.querySelectorAll('[data-portal-view]')) : fallbackNodes('view-', 'data-portal-view');
+  const links = browserNavigation ? Array.from(document.querySelectorAll('[data-portal-nav]')) : fallbackNodes('tab-', 'data-portal-nav');
   const available = new Set(panels.map(panel => panel.getAttribute('data-portal-view')));
   const callbacks = new Set();
+  const beforeCallbacks = new Set();
+  const scrollPositions = new Map();
   let currentView = null;
+  if (window.history && 'scrollRestoration' in window.history) window.history.scrollRestoration = 'manual';
 
   let theme = 'dark';
   try {
     const saved = window.localStorage.getItem('postbox_mc_theme');
     if (saved === 'dark' || saved === 'light') theme = saved;
   } catch {}
-  root.setAttribute('data-theme', theme);
-  document.getElementById('btn-theme').addEventListener('click', () => {
+  root?.setAttribute('data-theme', theme);
+  document.getElementById('btn-theme')?.addEventListener('click', () => {
     const next = root.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
     root.setAttribute('data-theme', next);
     try { window.localStorage.setItem('postbox_mc_theme', next); } catch {}
@@ -178,13 +198,32 @@ const shellScript = `
   }
   function select(view) {
     if (currentView === view) return;
+    for (const callback of beforeCallbacks) callback(view);
+    const previous = panels.find(panel => panel.getAttribute('data-portal-view') === currentView);
+    if (previous) {
+      const nodes = [previous, ...Array.from(previous.querySelectorAll?.('*') || [])];
+      scrollPositions.set(currentView, {
+        left: window.scrollX || 0,
+        top: window.scrollY || 0,
+        nodes: nodes.map(node => [node, node.scrollLeft || 0, node.scrollTop || 0])
+      });
+    }
     currentView = view;
     for (const panel of panels) panel.hidden = panel.getAttribute('data-portal-view') !== view;
     for (const link of links) {
+      link.setAttribute('aria-selected', link.getAttribute('data-portal-nav') === view ? 'true' : 'false');
       if (link.getAttribute('data-portal-nav') === view) link.setAttribute('aria-current', 'page');
-      else link.removeAttribute('aria-current');
+      else link.removeAttribute?.('aria-current');
     }
     for (const callback of callbacks) callback(view);
+    const position = scrollPositions.get(view);
+    if (position) {
+      for (const [node, left, top] of position.nodes) {
+        node.scrollLeft = left;
+        node.scrollTop = top;
+      }
+    }
+    if (previous && window.scrollTo) window.scrollTo(position?.left || 0, position?.top || 0);
   }
   function fromLocation() {
     const route = routeAt(new URL(window.location.href));
@@ -203,8 +242,8 @@ const shellScript = `
   }
   function destination(href) {
     const url = new URL(href, window.location.href);
-    // Keep Mission Control's selected run/task when changing its views.
-    if (url.pathname.replace(/\\/$/, '') === window.location.pathname.replace(/\\/$/, '') && !url.search) {
+    // Both route families share the same live Mission Control selection and filters.
+    if (!url.search && routeAt(url) && routeAt(new URL(window.location.href))) {
       url.search = window.location.search;
     }
     return url;
@@ -214,14 +253,28 @@ const shellScript = `
     get currentView() { return currentView; },
     navigate(view) {
       const route = routes.find(candidate => candidate.id === view);
+      if (!browserNavigation) {
+        if (!enabled(route)) return false;
+        select(view);
+        return true;
+      }
       return enabled(route) ? activate(route, destination(route.href)) : false;
     },
     onNavigate(callback) {
       callbacks.add(callback);
       callback(currentView);
       return () => callbacks.delete(callback);
+    },
+    onBeforeNavigate(callback) {
+      beforeCallbacks.add(callback);
+      return () => beforeCallbacks.delete(callback);
     }
   });
+  if (!browserNavigation) {
+    for (const link of links) link.addEventListener('click', () => window.postboxPortalShell.navigate(link.getAttribute('data-portal-nav')));
+    select(routes.find(route => enabled(route)).id);
+    return;
+  }
   document.addEventListener('click', event => {
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     const link = event.target?.closest?.('a[href]');
@@ -286,7 +339,11 @@ export function buildPortalDocument(options: PortalDocumentOptions): PortalDocum
     throw new Error('Portal view IDs must be unique');
   }
   views.forEach(validateFragment);
+  for (const html of [options.brandHtml, options.actionsHtml, options.commonHtml]) {
+    if (html) validateFragment({ id: 'kanban', html });
+  }
   const title = escapeHtml(options.title ?? 'Postbox');
+  const heading = escapeHtml(options.heading ?? options.title ?? 'Postbox');
   // Normalize before embedding and hashing: HTML parsers normalize CR/CRLF to LF.
   const css = [PORTAL_TOKENS_CSS, PORTAL_CHROME_CSS, ...views.map((view) => view.css ?? '')]
     .join('\n')
@@ -296,26 +353,29 @@ export function buildPortalDocument(options: PortalDocumentOptions): PortalDocum
     .replace(/\r\n?/g, '\n');
   const hash = (source: string) => createHash('sha256').update(source).digest('base64');
   const csp = `default-src 'none'; script-src 'sha256-${hash(script)}'; style-src 'sha256-${hash(css)}'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action '${options.portalEnabled ? 'self' : 'none'}'`;
+  // Preserve the legacy bare HTML root contract; its disabled navigation marker lives on body.
   const html = `<!doctype html>
-<html lang="en" data-theme="dark" data-portal-enabled="${Boolean(options.portalEnabled)}"${options.portalAuthentication ? ' data-portal="true"' : ''}>
+<html lang="en"${options.portalEnabled || options.portalAuthentication ? ` data-theme="dark" data-portal-enabled="${Boolean(options.portalEnabled)}"${options.portalAuthentication ? ' data-portal="true"' : ''}` : ''}>
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${title}</title>
 <style>${css}</style>
 </head>
-<body>
+<body${!options.portalEnabled && !options.portalAuthentication ? ' data-portal-enabled="false"' : ''}>
 <div class="shell">
   <header class="mc-chrome">
     <div class="chrome-brand">
       <span class="mc-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-      <h1>${title}</h1>
+      <h1>${heading}</h1>
+      ${options.brandHtml ?? ''}
     </div>
     <nav class="portal-nav" aria-label="Postbox views">
 ${navigation.map((route) => `      <a id="tab-${route.id}" data-portal-nav="${route.id}" href="${route.href}">${escapeHtml(route.label)}</a>`).join('\n')}
     </nav>
-    <div class="chrome-actions"><button id="btn-theme" type="button" class="btn">Light / Dark</button></div>
+    <div class="chrome-actions">${options.actionsHtml ?? ''}<button id="btn-theme" type="button" class="btn">Light / Dark</button></div>
   </header>
-${views.map((view) => `  <section id="view-${view.id}" data-portal-view="${view.id}" aria-labelledby="tab-${view.id}" hidden>${view.html}</section>`).join('\n')}
+${options.commonHtml ?? ''}
+${views.map((view) => `  <section id="view-${view.id}" data-portal-view="${view.id}"${view.className ? ` class="${escapeHtml(view.className)}"` : ''} aria-labelledby="tab-${view.id}" hidden>${view.html}</section>`).join('\n')}
 </div>
 <script>${script}</script>
 </body>

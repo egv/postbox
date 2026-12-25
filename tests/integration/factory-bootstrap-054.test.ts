@@ -40,7 +40,8 @@ import { startPoolCoordinator, type PoolCoordinatorHandle } from '../../src/cli/
 import { loadConfig } from '../../src/config/config';
 import { loadSharedFile } from '../../src/config/shared-file';
 import { FakeClock } from '../../src/domain/clock';
-import type { SharedScopeRecord } from '../../src/domain/shared';
+import { newId } from '../../src/domain/ids';
+import type { SharedConfiguration, SharedScopeRecord } from '../../src/domain/shared';
 import { buildApp } from '../../src/http/app';
 import { createPortalSessionGuard } from '../../src/http/routes/factory-portal';
 import { startLogCapture, stopLogCapture } from '../../src/obs/logger';
@@ -734,20 +735,22 @@ async function bootstrapOnce(): Promise<Bootstrap> {
   }
 }
 
-beforeAll(async () => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), 'factory-054-')));
-  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
-  const pem = privateKey.export({ type: 'pkcs8', format: 'pem' });
-  pemPath = join(root, 'fixture-app.pem');
-  writeFileSync(pemPath, pem, { mode: 0o600 });
-  fake = fakeGitHub(publicKey);
-  await fake.listen();
-  fake.addRepo('owner', 'repo1', '111111');
-  fake.addRepo('owner', 'repo2', '222222');
-  oauthSecret = randomBytes(24).toString('base64url');
-  writeFileSync(join(root, 'oauth.secret'), oauthSecret, { mode: 0o600 });
-  await bootstrap();
-});
+let preparingLiveFixture: Promise<void> | undefined;
+const prepareLiveFixture = () =>
+  (preparingLiveFixture ??= (async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'factory-054-')));
+    const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const pem = privateKey.export({ type: 'pkcs8', format: 'pem' });
+    pemPath = join(root, 'fixture-app.pem');
+    writeFileSync(pemPath, pem, { mode: 0o600 });
+    fake = fakeGitHub(publicKey);
+    await fake.listen();
+    fake.addRepo('owner', 'repo1', '111111');
+    fake.addRepo('owner', 'repo2', '222222');
+    oauthSecret = randomBytes(24).toString('base64url');
+    writeFileSync(join(root, 'oauth.secret'), oauthSecret, { mode: 0o600 });
+    await bootstrap();
+  })());
 
 afterAll(async () => {
   await bootstrapping?.then(({ handle }) => handle.close());
@@ -756,6 +759,7 @@ afterAll(async () => {
 });
 
 describe('US1 · one-command coordinator bootstrap (FR-001, FR-002, SC-001, SC-002)', () => {
+  beforeAll(prepareLiveFixture);
   it('verifies the App installation, writes 0700/0600 material, seeds SQLite and prints no secret', async () => {
     const { layout, stateDir, tenantId, out, records, secrets, automationToken, operatorToken } =
       await bootstrap();
@@ -914,6 +918,7 @@ describe('US1 · one-command coordinator bootstrap (FR-001, FR-002, SC-001, SC-0
 });
 
 describe('US1 edge cases · symlinked and loose-permission state directories', () => {
+  beforeAll(prepareLiveFixture);
   const run = async (stateDir: string) => {
     const captured = cliCapture();
     const code = await runCoordinatorCli(initArgs(stateDir, 'owner/repo1'), {
@@ -949,6 +954,7 @@ describe('US1 edge cases · symlinked and loose-permission state directories', (
 });
 
 describe('US1 scenario 3 · repo add / repo list on a live coordinator (FR-003)', () => {
+  beforeAll(prepareLiveFixture);
   it('registers owner/repo2, starts polling it, and keeps owner/repo1 working without a restart', async () => {
     const { layout, tenantId, secrets, firstIssue, handle } = await bootstrap();
     const runsBefore = runsFor(handle.store, tenantId, 'owner/repo1').length;
@@ -1100,6 +1106,7 @@ describe('US1 scenario 3 · repo add / repo list on a live coordinator (FR-003)'
 });
 
 describe('US2 · GitHub-authenticated Factory Web Portal sessions (FR-004, FR-005, SC-003)', () => {
+  beforeAll(prepareLiveFixture);
   // Isolated app: its own in-memory database, both scopes seeded explicitly (no dependency on
   // the live repo-add scenario) and no automation credential, so nothing polls in the background.
   let close: () => Promise<void>;
@@ -1495,6 +1502,7 @@ describe('US2 · GitHub-authenticated Factory Web Portal sessions (FR-004, FR-00
 });
 
 describe('US3 · always-on coordinator service (FR-006)', () => {
+  beforeAll(prepareLiveFixture);
   it('--dry-run emits a hardened unit and a secret-free environment without writing', async () => {
     const { layout, secrets } = await bootstrap();
     const before = readdirSync(layout.stateDir);
@@ -1567,6 +1575,7 @@ describe('US3 · always-on coordinator service (FR-006)', () => {
 });
 
 describe('programmatic operations stay in step with the CLI', () => {
+  beforeAll(prepareLiveFixture);
   it('addCoordinatorRepo is idempotent on an already registered repository', async () => {
     const { layout, tenantId } = await bootstrap();
     const { addCoordinatorRepo } = await import('../../src/cli/coordinator-init');
@@ -1583,5 +1592,329 @@ describe('programmatic operations stay in step with the CLI', () => {
     expect(
       listCoordinatorRepos({ stateDir: layout.stateDir }).scopes.length,
     ).toBeGreaterThanOrEqual(1);
+  });
+});
+
+/** Injected bootstrap coverage: no sockets, subprocesses or external GitHub requests. */
+async function isolatedPortalFixture(configured = true) {
+  const clock = new FakeClock();
+  const store = new SqliteStore(':memory:');
+  const tenantId = 'shared:portal-shell';
+  const shared: SharedConfiguration = {
+    collaborationId: 'portal-shell',
+    keyId: 'portal-fixture',
+    replayKey: randomBytes(32),
+    credentials: [
+      {
+        id: 'operator',
+        audience: 'shared-v1',
+        tokenHash: randomBytes(32).toString('hex'),
+        userId: 'operator',
+        poolId: null,
+        scopeIds: ['owner/repo1', 'owner/repo2'],
+        permissions: ['operator'],
+        repositories: [],
+        roles: [],
+        capabilities: [],
+        workspaces: [],
+        maxConcurrent: 1,
+        expiresAt: '2099-01-01T00:00:00.000Z',
+        revokedAt: null,
+      },
+    ],
+    async verifyRepository() {
+      return {
+        installationId: INSTALLATION_ID,
+        repositoryId: '111111',
+        owner: 'owner',
+        repository: 'repo1',
+      };
+    },
+  };
+  const services = buildServices(
+    {
+      ...loadConfig({ AUTH_MODE: 'local', LOG_LEVEL: 'silent' }),
+      listenerProfile: 'shared',
+      shared,
+    },
+    store,
+    clock,
+  );
+  const at = clock.now().toISOString();
+  store.putSharedScope(scopeRecord(tenantId, 'repo1', '111111'));
+  store.putSharedScope(scopeRecord(tenantId, 'repo2', '222222'));
+  const token = `gho_${randomBytes(24).toString('hex')}`;
+  let permission: 'admin' | 'push' = 'admin';
+  const fetchGitHub: typeof fetch = async (input) => {
+    const path = new URL(String(input)).pathname;
+    if (path === '/login/oauth/access_token')
+      return Response.json({ access_token: token, token_type: 'bearer', scope: 'read:user repo' });
+    if (path === '/user') return Response.json({ id: 7, login: 'observer', type: 'User' });
+    if (path === '/repos/owner/repo1')
+      return Response.json({
+        id: 111111,
+        full_name: 'owner/repo1',
+        permissions: { pull: true, [permission]: true },
+      });
+    if (path === '/repos/owner/repo2') return Response.json({}, { status: 404 });
+    throw new Error(`unexpected injected GitHub request: ${path}`);
+  };
+  const portalAuth = configured
+    ? new PortalAuthService({
+        store,
+        shared,
+        clock,
+        coordinatorUrl: COORDINATOR_URL,
+        portal: { githubClientId: 'injected-fixture', sessionSigningKey: randomBytes(32) },
+        fetch: fetchGitHub,
+      })
+    : undefined;
+  const app = buildApp(services, { portalAuth, coordinatorUrl: COORDINATOR_URL });
+  const call = injected(app);
+  const seedRun = (scopeId: string, archived = false) => {
+    const id = newId();
+    const updatedAt = archived ? '2025-12-01T00:00:00.000Z' : at;
+    store.insertCrewRun({
+      id,
+      tenantId,
+      brief: `Visible run\n\nPrivate objective ${token}`,
+      workingContext: { repoPath: '/private/operator/checkout', isolation: 'worktree' },
+      config: { mode: 'autonomous', workerConcurrency: 1, reviewIterationCap: 3, models: {} },
+      state: archived ? 'done' : 'executing',
+      summary: null,
+      createdAt: updatedAt,
+      updatedAt,
+    });
+    store.insertTask({
+      id: `${id}:private-task-id`,
+      tenantId,
+      crewRunId: id,
+      description: `Private task description ${token}`,
+      dependsOn: [],
+      state: archived ? 'completed' : 'ready',
+      claimedBy: null,
+      attempt: 0,
+      createdAt: updatedAt,
+      updatedAt,
+    });
+    store.putSharedRun({
+      tenantId,
+      runId: id,
+      scopeId,
+      parentIssueId: '30',
+      planningAttempt: 0,
+      planningState: 'complete',
+      projectionState: 'confirmed',
+      taskLabels: {
+        [`${id}:private-task-id`]: {
+          key: 'visible-task',
+          title: 'Visible task',
+          capabilities: [],
+          reviewCapabilities: [],
+          integration: false,
+        },
+      },
+      memberIdentities: [],
+    });
+    return id;
+  };
+  return {
+    app,
+    call,
+    store,
+    clock,
+    services,
+    tenantId,
+    portalAuth,
+    token,
+    seedRun,
+    async login(role: 'operator' | 'contributor' = 'operator') {
+      permission = role === 'operator' ? 'admin' : 'push';
+      const start = await call('GET', '/v1/portal/auth/start?format=json');
+      expect(start.status).toBe(200);
+      const { state } = start.json() as { state: string };
+      const reply = await call(
+        'GET',
+        `/v1/portal/auth/callback?code=injected&state=${encodeURIComponent(state)}&format=json`,
+        { cookie: cookiePair(start, 'postbox_portal_oauth_state') },
+      );
+      expect(reply.status).toBe(200);
+      return {
+        cookie: cookiePair(reply, PORTAL_SESSION_COOKIE),
+        identity: reply.json() as Identity,
+      };
+    },
+    async close() {
+      await app.close();
+      store.close();
+    },
+  };
+}
+
+describe('injected Factory bootstrap profile and observer boundaries', () => {
+  it.each([false, true])(
+    'enables the same shared views independently of configured sign-in (%s)',
+    async (configured) => {
+      const fixture = await isolatedPortalFixture(configured);
+      try {
+        for (const path of ['/mission-control', '/factory']) {
+          const page = await fixture.call('GET', path);
+          expect(page.status).toBe(200);
+          expect(page.text).toContain('data-portal-enabled="true"');
+          expect(page.text.includes('data-portal="true"')).toBe(configured);
+          for (const view of ['kanban', 'pool', 'decisions', 'factory', 'keys', 'hosts'])
+            expect(page.text).toContain(`data-portal-view="${view}"`);
+          for (const [name, value] of [
+            ['cache-control', 'no-store'],
+            ['referrer-policy', 'no-referrer'],
+            ['x-content-type-options', 'nosniff'],
+          ])
+            expect(header(page, name!)).toBe(value);
+        }
+        const snapshot = await fixture.call('GET', '/mission-control/data');
+        expect((snapshot.json() as { portalAccess?: string }).portalAccess).toBe(
+          configured ? 'signed-out' : undefined,
+        );
+        const identity = await me(fixture.call);
+        expect(identity.status).toBe(configured ? 401 : 422);
+        expect(identity.json()).toMatchObject({
+          code: configured ? 'UNAUTHENTICATED' : 'UNSUPPORTED_CAPABILITY',
+        });
+      } finally {
+        await fixture.close();
+      }
+    },
+  );
+
+  it('omits Factory routes and browser requests on legacy even when an auth service is supplied', async () => {
+    const fixture = await isolatedPortalFixture();
+    const legacy = buildApp(
+      buildServices(
+        { ...fixture.services.config, listenerProfile: 'legacy' },
+        fixture.store,
+        fixture.clock,
+      ),
+      { portalAuth: fixture.portalAuth, coordinatorUrl: COORDINATOR_URL },
+    );
+    try {
+      const call = injected(legacy);
+      for (const [method, path] of [
+        ['GET', '/factory'],
+        ['GET', '/v1/portal/me'],
+        ['GET', '/v1/portal/auth/start'],
+        ['GET', '/v1/portal/auth/callback'],
+        ['POST', '/v1/portal/auth/device'],
+        ['POST', '/v1/portal/auth/logout'],
+      ])
+        expect((await call(method!, path!)).status).toBe(404);
+      const page = await call('GET', '/mission-control');
+      expect(page.status).toBe(200);
+      expect(page.text).toContain('data-portal-enabled="false"');
+      expect(page.text).not.toContain('data-portal="true"');
+      expect(page.text).not.toContain('data-portal-nav="factory"');
+      expect(page.text).not.toContain('/v1/portal/');
+    } finally {
+      await legacy.close();
+      await fixture.close();
+    }
+  });
+
+  it('uses a real cookie-only session for sanitized, scope-limited boards and archive without operator authority', async () => {
+    const fixture = await isolatedPortalFixture();
+    try {
+      const allowed = fixture.seedRun('owner/repo1');
+      const archived = fixture.seedRun('owner/repo1', true);
+      const hidden = fixture.seedRun('owner/repo2');
+      const hiddenArchive = fixture.seedRun('owner/repo2', true);
+      const boardPath = `/mission-control/runs/${allowed}/board`;
+      const dataPath = '/mission-control/data?history=true';
+      expect((await fixture.call('GET', boardPath)).status).toBe(404);
+      const anonymous = await fixture.call('GET', dataPath);
+      expect(anonymous.json()).toMatchObject({ portalAccess: 'signed-out', history: [] });
+      expect(anonymous.text).not.toContain(allowed);
+      const contributor = await fixture.login('contributor');
+      expect(contributor.identity.role).toBe('contributor');
+      const restricted = await fixture.call('GET', dataPath, { cookie: contributor.cookie });
+      expect(restricted.json()).toMatchObject({ portalAccess: 'restricted', history: [] });
+      expect(restricted.text).not.toContain(allowed);
+      expect((await fixture.call('GET', boardPath, { cookie: contributor.cookie })).status).toBe(
+        404,
+      );
+
+      const { cookie, identity } = await fixture.login();
+      expect(identity.role).toBe('operator');
+      expect(identity.scopes.map(({ scopeId }) => scopeId)).toEqual(['owner/repo1']);
+      const snapshot = await fixture.call('GET', dataPath, { cookie });
+      const board = await fixture.call('GET', boardPath, { cookie });
+      expect(snapshot.status).toBe(200);
+      expect(snapshot.json()).toMatchObject({
+        portalAccess: 'observer',
+        buckets: { active: [{ runId: allowed }], historyCount: 1 },
+        history: [{ runId: archived }],
+      });
+      expect(board.status).toBe(200);
+      expect(board.json()).toMatchObject({
+        runId: allowed,
+        brief: '',
+        tasks: [{ taskId: 'task-1', description: '' }],
+      });
+      for (const reply of [snapshot, board]) {
+        expect(header(reply, 'cache-control')).toBe('no-store');
+        for (const canary of [
+          hidden,
+          hiddenArchive,
+          fixture.token,
+          identity.csrfToken,
+          cookie.split('=')[1]!,
+          ':private-task-id',
+          '/private/operator/checkout',
+          'Private objective',
+          'Private task description',
+        ])
+          expect(reply.text).not.toContain(canary);
+      }
+      for (const id of [hidden, hiddenArchive])
+        expect(
+          (await fixture.call('GET', `/mission-control/runs/${id}/board`, { cookie })).status,
+        ).toBe(404);
+      expect(
+        (await fixture.call('GET', dataPath + '&projectPath=owner/repo2', { cookie })).text,
+      ).not.toContain(allowed);
+      expect(
+        (await fixture.call('GET', dataPath, { cookie, authorization: 'Bearer invalid' })).status,
+      ).toBe(401);
+      expect((await fixture.call('GET', '/v1/crew/now', { cookie })).status).toBe(401);
+      expect((await fixture.call('GET', `/v1/crew/runs/${allowed}/board`, { cookie })).status).toBe(
+        401,
+      );
+      // Even the legitimate session's Origin and CSRF cannot replace operator bearer authority.
+      for (const path of [
+        '/v1/shared/scopes/put',
+        '/v1/factory/scopes/disable',
+        '/v1/factory/runs/control',
+      ]) {
+        const rejected = await portalCall(fixture.call, 'POST', path, {
+          cookie,
+          origin: COORDINATOR_URL,
+          csrf: identity.csrfToken,
+          payload: { scopeId: 'owner/repo1', runId: allowed, action: 'stop' },
+        });
+        expect(rejected.status).toBe(401);
+        expect(rejected.json()).toMatchObject({ code: 'UNAUTHENTICATED' });
+      }
+      expect(fixture.store.getSharedScope(fixture.tenantId, 'owner/repo1')?.enabled).toBe(true);
+      expect(fixture.store.getCrewRun(fixture.tenantId, allowed)?.state).toBe('executing');
+      expect(
+        (await logout(fixture.call, { cookie, origin: COORDINATOR_URL, csrf: identity.csrfToken }))
+          .status,
+      ).toBe(200);
+      expect((await fixture.call('GET', boardPath, { cookie })).status).toBe(404);
+      expect((await fixture.call('GET', dataPath, { cookie })).json()).toMatchObject({
+        portalAccess: 'signed-out',
+        history: [],
+      });
+    } finally {
+      await fixture.close();
+    }
   });
 });

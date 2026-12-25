@@ -1,39 +1,9 @@
 /** Factory fragments are inert: the owning shell supplies layout, routing and bootstrap.
  * All Factory nodes/classes are namespaced so they can coexist with Mission Control. */
 
-/** Base theme/reset for the standalone /factory page only; shared shells supply their own. */
-export const FACTORY_PORTAL_SHELL_CSS = `
-:root {
-  color-scheme: dark;
-  --mono: ui-monospace, 'JetBrains Mono', SFMono-Regular, Menlo, Consolas, monospace;
-  --sans: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  --bg: #0b0f15; --console: #0d1117; --chrome: #151b23; --surface: #141b25; --card: #171f2c;
-  --border: #232c3b; --border-strong: #324056; --text: #e6edf3; --text-2: #c6d1df; --muted: #8b96a8;
-  --accent: #1f5eff; --accent-soft: rgba(31, 94, 255, 0.18); --accent-line: rgba(88, 138, 255, 0.52);
-  --blue: #8cb8ff; --green: #4ade80; --green-soft: rgba(34, 197, 94, 0.15); --green-line: rgba(34, 197, 94, 0.4);
-  --red: #f87171; --red-soft: rgba(239, 68, 68, 0.14);
-}
-* { box-sizing: border-box; }
-[hidden] { display: none !important; }
-body { margin: 0; font: 14px/1.45 var(--sans); background: var(--bg); color: var(--text); min-height: 100vh; }
-h1, h2, h3, p { margin: 0; }
-a { color: var(--blue); text-decoration: none; }
-a:hover { text-decoration: underline; }
-button { font: inherit; color: inherit; cursor: pointer; }
-a:focus-visible, button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-`;
+import type { PortalViewFragment } from './portal-shell';
 
-export const FACTORY_PORTAL_CSS = `.factory-chrome {
-  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 14px;
-  padding: 10px 16px; background: var(--chrome); border-bottom: 1px solid var(--border);
-}
-.factory-brand, .factory-identity { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.factory-dots { display: inline-flex; gap: 6px; align-items: center; }
-.factory-dots i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
-.factory-dots i:nth-child(1) { background: #ef4444; }
-.factory-dots i:nth-child(2) { background: #f59e0b; }
-.factory-dots i:nth-child(3) { background: #22c55e; }
-.factory-brand h1 { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
+export const FACTORY_PORTAL_CSS = `.factory-identity { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .factory-badge {
   font: 600 10.5px var(--mono); letter-spacing: 0.06em; text-transform: uppercase; padding: 3px 9px;
   border-radius: 999px; background: var(--accent-soft); border: 1px solid var(--accent-line); color: var(--blue);
@@ -96,8 +66,7 @@ export const FACTORY_PORTAL_NAVIGATION_HTML = `    <nav class="factory-views" ar
       <a class="factory-tab factory-tab-external" href="/mission-control">Mission Control</a>
     </nav>`;
 
-export const FACTORY_PORTAL_VIEWS_HTML = `  <div id="factory-views" class="factory-body">
-    <section id="factory-panel-signin" class="factory-panel">
+const FACTORY_SESSION_HTML = `    <section id="factory-panel-signin" class="factory-panel">
       <h2>Sign in to the Software Factory</h2>
       <p>Sign in with your GitHub account. Access is limited to collaborators of the enabled factory scopes; access is re-verified periodically.</p>
       <p class="factory-actions"><a class="factory-btn factory-btn-accent" href="/v1/portal/auth/start">Sign in with GitHub</a></p>
@@ -121,7 +90,9 @@ export const FACTORY_PORTAL_VIEWS_HTML = `  <div id="factory-views" class="facto
         <button id="factory-btn-signout" type="submit" class="factory-btn factory-btn-danger">Sign Out</button>
       </form>
     </section>
-    <section id="factory-panel-keys" class="factory-panel" hidden>
+`;
+
+const FACTORY_KEYS_HTML = `    <section id="factory-panel-keys" class="factory-panel" hidden>
       <h2>My Keys &amp; Accounts</h2>
       <p>View API key and subscription account metadata for your portal session.</p>
       <h3>API keys</h3>
@@ -131,7 +102,9 @@ export const FACTORY_PORTAL_VIEWS_HTML = `  <div id="factory-views" class="facto
       <p id="factory-accounts-status" class="factory-status" role="status">Sign in to view subscription accounts.</p>
       <ul id="factory-accounts-list" class="factory-resources"></ul>
     </section>
-    <section id="factory-panel-hosts" class="factory-panel" hidden>
+`;
+
+const FACTORY_HOSTS_HTML = `    <section id="factory-panel-hosts" class="factory-panel" hidden>
       <h2>Specialist Hosts</h2>
       <p id="factory-hosts-status" class="factory-status" role="status">Sign in to view specialist hosts.</p>
       <ul id="factory-hosts-list" class="factory-resources"></ul>
@@ -142,7 +115,10 @@ export const FACTORY_PORTAL_VIEWS_HTML = `  <div id="factory-views" class="facto
       <input id="factory-enroll-command" class="factory-enroll-command factory-mono" type="text" value="postbox enroll" readonly="readonly" spellcheck="false">
       <p id="factory-enroll-status" class="factory-status" role="status" aria-live="polite"></p>
     </section>
-  </div>`;
+`;
+
+export const FACTORY_PORTAL_VIEWS_HTML = `  <div id="factory-views" class="factory-body">
+${FACTORY_SESSION_HTML}${FACTORY_KEYS_HTML}${FACTORY_HOSTS_HTML}  </div>`;
 
 export interface FactoryPortalController {
   /** Unknown views hide the Factory panels, leaving other shell views in control. */
@@ -450,3 +426,27 @@ window.createFactoryPortalController = function (options) {
   return { selectView: selectView, updateSnapshot: updateSnapshot, loadMe: loadMe };
 };
 `;
+
+/** Each view is mounted once; the shared shell owns navigation and the one snapshot loop. */
+export function factoryPortalViewFragments(): PortalViewFragment[] {
+  return [
+    {
+      id: 'factory',
+      html: `${FACTORY_PORTAL_NAVIGATION_HTML}<div id="factory-views" class="factory-body">${FACTORY_SESSION_HTML}</div>`,
+      css: FACTORY_PORTAL_CSS,
+      script: `
+if (typeof window !== 'undefined') {
+${FACTORY_PORTAL_CONTROLLER_SCRIPT}
+  if (document.documentElement?.getAttribute('data-portal-enabled') === 'true') {
+    const factory = window.createFactoryPortalController();
+    window.postboxFactoryPortal = factory;
+    window.postboxPortalShell.onNavigate(view => factory.selectView(view));
+    void factory.loadMe();
+  }
+}
+`,
+    },
+    { id: 'keys', html: `<div class="factory-body">${FACTORY_KEYS_HTML}</div>` },
+    { id: 'hosts', html: `<div class="factory-body">${FACTORY_HOSTS_HTML}</div>` },
+  ];
+}

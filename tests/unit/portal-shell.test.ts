@@ -30,6 +30,9 @@ type Click = {
 
 class Element {
   hidden = false;
+  scrollLeft = 0;
+  scrollTop = 0;
+  children: Element[] = [];
   parentElement: Element | null = null;
   private attributes = new Map<string, string>();
   private listeners = new Map<string, Array<(event: Click) => void>>();
@@ -61,6 +64,9 @@ class Element {
   }
   dispatch(type: string, event: Click) {
     for (const listener of this.listeners.get(type) ?? []) listener(event);
+  }
+  querySelectorAll() {
+    return this.children;
   }
 }
 
@@ -133,6 +139,12 @@ function browser(
     },
     history,
     localStorage,
+    scrollX: 0,
+    scrollY: 0,
+    scrollTo: vi.fn((left: number, top: number) => {
+      window.scrollX = left;
+      window.scrollY = top;
+    }),
     addEventListener: (event: string, callback: () => void) => {
       listeners.set(event, [...(listeners.get(event) ?? []), callback]);
     },
@@ -272,6 +284,24 @@ describe('portal document composition', () => {
       expect(html).toContain(`href="${href}"`);
   });
 
+  it('composes trusted shared controls while preserving independent title and heading', () => {
+    const { html } = page({
+      title: 'Postbox Mission Control',
+      heading: 'Mission Control',
+      brandHtml: '<span id="identity">Identity</span>',
+      actionsHtml: '<button id="refresh">Refresh</button>',
+      commonHtml: '<p id="status">Connecting…</p>',
+      views: [{ ...views[0]!, className: 'mc-body' }],
+    });
+    expect(html).toContain('<title>Postbox Mission Control</title>');
+    expect(html).toContain('<h1>Mission Control</h1>');
+    expect(html).toContain('data-portal-view="kanban" class="mc-body"');
+    expect(html).toContain('<span id="identity">Identity</span>');
+    for (const key of ['brandHtml', 'actionsHtml', 'commonHtml']) {
+      expect(() => page({ [key]: '<p style="color: red">Unsafe</p>' })).toThrow(/fragment/);
+    }
+  });
+
   it('applies private portal headers, nosniff, HTML type and the composed CSP', () => {
     const reply = {
       headers: vi.fn().mockReturnThis(),
@@ -369,6 +399,34 @@ describe('portal navigation hooks', () => {
     unsubscribe();
     b.shell.navigate('kanban');
     expect(callback).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps selection queries and scroll positions through both route families', () => {
+    const b = browser('/mission-control?run=r1&task=t1&projectPath=owner%2Frepo');
+    const kanban = b.nodes.get('view-kanban')!;
+    const wave = new Element();
+    kanban.children.push(wave);
+    kanban.scrollTop = 70;
+    wave.scrollLeft = 145;
+    b.window.scrollY = 320;
+    const before = vi.fn(() => expect(kanban.hidden).toBe(false));
+    const unsubscribe = b.shell.onBeforeNavigate(before);
+    b.shell.navigate('hosts');
+    unsubscribe();
+    expect(before).toHaveBeenCalledOnce();
+    expect(b.location.search).toBe('?run=r1&task=t1&projectPath=owner%2Frepo');
+    expect(b.window.scrollY).toBe(0);
+    // Hidden views can lose their current layout offsets; restore from the saved layout.
+    kanban.scrollTop = 0;
+    wave.scrollLeft = 0;
+    b.window.scrollY = 25;
+    b.shell.navigate('kanban');
+    expect(b.location.search).toBe('?run=r1&task=t1&projectPath=owner%2Frepo');
+    expect(kanban.scrollTop).toBe(70);
+    expect(wave.scrollLeft).toBe(145);
+    expect(b.window.scrollY).toBe(320);
+    b.shell.navigate('hosts');
+    expect(b.window.scrollY).toBe(25);
   });
 
   it.each([

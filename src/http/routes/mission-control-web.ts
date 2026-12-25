@@ -25,6 +25,9 @@ import type { Services } from '../../services/container';
 import { deriveRunTitle } from '../../services/crew';
 import { resolveAuth } from '../auth';
 import type { PortalSessionGuard } from './factory-portal';
+import { FACTORY_PORTAL_IDENTITY_HTML, factoryPortalViewFragments } from './factory-portal-views';
+import { applyPrivateNoStoreHeaders } from './portal-http';
+import { applyPortalDocumentHeaders, buildPortalDocument } from './portal-shell';
 
 const WEB_PATH = '/mission-control';
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -448,26 +451,33 @@ function publicNode(
 }
 
 function neverCache(reply: FastifyReply): FastifyReply {
-  return reply.header('cache-control', 'no-store').header('x-content-type-options', 'nosniff');
+  return applyPrivateNoStoreHeaders(reply, { nosniff: true });
+}
+
+export interface MissionControlPresentationOptions {
+  /** Shared listener navigation is available even when portal sign-in is unconfigured. */
+  portalEnabled?: boolean;
+  /** Authentication-mode marker, separate from navigation availability. */
+  portalAuthentication?: boolean;
 }
 
 export function registerMissionControlWebRoutes(
   app: FastifyInstance,
   services: Services,
   portal?: PortalSessionGuard,
+  presentation: Pick<MissionControlPresentationOptions, 'portalEnabled'> = {},
 ): void {
-  const page = html(Boolean(portal));
+  const page = buildMissionControlDocument({
+    ...presentation,
+    portalAuthentication: Boolean(portal),
+  });
   const onRequest = (request: FastifyRequest, reply: FastifyReply, done: () => void) => {
     request.correlationId = newCorrelationId();
     neverCache(reply);
     done();
   };
   app.get(WEB_PATH, { onRequest }, (_request, reply) =>
-    reply
-      .header('content-security-policy', csp)
-      .header('referrer-policy', 'no-referrer')
-      .type('text/html; charset=utf-8')
-      .send(page),
+    applyPortalDocumentHeaders(reply, page).send(page.html),
   );
 
   app.get<{ Querystring: Static<typeof dataQuery> }>(
@@ -530,80 +540,6 @@ export function registerMissionControlWebRoutes(
 }
 
 const css = `
-:root {
-  color-scheme: dark;
-  --mono: ui-monospace, 'JetBrains Mono', SFMono-Regular, Menlo, Consolas, monospace;
-  --sans: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  --bg: #0b0f15;
-  --console: #0d1117;
-  --chrome: #151b23;
-  --rail: #10151d;
-  --surface: #141b25;
-  --card: #171f2c;
-  --card-sel: #1c273a;
-  --border: #232c3b;
-  --border-strong: #324056;
-  --text: #e6edf3;
-  --text-2: #c6d1df;
-  --muted: #8b96a8;
-  --accent: #1f5eff;
-  --accent-soft: rgba(31, 94, 255, 0.18);
-  --accent-line: rgba(88, 138, 255, 0.52);
-  --blue: #8cb8ff;
-  --amber: #fbbf24;
-  --amber-soft: rgba(245, 158, 11, 0.14);
-  --amber-line: rgba(245, 158, 11, 0.45);
-  --green: #4ade80;
-  --green-soft: rgba(34, 197, 94, 0.15);
-  --green-line: rgba(34, 197, 94, 0.4);
-  --red: #f87171;
-  --red-soft: rgba(239, 68, 68, 0.14);
-}
-:root[data-theme='light'] {
-  color-scheme: light;
-  --bg: #f4f6fa;
-  --console: #ffffff;
-  --chrome: #f8f9fc;
-  --rail: #fbfcfe;
-  --surface: #f4f6fa;
-  --card: #ffffff;
-  --card-sel: #eef3ff;
-  --border: #e3e7ef;
-  --border-strong: #cbd3e1;
-  --text: #111827;
-  --text-2: #374151;
-  --muted: #6b7280;
-  --accent: #1f5eff;
-  --accent-soft: #eef3ff;
-  --accent-line: #b8cbff;
-  --blue: #1f5eff;
-  --amber: #b45309;
-  --amber-soft: #fffbeb;
-  --amber-line: #fcd34d;
-  --green: #15803d;
-  --green-soft: #e6f7ed;
-  --green-line: #86efac;
-  --red: #b91c1c;
-  --red-soft: #fef2f2;
-}
-* { box-sizing: border-box; }
-[hidden] { display: none !important; }
-body {
-  margin: 0;
-  font: 14px/1.45 var(--sans);
-  background: var(--bg);
-  color: var(--text);
-  min-height: 100vh;
-}
-h1, h2, h3, h4, p { margin: 0; }
-a { color: var(--blue); text-decoration: none; }
-a:hover { text-decoration: underline; }
-button, summary, input, textarea { font: inherit; color: inherit; }
-button, summary { cursor: pointer; }
-button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visible, textarea:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
 .sr-only {
   position: absolute;
   width: 1px;
@@ -612,38 +548,6 @@ button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visibl
   clip: rect(0, 0, 0, 0);
   white-space: nowrap;
 }
-.shell {
-  max-width: 1760px;
-  margin: 0 auto;
-  min-height: 100vh;
-  display: flex;
-  flex-direction: column;
-  background: var(--console);
-  border-left: 1px solid var(--border);
-  border-right: 1px solid var(--border);
-}
-.mc-chrome {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px 14px;
-  padding: 10px 16px;
-  background: var(--chrome);
-  border-bottom: 1px solid var(--border);
-}
-.chrome-brand {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-.mc-dots { display: inline-flex; gap: 6px; align-items: center; }
-.mc-dots i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
-.mc-dots i:nth-child(1) { background: #ef4444; }
-.mc-dots i:nth-child(2) { background: #f59e0b; }
-.mc-dots i:nth-child(3) { background: #22c55e; }
-.chrome-brand h1 { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
 .mode-badge {
   font: 600 10.5px var(--mono);
   letter-spacing: 0.06em;
@@ -659,42 +563,7 @@ button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visibl
   border-color: var(--green-line);
   color: var(--green);
 }
-.status { font: 500 11.5px var(--mono); color: var(--muted); }
-.mc-views {
-  display: inline-flex;
-  border: 1px solid var(--border-strong);
-  border-radius: 8px;
-  overflow: hidden;
-  background: var(--console);
-}
-.mc-views button {
-  border: 0;
-  border-left: 1px solid var(--border);
-  background: transparent;
-  color: var(--muted);
-  padding: 6px 12px;
-  font: 500 11.5px var(--mono);
-}
-.mc-views button:first-child { border-left: 0; }
-.mc-views button:hover { color: var(--text); background: var(--surface); }
-.mc-views button[aria-selected='true'] {
-  background: var(--accent);
-  color: #ffffff;
-}
-.chrome-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
-.btn {
-  border: 1px solid var(--border-strong);
-  background: var(--surface);
-  color: var(--text);
-  border-radius: 7px;
-  padding: 5px 10px;
-  font: 500 11.5px var(--mono);
-}
-.btn:hover:not(:disabled) { border-color: var(--accent); }
-.btn:disabled { opacity: 0.45; cursor: not-allowed; }
-.btn-accent { background: var(--accent); border-color: var(--accent); color: #ffffff; }
 .btn-amber { background: var(--amber-soft); border-color: var(--amber-line); color: var(--amber); }
-.btn-danger { background: var(--red-soft); border-color: var(--red); color: var(--red); }
 .mc-progress { height: 2px; background: var(--border); overflow: hidden; }
 .mc-progress-bar {
   height: 100%;
@@ -1171,7 +1040,7 @@ const ulidRe = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
 const secretRe = /\\b(?:Bearer\\s+[A-Za-z0-9._~+/=-]{12,}|tok_[\\w-]{8,}|github_pat_[\\w-]{12,}|gh[pousr]_[\\w-]{12,}|sk-[\\w-]{12,}|AKIA[0-9A-Z]{16})\\b|:\\/\\/[^\\s:@/]+:[^\\s@/]+@/gi;
 const scrub = (text) => String(text ?? '').replace(secretRe, (m) => (m.startsWith('://') ? '://[REDACTED]@' : '[REDACTED]'));
 
-const base = location.pathname.replace(/\\/$/, '');
+const base = '/mission-control';
 const params = new URLSearchParams(location.search);
 let selected = params.get('run');
 let selectedTaskId = params.get('task');
@@ -1198,10 +1067,6 @@ const waveScrollers = new Map();
 if (hasWindow) {
   try {
     bearerToken = window.sessionStorage.getItem('postbox_mc_token') || '';
-    const savedTheme = window.localStorage.getItem('postbox_mc_theme');
-    if (savedTheme === 'light' || savedTheme === 'dark') {
-      document.documentElement.setAttribute('data-theme', savedTheme);
-    }
   } catch {}
 }
 
@@ -1468,12 +1333,12 @@ function addStepTimeline(target, pulse, key, previous, current) {
 }
 
 function syncUrl() {
-  if (!hasWindow || !window.history?.replaceState) return;
+  if (!hasWindow || !window.history?.replaceState || typeof URL === 'undefined') return;
   const url = new URL(location.href);
   if (selected) url.searchParams.set('run', selected);
   if (selectedTaskId) url.searchParams.set('task', selectedTaskId);
   else url.searchParams.delete('task');
-  window.history.replaceState(null, '', url);
+  window.history.replaceState(window.history.state, '', url);
 }
 
 function boardChildCount(node) {
@@ -1532,20 +1397,17 @@ function selectTask(taskId) {
 }
 
 function setView(view) {
-  rememberWaveScrollPositions();
-  activeView = view;
-  const views = [
-    ['kanban', 'tab-kanban', 'view-kanban'],
-    ['pool', 'tab-pool', 'view-pool'],
-    ['decisions', 'tab-decisions', 'view-decisions'],
-  ];
-  for (const [name, tabId, panelId] of views) {
-    const tab = byId(tabId);
-    const panel = byId(panelId);
-    if (tab) tab.setAttribute('aria-selected', String(name === view));
-    if (panel) panel.hidden = name !== view;
-  }
-  if (view === 'kanban') restoreWaveScrollPositions();
+  if (hasWindow) window.postboxPortalShell?.navigate(view);
+}
+
+if (hasWindow) {
+  window.postboxPortalShell?.onBeforeNavigate(rememberWaveScrollPositions);
+  window.postboxPortalShell?.onNavigate((view) => {
+    activeView = view;
+    // History changes the view; keep its URL consistent with the retained live selection.
+    syncUrl();
+    if (view === 'kanban') restoreWaveScrollPositions();
+  });
 }
 
 function showNotice(msg, isErr) {
@@ -2252,6 +2114,7 @@ async function refresh() {
     }
 
     lastSnapshot = snapshot;
+    if (hasWindow) window.postboxFactoryPortal?.updateSnapshot(snapshot);
     const portalLink = byId('factory-link');
     if (portalLink) {
       portalLink.hidden = !snapshot.portalAccess;
@@ -2359,17 +2222,7 @@ if (historyPanel) {
 }
 
 if (hasWindow) {
-  byId('tab-kanban')?.addEventListener('click', () => setView('kanban'));
-  byId('tab-pool')?.addEventListener('click', () => setView('pool'));
-  byId('tab-decisions')?.addEventListener('click', () => setView('decisions'));
   byId('btn-refresh')?.addEventListener('click', () => void refresh());
-  byId('btn-theme')?.addEventListener('click', () => {
-    const cur = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
-    document.documentElement.setAttribute('data-theme', cur);
-    try {
-      window.localStorage.setItem('postbox_mc_theme', cur);
-    } catch {}
-  });
   byId('btn-auth')?.addEventListener('click', () => {
     const bar = byId('auth-bar');
     if (bar) bar.hidden = !bar.hidden;
@@ -2423,38 +2276,21 @@ if (hasWindow) {
 void refresh();
 `;
 
-const hash = (source: string) => createHash('sha256').update(source).digest('base64');
-const csp = `default-src 'none'; script-src 'sha256-${hash(script)}'; style-src 'sha256-${hash(css)}'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`;
-const html = (portal: boolean) => `<!doctype html>
-<html lang="en"${portal ? ' data-portal="true"' : ''}>
-<head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Postbox Mission Control</title>
-<style>${css}</style>
-</head>
-<body>
-<div class="shell">
-  <header class="mc-chrome">
-    <div class="chrome-brand">
-      <span class="mc-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-      <h1>Mission Control</h1>
-      <span id="mode-badge" class="mode-badge">Observer</span>
+/** Both public entry points compose this document; the URL selects the initial view. */
+export function buildMissionControlDocument(options: MissionControlPresentationOptions = {}) {
+  return buildPortalDocument({
+    title: 'Postbox Mission Control',
+    heading: 'Mission Control',
+    ...options,
+    brandHtml: `      <span id="mode-badge" class="mode-badge">Observer</span>
       <p id="status" class="status" role="status">Connecting…</p>
-    </div>
-    <div class="mc-views" role="tablist" aria-label="Mission Control views">
-      <button id="tab-kanban" type="button" role="tab" aria-selected="true">Kanban &amp; Step X-Ray</button>
-      <button id="tab-pool" type="button" role="tab" aria-selected="false">Live Contributor Pool</button>
-      <button id="tab-decisions" type="button" role="tab" aria-selected="false">Decisions &amp; Roster</button>
-    </div>
-    <div class="chrome-actions">
-      <span id="op-toast" class="toast" hidden></span>
+`,
+    actionsHtml: `      <span id="op-toast" class="toast" hidden></span>
       <a id="factory-link" class="btn btn-accent" href="/factory" hidden>Factory Portal</a>
       <button id="btn-refresh" type="button" class="btn">Refresh</button>
       <button id="btn-auth" type="button" class="btn">Auth</button>
-      <button id="btn-theme" type="button" class="btn">Light / Dark</button>
-    </div>
-  </header>
-  <div id="mc-progress" class="mc-progress"><div class="mc-progress-bar"></div></div>
+${options.portalEnabled ? FACTORY_PORTAL_IDENTITY_HTML : ''}`,
+    commonHtml: `  <div id="mc-progress" class="mc-progress"><div class="mc-progress-bar"></div></div>
   <div id="auth-bar" class="auth-bar" hidden>
     <input id="auth-input" type="password" class="input" placeholder="Bearer token for multi-tenant engine (leave empty in local mode)">
     <button id="btn-auth-save" type="button" class="btn btn-accent">Apply Token</button>
@@ -2475,8 +2311,12 @@ const html = (portal: boolean) => `<!doctype html>
       <div id="chip-quota" class="metric-chip"><dt>Hibernating Slots</dt><dd id="quota-count">—</dd></div>
     </dl>
   </section>
-  <div id="view-kanban" class="mc-body">
-    <nav class="mc-rail" aria-label="Crew runs">
+`,
+    views: [
+      {
+        id: 'kanban',
+        className: 'mc-body',
+        html: `    <nav class="mc-rail" aria-label="Crew runs">
       <input id="run-filter" type="search" class="input rail-filter" placeholder="Filter crews…">
       <section><h2>Needs Attention</h2><div id="attention"></div></section>
       <section><h2>Running</h2><div id="running"></div></section>
@@ -2485,18 +2325,27 @@ const html = (portal: boolean) => `<!doctype html>
     </nav>
     <main id="board" class="mc-center" aria-label="Stage and wave pipeline"><p class="status">Loading runs…</p></main>
     <aside id="inspector" class="mc-inspector" aria-label="Task X-Ray inspector"></aside>
-  </div>
-  <section id="view-pool" class="alt-view" aria-labelledby="pool-heading" hidden>
-    <div class="alt-head">
+`,
+        css,
+        script,
+      },
+      {
+        id: 'pool',
+        className: 'alt-view',
+        html: `    <div class="alt-head">
       <h2 id="pool-heading">Live Contributor Pool</h2>
       <button id="btn-pool-filter" type="button" class="btn">Showing: Active Slots (Show All)</button>
     </div>
     <div id="pool" class="pool"></div>
-  </section>
-  <section id="view-decisions" class="alt-view" aria-label="Decisions and crew roster" hidden>
-    <div id="decisions-content"></div>
-  </section>
-</div>
-<script>${script}</script>
-</body>
-</html>`;
+`,
+      },
+      {
+        id: 'decisions',
+        className: 'alt-view',
+        html: `    <div id="decisions-content"></div>
+`,
+      },
+      ...(options.portalEnabled ? factoryPortalViewFragments() : []),
+    ],
+  });
+}

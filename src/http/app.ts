@@ -359,6 +359,7 @@ export function buildApp(services: Services, options: BuildAppOptions = {}): Fas
       app,
       services,
       portalAuth ? createPortalSessionGuard(portalAuth) : undefined,
+      { portalEnabled: true },
     );
     // Central credential plane (055): the rotating LLM gateway and the Portal
     // credential routes live only on the shared coordinator profile.

@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { Type, type Static } from '@sinclair/typebox';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { PostboxError } from '../../domain/errors';
@@ -15,14 +14,8 @@ import {
   type PortalAuthService,
   type PortalDeviceFlowPoll,
 } from '../../services/portal-auth';
-import {
-  FACTORY_PORTAL_SHELL_CSS,
-  FACTORY_PORTAL_CSS as FACTORY_VIEWS_CSS,
-  FACTORY_PORTAL_IDENTITY_HTML,
-  FACTORY_PORTAL_NAVIGATION_HTML,
-  FACTORY_PORTAL_VIEWS_HTML,
-  FACTORY_PORTAL_CONTROLLER_SCRIPT,
-} from './factory-portal-views';
+import { buildMissionControlDocument } from './mission-control-web';
+import { applyPortalDocumentHeaders } from './portal-shell';
 import { applyPrivateNoStoreHeaders, firstHeaderValue, readCookieToken } from './portal-http';
 
 export {
@@ -256,55 +249,11 @@ export function registerFactoryPortalRoutes(
       .send(await requireConfigured().me(readCookieToken(request, PORTAL_SESSION_COOKIE))),
   );
 
+  const page = buildMissionControlDocument({
+    portalEnabled: true,
+    portalAuthentication: Boolean(portalAuth),
+  });
   app.get(FACTORY_PORTAL_PATH, { onRequest }, (_request, reply) =>
-    reply
-      .header('Content-Security-Policy', FACTORY_PORTAL_CSP)
-      .type('text/html; charset=utf-8')
-      .send(FACTORY_PORTAL_HTML),
+    applyPortalDocumentHeaders(reply, page).send(page.html),
   );
 }
-
-// Standalone composition until the shared shell owns Factory routing and bootstrap.
-const FACTORY_PORTAL_CSS = FACTORY_PORTAL_SHELL_CSS + FACTORY_VIEWS_CSS;
-const FACTORY_PORTAL_SCRIPT =
-  FACTORY_PORTAL_CONTROLLER_SCRIPT +
-  `
-(function () {
-  var factory = window.createFactoryPortalController();
-  function selectView() {
-    factory.selectView(location.hash === '#keys' ? 'keys' : location.hash === '#hosts' ? 'hosts' : 'factory');
-  }
-  window.addEventListener('hashchange', selectView);
-  selectView();
-  factory.loadMe();
-})();
-`;
-
-/** Hash the exact composed inline text; inline event handlers remain disallowed. */
-const cspHash = (source: string) => createHash('sha256').update(source).digest('base64');
-const FACTORY_PORTAL_CSP = `default-src 'none'; script-src 'sha256-${cspHash(
-  FACTORY_PORTAL_SCRIPT,
-)}'; style-src 'sha256-${cspHash(
-  FACTORY_PORTAL_CSS,
-)}'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`;
-
-const FACTORY_PORTAL_HTML = `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Postbox Factory</title>
-<style>${FACTORY_PORTAL_CSS}</style>
-</head>
-<body>
-  <header class="factory-chrome">
-    <div class="factory-brand">
-      <span class="factory-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-      <h1>Factory</h1>
-      ${FACTORY_PORTAL_IDENTITY_HTML}
-    </div>
-    ${FACTORY_PORTAL_NAVIGATION_HTML}
-  </header>
-  <main>${FACTORY_PORTAL_VIEWS_HTML}</main>
-<script>${FACTORY_PORTAL_SCRIPT}</script>
-</body>
-</html>`;

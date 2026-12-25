@@ -9,6 +9,7 @@ import {
   FACTORY_PORTAL_IDENTITY_HTML,
   FACTORY_PORTAL_NAVIGATION_HTML,
   FACTORY_PORTAL_VIEWS_HTML,
+  factoryPortalViewFragments,
   type FactoryPortalController,
   type FactoryPortalControllerOptions,
 } from '../../src/http/routes/factory-portal-views';
@@ -82,6 +83,7 @@ function browser(
     script?: string;
     html?: string;
     controllerOptions?: FactoryPortalControllerOptions;
+    sharedShell?: boolean;
   } = {},
 ) {
   const elements = new Map<string, Element>();
@@ -111,12 +113,17 @@ function browser(
   });
   const clearTimeout = vi.fn((id: number) => timers.delete(id));
   const location = { hash: '', reload: vi.fn() };
+  const documentElement = new Element('html');
+  if (options.sharedShell) documentElement.setAttribute('data-portal-enabled', 'true');
   const window = {
     addEventListener: vi.fn(),
     sessionStorage: { getItem: vi.fn(), setItem: vi.fn(), removeItem: vi.fn() },
     createFactoryPortalController: undefined as unknown as (
       options?: FactoryPortalControllerOptions,
     ) => FactoryPortalController,
+    postboxPortalShell: {
+      onNavigate: vi.fn((callback: (view: string) => void) => callback('factory')),
+    },
   };
   const node = (id: string) => {
     const element = elements.get(id);
@@ -129,6 +136,7 @@ function browser(
     navigator: { clipboard: options.clipboard },
     URL,
     document: {
+      documentElement,
       getElementById: (id: string) => elements.get(id) ?? null,
       createElement: (tag: string) => new Element(tag),
     },
@@ -433,7 +441,7 @@ describe('Factory portal fragments and controller', () => {
       for (const fragment of [
         FACTORY_PORTAL_IDENTITY_HTML,
         FACTORY_PORTAL_NAVIGATION_HTML,
-        FACTORY_PORTAL_VIEWS_HTML,
+        ...factoryPortalViewFragments().map((view) => view.html),
       ])
         expect(page.body).toContain(fragment);
       expect(page.body).toContain('href="/v1/portal/auth/start"');
@@ -455,17 +463,16 @@ describe('Factory portal fragments and controller', () => {
       expect(FACTORY_PORTAL_CSS).not.toMatch(/(^|\n)(?:body|:root|\*|\.status|\.btn)\s*[{,]/);
       const client = browser({
         html: page.body,
-        script: page.body.match(/<script>([\s\S]*?)<\/script>/)![1]!,
+        script: factoryPortalViewFragments()[0]!.script,
+        sharedShell: true,
       });
       await flush();
       expect(client.fetch).toHaveBeenCalledWith('/v1/portal/me', {
         cache: 'no-store',
         credentials: 'same-origin',
       });
-      expect(client.window.addEventListener).toHaveBeenCalledWith(
-        'hashchange',
-        expect.any(Function),
-      );
+      expect(client.window.postboxPortalShell.onNavigate).toHaveBeenCalledOnce();
+      expect(client.window.addEventListener).not.toHaveBeenCalled();
     } finally {
       await app.close();
     }
