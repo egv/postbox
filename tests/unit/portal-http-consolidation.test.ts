@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import Fastify, { type FastifyInstance, type InjectOptions } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PostboxError, httpStatusForCode } from '../../src/domain/errors';
@@ -166,8 +167,12 @@ describe('Factory Portal compatibility baseline', () => {
   it('preserves shell, login redirects, JSON callbacks and session responses', async () => {
     const { app, auth } = portalFixture();
     const shell = await expectResponse(app, { url: '/factory' }, 200, true);
+    const inlineHash = (tag: string) => {
+      const source = shell.body.match(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`))![1]!;
+      return createHash('sha256').update(source).digest('base64');
+    };
     expect(shell.headers['content-security-policy']).toBe(
-      "default-src 'none'; script-src 'sha256-kh4wc5b4Bg5d4+H1FLpjrIzE9jdU5PKMaO/EZ5wJTUg='; style-src 'sha256-z2dVI76Wpc7tKRsBv/8CzLfWSMV1vlTaGBTWCXMJ+7c='; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+      `default-src 'none'; script-src 'sha256-${inlineHash('script')}'; style-src 'sha256-${inlineHash('style')}'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`,
     );
     expect(shell.headers['content-type']).toBe('text/html; charset=utf-8');
     const redirect = await expectResponse(app, { url: '/v1/portal/auth/start' }, 302, true);

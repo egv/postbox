@@ -15,6 +15,14 @@ import {
   type PortalAuthService,
   type PortalDeviceFlowPoll,
 } from '../../services/portal-auth';
+import {
+  FACTORY_PORTAL_SHELL_CSS,
+  FACTORY_PORTAL_CSS as FACTORY_VIEWS_CSS,
+  FACTORY_PORTAL_IDENTITY_HTML,
+  FACTORY_PORTAL_NAVIGATION_HTML,
+  FACTORY_PORTAL_VIEWS_HTML,
+  FACTORY_PORTAL_CONTROLLER_SCRIPT,
+} from './factory-portal-views';
 import { applyPrivateNoStoreHeaders, firstHeaderValue, readCookieToken } from './portal-http';
 
 export {
@@ -256,212 +264,23 @@ export function registerFactoryPortalRoutes(
   );
 }
 
-// ===== Web Portal shell (FR-005): static HTML, hashed inline style/script, no inline handlers =====
-
-const FACTORY_PORTAL_CSS = `
-:root {
-  color-scheme: dark;
-  --mono: ui-monospace, 'JetBrains Mono', SFMono-Regular, Menlo, Consolas, monospace;
-  --sans: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  --bg: #0b0f15; --console: #0d1117; --chrome: #151b23; --surface: #141b25; --card: #171f2c;
-  --border: #232c3b; --border-strong: #324056; --text: #e6edf3; --text-2: #c6d1df; --muted: #8b96a8;
-  --accent: #1f5eff; --accent-soft: rgba(31, 94, 255, 0.18); --accent-line: rgba(88, 138, 255, 0.52);
-  --blue: #8cb8ff; --green: #4ade80; --green-soft: rgba(34, 197, 94, 0.15); --green-line: rgba(34, 197, 94, 0.4);
-  --red: #f87171; --red-soft: rgba(239, 68, 68, 0.14);
-}
-* { box-sizing: border-box; }
-[hidden] { display: none !important; }
-body { margin: 0; font: 14px/1.45 var(--sans); background: var(--bg); color: var(--text); min-height: 100vh; }
-h1, h2, h3, p { margin: 0; }
-a { color: var(--blue); text-decoration: none; }
-a:hover { text-decoration: underline; }
-button { font: inherit; color: inherit; cursor: pointer; }
-a:focus-visible, button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.chrome {
-  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 14px;
-  padding: 10px 16px; background: var(--chrome); border-bottom: 1px solid var(--border);
-}
-.brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.dots { display: inline-flex; gap: 6px; align-items: center; }
-.dots i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
-.dots i:nth-child(1) { background: #ef4444; }
-.dots i:nth-child(2) { background: #f59e0b; }
-.dots i:nth-child(3) { background: #22c55e; }
-.brand h1 { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
-.badge {
-  font: 600 10.5px var(--mono); letter-spacing: 0.06em; text-transform: uppercase; padding: 3px 9px;
-  border-radius: 999px; background: var(--accent-soft); border: 1px solid var(--accent-line); color: var(--blue);
-}
-.badge-operator { background: var(--green-soft); border-color: var(--green-line); color: var(--green); }
-.login { font: 600 11.5px var(--mono); color: var(--text-2); }
-.status { font: 500 11.5px var(--mono); color: var(--muted); }
-.status-error { color: var(--red); }
-.views { display: inline-flex; border: 1px solid var(--border-strong); border-radius: 8px; overflow: hidden; background: var(--console); }
-.tab { padding: 6px 12px; font: 500 11.5px var(--mono); color: var(--muted); border-right: 1px solid var(--border); }
-.tab:last-child { border-right: 0; }
-.tab[aria-selected='true'] { background: var(--accent-soft); color: var(--blue); }
-.tab:hover { text-decoration: none; color: var(--text); }
-.tab-external { border-left: 1px solid var(--border-strong); }
-.body { max-width: 880px; margin: 0 auto; padding: 28px 20px 48px; display: grid; gap: 18px; }
-.panel { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 20px 22px; display: grid; gap: 12px; }
-.panel h2 { font-size: 16px; }
-.panel h3 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
-.panel p { color: var(--text-2); }
-.btn {
-  display: inline-block; border: 1px solid var(--border-strong); background: var(--surface); color: var(--text);
-  border-radius: 7px; padding: 6px 12px; font: 500 11.5px var(--mono);
-}
-.btn:hover { text-decoration: none; }
-.btn-accent { background: var(--accent); border-color: var(--accent); color: #ffffff; }
-.btn-danger { background: var(--red-soft); border-color: var(--red); color: var(--red); }
-.device { border: 1px dashed var(--border-strong); border-radius: 8px; padding: 10px 14px; }
-.device summary { cursor: pointer; color: var(--muted); font: 500 11.5px var(--mono); }
-.device > div { display: grid; gap: 8px; margin-top: 10px; }
-.mono { font: 500 12.5px var(--mono); }
-code.mono { background: var(--console); border: 1px solid var(--border); border-radius: 6px; padding: 3px 8px; letter-spacing: 0.12em; }
-.scopes { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
-.scopes li { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 10px; background: var(--surface); border: 1px solid var(--border); border-radius: 7px; }
-.perm { font: 600 10.5px var(--mono); text-transform: uppercase; letter-spacing: 0.06em; color: var(--blue); }
-.actions { display: flex; gap: 10px; align-items: center; }
-`;
-
-const FACTORY_PORTAL_SCRIPT = `
+// Standalone composition until the shared shell owns Factory routing and bootstrap.
+const FACTORY_PORTAL_CSS = FACTORY_PORTAL_SHELL_CSS + FACTORY_VIEWS_CSS;
+const FACTORY_PORTAL_SCRIPT =
+  FACTORY_PORTAL_CONTROLLER_SCRIPT +
+  `
 (function () {
-  'use strict';
-  var state = { csrf: null, device: null, timer: null, signedIn: false };
-  function el(id) { return document.getElementById(id); }
-  function view() {
-    var hash = location.hash;
-    return hash === '#keys' ? 'keys' : hash === '#hosts' ? 'hosts' : 'factory';
+  var factory = window.createFactoryPortalController();
+  function selectView() {
+    factory.selectView(location.hash === '#keys' ? 'keys' : location.hash === '#hosts' ? 'hosts' : 'factory');
   }
-  function select(id) {
-    ['tab-factory', 'tab-keys', 'tab-hosts'].forEach(function (tab) {
-      el(tab).setAttribute('aria-selected', tab === id ? 'true' : 'false');
-    });
-  }
-  function render() {
-    var current = view();
-    select(current === 'keys' ? 'tab-keys' : current === 'hosts' ? 'tab-hosts' : 'tab-factory');
-    var visible = current === 'keys' ? 'panel-keys' : current === 'hosts' ? 'panel-hosts'
-      : state.signedIn ? 'panel-session' : 'panel-signin';
-    ['panel-signin', 'panel-session', 'panel-keys', 'panel-hosts'].forEach(function (panel) {
-      el(panel).hidden = panel !== visible;
-    });
-  }
-  function note(message, isError) {
-    var status = el('status');
-    status.textContent = message;
-    status.className = isError ? 'status status-error' : 'status';
-  }
-  function safeLink(url) {
-    try {
-      var parsed = new URL(url);
-      return parsed.protocol === 'https:' || (parsed.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].indexOf(parsed.hostname) >= 0) ? parsed.href : null;
-    } catch (e) { return null; }
-  }
-  function renderSession(me) {
-    state.csrf = me.csrfToken;
-    state.signedIn = true;
-    el('badge-login').textContent = me.githubLogin;
-    el('badge-role').textContent = me.role;
-    el('badge-role').className = 'badge badge-' + me.role;
-    var list = el('scopes');
-    list.textContent = '';
-    (me.scopes || []).forEach(function (scope) {
-      var item = document.createElement('li');
-      var repository = document.createElement('span');
-      repository.className = 'mono';
-      repository.textContent = scope.owner + '/' + scope.repository;
-      var permission = document.createElement('span');
-      permission.className = 'perm';
-      permission.textContent = scope.permission;
-      item.appendChild(repository);
-      item.appendChild(permission);
-      list.appendChild(item);
-    });
-    el('session-meta').textContent = 'Verified ' + new Date(me.verifiedAt).toUTCString() + ' · expires ' + new Date(me.expiresAt).toUTCString();
-    el('badge-login').hidden = false;
-    el('badge-role').hidden = false;
-  }
-  async function loadMe() {
-    try {
-      var res = await fetch('/v1/portal/me', { cache: 'no-store', credentials: 'same-origin' });
-      if (res.status === 422) { note('Factory Portal is not configured on this coordinator.', true); state.signedIn = false; render(); return; }
-      if (res.status === 401 || res.status === 403) { note('Not signed in.', false); state.signedIn = false; render(); return; }
-      if (!res.ok) { note('Cannot read the session (HTTP ' + res.status + ').', true); render(); return; }
-      renderSession(await res.json());
-      note('Signed in as ' + el('badge-login').textContent + '.', false);
-      render();
-    } catch (e) {
-      note('Cannot reach the coordinator.', true);
-    }
-  }
-  async function signOut() {
-    if (!state.csrf) return;
-    try {
-      var res = await fetch('/v1/portal/auth/logout', {
-        method: 'POST',
-        headers: { 'x-csrf-token': state.csrf },
-        credentials: 'same-origin'
-      });
-      if (res.ok) { location.reload(); return; }
-      note('Sign out failed (HTTP ' + res.status + ').', true);
-    } catch (e) {
-      note('Cannot reach the coordinator.', true);
-    }
-  }
-  async function deviceStart() {
-    try {
-      var res = await fetch('/v1/portal/auth/device', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ action: 'start' }),
-        credentials: 'same-origin'
-      });
-      if (res.status === 403) { note('This request was refused (origin or access check).', true); return; }
-      if (!res.ok) { note('Device sign-in is unavailable (HTTP ' + res.status + ').', true); return; }
-      var flow = await res.json();
-      state.device = { deviceCode: flow.deviceCode, interval: flow.interval };
-      el('device-code').textContent = flow.userCode;
-      var link = el('device-link');
-      var target = safeLink(flow.verificationUriComplete || flow.verificationUri);
-      link.textContent = flow.verificationUri;
-      link.href = target || '#';
-      el('device-panel').hidden = false;
-      note('Waiting for authorization…', false);
-      devicePoll();
-    } catch (e) {
-      note('Cannot reach the coordinator.', true);
-    }
-  }
-  async function devicePoll() {
-    if (!state.device) return;
-    try {
-      var res = await fetch('/v1/portal/auth/device', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ action: 'poll', deviceCode: state.device.deviceCode }),
-        credentials: 'same-origin'
-      });
-      if (res.status === 403) { state.device = null; note('This GitHub account has no standing on an enabled factory scope.', true); return; }
-      if (!res.ok) { state.device = null; note('Device sign-in failed (HTTP ' + res.status + ').', true); return; }
-      var poll = await res.json();
-      if (poll.status === 'authorized') { location.reload(); return; }
-      note(poll.status === 'slow_down' ? 'Waiting (GitHub asked to slow down)…' : 'Waiting for authorization…', false);
-      state.timer = setTimeout(devicePoll, Math.max(1, poll.interval || state.device.interval) * 1000);
-    } catch (e) {
-      note('Cannot reach the coordinator.', true);
-    }
-  }
-  el('btn-signout').addEventListener('click', signOut);
-  el('btn-device').addEventListener('click', deviceStart);
-  window.addEventListener('hashchange', render);
-  render();
-  loadMe();
+  window.addEventListener('hashchange', selectView);
+  selectView();
+  factory.loadMe();
 })();
 `;
 
-/** sha256 over the exact inline text; no `'unsafe-inline'`, so inline event handlers cannot run. */
+/** Hash the exact composed inline text; inline event handlers remain disallowed. */
 const cspHash = (source: string) => createHash('sha256').update(source).digest('base64');
 const FACTORY_PORTAL_CSP = `default-src 'none'; script-src 'sha256-${cspHash(
   FACTORY_PORTAL_SCRIPT,
@@ -469,8 +288,6 @@ const FACTORY_PORTAL_CSP = `default-src 'none'; script-src 'sha256-${cspHash(
   FACTORY_PORTAL_CSS,
 )}'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`;
 
-// Navigation labels: the shell spells "My Keys & Accounts" with a bare ampersand (valid HTML5:
-// not an ambiguous ampersand) and the panel heading with `&amp;`, so either spelling is findable.
 const FACTORY_PORTAL_HTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -479,55 +296,15 @@ const FACTORY_PORTAL_HTML = `<!doctype html>
 <style>${FACTORY_PORTAL_CSS}</style>
 </head>
 <body>
-<div class="shell">
-  <header class="chrome">
-    <div class="brand">
-      <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+  <header class="factory-chrome">
+    <div class="factory-brand">
+      <span class="factory-dots" aria-hidden="true"><i></i><i></i><i></i></span>
       <h1>Factory</h1>
-      <span id="badge-role" class="badge" hidden>—</span>
-      <span id="badge-login" class="login" hidden></span>
-      <p id="status" class="status" role="status">Connecting…</p>
+      ${FACTORY_PORTAL_IDENTITY_HTML}
     </div>
-    <nav class="views" aria-label="Factory views">
-      <a id="tab-factory" class="tab" href="/factory" aria-selected="true">Factory</a>
-      <a id="tab-keys" class="tab" href="/factory#keys">My Keys & Accounts</a>
-      <a id="tab-hosts" class="tab" href="/factory#hosts">Specialist Hosts</a>
-      <a class="tab tab-external" href="/mission-control">Mission Control</a>
-    </nav>
+    ${FACTORY_PORTAL_NAVIGATION_HTML}
   </header>
-  <main class="body">
-    <section id="panel-signin" class="panel">
-      <h2>Sign in to the Software Factory</h2>
-      <p>Sign in with your GitHub account. Access is limited to collaborators of the enabled factory scopes; access is re-verified periodically.</p>
-      <p class="actions"><a class="btn btn-accent" href="/v1/portal/auth/start">Sign in with GitHub</a></p>
-      <details class="device">
-        <summary>Use a device code instead</summary>
-        <div>
-          <p><button id="btn-device" type="button" class="btn">Start device sign-in</button></p>
-          <div id="device-panel" hidden>
-            <p>Enter this code at GitHub: <code id="device-code" class="mono"></code></p>
-            <p><a id="device-link" href="#" rel="noopener noreferrer" target="_blank">Open GitHub device page</a></p>
-          </div>
-        </div>
-      </details>
-    </section>
-    <section id="panel-session" class="panel" hidden>
-      <h2>Signed in</h2>
-      <p id="session-meta" class="status"></p>
-      <h3>Authorized scopes</h3>
-      <ul id="scopes" class="scopes"></ul>
-      <p class="actions"><button id="btn-signout" type="button" class="btn btn-danger">Sign Out</button></p>
-    </section>
-    <section id="panel-keys" class="panel" hidden>
-      <h2>My Keys &amp; Accounts</h2>
-      <p>API keys and subscription accounts are managed here (Spec 055). A signed-in portal session is required.</p>
-    </section>
-    <section id="panel-hosts" class="panel" hidden>
-      <h2>Specialist Hosts</h2>
-      <p>Specialist hosts join the factory here (Spec 056).</p>
-    </section>
-  </main>
-</div>
+  <main>${FACTORY_PORTAL_VIEWS_HTML}</main>
 <script>${FACTORY_PORTAL_SCRIPT}</script>
 </body>
 </html>`;
