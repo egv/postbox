@@ -290,7 +290,15 @@ function snapshot() {
   };
 }
 
-async function browser(html: string, path: string, signedIn = true) {
+type BrowserSession = { signedIn: boolean; githubLogin?: string; wait?: Promise<void> };
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => (resolve = done));
+  return { promise, resolve };
+}
+
+async function browser(html: string, path: string, session: BrowserSession = { signedIn: true }) {
   const root = new BrowserNode('document');
   const stack = [root];
   const nodes = new Map<string, BrowserNode>();
@@ -396,10 +404,10 @@ async function browser(html: string, path: string, signedIn = true) {
         status = 401;
         body = {};
       } else if (pathname === '/v1/portal/me') {
-        status = signedIn ? 200 : 401;
-        body = signedIn
+        status = session.signedIn ? 200 : 401;
+        body = session.signedIn
           ? {
-              githubLogin: 'fixture-user',
+              githubLogin: session.githubLogin ?? 'fixture-user',
               githubUserId: '42',
               role: 'operator',
               csrfToken: 'fixture-csrf',
@@ -409,8 +417,10 @@ async function browser(html: string, path: string, signedIn = true) {
               expiresAt: '2099-01-01T00:00:00.000Z',
             }
           : {};
-      } else if (pathname === '/v1/portal/keys') body = { keys: [] };
-      else if (pathname === '/v1/portal/oauth-accounts') body = { accounts: [] };
+        await session.wait;
+      } else if (pathname === '/v1/portal/keys') body = { keys: [{ label: 'Fixture key' }] };
+      else if (pathname === '/v1/portal/oauth-accounts')
+        body = { accounts: [{ profileId: 'Fixture account' }] };
       else {
         unexpected.push(url);
         status = 404;
@@ -447,6 +457,7 @@ async function browser(html: string, path: string, signedIn = true) {
     timers,
     calls,
     data,
+    session,
     reload,
     unexpected,
     storage,
@@ -534,7 +545,7 @@ describe('unified emitted browser script', () => {
     expect(b.calls.filter((url) => url.startsWith('/mission-control/'))).toHaveLength(
       initialDataCalls,
     );
-    expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(1);
+    expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(2);
     expect(b.calls.filter((url) => url === '/v1/portal/keys')).toHaveLength(1);
     expect(b.calls.filter((url) => url === '/v1/portal/oauth-accounts')).toHaveLength(1);
     expect(b.history.pushState).toHaveBeenCalledTimes(5);
@@ -609,9 +620,99 @@ describe('unified emitted browser script', () => {
     await b.poll();
     expect(b.node('factory-link').hidden).toBe(true);
     expect(b.calls.filter((url) => url.startsWith('/mission-control/data'))).toHaveLength(3);
-    expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(1);
+    expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(3);
     expect(b.timers.size).toBe(1);
   });
+
+  it.each(['navigation', 'poll', 'refresh'] as const)(
+    'revalidates an expired Factory session on %s and clears cached resources',
+    async (trigger) => {
+      const b = await browser(
+        (await (await fixture()).app.inject('/factory')).body,
+        '/factory#keys',
+      );
+      expect(b.node('factory-badge-login').textContent).toBe('fixture-user');
+      expect(b.node('factory-keys-list').textContent).toContain('Fixture key');
+      expect(b.node('factory-accounts-list').textContent).toContain('Fixture account');
+      b.session.signedIn = false;
+      b.data.portalAccess = 'signed-out';
+      if (trigger === 'navigation') b.dispatch(b.node('factory-link'));
+      else if (trigger === 'refresh') b.dispatch(b.node('btn-refresh'));
+      else await b.poll();
+      await settle();
+      expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(2);
+      expect(b.node('factory-badge-login').hidden).toBe(true);
+      expect(b.node('factory-badge-role').hidden).toBe(true);
+      expect(b.node('factory-keys-list').textContent).toBe('');
+      expect(b.node('factory-accounts-list').textContent).toBe('');
+      expect(b.node('factory-hosts-list').textContent).toBe('');
+      expect(b.node('factory-keys-status').textContent).toContain('Sign in');
+      expect(b.node('factory-accounts-status').textContent).toContain('Sign in');
+      b.dispatch(b.node('factory-link'));
+      await settle();
+      selectedView(b, 'factory');
+      expect(b.node('factory-panel-signin').hidden).toBe(false);
+      expect(b.node('factory-panel-session').hidden).toBe(true);
+      expect(
+        walk(b.node('factory-panel-signin')).some((node) => node.href === '/v1/portal/auth/start'),
+      ).toBe(true);
+      expect(b.timers.size).toBe(1);
+      expect(b.reload).not.toHaveBeenCalled();
+      expect(b.unexpected).toEqual([]);
+    },
+  );
+
+  it.each(['initial sign-in', 'existing identity'] as const)(
+    'coalesces slow %s checks across repeated polls without blocking snapshots',
+    async (stage) => {
+      const pending = deferred();
+      const session: BrowserSession = {
+        signedIn: true,
+        ...(stage === 'initial sign-in' ? { wait: pending.promise } : {}),
+      };
+      const b = await browser(
+        (await (await fixture()).app.inject('/factory')).body,
+        '/factory',
+        session,
+      );
+      const expectedIdentityRequests = stage === 'initial sign-in' ? 1 : 2;
+      if (stage === 'existing identity') {
+        expect(b.node('factory-badge-login').textContent).toBe('fixture-user');
+        session.githubLogin = 'updated-user';
+        session.wait = pending.promise;
+      } else {
+        expect(b.node('factory-panel-signin').hidden).toBe(false);
+        expect(b.node('factory-badge-login').hidden).toBe(true);
+      }
+      for (let poll = 1; poll <= 4; poll++) {
+        b.data.buckets.active[0]!.title = `Snapshot during identity check ${poll}`;
+        await b.poll();
+        expect(b.node('running').textContent).toContain(`Snapshot during identity check ${poll}`);
+        expect(b.calls.filter((url) => url === '/mission-control/data')).toHaveLength(poll + 1);
+        expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(
+          expectedIdentityRequests,
+        );
+        expect(b.node('mc-progress').getAttribute('data-busy')).toBe('false');
+        expect([...b.timers.values()].map(({ delay }) => delay)).toEqual([3000]);
+      }
+      expect(b.node('factory-badge-login').textContent).toBe(
+        stage === 'initial sign-in' ? '' : 'fixture-user',
+      );
+      pending.resolve();
+      await settle();
+      expect(b.node('factory-badge-login').textContent).toBe(
+        stage === 'initial sign-in' ? 'fixture-user' : 'updated-user',
+      );
+      expect(b.node('factory-badge-login').hidden).toBe(false);
+      expect(b.node('factory-panel-signin').hidden).toBe(true);
+      expect(b.node('factory-panel-session').hidden).toBe(false);
+      expect(b.calls.filter((url) => url === '/v1/portal/me')).toHaveLength(
+        expectedIdentityRequests,
+      );
+      expect(b.reload).not.toHaveBeenCalled();
+      expect(b.unexpected).toEqual([]);
+    },
+  );
 
   it('loads a deep-linked board from the canonical base while the URL remains Factory', async () => {
     const archivedRun = '01J00000000000000000000001';

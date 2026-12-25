@@ -2088,6 +2088,8 @@ async function refresh() {
   if (historyPanel?.open) dataQuery.set('history', 'true');
 
   try {
+    // Revalidate the cookie session without delaying snapshots or the next poll.
+    if (hasWindow) void window.postboxFactoryPortal?.loadMe();
     let snapshot = null;
     let historyItems = [];
     const portalView = document.documentElement?.dataset?.portal === 'true' && !bearerToken;

@@ -144,7 +144,9 @@ window.createFactoryPortalController = function (options) {
   'use strict';
   options = options || {};
   var state = { session: null, device: null, timer: null, view: 'factory', snapshot: null };
-  // Every authentication attempt/loss invalidates both requests and pending JSON parsing.
+  // Identity checks have their own epoch; unchanged polls must preserve pending resource reads.
+  var identityRequestVersion = 0;
+  var inFlightIdentity = null;
   var sessionVersion = 0;
   var authenticating = false;
   var resources = {};
@@ -265,6 +267,8 @@ window.createFactoryPortalController = function (options) {
     render();
   }
   function clearSession() {
+    identityRequestVersion++;
+    inFlightIdentity = null;
     sessionVersion++;
     authenticating = false;
     resources = {};
@@ -320,33 +324,43 @@ window.createFactoryPortalController = function (options) {
     return JSON.stringify([me.githubUserId, me.githubLogin, me.role,
       (me.authorizedScopeIds || []).slice().sort(), scopes]);
   }
-  async function loadMe() {
-    var version = ++sessionVersion;
-    authenticating = true;
-    resources = {};
+  function loadMe() {
+    if (inFlightIdentity) return inFlightIdentity;
+    var version = ++identityRequestVersion;
+    authenticating = !state.session;
     render();
-    try {
-      var res = await fetch('/v1/portal/me', { cache: 'no-store', credentials: 'same-origin' });
-      if (version !== sessionVersion) return;
-      if (res.status === 422) { clearSession(); note('Factory Portal is not configured on this coordinator.', true); render(); return; }
-      if (res.status === 401 || res.status === 403) { clearSession(); note('Not signed in.', false); render(); return; }
-      if (!res.ok) { clearSession(); note('Cannot read the session (HTTP ' + res.status + ').', true); render(); return; }
-      var me = await res.json();
-      if (version !== sessionVersion) return;
-      if (!record(me) || typeof me.githubLogin !== 'string' || ['contributor', 'operator'].indexOf(me.role) < 0) {
-        clearSession(); note('Cannot read the session: unsupported response.', true); render(); return;
+    var request = (async function () {
+      try {
+        var res = await fetch('/v1/portal/me', { cache: 'no-store', credentials: 'same-origin' });
+        if (version !== identityRequestVersion) return;
+        if (res.status === 422) { clearSession(); note('Factory Portal is not configured on this coordinator.', true); render(); return; }
+        if (res.status === 401 || res.status === 403) { clearSession(); note('Not signed in.', false); render(); return; }
+        if (!res.ok) { clearSession(); note('Cannot read the session (HTTP ' + res.status + ').', true); render(); return; }
+        var me = await res.json();
+        if (version !== identityRequestVersion) return;
+        if (!record(me) || typeof me.githubLogin !== 'string' || ['contributor', 'operator'].indexOf(me.role) < 0) {
+          clearSession(); note('Cannot read the session: unsupported response.', true); render(); return;
+        }
+        if (!state.session || authorization(state.session) !== authorization(me)) {
+          sessionVersion++;
+          resources = {};
+          if (state.session) state.snapshot = null;
+        }
+        authenticating = false;
+        renderSession(me);
+        note('Signed in as ' + el('factory-badge-login').textContent + '.', false);
+        render();
+      } catch (e) {
+        if (version !== identityRequestVersion) return;
+        clearSession();
+        note('Cannot reach the coordinator.', true);
+        render();
       }
-      if (state.session && authorization(state.session) !== authorization(me)) state.snapshot = null;
-      authenticating = false;
-      renderSession(me);
-      note('Signed in as ' + el('factory-badge-login').textContent + '.', false);
-      render();
-    } catch (e) {
-      if (version !== sessionVersion) return;
-      clearSession();
-      note('Cannot reach the coordinator.', true);
-      render();
-    }
+    })().finally(function () {
+      if (inFlightIdentity === request) inFlightIdentity = null;
+    });
+    inFlightIdentity = request;
+    return request;
   }
   async function signOut(event) {
     event.preventDefault();
@@ -400,7 +414,14 @@ window.createFactoryPortalController = function (options) {
       if (res.status === 403) { state.device = null; note('This GitHub account has no standing on an enabled factory scope.', true); return; }
       if (!res.ok) { state.device = null; note('Device sign-in failed (HTTP ' + res.status + ').', true); return; }
       var poll = await res.json();
-      if (poll.status === 'authorized') { location.reload(); return; }
+      if (poll.status === 'authorized') {
+        state.device = null;
+        el('factory-device-panel').hidden = true;
+        identityRequestVersion++;
+        inFlightIdentity = null;
+        await loadMe();
+        return;
+      }
       note(poll.status === 'slow_down' ? 'Waiting (GitHub asked to slow down)…' : 'Waiting for authorization…', false);
       state.timer = setTimeout(devicePoll, Math.max(1, poll.interval || state.device.interval) * 1000);
     } catch (e) {
@@ -440,8 +461,10 @@ ${FACTORY_PORTAL_CONTROLLER_SCRIPT}
   if (document.documentElement?.getAttribute('data-portal-enabled') === 'true') {
     const factory = window.createFactoryPortalController();
     window.postboxFactoryPortal = factory;
-    window.postboxPortalShell.onNavigate(view => factory.selectView(view));
-    void factory.loadMe();
+    window.postboxPortalShell.onNavigate(view => {
+      factory.selectView(view);
+      void factory.loadMe();
+    });
   }
 }
 `,

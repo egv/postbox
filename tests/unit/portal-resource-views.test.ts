@@ -137,6 +137,7 @@ function browser() {
   });
   const setTimeout = vi.fn();
   const setInterval = vi.fn();
+  const reload = vi.fn();
   const window = {} as { createFactoryPortalController(): FactoryPortalController };
   runInNewContext(FACTORY_PORTAL_CONTROLLER_SCRIPT, {
     window,
@@ -148,7 +149,8 @@ function browser() {
     setTimeout,
     setInterval,
     clearTimeout: vi.fn(),
-    location: { reload: vi.fn() },
+    location: { reload },
+    URL,
   });
   const controller = window.createFactoryPortalController();
   return {
@@ -158,6 +160,7 @@ function browser() {
     fetch,
     setTimeout,
     setInterval,
+    reload,
     text: () => [...elements.values()].map((element) => element.textContent).join('\n'),
     async openKeys() {
       controller.selectView('keys');
@@ -468,6 +471,95 @@ describe('Portal resource views', () => {
     expect(client.node('factory-keys-status').textContent).toMatch(/no .*keys/i);
   });
 
+  it.each(['response', 'json'] as const)(
+    'coalesces slow identity %s across repeated snapshot polls and renders the resolved session',
+    async (stage) => {
+      const client = browser();
+      const pendingResponse = deferred<ReturnType<typeof response>>();
+      const pendingJson = deferred<unknown>();
+      client.replies.set('/v1/portal/me', () =>
+        stage === 'response'
+          ? pendingResponse.promise
+          : Promise.resolve({ ...response(200), json: vi.fn(() => pendingJson.promise) }),
+      );
+      const loading = client.controller.loadMe();
+      await flush();
+      for (let poll = 0; poll < 4; poll++) {
+        expect(client.controller.loadMe()).toBe(loading);
+        client.controller.updateSnapshot({ contributorPool: [host], poll });
+        await flush();
+        expect(client.node('factory-panel-signin').hidden).toBe(false);
+      }
+      expect(client.fetch.mock.calls.map(([url]) => url)).toEqual(['/v1/portal/me']);
+      pendingResponse.resolve(response(200, identity));
+      pendingJson.resolve(identity);
+      await loading;
+      expect(client.node('factory-panel-signin').hidden).toBe(true);
+      expect(client.node('factory-panel-session').hidden).toBe(false);
+      expect(client.node('factory-badge-login').textContent).toBe(identity.githubLogin);
+      client.controller.selectView('hosts');
+      expect(client.node('factory-hosts-list').textContent).toContain(host.hostLabel);
+
+      client.replies.set('/v1/portal/me', async () => response(401));
+      const next = client.controller.loadMe();
+      expect(next).not.toBe(loading);
+      await next;
+      expect(client.node('factory-badge-login').textContent).toBe('');
+      expect(client.fetch.mock.calls.map(([url]) => url)).toEqual([
+        '/v1/portal/me',
+        '/v1/portal/me',
+      ]);
+    },
+  );
+
+  it.each(
+    resources.flatMap((resource) =>
+      (['response', 'json'] as const).map((stage) => ({ ...resource, stage })),
+    ),
+  )(
+    'retains slow $name $stage across unchanged identity polls',
+    async ({ path, name, field, row, stage }) => {
+      const client = browser();
+      const pendingResponse = deferred<ReturnType<typeof response>>();
+      const pendingJson = deferred<unknown>();
+      client.replies.set(path, () =>
+        stage === 'response'
+          ? pendingResponse.promise
+          : Promise.resolve({ ...response(200), json: vi.fn(() => pendingJson.promise) }),
+      );
+      await client.openKeys();
+      for (let poll = 0; poll < 4; poll++) {
+        client.replies.set('/v1/portal/me', async () =>
+          response(200, { ...identity, verifiedAt: `2026-12-25T10:0${poll}:00Z` }),
+        );
+        await client.controller.loadMe();
+        client.controller.updateSnapshot({ contributorPool: [host] });
+      }
+      expect(client.fetch.mock.calls.filter(([url]) => url === path)).toHaveLength(1);
+      pendingResponse.resolve(response(200, { [field]: [row] }));
+      pendingJson.resolve({ [field]: [row] });
+      await flush();
+      expect(client.node('factory-' + name + '-list').children).toHaveLength(1);
+      expect(client.node('factory-' + name + '-status').textContent).toBe('');
+    },
+  );
+
+  it('accepts a slow resource response while an unchanged identity check is pending', async () => {
+    const client = browser();
+    const pendingKeys = deferred<ReturnType<typeof response>>();
+    client.replies.set('/v1/portal/keys', () => pendingKeys.promise);
+    await client.openKeys();
+    const pendingIdentity = deferred<ReturnType<typeof response>>();
+    client.replies.set('/v1/portal/me', () => pendingIdentity.promise);
+    const checking = client.controller.loadMe();
+    pendingKeys.resolve(response(200, { keys: [key] }));
+    await flush();
+    pendingIdentity.resolve(response(200, identity));
+    await checking;
+    expect(client.node('factory-keys-list').textContent).toContain(key.label);
+    expect(client.fetch.mock.calls.filter(([url]) => url === '/v1/portal/keys')).toHaveLength(1);
+  });
+
   it.each([401, 403, 404, 422, 500, 'offline'] as const)(
     'clears all authenticated content when /me becomes %s',
     async (status) => {
@@ -555,19 +647,97 @@ describe('Portal resource views', () => {
     },
   );
 
-  it('ignores an older successful /me response after a newer signed-out response', async () => {
+  it.each(
+    (['logout', 'logout-expired', 'keys-401', 'accounts-403'] as const).flatMap((mode) =>
+      (['response', 'json'] as const).map((stage) => ({ mode, stage })),
+    ),
+  )(
+    'invalidates pending identity $stage after $mode without clearing a newer check',
+    async ({ mode, stage }) => {
+      const client = browser();
+      const expiredResource = deferred<ReturnType<typeof response>>();
+      if (mode === 'keys-401') client.replies.set('/v1/portal/keys', () => expiredResource.promise);
+      if (mode === 'accounts-403')
+        client.replies.set('/v1/portal/oauth-accounts', () => expiredResource.promise);
+      await client.openKeys();
+      client.controller.updateSnapshot({ contributorPool: [host] });
+      const pendingResponse = deferred<ReturnType<typeof response>>();
+      const pendingJson = deferred<unknown>();
+      client.replies.set('/v1/portal/me', () =>
+        stage === 'response'
+          ? pendingResponse.promise
+          : Promise.resolve({ ...response(200), json: vi.fn(() => pendingJson.promise) }),
+      );
+      const stale = client.controller.loadMe();
+      await flush();
+      if (mode === 'logout' || mode === 'logout-expired') {
+        client.replies.set('/v1/portal/auth/logout', async () =>
+          response(mode === 'logout' ? 200 : 401),
+        );
+        await client.node('factory-logout-form').dispatch('submit');
+      } else {
+        expiredResource.resolve(response(mode === 'keys-401' ? 401 : 403));
+        await flush();
+      }
+      client.controller.selectView('factory');
+      expect(client.node('factory-panel-signin').hidden).toBe(false);
+      expect(client.node('factory-badge-login').textContent).toBe('');
+      for (const name of ['keys', 'accounts', 'hosts'])
+        expect(client.node('factory-' + name + '-list').children).toHaveLength(0);
+
+      const freshResponse = deferred<ReturnType<typeof response>>();
+      client.replies.set('/v1/portal/me', () => freshResponse.promise);
+      const fresh = client.controller.loadMe();
+      expect(fresh).not.toBe(stale);
+      pendingResponse.resolve(response(200, identity));
+      pendingJson.resolve(identity);
+      await stale;
+      expect(client.node('factory-panel-signin').hidden).toBe(false);
+      expect(client.node('factory-badge-login').textContent).toBe('');
+      expect(client.controller.loadMe()).toBe(fresh);
+      freshResponse.resolve(response(200, { ...identity, githubLogin: 'next-user' }));
+      await fresh;
+      expect(client.node('factory-badge-login').textContent).toBe('next-user');
+      expect(client.fetch.mock.calls.filter(([url]) => url === '/v1/portal/me')).toHaveLength(3);
+    },
+  );
+
+  it('rechecks identity after device sign-in and ignores a pending pre-login 401', async () => {
     const client = browser();
-    client.controller.selectView('keys');
-    const pending = deferred<ReturnType<typeof response>>();
-    client.replies.set('/v1/portal/me', () => pending.promise);
+    const beforeLogin = deferred<ReturnType<typeof response>>();
+    client.replies.set('/v1/portal/me', () => beforeLogin.promise);
     const stale = client.controller.loadMe();
-    client.replies.set('/v1/portal/me', async () => response(401));
-    await client.controller.loadMe();
-    pending.resolve(response(200, identity));
-    await stale;
+    const afterLogin = deferred<ReturnType<typeof response>>();
+    client.replies.set('/v1/portal/me', () => afterLogin.promise);
+    let deviceRequests = 0;
+    client.replies.set('/v1/portal/auth/device', async () =>
+      response(
+        200,
+        deviceRequests++ === 0
+          ? {
+              deviceCode: 'device-code',
+              userCode: 'CODE',
+              verificationUri: 'https://github.com/login/device',
+              interval: 5,
+            }
+          : { status: 'authorized' },
+      ),
+    );
+    await client.node('factory-btn-device').dispatch('click');
     await flush();
-    expect(client.node('factory-badge-login').textContent).toBe('');
-    expect(client.fetch.mock.calls.map(([url]) => url)).toEqual(['/v1/portal/me', '/v1/portal/me']);
+    expect(client.fetch.mock.calls.filter(([url]) => url === '/v1/portal/me')).toHaveLength(2);
+    const fresh = client.controller.loadMe();
+    expect(fresh).not.toBe(stale);
+    beforeLogin.resolve(response(401));
+    await stale;
+    expect(client.controller.loadMe()).toBe(fresh);
+    afterLogin.resolve(response(200, identity));
+    await fresh;
+    expect(client.node('factory-panel-signin').hidden).toBe(true);
+    expect(client.node('factory-panel-session').hidden).toBe(false);
+    expect(client.node('factory-badge-login').textContent).toBe(identity.githubLogin);
+    expect(client.fetch.mock.calls.filter(([url]) => url === '/v1/portal/me')).toHaveLength(2);
+    expect(client.reload).not.toHaveBeenCalled();
   });
 
   it('renders host snapshot updates as allowlisted text, without host requests or timers', async () => {
