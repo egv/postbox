@@ -69,6 +69,8 @@ code.factory-mono { background: var(--console); border: 1px solid var(--border);
 .factory-scopes li { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 10px; background: var(--surface); border: 1px solid var(--border); border-radius: 7px; }
 .factory-perm { font: 600 10.5px var(--mono); text-transform: uppercase; letter-spacing: 0.06em; color: var(--blue); }
 .factory-actions { display: flex; gap: 10px; align-items: center; }
+.factory-resources { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.factory-resources li { display: grid; gap: 4px; padding: 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 7px; overflow-wrap: anywhere; }
 
 .factory-enroll-command { width: 100%; padding: 8px; color: var(--text); background: var(--console); border: 1px solid var(--border-strong); border-radius: 6px; }
 .factory-body[hidden], .factory-body [hidden], .factory-identity [hidden] { display: none !important; }
@@ -121,11 +123,20 @@ export const FACTORY_PORTAL_VIEWS_HTML = `  <div id="factory-views" class="facto
     </section>
     <section id="factory-panel-keys" class="factory-panel" hidden>
       <h2>My Keys &amp; Accounts</h2>
-      <p>API keys and subscription accounts are managed here (Spec 055). A signed-in portal session is required.</p>
+      <p>View API key and subscription account metadata for your portal session.</p>
+      <h3>API keys</h3>
+      <p id="factory-keys-status" class="factory-status" role="status">Sign in to view API keys.</p>
+      <ul id="factory-keys-list" class="factory-resources"></ul>
+      <h3>Subscription accounts</h3>
+      <p id="factory-accounts-status" class="factory-status" role="status">Sign in to view subscription accounts.</p>
+      <ul id="factory-accounts-list" class="factory-resources"></ul>
     </section>
     <section id="factory-panel-hosts" class="factory-panel" hidden>
       <h2>Specialist Hosts</h2>
-      <p>Specialist hosts join the factory here (Spec 056).</p>
+      <p id="factory-hosts-status" class="factory-status" role="status">Sign in to view specialist hosts.</p>
+      <ul id="factory-hosts-list" class="factory-resources"></ul>
+      <h3>Enroll a host</h3>
+      <p>Run postbox enroll on the host you want to contribute, then follow the sign-in and setup instructions in your terminal.</p>
       <p><button id="factory-btn-copy-enroll" type="button" class="factory-btn">Copy postbox enroll</button></p>
       <label for="factory-enroll-command">Enrollment command</label>
       <input id="factory-enroll-command" class="factory-enroll-command factory-mono" type="text" value="postbox enroll" readonly="readonly" spellcheck="false">
@@ -157,8 +168,103 @@ window.createFactoryPortalController = function (options) {
   'use strict';
   options = options || {};
   var state = { session: null, device: null, timer: null, view: 'factory', snapshot: null };
+  // Every authentication attempt/loss invalidates both requests and pending JSON parsing.
+  var sessionVersion = 0;
+  var authenticating = false;
+  var resources = {};
   function el(id) { return document.getElementById(id); }
+  function record(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
+  function text(value) { return typeof value === 'string' && value ? value : '—'; }
+  function number(value) { return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? String(value) : '—'; }
+  function words(value) { return Array.isArray(value) ? value.filter(function (entry) { return typeof entry === 'string'; }).join(', ') || '—' : '—'; }
+  // Only these metadata fields cross into resource state/DOM. Never stringify API objects.
+  function keyMetadata(key) {
+    return [text(key.label), 'Provider: ' + text(key.provider), 'Owner: ' + text(key.ownerGithubLogin),
+      'Fingerprint: ' + text(key.fingerprint), 'Status: ' + text(key.status),
+      'Spent today (USD): ' + number(key.spentTodayUsd),
+      'Daily budget (USD): ' + (key.dailyBudgetUsd === null ? 'Uncapped' : number(key.dailyBudgetUsd)),
+      'RPM cap: ' + (key.rpmCap === null ? 'Uncapped' : number(key.rpmCap)),
+      'Cooldown until: ' + text(key.cooldownUntil)];
+  }
+  function accountMetadata(account) {
+    return [text(account.profileId), 'Harness: ' + text(account.harness),
+      'Owner: ' + text(account.ownerGithubLogin), 'Host: ' + text(account.hostId),
+      'Status: ' + (account.enabled === true ? 'Enabled' : account.enabled === false ? 'Disabled' : '—'),
+      'Quota: ' + text(account.quotaState), 'Resets at: ' + text(account.resetsAt)];
+  }
+  function hostMetadata(host) {
+    return [text(host.hostLabel), 'Roles: ' + words(host.roles), 'Providers: ' + words(host.providers),
+      'Capacity: ' + number(host.busySlots) + ' / ' + number(host.maxSlots) + ' slots busy',
+      'Status: ' + text(host.state)];
+  }
+  function renderList(name, message, rows) {
+    el('factory-' + name + '-status').textContent = message;
+    var list = el('factory-' + name + '-list');
+    list.textContent = '';
+    (rows || []).forEach(function (fields) {
+      var item = document.createElement('li');
+      fields.forEach(function (value, index) {
+        var field = document.createElement(index === 0 ? 'strong' : 'span');
+        field.textContent = value;
+        item.appendChild(field);
+      });
+      list.appendChild(item);
+    });
+  }
+  function renderResources() {
+    ['keys', 'accounts'].forEach(function (name) {
+      var label = name === 'keys' ? 'API keys' : 'subscription accounts';
+      var resource = resources[name];
+      renderList(name, !state.session ? 'Sign in to view ' + label + '.'
+        : resource ? resource.message : 'Open My Keys & Accounts to load ' + label + '.',
+        state.session && resource ? resource.rows : []);
+    });
+    if (!state.session) { renderList('hosts', 'Sign in to view specialist hosts.'); return; }
+    var pool = state.snapshot && state.snapshot.contributorPool;
+    if (!Array.isArray(pool) || !pool.every(record)) {
+      renderList('hosts', 'Specialist hosts are unavailable. Waiting for a contributor pool snapshot.');
+      return;
+    }
+    renderList('hosts', pool.length ? 'Hosts in the current contributor pool.' : 'No specialist hosts in the current contributor pool.', pool.map(hostMetadata));
+  }
+  async function loadResource(name, path, label, project) {
+    var version = sessionVersion;
+    var resource = { message: 'Loading ' + label + '…', rows: [] };
+    resources[name] = resource;
+    function current() { return version === sessionVersion && state.session && !authenticating; }
+    try {
+      var res = await fetch(path, { cache: 'no-store', credentials: 'same-origin' });
+      if (!current()) return;
+      if (res.status === 401 || res.status === 403) {
+        clearSession(); note('Session expired or access was revoked. Sign in again.', false); render(); return;
+      }
+      if (!res.ok) {
+        resource.message = [404, 405, 422, 501].indexOf(res.status) >= 0
+          ? label + ' are unavailable on this coordinator (HTTP ' + res.status + ').'
+          : 'Cannot load ' + label + ' (HTTP ' + res.status + ').';
+      } else {
+        var body;
+        try { body = await res.json(); } catch (e) { body = null; }
+        if (!current()) return;
+        if (!record(body) || !Array.isArray(body[name]) || !body[name].every(record)) {
+          resource.message = label + ' are unavailable: unsupported response.';
+        } else {
+          resource.rows = body[name].map(project);
+          resource.message = resource.rows.length ? '' : 'No ' + label + ' available for this session.';
+        }
+      }
+    } catch (e) {
+      if (!current()) return;
+      resource.message = 'Cannot reach the ' + label + ' service.';
+    }
+    if (current()) renderResources();
+  }
   function render() {
+    if (state.view === 'keys' && state.session && !authenticating) {
+      if (!resources.keys) loadResource('keys', '/v1/portal/keys', 'API keys', keyMetadata);
+      if (!resources.accounts) loadResource('accounts', '/v1/portal/oauth-accounts', 'subscription accounts', accountMetadata);
+    }
+    renderResources();
     var current = state.view;
     ['factory', 'keys', 'hosts'].forEach(function (view) {
       var tab = el('factory-tab-' + view);
@@ -183,7 +289,11 @@ window.createFactoryPortalController = function (options) {
     render();
   }
   function clearSession() {
+    sessionVersion++;
+    authenticating = false;
+    resources = {};
     state.session = null;
+    state.snapshot = null;
     ['factory-badge-login', 'factory-badge-role'].forEach(function (id) {
       el(id).textContent = '';
       el(id).hidden = true;
@@ -227,16 +337,31 @@ window.createFactoryPortalController = function (options) {
     el('factory-badge-role').hidden = false;
   }
   async function loadMe() {
+    var version = ++sessionVersion;
+    authenticating = true;
+    resources = {};
+    render();
     try {
       var res = await fetch('/v1/portal/me', { cache: 'no-store', credentials: 'same-origin' });
+      if (version !== sessionVersion) return;
       if (res.status === 422) { clearSession(); note('Factory Portal is not configured on this coordinator.', true); render(); return; }
       if (res.status === 401 || res.status === 403) { clearSession(); note('Not signed in.', false); render(); return; }
-      if (!res.ok) { note('Cannot read the session (HTTP ' + res.status + ').', true); render(); return; }
-      renderSession(await res.json());
+      if (!res.ok) { clearSession(); note('Cannot read the session (HTTP ' + res.status + ').', true); render(); return; }
+      var me = await res.json();
+      if (version !== sessionVersion) return;
+      if (!record(me) || typeof me.githubLogin !== 'string' || ['contributor', 'operator'].indexOf(me.role) < 0) {
+        clearSession(); note('Cannot read the session: unsupported response.', true); render(); return;
+      }
+      if (state.session && state.session.githubLogin !== me.githubLogin) state.snapshot = null;
+      authenticating = false;
+      renderSession(me);
       note('Signed in as ' + el('factory-badge-login').textContent + '.', false);
       render();
     } catch (e) {
+      if (version !== sessionVersion) return;
+      clearSession();
       note('Cannot reach the coordinator.', true);
+      render();
     }
   }
   async function signOut(event) {
@@ -249,6 +374,7 @@ window.createFactoryPortalController = function (options) {
         credentials: 'same-origin'
       });
       if (res.ok) { clearSession(); render(); location.reload(); return; }
+      if (res.status === 401) { clearSession(); note('Not signed in.', false); render(); return; }
       note('Sign out failed (HTTP ' + res.status + ').', true);
     } catch (e) {
       note('Cannot reach the coordinator.', true);
