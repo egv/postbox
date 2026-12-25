@@ -148,6 +148,7 @@ window.createFactoryPortalController = function (options) {
   var sessionVersion = 0;
   var authenticating = false;
   var resources = {};
+  var renderedResources = {};
   function el(id) { return document.getElementById(id); }
   function record(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
   function text(value) { return typeof value === 'string' && value ? value : '—'; }
@@ -174,6 +175,10 @@ window.createFactoryPortalController = function (options) {
       'Status: ' + text(host.state)];
   }
   function renderList(name, message, rows) {
+    // Keep list nodes and scroll bounds stable through unchanged session checks/polls.
+    var signature = JSON.stringify([message, rows || []]);
+    if (renderedResources[name] === signature) return;
+    renderedResources[name] = signature;
     el('factory-' + name + '-status').textContent = message;
     var list = el('factory-' + name + '-list');
     list.textContent = '';
@@ -227,6 +232,7 @@ window.createFactoryPortalController = function (options) {
         } else {
           resource.rows = body[name].map(project);
           resource.message = resource.rows.length ? '' : 'No ' + label + ' available for this session.';
+          resource.loaded = true;
         }
       }
     } catch (e) {
@@ -323,7 +329,11 @@ window.createFactoryPortalController = function (options) {
   async function loadMe() {
     var version = ++sessionVersion;
     authenticating = true;
-    resources = {};
+    // Fence unfinished reads, but retain settled metadata until identity is revalidated.
+    // Dropping rows here would collapse the current view's scroll bounds on every poll.
+    Object.keys(resources).forEach(function (name) {
+      if (!resources[name].loaded) delete resources[name];
+    });
     render();
     try {
       var res = await fetch('/v1/portal/me', { cache: 'no-store', credentials: 'same-origin' });
@@ -336,7 +346,10 @@ window.createFactoryPortalController = function (options) {
       if (!record(me) || typeof me.githubLogin !== 'string' || ['contributor', 'operator'].indexOf(me.role) < 0) {
         clearSession(); note('Cannot read the session: unsupported response.', true); render(); return;
       }
-      if (state.session && authorization(state.session) !== authorization(me)) state.snapshot = null;
+      if (state.session && authorization(state.session) !== authorization(me)) {
+        resources = {};
+        state.snapshot = null;
+      }
       authenticating = false;
       renderSession(me);
       note('Signed in as ' + el('factory-badge-login').textContent + '.', false);
@@ -438,7 +451,18 @@ export function factoryPortalViewFragments(): PortalViewFragment[] {
 if (typeof window !== 'undefined') {
 ${FACTORY_PORTAL_CONTROLLER_SCRIPT}
   if (document.documentElement?.getAttribute('data-portal-enabled') === 'true') {
-    const factory = window.createFactoryPortalController();
+    const controller = window.createFactoryPortalController();
+    let pendingIdentity = null;
+    const factory = {
+      ...controller,
+      loadMe() {
+        // Bootstrap and the shared refresh can overlap; share their cookie check.
+        if (!pendingIdentity) {
+          pendingIdentity = controller.loadMe().finally(() => { pendingIdentity = null; });
+        }
+        return pendingIdentity;
+      }
+    };
     window.postboxFactoryPortal = factory;
     window.postboxPortalShell.onNavigate(view => factory.selectView(view));
     void factory.loadMe();

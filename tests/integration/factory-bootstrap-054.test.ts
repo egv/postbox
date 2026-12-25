@@ -1752,6 +1752,63 @@ async function isolatedPortalFixture(configured = true) {
 }
 
 describe('injected Factory bootstrap profile and observer boundaries', () => {
+  it.each(['expiry', 'logout'] as const)(
+    'reports a lost cookie session consistently to identity and snapshot refresh after %s',
+    async (boundary) => {
+      const fixture = await isolatedPortalFixture();
+      try {
+        const runId = fixture.seedRun('owner/repo1');
+        const { cookie, identity } = await fixture.login();
+        const current = await me(fixture.call, cookie);
+        expect(current.status).toBe(200);
+        expect(
+          (await fixture.call('GET', '/mission-control/data', { cookie })).json(),
+        ).toMatchObject({
+          portalAccess: 'observer',
+          buckets: { active: [{ runId }] },
+        });
+        if (boundary === 'expiry') {
+          const { expiresAt } = current.json() as { expiresAt: string };
+          fixture.clock.advanceMs(Date.parse(expiresAt) - fixture.clock.now().getTime());
+        } else {
+          expect(
+            (
+              await logout(fixture.call, {
+                cookie,
+                origin: COORDINATOR_URL,
+                csrf: identity.csrfToken,
+              })
+            ).status,
+          ).toBe(200);
+        }
+
+        // A tab can keep its old cookie and markup after another tab logs out, or time passes.
+        const expired = await me(fixture.call, cookie);
+        expect(expired.status).toBe(401);
+        expect(expired.json()).toMatchObject({ code: 'UNAUTHENTICATED' });
+        expect(header(expired, 'cache-control')).toBe('no-store');
+        const snapshot = await fixture.call('GET', '/mission-control/data?history=true', {
+          cookie,
+        });
+        expect(snapshot.status).toBe(200);
+        expect(snapshot.json()).toMatchObject({ portalAccess: 'signed-out', history: [] });
+        expect(snapshot.text).not.toContain(runId);
+        expect(header(snapshot, 'cache-control')).toBe('no-store');
+        expect(
+          (await fixture.call('GET', `/mission-control/runs/${runId}/board`, { cookie })).status,
+        ).toBe(404);
+        expect((await fixture.call('GET', '/factory', { cookie })).status).toBe(200);
+
+        const replacement = await fixture.login();
+        expect(replacement.cookie).not.toBe(cookie);
+        expect((await me(fixture.call, replacement.cookie)).status).toBe(200);
+        expect((await me(fixture.call, cookie)).status).toBe(401);
+      } finally {
+        await fixture.close();
+      }
+    },
+  );
+
   it.each([false, true])(
     'enables the same shared views independently of configured sign-in (%s)',
     async (configured) => {

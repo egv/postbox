@@ -1407,6 +1407,9 @@ if (hasWindow) {
     // History changes the view; keep its URL consistent with the retained live selection.
     syncUrl();
     if (view === 'kanban') restoreWaveScrollPositions();
+    // View changes share the existing refresh queue and its session check/poll timer.
+    // The initial notification runs before the Factory fragment is mounted.
+    if (window.postboxFactoryPortal) void refresh();
   });
 }
 
@@ -2088,6 +2091,9 @@ async function refresh() {
   if (historyPanel?.open) dataQuery.set('history', 'true');
 
   try {
+    // Cookie identity can change in another tab without changing this document.
+    // Revalidate before loading a snapshot so hosts belong to the current session.
+    if (hasWindow) await window.postboxFactoryPortal?.loadMe();
     let snapshot = null;
     let historyItems = [];
     const portalView = document.documentElement?.dataset?.portal === 'true' && !bearerToken;
@@ -2273,7 +2279,8 @@ if (hasWindow) {
   });
 }
 
-void refresh();
+// Let every fragment initialize before the single bootstrap refresh reads its controller.
+void Promise.resolve().then(refresh);
 `;
 
 /** Both public entry points compose this document; the URL selects the initial view. */

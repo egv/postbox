@@ -570,6 +570,56 @@ describe('Portal resource views', () => {
     expect(client.fetch.mock.calls.map(([url]) => url)).toEqual(['/v1/portal/me', '/v1/portal/me']);
   });
 
+  it.each(
+    resources.flatMap((resource) =>
+      (['response', 'json'] as const).map((boundary) => ({ ...resource, boundary })),
+    ),
+  )(
+    'reloads unfinished $name after revalidation and ignores its older $boundary',
+    async ({ name, path, field, row, other, boundary }) => {
+      const client = browser();
+      const pendingResponse = deferred<ReturnType<typeof response>>();
+      const pendingJson = deferred<unknown>();
+      client.replies.set(path, () =>
+        boundary === 'response'
+          ? pendingResponse.promise
+          : Promise.resolve({ ...response(200), json: vi.fn(() => pendingJson.promise) }),
+      );
+      await client.openKeys();
+      const sibling = resources.find((resource) => resource.name === other)!;
+      const siblingRow = client.node('factory-' + other + '-list').children[0];
+      expect(siblingRow).toBeDefined();
+
+      const pendingIdentity = deferred<ReturnType<typeof response>>();
+      client.replies.set('/v1/portal/me', () => pendingIdentity.promise);
+      const refresh = client.controller.loadMe();
+      await flush();
+      expect(client.node('factory-' + other + '-list').children[0]).toBe(siblingRow);
+      expect(client.fetch.mock.calls.filter(([url]) => url === path)).toHaveLength(1);
+
+      const updatedLabel = 'Metadata from the revalidated session';
+      const updatedRow =
+        name === 'keys' ? { ...key, label: updatedLabel } : { ...account, profileId: updatedLabel };
+      client.replies.set(path, async () => response(200, { [field]: [updatedRow] }));
+      pendingIdentity.resolve(response(200, identity));
+      await refresh;
+      await flush();
+      const list = client.node('factory-' + name + '-list');
+      const refreshedRow = list.children[0];
+      expect(list.textContent).toContain(updatedLabel);
+      expect(client.fetch.mock.calls.filter(([url]) => url === path)).toHaveLength(2);
+      expect(client.fetch.mock.calls.filter(([url]) => url === sibling.path)).toHaveLength(1);
+      expect(client.node('factory-' + other + '-list').children[0]).toBe(siblingRow);
+
+      if (boundary === 'response') pendingResponse.resolve(response(200, { [field]: [row] }));
+      else pendingJson.resolve({ [field]: [row] });
+      await flush();
+      expect(list.textContent).toContain(updatedLabel);
+      expect(list.children[0]).toBe(refreshedRow);
+      expect(client.node('factory-' + other + '-list').children[0]).toBe(siblingRow);
+    },
+  );
+
   it('renders host snapshot updates as allowlisted text, without host requests or timers', async () => {
     const client = browser();
     client.controller.selectView('hosts');
@@ -633,6 +683,50 @@ describe('Portal resource views', () => {
       { scopeId: 'scope-b', owner: 'owner', repository: 'repo-b', permission: 'push' },
     ],
   };
+
+  it('retains loaded key/account rows and DOM while revalidating unchanged authorization', async () => {
+    const client = browser();
+    client.replies.set('/v1/portal/me', async () => response(200, authorizedIdentity));
+    await client.openKeys();
+    const rows = resources.map(({ name }) => client.node('factory-' + name + '-list').children[0]);
+    expect(rows.every(Boolean)).toBe(true);
+
+    for (const next of [
+      authorizedIdentity,
+      {
+        ...authorizedIdentity,
+        csrfToken: 'SECRET-REFRESHED-CSRF',
+        verifiedAt: '2026-12-25T11:00:00Z',
+        expiresAt: '2026-12-26T11:00:00Z',
+        scopes: [...authorizedIdentity.scopes].reverse(),
+        authorizedScopeIds: [...authorizedIdentity.authorizedScopeIds].reverse(),
+      },
+    ]) {
+      const pendingIdentity = deferred<ReturnType<typeof response>>();
+      client.replies.set('/v1/portal/me', () => pendingIdentity.promise);
+      const refresh = client.controller.loadMe();
+      client.controller.selectView('hosts');
+      client.controller.selectView('keys');
+      client.controller.updateSnapshot({ contributorPool: [host] });
+      await flush();
+      for (const [index, { name, path }] of resources.entries()) {
+        expect(client.node('factory-' + name + '-list').children[0]).toBe(rows[index]);
+        expect(client.fetch.mock.calls.filter(([url]) => url === path)).toHaveLength(1);
+      }
+
+      pendingIdentity.resolve(response(200, next));
+      await refresh;
+      await flush();
+      for (const [index, { name, path }] of resources.entries()) {
+        expect(client.node('factory-' + name + '-list').children[0]).toBe(rows[index]);
+        expect(client.fetch.mock.calls.filter(([url]) => url === path)).toHaveLength(1);
+      }
+      expect(client.node('factory-keys-list').textContent).toContain(key.label);
+      expect(client.node('factory-accounts-list').textContent).toContain(account.profileId);
+    }
+    expect(client.text()).not.toContain('SECRET-');
+  });
+
   it.each([
     { change: 'role reduction', next: { ...authorizedIdentity, role: 'contributor' } },
     {
