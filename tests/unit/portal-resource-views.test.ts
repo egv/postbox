@@ -1,7 +1,14 @@
 import { runInNewContext } from 'node:vm';
+import Fastify, { type LightMyRequestResponse } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
-import type { ManagedOAuthAccountView, VaultKeyView } from '../../src/contracts/credential-plane';
+import {
+  credentialPlaneContract,
+  type ManagedOAuthAccountView,
+  type VaultKeyView,
+} from '../../src/contracts/credential-plane';
 import type { MissionControlResponse } from '../../src/contracts/mission-control';
+import { PostboxError, httpStatusForCode } from '../../src/domain/errors';
+import { registerCredentialPortalRoutes } from '../../src/http/routes/credential-portal';
 import {
   FACTORY_PORTAL_CONTROLLER_SCRIPT,
   FACTORY_PORTAL_IDENTITY_HTML,
@@ -9,6 +16,9 @@ import {
   FACTORY_PORTAL_VIEWS_HTML,
   type FactoryPortalController,
 } from '../../src/http/routes/factory-portal-views';
+import type { ClaudexorManager } from '../../src/services/claudexor-manager';
+import type { KeyVaultService } from '../../src/services/key-vault';
+import type { PortalMeResponse } from '../../src/services/portal-auth';
 
 const identity = {
   githubLogin: 'octocat',
@@ -169,6 +179,98 @@ const resources = [
 ] as const;
 
 describe('Portal resource views', () => {
+  it.each(['contributor', 'operator'] as const)(
+    'renders the registered OAuth alias for a %s with the original route safeguards',
+    async (role) => {
+      const app = Fastify();
+      const listAccounts = vi.fn(() => [
+        { ...account, accessToken: 'SECRET-ACCESS', credentials: 'SECRET-PAYLOAD' },
+      ]);
+      const poolHealth = vi.fn(() => [
+        {
+          harness: 'codex',
+          enabledAccounts: 0,
+          pausedLimitAccounts: 1,
+          earliestResetsAt: account.resetsAt,
+        },
+      ]);
+      app.setErrorHandler((error: Error, _request, reply) => {
+        return reply
+          .status(error instanceof PostboxError ? httpStatusForCode[error.code] : 500)
+          .send({ message: error.message });
+      });
+      registerCredentialPortalRoutes(app, {
+        keyVault: { list: () => [key], getPoolHealth: () => [] } as unknown as KeyVaultService,
+        claudexor: { listAccounts, poolHealth } as unknown as ClaudexorManager,
+        sessionGuard: {
+          async authenticate(request) {
+            if (request.headers.cookie !== 'session=test')
+              throw new PostboxError('UNAUTHENTICATED', 'session required');
+            return {
+              sessionId: 'session',
+              githubUserId: account.ownerGithubUserId,
+              githubLogin: identity.githubLogin,
+              role,
+            };
+          },
+        },
+      });
+      try {
+        await app.ready();
+        const client = browser();
+        const reads: Array<Promise<LightMyRequestResponse>> = [];
+        for (const resource of resources)
+          client.replies.set(resource.path, async () => {
+            const read = app.inject({ url: resource.path, headers: { cookie: 'session=test' } });
+            reads.push(read);
+            const result = await read;
+            return response(result.statusCode, result.json());
+          });
+        await client.openKeys();
+        const results = await Promise.all(reads);
+        await flush();
+        expect(results).toHaveLength(2);
+        for (const result of results) {
+          expect(result.statusCode).toBe(200);
+          expect(result.headers['cache-control']).toBe('no-store');
+          expect(result.body).not.toContain('SECRET-');
+        }
+        expect(client.node('factory-accounts-list').textContent).toContain(account.profileId);
+        expect(client.node('factory-keys-list').textContent).toContain(key.label);
+        const original = await app.inject({
+          url: credentialPlaneContract.listAccounts.path,
+          headers: { cookie: 'session=test' },
+        });
+        expect(original.statusCode).toBe(200);
+        expect(results[1]!.json()).toEqual(original.json());
+        if (role === 'contributor') {
+          expect(listAccounts).toHaveBeenLastCalledWith({
+            ownerGithubUserId: account.ownerGithubUserId,
+          });
+          expect(poolHealth).not.toHaveBeenCalled();
+        } else {
+          expect(listAccounts).toHaveBeenLastCalledWith();
+          expect(poolHealth).toHaveBeenCalledTimes(2);
+        }
+        listAccounts.mockClear();
+        for (const url of [
+          credentialPlaneContract.listAccounts.path,
+          '/v1/portal/oauth-accounts',
+        ]) {
+          const denied = await app.inject(url);
+          expect(denied.statusCode).toBe(401);
+          expect(denied.headers['cache-control']).toBe('no-store');
+        }
+        expect(listAccounts).not.toHaveBeenCalled();
+        expect(
+          (await app.inject({ method: 'POST', url: '/v1/portal/oauth-accounts' })).statusCode,
+        ).toBe(404);
+      } finally {
+        await app.close();
+      }
+    },
+  );
+
   it('waits for successful /me authentication and reads both services only on the Keys view', async () => {
     const client = browser();
     const pending = deferred<ReturnType<typeof response>>();
@@ -199,6 +301,33 @@ describe('Portal resource views', () => {
     expect(client.fetch).toHaveBeenCalledTimes(3);
     expect(client.setTimeout).not.toHaveBeenCalled();
     expect(client.setInterval).not.toHaveBeenCalled();
+  });
+
+  it('leaves both account URLs unavailable when only the key vault is configured', async () => {
+    const app = Fastify();
+    registerCredentialPortalRoutes(app, {
+      keyVault: { list: () => [key] } as unknown as KeyVaultService,
+      sessionGuard: {
+        async authenticate() {
+          return {
+            sessionId: 'session',
+            githubUserId: '123',
+            githubLogin: identity.githubLogin,
+            role: 'contributor',
+          };
+        },
+      },
+    });
+    try {
+      for (const url of [credentialPlaneContract.listAccounts.path, '/v1/portal/oauth-accounts']) {
+        expect((await app.inject(url)).statusCode).toBe(404);
+      }
+      const keys = await app.inject('/v1/portal/keys');
+      expect(keys.statusCode).toBe(200);
+      expect(keys.json()).toEqual({ keys: [key] });
+    } finally {
+      await app.close();
+    }
   });
 
   it('renders schema metadata as text while dropping raw credentials and unknown fields', async () => {
@@ -493,6 +622,86 @@ describe('Portal resource views', () => {
       expect(client.node('factory-hosts-status').textContent).toMatch(/unavailable/i);
     },
   );
+
+  const authorizedIdentity: PortalMeResponse = {
+    ...identity,
+    githubUserId: '123',
+    role: 'operator',
+    authorizedScopeIds: ['scope-a', 'scope-b'],
+    scopes: [
+      { scopeId: 'scope-a', owner: 'owner', repository: 'repo-a', permission: 'admin' },
+      { scopeId: 'scope-b', owner: 'owner', repository: 'repo-b', permission: 'push' },
+    ],
+  };
+  it.each([
+    { change: 'role reduction', next: { ...authorizedIdentity, role: 'contributor' } },
+    {
+      change: 'removed scope',
+      next: {
+        ...authorizedIdentity,
+        scopes: authorizedIdentity.scopes.slice(0, 1),
+        authorizedScopeIds: ['scope-a'],
+      },
+    },
+    {
+      change: 'reduced repository permission',
+      next: {
+        ...authorizedIdentity,
+        scopes: authorizedIdentity.scopes.map((scope) => ({ ...scope, permission: 'read' })),
+      },
+    },
+    {
+      change: 'authorized scope IDs',
+      next: { ...authorizedIdentity, authorizedScopeIds: ['scope-a'] },
+    },
+    { change: 'user ID', next: { ...authorizedIdentity, githubUserId: '456' } },
+  ])('invalidates cached hosts after a same-login $change', async ({ next }) => {
+    const client = browser();
+    client.replies.set('/v1/portal/me', async () => response(200, authorizedIdentity));
+    await client.controller.loadMe();
+    client.controller.updateSnapshot({ contributorPool: [host] });
+    client.controller.selectView('hosts');
+    expect(client.node('factory-hosts-list').textContent).toContain(host.hostLabel);
+    const pending = deferred<ReturnType<typeof response>>();
+    client.replies.set('/v1/portal/me', () => pending.promise);
+    const refresh = client.controller.loadMe();
+    client.controller.updateSnapshot({ contributorPool: [host] });
+    pending.resolve(response(200, next));
+    await refresh;
+    expect(client.node('factory-badge-login').textContent).toBe(identity.githubLogin);
+    expect(client.node('factory-hosts-list').children).toHaveLength(0);
+    expect(client.node('factory-hosts-status').textContent).toMatch(/unavailable/i);
+    client.controller.selectView('factory');
+    client.controller.selectView('hosts');
+    expect(client.node('factory-hosts-list').children).toHaveLength(0);
+    client.controller.updateSnapshot({
+      contributorPool: [{ ...host, hostLabel: 'Still authorized' }],
+    });
+    expect(client.node('factory-hosts-list').textContent).toContain('Still authorized');
+    expect(client.node('factory-hosts-list').textContent).not.toContain(host.hostLabel);
+    expect(client.fetch.mock.calls.map(([url]) => url)).toEqual(['/v1/portal/me', '/v1/portal/me']);
+  });
+
+  it('retains cached hosts when only session timestamps, CSRF, or scope ordering change', async () => {
+    const client = browser();
+    client.replies.set('/v1/portal/me', async () => response(200, authorizedIdentity));
+    await client.controller.loadMe();
+    client.controller.updateSnapshot({ contributorPool: [host] });
+    client.controller.selectView('hosts');
+    client.replies.set('/v1/portal/me', async () =>
+      response(200, {
+        ...authorizedIdentity,
+        csrfToken: 'SECRET-REFRESHED-CSRF',
+        verifiedAt: '2026-12-25T11:00:00Z',
+        expiresAt: '2026-12-26T11:00:00Z',
+        scopes: [...authorizedIdentity.scopes].reverse(),
+        authorizedScopeIds: [...authorizedIdentity.authorizedScopeIds].reverse(),
+      }),
+    );
+    await client.controller.loadMe();
+    expect(client.node('factory-hosts-list').textContent).toContain(host.hostLabel);
+    expect(client.text()).not.toContain('SECRET-');
+  });
 
   it('distinguishes an empty pool from unavailable snapshots', async () => {
     const client = browser();

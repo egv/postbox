@@ -336,6 +336,14 @@ window.createFactoryPortalController = function (options) {
     el('factory-badge-login').hidden = false;
     el('factory-badge-role').hidden = false;
   }
+  function authorization(me) {
+    // Compare only identity and permissions. Refresh timestamps and ordering confer no access.
+    var scopes = (me.scopes || []).map(function (scope) {
+      return JSON.stringify([scope.scopeId, scope.owner, scope.repository, scope.permission]);
+    }).sort();
+    return JSON.stringify([me.githubUserId, me.githubLogin, me.role,
+      (me.authorizedScopeIds || []).slice().sort(), scopes]);
+  }
   async function loadMe() {
     var version = ++sessionVersion;
     authenticating = true;
@@ -352,7 +360,7 @@ window.createFactoryPortalController = function (options) {
       if (!record(me) || typeof me.githubLogin !== 'string' || ['contributor', 'operator'].indexOf(me.role) < 0) {
         clearSession(); note('Cannot read the session: unsupported response.', true); render(); return;
       }
-      if (state.session && state.session.githubLogin !== me.githubLogin) state.snapshot = null;
+      if (state.session && authorization(state.session) !== authorization(me)) state.snapshot = null;
       authenticating = false;
       renderSession(me);
       note('Signed in as ' + el('factory-badge-login').textContent + '.', false);
