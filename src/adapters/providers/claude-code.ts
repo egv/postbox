@@ -1,4 +1,12 @@
-import { isReview, readTokenUsage, record, sessionId, StreamingDriver } from './runtime';
+import { PlannerPactResponseSchema } from '../../contracts/pact-contracts';
+import {
+  isCoordination,
+  isReview,
+  readTokenUsage,
+  record,
+  sessionId,
+  StreamingDriver,
+} from './runtime';
 import type { NativeStepUpdate, StreamEvent, StreamProtocol } from './runtime';
 import type { ProviderDriverId } from '../../domain/wave1-types';
 import type { ProviderDriverOptions } from './types';
@@ -134,6 +142,7 @@ export function claudeCodeProtocol(options: ClaudeCodeDriverOptions = {}): Strea
       ...(options.model ? ['--model', options.model] : []),
       ...(resume ? ['--resume', resume] : []),
       ...(turn.role === 'worker' ? [] : ['--no-session-persistence']),
+      ...(isCoordination(turn) ? ['--json-schema', JSON.stringify(PlannerPactResponseSchema)] : []),
     ],
     read: readClaudeTurn,
     ...(options.envOverrides ? { env: options.envOverrides } : {}),

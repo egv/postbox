@@ -16,6 +16,8 @@ export interface ProviderTurnRequest {
   cwd: string;
   prompt: string;
   role: ProviderTurnRole;
+  // Planner coordination returns pact decisions instead of plans or child observations.
+  mode?: 'coordination';
   // Internal opt-in allowing observation-only planner turns to return {"action":"no_action"}.
   allowNoAction?: boolean;
   // Supplied by the runner only for an eligible same-task rework.

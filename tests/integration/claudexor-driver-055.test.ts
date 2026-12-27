@@ -44,7 +44,11 @@ import {
   GatewayClaudeDriver,
   coordinatorOrigin,
 } from '../../src/adapters/providers/gateway-claude';
-import type { ProviderTurnRole } from '../../src/adapters/providers/types';
+import type {
+  ProviderDriver,
+  ProviderTurnRequest,
+  ProviderTurnRole,
+} from '../../src/adapters/providers/types';
 import type { SlotProgressPulse } from '../../src/domain/wave1-types';
 import { FakeClock } from '../../src/domain/clock';
 import type {
@@ -55,6 +59,8 @@ import type {
 import { PostboxError, httpStatusForCode } from '../../src/domain/errors';
 import type { OAuthLoginJob } from '../../src/domain/credential-plane';
 import type { PoolJoinConfig } from '../../src/contracts/runner-pool';
+import { PlannerPactResponseSchema } from '../../src/contracts/pact-contracts';
+import { conforms } from '../../src/contracts/validation';
 import type { SharedConfiguration } from '../../src/domain/shared';
 import { loadConfig } from '../../src/config/config';
 import { MemoryStore } from '../../src/store/memory';
@@ -182,8 +188,6 @@ setInterval(() => {}, 1000);
 `;
 
 let root: string;
-let daemon: Server;
-let daemonUrl: string;
 
 const OWNER = { ownerGithubUserId: '101', ownerGithubLogin: 'alice' };
 const LOGIN: LoginJobInput = { harness: 'claude', profileId: 'alice-1', ...OWNER };
@@ -243,23 +247,11 @@ async function startOnceUnlocked(service: ClaudexorManager): Promise<OAuthLoginJ
   }
 }
 
-beforeEach(async () => {
+beforeEach(() => {
   root = realpathSync(mkdtempSync(join(realpathSync(tmpdir()), 'claudexor-055-')));
-  daemon = createServer((req, res) => {
-    if (req.url === '/v2/handshake') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ version: '6.7.0', buildSha: 'a'.repeat(40) }));
-      return;
-    }
-    res.writeHead(404);
-    res.end();
-  });
-  await new Promise<void>((resolve) => daemon.listen(0, '127.0.0.1', resolve));
-  daemonUrl = `http://127.0.0.1:${(daemon.address() as AddressInfo).port}`;
 });
 
-afterEach(async () => {
-  await new Promise<void>((resolve) => daemon.close(() => resolve()));
+afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -440,6 +432,27 @@ describe('BundleCli (real spawned fixtures)', () => {
 });
 
 describe('ClaudexorManager login jobs (real CLI, attach host)', () => {
+  let daemon: Server;
+  let daemonUrl: string;
+
+  beforeEach(async () => {
+    daemon = createServer((req, res) => {
+      if (req.url === '/v2/handshake') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ version: '6.7.0', buildSha: 'a'.repeat(40) }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => daemon.listen(0, '127.0.0.1', resolve));
+    daemonUrl = `http://127.0.0.1:${(daemon.address() as AddressInfo).port}`;
+  });
+
+  afterEach(async () => {
+    await new Promise<void>((resolve) => daemon.close(() => resolve()));
+  });
+
   /** A spawned Node fixture needs ~1s to start, so only the expiry test uses a short TTL. */
   function manager(bundlePath: string, loginJobTtlMs = 10_000): ClaudexorManager {
     const host: ClaudexorHostConfig = {
@@ -771,6 +784,242 @@ const WORKTREE_OUTCOME = { outcome: 'completed', summary: 'all good' };
 /** The runner's turnkey QA contract (shared-runner.ts): a verdict, never a review decision. */
 const QA_OUTCOME = { verdict: 'QA_PASS', criteriaChecks: [], commandEvidence: [], findings: [] };
 
+describe.skipIf(process.platform === 'win32')(
+  'provider coordination contracts without listeners',
+  () => {
+    const plan = {
+      tasks: [
+        {
+          key: 'implement',
+          title: 'Implement billing',
+          description: 'Implement the billing interface',
+          dependsOn: [],
+          substantial: true,
+          integration: false,
+          role: 'worker',
+          capabilities: [],
+          reviewCapabilities: [],
+        },
+      ],
+    };
+    const proposal = {
+      kind: 'sequence',
+      terms: {
+        reason: 'Reuse the upstream schema',
+        dependencies: [
+          {
+            dependentRunId: 'run-b',
+            dependentTaskId: 'run-b:billing',
+            upstreamRunId: 'run-a',
+            upstreamTaskId: 'run-a:schema',
+            gitMode: 'rebase_onto_peer',
+          },
+        ],
+      },
+    };
+    const escalation = {
+      reason: 'The issues disagree on the schema',
+      reasonCategory: 'architecture_or_schema_boundary',
+      question: 'Which schema is required?',
+      impactedBoundary: 'Billing schema',
+    };
+    const decisions = [
+      { action: 'accept' },
+      { action: 'reject' },
+      { action: 'counter', proposal },
+      { action: 'escalate', escalation },
+    ];
+    const authority = {
+      runId: 'run-forged',
+      sessionId: 'session-forged',
+      generation: 1,
+      processInstanceId: 'process-forged',
+      assignmentId: 'assignment-forged',
+      token: 'lease-token',
+      credential: 'credential-forged',
+      runnerToken: 'runner-token',
+      requestId: 'request-forged',
+      correlationId: 'correlation-forged',
+      participant: { runId: 'run-forged' },
+      participants: [{ runId: 'run-forged' }],
+      pactId: 'pact-forged',
+      expectedRound: 1,
+      expectedState: 'proposed',
+      decidedBy: 'planner',
+    };
+
+    async function adapter(provider: 'claudexor' | 'glm' | 'kimi') {
+      const cwd = join(root, 'coordination-worktree');
+      mkdirSync(cwd);
+      let output: unknown;
+      let driver: ProviderDriver;
+      const requests: Array<{ path: string; body: Record<string, unknown> | undefined }> = [];
+      if (provider === 'claudexor') {
+        const fetchResponse = vi.fn<typeof fetch>(async (url, init) => {
+          const path = new URL(String(url)).pathname;
+          const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+          requests.push({ path, body });
+          const response =
+            path === '/v2/threads'
+              ? { id: 'thread-coordination' }
+              : path === '/v2/threads/thread-coordination/turns'
+                ? { runId: 'run-coordination' }
+                : path === '/v2/runs/run-coordination'
+                  ? { status: 'completed', structured_output: output }
+                  : undefined;
+          if (!response) throw new Error(`Unexpected daemon request: ${path}`);
+          return new Response(JSON.stringify(response), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        });
+        driver = new ClaudexorDriver({
+          daemonUrl: 'http://127.0.0.1:47321',
+          harness: 'claude',
+          fetch: fetchResponse,
+        });
+      } else {
+        const executable = await fakeClaude(
+          root,
+          `const fs = require('node:fs');
+fs.readFileSync(0, 'utf8');
+fs.writeFileSync('args.json', JSON.stringify(process.argv.slice(2)));
+emit({ type: 'result', subtype: 'success', session_id: 'gateway-coordination',
+  structured_output: JSON.parse(fs.readFileSync('output.json', 'utf8')) });`,
+        );
+        driver = new GatewayClaudeDriver({
+          provider,
+          gatewayBaseUrl: 'https://factory.example',
+          runnerToken: 'runner-owned-token',
+          executable,
+        });
+      }
+      const execute = (value: unknown, turn: Partial<ProviderTurnRequest> = {}) => {
+        output = value;
+        writeFileSync(join(cwd, 'output.json'), JSON.stringify(value));
+        return driver.executeTurn({
+          cwd,
+          prompt: 'Coordinate this pact',
+          role: 'planner',
+          ...turn,
+        });
+      };
+      const readArgs = () => JSON.parse(readFileSync(join(cwd, 'args.json'), 'utf8')) as string[];
+      return { execute, requests, readArgs };
+    }
+
+    it.each(['glm', 'kimi'] as const)(
+      '%s selects the canonical pact wire schema only for coordination turns',
+      async (provider) => {
+        const { execute, readArgs } = await adapter(provider);
+        await expect(
+          execute({ action: 'accept' }, { mode: 'coordination' }),
+        ).resolves.toMatchObject({ kind: 'completed', outcome: { action: 'accept' } });
+        const args = readArgs();
+        const schemaIndex = args.indexOf('--json-schema');
+        expect(schemaIndex).toBeGreaterThan(-1);
+        const schema = JSON.parse(args[schemaIndex + 1]!) as typeof PlannerPactResponseSchema;
+        expect(schema).toEqual(PlannerPactResponseSchema);
+        for (const decision of decisions) expect(conforms(schema, decision)).toBe(true);
+        for (const [field, value] of Object.entries(authority)) {
+          expect(conforms(schema, { action: 'accept', [field]: value })).toBe(false);
+        }
+        expect(conforms(schema, { action: 'counter' })).toBe(false);
+
+        await expect(execute(plan)).resolves.toMatchObject({ kind: 'completed', outcome: plan });
+        expect(readArgs()).not.toContain('--json-schema');
+        await expect(
+          execute({ action: 'no_action' }, { allowNoAction: true }),
+        ).resolves.toMatchObject({ kind: 'completed', outcome: { action: 'no_action' } });
+        expect(readArgs()).not.toContain('--json-schema');
+      },
+    );
+
+    it.each(['claudexor', 'glm', 'kimi'] as const)(
+      '%s accepts pact decisions only in explicit planner coordination mode',
+      async (provider) => {
+        const { execute, requests } = await adapter(provider);
+        for (const decision of decisions) {
+          await expect(execute(decision, { mode: 'coordination' })).resolves.toMatchObject({
+            kind: 'completed',
+            outcome: decision,
+          });
+          await expect(execute(decision)).rejects.toThrow(/structured planner outcome/);
+          await expect(execute(decision, { allowNoAction: true })).rejects.toThrow(
+            /structured planner outcome/,
+          );
+          await expect(
+            execute(decision, { mode: 'coordination', allowNoAction: true }),
+          ).resolves.toMatchObject({ kind: 'completed', outcome: decision });
+        }
+        await expect(
+          execute({ action: 'accept' }, { role: 'worker', mode: 'coordination' }),
+        ).rejects.toThrow();
+        const plannerPosts = requests.filter((request) => request.body?.role === 'planner');
+        if (provider === 'claudexor') expect(plannerPosts.length).toBeGreaterThan(0);
+        expect(requests.every((request) => request.body?.role !== 'coordination')).toBe(true);
+      },
+    );
+
+    it.each(['claudexor', 'glm', 'kimi'] as const)(
+      '%s rejects malformed and runner-authority pact output without repairing it',
+      async (provider) => {
+        const { execute } = await adapter(provider);
+        const malformed = [
+          {},
+          { action: 'counter' },
+          { action: 'accept', proposal },
+          { action: 'reject', escalation },
+          { action: 'escalate' },
+          { action: 'escalate', escalation: { ...escalation, reasonCategory: 'arbitrary' } },
+          {
+            action: 'counter',
+            proposal: { ...proposal, terms: { reason: 'Missing dependencies' } },
+          },
+          { action: 'counter', proposal: { ...proposal, assignmentId: 'forged' } },
+          {
+            action: 'counter',
+            proposal: { ...proposal, terms: { ...proposal.terms, token: 'forged' } },
+          },
+          { action: 'escalate', escalation: { ...escalation, requestId: 'forged' } },
+          { action: 'accept', proposal: null, escalation: null },
+          { action: 'accept', tasks: plan.tasks },
+          plan,
+          { action: 'no_action' },
+          { action: 'request_change', classification: 'in_scope_prerequisite', reason: 'Fix' },
+          ...Object.entries(authority).map(([field, value]) => ({
+            action: 'accept',
+            [field]: value,
+          })),
+        ];
+        for (const value of malformed) {
+          await expect(execute(value, { mode: 'coordination' })).rejects.toThrow(
+            /structured planner outcome/,
+          );
+        }
+      },
+    );
+
+    it.each(['claudexor', 'glm', 'kimi'] as const)(
+      '%s preserves ordinary planner plans and child-observation decisions',
+      async (provider) => {
+        const { execute } = await adapter(provider);
+        await expect(execute(plan)).resolves.toMatchObject({ kind: 'completed', outcome: plan });
+        for (const decision of [
+          { action: 'no_action' },
+          { action: 'request_change', classification: 'in_scope_prerequisite', reason: 'Fix' },
+        ]) {
+          await expect(execute(decision, { allowNoAction: true })).resolves.toMatchObject({
+            kind: 'completed',
+            outcome: decision,
+          });
+          await expect(execute(decision)).rejects.toThrow(/structured planner outcome/);
+        }
+      },
+    );
+  },
+);
+
 describe('ClaudexorDriver (loopback fake claudexord)', () => {
   let daemon: FakeDaemon;
   let cwd: string;
@@ -1094,9 +1343,10 @@ describe('ClaudexorDriver (loopback fake claudexord)', () => {
 /** A fake `claude` executable written under the suite root so `afterEach` removes it. */
 async function fakeClaude(root: string, capture: string): Promise<string> {
   const path = join(root, 'claude');
+  // Synchronous fixture output also works when sandboxed children use pipe-backed stdout.
   writeFileSync(
     path,
-    `#!${process.execPath}\nconst emit = (event) => process.stdout.write(JSON.stringify(event) + '\\n');\n${capture}\n`,
+    `#!${process.execPath}\nconst emit = (event) => require('node:fs').writeSync(1, JSON.stringify(event) + '\\n');\n${capture}\n`,
     { mode: 0o700 },
   );
   return path;

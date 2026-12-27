@@ -1,9 +1,11 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PlannerPactResponseSchema } from '../../contracts/pact-contracts';
 import { PEER_RELATION_KINDS } from '../../domain/cross-crew';
 import {
   InvalidProviderOutcome,
+  isCoordination,
   isReview,
   parseOutcomeJson,
   readTokenUsage,
@@ -23,6 +25,9 @@ const CODEX_PLANNER_DIRECTIVE =
 const CODEX_OBSERVATION_ENVELOPE_DIRECTIVE =
   'Codex structured output envelope: for this child-result observation turn, return ONLY a single JSON object wrapping your decision as {"decision":{"action":"no_action"}} or {"decision":{"action":"request_change","classification":"in_scope_prerequisite","reason":"<concise reason grounded only in bounded facts>"}}. Do not return a flat decision object, do not return a plan, and do not add extra keys outside or inside "decision". Follow the observation decision and evidence rules below:';
 
+const CODEX_COORDINATION_DIRECTIVE =
+  'Codex structured output directive: for this coordination turn, return ONLY a single closed JSON object with exact keys "action", "proposal", and "escalation". Choose "accept", "reject", "counter", or "escalate". Supply proposal only for counter and escalation only for escalate; use null otherwise. Follow the supplied pact-response schema for proposal kinds and terms. Use null for omitted optional dependencies, upstreamTaskId, or partition taskIds; preserve explicit empty arrays. Return only the pact decision and permitted terms. Execution identity, credentials, lease tokens, participant binding, request IDs, and pact state belong to the runner and must never appear in the response.';
+
 const CODEX_QA_REPORT_DIRECTIVE =
   'Codex structured output directive: for this QA turn, return ONLY a single closed JSON object with exact keys "verdict" ("QA_PASS" or "QA_FAIL"), "criteriaChecks", "commandEvidence", and "findings" — no surrounding prose and no extra or authority keys. Every criteriaChecks item must include "criterion" (string), "passed" (boolean), and "evidence" (string). Every commandEvidence item must include "command" (string), "exitCode" (integer), and "evidence" (string). Every findings item must include "id" (string), "severity" ("P1"|"P2"|"P3"), "filePath" (string or null), "line" (integer >= 1 or null), "inDiff" (boolean), "title" (string), and "detail" (string), even for QA_FAIL. Preserve the genuine verdict, failed commands/criteria, and substantive findings intact, grounded strictly in real evidence — no defaults, invented evidence, dropped failures, pass coercion, provider-supplied authority fields, or retries. Record only authoritative verification commands in commandEvidence (exclude ad hoc exploratory rg/grep/diff probes whose exitCode 1 merely reflects no matches or expected text differences, while never dropping genuine verification failures).';
 
@@ -37,11 +42,11 @@ const OPTIONAL_PEER_RELATION_KEYS = [
 ] as const;
 
 function isCodexChildObservation(turn: ProviderTurnRequest): boolean {
-  return turn.role === 'planner' && turn.allowNoAction === true;
+  return turn.role === 'planner' && !isCoordination(turn) && turn.allowNoAction === true;
 }
 
 function isCodexOrdinaryPlanner(turn: ProviderTurnRequest): boolean {
-  return turn.role === 'planner' && !isCodexChildObservation(turn);
+  return turn.role === 'planner' && !isCoordination(turn) && !isCodexChildObservation(turn);
 }
 
 function codexPlannerPrompt(prompt: string): string {
@@ -108,6 +113,32 @@ function normalizeCodexPlannerOutcome(outcome: Record<string, unknown>): Record<
     normalized.peerRelations = normalizePeerRelations(normalized.peerRelations);
   }
   return normalized;
+}
+
+/** Remove only pact fields made nullable by Codex's all-properties-required wire format. */
+function normalizeCodexPactOutcome(value: unknown): Record<string, unknown> {
+  const parsed = parseOutcomeJson(value);
+  if (!isPlainObject(parsed))
+    throw new InvalidProviderOutcome('codex did not return a structured planner outcome');
+  const outcome = withoutOptionalNulls(parsed, ['proposal', 'escalation']);
+  const proposal = outcome.proposal;
+  if (!isPlainObject(proposal) || !isPlainObject(proposal.terms)) return outcome;
+  let terms = { ...proposal.terms };
+  if (proposal.kind === 'deduplicate') terms = withoutOptionalNulls(terms, ['dependencies']);
+  if (
+    (proposal.kind === 'sequence' || proposal.kind === 'deduplicate') &&
+    Array.isArray(terms.dependencies)
+  ) {
+    terms.dependencies = terms.dependencies.map((item) =>
+      isPlainObject(item) ? withoutOptionalNulls(item, ['upstreamTaskId']) : item,
+    );
+  }
+  if (proposal.kind === 'partition' && Array.isArray(terms.partitions)) {
+    terms.partitions = terms.partitions.map((item) =>
+      isPlainObject(item) ? withoutOptionalNulls(item, ['taskIds']) : item,
+    );
+  }
+  return { ...outcome, proposal: { ...proposal, terms } };
 }
 
 function unwrapCodexObservationOutcome(value: unknown): Record<string, unknown> {
@@ -291,6 +322,31 @@ function nullable(schema: Record<string, unknown>) {
   return { anyOf: [schema, { type: 'null' }] };
 }
 
+/** Codex supports a closed, all-required wire shape; runtime enforces pact conditionals. */
+function codexPactSchema(schema: Record<string, unknown>): Record<string, unknown> {
+  if (schema.type === 'object') {
+    const required = schema.required as string[];
+    const properties = schema.properties as Record<string, Record<string, unknown>>;
+    return closed(
+      Object.fromEntries(
+        Object.entries(properties).map(([key, value]) => {
+          const field = codexPactSchema(value);
+          return [key, required.includes(key) ? field : nullable(field)];
+        }),
+      ),
+    );
+  }
+  const alternatives = schema.oneOf ?? schema.anyOf;
+  if (Array.isArray(alternatives)) return { anyOf: alternatives.map(codexPactSchema) };
+  if (schema.const !== undefined) return { type: schema.type, enum: [schema.const] };
+  if (schema.type === 'array')
+    return { ...schema, items: codexPactSchema(schema.items as Record<string, unknown>) };
+  const wireSchema = { ...schema };
+  // Pact patterns use lookaround, which Codex rejects. Keep full string checks in runtime.
+  if (schema.type === 'string') delete wireSchema.pattern;
+  return wireSchema;
+}
+
 async function writeOutputSchemaArgs(args: string[], prefix: string, schema: unknown) {
   const dir = await mkdtemp(join(tmpdir(), prefix));
   const path = join(dir, 'schema.json');
@@ -434,28 +490,44 @@ export class CodexDriver extends StreamingDriver {
             isReview(turn) ? 'read-only' : 'workspace-write',
           ];
           if (turn.role !== 'worker') args.push('--ephemeral');
-          return turn.role === 'planner'
-            ? plannerArgs(args, isCodexChildObservation(turn))
-            : turn.role === 'qa'
-              ? qaArgs(args)
-              : [...args, '-'];
+          return isCoordination(turn)
+            ? writeOutputSchemaArgs(
+                args,
+                'postbox-pact-',
+                codexPactSchema(PlannerPactResponseSchema),
+              )
+            : turn.role === 'planner'
+              ? plannerArgs(args, isCodexChildObservation(turn))
+              : turn.role === 'qa'
+                ? qaArgs(args)
+                : [...args, '-'];
         },
         prompt: (turn) =>
-          isCodexChildObservation(turn)
-            ? codexObservationPrompt(turn.prompt)
-            : isCodexOrdinaryPlanner(turn)
-              ? codexPlannerPrompt(turn.prompt)
-              : turn.role === 'qa'
-                ? codexQaPrompt(turn.prompt)
-                : turn.prompt,
+          isCoordination(turn)
+            ? `${CODEX_COORDINATION_DIRECTIVE}\n\n${turn.prompt}`
+            : isCodexChildObservation(turn)
+              ? codexObservationPrompt(turn.prompt)
+              : isCodexOrdinaryPlanner(turn)
+                ? codexPlannerPrompt(turn.prompt)
+                : turn.role === 'qa'
+                  ? codexQaPrompt(turn.prompt)
+                  : turn.prompt,
         validateOutcome: (turn, value) =>
-          isCodexChildObservation(turn)
-            ? validatedOutcome('codex', 'planner', unwrapCodexObservationOutcome(value), true)
-            : isCodexOrdinaryPlanner(turn)
-              ? normalizeCodexPlannerOutcome(validatedOutcome('codex', 'planner', value, false))
-              : turn.role === 'qa'
-                ? validateCodexQaOutcome(value)
-                : validatedOutcome('codex', turn.role, value, turn.allowNoAction),
+          turn.mode === 'coordination'
+            ? validatedOutcome(
+                'codex',
+                turn.role,
+                normalizeCodexPactOutcome(value),
+                false,
+                turn.mode,
+              )
+            : isCodexChildObservation(turn)
+              ? validatedOutcome('codex', 'planner', unwrapCodexObservationOutcome(value), true)
+              : isCodexOrdinaryPlanner(turn)
+                ? normalizeCodexPlannerOutcome(validatedOutcome('codex', 'planner', value, false))
+                : turn.role === 'qa'
+                  ? validateCodexQaOutcome(value)
+                  : validatedOutcome('codex', turn.role, value, turn.allowNoAction, turn.mode),
         read: readCodexTurn,
       },
       options,
