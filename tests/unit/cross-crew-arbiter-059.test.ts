@@ -1977,4 +1977,254 @@ describe('059 HybridPeerArbiter bilateral negotiation policy', () => {
       ]);
     },
   );
+
+  describe('bilateral agreement regression coverage', () => {
+    function asOtherParticipant(input: CrossCrewPlanContext) {
+      input.runId = 'run-a';
+      input.runCreatedAt = input.blackboard.entries[0]!.createdAt;
+      input.plan = {
+        tasks: [{ ...task('schema'), territory: ['src/billing'], contracts: ['BillingLedger'] }],
+      };
+      return input;
+    }
+
+    function acceptedDeduplication(
+      dependencies: 'omitted' | 'empty',
+      olderProposer = false,
+      additionalOverlappingTask = false,
+    ) {
+      const input = overlapping('partition');
+      if (olderProposer) {
+        input.runCreatedAt = '2026-12-20T09:00:00.000Z';
+        input.blackboard.entries[1]!.createdAt = input.runCreatedAt;
+      }
+      if (additionalOverlappingTask) {
+        if (olderProposer) {
+          input.blackboard.entries[0]!.tasks[1]!.territory = ['src/billing'];
+        } else {
+          input.plan.tasks[1]!.territory = ['src/billing'];
+          input.blackboard.entries[1]!.tasks[1]!.territory = ['src/billing'];
+        }
+      }
+      const pact = proposed(input).pacts[0]!;
+      const event = response(input, pact, 'counter');
+      if (event.event.kind !== 'pact_response' || event.event.action !== 'counter')
+        throw new Error('Expected counter');
+      event.event.proposal = {
+        kind: 'deduplicate',
+        terms: {
+          reason: 'Reuse the older participant implementation',
+          taskIds: [olderProposer ? 'persisted-run-a-schema' : 'persisted-run-b-billing'],
+          ...(dependencies === 'empty' ? { dependencies: [] } : {}),
+        },
+      };
+      const counter = bilateral.evaluateEvent(event);
+      if (counter.kind !== 'negotiate_pact') throw new Error('Expected deduplication counter');
+      const accepted = eventApplied(response(input, counter.pacts[0]!, 'accept'));
+      input.pacts = JSON.parse(JSON.stringify(accepted.pacts));
+      input.dependencies = accepted.dependencies;
+      delete input.plan.peerRelations;
+      return input;
+    }
+
+    it('projects counter details from a full typed pact without replacing ledger metadata', () => {
+      const input = overlapping('partition');
+      const pact = proposed(input).pacts[0]!;
+      const event = response(input, pact, 'counter');
+      if (event.event.kind !== 'pact_response' || event.event.action !== 'counter')
+        throw new Error('Expected counter');
+      const fullPact: Extract<CrossCrewPact, { kind: 'shared_contract' }> = {
+        ...pact,
+        kind: 'shared_contract',
+        terms: { reason: 'Agree on the common API', contracts: ['BillingLedger'] },
+        pactId: 'replacement-pact',
+        tenantId: 'replacement-tenant',
+        scopeId: 'replacement-scope',
+        proposerRunId: 'replacement-proposer',
+        targetRunId: 'replacement-target',
+        arbiterMode: 'team_lead',
+        expiresAt: '2026-12-21T12:01:30.000Z',
+        createdAt: '2026-12-19T12:00:00.000Z',
+        decidedBy: 'replacement-decider',
+      };
+      event.event.proposal = fullPact;
+      const original = structuredClone(event);
+      const result = bilateral.evaluateEvent(event);
+      if (result.kind !== 'negotiate_pact') throw new Error('Expected countered pact');
+      const counter = result.pacts[0]!;
+      expect(counter).toMatchObject({
+        pactId: pact.pactId,
+        tenantId: pact.tenantId,
+        scopeId: pact.scopeId,
+        proposerRunId: pact.proposerRunId,
+        targetRunId: pact.targetRunId,
+        arbiterMode: pact.arbiterMode,
+        expiresAt: pact.expiresAt,
+        createdAt: pact.createdAt,
+        state: 'countered',
+        round: 2,
+        updatedAt: event.now,
+      });
+      expect(counter.decidedBy).toBe(pact.decidedBy);
+      expect(event).toStrictEqual(original);
+      expect(bilateral.evaluateEvent(timeout(input, counter, '2026-12-20T12:01:29.999Z'))).toEqual({
+        kind: 'allow',
+      });
+      expect(eventApplied(timeout(input, counter)).pacts[0]).toMatchObject({
+        kind: 'sequence',
+        state: 'accepted',
+        expiresAt: deadline,
+      });
+    });
+
+    describe.each(['partition', 'shared_contract'] as const)(
+      'opposite participant %s declaration',
+      (kind) => {
+        function declaredFromOtherParticipant() {
+          const input = overlapping(kind);
+          const accepted = eventApplied(response(input, proposed(input).pacts[0]!, 'accept'));
+          input.pacts = accepted.pacts;
+          asOtherParticipant(input);
+          input.plan.peerRelations = [
+            {
+              kind,
+              targetRunId: 'run-b',
+              territory: ['src/billing'],
+              contracts: ['BillingLedger'],
+            },
+          ];
+          return input;
+        }
+
+        it('does not reuse changed declared agreement terms', () => {
+          const input = declaredFromOtherParticipant();
+          const relation = input.plan.peerRelations![0]!;
+          if (kind === 'shared_contract') relation.contracts = ['ChangedLedger'];
+          else relation.territory = ['src/billing/different'];
+          const result = proposed(input);
+          expect(result.pacts[0]!.pactId).not.toBe(input.pacts[0]!.pactId);
+        });
+
+        it('does not reuse an explicitly changed decision reason', () => {
+          const input = declaredFromOtherParticipant();
+          input.plan.peerRelations![0]!.reason = 'A different coordination agreement';
+          expect(proposed(input).pacts[0]!.pactId).not.toBe(input.pacts[0]!.pactId);
+        });
+
+        it('does not extend the reverse declaration to a newly added overlapping task', () => {
+          const input = declaredFromOtherParticipant();
+          input.plan.tasks.push({
+            ...task('new'),
+            territory: ['src/billing'],
+            contracts: ['BillingLedger'],
+          });
+          input.blackboard.entries[0]!.tasks.push({
+            ...run('run-a', input.runCreatedAt, ['new']).tasks[0]!,
+            territory: ['src/billing'],
+            contracts: ['BillingLedger'],
+          });
+          expect(proposed(input).blockedTaskIds).toContain('persisted-run-a-new');
+        });
+
+        it('does not grandfather expanded overlap under the unchanged reverse declaration', () => {
+          const input = overlapping(kind);
+          input.plan.tasks[0]!.territory!.push('src/extra');
+          input.blackboard.entries[1]!.tasks[0]!.territory.push('src/extra');
+          const accepted = eventApplied(response(input, proposed(input).pacts[0]!, 'accept'));
+          input.pacts = accepted.pacts;
+          asOtherParticipant(input);
+          input.plan.tasks[0]!.territory = ['src'];
+          input.plan.peerRelations = [
+            {
+              kind,
+              targetRunId: 'run-b',
+              territory: ['src/billing'],
+              contracts: ['BillingLedger'],
+            },
+          ];
+          expect(proposed(input).blockedTaskIds).toEqual(['persisted-run-a-schema']);
+        });
+
+        it.each([undefined, 'Share the billing implementation'])(
+          'reuses the accepted agreement with reason %s',
+          (reason) => {
+            const input = overlapping(kind);
+            input.plan.peerRelations![0]!.reason = reason;
+            const accepted = eventApplied(response(input, proposed(input).pacts[0]!, 'accept'));
+            input.pacts = JSON.parse(JSON.stringify(accepted.pacts));
+            asOtherParticipant(input);
+            input.plan.peerRelations = [
+              {
+                kind,
+                targetRunId: 'run-b',
+                territory: ['src/billing'],
+                contracts: ['BillingLedger'],
+                ...(reason === undefined ? {} : { reason }),
+              },
+            ];
+            const original = structuredClone(input);
+            expect(bilateral.evaluatePlan(input)).toEqual({ kind: 'allow' });
+            expect(input).toStrictEqual(original);
+          },
+        );
+      },
+    );
+
+    describe.each(['omitted', 'empty'] as const)(
+      'accepted deduplication with %s dependencies',
+      (dependencies) => {
+        it.each([false, true])(
+          'covers only selected deduplication IDs when olderProposer=%s',
+          (olderProposer) => {
+            const input = acceptedDeduplication(dependencies, olderProposer, true);
+            expect(proposed(input).blockedTaskIds).toEqual([
+              olderProposer ? 'persisted-run-b-billing' : 'persisted-run-b-docs',
+            ]);
+            asOtherParticipant(input);
+            if (olderProposer)
+              input.plan.tasks.push({
+                ...task('unrelated'),
+                territory: ['src/billing'],
+                contracts: [],
+              });
+            expect(proposed(input).blockedTaskIds).toEqual([
+              olderProposer ? 'persisted-run-a-unrelated' : 'persisted-run-a-schema',
+            ]);
+          },
+        );
+
+        it('does not let a deduplication acceptance cover a new task', () => {
+          const input = acceptedDeduplication(dependencies);
+          input.plan.tasks.push({ ...task('new'), territory: ['src/billing'], contracts: [] });
+          input.blackboard.entries[1]!.tasks.push({
+            ...run('run-b', input.runCreatedAt, ['new']).tasks[0]!,
+            territory: ['src/billing'],
+            contracts: [],
+          });
+          expect(proposed(input).blockedTaskIds).toEqual(['persisted-run-b-new']);
+        });
+
+        it('does not let a deduplication acceptance cover expanded overlap on a selected task', () => {
+          const input = acceptedDeduplication(dependencies);
+          input.blackboard.entries[0]!.tasks[0]!.territory.push('src/extra');
+          input.plan.tasks[0]!.territory = ['src'];
+          expect(proposed(input).blockedTaskIds).toEqual(['persisted-run-b-billing']);
+        });
+
+        it.each([false, true])(
+          'covers unchanged amendments on both sides when olderProposer=%s',
+          (olderProposer) => {
+            const input = acceptedDeduplication(dependencies, olderProposer);
+            input.now = '2026-12-21T12:00:00.000Z';
+            expect(input.dependencies).toEqual([]);
+            const original = structuredClone(input);
+            expect(bilateral.evaluatePlan(input)).toEqual({ kind: 'allow' });
+            expect(input).toStrictEqual(original);
+            asOtherParticipant(input);
+            expect(bilateral.evaluatePlan(input)).toEqual({ kind: 'allow' });
+          },
+        );
+      },
+    );
+  });
 });

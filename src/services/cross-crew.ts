@@ -508,6 +508,57 @@ function bilateralDetails(
   };
 }
 
+/** A declaration may repeat either the initial offer or the final bilateral agreement. */
+function matchesAcceptedBilateralDeclaration(
+  context: CrossCrewPlanContext,
+  relation: PeerRelationDeclaration,
+  pact: CrossCrewPact,
+  selected: CrossCrewPactParticipantScope[],
+): boolean {
+  const participants = pactParticipants(pact);
+  if (pact.proposerRunId === context.runId) {
+    // Keep recognizing the original offer after a counter changes the accepted kind.
+    const original = bilateralDetails(context, relation, participants);
+    if (pact.pactId === recordId('pact', context, [context.runId, relation.targetRunId, original]))
+      return true;
+  }
+  // Generated reasons mention the recipient, so only an explicitly repeated reason
+  // is a constraint when comparing the agreement from the other participant's side.
+  if (relation.reason !== undefined && relation.reason !== pact.terms.reason) return false;
+  if (relation.kind === 'shared_contract' && pact.kind === 'shared_contract') {
+    const contracts =
+      relation.contracts ??
+      participants.flatMap((participant) => participant.tasks.flatMap((task) => task.contracts));
+    return isDeepStrictEqual(sortedUnique(contracts), sortedUnique(pact.terms.contracts));
+  }
+  if (relation.kind === 'partition' && pact.kind === 'partition') {
+    const local = selected.find(({ runId }) => runId === context.runId)!;
+    const original = participants.find(({ runId }) => runId === context.runId)!;
+    const territory = sortedUnique(
+      normalizeTerritory(
+        relation.territory ??
+          original.tasks
+            .filter((task) => local.tasks.some(({ taskId }) => taskId === task.taskId))
+            .flatMap((task) => task.territory),
+      ),
+    );
+    // Partition declarations describe the declaring participant's allocation. Never
+    // apply that territory to the original proposer when recognizing a reverse offer.
+    return (
+      local.tasks.length > 0 &&
+      local.tasks.every((task) =>
+        pact.terms.partitions.some(
+          (partition) =>
+            partition.runId === context.runId &&
+            (partition.taskIds === undefined || partition.taskIds.includes(task.taskId)) &&
+            isDeepStrictEqual(territory, sortedUnique(normalizeTerritory(partition.territory))),
+        ),
+      )
+    );
+  }
+  return false;
+}
+
 function pactDependencyTerms(pact: CrossCrewPact): CrossCrewDependencyTerms[] {
   return pact.kind === 'sequence' || pact.kind === 'deduplicate'
     ? (pact.terms.dependencies ?? [])
@@ -540,6 +591,9 @@ function validateCounter(
   const [older, newer] = participants;
   const knownTask = (participant: CrossCrewPactParticipantScope, taskId: string) =>
     participant.tasks.some((task) => task.taskId === taskId);
+  // A full pact is structurally assignable as a proposal. Copy only its validated
+  // details so caller-supplied identity, timestamps and decision metadata stay out.
+  let result: Exclude<CrossCrewPactDetails, { kind: 'escalate' }>;
   switch (proposal.kind) {
     case 'sequence':
     case 'deduplicate': {
@@ -567,6 +621,10 @@ function validateCounter(
           proposal.terms.taskIds.some((taskId) => !knownTask(newer!, taskId)))
       )
         return invalid();
+      result =
+        proposal.kind === 'sequence'
+          ? { kind: 'sequence', terms: structuredClone(proposal.terms) }
+          : { kind: 'deduplicate', terms: structuredClone(proposal.terms) };
       break;
     }
     case 'partition':
@@ -585,14 +643,15 @@ function validateCounter(
       )
         return invalid();
       for (const partition of proposal.terms.partitions) normalizeTerritory(partition.territory);
+      result = { kind: 'partition', terms: structuredClone(proposal.terms) };
       break;
     case 'shared_contract':
       if (!strings(proposal.terms.contracts)) return invalid();
+      result = { kind: 'shared_contract', terms: structuredClone(proposal.terms) };
       break;
     default:
       return invalid();
   }
-  const result = structuredClone(proposal);
   result.terms.participants = structuredClone(participants);
   if (result.kind === 'partition') {
     for (const partition of result.terms.partitions) {
@@ -655,7 +714,20 @@ function bilateralCoversOverlap(
     .find((entry) => entry.runId === peerRunId)
     ?.tasks.find((task) => task.taskId === peer.taskId);
   if (!previousLocal || !previousPeer) return false;
-  if (pact.kind === 'sequence' || pact.kind === 'deduplicate') {
+  if (pact.kind === 'deduplicate') {
+    const newer = participants[1]!;
+    const redundant = newer.runId === context.runId ? local : peer;
+    if (
+      redundant.taskId === undefined ||
+      !pact.terms.taskIds.includes(redundant.taskId) ||
+      !pact.terms.taskIds.every((taskId) => newer.tasks.some((task) => task.taskId === taskId))
+    )
+      return false;
+  }
+  if (
+    pact.kind === 'sequence' ||
+    (pact.kind === 'deduplicate' && pact.terms.dependencies?.length)
+  ) {
     const dependencies = pactDependencyTerms(pact);
     const persisted = existingDependencyTerms(context);
     if (
@@ -1102,20 +1174,19 @@ export class HybridPeerArbiter implements CrossCrewArbiter {
         peer,
         relation.taskKeys ?? context.plan.tasks.map((task) => task.key),
       );
-      // Reconstruct the original declaration against its durable scopes. Harmless scope
-      // changes must not reopen an agreement, including one accepted after a counter.
+      // Accepted agreements bind both participants, including harmless scope changes
+      // and an original offer that was resolved by a counter.
       const covered = context.pacts.some((pact) => {
         if (
           pact.state !== 'accepted' ||
           !pact.terms.participants ||
           pact.tenantId !== context.tenantId ||
           pact.scopeId !== context.scopeId ||
-          pact.proposerRunId !== context.runId ||
-          pact.targetRunId !== peer.runId
+          ![pact.proposerRunId, pact.targetRunId].includes(context.runId) ||
+          ![pact.proposerRunId, pact.targetRunId].includes(peer.runId)
         )
           return false;
-        const original = bilateralDetails(context, relation, pactParticipants(pact));
-        if (pact.pactId !== recordId('pact', context, [context.runId, peer.runId, original]))
+        if (!matchesAcceptedBilateralDeclaration(context, relation, pact, participants))
           return false;
         const local = participants.find(({ runId }) => runId === context.runId)!;
         const remote = participants.find(({ runId }) => runId === peer.runId)!;
