@@ -2427,9 +2427,10 @@ export class SharedService {
   }
   /** Server-owned observation only; neither timeout nor reboot establishes process cessation. */
   private observeConnections() {
+    // Timeout failures are isolated before session, lease and recovery observation.
+    this.crossCrewRuntime.sweepTimeouts();
     const notifyScopes = new Set<string>();
     this.store.transaction(() => {
-      this.crossCrewRuntime.sweepTimeouts();
       const nowDate = this.clock.now();
       const nowMs = nowDate.getTime();
       const now = nowDate.toISOString();

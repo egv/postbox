@@ -251,6 +251,26 @@ export class CrossCrewPacts {
     });
   }
 
+  /** One coordinator timeout commits independently; failed transitions remain retryable. */
+  expire(scopeId: string, pactId: string): CrossCrewPact | undefined {
+    return this.store.transaction(() => {
+      this.scope(scopeId);
+      const pact = this.store.getCrossCrewPact(this.tenantId, scopeId, pactId);
+      if (
+        !pact ||
+        !['proposed', 'countered', 'rejected'].includes(pact.state) ||
+        time(pact.expiresAt) > this.clock.now().getTime()
+      )
+        return undefined;
+      return this.transition(scopeId, pact.proposerRunId, {
+        kind: 'pact_timeout',
+        pactId: pact.pactId,
+        expectedState: pact.state,
+        expectedRound: pact.round,
+      });
+    });
+  }
+
   /** A terminal pact is never reconsidered; a failed sweep leaves all its writes rolled back. */
   sweepTimeouts(scopeId: string): CrossCrewPact[] {
     return this.store.transaction(() => {

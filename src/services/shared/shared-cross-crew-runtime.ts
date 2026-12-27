@@ -15,6 +15,7 @@ import type {
   SharedScopeRecord,
 } from '../../domain/shared';
 import type { Task } from '../../domain/types';
+import { logger } from '../../obs/logger';
 import { canonicalCrewPayload, type Store } from '../../store/store';
 import { CrossCrewPacts, type CrossCrewPactRun } from '../cross-crew-pacts';
 import type { SharedRunContext } from './shared-context';
@@ -157,17 +158,29 @@ export class SharedCrossCrewRuntime {
   sweepTimeouts(): void {
     const now = this.clock.now().getTime();
     for (const scope of this.store.listSharedScopes(this.tenantId)) {
-      if (
-        scope.enabled &&
-        this.store
-          .listCrossCrewPacts(this.tenantId, scope.scopeId)
-          .some(
-            (pact) =>
-              ['proposed', 'countered', 'rejected'].includes(pact.state) &&
-              Date.parse(pact.expiresAt) <= now,
-          )
-      )
-        this.pacts.sweepTimeouts(scope.scopeId);
+      if (!scope.enabled) continue;
+      for (const pact of this.store.listCrossCrewPacts(this.tenantId, scope.scopeId)) {
+        if (
+          !['proposed', 'countered', 'rejected'].includes(pact.state) ||
+          !(Date.parse(pact.expiresAt) <= now)
+        )
+          continue;
+        try {
+          // Re-read and validate under this pact's own transaction. An unavailable
+          // participant must not block other pacts, even in the same scope.
+          this.pacts.expire(scope.scopeId, pact.pactId);
+        } catch (error) {
+          logger.warn(
+            {
+              tenantId: this.tenantId,
+              scopeId: scope.scopeId,
+              pactId: pact.pactId,
+              code: error instanceof PostboxError ? error.code : 'INTERNAL',
+            },
+            'Cross-crew pact timeout deferred',
+          );
+        }
+      }
     }
   }
 

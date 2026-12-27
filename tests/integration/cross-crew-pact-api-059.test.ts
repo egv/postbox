@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CrossCrewPact } from '../../src/domain/cross-crew';
 import type { SharedPactProposeInput } from '../../src/domain/shared';
 import { installPactQuestionProjection, pactHarness } from '../helpers/cross-crew-pact-059';
@@ -12,6 +12,7 @@ describe.each(['memory', 'sqlite'] as const)('%s real pact API', (kind) => {
     h = await pactHarness(kind);
   });
   afterEach(async () => {
+    vi.restoreAllMocks();
     await h?.close();
   });
   const metadata = (runId: string) => h.store.getSharedRun(tenant, runId)!;
@@ -311,6 +312,113 @@ describe.each(['memory', 'sqlite'] as const)('%s real pact API', (kind) => {
         expect(h.store.listTaskDecisions(tenant, runId)).toHaveLength(1);
         expect(metadata(runId).questions ?? []).toEqual([]);
       }
+    },
+  );
+
+  it.each([
+    { scopeId: 'scope', failure: 'quarantined participant' },
+    { scopeId: 'other-scope', failure: 'quarantined participant' },
+    { scopeId: 'scope', failure: 'decision persistence failure' },
+    { scopeId: 'other-scope', failure: 'decision persistence failure' },
+  ])(
+    'keeps observation and unrelated $scopeId timeout transitions progressing after $failure',
+    async ({ scopeId, failure }) => {
+      const failedPact = await propose();
+      const failedAssignment = await h.claimResponse(failedPact);
+      const replacements = new Map<string, string>([
+        [failedPact.pactId, 'healthy-pact-' + scopeId],
+        [h.older, 'healthy-older-' + scopeId],
+        [h.newer, 'healthy-newer-' + scopeId],
+        ...[h.older, h.newer].flatMap((runId) =>
+          h.store.listTasks(runId).map((task) => [task.id, 'healthy-' + task.id] as const),
+        ),
+      ]);
+      const copy = <T>(value: T): T => {
+        let json = JSON.stringify(value);
+        for (const [before, after] of replacements) json = json.replaceAll(before, after);
+        return JSON.parse(json) as T;
+      };
+      // Independent persisted graphs share the real coordinator/store. Only
+      // identity bindings change; all timeout policy and scheduling remain real.
+      for (const runId of [h.older, h.newer]) {
+        h.store.insertCrewRun(copy(h.store.getCrewRun(tenant, runId)!));
+        for (const task of h.store.listTasks(runId)) h.store.insertTask(copy(task));
+        const run = copy(metadata(runId));
+        run.scopeId = scopeId;
+        run.coordination!.assignments = [];
+        run.coordination!.invitations = [];
+        run.coordination!.quarantines = [];
+        run.memberIdentities = [];
+        h.store.putSharedRun(run);
+      }
+      const healthyPact = { ...copy(failedPact), scopeId };
+      h.store.putCrossCrewPact(healthyPact);
+      let repair: () => void;
+      if (failure === 'quarantined participant') {
+        const quarantined = metadata(h.older);
+        quarantined.reconciliation = { blocked: 'repository_revoked', decisions: {} };
+        h.store.putSharedRun(quarantined);
+        repair = () => {
+          const current = metadata(h.older);
+          delete current.reconciliation;
+          h.store.putSharedRun(current);
+        };
+      } else {
+        const insert = h.store.insertTaskDecision.bind(h.store);
+        const fault = vi.spyOn(h.store, 'insertTaskDecision').mockImplementation((decision) => {
+          insert(decision);
+          if (decision.crewRunId === h.newer) throw new Error('forced decision write failure');
+        });
+        repair = () => fault.mockRestore();
+      }
+      const heldTasks = h.store.listTasks(h.newer);
+      const holds = metadata(h.newer).pactHolds;
+      const failedInvitations = metadata(h.older).coordination!.invitations;
+      h.clock.advanceMs(Date.parse(failedPact.expiresAt) - h.clock.now().getTime() + 1);
+
+      for (let pass = 0; pass < 2; pass++) {
+        await expect(h.service.webhooks.runOnce()).resolves.toBeUndefined();
+        expect(h.store.getSharedSession(tenant, h.session.sessionId)?.status).toBe('suspect');
+        expect(
+          metadata(h.older).coordination!.assignments.find(
+            (row) => row.assignmentId === failedAssignment.assignmentId,
+          )?.state,
+        ).toBe('suspect');
+        expect(h.store.getCrossCrewPact(tenant, 'scope', failedPact.pactId)).toEqual(failedPact);
+        expect(h.store.listTasks(h.newer)).toEqual(heldTasks);
+        expect(metadata(h.newer).pactHolds).toEqual(holds);
+        expect(metadata(h.older).coordination!.invitations).toEqual(failedInvitations);
+        for (const runId of [h.older, h.newer])
+          expect(h.store.listTaskDecisions(tenant, runId)).toEqual([]);
+        expect(h.store.getCrossCrewPact(tenant, scopeId, healthyPact.pactId)).toMatchObject({
+          state: 'accepted',
+          kind: 'sequence',
+        });
+        expect(h.store.listCrossCrewDependencies(tenant, scopeId)).toHaveLength(1);
+        expect(
+          h.store.listCrossCrewDependencies(tenant, 'scope', { dependentRunId: h.newer }),
+        ).toEqual([]);
+        for (const runId of [healthyPact.proposerRunId, healthyPact.targetRunId])
+          expect(h.store.listTaskDecisions(tenant, runId)).toHaveLength(1);
+      }
+
+      repair();
+      await h.service.webhooks.runOnce();
+      await h.service.webhooks.runOnce();
+      expect(h.store.getCrossCrewPact(tenant, 'scope', failedPact.pactId)).toMatchObject({
+        state: 'accepted',
+        kind: 'sequence',
+      });
+      expect(
+        h.store.listCrossCrewDependencies(tenant, 'scope', { dependentRunId: h.newer }),
+      ).toHaveLength(1);
+      expect(
+        h.store.listCrossCrewDependencies(tenant, scopeId, {
+          dependentRunId: healthyPact.proposerRunId,
+        }),
+      ).toHaveLength(1);
+      for (const runId of [h.older, h.newer, healthyPact.proposerRunId, healthyPact.targetRunId])
+        expect(h.store.listTaskDecisions(tenant, runId)).toHaveLength(1);
     },
   );
 

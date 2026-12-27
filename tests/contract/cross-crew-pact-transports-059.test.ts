@@ -37,7 +37,7 @@ describe.each(['memory', 'sqlite'] as const)('%s pact transport parity', (kind) 
   });
 
   async function pair(
-    operation: PactOperation,
+    operation: PactOperation | 'status',
     input: object,
     status = 200,
     bearer: string | null = tokens.contributor,
@@ -321,6 +321,36 @@ describe.each(['memory', 'sqlite'] as const)('%s pact transport parity', (kind) 
     ).toBeUndefined();
     for (const runId of [h.older, h.newer])
       expect(h.store.listTaskDecisions(tenant, runId)).toEqual([]);
+  });
+
+  it('keeps observation and transport fencing available when a quarantined pact cannot expire', async () => {
+    const pact = (await pair('pact_propose', h.proposeInput())) as unknown as CrossCrewPact;
+    const assignment = await h.claimResponse(pact);
+    const response = h.respondInput(pact, assignment);
+    h.store.putSharedRun({
+      ...h.store.getSharedRun(tenant, h.older)!,
+      reconciliation: { blocked: 'repository_revoked', decisions: {} },
+    });
+    h.clock.advanceMs(Date.parse(pact.expiresAt) - h.clock.now().getTime() + 1);
+
+    for (let pass = 0; pass < 2; pass++) {
+      await expect(h.service.webhooks.runOnce()).resolves.toBeUndefined();
+      expect(h.store.getSharedSession(tenant, h.session.sessionId)?.status).toBe('suspect');
+      expect(h.store.getCrossCrewPact(tenant, 'scope', pact.pactId)).toEqual(pact);
+      expect(h.store.listCrossCrewDependencies(tenant, 'scope')).toEqual([]);
+      for (const runId of [h.older, h.newer])
+        expect(h.store.listTaskDecisions(tenant, runId)).toEqual([]);
+      expect(await pair('pact_respond', response, 403)).toMatchObject({ code: 'FORBIDDEN' });
+      expect(await pair('pact_propose', h.proposeInput(), 409)).toMatchObject({
+        code: 'STALE_ASSIGNMENT',
+      });
+      await pair(
+        'status',
+        { contractVersion: '1.0', correlationId: 'unrelated-status', runId: h.newer },
+        200,
+        tokens.operator,
+      );
+    }
   });
 
   it.each(['offline', 'quota paused'] as const)(
