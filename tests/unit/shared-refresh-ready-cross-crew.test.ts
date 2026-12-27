@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { loadConfig } from '../../src/config/config';
 import { FakeClock } from '../../src/domain/clock';
-import type { CrossCrewDependency } from '../../src/domain/cross-crew';
+import type { CrossCrewDependency, CrossCrewPact } from '../../src/domain/cross-crew';
 import type {
   DeliveryPullRequest,
   SharedAssignmentRecord,
@@ -419,6 +419,68 @@ describe.each(['memory', 'sqlite'] as const)(
       store = kind === 'memory' ? new MemoryStore() : new SqliteStore(':memory:');
       return harness(store);
     };
+
+    function pendingPact(h: Harness): CrossCrewPact {
+      return {
+        pactId: 'pending-pact',
+        tenantId,
+        scopeId: 'scope',
+        proposerRunId: 'dependent',
+        targetRunId: 'peer',
+        arbiterMode: 'hybrid',
+        state: 'proposed',
+        round: 1,
+        createdAt: h.clock.now().toISOString(),
+        updatedAt: h.clock.now().toISOString(),
+        expiresAt: '2026-12-20T10:10:00.000Z',
+        kind: 'shared_contract',
+        terms: {
+          reason: 'Agree on a shared API',
+          contracts: ['API.v2'],
+          participants: ['peer', 'dependent'].map((runId) => ({
+            runId,
+            createdAt: store.getCrewRun(tenantId, runId)!.createdAt,
+            tasks: [{ taskId: runId + ':task-0', territory: [], contracts: [] }],
+          })),
+        },
+      };
+    }
+
+    it('honors durable pending pacts without a cached hold map while unrelated work stays ready', async () => {
+      const h = await setup();
+      h.seedRun('dependent', { taskCount: 2 });
+      store.putCrossCrewPact(pendingPact(h));
+      h.refresh();
+      expect(store.getTask(tenantId, 'dependent:task-0')?.state).toBe('blocked');
+      expect(store.getTask(tenantId, 'dependent:task-1')?.state).toBe('ready');
+      expect(store.getSharedRun(tenantId, 'dependent')).toMatchObject({
+        waitReason: 'waiting_on_peer_pact',
+        ownerNeeded: false,
+        coordination: {
+          invitations: [
+            expect.objectContaining({ kind: 'work', taskId: 'dependent:task-1', state: 'active' }),
+          ],
+        },
+      });
+      h.refresh();
+      expect(store.getTask(tenantId, 'dependent:task-0')?.state).toBe('blocked');
+      expect(store.getSharedRun(tenantId, 'dependent')!.coordination!.invitations).toHaveLength(1);
+    });
+
+    it('keeps task-specific dependencies after pact resolution and clears the peer wait only when ready', async () => {
+      const h = await setup();
+      prepareDependent(h);
+      store.putCrossCrewPact(pendingPact(h));
+      h.refresh();
+      const record = store.getCrossCrewPact(tenantId, 'scope', 'pending-pact')!;
+      store.putCrossCrewPact({ ...record, state: 'accepted' });
+      h.refresh();
+      expect(store.getTask(tenantId, 'dependent:task-0')?.state).toBe('blocked');
+      expect(store.getSharedRun(tenantId, 'dependent')?.waitReason).toBe('waiting_on_peer_run');
+      setUpstream(h, 'done');
+      h.refresh();
+      assertReady(h);
+    });
 
     it('satisfies a late dependency without PR metadata before evaluating task prerequisites', async () => {
       const h = await setup();

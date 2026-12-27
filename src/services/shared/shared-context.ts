@@ -1,4 +1,5 @@
 import type {
+  ArbiterDirective,
   CrossCrewArbiter,
   CrossCrewArbiterMode,
   CrossCrewDependency,
@@ -48,6 +49,7 @@ export interface SharedPlanArbitration {
   pacts: CrossCrewPact[];
   dependencies: CrossCrewDependency[];
   coordinationMode: CrossCrewArbiterMode;
+  negotiation?: Extract<ArbiterDirective, { kind: 'negotiate_pact' }>;
 }
 
 /** Planning ledger view shared without depending on the facade's inferred status type. */

@@ -799,6 +799,7 @@ const sharedRoles: Record<
 };
 const assignmentRoles: Record<SharedAssignmentKind, CanonicalSharedRole> = {
   planning: 'planner',
+  coordination: 'planner',
   work: 'worker',
   review: 'reviewer',
   qa: 'qa',
@@ -2399,6 +2400,7 @@ export class PoolInvitesService {
         );
       const work = assignment.kind === 'work' && task;
       const qa = assignment.kind === 'qa';
+      const pactCoordination = assignment.kind === 'coordination';
       const taskState = work
         ? this.workCanResume(
             task,
@@ -2442,35 +2444,39 @@ export class PoolInvitesService {
         });
       }
       if (work) store.updateTask({ ...work, state: taskState, claimedBy: null, updatedAt: at });
-      if (role === 'planner') metadata.planningState = planningState;
+      if (assignment.kind === 'planning') metadata.planningState = planningState;
 
       const correlationId = input.correlationId ?? newCorrelationId();
       if (taskState !== 'blocked') {
-        const target = qa
-          ? {
-              attempt: assignment.attempt,
-              reviewedIntegrationSha: assignment.reviewedIntegrationSha,
-            }
-          : task
+        const target = pactCoordination
+          ? { pactId: assignment.pactId, pactRound: assignment.pactRound }
+          : qa
             ? {
-                taskId: task.id,
-                attempt: task.attempt,
-                ...(work
-                  ? {}
-                  : {
-                      sourceDigest: invitation.sourceDigest,
-                      checksDigest: invitation.checksDigest,
-                    }),
+                attempt: assignment.attempt,
+                reviewedIntegrationSha: assignment.reviewedIntegrationSha,
               }
-            : { planningAttempt: metadata.planningAttempt };
+            : task
+              ? {
+                  taskId: task.id,
+                  attempt: task.attempt,
+                  ...(work
+                    ? {}
+                    : {
+                        sourceDigest: invitation.sourceDigest,
+                        checksDigest: invitation.checksDigest,
+                      }),
+                }
+              : { planningAttempt: metadata.planningAttempt };
         const label = task && metadata.taskLabels[task.id]!;
-        const kind = qa
-          ? 'qa_available'
-          : !task
-            ? 'planning_request'
-            : work
-              ? 'work_available'
-              : 'review_available';
+        const kind = pactCoordination
+          ? 'coordination_request'
+          : qa
+            ? 'qa_available'
+            : !task
+              ? 'planning_request'
+              : work
+                ? 'work_available'
+                : 'review_available';
         const sent = sharedServiceAccess(
           {
             credentialId: credential.id,
@@ -2492,7 +2498,13 @@ export class PoolInvitesService {
                 scopeId: scope.scopeId,
                 runId: metadata.runId,
                 kind,
-                summary: label ? label.title : qa ? 'Verify integrated run' : 'Scoped planning',
+                summary: label
+                  ? label.title
+                  : pactCoordination
+                    ? 'Respond to peer pact'
+                    : qa
+                      ? 'Verify integrated run'
+                      : 'Scoped planning',
                 createdAt: at,
                 ...(qa
                   ? { capabilities: [] }
@@ -2548,9 +2560,11 @@ export class PoolInvitesService {
         assignmentId: assignment.assignmentId,
         retryCost: 0,
         quota,
-        ...(input.taskId !== undefined && input.attempt !== undefined
-          ? { taskId: input.taskId, attempt: input.attempt, taskState }
-          : { planningAttempt: metadata.planningAttempt, planningState }),
+        ...(pactCoordination
+          ? { pactId: assignment.pactId!, pactRound: assignment.pactRound! }
+          : input.taskId !== undefined && input.attempt !== undefined
+            ? { taskId: input.taskId, attempt: input.attempt, taskState }
+            : { planningAttempt: metadata.planningAttempt, planningState }),
       };
     });
   }
@@ -2642,10 +2656,17 @@ export class PoolInvitesService {
 
   private currentAssignment(credential: SharedCredential, input: AssignmentAuthority, now: number) {
     const planning = input.planningAttempt !== undefined;
+    const pactCoordination = input.pactId !== undefined || input.pactRound !== undefined;
     if (
-      planning
-        ? input.taskId !== undefined || input.attempt !== undefined
-        : input.taskId === undefined || input.attempt === undefined
+      pactCoordination
+        ? !input.pactId ||
+          input.pactRound === undefined ||
+          planning ||
+          input.taskId !== undefined ||
+          input.attempt !== undefined
+        : planning
+          ? input.taskId !== undefined || input.attempt !== undefined
+          : input.taskId === undefined || input.attempt === undefined
     )
       throw new PostboxError('BAD_REQUEST', 'exactly one assignment target is required');
     const { store } = this.options;
@@ -2670,6 +2691,7 @@ export class PoolInvitesService {
       !coordination ||
       !assignment ||
       (assignment.kind === 'planning') !== planning ||
+      (assignment.kind === 'coordination') !== pactCoordination ||
       !leaseCurrent(assignment, now) ||
       assignment.runId !== input.runId ||
       assignment.scopeId !== scope.scopeId ||
@@ -2718,6 +2740,26 @@ export class PoolInvitesService {
       invitation.sessionId !== session.sessionId
     ) {
       throw staleAssignment();
+    }
+    if (assignment.kind === 'coordination') {
+      const pact = store.getCrossCrewPact(this.tenantId, scope.scopeId, input.pactId!);
+      if (
+        !scope.plannerPoolIds.includes(poolId) ||
+        !credential.permissions.includes('plan') ||
+        input.pactId !== assignment.pactId ||
+        input.pactId !== invitation.pactId ||
+        input.pactRound !== assignment.pactRound ||
+        input.pactRound !== invitation.pactRound ||
+        !pact ||
+        pact.round !== input.pactRound ||
+        !(
+          (pact.state === 'proposed' && pact.round === 1) ||
+          (pact.state === 'countered' && pact.round === 2)
+        ) ||
+        (pact.round === 1 ? pact.targetRunId : pact.proposerRunId) !== run.id
+      )
+        throw staleAssignment();
+      return { scope, session, metadata, coordination, assignment, member, invitation };
     }
     if (assignment.kind === 'qa') {
       // The v1 charter and quota contracts address QA using the run ID in taskId.

@@ -114,7 +114,7 @@ const scopeOptions = {
   evidenceOnlyPolicy: ref('EvidenceOnlyPolicy'),
   verificationPolicy: ref('VerificationPolicy'),
 };
-const assignmentKind = values('planning', 'work', 'review', 'qa');
+const assignmentKind = values('planning', 'coordination', 'work', 'review', 'qa');
 const waitReason = values(
   'none',
   'waiting_on_planner',
@@ -351,18 +351,38 @@ function withQaBinding(
 ) {
   return Type.Unsafe({
     ...schema,
-    properties: { ...schema.properties, kind: assignmentKind, [shaField]: gitSha },
+    properties: {
+      ...schema.properties,
+      kind: assignmentKind,
+      [shaField]: gitSha,
+      pactId: ref('Id'),
+      [schema === legacy.ClaimInput ? 'expectedPactRound' : 'pactRound']: Type.Integer({
+        minimum: 1,
+        maximum: 2,
+      }),
+    },
     allOf: [
       {
-        if: isQa,
+        if: { properties: { kind: { const: 'coordination' } } },
         then: {
-          required: [attemptField, shaField],
-          ...forbid(...qaForbidden),
+          required: ['pactId', schema === legacy.ClaimInput ? 'expectedPactRound' : 'pactRound'],
+          ...forbid(shaField, attemptField, ...qaForbidden),
           ...(schema === legacy.LeaseRenewInput
             ? { properties: { processState: { const: 'running' } } }
             : {}),
         },
-        else: { ...forbid(shaField), allOf: schema.allOf },
+        else: {
+          ...forbid('pactId', schema === legacy.ClaimInput ? 'expectedPactRound' : 'pactRound'),
+          if: isQa,
+          then: {
+            required: [attemptField, shaField],
+            ...forbid(...qaForbidden),
+            ...(schema === legacy.LeaseRenewInput
+              ? { properties: { processState: { const: 'running' } } }
+              : {}),
+          },
+          else: { ...forbid(shaField), allOf: schema.allOf },
+        },
       },
       ...(schema === legacy.LeaseRenewInput ? [legacy.LeaseRenewInput.allOf[1]] : []),
     ],
@@ -1210,7 +1230,33 @@ const extendedDefinitions: Record<string, TSchema> = {
     continuousDeadlineAt: ref('Time'),
     renewBy: ref('Time'),
   }),
-  AssignmentView: Type.Unsafe({ oneOf: [...legacy.AssignmentView.oneOf, ref('QaAssignment')] }),
+  CoordinationAssignment: object({
+    assignmentId: ref('Id'),
+    kind: Type.Literal('coordination'),
+    scopeId: ref('Id'),
+    runId: ref('Id'),
+    pactId: ref('Id'),
+    pactRound: Type.Integer({ minimum: 1, maximum: 2 }),
+    pact: ref('CrossCrewPact'),
+    projectBlackboard: ref('ProjectBlackboardSnapshot'),
+    memberId: ref('Id'),
+    sessionId: ref('Id'),
+    generation: count,
+    workspaceId: ref('Id'),
+    leaseExpiresAt: ref('Time'),
+    token,
+    context: string(8192),
+    artifacts: Type.Unsafe(legacy.ExecutionAssignment.properties.artifacts),
+    leaseRevision: count,
+    processInstanceId: ref('Id'),
+    progressSequence: count,
+    noProgressDeadlineAt: ref('Time'),
+    continuousDeadlineAt: ref('Time'),
+    renewBy: ref('Time'),
+  }),
+  AssignmentView: Type.Unsafe({
+    oneOf: [...legacy.AssignmentView.oneOf, ref('QaAssignment'), ref('CoordinationAssignment')],
+  }),
   RunView: statusView,
   StatusView: statusView,
   ChildResultBinding: object(
@@ -1325,6 +1371,31 @@ const extendedDefinitions: Record<string, TSchema> = {
         ...qaBusProperties,
         kind: values('qa_assigned', 'assignment_fenced'),
         assignmentKind: Type.Literal('qa'),
+        assignmentId: ref('Id'),
+        generation: count,
+      }),
+      object({
+        messageId: ref('Id'),
+        correlationId: ref('Id'),
+        scopeId: ref('Id'),
+        runId: ref('Id'),
+        summary: string(2048),
+        createdAt: ref('Time'),
+        kind: Type.Literal('coordination_request'),
+        pactId: ref('Id'),
+        pactRound: Type.Integer({ minimum: 1, maximum: 2 }),
+      }),
+      object({
+        messageId: ref('Id'),
+        correlationId: ref('Id'),
+        scopeId: ref('Id'),
+        runId: ref('Id'),
+        summary: string(2048),
+        createdAt: ref('Time'),
+        kind: values('coordination_assigned', 'assignment_fenced'),
+        assignmentKind: Type.Literal('coordination'),
+        pactId: ref('Id'),
+        pactRound: Type.Integer({ minimum: 1, maximum: 2 }),
         assignmentId: ref('Id'),
         generation: count,
       }),

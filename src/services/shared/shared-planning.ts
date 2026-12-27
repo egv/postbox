@@ -1,6 +1,7 @@
 import type { GitHubIssue } from '../../adapters/github';
 import type { Clock } from '../../domain/clock';
 import type {
+  ArbiterDirective,
   BlackboardRunEntry,
   CrossCrewArbiter,
   CrossCrewArbiterMode,
@@ -157,6 +158,13 @@ export interface SharedPlanningCollaborators<
     correlationId: string,
     operation: SharedOperation,
   ): void;
+  proposePacts?(
+    credential: SharedCredential,
+    context: SharedRunContext,
+    directive: ArbiterDirective,
+    correlationId: string,
+    operation: SharedOperation,
+  ): void;
 }
 
 const subset = <T>(values: T[], ceiling: T[]) => values.every((value) => ceiling.includes(value));
@@ -200,7 +208,7 @@ export class SharedPlanning<StatusResult extends SharedPlanningStatus = SharedPl
   ) {
     const deterministicOverlapSequencing = Boolean(config.deterministicPeerSequencing);
     for (const arbiter of [
-      new HybridPeerArbiter({ deterministicOverlapSequencing }),
+      new HybridPeerArbiter({ deterministicOverlapSequencing, bilateralNegotiation: true }),
       ...crossCrewArbiters,
     ])
       this.crossCrewArbiters.set(arbiter.mode, arbiter);
@@ -599,8 +607,16 @@ export class SharedPlanning<StatusResult extends SharedPlanningStatus = SharedPl
       }),
     );
     if (!directive) throw new PostboxError('BAD_REQUEST', 'Invalid cross-crew plan directive');
-    if (directive.kind === 'negotiate_pact')
-      throw new PostboxError('UNSUPPORTED_CAPABILITY', 'Cross-crew negotiation is not implemented');
+    if (directive.kind === 'negotiate_pact') {
+      // The lifecycle validates the complete directive against the durable task
+      // declarations after this transaction has inserted the planned graph.
+      return {
+        pacts: directive.pacts,
+        dependencies: directive.dependencies,
+        coordinationMode,
+        negotiation: directive,
+      };
+    }
     if (directive.kind !== 'allow' && directive.kind !== 'apply_pact')
       throw new PostboxError('BAD_REQUEST', 'Invalid cross-crew plan directive');
     const pacts = directive.kind === 'apply_pact' ? directive.pacts : [];
@@ -789,7 +805,29 @@ export class SharedPlanning<StatusResult extends SharedPlanningStatus = SharedPl
       throw new PostboxError('CONFLICT', 'Cross-crew dependency cycle');
     return { pacts, dependencies, coordinationMode };
   }
-  persistPlanCoordination(runId: string, arbitration: SharedPlanArbitration, now: string) {
+  persistPlanCoordination(
+    runId: string,
+    arbitration: SharedPlanArbitration,
+    now: string,
+    execution?: {
+      credential: SharedCredential;
+      context: SharedRunContext;
+      correlationId: string;
+      operation: SharedOperation;
+    },
+  ) {
+    if (arbitration.negotiation) {
+      if (!execution || !this.collaborators.proposePacts)
+        throw new PostboxError('UNSUPPORTED_CAPABILITY', 'Cross-crew lifecycle is unavailable');
+      this.collaborators.proposePacts(
+        execution.credential,
+        execution.context,
+        arbitration.negotiation,
+        execution.correlationId,
+        execution.operation,
+      );
+      return;
+    }
     const decidedBy = `cross-crew:${arbitration.coordinationMode}`;
     for (const pact of arbitration.pacts) {
       this.store.putCrossCrewPact({ ...pact, decidedBy });
@@ -1080,7 +1118,12 @@ export class SharedPlanning<StatusResult extends SharedPlanningStatus = SharedPl
             state: 'executing',
             updatedAt: now,
           });
-          this.persistPlanCoordination(input.runId, arbitration, now);
+          this.persistPlanCoordination(input.runId, arbitration, now, {
+            credential: context.credential,
+            context,
+            correlationId: input.correlationId,
+            operation: 'plan',
+          });
           this.collaborators.refreshReady(context.credential, context, input.correlationId, 'plan');
           const revision = this.store.getCrewRevision(this.tenantId, input.runId);
           for (const intent of intents) intent.desiredRevision = revision;
@@ -1526,7 +1569,12 @@ export class SharedPlanning<StatusResult extends SharedPlanningStatus = SharedPl
               territory: input.territory,
               updatedAt: now,
             });
-          this.persistPlanCoordination(input.runId, arbitration, now);
+          this.persistPlanCoordination(input.runId, arbitration, now, {
+            credential: context.credential,
+            context,
+            correlationId: input.correlationId,
+            operation: 'change_amend',
+          });
           // New peer waits can target ready work outside the bounded graph amendment.
           // Withdraw it here even when refreshReady skips a paused or blocked run.
           for (const task of this.store.listTasks(input.runId)) {
