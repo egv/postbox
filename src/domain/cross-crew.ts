@@ -90,29 +90,47 @@ export interface CrossCrewTerritoryPartition {
   territory: string[];
 }
 
-export interface CrossCrewSequenceTerms {
+export interface CrossCrewPactTaskScope {
+  taskId: string;
+  territory: string[];
+  contracts: string[];
+}
+
+/** Durable overlap and age snapshots, independent of the bounded blackboard projection. */
+export interface CrossCrewPactParticipantScope {
+  runId: string;
+  createdAt: string;
+  tasks: CrossCrewPactTaskScope[];
+}
+
+export interface CrossCrewScopedTerms {
+  /** Stored in the existing terms JSON; absent on legacy unilateral agreements. */
+  participants?: CrossCrewPactParticipantScope[];
+}
+
+export interface CrossCrewSequenceTerms extends CrossCrewScopedTerms {
   reason: string;
   dependencies: CrossCrewDependencyTerms[];
 }
 
-export interface CrossCrewDeduplicateTerms {
+export interface CrossCrewDeduplicateTerms extends CrossCrewScopedTerms {
   reason: string;
-  /** Redundant tasks in the proposer run that the peer's work replaces. */
+  /** Redundant tasks in the dependent run (the proposer for unilateral agreements). */
   taskIds: string[];
   dependencies?: CrossCrewDependencyTerms[];
 }
 
-export interface CrossCrewPartitionTerms {
+export interface CrossCrewPartitionTerms extends CrossCrewScopedTerms {
   reason: string;
   partitions: CrossCrewTerritoryPartition[];
 }
 
-export interface CrossCrewSharedContractTerms {
+export interface CrossCrewSharedContractTerms extends CrossCrewScopedTerms {
   reason: string;
   contracts: string[];
 }
 
-export interface CrossCrewEscalationTerms {
+export interface CrossCrewEscalationTerms extends CrossCrewScopedTerms {
   reason: string;
   reasonCategory: ClassCReasonCategory;
   question: string;
@@ -254,10 +272,27 @@ export interface CrossCrewPlanContext extends CrossCrewContext {
   /** Coordinator-owned effective local declarations before an additive amendment. */
   previousTasks?: readonly BlackboardTaskEntry[];
 }
+
+/** The caller supplies the observed ledger version; policy never trusts a replacement pact. */
+export interface CrossCrewPactExpectation {
+  expectedState: CrossCrewPactState;
+  expectedRound: 1 | 2;
+}
+
+export type CrossCrewPactResponse = CrossCrewPactExpectation & {
+  pactId: string;
+} & (
+    | { action: 'accept' }
+    | { action: 'reject' }
+    | { action: 'counter'; proposal: Exclude<CrossCrewPactDetails, { kind: 'escalate' }> }
+    | { action: 'escalate'; escalation: CrossCrewEscalationTerms }
+  );
+export type CrossCrewPactResponseAction = CrossCrewPactResponse['action'];
+
 export type CrossCrewEvent =
   | CrossCrewBulletin
-  | { kind: 'pact_timeout'; pactId: string }
-  | { kind: 'pact_response'; pact: CrossCrewPact };
+  | ({ kind: 'pact_timeout'; pactId: string } & Partial<CrossCrewPactExpectation>)
+  | ({ kind: 'pact_response' } & CrossCrewPactResponse);
 export interface CrossCrewEventContext extends CrossCrewContext {
   event: CrossCrewEvent;
 }

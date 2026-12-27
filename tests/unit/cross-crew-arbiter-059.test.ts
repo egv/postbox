@@ -2,6 +2,10 @@ import { describe, expect, it } from 'vitest';
 import type {
   BlackboardRunEntry,
   CrossCrewArbiter,
+  CrossCrewEvent,
+  CrossCrewEventContext,
+  CrossCrewEscalationTerms,
+  CrossCrewPactDetails,
   CrossCrewPact,
   CrossCrewPlanContext,
   PeerRelationDeclaration,
@@ -1178,4 +1182,799 @@ describe('059 HybridPeerArbiter synchronous policy', () => {
       arbiter.evaluateEvent({ ...context(), event: { kind: 'pact_timeout', pactId: 'pact' } }),
     ).toThrowError(expect.objectContaining({ code: 'UNSUPPORTED_CAPABILITY' }));
   });
+});
+
+describe('059 HybridPeerArbiter bilateral negotiation policy', () => {
+  const bilateral = new HybridPeerArbiter({ bilateralNegotiation: true });
+  const deadline = '2026-12-20T12:01:30.000Z';
+  const counterProposal: CrossCrewPactDetails = {
+    kind: 'shared_contract',
+    terms: { reason: 'Agree on the common API', contracts: ['BillingLedger'] },
+  };
+  const escalation: CrossCrewEscalationTerms = {
+    reason: 'The plans require incompatible schema ownership',
+    reasonCategory: 'architecture_or_schema_boundary',
+    question: 'Which run owns the billing schema?',
+    impactedBoundary: 'BillingLedger public schema',
+  };
+
+  function overlapping(kind?: 'partition' | 'shared_contract') {
+    const input = context(
+      kind === undefined
+        ? undefined
+        : [
+            {
+              kind,
+              targetRunId: 'run-a',
+              territory: ['src/billing'],
+              contracts: ['BillingLedger'],
+            },
+          ],
+    );
+    input.plan.tasks[0]!.territory = ['src/billing'];
+    input.plan.tasks[0]!.contracts = ['BillingLedger'];
+    input.plan.tasks[1]!.territory = ['docs'];
+    input.plan.tasks[1]!.contracts = [];
+    input.blackboard.entries[0]!.tasks[0]!.territory = ['src/billing'];
+    input.blackboard.entries[0]!.tasks[0]!.contracts = ['BillingLedger'];
+    input.blackboard.entries[0]!.tasks.push({
+      ...run('run-a', '2026-12-20T10:00:00.000Z', ['unrelated']).tasks[0]!,
+      territory: ['src/unrelated'],
+    });
+    for (const local of input.blackboard.entries[1]!.tasks) {
+      const planned = input.plan.tasks.find(({ key }) => key === local.key)!;
+      local.territory = [...planned.territory!];
+      local.contracts = [...planned.contracts!];
+    }
+    return input;
+  }
+
+  function proposed(input = overlapping()) {
+    const result = bilateral.evaluatePlan(input);
+    expect(result.kind).toBe('negotiate_pact');
+    if (result.kind !== 'negotiate_pact') throw new Error('Expected proposed negotiation');
+    return result;
+  }
+
+  function response(
+    input: CrossCrewPlanContext,
+    pact: CrossCrewPact,
+    action: 'accept' | 'counter' | 'reject' | 'escalate',
+    time = '2026-12-20T12:00:20.000Z',
+  ): CrossCrewEventContext {
+    const event: CrossCrewEvent = {
+      kind: 'pact_response',
+      pactId: pact.pactId,
+      expectedState: pact.state,
+      expectedRound: pact.round,
+      action,
+      ...(action === 'counter' ? { proposal: structuredClone(counterProposal) } : {}),
+      ...(action === 'escalate' ? { escalation: structuredClone(escalation) } : {}),
+    } as CrossCrewEvent;
+    return {
+      ...input,
+      now: time,
+      runId: pact.round === 1 ? pact.targetRunId : pact.proposerRunId,
+      pacts: [pact],
+      event,
+    };
+  }
+
+  function eventApplied(input: CrossCrewEventContext) {
+    const result = bilateral.evaluateEvent(input);
+    expect(result.kind).toBe('apply_pact');
+    if (result.kind !== 'apply_pact') throw new Error('Expected pact transition');
+    return result;
+  }
+
+  function countered(input = overlapping('partition')) {
+    const pact = proposed(input).pacts[0]!;
+    const result = bilateral.evaluateEvent(response(input, pact, 'counter'));
+    expect(result.kind).toBe('negotiate_pact');
+    if (result.kind !== 'negotiate_pact') throw new Error('Expected round two negotiation');
+    return result;
+  }
+
+  function timeout(input: CrossCrewPlanContext, pact: CrossCrewPact, time = deadline) {
+    return {
+      ...input,
+      now: time,
+      pacts: [pact],
+      event: { kind: 'pact_timeout', pactId: pact.pactId } as const,
+    };
+  }
+
+  it.each(['partition', 'shared_contract', undefined] as const)(
+    'proposes round one for %s and holds only the overlapping native task ID',
+    (kind) => {
+      const input = overlapping(kind);
+      const original = structuredClone(input);
+      const result = proposed(input);
+      expect(result.recipientRole).toBe('planner');
+      expect(result.blockedTaskIds).toEqual(['persisted-run-b-billing']);
+      expect(result.dependencies).toEqual([]);
+      expect(result.pacts).toHaveLength(1);
+      expect(result.pacts[0]).toMatchObject({
+        kind: kind ?? 'sequence',
+        proposerRunId: 'run-b',
+        targetRunId: 'run-a',
+        state: 'proposed',
+        round: 1,
+        expiresAt: deadline,
+        createdAt: now,
+        updatedAt: now,
+      });
+      expect(input).toStrictEqual(original);
+    },
+  );
+
+  it('stores both participants and their exact overlap scopes inside terms JSON', () => {
+    const pact = proposed().pacts[0]!;
+    const terms = JSON.parse(JSON.stringify(pact.terms));
+    expect(terms.participants).toEqual([
+      {
+        runId: 'run-a',
+        createdAt: '2026-12-20T10:00:00.000Z',
+        tasks: [
+          {
+            taskId: 'persisted-run-a-schema',
+            territory: ['src/billing'],
+            contracts: ['BillingLedger'],
+          },
+        ],
+      },
+      {
+        runId: 'run-b',
+        createdAt,
+        tasks: [
+          {
+            taskId: 'persisted-run-b-billing',
+            territory: ['src/billing'],
+            contracts: ['BillingLedger'],
+          },
+        ],
+      },
+    ]);
+    expect(terms).toStrictEqual(pact.terms);
+  });
+
+  it('deduplicates identical task and run declarations without changing ordering', () => {
+    const input = overlapping('shared_contract');
+    const first = proposed(input);
+    input.plan.tasks[0]!.peerRelations = structuredClone(input.plan.peerRelations);
+    input.blackboard.entries.reverse();
+    expect(proposed(input)).toStrictEqual(first);
+  });
+
+  it('keeps accepted unilateral records alongside the pending bilateral proposal', () => {
+    const input = overlapping('partition');
+    input.plan.peerRelations!.push({ kind: 'sequence', targetRunId: 'run-a', taskKeys: ['docs'] });
+    const result = proposed(input);
+    expect(result.pacts.map(({ state }) => state).sort()).toEqual(['accepted', 'proposed']);
+    expect(result.dependencies).toEqual([
+      expect.objectContaining({ dependentTaskId: 'persisted-run-b-docs', upstreamRunId: 'run-a' }),
+    ]);
+    expect(result.blockedTaskIds).toEqual(['persisted-run-b-billing']);
+  });
+
+  it('preserves the complete unilateral directive when bilateral negotiation is enabled', () => {
+    const input = context([
+      { kind: 'sequence', targetRunId: 'run-a', taskKeys: ['billing', 'docs'] },
+      { kind: 'deduplicate', targetRunId: 'run-a', taskKeys: ['billing'] },
+    ]);
+    expect(bilateral.evaluatePlan(input)).toStrictEqual(arbiter.evaluatePlan(input));
+  });
+
+  it.each(['partition', 'shared_contract', undefined] as const)(
+    'accepts round-one %s terms without inventing different terms',
+    (kind) => {
+      const input = overlapping(kind);
+      const pact = proposed(input).pacts[0]!;
+      const event = response(input, pact, 'accept');
+      const original = structuredClone(event);
+      const result = eventApplied(event);
+      expect(result.pacts).toEqual([
+        expect.objectContaining({
+          pactId: pact.pactId,
+          kind: pact.kind,
+          terms: pact.terms,
+          state: 'accepted',
+          round: 1,
+          expiresAt: deadline,
+          createdAt: now,
+          updatedAt: event.now,
+        }),
+      ]);
+      expect(result.dependencies).toHaveLength(kind === undefined ? 1 : 0);
+      expect(event).toStrictEqual(original);
+    },
+  );
+
+  it('permits one counter and preserves the original deadline and participant scopes', () => {
+    const input = overlapping('partition');
+    const first = proposed(input).pacts[0]!;
+    const result = countered(input);
+    expect(result.recipientRole).toBe('planner');
+    expect(result.blockedTaskIds).toEqual(['persisted-run-a-schema']);
+    expect(result.dependencies).toEqual([]);
+    expect(result.pacts[0]).toMatchObject({
+      pactId: first.pactId,
+      kind: 'shared_contract',
+      state: 'countered',
+      round: 2,
+      expiresAt: deadline,
+      createdAt: now,
+      terms: { ...counterProposal.terms, participants: first.terms.participants },
+    });
+  });
+
+  it('accepts a round-two counter without extending its deadline', () => {
+    const input = overlapping('partition');
+    const pact = countered(input).pacts[0]!;
+    const result = eventApplied(response(input, pact, 'accept', '2026-12-20T12:01:29.999Z'));
+    expect(result.pacts[0]).toMatchObject({
+      state: 'accepted',
+      round: 2,
+      expiresAt: deadline,
+      terms: pact.terms,
+    });
+    expect(result.dependencies).toEqual([]);
+  });
+
+  it('records a round-one rejection and falls back when its unchanged deadline expires', () => {
+    const input = overlapping('partition');
+    const pact = proposed(input).pacts[0]!;
+    const result = eventApplied(response(input, pact, 'reject'));
+    expect(result.pacts[0]).toMatchObject({ state: 'rejected', round: 1, expiresAt: deadline });
+    expect(result.dependencies).toEqual([]);
+    const fallback = eventApplied(timeout(input, result.pacts[0]!));
+    expect(fallback.pacts[0]).toMatchObject({ kind: 'sequence', state: 'accepted' });
+    expect(fallback.dependencies[0]).toMatchObject({ dependentTaskId: 'persisted-run-b-billing' });
+  });
+
+  it.each(['counter', 'reject'] as const)(
+    'resolves a round-two %s as canonical sequencing',
+    (action) => {
+      const input = overlapping('partition');
+      const pact = countered(input).pacts[0]!;
+      const result = eventApplied(response(input, pact, action));
+      expect(result.pacts[0]).toMatchObject({
+        kind: 'sequence',
+        state: 'accepted',
+        round: 2,
+        expiresAt: deadline,
+      });
+      expect(result.dependencies).toEqual([
+        expect.objectContaining({
+          dependentRunId: 'run-b',
+          dependentTaskId: 'persisted-run-b-billing',
+          upstreamRunId: 'run-a',
+          gitMode: 'rebase_onto_peer',
+          state: 'waiting',
+        }),
+      ]);
+    },
+  );
+
+  it.each(['2026-12-20T12:01:30.000Z', '2026-12-20T12:01:30.001Z'])(
+    'expires at the inclusive boundary %s',
+    (time) => {
+      const input = overlapping('partition');
+      const pact = proposed(input).pacts[0]!;
+      const result = eventApplied(timeout(input, pact, time));
+      expect(result.pacts[0]).toMatchObject({ kind: 'sequence', state: 'accepted' });
+      expect(result.dependencies).toHaveLength(1);
+      expect(result.dependencies[0]).toMatchObject({
+        dependentTaskId: 'persisted-run-b-billing',
+        gitMode: 'rebase_onto_peer',
+      });
+    },
+  );
+
+  it('does not expire one millisecond before the deadline', () => {
+    const input = overlapping();
+    const pact = proposed(input).pacts[0]!;
+    expect(bilateral.evaluateEvent(timeout(input, pact, '2026-12-20T12:01:29.999Z'))).toEqual({
+      kind: 'allow',
+    });
+  });
+
+  it.each(['accept', 'counter', 'reject', 'escalate'] as const)(
+    'applies expiry before a late %s response',
+    (action) => {
+      const input = overlapping('partition');
+      const pact = proposed(input).pacts[0]!;
+      const result = eventApplied(response(input, pact, action, deadline));
+      expect(result.pacts[0]).toMatchObject({ kind: 'sequence', state: 'accepted' });
+      expect(result.dependencies[0]).toMatchObject({
+        dependentRunId: 'run-b',
+        upstreamRunId: 'run-a',
+      });
+    },
+  );
+
+  it.each([
+    ['2026-12-20T10:00:00.000Z', createdAt, 'run-b', 'persisted-run-b-billing'],
+    [createdAt, createdAt, 'run-b', 'persisted-run-b-billing'],
+    ['2026-12-20T12:00:00.000+01:00', createdAt, 'run-b', 'persisted-run-b-billing'],
+    ['2026-12-20T10:00:00.000Z', '2026-12-20T09:00:00.000Z', 'run-a', 'persisted-run-a-schema'],
+  ])(
+    'orders peer %s and proposer %s canonically on timeout',
+    (peerCreated, localCreated, dependentRunId, dependentTaskId) => {
+      const input = overlapping('partition');
+      input.runCreatedAt = localCreated;
+      input.blackboard.entries[0]!.createdAt = peerCreated;
+      input.blackboard.entries[1]!.createdAt = localCreated;
+      const pact = proposed(input).pacts[0]!;
+      const persisted: CrossCrewPact = JSON.parse(JSON.stringify(pact));
+      const event = timeout(input, persisted);
+      event.blackboard = { ...input.blackboard, entries: [] };
+      const result = eventApplied(event);
+      expect(result.dependencies).toEqual([
+        expect.objectContaining({
+          dependentRunId,
+          dependentTaskId,
+          upstreamRunId: dependentRunId === 'run-a' ? 'run-b' : 'run-a',
+          gitMode: 'rebase_onto_peer',
+        }),
+      ]);
+      expect(dependencyTerms(result.pacts[0]!)).toEqual([
+        expect.objectContaining({ dependentRunId, dependentTaskId }),
+      ]);
+    },
+  );
+
+  it('proposes canonical sequence terms even when the older run initiates negotiation', () => {
+    const input = overlapping();
+    input.runCreatedAt = '2026-12-20T09:00:00.000Z';
+    input.blackboard.entries[1]!.createdAt = input.runCreatedAt;
+    const pact = proposed(input).pacts[0]!;
+    expect(pact.proposerRunId).toBe('run-b');
+    expect(dependencyTerms(pact)).toEqual([
+      expect.objectContaining({
+        dependentRunId: 'run-a',
+        dependentTaskId: 'persisted-run-a-schema',
+        upstreamRunId: 'run-b',
+      }),
+    ]);
+    expect(eventApplied(response(input, pact, 'accept')).dependencies[0]).toMatchObject({
+      dependentRunId: 'run-a',
+      upstreamRunId: 'run-b',
+    });
+  });
+
+  it.each([1, 2] as const)('escalates a validated Class C decision in round %s', (round) => {
+    const input = overlapping('partition');
+    const pact = (round === 1 ? proposed(input) : countered(input)).pacts[0]!;
+    const result = eventApplied(response(input, pact, 'escalate'));
+    expect(result.pacts[0]).toMatchObject({
+      kind: 'escalate',
+      state: 'escalated',
+      round,
+      expiresAt: deadline,
+      terms: { ...escalation, participants: pact.terms.participants },
+    });
+    expect(result.dependencies).toEqual([]);
+  });
+
+  it.each(['reason', 'question', 'impactedBoundary', 'reasonCategory'] as const)(
+    'rejects invalid Class C escalation %s',
+    (field) => {
+      const input = overlapping();
+      const pact = proposed(input).pacts[0]!;
+      const event = response(input, pact, 'escalate');
+      if (event.event.kind !== 'pact_response' || event.event.action !== 'escalate')
+        throw new Error('Expected escalation');
+      Object.assign(event.event.escalation, {
+        [field]: field === 'reasonCategory' ? 'tactical_preference' : '   ',
+      });
+      expect(() => bilateral.evaluateEvent(event)).toThrow();
+    },
+  );
+
+  it.each(['expectedState', 'expectedRound', 'actor', 'scope', 'tenant', 'pactId'] as const)(
+    'rejects a response with mismatching %s without mutating input',
+    (field) => {
+      const input = overlapping();
+      const pact = proposed(input).pacts[0]!;
+      const event = response(input, pact, 'accept');
+      if (event.event.kind !== 'pact_response') throw new Error('Expected response');
+      if (field === 'expectedState') event.event.expectedState = 'countered';
+      if (field === 'expectedRound') event.event.expectedRound = 2;
+      if (field === 'actor') event.runId = pact.proposerRunId;
+      if (field === 'scope') event.scopeId = 'other';
+      if (field === 'tenant') event.tenantId = 'other';
+      if (field === 'pactId') event.event.pactId = 'missing';
+      const original = structuredClone(event);
+      expect(() => bilateral.evaluateEvent(event)).toThrow();
+      expect(event).toStrictEqual(original);
+    },
+  );
+
+  it('requires the original proposer to answer a counter', () => {
+    const input = overlapping('partition');
+    const pact = countered(input).pacts[0]!;
+    const event = response(input, pact, 'accept');
+    event.runId = pact.targetRunId;
+    expect(() => bilateral.evaluateEvent(event)).toThrow();
+  });
+
+  it('does not apply a second response to a rejected round-one proposal', () => {
+    const input = overlapping();
+    const rejected = eventApplied(response(input, proposed(input).pacts[0]!, 'reject')).pacts[0]!;
+    expect(() => bilateral.evaluateEvent(response(input, rejected, 'accept'))).toThrow();
+  });
+
+  it.each(['partition', 'shared_contract'] as const)(
+    'recognizes accepted %s scopes after serialization and deadline without reopening unchanged amendments',
+    (kind) => {
+      const input = overlapping(kind);
+      const pact = proposed(input).pacts[0]!;
+      const accepted = eventApplied(response(input, pact, 'accept'));
+      input.pacts = JSON.parse(JSON.stringify(accepted.pacts));
+      input.dependencies = accepted.dependencies;
+      input.now = '2026-12-21T12:00:00.000Z';
+      const original = structuredClone(input);
+      expect(bilateral.evaluatePlan(input)).toEqual({ kind: 'allow' });
+      expect(input).toStrictEqual(original);
+      delete input.plan.peerRelations;
+      expect(bilateral.evaluatePlan(input)).toEqual({ kind: 'allow' });
+      input.runId = 'run-a';
+      input.runCreatedAt = input.blackboard.entries[0]!.createdAt;
+      input.plan = {
+        tasks: [{ ...task('schema'), territory: ['src/billing'], contracts: ['BillingLedger'] }],
+      };
+      expect(bilateral.evaluatePlan(input)).toEqual({ kind: 'allow' });
+    },
+  );
+
+  it('does not let accepted bilateral scopes silently cover a newly overlapping task', () => {
+    const input = overlapping('shared_contract');
+    const accepted = eventApplied(response(input, proposed(input).pacts[0]!, 'accept'));
+    input.pacts = accepted.pacts;
+    delete input.plan.peerRelations;
+    input.plan.tasks[1]!.territory = ['src/billing'];
+    input.plan.tasks[1]!.contracts = ['BillingLedger'];
+    const result = proposed(input);
+    expect(result.blockedTaskIds).toEqual(['persisted-run-b-docs']);
+  });
+
+  it('does not treat expanded overlap on an accepted task as an unchanged amendment', () => {
+    const input = overlapping('partition');
+    input.blackboard.entries[0]!.tasks[0]!.territory.push('src/extra');
+    const accepted = eventApplied(response(input, proposed(input).pacts[0]!, 'accept'));
+    input.pacts = accepted.pacts;
+    delete input.plan.peerRelations;
+    input.plan.tasks[0]!.territory = ['src'];
+    expect(proposed(input).blockedTaskIds).toEqual(['persisted-run-b-billing']);
+  });
+
+  it('reuses accepted canonical sequencing when the older run originally proposed it', () => {
+    const input = overlapping();
+    input.runCreatedAt = '2026-12-20T09:00:00.000Z';
+    input.blackboard.entries[1]!.createdAt = input.runCreatedAt;
+    const accepted = eventApplied(response(input, proposed(input).pacts[0]!, 'accept'));
+    input.pacts = accepted.pacts;
+    input.dependencies = accepted.dependencies;
+    expect(bilateral.evaluatePlan(input)).toEqual({ kind: 'allow' });
+    input.runId = 'run-a';
+    input.runCreatedAt = input.blackboard.entries[0]!.createdAt;
+    input.plan = {
+      tasks: [{ ...task('schema'), territory: ['src/billing'], contracts: ['BillingLedger'] }],
+    };
+    expect(bilateral.evaluatePlan(input)).toEqual({ kind: 'allow' });
+  });
+
+  it('breaks equal timestamps by runId when the lexically older run proposes', () => {
+    const input = overlapping('partition');
+    const peer = input.blackboard.entries[0]!;
+    peer.runId = 'run-z';
+    peer.createdAt = createdAt;
+    input.plan.peerRelations![0]!.targetRunId = peer.runId;
+    const pact = proposed(input).pacts[0]!;
+    const result = eventApplied(timeout(input, pact));
+    expect(result.dependencies).toEqual([
+      expect.objectContaining({
+        dependentRunId: 'run-z',
+        dependentTaskId: 'persisted-run-a-schema',
+        upstreamRunId: 'run-b',
+      }),
+    ]);
+    expect(result.pacts[0]).toMatchObject({ proposerRunId: 'run-b', targetRunId: 'run-z' });
+  });
+
+  it('reuses timeout fallback scopes on both sides when the older run proposed the partition', () => {
+    const input = overlapping('partition');
+    input.runCreatedAt = '2026-12-20T09:00:00.000Z';
+    input.blackboard.entries[1]!.createdAt = input.runCreatedAt;
+    const event = timeout(input, proposed(input).pacts[0]!);
+    const original = structuredClone(event);
+    const accepted = eventApplied(event);
+    expect(event).toStrictEqual(original);
+    input.pacts = JSON.parse(JSON.stringify(accepted.pacts));
+    input.dependencies = accepted.dependencies;
+    delete input.plan.peerRelations;
+    expect(bilateral.evaluatePlan(input)).toEqual({ kind: 'allow' });
+    input.runId = 'run-a';
+    input.runCreatedAt = input.blackboard.entries[0]!.createdAt;
+    input.plan = {
+      tasks: [{ ...task('schema'), territory: ['src/billing'], contracts: ['BillingLedger'] }],
+    };
+    expect(bilateral.evaluatePlan(input)).toEqual({ kind: 'allow' });
+  });
+
+  it('retains the original deadline when round two times out', () => {
+    const input = overlapping('partition');
+    const pact = countered(input).pacts[0]!;
+    expect(bilateral.evaluateEvent(timeout(input, pact, '2026-12-20T12:01:29.999Z'))).toEqual({
+      kind: 'allow',
+    });
+    const result = eventApplied(timeout(input, pact));
+    expect(result.pacts[0]).toMatchObject({
+      kind: 'sequence',
+      state: 'accepted',
+      round: 2,
+      expiresAt: deadline,
+    });
+    expect(result.dependencies[0]).toMatchObject({
+      dependentTaskId: 'persisted-run-b-billing',
+      gitMode: 'rebase_onto_peer',
+    });
+  });
+
+  it('keeps explicitly configured deterministic sequencing compatibility', () => {
+    const compatible = new HybridPeerArbiter({
+      bilateralNegotiation: true,
+      deterministicOverlapSequencing: true,
+    });
+    const input = overlapping();
+    const result = compatible.evaluatePlan(input);
+    expect(result.kind).toBe('apply_pact');
+    if (result.kind !== 'apply_pact') throw new Error('Expected deterministic sequence');
+    expect(result.pacts[0]).toMatchObject({ kind: 'sequence', state: 'accepted' });
+    expect(result.dependencies[0]).toMatchObject({
+      dependentTaskId: 'persisted-run-b-billing',
+      gitMode: 'wait_only',
+    });
+    input.runCreatedAt = '2026-12-20T09:00:00.000Z';
+    input.blackboard.entries[1]!.createdAt = input.runCreatedAt;
+    expect(compatible.evaluatePlan(input)).toEqual({ kind: 'allow' });
+  });
+
+  it.each(['territory', 'contracts'] as const)(
+    'does not reuse accepted scopes when the peer expands the intersecting %s',
+    (field) => {
+      const input = overlapping('shared_contract');
+      const extra = field === 'territory' ? 'src/extra' : 'ExtraLedger';
+      input.plan.tasks[0]![field]!.push(extra);
+      const accepted = eventApplied(response(input, proposed(input).pacts[0]!, 'accept'));
+      input.pacts = accepted.pacts;
+      delete input.plan.peerRelations;
+      input.blackboard.entries[0]!.tasks[0]![field].push(extra);
+      expect(proposed(input).blockedTaskIds).toEqual(['persisted-run-b-billing']);
+    },
+  );
+
+  it.each(['local', 'peer'] as const)(
+    'does not reuse accepted scopes when a %s task receives a different persisted ID',
+    (participant) => {
+      const input = overlapping('shared_contract');
+      const accepted = eventApplied(response(input, proposed(input).pacts[0]!, 'accept'));
+      input.pacts = accepted.pacts;
+      delete input.plan.peerRelations;
+      input.blackboard.entries[participant === 'local' ? 1 : 0]!.tasks[0]!.taskId = 'replacement';
+      expect(proposed(input).blockedTaskIds).toEqual([
+        participant === 'local' ? 'replacement' : 'persisted-run-b-billing',
+      ]);
+    },
+  );
+
+  it('allows narrower overlap and disjoint additions under the accepted bilateral scope', () => {
+    const input = overlapping('partition');
+    const accepted = eventApplied(response(input, proposed(input).pacts[0]!, 'accept'));
+    input.pacts = accepted.pacts;
+    delete input.plan.peerRelations;
+    input.plan.tasks[0]!.territory = ['src/billing/narrower', 'src/disjoint'];
+    input.plan.tasks[0]!.contracts = [];
+    expect(bilateral.evaluatePlan(input)).toEqual({ kind: 'allow' });
+  });
+
+  it.each(['accepted', 'escalated', 'superseded'] as const)(
+    'does not reopen a terminal %s pact on timeout',
+    (state) => {
+      const input = overlapping('partition');
+      const pact = proposed(input).pacts[0]!;
+      const terminal: CrossCrewPact =
+        state === 'superseded'
+          ? { ...pact, state }
+          : eventApplied(response(input, pact, state === 'accepted' ? 'accept' : 'escalate'))
+              .pacts[0]!;
+      const event = timeout(input, terminal);
+      const original = structuredClone(event);
+      expect(bilateral.evaluateEvent(event)).toEqual({ kind: 'allow' });
+      expect(event).toStrictEqual(original);
+    },
+  );
+
+  it('preserves a matching satisfied dependency when fallback accepts the same obligation', () => {
+    const input = overlapping();
+    const pact = proposed(input).pacts[0]!;
+    const previouslyAccepted = eventApplied(response(input, pact, 'accept'));
+    input.dependencies = previouslyAccepted.dependencies.map((dependency) => ({
+      ...dependency,
+      state: 'satisfied',
+      satisfiedBranch: 'peer-delivery',
+      satisfiedSha: 'a'.repeat(40),
+    }));
+    const event = timeout(input, pact);
+    const original = structuredClone(event);
+    const result = eventApplied(event);
+    expect(result.pacts[0]).toMatchObject({ kind: 'sequence', state: 'accepted' });
+    expect(result.dependencies).toEqual([]);
+    expect(event).toStrictEqual(original);
+  });
+
+  it.each(['partition', 'shared_contract'] as const)(
+    'keeps accepted %s coverage for harmless amendments that retain the original declaration',
+    (kind) => {
+      const input = overlapping(kind);
+      const accepted = eventApplied(response(input, proposed(input).pacts[0]!, 'accept'));
+      input.pacts = accepted.pacts;
+      input.plan.tasks[0]!.territory = ['src/billing/narrower', 'src/disjoint'];
+      input.plan.tasks[0]!.contracts!.push('DisjointLedger');
+      expect(bilateral.evaluatePlan(input)).toEqual({ kind: 'allow' });
+    },
+  );
+
+  it.each([1, 2] as const)(
+    'reuses a pending round-%s pact when the other participant submits an unchanged amendment',
+    (round) => {
+      const input = overlapping('partition');
+      const pending = (round === 1 ? proposed(input) : countered(input)).pacts[0]!;
+      input.pacts = [pending];
+      input.now = '2026-12-20T12:01:00.000Z';
+      input.runId = 'run-a';
+      input.runCreatedAt = input.blackboard.entries[0]!.createdAt;
+      input.plan = {
+        tasks: [{ ...task('schema'), territory: ['src/billing'], contracts: ['BillingLedger'] }],
+      };
+      const result = proposed(input);
+      expect(result.pacts).toEqual([pending]);
+      expect(result.blockedTaskIds).toEqual(['persisted-run-a-schema']);
+    },
+  );
+
+  it('rejects a sequence counter that leaves all overlapping work without an obligation', () => {
+    const input = overlapping('partition');
+    const event = response(input, proposed(input).pacts[0]!, 'counter');
+    if (event.event.kind !== 'pact_response' || event.event.action !== 'counter')
+      throw new Error('Expected counter');
+    event.event.proposal = {
+      kind: 'sequence',
+      terms: { reason: 'Sequence the shared work', dependencies: [] },
+    };
+    expect(() => bilateral.evaluateEvent(event)).toThrowError(
+      expect.objectContaining({ code: 'BAD_REQUEST' }),
+    );
+  });
+
+  it('resolves omitted partition counter task selections through the durable overlap scopes', () => {
+    const input = overlapping('shared_contract');
+    const first = proposed(input).pacts[0]!;
+    const event = response(input, first, 'counter');
+    if (event.event.kind !== 'pact_response' || event.event.action !== 'counter')
+      throw new Error('Expected counter');
+    event.event.proposal = {
+      kind: 'partition',
+      terms: {
+        reason: 'Divide ownership of the billing implementation',
+        partitions: [
+          { runId: 'run-a', territory: ['src/billing/schema'] },
+          { runId: 'run-b', territory: ['src/billing/client'] },
+        ],
+      },
+    };
+    const result = bilateral.evaluateEvent(event);
+    if (result.kind !== 'negotiate_pact') throw new Error('Expected partition counter');
+    expect(result.pacts[0]).toMatchObject({
+      kind: 'partition',
+      state: 'countered',
+      round: 2,
+      expiresAt: deadline,
+      terms: {
+        participants: first.terms.participants,
+        partitions: [
+          {
+            runId: 'run-a',
+            taskIds: ['persisted-run-a-schema'],
+            territory: ['src/billing/schema'],
+          },
+          {
+            runId: 'run-b',
+            taskIds: ['persisted-run-b-billing'],
+            territory: ['src/billing/client'],
+          },
+        ],
+      },
+    });
+    expect(eventApplied(response(input, result.pacts[0]!, 'accept')).dependencies).toEqual([]);
+  });
+
+  it.each(['participant scopes', 'unrelated task', 'reversed direction'] as const)(
+    'rejects a counter that changes %s',
+    (invalid) => {
+      const input = overlapping();
+      const first = proposed(input).pacts[0]!;
+      const event = response(input, first, 'counter');
+      if (event.event.kind !== 'pact_response' || event.event.action !== 'counter')
+        throw new Error('Expected counter');
+      event.event.proposal = {
+        kind: 'sequence',
+        terms: structuredClone(first.terms) as Extract<
+          CrossCrewPactDetails,
+          { kind: 'sequence' }
+        >['terms'],
+      };
+      if (invalid === 'participant scopes')
+        event.event.proposal.terms.participants![1]!.createdAt = now;
+      else if (invalid === 'unrelated task')
+        event.event.proposal.terms.dependencies[0]!.dependentTaskId = 'persisted-run-b-docs';
+      else
+        Object.assign(event.event.proposal.terms.dependencies[0]!, {
+          dependentRunId: 'run-a',
+          dependentTaskId: 'persisted-run-a-schema',
+          upstreamRunId: 'run-b',
+        });
+      const original = structuredClone(event);
+      expect(() => bilateral.evaluateEvent(event)).toThrowError(
+        expect.objectContaining({ code: 'BAD_REQUEST' }),
+      );
+      expect(event).toStrictEqual(original);
+    },
+  );
+
+  it.each(['2026-12-20T12:00:40.000Z', '2026-12-20T12:10:00.000Z'])(
+    'restores missing accepted dependency terms without reopening or replacing the agreement at %s',
+    (time) => {
+      const input = overlapping('partition');
+      const event = response(input, proposed(input).pacts[0]!, 'counter');
+      if (event.event.kind !== 'pact_response' || event.event.action !== 'counter')
+        throw new Error('Expected counter');
+      event.event.proposal = {
+        kind: 'sequence',
+        terms: {
+          reason: 'Use the specifically agreed peer prerequisite',
+          dependencies: [
+            {
+              dependentRunId: 'run-b',
+              dependentTaskId: 'persisted-run-b-billing',
+              upstreamRunId: 'run-a',
+              upstreamTaskId: 'persisted-run-a-schema',
+              gitMode: 'wait_only',
+            },
+          ],
+        },
+      };
+      const counter = bilateral.evaluateEvent(event);
+      if (counter.kind !== 'negotiate_pact') throw new Error('Expected countered pact');
+      const accepted = eventApplied(response(input, counter.pacts[0]!, 'accept'));
+      input.pacts = accepted.pacts;
+      input.dependencies = [];
+      input.now = time;
+      const result = bilateral.evaluatePlan(input);
+      expect(result.kind).toBe('apply_pact');
+      if (result.kind !== 'apply_pact') throw new Error('Expected dependency restoration');
+      expect(result.pacts[0]).toMatchObject({
+        pactId: accepted.pacts[0]!.pactId,
+        state: 'accepted',
+        kind: 'sequence',
+        terms: accepted.pacts[0]!.terms,
+        expiresAt: deadline,
+        round: 2,
+      });
+      expect(result.dependencies).toEqual([
+        expect.objectContaining(dependencyTerms(accepted.pacts[0]!)[0]!),
+      ]);
+    },
+  );
 });

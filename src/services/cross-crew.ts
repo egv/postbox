@@ -11,13 +11,16 @@ import type {
   CrossCrewEventContext,
   CrossCrewPact,
   CrossCrewPactDetails,
+  CrossCrewPactParticipantScope,
+  CrossCrewPactTaskScope,
   CrossCrewPlanContext,
   PeerRelationDeclaration,
   ProjectBlackboardSnapshot,
 } from '../domain/cross-crew';
 import { serializeBlackboardData } from '../domain/cross-crew';
 import { PostboxError } from '../domain/errors';
-import { territoryOverlap } from '../domain/territory';
+import { CLASS_C_REASON_CATEGORIES } from '../domain/shared';
+import { normalizeTerritory, territoryOverlap } from '../domain/territory';
 import type { TaskDecisionRecord } from '../domain/wave1-types';
 
 const compareText = (left: string, right: string) => (left < right ? -1 : left > right ? 1 : 0);
@@ -299,7 +302,7 @@ const dependencyTermsKey = (terms: CrossCrewDependencyTerms) =>
     terms.gitMode,
   ]);
 
-function existingDependencyTerms(context: CrossCrewPlanContext): Set<string> {
+function existingDependencyTerms(context: CrossCrewContext): Set<string> {
   return new Set(
     context.dependencies
       .filter(
@@ -323,6 +326,7 @@ function acceptedPlanPacts(
       pact.scopeId === context.scopeId &&
       (pact.proposerRunId === context.runId || pact.targetRunId === context.runId) &&
       pact.state === 'accepted' &&
+      !pact.terms.participants &&
       (pact.kind === 'sequence' || pact.kind === 'deduplicate') &&
       !!pact.terms.dependencies?.length &&
       pact.terms.dependencies.every(
@@ -352,6 +356,340 @@ function preservesOverlap(
     ) &&
     contracts.every(
       (contract) => !peer.contracts.includes(contract) || previous.contracts.includes(contract),
+    )
+  );
+}
+
+const sortedUnique = (values: readonly string[]) => [...new Set(values)].sort(compareText);
+
+function pactExpiry(context: CrossCrewContext): string {
+  const expiry = new Date(timestamp(context.now) + context.pactTimeoutSeconds * 1000);
+  if (!Number.isFinite(expiry.getTime()) || context.pactTimeoutSeconds < 0) {
+    throw new PostboxError('BAD_REQUEST', 'Invalid cross-crew pact timeout');
+  }
+  return expiry.toISOString();
+}
+
+function overlaps(
+  left: Pick<CrossCrewPactTaskScope, 'territory' | 'contracts'>,
+  right: Pick<CrossCrewPactTaskScope, 'territory' | 'contracts'>,
+): boolean {
+  return (
+    territoryOverlap(left.territory, right.territory).length > 0 ||
+    left.contracts.some((contract) => right.contracts.includes(contract))
+  );
+}
+
+/** Snapshot both sides before blocking; a later projection may omit either participant. */
+function participantScopes(
+  context: CrossCrewPlanContext,
+  peer: BlackboardRunEntry,
+  keys: readonly string[],
+): CrossCrewPactParticipantScope[] {
+  const localTasks = sortedUnique(keys).map((key): CrossCrewPactTaskScope => {
+    const [taskId] = taskIds(context, [key]);
+    const task = context.plan.tasks.find((task) => task.key === key)!;
+    return {
+      taskId: taskId!,
+      territory: sortedUnique(normalizeTerritory(task.territory ?? context.plan.territory)),
+      contracts: sortedUnique(task.contracts ?? context.plan.contracts ?? []),
+    };
+  });
+  const peerTasks = peer.tasks.map((task): CrossCrewPactTaskScope => ({
+    taskId: task.taskId,
+    territory: sortedUnique(normalizeTerritory(task.territory)),
+    contracts: sortedUnique(task.contracts),
+  }));
+  const peerSubjects = peerTasks.length ? peerTasks : [peer];
+  const localOverlaps = localTasks.filter((task) =>
+    peerSubjects.some((peer) => overlaps(task, peer)),
+  );
+  const peerOverlaps = peerTasks.filter((task) =>
+    localTasks.some((local) => overlaps(local, task)),
+  );
+  if (localOverlaps.length && !peerTasks.length) {
+    throw new PostboxError('CONFLICT', 'Negotiation requires persisted overlapping peer task IDs');
+  }
+  return [
+    { runId: context.runId, createdAt: context.runCreatedAt, tasks: localOverlaps },
+    { runId: peer.runId, createdAt: peer.createdAt, tasks: peerOverlaps },
+  ]
+    .map((participant) => ({
+      ...participant,
+      tasks: participant.tasks.sort((left, right) => compareText(left.taskId, right.taskId)),
+    }))
+    .sort(compareAge);
+}
+
+function pactParticipants(pact: CrossCrewPact): CrossCrewPactParticipantScope[] {
+  const participants = pact.terms.participants;
+  if (
+    !participants ||
+    participants.length !== 2 ||
+    pact.proposerRunId === pact.targetRunId ||
+    ![pact.proposerRunId, pact.targetRunId].every(
+      (runId) => participants.filter((participant) => participant.runId === runId).length === 1,
+    ) ||
+    participants.some(
+      (participant) =>
+        !Array.isArray(participant.tasks) ||
+        new Set(participant.tasks.map((task) => task.taskId)).size !== participant.tasks.length ||
+        participant.tasks.some(
+          (task) =>
+            !task.taskId || !Array.isArray(task.territory) || !Array.isArray(task.contracts),
+        ),
+    )
+  ) {
+    throw new PostboxError('BAD_REQUEST', 'Pact requires durable participant task scopes');
+  }
+  for (const participant of participants) timestamp(participant.createdAt);
+  return structuredClone(participants).sort(compareAge);
+}
+
+function canonicalSequence(
+  participants: CrossCrewPactParticipantScope[],
+  reason: string,
+): Extract<CrossCrewPactDetails, { kind: 'sequence' }> {
+  const [older, newer] = [...participants].sort(compareAge);
+  return {
+    kind: 'sequence',
+    terms: {
+      reason,
+      participants: structuredClone(participants),
+      dependencies: newer!.tasks.map((task) => ({
+        dependentRunId: newer!.runId,
+        dependentTaskId: task.taskId,
+        upstreamRunId: older!.runId,
+        gitMode: 'rebase_onto_peer',
+      })),
+    },
+  };
+}
+
+function bilateralDetails(
+  context: CrossCrewPlanContext,
+  relation: PeerRelationDeclaration,
+  participants: CrossCrewPactParticipantScope[],
+): CrossCrewPactDetails {
+  const reason =
+    relation.reason ?? `Class B ${relation.kind} agreement with peer ${relation.targetRunId}`;
+  if (relation.kind === 'partition') {
+    return {
+      kind: 'partition',
+      terms: {
+        reason,
+        participants,
+        partitions: participants.map((participant) => ({
+          runId: participant.runId,
+          taskIds: participant.tasks.map((task) => task.taskId),
+          territory:
+            participant.runId === context.runId && relation.territory !== undefined
+              ? sortedUnique(normalizeTerritory(relation.territory))
+              : sortedUnique(participant.tasks.flatMap((task) => task.territory)),
+        })),
+      },
+    };
+  }
+  if (relation.kind !== 'shared_contract') {
+    throw new PostboxError('BAD_REQUEST', 'Unknown bilateral relation kind');
+  }
+  return {
+    kind: 'shared_contract',
+    terms: {
+      reason,
+      participants,
+      contracts: sortedUnique(
+        relation.contracts ??
+          participants.flatMap((participant) =>
+            participant.tasks.flatMap((task) => task.contracts),
+          ),
+      ),
+    },
+  };
+}
+
+function pactDependencyTerms(pact: CrossCrewPact): CrossCrewDependencyTerms[] {
+  return pact.kind === 'sequence' || pact.kind === 'deduplicate'
+    ? (pact.terms.dependencies ?? [])
+    : [];
+}
+
+function validateCounter(
+  proposal: Exclude<CrossCrewPactDetails, { kind: 'escalate' }>,
+  participants: CrossCrewPactParticipantScope[],
+): Exclude<CrossCrewPactDetails, { kind: 'escalate' }> {
+  const invalid = () => {
+    throw new PostboxError(
+      'BAD_REQUEST',
+      'Counter terms must stay within the negotiated participant task scopes',
+    );
+  };
+  if (
+    !proposal?.terms ||
+    typeof proposal.terms.reason !== 'string' ||
+    !proposal.terms.reason.trim()
+  )
+    return invalid();
+  if (
+    proposal.terms.participants !== undefined &&
+    !isDeepStrictEqual(proposal.terms.participants, participants)
+  )
+    return invalid();
+  const strings = (values: unknown): values is string[] =>
+    Array.isArray(values) && values.every((value) => typeof value === 'string' && value.trim());
+  const [older, newer] = participants;
+  const knownTask = (participant: CrossCrewPactParticipantScope, taskId: string) =>
+    participant.tasks.some((task) => task.taskId === taskId);
+  switch (proposal.kind) {
+    case 'sequence':
+    case 'deduplicate': {
+      const dependencies = proposal.terms.dependencies;
+      if (proposal.kind === 'sequence' && (!Array.isArray(dependencies) || !dependencies.length))
+        return invalid();
+      if (
+        dependencies !== undefined &&
+        (!Array.isArray(dependencies) ||
+          dependencies.some(
+            (terms) =>
+              terms.dependentRunId !== newer!.runId ||
+              terms.upstreamRunId !== older!.runId ||
+              terms.dependentTaskId === undefined ||
+              !knownTask(newer!, terms.dependentTaskId) ||
+              (terms.upstreamTaskId !== undefined && !knownTask(older!, terms.upstreamTaskId)) ||
+              (terms.gitMode !== 'wait_only' && terms.gitMode !== 'rebase_onto_peer'),
+          ))
+      )
+        return invalid();
+      if (
+        proposal.kind === 'deduplicate' &&
+        (!strings(proposal.terms.taskIds) ||
+          proposal.terms.taskIds.length === 0 ||
+          proposal.terms.taskIds.some((taskId) => !knownTask(newer!, taskId)))
+      )
+        return invalid();
+      break;
+    }
+    case 'partition':
+      if (
+        !Array.isArray(proposal.terms.partitions) ||
+        proposal.terms.partitions.some((partition) => {
+          const participant = participants.find(({ runId }) => runId === partition.runId);
+          return (
+            !participant ||
+            !strings(partition.territory) ||
+            (partition.taskIds !== undefined &&
+              (!strings(partition.taskIds) ||
+                partition.taskIds.some((taskId) => !knownTask(participant, taskId))))
+          );
+        })
+      )
+        return invalid();
+      for (const partition of proposal.terms.partitions) normalizeTerritory(partition.territory);
+      break;
+    case 'shared_contract':
+      if (!strings(proposal.terms.contracts)) return invalid();
+      break;
+    default:
+      return invalid();
+  }
+  const result = structuredClone(proposal);
+  result.terms.participants = structuredClone(participants);
+  if (result.kind === 'partition') {
+    for (const partition of result.terms.partitions) {
+      partition.taskIds ??= participants
+        .find(({ runId }) => runId === partition.runId)!
+        .tasks.map((task) => task.taskId);
+    }
+  }
+  return result;
+}
+
+function applyPact(context: CrossCrewContext, pact: CrossCrewPact): ArbiterDirective {
+  const existing = existingDependencyTerms(context);
+  const dependencies = new Map<string, CrossCrewDependency>();
+  if (pact.state === 'accepted') {
+    for (const terms of pactDependencyTerms(pact)) {
+      if (existing.has(dependencyTermsKey(terms))) continue;
+      const depId = recordId('dependency', context, terms);
+      dependencies.set(depId, {
+        ...structuredClone(terms),
+        depId,
+        tenantId: context.tenantId,
+        scopeId: context.scopeId,
+        state: 'waiting',
+        createdAt: context.now,
+        updatedAt: context.now,
+      });
+    }
+  }
+  return {
+    kind: 'apply_pact',
+    pacts: [structuredClone(pact)],
+    dependencies: [...dependencies.values()],
+  };
+}
+
+/** Accepted bilateral scope covers only the originally shared intersection of each task pair. */
+function bilateralCoversOverlap(
+  context: CrossCrewPlanContext,
+  pact: CrossCrewPact,
+  peerRunId: string,
+  local: CrossCrewPactTaskScope,
+  peer: { taskId?: string; territory: string[]; contracts: string[] },
+): boolean {
+  if (
+    pact.tenantId !== context.tenantId ||
+    pact.scopeId !== context.scopeId ||
+    pact.state !== 'accepted' ||
+    pact.kind === 'escalate' ||
+    !pact.terms.participants ||
+    ![pact.proposerRunId, pact.targetRunId].includes(context.runId) ||
+    ![pact.proposerRunId, pact.targetRunId].includes(peerRunId)
+  )
+    return false;
+  const participants = pactParticipants(pact);
+  const previousLocal = participants
+    .find((entry) => entry.runId === context.runId)
+    ?.tasks.find((task) => task.taskId === local.taskId);
+  const previousPeer = participants
+    .find((entry) => entry.runId === peerRunId)
+    ?.tasks.find((task) => task.taskId === peer.taskId);
+  if (!previousLocal || !previousPeer) return false;
+  if (pact.kind === 'sequence' || pact.kind === 'deduplicate') {
+    const dependencies = pactDependencyTerms(pact);
+    const persisted = existingDependencyTerms(context);
+    if (
+      !dependencies.length ||
+      !dependencies.every((terms) => persisted.has(dependencyTermsKey(terms)))
+    )
+      return false;
+    const coversDependency = dependencies.some((terms) => {
+      const dependent = terms.dependentRunId === context.runId ? local : peer;
+      const upstream = terms.upstreamRunId === context.runId ? local : peer;
+      return (
+        terms.dependentRunId !== terms.upstreamRunId &&
+        participants.some(({ runId }) => runId === terms.dependentRunId) &&
+        participants.some(({ runId }) => runId === terms.upstreamRunId) &&
+        terms.dependentTaskId === dependent.taskId &&
+        (terms.upstreamTaskId === undefined || terms.upstreamTaskId === upstream.taskId) &&
+        (pact.kind !== 'deduplicate' ||
+          (dependent.taskId !== undefined && pact.terms.taskIds.includes(dependent.taskId)))
+      );
+    });
+    if (!coversDependency) return false;
+  }
+  const previousPaths = territoryOverlap(previousLocal.territory, previousPeer.territory).map(
+    ({ left, right }) => (left.length >= right.length ? left : right),
+  );
+  return (
+    territoryOverlap(local.territory, peer.territory).every(({ left, right }) => {
+      const path = left.length >= right.length ? left : right;
+      return previousPaths.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
+    }) &&
+    local.contracts.every(
+      (contract) =>
+        !peer.contracts.includes(contract) ||
+        (previousLocal.contracts.includes(contract) && previousPeer.contracts.includes(contract)),
     )
   );
 }
@@ -421,6 +759,18 @@ function collectUnresolvedPeerOverlaps(
             (relation.taskKeys === undefined ||
               (task.key !== undefined && relation.taskKeys.includes(task.key))),
         ) ||
+        (taskId !== undefined &&
+          overlappingPeerSubjects.every((subject) =>
+            context.pacts.some((pact) =>
+              bilateralCoversOverlap(
+                context,
+                pact,
+                peer.runId,
+                { taskId, territory, contracts },
+                subject,
+              ),
+            ),
+          )) ||
         acceptedPacts.some(
           (pact) =>
             pact.proposerRunId === context.runId &&
@@ -501,6 +851,8 @@ function requireResolvedOverlap(
 }
 
 export interface HybridPeerArbiterOptions {
+  /** Opt in when the caller can persist and dispatch bilateral negotiation directives. */
+  readonly bilateralNegotiation?: boolean;
   /**
    * When enabled, unnegotiated overlap with an active (or unmerged-PR) older peer
    * deterministically synthesizes older-run-wins `sequence` (`wait_only`) dependencies
@@ -513,12 +865,23 @@ export interface HybridPeerArbiterOptions {
 export class HybridPeerArbiter implements CrossCrewArbiter {
   readonly mode = 'hybrid';
   private readonly deterministicOverlapSequencing: boolean;
+  private readonly bilateralNegotiation: boolean;
 
   constructor(options: HybridPeerArbiterOptions = {}) {
     this.deterministicOverlapSequencing = options.deterministicOverlapSequencing === true;
+    this.bilateralNegotiation = options.bilateralNegotiation === true;
   }
 
   evaluatePlan(context: CrossCrewPlanContext): ArbiterDirective {
+    return this.bilateralNegotiation
+      ? this.evaluateBilateralPlan(context)
+      : this.evaluateUnilateralPlan(context);
+  }
+
+  private evaluateUnilateralPlan(
+    context: CrossCrewPlanContext,
+    skipOverlap = false,
+  ): ArbiterDirective {
     if (context.blackboard.scopeId !== context.scopeId) {
       throw new PostboxError('BAD_REQUEST', 'Cross-crew blackboard scope does not match');
     }
@@ -529,18 +892,19 @@ export class HybridPeerArbiter implements CrossCrewArbiter {
     const persistedTerms = existingDependencyTerms(context);
     const existingPacts = acceptedPlanPacts(context, persistedTerms);
     const localAge = { runId: context.runId, createdAt: context.runCreatedAt };
-    const synthesizedRelations: PeerRelationDeclaration[] = this.deterministicOverlapSequencing
-      ? collectUnresolvedPeerOverlaps(context, explicitRelations, existingPacts, true)
-          .filter(({ peer }) => compareAge(peer, localAge) < 0)
-          .sort((left, right) => compareAge(left.peer, right.peer))
-          .map(({ peer, taskKeys, wholeRun }): PeerRelationDeclaration => ({
-            kind: 'sequence',
-            targetRunId: peer.runId,
-            ...(wholeRun ? {} : { taskKeys }),
-            gitMode: 'wait_only',
-            reason: `Deterministic older-run-wins wait-for-merge behind peer ${peer.runId}`,
-          }))
-      : [];
+    const synthesizedRelations: PeerRelationDeclaration[] =
+      this.deterministicOverlapSequencing && !skipOverlap
+        ? collectUnresolvedPeerOverlaps(context, explicitRelations, existingPacts, true)
+            .filter(({ peer }) => compareAge(peer, localAge) < 0)
+            .sort((left, right) => compareAge(left.peer, right.peer))
+            .map(({ peer, taskKeys, wholeRun }): PeerRelationDeclaration => ({
+              kind: 'sequence',
+              targetRunId: peer.runId,
+              ...(wholeRun ? {} : { taskKeys }),
+              gitMode: 'wait_only',
+              reason: `Deterministic older-run-wins wait-for-merge behind peer ${peer.runId}`,
+            }))
+        : [];
     const relations = [...explicitRelations, ...synthesizedRelations];
     const accepted = relations.map((relation) => {
       if (relation.kind !== 'sequence' && relation.kind !== 'deduplicate') {
@@ -597,10 +961,6 @@ export class HybridPeerArbiter implements CrossCrewArbiter {
               kind: 'deduplicate',
               terms: { reason, taskIds: selectedIds, dependencies: dependencyTerms },
             };
-      const expiresAt = new Date(timestamp(context.now) + context.pactTimeoutSeconds * 1000);
-      if (!Number.isFinite(expiresAt.getTime()) || context.pactTimeoutSeconds < 0) {
-        throw new PostboxError('BAD_REQUEST', 'Invalid cross-crew pact timeout');
-      }
       const pact: CrossCrewPact = {
         ...details,
         pactId: recordId('pact', context, [context.runId, peer.runId, details]),
@@ -611,14 +971,20 @@ export class HybridPeerArbiter implements CrossCrewArbiter {
         arbiterMode: this.mode,
         state: 'accepted',
         round: 1,
-        expiresAt: expiresAt.toISOString(),
+        expiresAt: pactExpiry(context),
         decidedBy: `cross-crew:${this.mode}`,
         createdAt: context.now,
         updatedAt: context.now,
       };
       return { peer, pact, dependencyTerms };
     });
-    requireResolvedOverlap(context, relations, existingPacts, this.deterministicOverlapSequencing);
+    if (!skipOverlap)
+      requireResolvedOverlap(
+        context,
+        relations,
+        existingPacts,
+        this.deterministicOverlapSequencing,
+      );
     if (!accepted.length) return { kind: 'allow' };
 
     accepted.sort(
@@ -663,7 +1029,319 @@ export class HybridPeerArbiter implements CrossCrewArbiter {
     };
   }
 
+  private evaluateBilateralPlan(context: CrossCrewPlanContext): ArbiterDirective {
+    if (context.blackboard.scopeId !== context.scopeId) {
+      throw new PostboxError('BAD_REQUEST', 'Cross-crew blackboard scope does not match');
+    }
+    const relations = [
+      ...(context.plan.peerRelations ?? []),
+      ...context.plan.tasks.flatMap((task) => task.peerRelations ?? []),
+    ];
+    const persistedTerms = existingDependencyTerms(context);
+    const accepted = acceptedPlanPacts(context, persistedTerms);
+    const unresolved = collectUnresolvedPeerOverlaps(
+      context,
+      relations,
+      accepted,
+      this.deterministicOverlapSequencing,
+    );
+    const localAge = { runId: context.runId, createdAt: context.runCreatedAt };
+    const unilateral = relations.filter(
+      (relation) => relation.kind === 'sequence' || relation.kind === 'deduplicate',
+    );
+    if (this.deterministicOverlapSequencing) {
+      unilateral.push(
+        ...unresolved
+          .filter(({ peer }) => compareAge(peer, localAge) < 0)
+          .map(({ peer, taskKeys, wholeRun }): PeerRelationDeclaration => ({
+            kind: 'sequence',
+            targetRunId: peer.runId,
+            ...(wholeRun ? {} : { taskKeys }),
+            gitMode: 'wait_only',
+            reason: `Deterministic older-run-wins wait-for-merge behind peer ${peer.runId}`,
+          })),
+      );
+    }
+    const immediate = this.evaluateUnilateralPlan(
+      {
+        ...context,
+        plan: {
+          ...context.plan,
+          peerRelations: unilateral,
+          tasks: context.plan.tasks.map((task) => ({ ...task, peerRelations: undefined })),
+        },
+      },
+      true,
+    );
+    const pacts = new Map<string, CrossCrewPact>();
+    const dependencies = new Map<string, CrossCrewDependency>();
+    const blockedTaskIds = new Set<string>();
+    if (immediate.kind !== 'allow') {
+      for (const pact of immediate.pacts) pacts.set(pact.pactId, pact);
+      for (const dependency of immediate.dependencies)
+        dependencies.set(dependency.depId, dependency);
+    }
+    const proposals: Array<{ peer: BlackboardRunEntry; details: CrossCrewPactDetails }> = [];
+    for (const relation of relations) {
+      if (relation.kind === 'sequence' || relation.kind === 'deduplicate') continue;
+      const peer = context.blackboard.entries.find((entry) => entry.runId === relation.targetRunId);
+      if (!peer || peer.runId === context.runId) {
+        throw new PostboxError('BAD_REQUEST', 'Cross-crew relation requires a known peer run');
+      }
+      if (relation.taskKeys?.length === 0) {
+        throw new PostboxError('BAD_REQUEST', 'Cross-crew task selection must not be empty');
+      }
+      if (
+        relation.upstreamTaskId !== undefined &&
+        !peer.tasks.some((task) => task.taskId === relation.upstreamTaskId)
+      ) {
+        throw new PostboxError('BAD_REQUEST', 'Unknown cross-crew upstream task ID');
+      }
+      const participants = participantScopes(
+        context,
+        peer,
+        relation.taskKeys ?? context.plan.tasks.map((task) => task.key),
+      );
+      // Reconstruct the original declaration against its durable scopes. Harmless scope
+      // changes must not reopen an agreement, including one accepted after a counter.
+      const covered = context.pacts.some((pact) => {
+        if (
+          pact.state !== 'accepted' ||
+          !pact.terms.participants ||
+          pact.tenantId !== context.tenantId ||
+          pact.scopeId !== context.scopeId ||
+          pact.proposerRunId !== context.runId ||
+          pact.targetRunId !== peer.runId
+        )
+          return false;
+        const original = bilateralDetails(context, relation, pactParticipants(pact));
+        if (pact.pactId !== recordId('pact', context, [context.runId, peer.runId, original]))
+          return false;
+        const local = participants.find(({ runId }) => runId === context.runId)!;
+        const remote = participants.find(({ runId }) => runId === peer.runId)!;
+        return local.tasks.every((task) =>
+          remote.tasks
+            .filter((peerTask) => overlaps(task, peerTask))
+            .every((peerTask) => bilateralCoversOverlap(context, pact, peer.runId, task, peerTask)),
+        );
+      });
+      if (covered) continue;
+      const details = bilateralDetails(context, relation, participants);
+      proposals.push({ peer, details });
+    }
+    if (!this.deterministicOverlapSequencing) {
+      for (const { peer, taskKeys } of unresolved) {
+        proposals.push({
+          peer,
+          details: canonicalSequence(
+            participantScopes(context, peer, taskKeys),
+            `Class B overlap agreement with peer ${peer.runId}`,
+          ),
+        });
+      }
+    }
+    if (!proposals.length) return immediate;
+    let negotiating = false;
+    for (const { peer, details } of proposals) {
+      const pactId = recordId('pact', context, [context.runId, peer.runId, details]);
+      const existing = context.pacts.find(
+        (pact) =>
+          pact.tenantId === context.tenantId &&
+          pact.scopeId === context.scopeId &&
+          pact.arbiterMode === this.mode &&
+          ((pact.pactId === pactId &&
+            pact.proposerRunId === context.runId &&
+            pact.targetRunId === peer.runId) ||
+            (['proposed', 'countered', 'rejected'].includes(pact.state) &&
+              [pact.proposerRunId, pact.targetRunId].includes(context.runId) &&
+              [pact.proposerRunId, pact.targetRunId].includes(peer.runId) &&
+              isDeepStrictEqual(pact.terms.participants, details.terms.participants))),
+      );
+      if (existing?.state === 'accepted') {
+        if (
+          !pactDependencyTerms(existing).every((terms) =>
+            persistedTerms.has(dependencyTermsKey(terms)),
+          )
+        ) {
+          const restored = applyPact(context, existing);
+          if (restored.kind !== 'allow') {
+            for (const pact of restored.pacts) pacts.set(pact.pactId, pact);
+            for (const dependency of restored.dependencies)
+              dependencies.set(dependency.depId, dependency);
+          }
+        }
+        continue;
+      }
+      if (existing?.state === 'escalated' || existing?.state === 'superseded') continue;
+      const pact: CrossCrewPact = existing
+        ? structuredClone(existing)
+        : {
+            ...details,
+            pactId,
+            tenantId: context.tenantId,
+            scopeId: context.scopeId,
+            proposerRunId: context.runId,
+            targetRunId: peer.runId,
+            arbiterMode: this.mode,
+            state: 'proposed',
+            round: 1,
+            expiresAt: pactExpiry(context),
+            createdAt: context.now,
+            updatedAt: context.now,
+          };
+      if (existing && timestamp(context.now) >= timestamp(pact.expiresAt)) {
+        const fallback = this.resolveImpasse(context, pact);
+        if (fallback.kind !== 'allow') {
+          for (const record of fallback.pacts) pacts.set(record.pactId, record);
+          for (const dependency of fallback.dependencies)
+            dependencies.set(dependency.depId, dependency);
+        }
+      } else {
+        negotiating = true;
+        pacts.set(pact.pactId, pact);
+        for (const task of pactParticipants(pact).find(
+          (participant) => participant.runId === context.runId,
+        )!.tasks) {
+          blockedTaskIds.add(task.taskId);
+        }
+      }
+    }
+    if (!pacts.size) return { kind: 'allow' };
+    const records = {
+      pacts: [...pacts.values()].sort((left, right) => {
+        const leftPeer = context.blackboard.entries.find(
+          (peer) => peer.runId === left.targetRunId,
+        )!;
+        const rightPeer = context.blackboard.entries.find(
+          (peer) => peer.runId === right.targetRunId,
+        )!;
+        return compareAge(leftPeer, rightPeer) || compareText(left.pactId, right.pactId);
+      }),
+      dependencies: [...dependencies.values()].sort((left, right) =>
+        compareText(left.depId, right.depId),
+      ),
+    };
+    return negotiating
+      ? {
+          kind: 'negotiate_pact',
+          ...records,
+          blockedTaskIds: [...blockedTaskIds].sort(compareText),
+          recipientRole: 'planner',
+        }
+      : { kind: 'apply_pact', ...records };
+  }
+
+  private resolveImpasse(context: CrossCrewContext, pact: CrossCrewPact): ArbiterDirective {
+    return applyPact(context, {
+      ...pact,
+      ...canonicalSequence(
+        pactParticipants(pact),
+        'Class B older-run-wins sequencing after negotiation impasse',
+      ),
+      state: 'accepted',
+      decidedBy: `cross-crew:${this.mode}`,
+      updatedAt: context.now,
+    });
+  }
+
   evaluateEvent(context: CrossCrewEventContext): ArbiterDirective {
-    return unsupported(`event ${context.event.kind}`);
+    const { event } = context;
+    if (
+      !this.bilateralNegotiation ||
+      (event.kind !== 'pact_response' && event.kind !== 'pact_timeout')
+    )
+      return unsupported(`event ${event.kind}`);
+    const pact = context.pacts.find(
+      (pact) =>
+        pact.pactId === event.pactId &&
+        pact.tenantId === context.tenantId &&
+        pact.scopeId === context.scopeId &&
+        pact.arbiterMode === this.mode,
+    );
+    if (!pact) throw new PostboxError('BAD_REQUEST', 'Unknown cross-crew pact');
+    if (
+      (event.expectedState !== undefined && event.expectedState !== pact.state) ||
+      (event.expectedRound !== undefined && event.expectedRound !== pact.round) ||
+      (event.kind === 'pact_response' &&
+        (event.expectedState === undefined || event.expectedRound === undefined))
+    )
+      throw new PostboxError('CONFLICT', 'Cross-crew pact state or round has changed');
+    if (![pact.proposerRunId, pact.targetRunId].includes(context.runId)) {
+      throw new PostboxError('CONFLICT', 'Cross-crew pact requires a participant run');
+    }
+    if (
+      event.kind === 'pact_timeout' &&
+      ['accepted', 'escalated', 'superseded'].includes(pact.state)
+    )
+      return { kind: 'allow' };
+    if (
+      event.kind === 'pact_response' &&
+      (!['proposed', 'countered'].includes(pact.state) ||
+        context.runId !== (pact.round === 1 ? pact.targetRunId : pact.proposerRunId))
+    )
+      throw new PostboxError('CONFLICT', 'Cross-crew pact is not awaiting this response');
+    if (
+      (pact.state === 'proposed' && pact.round !== 1) ||
+      (pact.state === 'countered' && pact.round !== 2)
+    ) {
+      throw new PostboxError('CONFLICT', 'Invalid cross-crew negotiation round');
+    }
+    const participants = pactParticipants(pact);
+    if (timestamp(context.now) >= timestamp(pact.expiresAt))
+      return this.resolveImpasse(context, pact);
+    if (event.kind === 'pact_timeout') return { kind: 'allow' };
+    if (event.action === 'accept') {
+      return applyPact(context, {
+        ...pact,
+        state: 'accepted',
+        decidedBy: `cross-crew:${this.mode}`,
+        updatedAt: context.now,
+      });
+    }
+    if (event.action === 'escalate') {
+      const escalation = event.escalation;
+      if (
+        !escalation ||
+        !CLASS_C_REASON_CATEGORIES.includes(escalation.reasonCategory) ||
+        ![escalation.reason, escalation.question, escalation.impactedBoundary].every(
+          (value) => typeof value === 'string' && value.trim(),
+        )
+      ) {
+        throw new PostboxError(
+          'BAD_REQUEST',
+          'Escalation requires a valid Class C reason, question and impacted boundary',
+        );
+      }
+      return applyPact(context, {
+        ...pact,
+        kind: 'escalate',
+        state: 'escalated',
+        terms: { ...structuredClone(escalation), participants },
+        decidedBy: `cross-crew:${this.mode}`,
+        updatedAt: context.now,
+      });
+    }
+    if (event.action !== 'counter' && event.action !== 'reject') {
+      throw new PostboxError('BAD_REQUEST', 'Unknown cross-crew response action');
+    }
+    if (pact.round === 2) return this.resolveImpasse(context, pact);
+    if (event.action === 'reject') {
+      return applyPact(context, {
+        ...pact,
+        state: 'rejected',
+        decidedBy: `cross-crew:${this.mode}`,
+        updatedAt: context.now,
+      });
+    }
+    const details = validateCounter(event.proposal, participants);
+    return {
+      kind: 'negotiate_pact',
+      pacts: [{ ...pact, ...details, state: 'countered', round: 2, updatedAt: context.now }],
+      dependencies: [],
+      blockedTaskIds: participants
+        .find((participant) => participant.runId === context.runId)!
+        .tasks.map((task) => task.taskId),
+      recipientRole: 'planner',
+    };
   }
 }
