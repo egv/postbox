@@ -58,19 +58,31 @@ const object = (properties: Record<string, TSchema>, required = Object.keys(prop
   required,
 });
 const territory = Type.Array(Type.String());
+// Match normalizeTerritory's lexical rules while still accepting prefixes that
+// need canonicalization (./, repeated separators, and trailing separators).
+const pactTerritory = Type.Array(
+  Type.String({
+    minLength: 1,
+    pattern:
+      '^(?!/)(?![a-zA-Z]:)(?![\\s\\S]*[\\\\\\u0000*?\\[\\]])' +
+      '(?!(?:[^/]*/)*\\.\\.(?:/|(?![\\s\\S])))' +
+      '(?!(?:\\.?/)*\\.?(?![\\s\\S]))[\\s\\S]+$',
+  }),
+);
 // JSON Schema lengths count code points, but the bridge's Value.Check counts UTF-16
 // units. Count pairs and unpaired units explicitly, with disjoint alternatives so
 // oversized astral strings cannot backtrack into individual surrogate halves.
-const contracts = list(
+const codePointString = (maxLength: number) =>
   Type.String({
     minLength: 1,
     pattern:
       '^(?=[\\s\\S]*\\S)' +
-      '(?:[\\uD800-\\uDBFF][\\uDC00-\\uDFFF]|[^\\uD800-\\uDBFF]|[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])){1,256}' +
+      '(?:[\\uD800-\\uDBFF][\\uDC00-\\uDFFF]|[^\\uD800-\\uDBFF]|[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])){1,' +
+      maxLength +
+      '}' +
       '(?![\\s\\S])',
-  }),
-  32,
-);
+  });
+const contracts = list(codePointString(256), 32);
 const crossCrewDeclarations = {
   territory,
   contracts,
@@ -242,7 +254,7 @@ const crossCrewPactTerms = {
   partition: object({
     reason: Type.String(),
     partitions: Type.Array(
-      object({ runId: ref('Id'), taskIds: Type.Array(ref('Id')), territory }, [
+      object({ runId: ref('Id'), taskIds: Type.Array(ref('Id')), territory: pactTerritory }, [
         'runId',
         'territory',
       ]),
@@ -259,6 +271,74 @@ const crossCrewPactTerms = {
     impactedBoundary: Type.String(),
   }),
 };
+const pactProposalDependencies = Type.Array(
+  object(crossCrewDependencyTerms, [...crossCrewDependencyRequired, 'dependentTaskId']),
+);
+const pactProposalTerms = {
+  sequence: object({
+    reason: codePointString(2048),
+    dependencies: { ...pactProposalDependencies, minItems: 1 },
+  }),
+  deduplicate: object(
+    {
+      reason: codePointString(2048),
+      taskIds: Type.Array(ref('Id'), { minItems: 1 }),
+      dependencies: pactProposalDependencies,
+    },
+    ['reason', 'taskIds'],
+  ),
+  partition: object({
+    reason: codePointString(2048),
+    partitions: Type.Array(
+      object({ runId: ref('Id'), taskIds: Type.Array(ref('Id')), territory: pactTerritory }, [
+        'runId',
+        'territory',
+      ]),
+    ),
+  }),
+  shared_contract: object({ reason: codePointString(2048), contracts }),
+};
+const pactEscalation = object({
+  reason: codePointString(2048),
+  reasonCategory,
+  question: codePointString(2048),
+  impactedBoundary: codePointString(512),
+});
+const pactAssignmentIdentity = {
+  ...envelope,
+  runId: ref('Id'),
+  sessionId: ref('Id'),
+  generation: count,
+  processInstanceId: ref('Id'),
+  assignmentId: ref('Id'),
+  token,
+};
+/** Share only decision content with providers; transport adds trusted bindings. */
+function pactResponse(properties: Record<string, TSchema> = {}) {
+  return {
+    ...object(
+      {
+        ...properties,
+        action: values('accept', 'reject', 'counter', 'escalate'),
+        proposal: ref('PactProposal'),
+        escalation: pactEscalation,
+      },
+      [...Object.keys(properties), 'action'],
+    ),
+    allOf: [
+      {
+        if: { properties: { action: { const: 'counter' } } },
+        then: { required: ['proposal'] },
+        else: forbid('proposal'),
+      },
+      {
+        if: { properties: { action: { const: 'escalate' } } },
+        then: { required: ['escalation'] },
+        else: forbid('escalation'),
+      },
+    ],
+  };
+}
 function forbid(...fields: string[]) {
   return { not: { anyOf: fields.map((field) => ({ required: [field] })) } };
 }
@@ -557,13 +637,59 @@ const extendedDefinitions: Record<string, TSchema> = {
   ),
   CrossCrewPact: Type.Unsafe({
     oneOf: Object.entries(crossCrewPactTerms).map(([kind, terms]) =>
-      object({ ...crossCrewPactProperties, kind: Type.Literal(kind), terms }, [
-        ...crossCrewPactRequired,
-        'kind',
-        'terms',
-      ]),
+      object(
+        {
+          ...crossCrewPactProperties,
+          kind: Type.Literal(kind),
+          terms: object(
+            {
+              ...terms.properties,
+              participants: Type.Array(ref('CrossCrewPactParticipantScope'), {
+                minItems: 2,
+                maxItems: 2,
+              }),
+            },
+            terms.required,
+          ),
+        },
+        [...crossCrewPactRequired, 'kind', 'terms'],
+      ),
     ),
   }),
+  CrossCrewPactTaskScope: object({
+    taskId: ref('Id'),
+    territory: pactTerritory,
+    contracts: Type.Array(Type.String()),
+  }),
+  CrossCrewPactParticipantScope: object({
+    runId: ref('Id'),
+    createdAt: ref('Time'),
+    tasks: Type.Array(ref('CrossCrewPactTaskScope')),
+  }),
+  PactProposal: Type.Unsafe({
+    oneOf: Object.entries(pactProposalTerms).map(([kind, terms]) =>
+      object({ kind: Type.Literal(kind), terms }),
+    ),
+  }),
+  PlannerPactResponse: pactResponse(),
+  PactProposeInput: object({
+    ...pactAssignmentIdentity,
+    expectedRevision: count,
+    targetRunId: ref('Id'),
+    proposal: ref('PactProposal'),
+  }),
+  PactRespondInput: {
+    ...pactResponse({
+      ...pactAssignmentIdentity,
+      pactId: ref('Id'),
+      expectedState: values('proposed', 'countered'),
+      expectedRound: Type.Integer({ minimum: 1, maximum: 2 }),
+    }),
+    oneOf: [
+      { properties: { expectedState: { const: 'proposed' }, expectedRound: { const: 1 } } },
+      { properties: { expectedState: { const: 'countered' }, expectedRound: { const: 2 } } },
+    ],
+  },
   BlackboardInput: {
     ...object(
       {
@@ -1849,6 +1975,8 @@ export const sharedOperationDefinitions = {
   host_register: 'HostRegisterInput',
   heartbeat: 'HeartbeatInput',
   blackboard: 'BlackboardInput',
+  pact_propose: 'PactProposeInput',
+  pact_respond: 'PactRespondInput',
   status: 'StatusInput',
   claim: 'ClaimInput',
   lease_renew: 'LeaseRenewInput',
@@ -1934,4 +2062,17 @@ export const sharedCatalog = [
     outputSchema: ref('ProjectBlackboardSnapshot'),
     deliveryPhase: '059',
   },
+  ...(
+    [
+      ['pact_propose', '/v1/shared/pacts/propose', 'Propose a pact for a leased assignment.'],
+      ['pact_respond', '/v1/shared/pacts/respond', 'Respond to the observed pact state and round.'],
+    ] as const
+  ).map(([operation, path, description]) => ({
+    name: `postbox_shared_${operation}`,
+    description,
+    http: { method: 'POST', path },
+    inputSchema: ref(sharedOperationDefinitions[operation]),
+    outputSchema: ref('CrossCrewPact'),
+    deliveryPhase: '059',
+  })),
 ];

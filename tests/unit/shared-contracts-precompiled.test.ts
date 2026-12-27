@@ -136,6 +136,25 @@ const fixtures = {
     activity: 'working',
   },
   blackboard: { ...envelope, scopeId: 'scope' },
+  pact_propose: {
+    ...assignment,
+    expectedRevision: 0,
+    targetRunId: 'peer',
+    proposal: {
+      kind: 'partition',
+      terms: {
+        reason: 'Split scope',
+        partitions: [{ runId: 'run', territory: ['src/local'] }],
+      },
+    },
+  },
+  pact_respond: {
+    ...assignment,
+    pactId: 'pact',
+    expectedState: 'proposed',
+    expectedRound: 1,
+    action: 'accept',
+  },
   status: { contractVersion: '1.0', correlationId: 'correlation', runId: 'run' },
   claim: {
     ...session,
