@@ -259,6 +259,9 @@ export class SharedProjection {
       .map(({ label, diagnostic, eventKey }) => ({ label, diagnostic, eventKey }));
     const renderedWaitLines = renderVerificationWaitNotices(waitingNotices);
     const renderedAlertLines = renderVerificationWaitNotices(escalationNotices);
+    const prClaim = metadata.deliveryWriteClaimMetadata?.[`pull-request:postbox/run-${run.id}`];
+    const exhaustedPrCreates =
+      !metadata.deliveryPr && !prClaim?.verifiedAt && (prClaim?.attempts ?? 0) >= 3;
     return [
       `Shared crew ${metadata.runId}`,
       `State: ${run.state}; planning: ${metadata.planningState}; revision: ${this.store.getCrewRevision(this.tenantId, run.id)}`,
@@ -280,7 +283,11 @@ export class SharedProjection {
       ...(renderedWaitLines.length ? ['Verification waits', ...renderedWaitLines] : []),
       ...(metadata.waitReason === 'waiting_on_operator_triage' &&
       this.collaborators.deliveryEnabled(metadata, scope)
-        ? ['Delivery is waiting on GitHub integration verification or PR support.']
+        ? [
+            exhaustedPrCreates
+              ? 'Delivery PR creation exhausted its automatic retry budget; operator triage is required.'
+              : 'Delivery is waiting on GitHub integration verification or PR support.',
+          ]
         : []),
       ...(metadata.deliveryPr ? [`Delivery PR: #${metadata.deliveryPr.prNumber}`] : []),
       ...(renderedAlertLines.length ? ['Verification alerts', ...renderedAlertLines] : []),
@@ -509,11 +516,19 @@ export class SharedProjection {
       this.collaborators.refreshReady(context.credential, context, correlationId, 'reconcile');
       this.store.putSharedRun(context.metadata);
     });
-    await this.collaborators.advanceDelivery(authorize, correlationId, 'reconcile');
-    await this.collaborators.reconcileDeliveryPullRequest(authorize, correlationId);
+    try {
+      await this.collaborators.advanceDelivery(authorize, correlationId, 'reconcile');
+      await this.collaborators.reconcileDeliveryPullRequest(authorize, correlationId);
+    } catch (error) {
+      // Delivery can persist operator triage before returning an uncertain write.
+      // Publish that durable state even when this pass cannot complete delivery.
+      if (before.waitReason !== authorize().metadata.waitReason) await project();
+      throw error;
+    }
     const after = authorize().metadata;
     return before.stage !== after.stage ||
       before.qaState !== after.qaState ||
+      before.waitReason !== after.waitReason ||
       before.deliveryPr?.prNumber !== after.deliveryPr?.prNumber ||
       before.deliveryPr?.mergedAt !== after.deliveryPr?.mergedAt
       ? project()

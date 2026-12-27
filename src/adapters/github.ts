@@ -97,12 +97,57 @@ export class GitHubIssueUnavailable extends GitHubFailure {
     super('NOT_FOUND', true);
   }
 }
+/** A PR create conflict is eligible for identity-checked readback, not unconditional success. */
+export class GitHubPullRequestCreateConflict extends GitHubFailure {
+  constructor(readonly status: 409 | 422 = 422) {
+    super(status === 422 ? 'UNSUPPORTED_CAPABILITY' : 'EXTERNAL_UNAVAILABLE', true);
+  }
+}
 const withHttpStatus = (failure: GitHubFailure, status: number): GitHubFailure => {
   failureHttpStatus.set(failure, status);
   return failure;
 };
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   Boolean(value && typeof value === 'object' && !Array.isArray(value));
+
+async function duplicatePullRequestResponse(response: Response): Promise<boolean> {
+  const reader = response.body?.getReader();
+  if (!reader) return false;
+  try {
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      size += next.value.length;
+      if (size > 16 * 1024) {
+        await reader.cancel();
+        return false;
+      }
+      chunks.push(next.value);
+    }
+    const value: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    return (
+      isPlainObject(value) &&
+      Array.isArray(value.errors) &&
+      value.errors.length > 0 &&
+      value.errors.every(
+        (error: unknown) =>
+          isPlainObject(error) &&
+          error.resource === 'PullRequest' &&
+          (error.code === 'already_exists' ||
+            (error.code === 'custom' &&
+              typeof error.message === 'string' &&
+              /^A pull request already exists for\b/i.test(error.message))),
+      )
+    );
+  } catch {
+    return false;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 const object = (value: unknown): Record<string, unknown> => {
   if (!isPlainObject(value)) throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
   return value;
@@ -243,6 +288,16 @@ export class GitHubClient {
               Number.isFinite(retryAt) && retryAt <= 8640000000000000 ? retryAt : now + 60000,
             ).toISOString(),
           ),
+          response.status,
+        );
+      if (
+        method === 'POST' &&
+        /^\/repos\/[^/]+\/[^/]+\/pulls$/.test(path) &&
+        (response.status === 409 ||
+          (response.status === 422 && (await duplicatePullRequestResponse(response))))
+      )
+        throw withHttpStatus(
+          new GitHubPullRequestCreateConflict(response.status as 409 | 422),
           response.status,
         );
       throw withHttpStatus(
@@ -1628,6 +1683,7 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
     scope: SharedRepositoryIdentity,
     headBranch: string,
     baseBranch: string,
+    options: { fresh?: boolean } = {},
   ): Promise<SharedGitHubPullRequest[]> {
     if (!validGitBranch(headBranch) || !validGitBranch(baseBranch))
       throw new PostboxError('BAD_REQUEST', 'invalid pull request branch');
@@ -1638,13 +1694,14 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
       '&base=' +
       encodeURIComponent(baseBranch);
     const repoPrefix = this.repoEtagPrefix(scope);
+    if (options.fresh) this.invalidateRepoPullListEtags(scope);
     return this.withPipelineToken(scope, async (token) => {
       const result: SharedGitHubPullRequest[] = [];
       for (let page = 1; page <= this.maxPages; page++) {
         const pagePath = `${basePath}&per_page=100&page=${page}`;
         const etagKey = `${repoPrefix}:${pagePath}`;
         const epochBefore = this.pullListEtagEpochs.get(repoPrefix) ?? 0;
-        const cached = this.getPullListEtag(etagKey);
+        const cached = options.fresh ? undefined : this.getPullListEtag(etagKey);
         const reply = await this.request(
           pagePath,
           token,
