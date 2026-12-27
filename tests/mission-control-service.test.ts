@@ -1,5 +1,8 @@
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import type { CrossCrewDependency, CrossCrewPact } from '../src/domain/cross-crew';
+import type { SharedRunRecord } from '../src/domain/shared';
 import type { QuotaWindowState, TaskDecisionRecord } from '../src/domain/wave1-types';
+import { buildCrossCrewSummary } from '../src/services/mission-control';
 import { makeHarness, type TestHarness } from './helpers';
 import { envelope, grantInput, registerInput, tenant, tokens } from './helpers/shared-026';
 import { githubHarness } from './helpers/shared-026.github';
@@ -11,6 +14,7 @@ beforeEach(async () => {
   h = await makeHarness();
 });
 afterEach(async () => {
+  vi.restoreAllMocks();
   await h.app.close();
 });
 
@@ -346,4 +350,387 @@ it('calibrates from three shipped tasks and adds remaining dependency waves', as
   expect(
     h.services.missionControl.getBoard('default', run.id).horizon.estimatedRemainingSeconds,
   ).toBe(120);
+});
+
+function crossCrewFixture() {
+  const store = h.services.store;
+  const nowMs = h.clock.now().getTime();
+  const now = h.clock.now().toISOString();
+  const at = (hours: number) => new Date(nowMs + hours * 3_600_000).toISOString();
+  const seed = (runId: string, scopeId = 'scope', tenantId = tenant) => {
+    if (!store.getTenant(tenantId))
+      store.insertTenant({ id: tenantId, name: tenantId, createdAt: now });
+    store.insertCrewRun({
+      id: runId,
+      tenantId,
+      brief: 'Private full brief',
+      workingContext: { repoPath: '/tmp/project', isolation: 'shared' },
+      config: { mode: 'autonomous', workerConcurrency: 1, reviewIterationCap: 1, models: {} },
+      state: 'executing',
+      summary: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    const metadata: SharedRunRecord = {
+      tenantId,
+      runId,
+      scopeId,
+      parentIssueId: '30',
+      planningAttempt: 0,
+      planningState: 'planned',
+      projectionState: 'confirmed',
+      taskLabels: {},
+      memberIdentities: [],
+    };
+    store.putSharedRun(metadata);
+    return metadata;
+  };
+  const run = seed('current-run');
+  seed('peer-run');
+  const pact = (pactId: string, overrides: Partial<CrossCrewPact> = {}): CrossCrewPact =>
+    ({
+      pactId,
+      tenantId: tenant,
+      scopeId: 'scope',
+      proposerRunId: run.runId,
+      targetRunId: 'peer-run',
+      kind: 'sequence',
+      terms: { reason: 'PRIVATE_PACT_TERMS Bearer hidden-value', dependencies: [] },
+      arbiterMode: 'hybrid',
+      state: 'proposed',
+      round: 1,
+      expiresAt: at(1),
+      createdAt: at(-48),
+      updatedAt: now,
+      decidedBy: 'PRIVATE_DECIDER',
+      ...overrides,
+    }) as CrossCrewPact;
+  const dependency = (
+    depId: string,
+    overrides: Partial<CrossCrewDependency> = {},
+  ): CrossCrewDependency => ({
+    depId,
+    tenantId: tenant,
+    scopeId: 'scope',
+    dependentRunId: run.runId,
+    upstreamRunId: 'peer-run',
+    gitMode: 'wait_only',
+    state: 'waiting',
+    createdAt: at(-48),
+    updatedAt: now,
+    satisfiedBranch: 'PRIVATE_BRANCH',
+    satisfiedSha: 'PRIVATE_SHA',
+    ...overrides,
+  });
+  const read = (metadata: SharedRunRecord = run) => buildCrossCrewSummary(store, metadata, nowMs);
+  return { store, now, nowMs, at, run, seed, pact, dependency, read };
+}
+
+it('cross-crew includes live and recent terminal pacts and deduplicates both dependency directions', () => {
+  const { store, at, run, pact, dependency, read } = crossCrewFixture();
+  const pacts = [
+    pact('a-proposed'),
+    pact('b-countered', {
+      state: 'countered',
+      round: 2,
+      proposerRunId: 'peer-run',
+      targetRunId: run.runId,
+    }),
+    pact('c-accepted', { state: 'accepted', expiresAt: at(-48), updatedAt: at(-48) }),
+    pact('d-rejected', { state: 'rejected', updatedAt: at(-24) }),
+    pact('e-escalated', { state: 'escalated', updatedAt: at(-23) }),
+    pact('f-superseded', { state: 'superseded' }),
+  ];
+  for (const row of [...pacts].reverse()) store.putCrossCrewPact(row);
+  for (const state of ['rejected', 'escalated', 'superseded'] as const)
+    store.putCrossCrewPact(pact(`old-${state}`, { state, updatedAt: at(-24 - 1 / 3_600_000) }));
+  store.putCrossCrewPact(pact('future-terminal', { state: 'rejected', updatedAt: at(1) }));
+  const deps = [
+    dependency('a-waiting'),
+    dependency('b-satisfied', {
+      state: 'satisfied',
+      dependentRunId: 'peer-run',
+      upstreamRunId: run.runId,
+      gitMode: 'rebase_onto_peer',
+    }),
+    dependency('c-failed', { state: 'upstream_failed' }),
+  ];
+  for (const row of [...deps].reverse()) store.putCrossCrewDependency(row);
+  store.putCrossCrewDependency(dependency('cancelled', { state: 'cancelled' }));
+  const pactQuery = vi.spyOn(store, 'listCrossCrewPacts');
+  // Simulate overlapping reader results to ensure the merge deduplicates by depId.
+  const depQuery = vi
+    .spyOn(store, 'listCrossCrewDependencies')
+    .mockReturnValue([...deps, deps[0]!, dependency('cancelled', { state: 'cancelled' })]);
+  expect(read()).toEqual({
+    pacts: pacts.map(({ pactId, kind, state, round, expiresAt }) => ({
+      pactId,
+      kind,
+      state,
+      round,
+      peerRunId: 'peer-run',
+      expiresAt,
+    })),
+    dependencies: deps.map(({ depId, gitMode, state }, index) => ({
+      depId,
+      direction: index === 1 ? 'downstream' : 'upstream',
+      peerRunId: 'peer-run',
+      gitMode,
+      state,
+    })),
+    conflictWarnings: [],
+  });
+  expect(pactQuery).toHaveBeenCalledTimes(1);
+  expect(pactQuery).toHaveBeenCalledWith(tenant, 'scope', { runId: run.runId });
+  expect(depQuery).toHaveBeenCalledTimes(2);
+  expect(depQuery).toHaveBeenCalledWith(tenant, 'scope', { dependentRunId: run.runId });
+  expect(depQuery).toHaveBeenCalledWith(tenant, 'scope', { upstreamRunId: run.runId });
+});
+
+it('cross-crew revalidates tenant, scope, participation and peer membership on every ledger row', () => {
+  const { store, run, seed, pact, dependency, read } = crossCrewFixture();
+  seed('another-peer');
+  seed('foreign-scope-peer', 'other-scope');
+  seed('foreign-tenant-peer', 'scope', 'shared:other');
+  const peers = ['missing-peer', 'foreign-scope-peer', 'foreign-tenant-peer', run.runId];
+  vi.spyOn(store, 'listCrossCrewPacts').mockReturnValue([
+    pact('visible'),
+    pact('wrong-tenant', { tenantId: 'shared:other' }),
+    pact('wrong-scope', { scopeId: 'other-scope' }),
+    pact('unrelated', { proposerRunId: 'peer-run', targetRunId: 'another-peer' }),
+    ...peers.map((targetRunId, index) => pact(`bad-peer-${index}`, { targetRunId })),
+  ]);
+  vi.spyOn(store, 'listCrossCrewDependencies').mockReturnValue([
+    dependency('visible'),
+    dependency('wrong-tenant', { tenantId: 'shared:other' }),
+    dependency('wrong-scope', { scopeId: 'other-scope' }),
+    dependency('unrelated', { dependentRunId: 'peer-run', upstreamRunId: 'another-peer' }),
+    ...peers.map((upstreamRunId, index) => dependency(`bad-peer-${index}`, { upstreamRunId })),
+  ]);
+  const summary = read()!;
+  expect(summary.pacts.map(({ pactId }) => pactId)).toEqual(['visible']);
+  expect(summary.dependencies.map(({ depId }) => depId)).toEqual(['visible']);
+  const realGetSharedRun = store.getSharedRun.bind(store);
+  const sharedLookup = vi
+    .spyOn(store, 'getSharedRun')
+    .mockImplementation((tenantId, runId) =>
+      runId === 'peer-run'
+        ? { ...realGetSharedRun(tenantId, runId)!, runId: 'different-run' }
+        : realGetSharedRun(tenantId, runId),
+    );
+  expect(read()).toBeUndefined();
+  sharedLookup.mockRestore();
+  expect(read({ ...run, scopeId: 'other-scope' })).toBeUndefined();
+  const realGetCrewRun = store.getCrewRun.bind(store);
+  const nativeLookup = vi.spyOn(store, 'getCrewRun');
+  for (const id of [run.runId, 'peer-run']) {
+    for (const override of [{ id: 'different-run' }, { tenantId: 'shared:other' }]) {
+      nativeLookup.mockImplementation((tenantId, runId) => {
+        const native = realGetCrewRun(tenantId, runId);
+        return native && runId === id ? { ...native, ...override } : native;
+      });
+      expect(read()).toBeUndefined();
+    }
+  }
+});
+
+it('cross-crew reads only validated optional warning metadata and treats malformed data as empty', () => {
+  const { run, seed, now, read } = crossCrewFixture();
+  seed('foreign-scope-peer', 'other-scope');
+  const withWarnings = (crossCrewConflictWarnings: unknown): SharedRunRecord => ({
+    ...run,
+    ...{ crossCrewConflictWarnings },
+  });
+  const valid = {
+    peerRunId: 'peer-run',
+    paths: [
+      'src/z.ts',
+      'src/a.ts',
+      'src/a.ts',
+      '../outside',
+      '/home/private/file',
+      'C:\\private\\file',
+      'src/../private',
+      'src/API_TOKEN=hidden-value.ts',
+      'src/trailing-newline.ts\n',
+      'src/trailing-tab.ts\t',
+      'src/control-\u0000.ts',
+      '.env',
+      'config/.env.production',
+      '.ssh/id_rsa',
+      '.aws/credentials',
+      'src/ghp_privateCredentialValue.ts',
+      'src/eyJhbGciOiJub25lIn0.eyJzdWIiOiJmaXh0dXJlIn0.c2lnbmF0dXJl',
+    ],
+    reportedAt: now,
+    note: 'PRIVATE_WARNING_PROSE',
+    token: 'PRIVATE_WARNING_TOKEN',
+  };
+  expect(
+    read(
+      withWarnings([
+        valid,
+        { ...valid, peerRunId: 'foreign-scope-peer' },
+        { ...valid, peerRunId: 'missing-peer' },
+        { ...valid, peerRunId: run.runId },
+        { ...valid, reportedAt: '2026-02-30T00:00:00.000Z' },
+        { ...valid, reportedAt: 'Bearer hidden-value' },
+        { ...valid, paths: 'src/private.ts' },
+        { ...valid, paths: ['/home/private/only'] },
+        { ...valid, paths: ['src/' + 'x'.repeat(241)] },
+        null,
+      ]),
+    ),
+  ).toEqual({
+    pacts: [],
+    dependencies: [],
+    conflictWarnings: [{ peerRunId: 'peer-run', paths: ['src/a.ts', 'src/z.ts'], reportedAt: now }],
+  });
+  for (const malformed of [
+    undefined,
+    null,
+    {},
+    'PRIVATE_WARNING_PROSE',
+    [null, 1, 'text'],
+    [{ peerRunId: 'peer-run' }],
+  ])
+    expect(read(withWarnings(malformed))).toBeUndefined();
+});
+
+it('cross-crew bounds and deterministically orders allowlisted output and rejects malformed scalar fields', () => {
+  const { store, run, nowMs, pact, dependency, read } = crossCrewFixture();
+  const pacts = Array.from({ length: 60 }, (_, i) => pact(`pact-${String(i).padStart(3, '0')}`));
+  const dependencies = Array.from({ length: 60 }, (_, i) =>
+    dependency(`dep-${String(i).padStart(3, '0')}`),
+  );
+  const warnings = Array.from({ length: 60 }, (_, i) => ({
+    peerRunId: 'peer-run',
+    paths: [
+      ...Array.from(
+        { length: 30 },
+        (_, j) => `src/file-${String(j).padStart(3, '0')}.ts`,
+      ).reverse(),
+      'src/' + 'x'.repeat(241),
+      '../private',
+      '/private',
+    ],
+    reportedAt: new Date(nowMs - i * 1000).toISOString(),
+    explanation: 'PRIVATE_WARNING_PROSE',
+  }));
+  const invalidPacts = [
+    pact('x'.repeat(129)),
+    pact('Bearer hidden-value'),
+    pact('ghp_privateCredentialValue'),
+    ...['trailing-newline\n', 'trailing-tab\t', 'control-\u0000'].map((id) => pact(id)),
+    pact('bad-round', { round: 3 as 1 }),
+    pact('bad-date', { expiresAt: '2026-02-30T00:00:00.000Z' }),
+    pact('bad-updated-date', { state: 'rejected', updatedAt: 'yesterday' }),
+    { ...pact('bad-kind'), kind: 'PRIVATE_KIND' } as unknown as CrossCrewPact,
+    { ...pact('bad-state'), state: 'PRIVATE_STATE' } as unknown as CrossCrewPact,
+  ];
+  const invalidDependencies = [
+    dependency('x'.repeat(129)),
+    dependency('Bearer hidden-value'),
+    dependency('ghp_privateCredentialValue'),
+    ...['trailing-newline\n', 'trailing-tab\t', 'control-\u0000'].map((id) => dependency(id)),
+    dependency('bad-created-date', { createdAt: '2026-02-30T00:00:00.000Z' }),
+    dependency('bad-updated-date', { updatedAt: 'yesterday' }),
+    { ...dependency('bad-mode'), gitMode: 'PRIVATE_GIT_MODE' } as unknown as CrossCrewDependency,
+    { ...dependency('bad-state'), state: 'PRIVATE_STATE' } as unknown as CrossCrewDependency,
+  ];
+  const pactQuery = vi.spyOn(store, 'listCrossCrewPacts').mockReturnValue(invalidPacts);
+  const depQuery = vi
+    .spyOn(store, 'listCrossCrewDependencies')
+    .mockReturnValue(invalidDependencies);
+  expect(read()).toBeUndefined();
+  pactQuery.mockReturnValue([...invalidPacts, ...pacts].reverse());
+  depQuery.mockReturnValue([...invalidDependencies, ...dependencies].reverse());
+  const metadata = { ...run, crossCrewConflictWarnings: warnings };
+  const result = read(metadata)!;
+  expect(result.pacts).toHaveLength(50);
+  expect(result.dependencies).toHaveLength(50);
+  expect(result.conflictWarnings).toHaveLength(50);
+  expect(result.pacts.map(({ pactId }) => pactId)).toEqual(
+    pacts.slice(0, 50).map(({ pactId }) => pactId),
+  );
+  expect(result.dependencies.map(({ depId }) => depId)).toEqual(
+    dependencies.slice(0, 50).map(({ depId }) => depId),
+  );
+  expect(
+    result.conflictWarnings.every(
+      ({ paths }) => paths.length === 20 && paths.every((path) => path.length <= 240),
+    ),
+  ).toBe(true);
+  const encoded = JSON.stringify(result);
+  for (const privateValue of [
+    'PRIVATE_',
+    'hidden-value',
+    'ghp_',
+    '../private',
+    '/private',
+    'terms',
+    'decidedBy',
+    'satisfiedBranch',
+    'satisfiedSha',
+  ])
+    expect(encoded).not.toContain(privateValue);
+  pactQuery.mockReturnValue([...pacts, ...invalidPacts]);
+  depQuery.mockReturnValue([...dependencies, ...invalidDependencies]);
+  const reversedWarnings = { ...run, crossCrewConflictWarnings: [...warnings].reverse() };
+  expect(read(reversedWarnings)).toEqual(result);
+});
+
+it('cross-crew omits empty summaries and preserves local board and snapshot responses', async () => {
+  const { read, store } = crossCrewFixture();
+  expect(read()).toBeUndefined();
+  const { run } = await start();
+  const pactQuery = vi.spyOn(store, 'listCrossCrewPacts');
+  const depQuery = vi.spyOn(store, 'listCrossCrewDependencies');
+  expect(h.services.missionControl.getBoard('default', run.id)).not.toHaveProperty(
+    'crossCrewSummary',
+  );
+  const snapshot = h.services.missionControl.getNow('default');
+  for (const board of Object.values(snapshot.buckets).flat())
+    expect(board).not.toHaveProperty('crossCrewSummary');
+  expect(pactQuery).not.toHaveBeenCalled();
+  expect(depQuery).not.toHaveBeenCalled();
+});
+
+it('cross-crew preserves generated ledger IDs and normalizes offset timestamps', () => {
+  const { store, run, pact, dependency, read } = crossCrewFixture();
+  const pactId = `cross-crew:pact:${'a'.repeat(64)}`;
+  const depId = `cross-crew:dependency:${'b'.repeat(64)}`;
+  const offsetTime = '2026-01-01T01:00:00.123+01:00';
+  store.putCrossCrewPact(pact(pactId, { expiresAt: offsetTime }));
+  store.putCrossCrewDependency(dependency(depId));
+  const metadata = {
+    ...run,
+    crossCrewConflictWarnings: [
+      { peerRunId: 'peer-run', paths: ['src/a.ts'], reportedAt: offsetTime },
+    ],
+  };
+  expect(read(metadata)).toEqual({
+    pacts: [
+      {
+        pactId,
+        kind: 'sequence',
+        state: 'proposed',
+        round: 1,
+        peerRunId: 'peer-run',
+        expiresAt: '2026-01-01T00:00:00.123Z',
+      },
+    ],
+    dependencies: [
+      {
+        depId,
+        direction: 'upstream',
+        peerRunId: 'peer-run',
+        gitMode: 'wait_only',
+        state: 'waiting',
+      },
+    ],
+    conflictWarnings: [
+      { peerRunId: 'peer-run', paths: ['src/a.ts'], reportedAt: '2026-01-01T00:00:00.123Z' },
+    ],
+  });
 });

@@ -3,6 +3,8 @@ import { resolve } from 'node:path';
 import { Value } from '@sinclair/typebox/value';
 import type { Config } from '../config/config';
 import {
+  CROSS_CREW_SUMMARY_LIMITS,
+  CrossCrewSummarySchema,
   pipelineStages,
   SanitizedStepEventSchema,
   TurnTokenUsageSchema,
@@ -11,6 +13,7 @@ import {
   type CrewHistoryResponse,
   type CrewStatsQuery,
   type CrewStatsResponse,
+  type CrossCrewSummary,
   type HistoryRunSummary,
   type MissionControlQuery,
   type MissionControlResponse,
@@ -953,6 +956,187 @@ function isoTimestamp(value: string | null): string | null {
   return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : null;
 }
 
+/**
+ * Local optional read contract only: SharedRunRecord currently has no warning
+ * producer. A reader may receive crossCrewConflictWarnings with this shape;
+ * absent/malformed data is empty. This does not add persistence or protocol fields.
+ */
+type SharedRunWithCrossCrewWarnings = SharedRunRecord & {
+  crossCrewConflictWarnings?: Array<{
+    peerRunId: string;
+    paths: string[];
+    reportedAt: string;
+  }>;
+};
+const crossCrewSchemas = CrossCrewSummarySchema.properties;
+const CROSS_CREW_SENSITIVE_TEXT =
+  /(?:bearer|password|secret|credential|api[_-]?key|access[_-]?token|auth[_-]?token|tok_|gh[pousr]_|github_pat_|(?:^|[.:/_-])sk-|xox[baprs]-|(?:akia|asia)[a-z0-9]{16}|eyJ[a-z0-9_-]*\.[a-z0-9_-]+\.[a-z0-9_-]+)/i;
+const CROSS_CREW_PRIVATE_PATH =
+  /(?:^|\/)(?:\.env(?:\.[^/]*)?|\.git|\.ssh|\.aws|\.npmrc|\.netrc|id_rsa|id_ed25519)(?:\/|$)|\.(?:pem|p12|pfx|key)$/i;
+const crossCrewObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+const crossCrewId = (value: unknown): value is string =>
+  Value.Check(crossCrewSchemas.pacts.items.properties.pactId, value) &&
+  !CROSS_CREW_SENSITIVE_TEXT.test(value);
+const crossCrewPath = (value: unknown): value is string =>
+  Value.Check(crossCrewSchemas.conflictWarnings.items.properties.paths.items, value) &&
+  !CROSS_CREW_SENSITIVE_TEXT.test(value) &&
+  !CROSS_CREW_PRIVATE_PATH.test(value);
+const crossCrewCompare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+/** Full ISO timestamps only, including calendar validation before UTC normalization. */
+function crossCrewTimestamp(value: unknown): string | undefined {
+  if (
+    typeof value !== 'string' ||
+    value.length > 29 ||
+    !/^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)(?![\s\S])/.test(
+      value,
+    )
+  )
+    return undefined;
+  const date = value.slice(0, 10);
+  const day = new Date(`${date}T00:00:00.000Z`);
+  const milliseconds = Date.parse(value);
+  if (
+    !Number.isFinite(milliseconds) ||
+    !Number.isFinite(day.getTime()) ||
+    day.toISOString().slice(0, 10) !== date
+  )
+    return undefined;
+  const normalized = new Date(milliseconds).toISOString();
+  return Value.Check(crossCrewSchemas.pacts.items.properties.expiresAt, normalized)
+    ? normalized
+    : undefined;
+}
+
+/** Sort before limiting; duplicate query results never consume the display budget. */
+function boundedCrossCrewEntries<T>(entries: T[], key: (entry: T) => string): T[] {
+  const seen = new Set<string>();
+  return entries
+    .sort(
+      (a, b) =>
+        crossCrewCompare(key(a), key(b)) || crossCrewCompare(JSON.stringify(a), JSON.stringify(b)),
+    )
+    .filter((entry) => {
+      const id = key(entry);
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    })
+    .slice(0, CROSS_CREW_SUMMARY_LIMITS.entries);
+}
+
+/**
+ * Read-only, allowlisted coordination metadata for one participating shared run.
+ * Every ledger read and membership check stays in its exact tenant and scope.
+ * "Upstream" means the peer is this run's prerequisite. Accepted pacts remain
+ * visible past expiresAt; terminal pacts remain visible for 24 hours after update.
+ */
+export function buildCrossCrewSummary(
+  store: Pick<
+    Store,
+    'getSharedRun' | 'getCrewRun' | 'listCrossCrewPacts' | 'listCrossCrewDependencies'
+  >,
+  run: SharedRunRecord,
+  nowMs: number,
+): CrossCrewSummary | undefined {
+  const { tenantId, scopeId, runId } = run;
+  if (![tenantId, scopeId, runId].every(crossCrewId) || !Number.isFinite(nowMs)) return undefined;
+  const membership = new Map<string, boolean>();
+  const isMember = (id: unknown): id is string => {
+    if (!crossCrewId(id)) return false;
+    let member = membership.get(id);
+    if (member === undefined) {
+      const shared = store.getSharedRun(tenantId, id);
+      const native = store.getCrewRun(tenantId, id);
+      member =
+        shared?.tenantId === tenantId &&
+        shared.scopeId === scopeId &&
+        shared.runId === id &&
+        native?.tenantId === tenantId &&
+        native.id === id;
+      membership.set(id, member);
+    }
+    return member;
+  };
+  if (!isMember(runId)) return undefined;
+  const peerFor = (first: unknown, second: unknown) => {
+    const peer = first === runId ? second : second === runId ? first : undefined;
+    return peer !== runId && isMember(peer) ? peer : undefined;
+  };
+  const inScope = (row: unknown): row is Record<string, unknown> =>
+    crossCrewObject(row) && row.tenantId === tenantId && row.scopeId === scopeId;
+  const pacts: CrossCrewSummary['pacts'] = [];
+  for (const row of store.listCrossCrewPacts(tenantId, scopeId, { runId })) {
+    if (!inScope(row) || !crossCrewId(row.pactId)) continue;
+    const peerRunId = peerFor(row.proposerRunId, row.targetRunId);
+    const expiresAt = crossCrewTimestamp(row.expiresAt);
+    const updatedAt = crossCrewTimestamp(row.updatedAt);
+    if (!peerRunId || !expiresAt || !updatedAt || !crossCrewTimestamp(row.createdAt)) continue;
+    const entry = {
+      pactId: row.pactId,
+      kind: row.kind,
+      state: row.state,
+      round: row.round,
+      peerRunId,
+      expiresAt,
+    };
+    if (!Value.Check(crossCrewSchemas.pacts.items, entry)) continue;
+    const updatedMs = Date.parse(updatedAt);
+    if (
+      !['proposed', 'countered', 'accepted'].includes(entry.state) &&
+      (updatedMs < nowMs - 24 * HOUR_MS || updatedMs > nowMs)
+    )
+      continue;
+    pacts.push(entry);
+  }
+  const dependencies: CrossCrewSummary['dependencies'] = [];
+  const rows = [
+    ...store.listCrossCrewDependencies(tenantId, scopeId, { dependentRunId: runId }),
+    ...store.listCrossCrewDependencies(tenantId, scopeId, { upstreamRunId: runId }),
+  ];
+  for (const row of rows) {
+    if (!inScope(row) || !crossCrewId(row.depId)) continue;
+    const peerRunId = peerFor(row.dependentRunId, row.upstreamRunId);
+    if (!peerRunId || !crossCrewTimestamp(row.createdAt) || !crossCrewTimestamp(row.updatedAt))
+      continue;
+    const entry = {
+      depId: row.depId,
+      direction: row.dependentRunId === runId ? 'upstream' : 'downstream',
+      peerRunId,
+      gitMode: row.gitMode,
+      state: row.state,
+    };
+    if (Value.Check(crossCrewSchemas.dependencies.items, entry)) dependencies.push(entry);
+  }
+  const conflictWarnings: CrossCrewSummary['conflictWarnings'] = [];
+  const warnings: unknown = (run as SharedRunWithCrossCrewWarnings).crossCrewConflictWarnings;
+  if (Array.isArray(warnings)) {
+    for (const warning of warnings) {
+      if (!crossCrewObject(warning)) continue;
+      const { peerRunId } = warning;
+      if (peerRunId === runId || !isMember(peerRunId) || !Array.isArray(warning.paths)) continue;
+      const reportedAt = crossCrewTimestamp(warning.reportedAt);
+      if (!reportedAt) continue;
+      const paths = [...new Set(warning.paths.filter(crossCrewPath))]
+        .sort(crossCrewCompare)
+        .slice(0, CROSS_CREW_SUMMARY_LIMITS.paths);
+      if (paths.length) conflictWarnings.push({ peerRunId, paths, reportedAt });
+    }
+  }
+  const summary: CrossCrewSummary = {
+    pacts: boundedCrossCrewEntries(pacts, ({ pactId }) => pactId),
+    dependencies: boundedCrossCrewEntries(dependencies, ({ depId }) => depId),
+    conflictWarnings: boundedCrossCrewEntries(
+      conflictWarnings,
+      ({ peerRunId, reportedAt, paths }) => JSON.stringify([peerRunId, reportedAt, paths]),
+    ),
+  };
+  return summary.pacts.length || summary.dependencies.length || summary.conflictWarnings.length
+    ? summary
+    : undefined;
+}
+
 const STAGE_TELEMETRY_TTL_MS = 5 * 60_000;
 
 export class MissionControlService {
@@ -1648,6 +1832,13 @@ export class MissionControlService {
       readTokenUsage(run.summary?.tokenUsage),
       ...activePulses.map((pulse) => pulse.tokenUsage),
     ]);
+    const crossCrewSummary =
+      shared?.tenantId === run.tenantId &&
+      shared.runId === run.id &&
+      scope?.tenantId === run.tenantId &&
+      scope.scopeId === shared.scopeId
+        ? buildCrossCrewSummary(this.store, shared, now)
+        : undefined;
     const board: MissionControlBoard = {
       runId: run.id,
       sourceKind: shared ? 'shared_github' : 'local_crew',
@@ -1697,6 +1888,7 @@ export class MissionControlService {
       activeMembersCount: live.length,
       historicalMembersCount: members.length - live.length,
       ...(tokenUsage && { tokenUsage }),
+      ...(crossCrewSummary && { crossCrewSummary }),
       charterSha256: charterHash?.length === 64 ? gitSha(charterHash) : null,
       createdAt: run.createdAt,
       updatedAt: run.updatedAt,
