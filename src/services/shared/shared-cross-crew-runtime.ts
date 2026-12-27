@@ -1,5 +1,10 @@
 import type { Clock } from '../../domain/clock';
-import type { ArbiterDirective, CrossCrewArbiter, CrossCrewPact } from '../../domain/cross-crew';
+import type {
+  ArbiterDirective,
+  CrossCrewArbiter,
+  CrossCrewPact,
+  CrossCrewPactResponse,
+} from '../../domain/cross-crew';
 import { PostboxError } from '../../domain/errors';
 import { activeRecheckForTask } from '../../domain/factory-legacy-recovery';
 import type * as Coordination from '../../domain/shared';
@@ -118,7 +123,22 @@ export class SharedCrossCrewRuntime {
           const scope = this.store.getSharedScope(this.tenantId, scopeId)!;
           const credential =
             this.proposalExecution?.credential ?? this.scopeCoordinatorCredential(scope);
-          if (!credential) return;
+          if (!credential) {
+            // Expiry is coordinator-owned. Retire a finished round even when
+            // there is no currently authorized publisher for new work.
+            const metadata = this.store.getSharedRun(this.tenantId, runId);
+            const run = this.store.getCrewRun(this.tenantId, runId);
+            if (metadata?.coordination && run) {
+              this.reconcilePactState({
+                metadata,
+                scope,
+                run,
+                coordination: metadata.coordination,
+              });
+              this.store.putSharedRun(metadata);
+            }
+            return;
+          }
           const context = this.collaborators.boundRun(credential, runId);
           this.refreshReady(
             credential,
@@ -131,6 +151,38 @@ export class SharedCrossCrewRuntime {
         afterCommit: ({ scopeId }) => this.collaborators.notify(scopeId),
       },
     });
+  }
+
+  /** Observation must advance deadlines without waiting for a peer runner. */
+  sweepTimeouts(): void {
+    const now = this.clock.now().getTime();
+    for (const scope of this.store.listSharedScopes(this.tenantId)) {
+      if (
+        scope.enabled &&
+        this.store
+          .listCrossCrewPacts(this.tenantId, scope.scopeId)
+          .some(
+            (pact) =>
+              ['proposed', 'countered', 'rejected'].includes(pact.state) &&
+              Date.parse(pact.expiresAt) <= now,
+          )
+      )
+        this.pacts.sweepTimeouts(scope.scopeId);
+    }
+  }
+
+  respondPact(
+    credential: SharedCredential,
+    input: CrossCrewPactResponse & { scopeId: string; runId: string },
+    correlationId: string,
+  ): CrossCrewPact {
+    const previous = this.proposalExecution;
+    this.proposalExecution = { credential, correlationId, operation: 'pact_respond' };
+    try {
+      return this.pacts.respond(input);
+    } finally {
+      this.proposalExecution = previous;
+    }
   }
 
   proposePacts(

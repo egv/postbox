@@ -1082,7 +1082,10 @@ export class SharedLeases<AssignmentView> {
     } else if (kind === 'coordination') {
       if (input.pactId !== assignment.pactId || input.pactRound !== assignment.pactRound)
         throw new PostboxError('STALE_ASSIGNMENT', 'pact assignment changed');
-      this.currentPact(context, assignment.pactId!, assignment.pactRound!);
+      // Completed coordination assignments can authenticate an already committed
+      // response receipt, just as completed work authenticates outcome replay.
+      if (assignment.state !== 'completed')
+        this.currentPact(context, assignment.pactId!, assignment.pactRound!);
     } else if (kind === 'qa') {
       if (
         input.attempt !== assignment.attempt ||
