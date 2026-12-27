@@ -133,6 +133,15 @@ function sameTerms(left: CrossCrewPact['terms'], right: CrossCrewPact['terms']) 
   );
 }
 
+function requiresFallback(pact: CrossCrewPact, event: PactEvent, now: string): boolean {
+  return (
+    time(now) >= time(pact.expiresAt) ||
+    (event.kind === 'pact_response' &&
+      pact.round === 2 &&
+      ['counter', 'reject'].includes(event.action))
+  );
+}
+
 /**
  * Owns persisted pact transitions. Transport authorization, replay envelopes and scheduler
  * selection belong to callers. Policy and callbacks run synchronously inside the same
@@ -214,17 +223,19 @@ export class CrossCrewPacts {
             'Unilateral agreements may only constrain the proposer',
           );
         }
+        // Arbitration can precede transaction acquisition. Preserve its timestamp and
+        // bounded deadline, rather than requiring the clock to remain frozen until here.
         valid(
-          pact.createdAt === now &&
-            pact.updatedAt === now &&
+          pact.createdAt === pact.updatedAt &&
+            time(pact.createdAt) <= time(now) &&
             time(pact.expiresAt) > time(now) &&
-            time(pact.expiresAt) <= time(now) + timeout * 1000,
+            time(pact.expiresAt) <= time(pact.createdAt) + timeout * 1000,
           'Invalid initial cross-crew pact deadline',
         );
         fresh.push(pact);
       }
       this.validateHolds(input.runId, directive);
-      this.validateDependencies(input.scopeId, directive, now);
+      this.validateDependencies(input.scopeId, directive, now, true);
       if (!fresh.length) return directive.pacts;
       this.persist(input.scopeId, input.runId, { ...directive, pacts: fresh }, now);
       return directive.pacts.map((pact) =>
@@ -352,7 +363,12 @@ export class CrossCrewPacts {
       );
   }
 
-  private validatePact(scopeId: string, pact: CrossCrewPact, mode: string) {
+  private validatePact(
+    scopeId: string,
+    pact: CrossCrewPact,
+    mode: string,
+    requireCurrentDeclarations = true,
+  ) {
     validateCrossCrewPact(pact);
     valid(
       pact.tenantId === this.tenantId &&
@@ -388,13 +404,15 @@ export class CrossCrewPacts {
         for (const snapshot of participant.tasks) {
           this.task(scopeId, participant.runId, snapshot.taskId);
           valid(texts(snapshot.contracts), 'Invalid participant contracts');
-          current(
-            same(this.declarations(scopeId, participant.runId, snapshot.taskId), {
-              territory: paths(snapshot.territory),
-              contracts: unique(snapshot.contracts),
-            }),
-            'Participant declarations have changed',
-          );
+          const declarations = {
+            territory: paths(snapshot.territory),
+            contracts: unique(snapshot.contracts),
+          };
+          if (requireCurrentDeclarations)
+            current(
+              same(this.declarations(scopeId, participant.runId, snapshot.taskId), declarations),
+              'Participant declarations have changed',
+            );
         }
       }
       for (const participant of participants) {
@@ -537,7 +555,12 @@ export class CrossCrewPacts {
     );
   }
 
-  private validateDependencies(scopeId: string, directive: RecordDirective, now: string) {
+  private validateDependencies(
+    scopeId: string,
+    directive: RecordDirective,
+    now: string,
+    initialProposal = false,
+  ) {
     // Never use a bounded blackboard or a run/state-filtered subset here.
     const existing = this.store.listCrossCrewDependencies(this.tenantId, scopeId);
     const accepted = directive.pacts.filter((pact) => pact.state === 'accepted');
@@ -561,6 +584,7 @@ export class CrossCrewPacts {
       );
       ids.add(dep.depId);
       supplied.add(key);
+      current(dep.state !== 'cancelled', 'Cancelled dependencies cannot back an accepted pact');
       const previous = existing.find((row) => row.depId === dep.depId);
       if (previous) {
         current(same(previous, dep), 'Cannot replace an existing dependency');
@@ -570,8 +594,14 @@ export class CrossCrewPacts {
             dep.state === 'waiting' &&
             dep.satisfiedBranch === undefined &&
             dep.satisfiedSha === undefined &&
-            dep.createdAt === now &&
-            dep.updatedAt === now,
+            dep.updatedAt === dep.createdAt &&
+            (initialProposal
+              ? accepted.some(
+                  (pact) =>
+                    pact.createdAt === dep.createdAt &&
+                    dependencyTerms(pact).some((terms) => dependencyKey(terms) === key),
+                )
+              : dep.createdAt === now),
           'New dependencies must be unfulfilled obligations',
         );
         this.run(scopeId, dep.upstreamRunId);
@@ -620,8 +650,15 @@ export class CrossCrewPacts {
         runId === (previous.round === 1 ? previous.targetRunId : previous.proposerRunId),
         'Cross-crew pact is not awaiting this participant',
       );
-    this.validatePact(scopeId, previous, mode);
     const now = this.clock.now().toISOString();
+    // Other accepted pacts can change a shared task's declarations. Never apply stale
+    // offers, but keep a termination path using the durable scope: these transitions
+    // preserve declarations, and fallback dependencies still pass mutability/cycle checks.
+    const requireCurrentDeclarations = !(
+      requiresFallback(previous, event, now) ||
+      (event.kind === 'pact_response' && ['reject', 'escalate'].includes(event.action))
+    );
+    this.validatePact(scopeId, previous, mode, requireCurrentDeclarations);
     const context: CrossCrewEventContext = {
       tenantId: this.tenantId,
       scopeId,
@@ -641,7 +678,7 @@ export class CrossCrewPacts {
     this.directiveShape(directive);
     valid(directive.pacts.length === 1, 'A response must transition exactly one pact');
     const next = directive.pacts[0]!;
-    this.validatePact(scopeId, next, mode);
+    this.validatePact(scopeId, next, mode, requireCurrentDeclarations);
     this.validateTransition(previous, next, event, now);
     this.validateHolds(runId, directive);
     this.validateDependencies(scopeId, directive, now);
@@ -672,12 +709,7 @@ export class CrossCrewPacts {
         same(ordered(next.terms.participants), ordered(previous.terms.participants!)),
       'Arbiter changed the pact scope or timestamp',
     );
-    const fallback =
-      time(now) >= time(previous.expiresAt) ||
-      (event.kind === 'pact_response' &&
-        previous.round === 2 &&
-        ['counter', 'reject'].includes(event.action));
-    if (fallback) {
+    if (requiresFallback(previous, event, now)) {
       const [older, newer] = ordered(previous.terms.participants!);
       current(
         next.state === 'accepted' &&

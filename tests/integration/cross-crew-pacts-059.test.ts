@@ -229,6 +229,371 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew pact lifecycle', (ad
     }
   }
 
+  function pair(proposerRunId: string, targetRunId: string, pactId: string): CrossCrewPact {
+    return {
+      ...pact(),
+      pactId,
+      proposerRunId,
+      targetRunId,
+      kind: 'partition',
+      terms: {
+        reason: 'Separate the shared implementation',
+        partitions: [targetRunId, proposerRunId].map((runId) => ({
+          runId,
+          taskIds: [`${runId}:overlap`],
+          territory: [`src/common/${runId}`],
+        })),
+        participants: [targetRunId, proposerRunId].map((runId) => ({
+          runId,
+          createdAt: store.getCrewRun(tenantId, runId)!.createdAt,
+          tasks: [{ taskId: `${runId}:overlap`, territory: ['src/common'], contracts: ['API.v1'] }],
+        })),
+      },
+    };
+  }
+
+  function changeSharedTask(kind: 'partition' | 'shared_contract' = 'partition', counter = false) {
+    seedRun(store, 'c');
+    const pending = pair('b', 'c', 'pact-b-c');
+    propose(
+      kind === 'partition'
+        ? pact()
+        : pact({ kind, terms: { reason: 'Versioned API', contracts: ['API.v2'] } }),
+    );
+    propose(pending);
+    if (counter)
+      service.respond({
+        ...response(),
+        runId: 'c',
+        pactId: pending.pactId,
+        action: 'counter',
+        proposal: {
+          kind: 'shared_contract',
+          terms: { reason: 'Counter agreement', contracts: ['API.v3'] },
+        },
+      });
+    service.respond(response());
+    return store.getCrossCrewPact(tenantId, scopeId, pending.pactId)!;
+  }
+
+  it('accepts a proposal generated before transaction acquisition without extending its deadline', () => {
+    const record = pact();
+    clock.advanceMs(1);
+    propose(record);
+    expect(readPact()).toEqual(record);
+    clock.advanceMs(1);
+    propose(record);
+    expect(collaborators.invitationInTx).toHaveBeenCalledTimes(1);
+    expect(readPact().expiresAt).toBe(record.expiresAt);
+  });
+
+  it('accepts and retries a unilateral directive and its dependency after the clock advances', () => {
+    const terms = {
+      dependentRunId: 'b',
+      dependentTaskId: 'b:overlap',
+      upstreamRunId: 'a',
+      gitMode: 'wait_only' as const,
+    };
+    const record = pact({
+      kind: 'sequence',
+      terms: { reason: 'Wait for older peer', dependencies: [terms] },
+    });
+    delete record.terms.participants;
+    record.state = 'accepted';
+    const row = dependency({ ...terms, state: 'waiting', createdAt: now });
+    const input = {
+      scopeId,
+      runId: 'b',
+      directive: { kind: 'apply_pact' as const, pacts: [record], dependencies: [row] },
+    };
+    clock.advanceMs(1);
+    service.propose(input);
+    clock.advanceMs(1);
+    service.propose(input);
+    expect(store.listCrossCrewDependencies(tenantId, scopeId)).toEqual([row]);
+    expect(readPact()).toMatchObject({
+      createdAt: now,
+      updatedAt: now,
+      expiresAt: record.expiresAt,
+    });
+    expect(store.getTask(tenantId, 'b:overlap')!.state).toBe('blocked');
+    expect(readRun('b').waitReason).toBe('waiting_on_peer_run');
+    expectBothDecisions();
+    expect(collaborators.afterCommit).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['future', 'expired', 'overlong'] as const)(
+    'rejects a %s proposal deadline atomically',
+    (invalid) => {
+      const record = pact();
+      if (invalid === 'future') {
+        record.createdAt = record.updatedAt = '2026-12-20T10:00:00.001Z';
+      } else if (invalid === 'expired') {
+        clock.advanceMs(600_000);
+      } else {
+        record.expiresAt = '2026-12-20T10:10:00.001Z';
+        clock.advanceMs(1);
+      }
+      expect(() => propose(record)).toThrow();
+      expect(store.listCrossCrewPacts(tenantId, scopeId)).toEqual([]);
+      expect(service.heldTaskIds(scopeId, 'b')).toEqual([]);
+      expect(store.getTask(tenantId, 'b:overlap')!.state).toBe('ready');
+      expect(collaborators.afterCommit).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['partition', 'shared_contract'] as const)(
+    'sweeps stale and unrelated pacts after a %s changes a shared task, including after restart',
+    (kind) => {
+      const pending = changeSharedTask(kind);
+      const acceptedDeclarations = structuredClone(readRun('b').taskLabels['b:overlap']);
+      seedRun(store, 'd');
+      seedRun(store, 'e');
+      const unrelated = pair('e', 'd', 'unrelated');
+      service.propose({
+        scopeId,
+        runId: 'e',
+        directive: {
+          kind: 'negotiate_pact',
+          pacts: [unrelated],
+          dependencies: [],
+          blockedTaskIds: ['e:overlap'],
+          recipientRole: 'planner',
+        },
+      });
+      expect(readRun('b').pactHolds).toEqual({ 'pact-b-c': ['b:overlap'] });
+      if (adapter === 'sqlite') {
+        store.close();
+        store = new SqliteStore(join(directory, 'db'));
+      }
+      service = new CrossCrewPacts(store, clock, tenantId, { collaborators });
+      clock.advanceMs(600_000);
+      const resolved = service.sweepTimeouts(scopeId);
+      expect(resolved).toHaveLength(2);
+      expect(resolved).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ pactId: pending.pactId, state: 'accepted', kind: 'sequence' }),
+          expect.objectContaining({
+            pactId: unrelated.pactId,
+            state: 'accepted',
+            kind: 'sequence',
+          }),
+        ]),
+      );
+      expect(service.heldTaskIds(scopeId, 'b')).toEqual([]);
+      expect(service.heldTaskIds(scopeId, 'e')).toEqual([]);
+      expect(readRun('b').taskLabels['b:overlap']).toEqual(acceptedDeclarations);
+      expect(store.listTaskDecisions(tenantId, 'b')).toHaveLength(2);
+      for (const runId of ['a', 'c', 'd', 'e'])
+        expect(store.listTaskDecisions(tenantId, runId)).toHaveLength(1);
+      expect(store.listCrossCrewDependencies(tenantId, scopeId)).toHaveLength(2);
+      expect(service.sweepTimeouts(scopeId)).toEqual([]);
+    },
+  );
+
+  it.each(['accept', 'counter'] as const)(
+    'rejects stale ordinary %s terms without undoing an accepted partition',
+    (action) => {
+      const pending = changeSharedTask();
+      const before = readRun('b');
+      const reply =
+        action === 'accept'
+          ? { action }
+          : {
+              action,
+              proposal: {
+                kind: 'shared_contract' as const,
+                terms: { reason: 'New contract', contracts: ['API.v4'] },
+              },
+            };
+      expect(() =>
+        service.respond({ ...response(), runId: 'c', pactId: pending.pactId, ...reply }),
+      ).toThrow(conflict);
+      expect(readRun('b')).toEqual(before);
+      expect(store.getCrossCrewPact(tenantId, scopeId, pending.pactId)).toEqual(pending);
+      expect(store.listTaskDecisions(tenantId, 'b')).toHaveLength(1);
+    },
+  );
+
+  it.each(['reject', 'counter'] as const)(
+    'resolves a stale round-2 %s impasse without changing accepted declarations',
+    (action) => {
+      const pending = changeSharedTask('partition', true);
+      const before = structuredClone(readRun('b').taskLabels['b:overlap']);
+      const reply =
+        action === 'reject'
+          ? { action }
+          : {
+              action,
+              proposal: {
+                kind: 'shared_contract' as const,
+                terms: { reason: 'Another try', contracts: ['API.v4'] },
+              },
+            };
+      expect(
+        service.respond({
+          ...response(),
+          runId: 'b',
+          pactId: pending.pactId,
+          expectedState: 'countered',
+          expectedRound: 2,
+          ...reply,
+        }),
+      ).toMatchObject({ state: 'accepted', kind: 'sequence', round: 2 });
+      expect(readRun('b').taskLabels['b:overlap']).toEqual(before);
+      expect(service.heldTaskIds(scopeId, 'b')).toEqual([]);
+      expect(service.heldTaskIds(scopeId, 'c')).toEqual([]);
+      expect(store.listCrossCrewDependencies(tenantId, scopeId)).toEqual([
+        expect.objectContaining({
+          dependentRunId: 'c',
+          dependentTaskId: 'c:overlap',
+          upstreamRunId: 'b',
+          state: 'waiting',
+        }),
+      ]);
+      expect(store.listTaskDecisions(tenantId, 'b')).toHaveLength(2);
+      expect(store.listTaskDecisions(tenantId, 'c')).toHaveLength(1);
+    },
+  );
+
+  it('permits explicit Class C escalation of a stale pact without rewriting task declarations', () => {
+    const pending = changeSharedTask();
+    const before = structuredClone(readRun('b').taskLabels['b:overlap']);
+    service.respond({
+      ...response(),
+      runId: 'c',
+      pactId: pending.pactId,
+      action: 'escalate',
+      escalation: {
+        reason: 'Conflicting agreements',
+        reasonCategory: 'spec_contradiction',
+        question: 'Which contract should the peers share?',
+        impactedBoundary: 'Shared API',
+      },
+    });
+    expect(store.getCrossCrewPact(tenantId, scopeId, pending.pactId)).toMatchObject({
+      state: 'escalated',
+    });
+    expect(readRun('b').taskLabels['b:overlap']).toEqual(before);
+    expect(readRun('b').questions).toHaveLength(1);
+    for (const runId of ['b', 'c']) {
+      expect(readRun(runId).ownerNeeded).toBe(true);
+      expect(readRun(runId).pactQuestions?.[pending.pactId]).toBe(
+        readRun('b').questions![0]!.questionId,
+      );
+    }
+    expect(store.listTaskDecisions(tenantId, 'b')).toHaveLength(1);
+    clock.advanceMs(600_000);
+    expect(service.sweepTimeouts(scopeId)).toEqual([]);
+  });
+
+  it('permits rejecting a stale round-1 pact and subsequently resolves its timeout', () => {
+    const pending = changeSharedTask();
+    service.respond({ ...response(), runId: 'c', pactId: pending.pactId, action: 'reject' });
+    expect(store.getCrossCrewPact(tenantId, scopeId, pending.pactId)).toMatchObject({
+      state: 'rejected',
+    });
+    expect(service.heldTaskIds(scopeId, 'b')).toEqual(['b:overlap']);
+    clock.advanceMs(600_000);
+    expect(service.sweepTimeouts(scopeId)).toEqual([
+      expect.objectContaining({ pactId: pending.pactId, state: 'accepted', kind: 'sequence' }),
+    ]);
+    expect(service.heldTaskIds(scopeId, 'b')).toEqual([]);
+    expect(readRun('b').taskLabels['b:overlap']!.territory).toEqual(['src/common/b']);
+  });
+
+  it('rejects cancelled rows as backing obligations for a unilateral agreement', () => {
+    const terms = {
+      dependentRunId: 'b',
+      dependentTaskId: 'b:overlap',
+      upstreamRunId: 'a',
+      gitMode: 'wait_only' as const,
+    };
+    const record = pact({
+      kind: 'sequence',
+      terms: { reason: 'Reuse cancelled obligation', dependencies: [terms] },
+    });
+    delete record.terms.participants;
+    record.state = 'accepted';
+    const row = dependency({ ...terms, state: 'cancelled' });
+    store.putCrossCrewDependency(row);
+    expect(() =>
+      service.propose({
+        scopeId,
+        runId: 'b',
+        directive: { kind: 'apply_pact', pacts: [record], dependencies: [row] },
+      }),
+    ).toThrow();
+    expect(store.listCrossCrewDependencies(tenantId, scopeId)).toEqual([row]);
+    expect(store.listCrossCrewPacts(tenantId, scopeId)).toEqual([]);
+    expect(store.getTask(tenantId, 'b:overlap')!.state).toBe('ready');
+    expect(store.listTaskDecisions(tenantId, 'a')).toEqual([]);
+    expect(store.listTaskDecisions(tenantId, 'b')).toEqual([]);
+    expect(collaborators.afterCommit).not.toHaveBeenCalled();
+  });
+
+  it('rejects an arbiter that backs a response agreement with an identical cancelled row', () => {
+    const terms = {
+      dependentRunId: 'b',
+      dependentTaskId: 'b:overlap',
+      upstreamRunId: 'a',
+      gitMode: 'wait_only' as const,
+    };
+    const record = pact({
+      kind: 'sequence',
+      terms: { reason: 'Sequence behind peer', dependencies: [terms] },
+    });
+    propose(record);
+    const row = dependency({ ...terms, state: 'cancelled' });
+    store.putCrossCrewDependency(row);
+    const policy = new HybridPeerArbiter({ bilateralNegotiation: true });
+    const arbiter: CrossCrewArbiter = {
+      mode: 'hybrid',
+      evaluatePlan: (context) => policy.evaluatePlan(context),
+      evaluateEvent: (context) => {
+        const directive = policy.evaluateEvent(context);
+        if (directive.kind !== 'apply_pact') throw new Error('expected agreement');
+        return { ...directive, dependencies: [row] };
+      },
+    };
+    const unsafe = new CrossCrewPacts(store, clock, tenantId, {
+      arbiters: [arbiter],
+      collaborators,
+    });
+    const before = readRun('b');
+    const committed = vi.mocked(collaborators.afterCommit!).mock.calls.length;
+    expect(() => unsafe.respond(response())).toThrow(conflict);
+    expect(readPact()).toEqual(record);
+    expect(readRun('b')).toEqual(before);
+    expect(store.listCrossCrewDependencies(tenantId, scopeId)).toEqual([row]);
+    expect(store.listTaskDecisions(tenantId, 'a')).toEqual([]);
+    expect(store.listTaskDecisions(tenantId, 'b')).toEqual([]);
+    expect(collaborators.afterCommit).toHaveBeenCalledTimes(committed);
+  });
+
+  it.each(['scope', 'active_work'] as const)(
+    'still validates %s when resolving a stale pact',
+    (invalid) => {
+      const pending = changeSharedTask();
+      if (invalid === 'scope') {
+        store.putSharedRun({ ...readRun('c'), scopeId: 'foreign' });
+      } else {
+        store.updateTask({
+          ...store.getTask(tenantId, 'c:overlap')!,
+          state: 'in_progress',
+          claimedBy: 'worker',
+        });
+      }
+      const before = readRun('b');
+      clock.advanceMs(600_000);
+      expect(() => service.sweepTimeouts(scopeId)).toThrow(conflict);
+      expect(store.getCrossCrewPact(tenantId, scopeId, pending.pactId)).toEqual(pending);
+      expect(readRun('b')).toEqual(before);
+      expect(store.listCrossCrewDependencies(tenantId, scopeId)).toEqual([]);
+      expect(store.listTaskDecisions(tenantId, 'b')).toHaveLength(1);
+    },
+  );
+
   it('holds exactly the proposed tasks and accepts a round-1 partition on both runs', () => {
     propose();
     expect(service.heldTaskIds(scopeId, 'b')).toEqual(['b:overlap']);
