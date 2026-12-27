@@ -7,6 +7,7 @@ import {
   VerificationWaitDiagnosticSchema,
   isSafeVerificationCapabilityDisplay,
   isValidVerificationWaitDiagnostic,
+  type CrossCrewSummary,
   type CrewBoardResponse,
   type VerificationWaitDiagnostic,
   type WaitDiagnostic,
@@ -224,6 +225,7 @@ async function renderHeaderless(
   nodes: Map<string, ElementFixture>;
   node: (id: string) => ElementFixture;
   fetched: Array<{ url: string; method: string }>;
+  poll: (snapshot: unknown) => Promise<void>;
 }> {
   if (!h) h = await makeHarness();
   const page = await h.app.inject('/mission-control');
@@ -246,6 +248,8 @@ async function renderHeaderless(
     return nodes.get(id)!;
   };
   const fetched: Array<{ url: string; method: string }> = [];
+  let currentSnapshot = snapshot;
+  let scheduledPoll: (() => Promise<void>) | undefined;
 
   await new Promise<number>((done) => {
     runInNewContext(scriptSource!, {
@@ -256,20 +260,283 @@ async function renderHeaderless(
         createElement: (tagName: string) => new ElementFixture(tagName),
       },
       clearTimeout: () => undefined,
-      setTimeout: (_poll: unknown, interval: number) => done(interval),
+      setTimeout: (poll: () => Promise<void>, interval: number) => {
+        scheduledPoll = poll;
+        expect(interval).toBe(3000);
+        done(interval);
+      },
       fetch: async (url: string, init?: { method?: string }) => {
         fetched.push({ url, method: init?.method ?? 'GET' });
         return {
           ok: true,
           status: 200,
-          json: () => snapshot,
+          json: () => currentSnapshot,
         };
       },
     });
   });
 
-  return { pageBody: page.body, csp, nodes, node, fetched };
+  return {
+    pageBody: page.body,
+    csp,
+    nodes,
+    node,
+    fetched,
+    poll: async (nextSnapshot) => {
+      currentSnapshot = nextSnapshot;
+      expect(scheduledPoll).toBeTypeOf('function');
+      await scheduledPoll!();
+    },
+  };
 }
+
+const crossCrewSummary = (): CrossCrewSummary => ({
+  pacts: [
+    {
+      pactId: 'pact-1',
+      kind: 'sequence',
+      state: 'proposed',
+      round: 1,
+      peerRunId: 'peer-1',
+      expiresAt: '2026-12-22T13:00:00.000Z',
+    },
+  ],
+  dependencies: [
+    {
+      depId: 'dependency-1',
+      direction: 'upstream',
+      peerRunId: 'peer-1',
+      gitMode: 'wait_only',
+      state: 'waiting',
+    },
+    {
+      depId: 'dependency-2',
+      direction: 'downstream',
+      peerRunId: 'peer-2',
+      gitMode: 'rebase_onto_peer',
+      state: 'satisfied',
+    },
+  ],
+  conflictWarnings: [
+    {
+      peerRunId: 'peer-1',
+      paths: ['src/shared.ts'],
+      reportedAt: '2026-12-22T12:00:00.000Z',
+    },
+  ],
+});
+
+const withClass = (node: ElementFixture, className: string) =>
+  node.allDescendants().filter((child) => child.className.split(' ').includes(className));
+
+describe('mission control web cross-crew summary DOM', () => {
+  it('renders concise run badges and selected-board rows with fixed peers and safe text nodes', async () => {
+    const summary = crossCrewSummary();
+    const hostileLabel = '<img src=x onerror=alert(1)> private peer prose';
+    const invalidPaths = [
+      '../private-note.txt',
+      '/tmp/private-note.txt',
+      'C:\\private-note.txt',
+      'src//private-note.txt',
+      'src/./private-note.txt',
+      '%2e%2e/private-note.txt',
+      'src/<img src=x onerror=alert(1)>',
+    ];
+    summary.pacts[0]!.peerRunId = 'private-peer-run-alpha';
+    summary.dependencies[0]!.peerRunId = 'private-peer-run-alpha';
+    summary.dependencies[1]!.peerRunId = 'private-peer-run-beta';
+    summary.conflictWarnings[0]!.peerRunId = 'private-peer-run-alpha';
+    summary.conflictWarnings[0]!.paths.push(...invalidPaths);
+    const board = makeBoard({
+      crossCrewSummary: {
+        ...summary,
+        pacts: summary.pacts.map((pact) => ({
+          ...pact,
+          peerLabel: hostileLabel,
+          peerTitle: hostileLabel,
+          terms: { privateNote: 'Do not disclose peer-authored terms' },
+        })),
+      },
+    });
+    const rendered = await renderHeaderless(makeSnapshot(board, 'observer'));
+
+    expect(withClass(rendered.node('running'), 'cross-crew-badges')).toHaveLength(1);
+    for (const badge of [
+      'Pact: proposed',
+      'Upstream: waiting · Wait only',
+      'Downstream: satisfied · Rebase onto peer',
+      '1 conflict warning',
+    ]) {
+      expect(rendered.node('running').text).toContain(badge);
+    }
+    expect(rendered.node('running').text).not.toContain('src/shared.ts');
+    expect(withClass(rendered.node('board'), 'cross-crew-details')).toHaveLength(1);
+    expect(withClass(rendered.node('board'), 'cross-crew-row')).toHaveLength(4);
+    for (const detail of [
+      'Cross-crew',
+      'Peer 1',
+      'Peer 2',
+      'Sequence',
+      'proposed',
+      'Upstream',
+      'Downstream',
+      'Wait only',
+      'Rebase onto peer',
+      'src/shared.ts',
+    ]) {
+      expect(rendered.node('board').text).toContain(detail);
+    }
+    for (const root of [rendered.node('running'), rendered.node('board')]) {
+      expect(root.text).not.toContain(hostileLabel);
+      expect(root.text).not.toContain('Do not disclose peer-authored terms');
+      expect(root.text).not.toContain('private-peer-run-alpha');
+      expect(root.text).not.toContain('private-peer-run-beta');
+      for (const path of invalidPaths) expect(root.text).not.toContain(path);
+      expect(root.allDescendants().some((child) => child.tagName === 'img')).toBe(false);
+      expect(root.allDescendants().some((child) => Object.hasOwn(child.attrs, 'style'))).toBe(
+        false,
+      );
+    }
+    expect(rendered.pageBody).not.toMatch(/\.innerHTML\b|\sstyle\s*=/i);
+  });
+
+  it('renders every pact state and marks rejected, escalated and failed dependency rows as warnings', async () => {
+    const cases = [
+      ['sequence', 'Sequence', 'proposed'],
+      ['deduplicate', 'Deduplicate', 'countered'],
+      ['partition', 'Partition', 'accepted'],
+      ['shared_contract', 'Shared contract', 'rejected'],
+      ['escalate', 'Escalate', 'escalated'],
+      ['sequence', 'Sequence', 'superseded'],
+    ] as const;
+    const summary = crossCrewSummary();
+    summary.pacts = cases.map(([kind, , state], index) => ({
+      ...summary.pacts[0]!,
+      pactId: `pact-${index + 1}`,
+      kind,
+      state,
+      round: 2,
+    }));
+    summary.dependencies = summary.dependencies.map((dependency) => ({
+      ...dependency,
+      state: 'upstream_failed',
+    }));
+    summary.conflictWarnings = [];
+    const rendered = await renderHeaderless(makeSnapshot(makeBoard({ crossCrewSummary: summary })));
+    for (const [, kind, state] of cases) {
+      expect(rendered.node('running').text).toContain(`Pact: ${state}`);
+      expect(rendered.node('board').text).toContain(`${kind} pact: ${state} · Round 2`);
+    }
+    for (const dependency of [
+      'Upstream: upstream failed · Wait only',
+      'Downstream: upstream failed · Rebase onto peer',
+    ]) {
+      expect(rendered.node('running').text).toContain(dependency);
+      expect(rendered.node('board').text).toContain(dependency);
+    }
+    const rows = withClass(rendered.node('board'), 'cross-crew-row');
+    expect(rows).toHaveLength(8);
+    const warnings = rows.filter((row) => row.className.split(' ').includes('amber'));
+    expect(warnings).toHaveLength(4);
+    expect(warnings.map((row) => row.text).join(' ')).toContain('rejected');
+    expect(warnings.map((row) => row.text).join(' ')).toContain('escalated');
+    expect(warnings.map((row) => row.text).join(' ')).toContain('upstream failed');
+  });
+
+  it('keeps conflict warnings visible when an Observer receives no paths', async () => {
+    const summary = crossCrewSummary();
+    summary.pacts = [];
+    summary.dependencies = [];
+    summary.conflictWarnings[0]!.paths = [];
+    const rendered = await renderHeaderless(makeSnapshot(makeBoard({ crossCrewSummary: summary })));
+    expect(rendered.node('running').text).toContain('1 conflict warning');
+    expect(withClass(rendered.node('board'), 'cross-crew-row')).toHaveLength(1);
+    expect(rendered.node('board').text).toContain('Peer 1');
+    expect(rendered.node('board').text).toContain('paths withheld');
+    expect(rendered.node('board').text).not.toContain('src/shared.ts');
+  });
+
+  it('creates no cross-crew UI when the summary is absent or empty', async () => {
+    for (const summary of [undefined, { pacts: [], dependencies: [], conflictWarnings: [] }]) {
+      const rendered = await renderHeaderless(
+        makeSnapshot(makeBoard({ crossCrewSummary: summary })),
+      );
+      expect(withClass(rendered.node('running'), 'cross-crew-badges')).toHaveLength(0);
+      expect(withClass(rendered.node('board'), 'cross-crew-details')).toHaveLength(0);
+      expect(withClass(rendered.node('board'), 'cross-crew-row')).toHaveLength(0);
+      expect(rendered.node('board').text).not.toContain('Cross-crew');
+    }
+  });
+
+  it('replaces summary-only changes and removes stale badges and rows on the next poll', async () => {
+    const board = makeBoard({ crossCrewSummary: crossCrewSummary() });
+    const rendered = await renderHeaderless(makeSnapshot(board, 'observer'));
+    expect(rendered.node('running').text).toContain('Pact: proposed');
+    const updated = crossCrewSummary();
+    updated.pacts[0]!.state = 'accepted';
+    updated.dependencies[0]!.state = 'satisfied';
+    updated.conflictWarnings = [];
+    await rendered.poll(makeSnapshot({ ...board, crossCrewSummary: updated }, 'observer'));
+    expect(rendered.node('running').text).toContain('Pact: accepted');
+    expect(rendered.node('running').text).toContain('Upstream: satisfied');
+    expect(rendered.node('running').text).not.toContain('Pact: proposed');
+    expect(rendered.node('running').text).not.toContain('conflict warning');
+    expect(rendered.node('board').text).toContain('accepted');
+    expect(rendered.node('board').text).not.toContain('src/shared.ts');
+    expect(withClass(rendered.node('board'), 'cross-crew-row')).toHaveLength(3);
+
+    await rendered.poll(makeSnapshot({ ...board, crossCrewSummary: undefined }, 'observer'));
+    expect(withClass(rendered.node('running'), 'cross-crew-badges')).toHaveLength(0);
+    expect(withClass(rendered.node('board'), 'cross-crew-details')).toHaveLength(0);
+    expect(rendered.node('board').text).not.toContain('Cross-crew');
+    expect(rendered.node('running').text).toContain('Synthetic Wait Run');
+    expect(rendered.node('board').text).toContain('Task 1');
+    expect(rendered.fetched).toEqual([
+      { url: '/mission-control/data', method: 'GET' },
+      { url: '/mission-control/data', method: 'GET' },
+      { url: '/mission-control/data', method: 'GET' },
+    ]);
+  });
+
+  it.each([
+    ['waiting_on_peer_pact', 'Waiting for a peer pact'],
+    ['waiting_on_peer_run', 'Waiting for a peer run'],
+  ] as const)(
+    'preserves %s labels and verification diagnostics beside the summary',
+    async (code, detail) => {
+      const waitDiagnostic: WaitDiagnostic = {
+        code,
+        detail,
+        verificationWait: {
+          stage: 'qa',
+          capability: 'macos-arm64',
+          ageSeconds: 90,
+          replacementsUsed: 0,
+          maxReplacements: 1,
+          reason: 'runtime_unavailable',
+          attention: 'waiting',
+          needsTriage: false,
+          escalation: 'none',
+          nextAction: 'wait_for_capable_runner',
+        },
+      };
+      const board = makeBoard({
+        crossCrewSummary: crossCrewSummary(),
+        waitReason: code,
+        waitDiagnostic,
+        tasks: [{ ...makeBoard().tasks[0]!, waitReason: code, waitDiagnostic }],
+      });
+      const rendered = await renderHeaderless(makeSnapshot(board, 'observer'));
+      expect(rendered.node('board').text).toContain('Cross-crew');
+      expect(rendered.node('board').text).toContain(detail);
+      expect(rendered.node('board').text).toContain('Waiting (non-triage)');
+      expect(rendered.node('board').text).toContain('macos-arm64');
+      expect(rendered.node('inspector').text).toContain('Verification Wait Diagnostic');
+      expect(rendered.node('inspector').text).toContain('Replacements: 0/1');
+      expect(rendered.node('inspector').text).toContain('Wait for a capable verification runner');
+    },
+  );
+});
 
 describe('mission control web verification wait diagnostics (D2 web)', () => {
   it('sanitizes public wait diagnostics by allowlisting D1 fields and withholding invalid or extra data', () => {
