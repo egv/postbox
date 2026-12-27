@@ -174,16 +174,19 @@ export function registerCredentialPortalRoutes(
     // ----- Managed OAuth accounts ----------------------------------------
 
     if (claudexor) {
-      scope.get(
-        credentialPlaneContract.listAccounts.path,
-        { schema: { response: { 200: managedOAuthAccountListResponseSchema } } },
-        async (request) => {
-          const who = await session(request);
-          if (who.role !== 'operator')
-            return { accounts: claudexor.listAccounts({ ownerGithubUserId: who.githubUserId }) };
-          return { accounts: claudexor.listAccounts(), poolHealth: claudexor.poolHealth() };
-        },
-      );
+      // The resource view uses the OAuth-specific name; retain the original GET contract.
+      for (const path of [credentialPlaneContract.listAccounts.path, '/v1/portal/oauth-accounts']) {
+        scope.get(
+          path,
+          { schema: { response: { 200: managedOAuthAccountListResponseSchema } } },
+          async (request) => {
+            const who = await session(request);
+            if (who.role !== 'operator')
+              return { accounts: claudexor.listAccounts({ ownerGithubUserId: who.githubUserId }) };
+            return { accounts: claudexor.listAccounts(), poolHealth: claudexor.poolHealth() };
+          },
+        );
+      }
 
       scope.post(
         credentialPlaneContract.startLogin.path,
