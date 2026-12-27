@@ -19,6 +19,7 @@ import {
   type MissionControlResponse,
   type WaitDiagnostic,
 } from '../contracts/mission-control';
+import { sharedDefinition } from '../contracts/shared';
 import type { Clock } from '../domain/clock';
 import { PostboxError } from '../domain/errors';
 import { activeRecheckForTask } from '../domain/factory-legacy-recovery';
@@ -969,6 +970,9 @@ type SharedRunWithCrossCrewWarnings = SharedRunRecord & {
   }>;
 };
 const crossCrewSchemas = CrossCrewSummarySchema.properties;
+// Internal lookup keys follow the shared Id contract, including owner/repository
+// scopes. They are never emitted and must not use display redaction rules.
+const crossCrewLookupKeySchema = sharedDefinition('Id');
 const CROSS_CREW_SENSITIVE_TEXT =
   /(?:bearer|password|secret|credential|api[_-]?key|access[_-]?token|auth[_-]?token|tok_|gh[pousr]_|github_pat_|(?:^|[.:/_-])sk-|xox[baprs]-|(?:akia|asia)[a-z0-9]{16}|eyJ[a-z0-9_-]*\.[a-z0-9_-]+\.[a-z0-9_-]+)/i;
 const CROSS_CREW_PRIVATE_PATH =
@@ -1041,7 +1045,13 @@ export function buildCrossCrewSummary(
   nowMs: number,
 ): CrossCrewSummary | undefined {
   const { tenantId, scopeId, runId } = run;
-  if (![tenantId, scopeId, runId].every(crossCrewId) || !Number.isFinite(nowMs)) return undefined;
+  if (
+    !Value.Check(crossCrewLookupKeySchema, tenantId) ||
+    !Value.Check(crossCrewLookupKeySchema, scopeId) ||
+    !crossCrewId(runId) ||
+    !Number.isFinite(nowMs)
+  )
+    return undefined;
   const membership = new Map<string, boolean>();
   const isMember = (id: unknown): id is string => {
     if (!crossCrewId(id)) return false;

@@ -352,12 +352,12 @@ it('calibrates from three shipped tasks and adds remaining dependency waves', as
   ).toBe(120);
 });
 
-function crossCrewFixture() {
+function crossCrewFixture(scope = 'scope', currentTenant = tenant) {
   const store = h.services.store;
   const nowMs = h.clock.now().getTime();
   const now = h.clock.now().toISOString();
   const at = (hours: number) => new Date(nowMs + hours * 3_600_000).toISOString();
-  const seed = (runId: string, scopeId = 'scope', tenantId = tenant) => {
+  const seed = (runId: string, scopeId = scope, tenantId = currentTenant) => {
     if (!store.getTenant(tenantId))
       store.insertTenant({ id: tenantId, name: tenantId, createdAt: now });
     store.insertCrewRun({
@@ -390,8 +390,8 @@ function crossCrewFixture() {
   const pact = (pactId: string, overrides: Partial<CrossCrewPact> = {}): CrossCrewPact =>
     ({
       pactId,
-      tenantId: tenant,
-      scopeId: 'scope',
+      tenantId: currentTenant,
+      scopeId: scope,
       proposerRunId: run.runId,
       targetRunId: 'peer-run',
       kind: 'sequence',
@@ -410,8 +410,8 @@ function crossCrewFixture() {
     overrides: Partial<CrossCrewDependency> = {},
   ): CrossCrewDependency => ({
     depId,
-    tenantId: tenant,
-    scopeId: 'scope',
+    tenantId: currentTenant,
+    scopeId: scope,
     dependentRunId: run.runId,
     upstreamRunId: 'peer-run',
     gitMode: 'wait_only',
@@ -425,6 +425,80 @@ function crossCrewFixture() {
   const read = (metadata: SharedRunRecord = run) => buildCrossCrewSummary(store, metadata, nowMs);
   return { store, now, nowMs, at, run, seed, pact, dependency, read };
 }
+
+it.each([
+  { scopeId: 'owner/repository', tenantId: tenant },
+  { scopeId: 'owner/credential-store', tenantId: 'shared:release/team' },
+  { scopeId: 'owner/repository', tenantId: 'shared:credentials-team' },
+])(
+  'cross-crew reads repository scope $scopeId in tenant $tenantId without emitting lookup keys',
+  ({ scopeId, tenantId }) => {
+    const { store, run, seed, now, pact, dependency, read } = crossCrewFixture(scopeId, tenantId);
+    const otherScopeId = 'owner/another-repository';
+    seed('foreign-peer', otherScopeId);
+    store.putCrossCrewPact(pact('visible-pact'));
+    store.putCrossCrewPact(pact('wrong-scope-pact', { scopeId: otherScopeId }));
+    store.putCrossCrewPact(pact('wrong-peer-pact', { targetRunId: 'foreign-peer' }));
+    store.putCrossCrewDependency(dependency('visible-dep'));
+    store.putCrossCrewDependency(dependency('wrong-scope-dep', { scopeId: otherScopeId }));
+    store.putCrossCrewDependency(dependency('wrong-peer-dep', { upstreamRunId: 'foreign-peer' }));
+    const pactQuery = vi.spyOn(store, 'listCrossCrewPacts');
+    const depQuery = vi.spyOn(store, 'listCrossCrewDependencies');
+    const summary = read({
+      ...run,
+      ...{
+        crossCrewConflictWarnings: [
+          { peerRunId: 'peer-run', paths: ['src/a.ts'], reportedAt: now },
+          { peerRunId: 'foreign-peer', paths: ['src/hidden.ts'], reportedAt: now },
+        ],
+      },
+    });
+    expect(summary).toEqual({
+      pacts: [
+        {
+          pactId: 'visible-pact',
+          kind: 'sequence',
+          state: 'proposed',
+          round: 1,
+          peerRunId: 'peer-run',
+          expiresAt: pact('visible-pact').expiresAt,
+        },
+      ],
+      dependencies: [
+        {
+          depId: 'visible-dep',
+          direction: 'upstream',
+          peerRunId: 'peer-run',
+          gitMode: 'wait_only',
+          state: 'waiting',
+        },
+      ],
+      conflictWarnings: [{ peerRunId: 'peer-run', paths: ['src/a.ts'], reportedAt: now }],
+    });
+    expect(pactQuery).toHaveBeenCalledTimes(1);
+    expect(pactQuery).toHaveBeenCalledWith(tenantId, scopeId, { runId: run.runId });
+    expect(depQuery).toHaveBeenCalledTimes(2);
+    expect(depQuery).toHaveBeenCalledWith(tenantId, scopeId, { dependentRunId: run.runId });
+    expect(depQuery).toHaveBeenCalledWith(tenantId, scopeId, { upstreamRunId: run.runId });
+    expect(JSON.stringify(summary)).not.toContain(tenantId);
+    expect(JSON.stringify(summary)).not.toContain(scopeId);
+  },
+);
+
+it('cross-crew rejects malformed internal lookup keys before reading either ledger', () => {
+  const { store, run, read } = crossCrewFixture();
+  const memberLookup = vi.spyOn(store, 'getSharedRun');
+  const pactQuery = vi.spyOn(store, 'listCrossCrewPacts');
+  const depQuery = vi.spyOn(store, 'listCrossCrewDependencies');
+  for (const field of ['tenantId', 'scopeId'] as const) {
+    for (const value of ['', 'x'.repeat(129), null, 123]) {
+      expect(read({ ...run, [field]: value } as SharedRunRecord)).toBeUndefined();
+    }
+  }
+  expect(memberLookup).not.toHaveBeenCalled();
+  expect(pactQuery).not.toHaveBeenCalled();
+  expect(depQuery).not.toHaveBeenCalled();
+});
 
 it('cross-crew includes live and recent terminal pacts and deduplicates both dependency directions', () => {
   const { store, at, run, pact, dependency, read } = crossCrewFixture();

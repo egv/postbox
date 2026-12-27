@@ -33,11 +33,15 @@ afterEach(async () => {
 });
 
 /** These projections use in-process HTTP and seeded ledgers, without GitHub or listeners. */
-async function crossCrewHttpHarness() {
+async function crossCrewHttpHarness(currentScopeId = 'scope') {
   const shared = await sharedHarness('memory', { inProcess: true });
-  await shared.services.shared!.execute('scope_put', tokens.operator, scopeInput());
+  for (const credential of shared.shared.credentials) credential.scopeIds = [currentScopeId];
+  await shared.services.shared!.execute('scope_put', tokens.operator, {
+    ...scopeInput(),
+    scopeId: currentScopeId,
+  });
   const now = shared.clock.now().toISOString();
-  function seed(runId: string, scopeId = 'scope', tenantId = tenant) {
+  function seed(runId: string, scopeId = currentScopeId, tenantId = tenant) {
     if (!shared.store.getTenant(tenantId))
       shared.store.insertTenant({ id: tenantId, name: tenantId, createdAt: now });
     shared.store.insertCrewRun({
@@ -71,7 +75,7 @@ async function crossCrewHttpHarness() {
     const record = {
       pactId,
       tenantId: tenant,
-      scopeId: 'scope',
+      scopeId: currentScopeId,
       proposerRunId: run.runId,
       targetRunId: 'summary-peer',
       kind: 'sequence',
@@ -90,7 +94,7 @@ async function crossCrewHttpHarness() {
     shared.store.putCrossCrewDependency({
       depId,
       tenantId: tenant,
-      scopeId: 'scope',
+      scopeId: currentScopeId,
       dependentRunId: run.runId,
       upstreamRunId: 'summary-peer',
       gitMode: 'wait_only',
@@ -108,182 +112,188 @@ async function crossCrewHttpHarness() {
   return { ...shared, now, run, seed, pact, dependency, headers, board, snapshot };
 }
 
-it('cross-crew summary HTTP preserves states, directions and safe warning metadata in now and board', async () => {
-  const shared = await crossCrewHttpHarness();
-  try {
-    const stale = new Date(Date.parse(shared.now) - 24 * 3_600_000 - 1).toISOString();
-    const cutoff = new Date(Date.parse(shared.now) - 24 * 3_600_000).toISOString();
-    for (const [index, state] of (
-      ['proposed', 'countered', 'accepted', 'rejected', 'escalated', 'superseded'] as const
-    ).entries()) {
-      shared.pact(`pact-${index}`, {
-        state,
-        round: state === 'countered' ? 2 : 1,
-        expiresAt: stale,
-        updatedAt: state === 'accepted' ? stale : cutoff,
-      });
-    }
-    shared.pact('old-terminal', { state: 'rejected', updatedAt: stale });
-    shared.dependency('dep-a');
-    shared.dependency('dep-b', {
-      dependentRunId: 'summary-peer',
-      upstreamRunId: shared.run.runId,
-      state: 'satisfied',
-      gitMode: 'rebase_onto_peer',
-    });
-    shared.dependency('dep-c', { state: 'upstream_failed' });
-    shared.dependency('cancelled-dependency', { state: 'cancelled' });
-    const metadata: SharedRunRecord & { crossCrewConflictWarnings: unknown } = {
-      ...shared.run,
-      crossCrewConflictWarnings: [
-        {
-          peerRunId: 'summary-peer',
-          paths: [
-            'src/z.ts',
-            'src/a.ts',
-            'src/a.ts',
-            '../private',
-            '/home/private',
-            'Bearer token',
-          ],
-          reportedAt: shared.now,
-          message: 'PRIVATE_WARNING_PROSE',
-          credential: 'ghp_private-warning',
-        },
-        { peerRunId: 'missing-peer', paths: ['src/hidden.ts'], reportedAt: shared.now },
-        { peerRunId: 'summary-peer', paths: ['src/bad-time.ts'], reportedAt: 'bad time' },
-      ],
-    };
-    shared.store.putSharedRun(metadata);
-    const board = await shared.board();
-    const snapshot = await shared.snapshot();
-    expect(board.statusCode).toBe(200);
-    expect(snapshot.statusCode).toBe(200);
-    const summary = board.json().crossCrewSummary;
-    expect(summary).toEqual({
-      pacts: ['proposed', 'countered', 'accepted', 'rejected', 'escalated', 'superseded'].map(
-        (state, index) => ({
-          pactId: `pact-${index}`,
-          kind: 'sequence',
+it.each(['scope', 'owner/repository'])(
+  'cross-crew summary HTTP preserves states, directions and safe warning metadata in now and board under %s',
+  async (scopeId) => {
+    const shared = await crossCrewHttpHarness(scopeId);
+    try {
+      const stale = new Date(Date.parse(shared.now) - 24 * 3_600_000 - 1).toISOString();
+      const cutoff = new Date(Date.parse(shared.now) - 24 * 3_600_000).toISOString();
+      for (const [index, state] of (
+        ['proposed', 'countered', 'accepted', 'rejected', 'escalated', 'superseded'] as const
+      ).entries()) {
+        shared.pact(`pact-${index}`, {
           state,
           round: state === 'countered' ? 2 : 1,
-          peerRunId: 'summary-peer',
           expiresAt: stale,
-        }),
-      ),
-      dependencies: [
-        {
-          depId: 'dep-a',
-          direction: 'upstream',
-          peerRunId: 'summary-peer',
-          gitMode: 'wait_only',
-          state: 'waiting',
-        },
-        {
-          depId: 'dep-b',
-          direction: 'downstream',
-          peerRunId: 'summary-peer',
-          gitMode: 'rebase_onto_peer',
-          state: 'satisfied',
-        },
-        {
-          depId: 'dep-c',
-          direction: 'upstream',
-          peerRunId: 'summary-peer',
-          gitMode: 'wait_only',
-          state: 'upstream_failed',
-        },
-      ],
-      conflictWarnings: [
-        { peerRunId: 'summary-peer', paths: ['src/a.ts', 'src/z.ts'], reportedAt: shared.now },
-      ],
-    });
-    expect(
-      snapshot
-        .json()
-        .buckets.active.find((entry: { runId: string }) => entry.runId === shared.run.runId)
-        .crossCrewSummary,
-    ).toEqual(summary);
-    expect(Value.Check(CrossCrewSummarySchema, summary)).toBe(true);
-    expect(Value.Check(RunBoardProjectionSchema, board.json())).toBe(true);
-    expect(Value.Check(MissionControlSnapshotSchema, snapshot.json())).toBe(true);
-    for (const forbidden of [
-      'PRIVATE_',
-      'private-token',
-      '/home/private',
-      '../private',
-      'Bearer token',
-      'missing-peer',
-      'old-terminal',
-      'cancelled-dependency',
-    ]) {
-      expect(board.body).not.toContain(forbidden);
-      expect(snapshot.body).not.toContain(forbidden);
+          updatedAt: state === 'accepted' ? stale : cutoff,
+        });
+      }
+      shared.pact('old-terminal', { state: 'rejected', updatedAt: stale });
+      shared.dependency('dep-a');
+      shared.dependency('dep-b', {
+        dependentRunId: 'summary-peer',
+        upstreamRunId: shared.run.runId,
+        state: 'satisfied',
+        gitMode: 'rebase_onto_peer',
+      });
+      shared.dependency('dep-c', { state: 'upstream_failed' });
+      shared.dependency('cancelled-dependency', { state: 'cancelled' });
+      const metadata: SharedRunRecord & { crossCrewConflictWarnings: unknown } = {
+        ...shared.run,
+        crossCrewConflictWarnings: [
+          {
+            peerRunId: 'summary-peer',
+            paths: [
+              'src/z.ts',
+              'src/a.ts',
+              'src/a.ts',
+              '../private',
+              '/home/private',
+              'Bearer token',
+            ],
+            reportedAt: shared.now,
+            message: 'PRIVATE_WARNING_PROSE',
+            credential: 'ghp_private-warning',
+          },
+          { peerRunId: 'missing-peer', paths: ['src/hidden.ts'], reportedAt: shared.now },
+          { peerRunId: 'summary-peer', paths: ['src/bad-time.ts'], reportedAt: 'bad time' },
+        ],
+      };
+      shared.store.putSharedRun(metadata);
+      const board = await shared.board();
+      const snapshot = await shared.snapshot();
+      expect(board.statusCode).toBe(200);
+      expect(snapshot.statusCode).toBe(200);
+      const summary = board.json().crossCrewSummary;
+      expect(summary).toEqual({
+        pacts: ['proposed', 'countered', 'accepted', 'rejected', 'escalated', 'superseded'].map(
+          (state, index) => ({
+            pactId: `pact-${index}`,
+            kind: 'sequence',
+            state,
+            round: state === 'countered' ? 2 : 1,
+            peerRunId: 'summary-peer',
+            expiresAt: stale,
+          }),
+        ),
+        dependencies: [
+          {
+            depId: 'dep-a',
+            direction: 'upstream',
+            peerRunId: 'summary-peer',
+            gitMode: 'wait_only',
+            state: 'waiting',
+          },
+          {
+            depId: 'dep-b',
+            direction: 'downstream',
+            peerRunId: 'summary-peer',
+            gitMode: 'rebase_onto_peer',
+            state: 'satisfied',
+          },
+          {
+            depId: 'dep-c',
+            direction: 'upstream',
+            peerRunId: 'summary-peer',
+            gitMode: 'wait_only',
+            state: 'upstream_failed',
+          },
+        ],
+        conflictWarnings: [
+          { peerRunId: 'summary-peer', paths: ['src/a.ts', 'src/z.ts'], reportedAt: shared.now },
+        ],
+      });
+      expect(
+        snapshot
+          .json()
+          .buckets.active.find((entry: { runId: string }) => entry.runId === shared.run.runId)
+          .crossCrewSummary,
+      ).toEqual(summary);
+      expect(Value.Check(CrossCrewSummarySchema, summary)).toBe(true);
+      expect(Value.Check(RunBoardProjectionSchema, board.json())).toBe(true);
+      expect(Value.Check(MissionControlSnapshotSchema, snapshot.json())).toBe(true);
+      for (const forbidden of [
+        'PRIVATE_',
+        'private-token',
+        '/home/private',
+        '../private',
+        'Bearer token',
+        'missing-peer',
+        'old-terminal',
+        'cancelled-dependency',
+      ]) {
+        expect(board.body).not.toContain(forbidden);
+        expect(snapshot.body).not.toContain(forbidden);
+      }
+    } finally {
+      await shared.close();
     }
-  } finally {
-    await shared.close();
-  }
-});
+  },
+);
 
-it('cross-crew summary HTTP isolates tenant, scope and participating peers and omits no-activity summaries', async () => {
-  const shared = await crossCrewHttpHarness();
-  try {
-    const before = (await shared.board()).json();
-    expect(before).not.toHaveProperty('crossCrewSummary');
-    const scope = shared.store.getSharedScope(tenant, 'scope')!;
-    shared.store.putSharedScope({ ...scope, scopeId: 'private-scope' });
-    shared.seed('private-scope-peer', 'private-scope');
-    shared.seed('private-tenant-peer', 'scope', 'shared:other');
-    shared.seed('uninvolved-peer');
-    shared.pact('wrong-ledger-tenant', { tenantId: 'shared:other' });
-    shared.pact('wrong-ledger-scope', { scopeId: 'private-scope' });
-    shared.pact('wrong-peer-scope', { targetRunId: 'private-scope-peer' });
-    shared.pact('wrong-peer-tenant', { targetRunId: 'private-tenant-peer' });
-    shared.pact('missing-peer', { targetRunId: 'unregistered-peer' });
-    shared.pact('uninvolved-pact', {
-      proposerRunId: 'summary-peer',
-      targetRunId: 'uninvolved-peer',
-    });
-    shared.dependency('wrong-dep-tenant', { tenantId: 'shared:other' });
-    shared.dependency('wrong-dep-scope', { scopeId: 'private-scope' });
-    shared.dependency('wrong-dep-peer', { upstreamRunId: 'private-scope-peer' });
-    shared.dependency('uninvolved-dep', {
-      dependentRunId: 'summary-peer',
-      upstreamRunId: 'uninvolved-peer',
-    });
-    const metadata: SharedRunRecord & { crossCrewConflictWarnings: unknown } = {
-      ...shared.run,
-      crossCrewConflictWarnings: [
-        { peerRunId: 'private-scope-peer', paths: ['src/private.ts'], reportedAt: shared.now },
-        { peerRunId: 'private-tenant-peer', paths: ['src/private.ts'], reportedAt: shared.now },
-      ],
-    };
-    shared.store.putSharedRun(metadata);
-    expect((await shared.board()).json()).toEqual(before);
-    const snapshot = await shared.snapshot();
-    const own = snapshot
-      .json()
-      .buckets.active.find((entry: { runId: string }) => entry.runId === shared.run.runId);
-    expect(own).toEqual(before);
-    expect(snapshot.body).not.toContain('private-scope-peer');
-    expect(snapshot.body).not.toContain('private-tenant-peer');
-    expect(
-      (
-        await shared.app.inject({
-          url: '/v1/crew/runs/private-scope-peer/board',
-          headers: shared.headers,
-        })
-      ).statusCode,
-    ).toBe(404);
-    for (const malformed of [undefined, null, {}, 'private prose', [null, 7, {}]]) {
-      metadata.crossCrewConflictWarnings = malformed;
+it.each(['scope', 'owner/repository'])(
+  'cross-crew summary HTTP isolates tenant, scope and participating peers and omits no-activity summaries under %s',
+  async (scopeId) => {
+    const shared = await crossCrewHttpHarness(scopeId);
+    try {
+      const before = (await shared.board()).json();
+      expect(before).not.toHaveProperty('crossCrewSummary');
+      const scope = shared.store.getSharedScope(tenant, scopeId)!;
+      shared.store.putSharedScope({ ...scope, scopeId: 'private-scope' });
+      shared.seed('private-scope-peer', 'private-scope');
+      shared.seed('private-tenant-peer', scopeId, 'shared:other');
+      shared.seed('uninvolved-peer');
+      shared.pact('wrong-ledger-tenant', { tenantId: 'shared:other' });
+      shared.pact('wrong-ledger-scope', { scopeId: 'private-scope' });
+      shared.pact('wrong-peer-scope', { targetRunId: 'private-scope-peer' });
+      shared.pact('wrong-peer-tenant', { targetRunId: 'private-tenant-peer' });
+      shared.pact('missing-peer', { targetRunId: 'unregistered-peer' });
+      shared.pact('uninvolved-pact', {
+        proposerRunId: 'summary-peer',
+        targetRunId: 'uninvolved-peer',
+      });
+      shared.dependency('wrong-dep-tenant', { tenantId: 'shared:other' });
+      shared.dependency('wrong-dep-scope', { scopeId: 'private-scope' });
+      shared.dependency('wrong-dep-peer', { upstreamRunId: 'private-scope-peer' });
+      shared.dependency('uninvolved-dep', {
+        dependentRunId: 'summary-peer',
+        upstreamRunId: 'uninvolved-peer',
+      });
+      const metadata: SharedRunRecord & { crossCrewConflictWarnings: unknown } = {
+        ...shared.run,
+        crossCrewConflictWarnings: [
+          { peerRunId: 'private-scope-peer', paths: ['src/private.ts'], reportedAt: shared.now },
+          { peerRunId: 'private-tenant-peer', paths: ['src/private.ts'], reportedAt: shared.now },
+        ],
+      };
       shared.store.putSharedRun(metadata);
       expect((await shared.board()).json()).toEqual(before);
+      const snapshot = await shared.snapshot();
+      const own = snapshot
+        .json()
+        .buckets.active.find((entry: { runId: string }) => entry.runId === shared.run.runId);
+      expect(own).toEqual(before);
+      expect(snapshot.body).not.toContain('private-scope-peer');
+      expect(snapshot.body).not.toContain('private-tenant-peer');
+      expect(
+        (
+          await shared.app.inject({
+            url: '/v1/crew/runs/private-scope-peer/board',
+            headers: shared.headers,
+          })
+        ).statusCode,
+      ).toBe(404);
+      for (const malformed of [undefined, null, {}, 'private prose', [null, 7, {}]]) {
+        metadata.crossCrewConflictWarnings = malformed;
+        shared.store.putSharedRun(metadata);
+        expect((await shared.board()).json()).toEqual(before);
+      }
+    } finally {
+      await shared.close();
     }
-  } finally {
-    await shared.close();
-  }
-});
+  },
+);
 
 it('cross-crew summary HTTP bounds arrays, paths and strings and publishes a strict summary schema', async () => {
   const shared = await crossCrewHttpHarness();
