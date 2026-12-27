@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { runInNewContext } from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { CrossCrewSummary } from '../src/contracts/mission-control';
 import type { PortalShellNavigation } from '../src/http/routes/portal-shell';
 import { makeHarness, type TestHarness } from './helpers';
 
@@ -101,6 +102,12 @@ describe('unified portal routes', () => {
       expect(new Set(ids).size).toBe(ids.length);
       expect(styles[0]!.match(/--bg:\s*#0b0f15/g)).toHaveLength(1);
       expect(styles[0]!.match(/:root\[data-theme='light'\]/g)).toHaveLength(1);
+      for (const selector of ['cross-crew-badges', 'cross-crew-details', 'cross-crew-row'])
+        expect(styles[0]).toContain(`.${selector}`);
+      expect(scripts[0]).not.toMatch(/innerHTML|\.style\b|setAttribute\(['"]style['"]/);
+      expect(scripts[0]).toContain('run.crossCrew)');
+      expect(scripts[0]).toContain('board.crossCrew, true)');
+      expect(scripts[0]).not.toContain('.crossCrewSummary');
     },
   );
 
@@ -253,6 +260,7 @@ function snapshot() {
     totalWaves: 2,
     horizon: { calibrating: true, stageTelemetry: [] },
     counts: { shippedTasks: 2, totalTasks: 12 },
+    crossCrew: undefined as CrossCrewSummary | undefined,
     tasks: [1, 2].flatMap((waveIndex) =>
       stages.map((stage, index) => ({
         taskId: `${runId}:${waveIndex}:${index}`,
@@ -503,6 +511,95 @@ function selectedView(b: Awaited<ReturnType<typeof browser>>, view: string) {
 }
 
 describe('unified emitted browser script', () => {
+  it.each(['/mission-control', '/factory'])(
+    'updates cross-crew summaries through the shared poll and navigation on %s',
+    async (path) => {
+      const page = await (await fixture()).app.inject(path);
+      const b = await browser(page.body, `${path}?run=${runId}`);
+      const badges = () => withClass(b.node('running'), 'cross-crew-badges');
+      const details = () => withClass(b.node('board'), 'cross-crew-details');
+      expect(badges()).toHaveLength(0);
+      expect(details()).toHaveLength(0);
+
+      const summary: CrossCrewSummary = {
+        pacts: [
+          {
+            pactId: 'pact-1',
+            kind: 'sequence',
+            state: 'proposed',
+            round: 1,
+            peerRunId: 'peer-1',
+            expiresAt: '2026-01-02T00:00:00.000Z',
+          },
+        ],
+        dependencies: [
+          {
+            depId: 'dependency-1',
+            direction: 'upstream',
+            peerRunId: 'peer-1',
+            gitMode: 'wait_only',
+            state: 'waiting',
+          },
+        ],
+        conflictWarnings: [
+          {
+            peerRunId: 'peer-1',
+            paths: ['src/shared.ts'],
+            reportedAt: '2026-01-01T00:00:00.000Z',
+          },
+        ],
+      };
+      Object.assign(summary.pacts[0]!, {
+        peerLabel: '<img src=x onerror=alert(1)>',
+        summary: 'Private peer-authored planning prose',
+        scopeId: 'private-peer-scope',
+      });
+      b.data.buckets.active[0]!.crossCrew = summary;
+      await b.poll();
+      expect(badges()).toHaveLength(1);
+      expect(badges()[0]!.textContent).toContain('Pact: proposed');
+      expect(badges()[0]!.textContent).toContain('Upstream: waiting');
+      expect(badges()[0]!.textContent).toContain('1 conflict warning');
+      expect(details()).toHaveLength(1);
+      expect(details()[0]!.textContent).toContain('Cross-crew');
+      expect(details()[0]!.textContent).toContain('Peer 1');
+      expect(details()[0]!.textContent).toContain('Wait only');
+      expect(details()[0]!.textContent).toContain('src/shared.ts');
+      expect(withClass(details()[0]!, 'cross-crew-row')).toHaveLength(3);
+      for (const value of ['<img', 'Private peer-authored', 'private-peer-scope']) {
+        expect(b.node('running').textContent).not.toContain(value);
+        expect(b.node('board').textContent).not.toContain(value);
+      }
+      expect(walk(b.node('board')).some((node) => node.tagName === 'img')).toBe(false);
+
+      b.dispatch(b.node('tab-factory'));
+      selectedView(b, 'factory');
+      summary.pacts[0]!.state = 'accepted';
+      summary.dependencies[0]!.state = 'satisfied';
+      summary.conflictWarnings = [];
+      await b.poll();
+      b.dispatch(b.node('tab-kanban'));
+      selectedView(b, 'kanban');
+      expect(b.location.searchParams.get('run')).toBe(runId);
+      expect(badges()[0]!.textContent).toContain('Pact: accepted');
+      expect(badges()[0]!.textContent).toContain('Upstream: satisfied');
+      expect(details()[0]!.textContent).toContain('accepted');
+      expect(details()[0]!.textContent).not.toContain('proposed');
+      expect(details()[0]!.textContent).not.toContain('src/shared.ts');
+      expect(withClass(details()[0]!, 'cross-crew-row')).toHaveLength(2);
+
+      b.data.buckets.active[0]!.crossCrew = undefined;
+      await b.poll();
+      expect(badges()).toHaveLength(0);
+      expect(details()).toHaveLength(0);
+      expect(b.calls.filter((url) => url === '/mission-control/data')).toHaveLength(4);
+      expect(b.calls.some((url) => url.startsWith('/factory/'))).toBe(false);
+      expect(b.timers.size).toBe(1);
+      expect(b.reload).not.toHaveBeenCalled();
+      expect(b.unexpected).toEqual([]);
+    },
+  );
+
   it.each([
     ['/mission-control', 'kanban'],
     ['/mission-control#pool', 'pool'],

@@ -319,6 +319,86 @@ const boardTaskCard = Type.Object({
   updatedAt: Type.String(),
 });
 
+/** Per-run display budgets; IDs and paths are rejected, never truncated. */
+export const CROSS_CREW_SUMMARY_LIMITS = {
+  entries: 50,
+  paths: 20,
+  identifierLength: 128,
+  pathLength: 240,
+} as const;
+const crossCrewIdentifier = Type.String({
+  minLength: 1,
+  maxLength: CROSS_CREW_SUMMARY_LIMITS.identifierLength,
+  pattern: '^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9._:-]*(?![\\s\\S])',
+});
+const crossCrewTimestamp = Type.String({
+  minLength: 24,
+  maxLength: 24,
+  pattern:
+    '^\\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\\d|3[01])T(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d\\.\\d{3}Z(?![\\s\\S])',
+});
+const crossCrewPath = Type.String({
+  minLength: 1,
+  maxLength: CROSS_CREW_SUMMARY_LIMITS.pathLength,
+  pattern:
+    '^(?!\\.{1,2}(?:/|$))(?!.*/\\.{1,2}(?:/|$))[A-Za-z0-9_@.-]+(?:/[A-Za-z0-9_@.-]+)*(?![\\s\\S])',
+});
+export const CrossCrewSummarySchema = Type.Object(
+  {
+    pacts: Type.Array(
+      Type.Object(
+        {
+          pactId: crossCrewIdentifier,
+          kind: literals(['sequence', 'deduplicate', 'partition', 'shared_contract', 'escalate']),
+          state: literals([
+            'proposed',
+            'countered',
+            'accepted',
+            'rejected',
+            'escalated',
+            'superseded',
+          ]),
+          round: Type.Union([Type.Literal(1), Type.Literal(2)]),
+          peerRunId: crossCrewIdentifier,
+          expiresAt: crossCrewTimestamp,
+        },
+        { additionalProperties: false },
+      ),
+      { maxItems: CROSS_CREW_SUMMARY_LIMITS.entries },
+    ),
+    dependencies: Type.Array(
+      Type.Object(
+        {
+          depId: crossCrewIdentifier,
+          direction: literals(['upstream', 'downstream']),
+          peerRunId: crossCrewIdentifier,
+          gitMode: literals(['wait_only', 'rebase_onto_peer']),
+          state: literals(['waiting', 'satisfied', 'upstream_failed']),
+        },
+        { additionalProperties: false },
+      ),
+      { maxItems: CROSS_CREW_SUMMARY_LIMITS.entries },
+    ),
+    conflictWarnings: Type.Array(
+      Type.Object(
+        {
+          peerRunId: crossCrewIdentifier,
+          // A valid conflict remains visible when every path is withheld.
+          paths: Type.Array(crossCrewPath, {
+            maxItems: CROSS_CREW_SUMMARY_LIMITS.paths,
+            uniqueItems: true,
+          }),
+          reportedAt: crossCrewTimestamp,
+        },
+        { additionalProperties: false },
+      ),
+      { maxItems: CROSS_CREW_SUMMARY_LIMITS.entries },
+    ),
+  },
+  { additionalProperties: false },
+);
+export type CrossCrewSummary = Static<typeof CrossCrewSummarySchema>;
+
 export const RunBoardProjectionSchema = Type.Object({
   runId: Type.String(),
   sourceKind: literals(['local_crew', 'shared_github']),
@@ -371,6 +451,7 @@ export const RunBoardProjectionSchema = Type.Object({
   activeMembersCount: count,
   historicalMembersCount: count,
   tokenUsage: Type.Optional(nullable(TurnTokenUsageSchema)),
+  crossCrew: Type.Optional(CrossCrewSummarySchema),
   charterSha256: nullable(Type.String()),
   createdAt: Type.String(),
   updatedAt: Type.String(),

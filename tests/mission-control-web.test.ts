@@ -1,10 +1,15 @@
 import { createHash } from 'node:crypto';
 import { runInNewContext } from 'node:vm';
-import { afterEach, expect, it } from 'vitest';
+import Fastify from 'fastify';
+import { afterEach, expect, it, vi } from 'vitest';
 import { loadConfig } from '../src/config/config';
+import type { CrossCrewSummary } from '../src/contracts/mission-control';
 import { newId } from '../src/domain/ids';
+import { httpStatusForCode, PostboxError } from '../src/domain/errors';
+import { registerMissionControlWebRoutes } from '../src/http/routes/mission-control-web';
+import type { PortalSessionGuard } from '../src/http/routes/factory-portal';
 import { makeHarness, type TestHarness } from './helpers';
-import { envelope, hash, tenant, tokens } from './helpers/shared-026';
+import { envelope, hash, sharedHarness, tenant, tokens } from './helpers/shared-026';
 import { coordinationHarness, renewal, type Assignment } from './helpers/shared-026.coordination';
 import { githubHarness } from './helpers/shared-026.github';
 
@@ -841,5 +846,455 @@ it('shows scoped contributor and task labels and distinguishes two testing activ
     );
   } finally {
     await shared.close();
+  }
+});
+
+async function crossCrewProjectionFixture(mockSummary = true) {
+  const shared = await sharedHarness('memory', { inProcess: true });
+  const portalApp = Fastify();
+  portalApp.setErrorHandler((error, _request, reply) => {
+    reply.code(error instanceof PostboxError ? httpStatusForCode[error.code] : 500).send({
+      error: error instanceof Error ? error.message : 'Unexpected error',
+    });
+  });
+  const now = shared.clock.now().toISOString();
+  shared.store.putSharedScope({
+    tenantId: tenant,
+    scopeId: 'scope',
+    revision: 1,
+    integrationId: 'integration',
+    installationId: '10',
+    repositoryId: '20',
+    owner: 'owner',
+    repository: 'repo',
+    eligibleLabel: 'crew',
+    allowedPoolIds: ['pool-a'],
+    plannerPoolIds: ['pool-a'],
+    requiredChecks: ['test'],
+    maxConcurrent: 3,
+    enabled: true,
+    acceptedDesignReceiptId: 'design',
+    createdAt: now,
+    updatedAt: now,
+  });
+  const seed = (scopeId: string) => {
+    const runId = newId();
+    shared.store.insertCrewRun({
+      id: runId,
+      tenantId: tenant,
+      brief: 'Visible coordination run',
+      workingContext: { repoPath: '/private/worktree', isolation: 'shared' },
+      config: { mode: 'autonomous', workerConcurrency: 1, reviewIterationCap: 1, models: {} },
+      state: 'executing',
+      summary: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    shared.store.putSharedRun({
+      tenantId: tenant,
+      scopeId,
+      runId,
+      parentIssueId: '30',
+      planningAttempt: 0,
+      planningState: 'planned',
+      projectionState: 'confirmed',
+      taskLabels: {},
+      memberIdentities: [],
+    });
+    return runId;
+  };
+  const runId = seed('scope');
+  shared.store.putSharedScope({
+    ...shared.store.getSharedScope(tenant, 'scope')!,
+    scopeId: 'private-scope',
+  });
+  const hiddenRunId = seed('private-scope');
+  const privatePeer = 'private-peer-run-id';
+  const peerProse = 'Peer supplied prose <img src=x onerror=alert(1)>';
+  const unsafePaths = [
+    '/private/absolute.ts',
+    '../outside.ts',
+    'src/../outside.ts',
+    'src/./relative.ts',
+    'src//empty.ts',
+    'C:\\private\\file.ts',
+    'https://private.example/file.ts',
+    'src/%2e%2e/file.ts',
+    'src/<img>.ts',
+    'src/line\nbreak.ts',
+    '.env',
+    '.ssh/id_rsa',
+    '.aws/config',
+    '.git/config',
+    'cert.pem',
+    'src/access_token.ts',
+    'src/credential.ts',
+    `src/${tokens.operator}.ts`,
+    'x'.repeat(241),
+  ];
+  const rawSummary = {
+    pacts: [
+      {
+        pactId: 'private-pact-id',
+        kind: 'sequence' as const,
+        state: 'proposed' as const,
+        round: 1 as const,
+        peerRunId: privatePeer,
+        expiresAt: now,
+        peerLabel: peerProse,
+        terms: { reason: 'PRIVATE_PACT_TERMS' },
+        tenantId: 'PRIVATE_TENANT',
+      },
+    ],
+    dependencies: [
+      {
+        depId: 'private-dependency-id',
+        direction: 'upstream' as const,
+        peerRunId: privatePeer,
+        gitMode: 'wait_only' as const,
+        state: 'waiting' as const,
+        peerLabel: peerProse,
+        satisfiedBranch: 'PRIVATE_BRANCH',
+        satisfiedSha: 'PRIVATE_COMMIT',
+      },
+      {
+        depId: 'private-downstream-id',
+        direction: 'downstream' as const,
+        peerRunId: 'another-private-peer',
+        gitMode: 'rebase_onto_peer' as const,
+        state: 'upstream_failed' as const,
+      },
+    ],
+    conflictWarnings: [
+      {
+        peerRunId: privatePeer,
+        paths: ['src/safe.ts', ...unsafePaths, 'docs/guide.md', 'src/safe.ts'],
+        reportedAt: now,
+        peerLabel: peerProse,
+        reason: 'PRIVATE_CONFLICT_REASON',
+      },
+      {
+        peerRunId: 'another-private-peer',
+        paths: ['../outside.ts', '.env'],
+        reportedAt: now,
+      },
+    ],
+    reason: 'PRIVATE_SUMMARY_REASON',
+  };
+  let summary: CrossCrewSummary | undefined = rawSummary;
+  const originalNow = shared.services.missionControl.getNow.bind(shared.services.missionControl);
+  const originalBoard = shared.services.missionControl.getBoard.bind(
+    shared.services.missionControl,
+  );
+  const getNow =
+    mockSummary &&
+    vi.spyOn(shared.services.missionControl, 'getNow').mockImplementation((...args) => {
+      const snapshot = originalNow(...args);
+      for (const board of [
+        ...snapshot.buckets.needsAttention,
+        ...snapshot.buckets.active,
+        ...snapshot.buckets.recentCompleted,
+      ])
+        if (summary) board.crossCrew = summary;
+      return snapshot;
+    });
+  const getBoard =
+    mockSummary &&
+    vi.spyOn(shared.services.missionControl, 'getBoard').mockImplementation((...args) => ({
+      ...originalBoard(...args),
+      ...(summary ? { crossCrew: summary } : {}),
+    }));
+  const requireSession: PortalSessionGuard['requireSession'] = vi.fn(async () => ({
+    session: {
+      sessionId: 'private-session-id',
+      githubUserId: '2',
+      githubLogin: 'portal-viewer',
+      role: 'operator' as const,
+      authorizedScopeIds: ['scope'],
+      createdAt: now,
+      expiresAt: '2099-01-01T00:00:00.000Z',
+      verifiedAt: now,
+    },
+    csrfToken: 'private-csrf-token',
+    scopes: [],
+  }));
+  registerMissionControlWebRoutes(portalApp, shared.services, {
+    requireSession,
+    requireMutation: requireSession,
+  });
+  return {
+    shared,
+    portalApp,
+    runId,
+    hiddenRunId,
+    seed,
+    now,
+    unsafePaths,
+    peerProse,
+    setSummary(value: unknown) {
+      summary = value as CrossCrewSummary | undefined;
+    },
+    omitSummary() {
+      summary = undefined;
+    },
+    async close() {
+      if (getNow) getNow.mockRestore();
+      if (getBoard) getBoard.mockRestore();
+      await portalApp.close();
+      await shared.close();
+    },
+  };
+}
+
+it.each(['anonymous Observer', 'cookie-only portal viewer', 'scoped bearer viewer'])(
+  'publicly projects cross-crew coordination for %s through both JSON routes',
+  async (viewer) => {
+    const fixture = await crossCrewProjectionFixture();
+    try {
+      const { shared, portalApp, runId, hiddenRunId, now, unsafePaths, peerProse } = fixture;
+      const anonymous = viewer === 'anonymous Observer';
+      const cookieOnly = viewer === 'cookie-only portal viewer';
+      // Cookie-only access must work without making its scope public or granting /v1 access.
+      shared.services.config.missionControlPublicScopes = anonymous ? ['scope'] : [];
+      const app = cookieOnly ? portalApp : shared.app;
+      const headers = cookieOnly
+        ? { cookie: 'postbox_portal_session=synthetic-cookie' }
+        : anonymous
+          ? {}
+          : { authorization: `Bearer ${tokens.operator}` };
+      const snapshot = await app.inject({ url: '/mission-control/data', headers });
+      const board = await app.inject({ url: `/mission-control/runs/${runId}/board`, headers });
+      expect(snapshot.statusCode, snapshot.body).toBe(200);
+      expect(board.statusCode, board.body).toBe(200);
+      if (cookieOnly) {
+        expect(snapshot.json().portalAccess).toBe('observer');
+        expect((await shared.app.inject({ url: '/v1/crew/now', headers })).statusCode).toBe(401);
+      }
+      expect(snapshot.json().buckets.active).toHaveLength(1);
+      const projected = snapshot.json().buckets.active[0].crossCrew;
+      expect(projected).toEqual({
+        pacts: [
+          {
+            pactId: 'pact-1',
+            kind: 'sequence',
+            state: 'proposed',
+            round: 1,
+            peerRunId: 'peer-1',
+            expiresAt: now,
+          },
+        ],
+        dependencies: [
+          {
+            depId: 'dependency-1',
+            direction: 'upstream',
+            peerRunId: 'peer-1',
+            gitMode: 'wait_only',
+            state: 'waiting',
+          },
+          {
+            depId: 'dependency-2',
+            direction: 'downstream',
+            peerRunId: 'peer-2',
+            gitMode: 'rebase_onto_peer',
+            state: 'upstream_failed',
+          },
+        ],
+        conflictWarnings: [
+          {
+            peerRunId: 'peer-1',
+            paths: anonymous ? [] : ['docs/guide.md', 'src/safe.ts'],
+            reportedAt: now,
+          },
+          { peerRunId: 'peer-2', paths: [], reportedAt: now },
+        ],
+      });
+      expect(board.json().crossCrew).toEqual(projected);
+      expect(snapshot.json().buckets.active[0]).not.toHaveProperty('crossCrewSummary');
+      expect(board.json()).not.toHaveProperty('crossCrewSummary');
+      for (const response of [snapshot, board]) {
+        expect(response.headers['cache-control']).toBe('no-store');
+        for (const canary of [
+          hiddenRunId,
+          'private-peer-run-id',
+          'another-private-peer',
+          'private-pact-id',
+          'private-dependency-id',
+          'private-downstream-id',
+          peerProse,
+          'PRIVATE_',
+          ...unsafePaths,
+        ])
+          expect(response.body).not.toContain(canary);
+      }
+      expect(
+        (await app.inject({ url: `/mission-control/runs/${hiddenRunId}/board`, headers }))
+          .statusCode,
+      ).toBe(404);
+    } finally {
+      await fixture.close();
+    }
+  },
+);
+
+it.each(['anonymous Observer', 'cookie-only portal viewer'])(
+  'projects persisted cross-crew conflict-only warnings with withheld paths for %s',
+  async (viewer) => {
+    const fixture = await crossCrewProjectionFixture(false);
+    try {
+      const { shared, portalApp, runId, hiddenRunId, seed, now } = fixture;
+      const peerRunId = seed('scope');
+      const peer = shared.store.getCrewRun(tenant, peerRunId)!;
+      shared.store.updateCrewRun({
+        ...peer,
+        state: 'done',
+        updatedAt: new Date(Date.parse(now) - 48 * 3_600_000).toISOString(),
+      });
+      const paths = ['.env', '.ssh/id_rsa', 'src/access_token.ts'];
+      const persisted = {
+        ...shared.store.getSharedRun(tenant, runId)!,
+        crossCrewConflictWarnings: [
+          {
+            peerRunId,
+            paths,
+            reportedAt: now,
+            peerLabel: '<img src=x onerror=alert(1)>',
+            reason: 'PRIVATE_CONFLICT_PROSE',
+          },
+          { peerRunId: hiddenRunId, paths: ['src/foreign.ts'], reportedAt: now },
+        ],
+      };
+      shared.store.putSharedRun(persisted);
+      const cookieOnly = viewer === 'cookie-only portal viewer';
+      shared.services.config.missionControlPublicScopes = cookieOnly ? [] : ['scope'];
+      const app = cookieOnly ? portalApp : shared.app;
+      const headers = cookieOnly ? { cookie: 'postbox_portal_session=synthetic-cookie' } : {};
+      const snapshot = await app.inject({ url: '/mission-control/data', headers });
+      const board = await app.inject({ url: `/mission-control/runs/${runId}/board`, headers });
+      expect(snapshot.statusCode, snapshot.body).toBe(200);
+      expect(board.statusCode, board.body).toBe(200);
+      const expected = {
+        pacts: [],
+        dependencies: [],
+        conflictWarnings: [{ peerRunId: 'peer-1', paths: [], reportedAt: now }],
+      };
+      expect(snapshot.json().buckets.active).toHaveLength(1);
+      expect(snapshot.json().buckets.active[0].crossCrew).toEqual(expected);
+      expect(board.json().crossCrew).toEqual(expected);
+      for (const response of [snapshot, board]) {
+        expect(response.body).not.toContain('crossCrewSummary');
+        for (const canary of [
+          peerRunId,
+          hiddenRunId,
+          ...paths,
+          'src/foreign.ts',
+          '<img',
+          'PRIVATE_CONFLICT_PROSE',
+        ])
+          expect(response.body).not.toContain(canary);
+      }
+      expect(
+        (await app.inject({ url: `/mission-control/runs/${hiddenRunId}/board`, headers }))
+          .statusCode,
+      ).toBe(404);
+      if (cookieOnly) {
+        expect(snapshot.json().portalAccess).toBe('observer');
+        expect((await shared.app.inject({ url: '/v1/crew/now', headers })).statusCode).toBe(401);
+      }
+      expect(shared.store.getSharedRun(tenant, runId)).toEqual(persisted);
+    } finally {
+      await fixture.close();
+    }
+  },
+);
+
+it('omits missing cross-crew summaries on both public JSON routes', async () => {
+  const fixture = await crossCrewProjectionFixture();
+  try {
+    fixture.omitSummary();
+    fixture.shared.services.config.missionControlPublicScopes = ['scope'];
+    const snapshot = await fixture.shared.app.inject('/mission-control/data');
+    const board = await fixture.shared.app.inject(`/mission-control/runs/${fixture.runId}/board`);
+    expect(snapshot.statusCode).toBe(200);
+    expect(board.statusCode).toBe(200);
+    expect(snapshot.json().buckets.active[0]).not.toHaveProperty('crossCrew');
+    expect(board.json()).not.toHaveProperty('crossCrew');
+  } finally {
+    await fixture.close();
+  }
+});
+
+it('withholds malformed cross-crew entries and normalizes untrusted peer labels on both public routes', async () => {
+  const fixture = await crossCrewProjectionFixture();
+  try {
+    const { shared, runId, now, peerProse } = fixture;
+    const headers = { authorization: `Bearer ${tokens.operator}` };
+    const read = async () => {
+      const responses = await Promise.all([
+        shared.app.inject({ url: '/mission-control/data', headers }),
+        shared.app.inject({ url: `/mission-control/runs/${runId}/board`, headers }),
+      ]);
+      for (const response of responses) expect(response.statusCode, response.body).toBe(200);
+      return [responses[0]!.json().buckets.active[0], responses[1]!.json()];
+    };
+    for (const malformed of [null, [], 'PRIVATE_SUMMARY', {}, { pacts: 'PRIVATE_PACT' }]) {
+      fixture.setSummary(malformed);
+      for (const board of await read()) expect(board).not.toHaveProperty('crossCrew');
+    }
+    const pact = {
+      pactId: 'private-pact-id',
+      kind: 'partition',
+      state: 'accepted',
+      round: 2,
+      peerRunId: peerProse,
+      expiresAt: now,
+    };
+    const dependency = {
+      depId: 'private-dependency-id',
+      direction: 'downstream',
+      peerRunId: peerProse,
+      gitMode: 'rebase_onto_peer',
+      state: 'satisfied',
+    };
+    const warning = { peerRunId: peerProse, paths: ['src/safe.ts'], reportedAt: now };
+    fixture.setSummary({
+      pacts: [
+        null,
+        'PRIVATE_PACT',
+        { ...pact, kind: '__proto__' },
+        { ...pact, state: 'PRIVATE_STATE' },
+        { ...pact, round: 3 },
+        { ...pact, expiresAt: '2026-02-31T00:00:00.000Z' },
+        { ...pact, expiresAt: 'PRIVATE_DATE' },
+        pact,
+      ],
+      dependencies: [
+        null,
+        { ...dependency, direction: '__proto__' },
+        { ...dependency, gitMode: 'PRIVATE_GIT_MODE' },
+        { ...dependency, state: 'cancelled' },
+        { ...dependency, peerRunId: {} },
+        dependency,
+      ],
+      conflictWarnings: [
+        null,
+        { ...warning, paths: 'PRIVATE_PATH' },
+        { ...warning, reportedAt: '2026-02-31T00:00:00.000Z' },
+        { ...warning, peerRunId: '' },
+        { ...warning, peerRunId: 'x'.repeat(129) },
+        warning,
+      ],
+    });
+    const boards = await read();
+    for (const board of boards) {
+      expect(board.crossCrew).toEqual({
+        pacts: [{ ...pact, pactId: 'pact-1', peerRunId: 'peer-1' }],
+        dependencies: [{ ...dependency, depId: 'dependency-1', peerRunId: 'peer-1' }],
+        conflictWarnings: [{ ...warning, peerRunId: 'peer-1' }],
+      });
+      expect(JSON.stringify(board)).not.toContain('PRIVATE_');
+      expect(JSON.stringify(board)).not.toContain(peerProse);
+    }
+  } finally {
+    await fixture.close();
   }
 });

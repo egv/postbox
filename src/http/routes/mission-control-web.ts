@@ -1,14 +1,18 @@
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { Type, type Static } from '@sinclair/typebox';
+import { Value } from '@sinclair/typebox/value';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   MissionControlBoardParams,
   MissionControlQuerySchema,
   MissionControlSnapshotSchema,
   RunBoardProjectionSchema,
+  CROSS_CREW_SUMMARY_LIMITS,
+  CrossCrewSummarySchema,
   isValidVerificationWaitDiagnostic,
   type CrewBoardResponse,
+  type CrossCrewSummary,
   type VerificationWaitDiagnostic,
   type WaitDiagnostic,
 } from '../../contracts/mission-control';
@@ -186,6 +190,12 @@ function historyRows(services: Services, viewer: Audience, projectPath?: string)
 
 const runLabel = (id: string) => `Run ${id.slice(-8)}`;
 const alias = (id: string) => createHash('sha256').update(id).digest('hex').slice(0, 8);
+const crossCrewPathPattern =
+  /^(?!\.{1,2}(?:\/|$))(?!.*\/\.{1,2}(?:\/|$))[A-Za-z0-9_@.-]+(?:\/[A-Za-z0-9_@.-]+)*(?![\s\S])/;
+const crossCrewSensitivePattern =
+  /[a-z\d_-]{24,}|bearer|password|secret|credential|api[_-]?key|access[_-]?token|auth[_-]?token|tok_|gh[pousr]_|github_pat_|(?:^|[.:/_-])sk-|xox[baprs]-|(?:akia|asia)[a-z0-9]{16}/i;
+const crossCrewPrivatePathPattern =
+  /(?:^|\/)(?:\.env(?:\.[^/]*)?|\.git|\.ssh|\.aws|\.npmrc|\.netrc|id_rsa|id_ed25519)(?:\/|$)|\.(?:pem|p12|pfx|key)$/i;
 const roleLabel = (role: string) =>
   ['planner', 'worker', 'reviewer', 'qa'].includes(role) ? role : 'contributor';
 const phases = {
@@ -344,12 +354,92 @@ const safeTasks = (ids: string[], labels: ReadonlyMap<string, string>) =>
     return label ? [label] : [];
   });
 
+/** A separate disclosure boundary: never forward peer prose or ledger identifiers. */
+function publicCrossCrewSummary(
+  value: unknown,
+  label?: DisplayLabel,
+): CrossCrewSummary | undefined {
+  const record = (item: unknown): item is Record<string, unknown> =>
+    typeof item === 'object' && item !== null && !Array.isArray(item);
+  if (!record(value)) return undefined;
+  const entries = (items: unknown) =>
+    Array.isArray(items) ? items.filter(record).slice(0, CROSS_CREW_SUMMARY_LIMITS.entries) : [];
+  const peers = new Map<string, string>();
+  const peer = (id: unknown) => {
+    if (typeof id !== 'string' || !id || id.length > CROSS_CREW_SUMMARY_LIMITS.identifierLength)
+      return undefined;
+    if (!peers.has(id)) peers.set(id, `peer-${peers.size + 1}`);
+    return peers.get(id);
+  };
+  const validTime = (time: unknown) =>
+    typeof time === 'string' && time.length === 24 && timestamp(time) === time;
+  const safePath = (path: unknown): path is string => {
+    if (
+      typeof path !== 'string' ||
+      !label ||
+      path.length > CROSS_CREW_SUMMARY_LIMITS.pathLength ||
+      !crossCrewPathPattern.test(path) ||
+      crossCrewSensitivePattern.test(path) ||
+      crossCrewPrivatePathPattern.test(path) ||
+      label(path, CROSS_CREW_SUMMARY_LIMITS.pathLength) !== path
+    )
+      return false;
+    // Apply credential-aware label checks to filename stems as well as the full path.
+    return path
+      .split(/[/.]/)
+      .every((part) => !part || label(part, CROSS_CREW_SUMMARY_LIMITS.pathLength) === part);
+  };
+  const summary: CrossCrewSummary = { pacts: [], dependencies: [], conflictWarnings: [] };
+  for (const pact of entries(value.pacts)) {
+    const entry = {
+      pactId: `pact-${summary.pacts.length + 1}`,
+      kind: pact.kind,
+      state: pact.state,
+      round: pact.round,
+      peerRunId: peer(pact.peerRunId),
+      expiresAt: pact.expiresAt,
+    };
+    if (
+      validTime(entry.expiresAt) &&
+      Value.Check(CrossCrewSummarySchema.properties.pacts.items, entry)
+    )
+      summary.pacts.push(entry);
+  }
+  for (const dependency of entries(value.dependencies)) {
+    const entry = {
+      depId: `dependency-${summary.dependencies.length + 1}`,
+      direction: dependency.direction,
+      peerRunId: peer(dependency.peerRunId),
+      gitMode: dependency.gitMode,
+      state: dependency.state,
+    };
+    if (Value.Check(CrossCrewSummarySchema.properties.dependencies.items, entry))
+      summary.dependencies.push(entry);
+  }
+  for (const warning of entries(value.conflictWarnings)) {
+    if (!Array.isArray(warning.paths) || !validTime(warning.reportedAt)) continue;
+    const entry = {
+      peerRunId: peer(warning.peerRunId),
+      paths: [...new Set(warning.paths.filter(safePath))]
+        .sort()
+        .slice(0, CROSS_CREW_SUMMARY_LIMITS.paths),
+      reportedAt: warning.reportedAt,
+    };
+    if (Value.Check(CrossCrewSummarySchema.properties.conflictWarnings.items, entry))
+      summary.conflictWarnings.push(entry);
+  }
+  return summary.pacts.length || summary.dependencies.length || summary.conflictWarnings.length
+    ? summary
+    : undefined;
+}
+
 function publicBoard(
   board: CrewBoardResponse,
   label?: DisplayLabel,
   labels = taskLabels(board),
 ): CrewBoardResponse {
   const github = githubLinks(board.github);
+  const crossCrew = publicCrossCrewSummary(board.crossCrew, label);
   return {
     runId: board.runId,
     sourceKind: board.sourceKind,
@@ -413,6 +503,7 @@ function publicBoard(
     activeMembersCount: board.activeMembersCount,
     historicalMembersCount: board.historicalMembersCount,
     ...(board.tokenUsage !== undefined && { tokenUsage: board.tokenUsage }),
+    ...(crossCrew && { crossCrew }),
     charterSha256: null,
     createdAt: timestamp(board.createdAt) ?? '',
     updatedAt: timestamp(board.updatedAt) ?? '',
@@ -761,6 +852,12 @@ const css = `
   align-items: center;
   gap: 6px;
 }
+.cross-crew-badges { display: flex; flex-wrap: wrap; gap: 4px; }
+.cross-crew-badges .tag { max-width: 100%; overflow-wrap: anywhere; }
+.cross-crew-details { display: grid; gap: 6px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+.cross-crew-details h3 { font: 600 12px var(--mono); color: var(--muted); }
+.cross-crew-row { margin: 0; font-size: 12px; overflow-wrap: anywhere; }
+.cross-crew-row.amber { color: var(--amber); }
 .wave-tabs {
   display: flex;
   flex-wrap: wrap;
@@ -1074,6 +1171,65 @@ const historyPanel = byId('history');
 const keyFor = (value) => String(value ?? '').replaceAll('_', ' ');
 const tag = (value, kind) =>
   el('span', value, kind === true || kind === 'amber' ? 'tag amber' : kind ? 'tag ' + kind : 'tag');
+const crossCrewPathRe = ${crossCrewPathPattern};
+const crossCrewSensitiveRe = ${crossCrewSensitivePattern};
+const crossCrewPrivatePathRe = ${crossCrewPrivatePathPattern};
+const crossCrewKinds = { sequence: 'Sequence', deduplicate: 'Deduplicate', partition: 'Partition', shared_contract: 'Shared contract', escalate: 'Escalate' };
+const crossCrewPactStates = { proposed: 'proposed', countered: 'countered', accepted: 'accepted', rejected: 'rejected', escalated: 'escalated', superseded: 'superseded' };
+const crossCrewDependencyStates = { waiting: 'waiting', satisfied: 'satisfied', upstream_failed: 'upstream failed' };
+const crossCrewDirections = { upstream: 'Upstream', downstream: 'Downstream' };
+const crossCrewGitModes = { wait_only: 'Wait only', rebase_onto_peer: 'Rebase onto peer' };
+function safeCrossCrewPath(path) {
+  return typeof path === 'string' && path.length <= ${CROSS_CREW_SUMMARY_LIMITS.pathLength}
+    && crossCrewPathRe.test(path) && !crossCrewSensitiveRe.test(path) && !crossCrewPrivatePathRe.test(path);
+}
+function addCrossCrew(target, summary, details = false) {
+  if (!summary || typeof summary !== 'object' || Array.isArray(summary)) return;
+  const entries = (items) => Array.isArray(items)
+    ? items.slice(0, ${CROSS_CREW_SUMMARY_LIMITS.entries}).filter((item) => item && typeof item === 'object' && !Array.isArray(item)
+      && typeof item.peerRunId === 'string' && item.peerRunId.length > 0 && item.peerRunId.length <= ${CROSS_CREW_SUMMARY_LIMITS.identifierLength})
+    : [];
+  const peers = new Map();
+  const peer = (id) => {
+    if (!peers.has(id)) peers.set(id, 'Peer ' + (peers.size + 1));
+    return peers.get(id);
+  };
+  const rows = [];
+  const badges = new Map();
+  for (const pact of entries(summary.pacts)) {
+    if (!Object.hasOwn(crossCrewKinds, pact.kind) || !Object.hasOwn(crossCrewPactStates, pact.state) || ![1, 2].includes(pact.round)) continue;
+    const state = crossCrewPactStates[pact.state];
+    const warning = ['rejected', 'escalated'].includes(pact.state);
+    badges.set('Pact: ' + state, warning ? 'amber' : pact.state === 'accepted' ? 'green' : '');
+    rows.push([peer(pact.peerRunId) + ' · ' + crossCrewKinds[pact.kind] + ' pact: ' + state + ' · Round ' + pact.round, warning]);
+  }
+  for (const dependency of entries(summary.dependencies)) {
+    if (!Object.hasOwn(crossCrewDirections, dependency.direction) || !Object.hasOwn(crossCrewDependencyStates, dependency.state) || !Object.hasOwn(crossCrewGitModes, dependency.gitMode)) continue;
+    const description = crossCrewDirections[dependency.direction] + ': ' + crossCrewDependencyStates[dependency.state] + ' · ' + crossCrewGitModes[dependency.gitMode];
+    const warning = dependency.state === 'upstream_failed';
+    badges.set(description, warning ? 'amber' : dependency.state === 'satisfied' ? 'green' : '');
+    rows.push([peer(dependency.peerRunId) + ' · ' + description, warning]);
+  }
+  let conflicts = 0;
+  for (const conflict of entries(summary.conflictWarnings)) {
+    if (!Array.isArray(conflict.paths)) continue;
+    const paths = [...new Set(conflict.paths.filter(safeCrossCrewPath))].slice(0, ${CROSS_CREW_SUMMARY_LIMITS.paths});
+    rows.push(['Conflict warning · ' + peer(conflict.peerRunId) + ' · ' + (paths.length ? paths.join(', ') : 'paths withheld'), true]);
+    conflicts += 1;
+  }
+  if (conflicts) badges.set(conflicts + (conflicts === 1 ? ' conflict warning' : ' conflict warnings'), 'amber');
+  if (!rows.length) return;
+  if (details) {
+    const section = el('section', undefined, 'cross-crew-details');
+    section.append(el('h3', 'Cross-crew'));
+    for (const [description, warning] of rows) section.append(el('p', description, 'cross-crew-row' + (warning ? ' amber' : '')));
+    target.append(section);
+  } else {
+    const group = el('span', undefined, 'cross-crew-badges');
+    for (const [description, kind] of badges) group.append(tag(description, kind));
+    target.append(group);
+  }
+}
 const attentionNames = { needsAuthor: 'Needs Author', needsSupervisor: 'Needs Supervisor', deferred: 'Deferred', overdue: 'Overdue' };
 function addAttention(target, item, compact = false) {
   const shown = new Set();
@@ -1474,6 +1630,7 @@ function paintRuns(id, runs, attention) {
     top.append(name);
     if (!run.attention?.length || run.waitReason === 'waiting_on_operator_triage') top.append(tag(run.waitReason === 'waiting_on_operator_triage' ? 'Needs Triage' : badgeText, badgeKind));
     button.append(top);
+    addCrossCrew(button, run.crossCrew);
     if (run.attention?.length) {
       const badges = el('span', undefined, 'pills');
       addAttention(badges, run, true);
@@ -1645,6 +1802,7 @@ function paintBoard(board) {
   }
 
   target.replaceChildren(head);
+  addCrossCrew(target, board.crossCrew, true);
 
   const names = new Map(board.tasks.map((task) => [task.taskId, cleanTaskTitle(task.title, task.taskId, board.runId)]));
   const delivered = new Set(board.tasks.filter((task) => task.stage === 'delivered').map((task) => task.taskId));
