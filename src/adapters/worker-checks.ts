@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, type ExecFileException } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cp, lstat, readFile, realpath } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
@@ -21,6 +21,9 @@ const QA_FULL_SUITE_DEFAULT_KILL_GRACE_MS = 5_000;
 const MAX_LINE_BYTES = 4096;
 const MAX_FAILING_TESTS = 50;
 const SAFE_TEST_PATH = /^(?:bb-plugin-postbox\/)?tests\/[\w./-]+\.test\.ts$/;
+const WORKER_TIMEOUT_SECONDS = 420;
+const WORKER_TIMEOUT_MESSAGE = `worker verification timed out (${WORKER_TIMEOUT_SECONDS}-second limit)`;
+const FULL_SUITE_ONLY_TEST = 'tests/integration/shared-026.recovery.test.ts';
 const ANSI_ESCAPE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
 const SUMMARY_LINE = /^\s*(Test Files|Tests)\s+(.+?)\s*\((\d+)\)\s*$/;
 const ERRORS_SUMMARY = /^\s*Errors\s+(\d+)\s+errors?\b/;
@@ -99,6 +102,7 @@ const checkErrors: Record<number, string> = {
   22: 'verification typecheck failed',
   23: 'verification lint failed',
   24: 'verification tests failed',
+  124: WORKER_TIMEOUT_MESSAGE,
 };
 
 const qaFullSuiteErrors: Record<number, string> = {
@@ -320,17 +324,20 @@ export function postboxChecks(
       const delta = (
         await runGit(cwd, ['diff', '--name-only', '-z', '--diff-filter=ACMR', slot.baseSha, sha])
       ).stdout.split('\0');
+      const taskContext = context
+        .split(/\r?\n/)
+        .filter((line) => !/^[\s*>#-]*Required test suite\b/i.test(line))
+        .join('\n');
+      const requestedTests = (
+        taskContext.match(/(?:bb-plugin-postbox\/)?tests\/[\w./-]+\.test\.ts\b/g) ?? []
+      ).filter((name) => name !== FULL_SUITE_ONLY_TEST);
+      // Context can contain full-suite QA instructions. Changed tests always take
+      // precedence, including recovery coverage that is too broad for context alone.
       const tests = new Set([
         ...delta.filter((name) => name.endsWith('.test.ts')),
-        ...(context.match(/(?:bb-plugin-postbox\/)?tests\/[\w./-]+\.test\.ts\b/g) ?? []),
+        ...requestedTests,
       ]);
-      if (
-        [...tests].some(
-          (name) =>
-            !/^(?:bb-plugin-postbox\/)?tests\/[\w./-]+\.test\.ts$/.test(name) ||
-            name.includes('..'),
-        )
-      )
+      if ([...tests].some((name) => !SAFE_TEST_PATH.test(name) || name.includes('..')))
         throw new WorkerCheckError('verification test path invalid');
       // Do not mount the checkout, Git metadata, runner state or host credentials. The
       // image verifies the extracted tree ID before running any repository code.
@@ -356,7 +363,7 @@ export function postboxChecks(
             '--pids-limit=512',
             '--memory=5g',
             '--cpus=2',
-            '--timeout=420',
+            `--timeout=${WORKER_TIMEOUT_SECONDS}`,
             image,
             tree,
             ...tests,
@@ -366,11 +373,33 @@ export function postboxChecks(
         child.stdin.on('error', () => {
           /* Child exit is authoritative. */
         });
-        child.on('error', reject);
-        child.on('close', (code) => {
+        const isTimeoutTermination = (
+          killed: boolean | undefined,
+          terminationSignal: NodeJS.Signals | null | undefined,
+        ) =>
+          !signal.aborted &&
+          killed === true &&
+          (terminationSignal === 'SIGTERM' || terminationSignal === 'SIGKILL');
+        child.on('error', (error: ExecFileException) => {
+          if (
+            !signal.aborted &&
+            (error.code === 124 ||
+              error.code === 'ETIMEDOUT' ||
+              isTimeoutTermination(error.killed, error.signal))
+          )
+            reject(new WorkerCheckError(WORKER_TIMEOUT_MESSAGE));
+          else reject(error);
+        });
+        child.on('close', (code, closeSignal) => {
           if (code === 0) resolve();
           else
-            reject(new WorkerCheckError(checkErrors[code ?? -1] ?? 'verification process failed'));
+            reject(
+              new WorkerCheckError(
+                isTimeoutTermination(child.killed, closeSignal)
+                  ? WORKER_TIMEOUT_MESSAGE
+                  : (checkErrors[code ?? -1] ?? 'verification process failed'),
+              ),
+            );
         });
         child.stdin.end(stdout);
       });
