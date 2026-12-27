@@ -721,14 +721,21 @@ export class SharedInvitations {
           (invite) => invite.messageId === messageId,
         );
         if (invitation) {
-          if (invitation.state !== 'claimed')
+          assignment = run.coordination!.assignments.find(
+            (a) => a.assignmentId === invitation.assignmentId,
+          );
+          // Retiring a completed pact round prevents another claim, while its
+          // winning assignment retains authority to acknowledge the delivery.
+          const completedCoordination =
+            invitation.kind === 'coordination' &&
+            invitation.state === 'retired' &&
+            assignment?.kind === 'coordination' &&
+            assignment.state === 'completed';
+          if (invitation.state !== 'claimed' && !completedCoordination)
             throw new PostboxError(
               'STALE_ASSIGNMENT',
               'only current invitation winner may acknowledge',
             );
-          assignment = run.coordination!.assignments.find(
-            (a) => a.assignmentId === invitation.assignmentId,
-          );
           actorId = invitation.mailboxActorId;
           metadata = run;
           break;
@@ -788,10 +795,30 @@ export class SharedInvitations {
         if (canonicalCrewPayload(design) !== canonicalCrewPayload(assignment.designAuthorization))
           throw new PostboxError('DESIGN_NOT_ACCEPTED', 'design authorization changed');
       } else if (assignment.kind === 'coordination') {
+        const invitation = metadata.coordination!.invitations.find(
+          (entry) => entry.messageId === assignment.invitationMessageId,
+        );
+        if (
+          !invitation ||
+          invitation.kind !== 'coordination' ||
+          invitation.assignmentId !== assignment.assignmentId ||
+          invitation.sessionId !== assignment.sessionId ||
+          invitation.pactId !== assignment.pactId ||
+          invitation.pactRound !== assignment.pactRound ||
+          (messageId !== invitation.messageId && messageId !== assignment.confirmationMessageId)
+        )
+          throw new PostboxError('STALE_ASSIGNMENT', 'coordination invitation winner changed');
         const pact =
           assignment.pactId &&
           this.store.getCrossCrewPact(this.tenantId, metadata.scopeId, assignment.pactId);
-        if (!pact || this.currentCoordination(metadata, assignment))
+        if (
+          !pact ||
+          assignment.pactRound === undefined ||
+          pact.round < assignment.pactRound ||
+          (assignment.pactRound === 1 ? pact.targetRunId : pact.proposerRunId) !== metadata.runId
+        )
+          throw new PostboxError('STALE_ASSIGNMENT', 'coordination pact binding changed');
+        if (assignment.state !== 'completed' || this.currentCoordination(metadata, assignment))
           throw new PostboxError(
             'CONFLICT',
             'durable pact response required before acknowledgement',

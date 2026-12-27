@@ -524,6 +524,15 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew coordination schedul
       }),
     );
     expect((await inbox()).deliveries.some((row) => row.messageId === old.messageId)).toBe(false);
+    await expect(
+      h.service.execute('inbox_ack', tokens.contributor, {
+        ...envelope('ack-unclaimed-round'),
+        scopeId: 'scope',
+        ...h.session,
+        role: 'planner',
+        messageIds: [old.messageId],
+      }),
+    ).rejects.toMatchObject({ code: 'STALE_ASSIGNMENT' });
     expect(store.getTask(tenant, taskId(h.older, 'schema'))?.state).toBe('blocked');
     expect(store.getTask(tenant, taskId(h.older, 'independent'))?.state).toBe('ready');
   });
@@ -864,6 +873,213 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew coordination schedul
     expect(() => pool.runCharter(tokens.contributor, authority)).toThrow(
       expect.objectContaining({ code: 'STALE_ASSIGNMENT' }),
     );
+  });
+
+  it.each([
+    ['proposer', 'proposed'],
+    ['responder', 'proposed'],
+    ['proposer', 'countered'],
+    ['responder', 'countered'],
+  ] as const)(
+    'allows an unrelated amendment by the %s while the pact is %s',
+    async (participant, state) => {
+      const newerAssignment = await propose();
+      if (state === 'countered') respond('counter');
+      const assignment = participant === 'proposer' ? newerAssignment : h.olderAssignment;
+      const runId = assignment.runId;
+      const before = pact();
+      const beforeInvitations = [h.older, h.newer].flatMap((id) =>
+        invites(id).filter((row) => row.kind === 'coordination'),
+      );
+      const change = (await h.service.execute('change_request', tokens.contributor, {
+        ...envelope('request-independent-amendment'),
+        runId,
+        blocker: {
+          classification: 'in_scope_prerequisite',
+          reason: 'Independent task needs a local prerequisite',
+          affectedTaskIds: [taskId(runId, 'independent')],
+          evidenceDigest: hash('independent prerequisite'),
+        },
+      })) as { requestId: string };
+      await h.service.execute('change_amend', tokens.contributor, {
+        ...envelope('amend-independent'),
+        ...h.session,
+        runId,
+        assignmentId: assignment.assignmentId,
+        token: assignment.token,
+        processInstanceId: assignment.processInstanceId,
+        planningAttempt: assignment.planningAttempt,
+        expectedRevision: store.getCrewRevision(tenant, runId),
+        designManifestDigest: hash('accepted design'),
+        designReviewReceiptId: 'design',
+        expectedDesignRegistryRevision: 1,
+        changeRequestId: change.requestId,
+        newTasks: [
+          {
+            key: 'independent-prerequisite',
+            title: 'Independent prerequisite',
+            description: 'Prepare independent local work',
+            dependsOn: [],
+            substantial: false,
+            integration: false,
+            role: 'worker',
+            capabilities: [],
+            reviewCapabilities: [],
+            territory: ['src/prerequisite/' + runId],
+            contracts: [],
+          },
+        ],
+        addDependencies: [
+          { taskId: taskId(runId, 'independent'), dependsOn: ['independent-prerequisite'] },
+        ],
+      });
+      expect(pact()).toEqual(before);
+      expect(
+        [h.older, h.newer].flatMap((id) =>
+          invites(id).filter((row) => row.kind === 'coordination'),
+        ),
+      ).toEqual(beforeInvitations);
+      expect(store.getTask(tenant, taskId(runId, 'independent-prerequisite'))?.state).toBe('ready');
+      expect(store.getTask(tenant, taskId(runId, 'independent'))?.dependsOn).toContain(
+        taskId(runId, 'independent-prerequisite'),
+      );
+      expect(store.getTask(tenant, taskId(h.newer, 'schema'))?.state).toBe('blocked');
+      if (state === 'countered')
+        expect(store.getTask(tenant, taskId(h.older, 'schema'))?.state).toBe('blocked');
+    },
+  );
+
+  it.each([
+    ['accept', 1],
+    ['counter', 1],
+    ['accept', 2],
+  ] as const)(
+    'acknowledges the winning coordination round after %s in round %s',
+    async (action, round) => {
+      await propose();
+      if (round === 2) respond('counter');
+      const runId = round === 1 ? h.older : h.newer;
+      const invitation = coordinationInvite(runId);
+      const assignment = await claimCoordination(runId, invitation);
+      const record = metadata(runId).coordination!.assignments.find(
+        (row) => row.assignmentId === assignment.assignmentId,
+      )!;
+      const messageIds = [invitation.messageId, record.confirmationMessageId!];
+      const acknowledgement = {
+        ...envelope('ack-coordination-round'),
+        scopeId: 'scope',
+        ...h.session,
+        role: 'planner',
+        messageIds,
+      };
+      await expect(
+        h.service.execute('inbox_ack', tokens.contributor, acknowledgement),
+      ).rejects.toMatchObject({ code: 'CONFLICT' });
+      respond(action);
+      const other = (await h.service.execute('host_register', tokens.contributor, {
+        ...registerInput('other-planner-host'),
+        hostId: 'other-host',
+        agentId: 'other-agent',
+        bootId: 'other-boot',
+      })) as { sessionId: string; generation: number };
+      await expect(
+        h.service.execute('inbox_ack', tokens.contributor, {
+          ...acknowledgement,
+          ...envelope('ack-other-session'),
+          sessionId: other.sessionId,
+          generation: other.generation,
+        }),
+      ).rejects.toMatchObject({ code: 'STALE_ASSIGNMENT' });
+      await expect(
+        h.service.execute('inbox_ack', tokens.contributor, {
+          ...acknowledgement,
+          ...envelope('ack-stale-generation'),
+          generation: h.session.generation + 1,
+        }),
+      ).rejects.toMatchObject({ code: 'STALE_ASSIGNMENT' });
+      expect(await h.service.execute('inbox_ack', tokens.contributor, acknowledgement)).toEqual({
+        acknowledged: messageIds,
+      });
+      expect(await h.service.execute('inbox_ack', tokens.contributor, acknowledgement)).toEqual({
+        acknowledged: messageIds,
+      });
+      for (const [messageId, actorId] of [
+        [invitation.messageId, invitation.mailboxActorId],
+        [record.confirmationMessageId!, record.memberId],
+      ])
+        expect(store.getDeliveryForMessageAndRecipient(tenant, messageId!, actorId!)?.state).toBe(
+          'acknowledged',
+        );
+      await expect(
+        claimCoordination(runId, invitation, 'claim-completed-round'),
+      ).rejects.toMatchObject({ code: 'STALE_ASSIGNMENT' });
+    },
+  );
+
+  it('rejects coordination recovery into a pool outside Planner authority before pinning the replacement', async () => {
+    await propose();
+    const assignment = await claimCoordination(h.older, coordinationInvite(h.older));
+    const record = metadata(h.older).coordination!.assignments.find(
+      (row) => row.assignmentId === assignment.assignmentId,
+    )!;
+    const grant = store.getSharedGrant(tenant, 'scope', 'pool-a')!;
+    store.putSharedGrant({
+      ...grant,
+      poolId: 'pool-b',
+      ownerUserId: 'outside-planner',
+      roles: ['planner'],
+      workspaces: [{ ...workspace, id: 'outside-planner-workspace' }],
+    });
+    const before = metadata(h.older);
+    const recovery = {
+      ...envelope('recover-coordination'),
+      runId: h.older,
+      assignmentId: assignment.assignmentId,
+      expectedRevision: store.getCrewRevision(tenant, h.older),
+      expectedLeaseRevision: record.leaseRevision,
+      proofKind: 'isolated_workspace',
+      replacementWorkspaceId: 'outside-planner-workspace',
+      proofEvidenceDigest: hash('operator verified workspace isolation'),
+      note: 'Recover the coordinating participant',
+    };
+    await expect(h.service.execute('recover', tokens.operator, recovery)).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    expect(metadata(h.older)).toEqual(before);
+    await h.service.execute('recover', tokens.operator, {
+      ...recovery,
+      ...envelope('recover-authorized-coordination'),
+      proofKind: 'verified_stop',
+      replacementWorkspaceId: record.workspaceId,
+    });
+    expect(metadata(h.older).coordination!.replacementWorkspaces?.['coordination:control']).toBe(
+      record.workspaceId,
+    );
+    const next = await claimCoordination(
+      h.older,
+      coordinationInvite(h.older),
+      'claim-recovered-coordination',
+    );
+    expect(next).toMatchObject({
+      kind: 'coordination',
+      pactId: assignment.pactId,
+      pactRound: assignment.pactRound,
+    });
+    expect(
+      metadata(h.older).coordination!.assignments.find(
+        (row) => row.assignmentId === next.assignmentId,
+      )?.workspaceId,
+    ).toBe(record.workspaceId);
+    respond('accept');
+    await expect(
+      h.service.execute('inbox_ack', tokens.contributor, {
+        ...envelope('ack-fenced-coordination'),
+        scopeId: 'scope',
+        ...h.session,
+        role: 'planner',
+        messageIds: [record.invitationMessageId],
+      }),
+    ).rejects.toMatchObject({ code: 'STALE_ASSIGNMENT' });
   });
 
   it('keeps coordination claims and lease identities distinct from task and planning attempts', async () => {

@@ -6111,7 +6111,7 @@ export class SharedService {
                   grant.ownerUserId !== producer.userId))) &&
             (assignment.kind !== 'qa' ||
               this.independentQa(context.scope, context.metadata, grant.ownerUserId)) &&
-            (assignment.kind !== 'planning' ||
+            (this.role(assignment.kind) !== 'planner' ||
               context.scope.plannerPoolIds.includes(grant.poolId)) &&
             (input.proofKind !== 'isolated_workspace' ||
               input.replacementWorkspaceId !== assignment.workspaceId),

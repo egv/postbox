@@ -10,7 +10,7 @@ import type {
   SharedScopeRecord,
 } from '../../domain/shared';
 import type { Task } from '../../domain/types';
-import type { Store } from '../../store/store';
+import { canonicalCrewPayload, type Store } from '../../store/store';
 import { CrossCrewPacts, type CrossCrewPactRun } from '../cross-crew-pacts';
 import type { SharedRunContext } from './shared-context';
 import { stageVerificationGateBlocked } from './shared-verification-authority';
@@ -140,13 +140,19 @@ export class SharedCrossCrewRuntime {
     correlationId: string,
     operation: SharedOperation,
   ): void {
+    const proposals = this.newPlanProposals(context, directive);
     // Lifecycle validation reads the complete graph and its labels from the store.
     // This write and every callback remain in the caller's planning transaction.
     this.store.putSharedRun(context.metadata);
     const previous = this.proposalExecution;
     this.proposalExecution = { credential, correlationId, operation };
     try {
-      this.pacts.propose({ scopeId: context.scope.scopeId, runId: context.run.id, directive });
+      if (proposals.kind !== 'allow')
+        this.pacts.propose({
+          scopeId: context.scope.scopeId,
+          runId: context.run.id,
+          directive: proposals,
+        });
       const persisted = this.store.getSharedRun(this.tenantId, context.run.id)!;
       // Planning still owns references to its projection intents and assignment.
       // Merge the lifecycle's scheduling effects without replacing that projection.
@@ -158,6 +164,91 @@ export class SharedCrossCrewRuntime {
     } finally {
       this.proposalExecution = previous;
     }
+  }
+
+  private newPlanProposals(
+    context: SharedRunContext,
+    directive: ArbiterDirective,
+  ): ArbiterDirective {
+    if (
+      directive.kind !== 'negotiate_pact' ||
+      !Array.isArray(directive.pacts) ||
+      !Array.isArray(directive.dependencies)
+    )
+      return directive;
+    if (directive.pacts.some((pact) => !pact || typeof pact.pactId !== 'string'))
+      throw new PostboxError('BAD_REQUEST', 'Invalid cross-crew arbiter pact');
+    const pending = (pact: CrossCrewPact) =>
+      ['proposed', 'countered', 'rejected'].includes(pact.state);
+    const observed = new Set<string>();
+    for (const pact of directive.pacts) {
+      const previous =
+        pact?.pactId &&
+        this.store.getCrossCrewPact(this.tenantId, context.scope.scopeId, pact.pactId);
+      if (!previous || !pending(previous)) continue;
+      if (
+        canonicalCrewPayload(previous) !== canonicalCrewPayload(pact) ||
+        ![previous.proposerRunId, previous.targetRunId].includes(context.run.id) ||
+        previous.arbiterMode !== (context.scope.coordinationMode ?? 'hybrid')
+      )
+        throw new PostboxError('CONFLICT', 'Existing participant pact has changed');
+      for (const runId of [previous.proposerRunId, previous.targetRunId]) {
+        const run = this.store.getCrewRun(this.tenantId, runId);
+        const metadata = this.store.getSharedRun(this.tenantId, runId);
+        if (
+          !run ||
+          !metadata ||
+          run.tenantId !== this.tenantId ||
+          metadata.tenantId !== this.tenantId ||
+          metadata.scopeId !== context.scope.scopeId ||
+          metadata.runId !== run.id ||
+          metadata.reconciliation?.blocked
+        )
+          throw new PostboxError('CONFLICT', 'Cross-crew participant is unavailable in this scope');
+      }
+      observed.add(pact.pactId);
+    }
+    if (!observed.size) return directive;
+    const heldTasks = (pacts: CrossCrewPact[]) => {
+      const ids = new Set<string>();
+      for (const pact of pacts.filter(pending)) {
+        const participants = pact.terms?.participants;
+        const participant = Array.isArray(participants)
+          ? participants.find((entry) => entry?.runId === context.run.id)
+          : undefined;
+        if (
+          !Array.isArray(participant?.tasks) ||
+          participant.tasks.some((task) => typeof task?.taskId !== 'string' || !task.taskId.trim())
+        )
+          throw new PostboxError('BAD_REQUEST', 'Pact requires its participant task scope');
+        for (const task of participant.tasks) ids.add(task.taskId);
+      }
+      return [...ids].sort();
+    };
+    if (
+      new Set(directive.pacts.map((pact) => pact.pactId)).size !== directive.pacts.length ||
+      !['planner', 'team_lead'].includes(directive.recipientRole) ||
+      !Array.isArray(directive.blockedTaskIds) ||
+      directive.blockedTaskIds.some((id) => typeof id !== 'string' || !id.trim()) ||
+      directive.blockedTaskIds.length !== new Set(directive.blockedTaskIds).size ||
+      canonicalCrewPayload([...directive.blockedTaskIds].sort()) !==
+        canonicalCrewPayload(heldTasks(directive.pacts))
+    )
+      throw new PostboxError(
+        'BAD_REQUEST',
+        'Task holds must exactly match the negotiated task scope',
+      );
+    // Both participants may amend unrelated work while retaining this exact
+    // durable pact. Initial-proposal authority applies only to new records.
+    const pacts = directive.pacts.filter((pact) => !observed.has(pact.pactId));
+    if (!pacts.length) {
+      if (directive.dependencies.length)
+        throw new PostboxError('BAD_REQUEST', 'Pending pacts cannot add dependency obligations');
+      return { kind: 'allow' };
+    }
+    return pacts.some(pending)
+      ? { ...directive, pacts, blockedTaskIds: heldTasks(pacts) }
+      : { kind: 'apply_pact', pacts, dependencies: directive.dependencies };
   }
 
   private holdsForRun(metadata: Coordination.SharedRunRecord, scope: SharedScopeRecord) {
