@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import { GitHubFailure, type GitHubClient } from '../adapters/github';
 import {
+  CROSS_CREW_SUMMARY_LIMITS,
   isValidVerificationWaitDiagnostic,
+  type CrossCrewSummary,
   type VerificationWaitDiagnostic,
 } from '../contracts/mission-control';
 import { PostboxError } from '../domain/errors';
@@ -32,9 +34,105 @@ import {
   type CapabilityStarvationDiagnostic,
 } from '../domain/placement-rules';
 import { canonicalCrewPayload, type Store } from '../store/store';
+import { buildCrossCrewSummary } from './mission-control';
 
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 export const escapeMarkdown = (value: string) => value.replace(/[\\`*_{}[\]()#+.!|<>@]/g, '\\$&');
+
+const MAX_CROSS_CREW_DASHBOARD_ROWS = 5;
+const MAX_CROSS_CREW_DASHBOARD_PATHS = 3;
+const CROSS_CREW_PACT_STATE_LABELS: Partial<
+  Record<CrossCrewSummary['pacts'][number]['state'], string>
+> = {
+  proposed: 'Proposed',
+  countered: 'Countered',
+  accepted: 'Accepted',
+};
+const CROSS_CREW_PACT_KIND_LABELS = {
+  sequence: 'Sequence',
+  deduplicate: 'Deduplicate',
+  partition: 'Partition',
+  shared_contract: 'Shared contract',
+  escalate: 'Escalate',
+};
+const CROSS_CREW_DEPENDENCY_STATE_LABELS = {
+  waiting: 'Waiting',
+  satisfied: 'Satisfied',
+  upstream_failed: 'Upstream failed',
+};
+const CROSS_CREW_DIRECTION_LABELS = { upstream: 'Upstream', downstream: 'Downstream' };
+const CROSS_CREW_GIT_MODE_LABELS = {
+  wait_only: 'wait\\_only',
+  rebase_onto_peer: 'rebase\\_onto\\_peer',
+};
+
+/** Read-only public summary; validation, membership and ordering belong to the shared builder. */
+export function renderCrossCrewCoordination(
+  store: Pick<
+    Store,
+    'getSharedRun' | 'getCrewRun' | 'listCrossCrewPacts' | 'listCrossCrewDependencies'
+  >,
+  run: SharedRunRecord,
+  nowMs: number,
+): string {
+  const summary = buildCrossCrewSummary(
+    {
+      getSharedRun: (...args) => store.getSharedRun(...args),
+      getCrewRun: (...args) => store.getCrewRun(...args),
+      listCrossCrewDependencies: (...args) => store.listCrossCrewDependencies(...args),
+      // Terminal pacts must not consume the builder's budget ahead of active pacts.
+      listCrossCrewPacts: (...args) =>
+        store
+          .listCrossCrewPacts(...args)
+          .filter((pact) => pact && Object.hasOwn(CROSS_CREW_PACT_STATE_LABELS, pact.state)),
+    },
+    run,
+    nowMs,
+  );
+  if (!summary) return '';
+  const lines: string[] = [];
+  const addRows = (rows: string[], label: string) => {
+    lines.push(...rows.slice(0, MAX_CROSS_CREW_DASHBOARD_ROWS));
+    const omitted = rows.length - MAX_CROSS_CREW_DASHBOARD_ROWS;
+    if (omitted > 0) {
+      // The shared summary is itself bounded, so totals at its cap are lower bounds.
+      const qualifier = rows.length === CROSS_CREW_SUMMARY_LIMITS.entries ? 'At least ' : '';
+      lines.push(`- ${qualifier}${omitted} more ${label} omitted.`);
+    }
+  };
+  addRows(
+    summary.pacts.flatMap((pact) => {
+      const state = CROSS_CREW_PACT_STATE_LABELS[pact.state];
+      return state
+        ? [
+            `- Pact ${escapeMarkdown(pact.pactId)}: ${state} — ${CROSS_CREW_PACT_KIND_LABELS[pact.kind]}; peer ${escapeMarkdown(pact.peerRunId)}; round ${pact.round}.`,
+          ]
+        : [];
+    }),
+    'pacts',
+  );
+  addRows(
+    summary.dependencies.map(
+      (dependency) =>
+        `- Dependency ${escapeMarkdown(dependency.depId)}: ${CROSS_CREW_DEPENDENCY_STATE_LABELS[dependency.state]} — ${CROSS_CREW_DIRECTION_LABELS[dependency.direction]}; peer ${escapeMarkdown(dependency.peerRunId)}; gitMode: ${CROSS_CREW_GIT_MODE_LABELS[dependency.gitMode]}.`,
+    ),
+    'dependencies',
+  );
+  addRows(
+    summary.conflictWarnings.map((warning) => {
+      const paths = warning.paths.slice(0, MAX_CROSS_CREW_DASHBOARD_PATHS).map(escapeMarkdown);
+      const omitted = warning.paths.length - paths.length;
+      if (omitted > 0) {
+        const qualifier =
+          warning.paths.length === CROSS_CREW_SUMMARY_LIMITS.paths ? 'at least ' : '';
+        paths.push(`… (${qualifier}${omitted} more paths omitted)`);
+      }
+      return `- Conflict warning: peer ${escapeMarkdown(warning.peerRunId)} — ${paths.join(', ')}.`;
+    }),
+    'conflict warnings',
+  );
+  return lines.length ? ['### Cross-Crew Coordination', '', ...lines].join('\n') : '';
+}
 
 const questionIdPattern = /^[A-Za-z0-9_-]{1,128}$/;
 const questionMarkerPattern = /^<!-- postbox-question:([A-Za-z0-9_-]{1,128}) -->(?:\r?\n|$)/;
@@ -531,6 +629,15 @@ export class SharedGitHubProjector {
     authorize: () => void,
     render: (metadata: SharedRunRecord, scope: SharedScopeRecord) => string,
   ) {
+    const renderDashboard = (metadata: SharedRunRecord, scope: SharedScopeRecord) => {
+      const body = render(metadata, scope);
+      const coordination = renderCrossCrewCoordination(
+        this.store,
+        metadata,
+        this.clock.now().getTime(),
+      );
+      return coordination ? body + '\n\n' + coordination : body;
+    };
     const load = () => {
       const metadata = this.store.getSharedRun(this.tenantId, runId);
       if (!metadata?.projection) throw new PostboxError('NOT_FOUND', 'projection not found');
@@ -551,7 +658,7 @@ export class SharedGitHubProjector {
       authorize();
       const { metadata, scope, projection } = load();
       skipSingleTaskProjection(projection);
-      const body = render(metadata, scope);
+      const body = renderDashboard(metadata, scope);
       let dashboard = projection.intents.find((i) => i.kind === 'dashboard');
       if (!dashboard) {
         dashboard = {
@@ -592,7 +699,7 @@ export class SharedGitHubProjector {
         const { metadata, scope, projection } = load();
         const intent = projection.intents.find((i) => i.key === key)!;
         if (intent.kind === 'dashboard') {
-          const body = render(metadata, scope);
+          const body = renderDashboard(metadata, scope);
           const hash = digest(canonicalCrewPayload({ body: intent.marker + '\n' + body }));
           if (
             intent.payloadHash !== hash &&
