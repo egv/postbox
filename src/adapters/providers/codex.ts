@@ -341,7 +341,10 @@ function codexPactSchema(schema: Record<string, unknown>): Record<string, unknow
   if (schema.const !== undefined) return { type: schema.type, enum: [schema.const] };
   if (schema.type === 'array')
     return { ...schema, items: codexPactSchema(schema.items as Record<string, unknown>) };
-  return { ...schema };
+  const wireSchema = { ...schema };
+  // Pact patterns use lookaround, which Codex rejects. Keep full string checks in runtime.
+  if (schema.type === 'string') delete wireSchema.pattern;
+  return wireSchema;
 }
 
 async function writeOutputSchemaArgs(args: string[], prefix: string, schema: unknown) {

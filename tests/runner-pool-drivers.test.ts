@@ -1737,9 +1737,21 @@ if (${JSON.stringify(provider)} === 'bb') {
 } else if (${JSON.stringify(provider)} === 'codex') {
   const index = args.indexOf('--output-schema');
   const schema = index < 0 ? null : args[index + 1];
+  const shape = schema ? JSON.parse(fs.readFileSync(schema, 'utf8')) : null;
   fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({
-    args, prompt, schema, shape: schema ? JSON.parse(fs.readFileSync(schema, 'utf8')) : null,
+    args, prompt, schema, shape,
   }));
+  // Model the provider's regex restriction before generating any response, even accept.
+  const hasLookaround = (value) => {
+    if (!value || typeof value !== 'object') return false;
+    if (typeof value.pattern === 'string' &&
+        ['(?=', '(?!', '(?<=', '(?<!'].some((token) => value.pattern.includes(token))) return true;
+    return Object.values(value).some(hasLookaround);
+  };
+  if (hasLookaround(shape)) {
+    emit({ type: 'turn.failed', error: { code: 'invalid_json_schema' } });
+    process.exit(1);
+  }
   emit({ type: 'thread.started', thread_id: 'pact-session' });
   emit({ type: 'item.completed', item: { type: 'agent_message', text: response } });
   emit({ type: 'turn.completed' });
@@ -1906,6 +1918,66 @@ describe.skipIf(process.platform === 'win32')(
         }
       },
     );
+
+    it('uses a Codex-compatible coordination schema while retaining full runtime string validation', async () => {
+      const { run, capturePath } = await pactProviderFixture('codex');
+      await expect(
+        run({ action: 'accept', proposal: null, escalation: null }, { mode: 'coordination' }),
+      ).resolves.toMatchObject({ kind: 'completed', outcome: { action: 'accept' } });
+      const capture = JSON.parse(await readFile(capturePath, 'utf8')) as {
+        shape: Record<string, unknown>;
+      };
+      const wireSchema = Type.Unsafe(capture.shape);
+      const canonicalSchema = sharedDefinition('PlannerPactResponse');
+      const escalate = (reason: string) => ({
+        action: 'escalate',
+        proposal: null,
+        escalation: { ...pactEscalation, reason },
+      });
+      const maximumReason = escalate('🧭'.repeat(2048));
+      await expect(run(maximumReason, { mode: 'coordination' })).resolves.toMatchObject({
+        kind: 'completed',
+        outcome: { action: 'escalate', escalation: maximumReason.escalation },
+      });
+      const malformed = [
+        escalate(' \n\t'),
+        escalate('🧭'.repeat(2049)),
+        {
+          action: 'counter',
+          proposal: {
+            kind: 'shared_contract',
+            terms: { reason: 'Share interface', contracts: ['🧭'.repeat(257)] },
+          },
+          escalation: null,
+        },
+        ...['/etc', '../outside', 'src/../outside', 'src/*', 'src\\billing', '.'].map((prefix) => ({
+          action: 'counter',
+          proposal: {
+            kind: 'partition',
+            terms: {
+              reason: 'Separate files',
+              partitions: [{ runId: 'run-b', territory: [prefix], taskIds: null }],
+            },
+          },
+          escalation: null,
+        })),
+      ];
+      for (const value of malformed) {
+        expect(conforms(wireSchema, value)).toBe(true);
+        await expect(run(value, { mode: 'coordination' })).rejects.toBeInstanceOf(
+          InvalidProviderOutcome,
+        );
+      }
+      // Preparing the wire schema must not weaken the shared canonical contract.
+      for (const reason of [' ', '🧭'.repeat(2049)]) {
+        expect(
+          conforms(canonicalSchema, {
+            action: 'escalate',
+            escalation: { ...pactEscalation, reason },
+          }),
+        ).toBe(false);
+      }
+    });
 
     it('constrains and normalizes Codex coordination output without stripping unknown authority', async () => {
       const { run, capturePath } = await pactProviderFixture('codex');
