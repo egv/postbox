@@ -526,6 +526,8 @@ export interface SharedRunRecord {
   projection?: SharedGitHubProjection;
   planningAttempt: number;
   planningState: 'queued' | 'claimed' | 'planned' | 'suspect' | 'complete';
+  pactHolds?: Record<string, string[]>;
+  pactQuestions?: Record<string, string>;
   projectionState: 'pending' | 'confirmed' | 'uncertain' | 'blocked';
   dashboardCommentId?: string;
   taskLabels: Record<
@@ -574,7 +576,7 @@ export interface SharedRunRecord {
   }>;
 }
 
-export type SharedAssignmentKind = 'planning' | 'work' | 'review' | 'qa';
+export type SharedAssignmentKind = 'planning' | 'coordination' | 'work' | 'review' | 'qa';
 export interface SharedCheck {
   name: string;
   status: 'pass' | 'fail' | 'pending';
@@ -680,6 +682,17 @@ export type SharedClaimInput = SharedEnvelope &
         expectedIntegrationSha?: never;
       }
     | {
+        kind: 'coordination';
+        pactId: string;
+        expectedPactRound: 1 | 2;
+        taskId?: never;
+        expectedAttempt?: never;
+        expectedSourceDigest?: never;
+        expectedPlanningAttempt?: never;
+        designReviewReceiptId?: never;
+        expectedIntegrationSha?: never;
+      }
+    | {
         kind: 'work';
         taskId: string;
         expectedAttempt: number;
@@ -729,6 +742,16 @@ export type SharedLeaseRenewInput = SharedEnvelope &
         attempt?: never;
         expectedIntegrationSha?: never;
         processState: 'running' | 'waiting';
+      }
+    | {
+        kind: 'coordination';
+        pactId: string;
+        pactRound: 1 | 2;
+        taskId?: never;
+        attempt?: never;
+        planningAttempt?: never;
+        expectedIntegrationSha?: never;
+        processState: 'running';
       }
     | {
         kind: 'work' | 'review';
@@ -881,6 +904,8 @@ export interface SharedInvitationRecord {
   taskId?: string;
   attempt?: number;
   planningAttempt?: number;
+  pactId?: string;
+  pactRound?: 1 | 2;
   sourceDigest?: string;
   reviewedIntegrationSha?: string;
   checksDigest?: string;
@@ -911,6 +936,8 @@ export interface SharedAssignmentRecord {
   taskId?: string;
   attempt?: number;
   planningAttempt?: number;
+  pactId?: string;
+  pactRound?: 1 | 2;
   credentialId: string;
   userId: string;
   poolId: string;
@@ -926,6 +953,8 @@ export interface SharedAssignmentRecord {
   renewSequence: number;
   progressSequence: number;
   progressDigest: string | null;
+  /** Last authenticated process state; used only for parked Planner admission. */
+  processState?: 'running' | 'waiting';
   progress?: SharedProgressReport & { lastProgressAt: string };
   leaseExpiresAt: string;
   renewBy: string;

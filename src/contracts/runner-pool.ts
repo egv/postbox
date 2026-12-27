@@ -98,6 +98,8 @@ const quotaReleaseSchema = Type.Object(
     taskId: Type.Optional(id),
     attempt: Type.Optional(counter),
     planningAttempt: Type.Optional(counter),
+    pactId: Type.Optional(id),
+    pactRound: Type.Optional(Type.Integer({ minimum: 1, maximum: 2 })),
   },
   closed,
 );
@@ -114,6 +116,10 @@ const pausedQuota = Type.Object(
 );
 const quotaReleaseResult = { assignmentId: id, retryCost: Type.Literal(0), quota: pausedQuota };
 const quotaReleaseResultSchema = Type.Union([
+  Type.Object(
+    { ...quotaReleaseResult, pactId: id, pactRound: Type.Integer({ minimum: 1, maximum: 2 }) },
+    closed,
+  ),
   Type.Object(
     {
       ...quotaReleaseResult,
@@ -173,6 +179,10 @@ const runCharterInput = Type.Union(
   [
     Type.Object({ ...charterAuthority, taskId: id, attempt: counter }, closed),
     Type.Object({ ...charterAuthority, planningAttempt: counter }, closed),
+    Type.Object(
+      { ...charterAuthority, pactId: id, pactRound: Type.Integer({ minimum: 1, maximum: 2 }) },
+      closed,
+    ),
   ],
   { type: 'object' },
 );

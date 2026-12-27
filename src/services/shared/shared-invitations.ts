@@ -1,6 +1,7 @@
 import { Value } from '@sinclair/typebox/value';
 import { sharedDefinition } from '../../contracts/shared';
 import type { Clock } from '../../domain/clock';
+import type { CrossCrewPact } from '../../domain/cross-crew';
 import { PostboxError } from '../../domain/errors';
 import { activeRecheckForTask } from '../../domain/factory-legacy-recovery';
 import { CHILD_RESULTS_PROTOCOL_V1, normalizeSharedRole } from '../../domain/shared';
@@ -119,6 +120,7 @@ export class SharedInvitations {
       | 'getDeliveryForMessageAndRecipient'
       | 'getMessage'
       | 'getTask'
+      | 'getCrossCrewPact'
       | 'listSharedRuns'
       | 'putSharedRun'
       | 'putSharedScope'
@@ -408,6 +410,13 @@ export class SharedInvitations {
                 kind: 'planning_request',
                 planningAttempt: invitation.planningAttempt,
               });
+            else if (invitation.kind === 'coordination')
+              result.push({
+                ...common,
+                kind: 'coordination_request',
+                pactId: invitation.pactId,
+                pactRound: invitation.pactRound,
+              });
             else if (invitation.kind === 'qa')
               result.push({
                 ...common,
@@ -548,6 +557,7 @@ export class SharedInvitations {
             body.kind === 'assignment' ||
             body.kind === 'review_assigned' ||
             body.kind === 'qa_assigned' ||
+            body.kind === 'coordination_assigned' ||
             body.kind === 'assignment_fenced'
           ) {
             const assignment = metadata.coordination.assignments.find(
@@ -563,15 +573,26 @@ export class SharedInvitations {
               continue;
             if (assignment.state === 'fenced' && body.kind !== 'assignment_fenced') continue;
             const task = assignment.taskId && this.store.getTask(this.tenantId, assignment.taskId);
-            if (assignment.kind !== 'qa' && (!task || task.attempt !== assignment.attempt))
+            if (
+              assignment.kind === 'coordination' &&
+              !this.currentCoordination(metadata, assignment)
+            )
+              continue;
+            if (
+              assignment.kind !== 'qa' &&
+              assignment.kind !== 'coordination' &&
+              (!task || task.attempt !== assignment.attempt)
+            )
               continue;
             result.push({
               ...common,
               kind: body.kind,
-              ...(task
-                ? { taskId: task.id }
-                : { reviewedIntegrationSha: assignment.reviewedIntegrationSha }),
-              attempt: assignment.attempt,
+              ...(assignment.kind === 'coordination'
+                ? { pactId: assignment.pactId, pactRound: assignment.pactRound }
+                : task
+                  ? { taskId: task.id }
+                  : { reviewedIntegrationSha: assignment.reviewedIntegrationSha }),
+              ...(assignment.kind === 'coordination' ? {} : { attempt: assignment.attempt }),
               assignmentId: assignment.assignmentId,
               generation: assignment.generation,
               assignmentKind: assignment.kind,
@@ -723,9 +744,13 @@ export class SharedInvitations {
           const body = message?.body as Record<string, unknown> | undefined;
           if (
             !body ||
-            !['assignment', 'review_assigned', 'qa_assigned', 'assignment_fenced'].includes(
-              String(body.kind),
-            )
+            ![
+              'assignment',
+              'review_assigned',
+              'qa_assigned',
+              'coordination_assigned',
+              'assignment_fenced',
+            ].includes(String(body.kind))
           )
             continue;
           assignment = run.coordination?.assignments.find(
@@ -762,6 +787,15 @@ export class SharedInvitations {
         );
         if (canonicalCrewPayload(design) !== canonicalCrewPayload(assignment.designAuthorization))
           throw new PostboxError('DESIGN_NOT_ACCEPTED', 'design authorization changed');
+      } else if (assignment.kind === 'coordination') {
+        const pact =
+          assignment.pactId &&
+          this.store.getCrossCrewPact(this.tenantId, metadata.scopeId, assignment.pactId);
+        if (!pact || this.currentCoordination(metadata, assignment))
+          throw new PostboxError(
+            'CONFLICT',
+            'durable pact response required before acknowledgement',
+          );
       } else if (assignment.kind === 'qa') {
         if (
           assignment.state !== 'reviewed' ||
@@ -806,6 +840,42 @@ export class SharedInvitations {
     );
     if (delivery?.state === 'pending') this.store.setDeliveryState(delivery.id, 'aged_out', null);
   }
+  private currentCoordination(
+    metadata: Coordination.SharedRunRecord,
+    identity: { pactId?: string; pactRound?: number },
+  ): boolean {
+    const pact =
+      identity.pactId &&
+      this.store.getCrossCrewPact(this.tenantId, metadata.scopeId, identity.pactId);
+    return Boolean(
+      pact &&
+      ['proposed', 'countered'].includes(pact.state) &&
+      pact.round === identity.pactRound &&
+      (pact.round === 1 ? pact.targetRunId : pact.proposerRunId) === metadata.runId,
+    );
+  }
+  publishCoordinationInvitation(
+    credential: SharedCredential,
+    context: SharedRunContext,
+    pact: CrossCrewPact,
+    correlationId: string,
+    operation: SharedOperation,
+  ) {
+    if (!this.currentCoordination(context.metadata, { pactId: pact.pactId, pactRound: pact.round }))
+      throw new PostboxError(
+        'STALE_ASSIGNMENT',
+        'coordination pact or responding participant changed',
+      );
+    return this.publishInvitation(
+      credential,
+      context,
+      'coordination',
+      correlationId,
+      operation,
+      undefined,
+      pact,
+    );
+  }
   publishInvitation(
     credential: SharedCredential,
     context: SharedRunContext,
@@ -813,24 +883,29 @@ export class SharedInvitations {
     correlationId: string,
     operation: SharedOperation,
     task?: Task,
+    pact?: CrossCrewPact,
   ) {
+    if (kind === 'coordination' && !pact)
+      throw new PostboxError('BAD_REQUEST', 'coordination invitation requires a current pact');
     const role = this.collaborators.role(kind);
     const outcome = task && this.collaborators.outcomeFor(context.metadata, task);
     const target =
       kind === 'planning'
         ? { planningAttempt: context.metadata.planningAttempt }
-        : kind === 'qa'
-          ? {
-              attempt: context.metadata.qaAttempt,
-              reviewedIntegrationSha: context.metadata.reviewedIntegrationSha,
-            }
-          : {
-              taskId: task!.id,
-              attempt: task!.attempt,
-              ...(kind === 'review'
-                ? { sourceDigest: outcome!.sourceDigest, checksDigest: outcome!.checksDigest }
-                : {}),
-            };
+        : kind === 'coordination'
+          ? { pactId: pact!.pactId, pactRound: pact!.round }
+          : kind === 'qa'
+            ? {
+                attempt: context.metadata.qaAttempt,
+                reviewedIntegrationSha: context.metadata.reviewedIntegrationSha,
+              }
+            : {
+                taskId: task!.id,
+                attempt: task!.attempt,
+                ...(kind === 'review'
+                  ? { sourceDigest: outcome!.sourceDigest, checksDigest: outcome!.checksDigest }
+                  : {}),
+              };
     if (
       context.coordination.invitations.some(
         (invitation) =>
@@ -861,6 +936,7 @@ export class SharedInvitations {
     const label = task && context.metadata.taskLabels[task.id];
     const names = {
       planning: 'planning_request',
+      coordination: 'coordination_request',
       work: 'work_available',
       review: 'review_available',
       qa: 'qa_available',
@@ -869,10 +945,16 @@ export class SharedInvitations {
       scopeId: context.scope.scopeId,
       runId: context.run.id,
       kind: names[kind],
-      summary: label?.title ?? (kind === 'qa' ? 'Verify integrated run' : 'Scoped planning'),
+      summary:
+        label?.title ??
+        (kind === 'coordination'
+          ? 'Respond to peer pact'
+          : kind === 'qa'
+            ? 'Verify integrated run'
+            : 'Scoped planning'),
       createdAt: this.clock.now().toISOString(),
       ...target,
-      ...(kind === 'planning'
+      ...(kind === 'planning' || kind === 'coordination'
         ? {}
         : {
             capabilities:

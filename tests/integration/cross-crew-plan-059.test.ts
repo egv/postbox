@@ -637,7 +637,7 @@ describe.each(['memory', 'sqlite'] as const)('%s atomic cross-crew planning', (k
     await rejectsWithoutMutation(h, 'BAD_REQUEST');
   });
 
-  it('rejects negotiation without persisting the partial directive', async () => {
+  it('rejects malformed negotiation without persisting the partial directive', async () => {
     const h = await setup(
       adapter((context) => ({
         ...apply(context),
@@ -646,7 +646,7 @@ describe.each(['memory', 'sqlite'] as const)('%s atomic cross-crew planning', (k
         recipientRole: 'team_lead',
       })),
     );
-    await rejectsWithoutMutation(h, 'UNSUPPORTED_CAPABILITY');
+    await rejectsWithoutMutation(h, 'BAD_REQUEST');
   });
 
   it('rejects deduplication whose dependency blocks a different valid local task', async () => {

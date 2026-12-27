@@ -818,7 +818,10 @@ export class CrossCrewPacts {
       if (['accepted', 'rejected', 'escalated'].includes(pact.state))
         pact.decidedBy = `cross-crew:${pact.arbiterMode}`;
       this.store.putCrossCrewPact(pact);
-      for (const runId of [pact.proposerRunId, pact.targetRunId]) touched.add(runId);
+      for (const runId of [pact.proposerRunId, pact.targetRunId]) {
+        touched.add(runId);
+        ready.add(runId);
+      }
       if (pact.state === 'accepted') {
         this.applyAgreement(scopeId, pact, now);
         for (const runId of [pact.proposerRunId, pact.targetRunId]) {
@@ -880,7 +883,11 @@ export class CrossCrewPacts {
   private waitReason(metadata: CrossCrewPactRun) {
     if (metadata.ownerNeeded || metadata.questions?.some((q) => q.status === 'open')) return;
     metadata.ownerNeeded = false;
-    if (Object.values(metadata.pactHolds ?? {}).some((tasks) => tasks.length)) {
+    if (
+      Object.values(metadata.pactHolds ?? {}).some((tasks) => tasks.length) &&
+      (metadata.waitReason === undefined ||
+        ['none', 'waiting_on_peer_pact', 'waiting_on_peer_run'].includes(metadata.waitReason))
+    ) {
       metadata.waitReason = 'waiting_on_peer_pact';
     } else if (
       metadata.waitReason === undefined ||
