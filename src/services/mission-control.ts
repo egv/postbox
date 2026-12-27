@@ -1131,7 +1131,8 @@ export function buildCrossCrewSummary(
       const paths = [...new Set(warning.paths.filter(crossCrewPath))]
         .sort(crossCrewCompare)
         .slice(0, CROSS_CREW_SUMMARY_LIMITS.paths);
-      if (paths.length) conflictWarnings.push({ peerRunId, paths, reportedAt });
+      // The warning is meaningful even when no path can be disclosed.
+      conflictWarnings.push({ peerRunId, paths, reportedAt });
     }
   }
   const summary: CrossCrewSummary = {
@@ -1842,7 +1843,7 @@ export class MissionControlService {
       readTokenUsage(run.summary?.tokenUsage),
       ...activePulses.map((pulse) => pulse.tokenUsage),
     ]);
-    const crossCrewSummary =
+    const crossCrew =
       shared?.tenantId === run.tenantId &&
       shared.runId === run.id &&
       scope?.tenantId === run.tenantId &&
@@ -1898,7 +1899,7 @@ export class MissionControlService {
       activeMembersCount: live.length,
       historicalMembersCount: members.length - live.length,
       ...(tokenUsage && { tokenUsage }),
-      ...(crossCrewSummary && { crossCrewSummary }),
+      ...(crossCrew && { crossCrew }),
       charterSha256: charterHash?.length === 64 ? gitSha(charterHash) : null,
       createdAt: run.createdAt,
       updatedAt: run.updatedAt,

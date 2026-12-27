@@ -279,6 +279,27 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew dashboard projection
     expect(h.comments).toHaveLength(1);
   });
 
+  it('retains a persisted private-path-only conflict warning until it is cleared', async () => {
+    const h = await dashboardHarness(kind);
+    const paths = ['.env', '.ssh/id_rsa', '.aws/config', 'cert.pem'];
+    h.warnings([{ peerRunId: 'peer_run', paths, reportedAt: h.now }]);
+    expect(h.metadata()).toHaveProperty('crossCrewConflictWarnings', [
+      { peerRunId: 'peer_run', paths, reportedAt: h.now },
+    ]);
+    await h.reconcile();
+    expect(h.body()).toContain(heading);
+    expect(h.body()).toContain('- Conflict warning: peer peer\\_run — paths withheld.');
+    for (const path of paths) expect(h.body()).not.toContain(path);
+    expect(h.body()).not.toContain('- Pact ');
+    expect(h.body()).not.toContain('- Dependency ');
+    await h.reconcile();
+    expect(h.calls.map((call) => call.method)).toEqual(['POST']);
+    h.warnings([]);
+    await h.reconcile();
+    expect(h.body()).toBe(h.marker + '\n' + baseBody);
+    expect(h.calls.map((call) => call.method)).toEqual(['POST', 'PATCH']);
+  });
+
   it('does not expose malformed, private, foreign tenant or foreign scope activity', async () => {
     const h = await dashboardHarness(kind);
     h.seed('foreign-scope-peer', 'other-scope');
@@ -309,7 +330,20 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew dashboard projection
       ...peers.map((peerRunId) => ({ peerRunId, paths: ['src/foreign.ts'], reportedAt: h.now })),
     ]);
     await h.reconcile();
-    expect(h.body()).toBe(h.marker + '\n' + baseBody);
+    expect(h.body()).toContain('- Conflict warning: peer peer\\_run — paths withheld.');
+    expect(h.body().match(/^- Conflict warning:/gm)).toHaveLength(1);
+    for (const privateValue of [
+      ...peers.filter((peerRunId) => peerRunId !== h.run.runId),
+      '.env',
+      'id_rsa',
+      '/private',
+      '../escape',
+      'secret',
+      'src/foreign',
+      '- Pact ',
+      '- Dependency ',
+    ])
+      expect(h.body()).not.toContain(privateValue);
   });
 
   it('bounds rows and paths, reports omissions and stays deterministic without a PATCH', async () => {

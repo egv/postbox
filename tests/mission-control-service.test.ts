@@ -608,7 +608,7 @@ it('cross-crew revalidates tenant, scope, participation and peer membership on e
   }
 });
 
-it('cross-crew reads only validated optional warning metadata and treats malformed data as empty', () => {
+it('cross-crew keeps validated warnings when private paths are withheld and ignores malformed metadata', () => {
   const { run, seed, now, read } = crossCrewFixture();
   seed('foreign-scope-peer', 'other-scope');
   const withWarnings = (crossCrewConflictWarnings: unknown): SharedRunRecord => ({
@@ -658,7 +658,10 @@ it('cross-crew reads only validated optional warning metadata and treats malform
   ).toEqual({
     pacts: [],
     dependencies: [],
-    conflictWarnings: [{ peerRunId: 'peer-run', paths: ['src/a.ts', 'src/z.ts'], reportedAt: now }],
+    conflictWarnings: [
+      { peerRunId: 'peer-run', paths: ['src/a.ts', 'src/z.ts'], reportedAt: now },
+      { peerRunId: 'peer-run', paths: [], reportedAt: now },
+    ],
   });
   for (const malformed of [
     undefined,
@@ -760,12 +763,10 @@ it('cross-crew omits empty summaries and preserves local board and snapshot resp
   const { run } = await start();
   const pactQuery = vi.spyOn(store, 'listCrossCrewPacts');
   const depQuery = vi.spyOn(store, 'listCrossCrewDependencies');
-  expect(h.services.missionControl.getBoard('default', run.id)).not.toHaveProperty(
-    'crossCrewSummary',
-  );
+  expect(h.services.missionControl.getBoard('default', run.id)).not.toHaveProperty('crossCrew');
   const snapshot = h.services.missionControl.getNow('default');
   for (const board of Object.values(snapshot.buckets).flat())
-    expect(board).not.toHaveProperty('crossCrewSummary');
+    expect(board).not.toHaveProperty('crossCrew');
   expect(pactQuery).not.toHaveBeenCalled();
   expect(depQuery).not.toHaveBeenCalled();
 });

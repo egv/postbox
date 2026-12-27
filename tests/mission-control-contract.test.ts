@@ -33,8 +33,11 @@ afterEach(async () => {
 });
 
 /** These projections use in-process HTTP and seeded ledgers, without GitHub or listeners. */
-async function crossCrewHttpHarness(currentScopeId = 'scope') {
-  const shared = await sharedHarness('memory', { inProcess: true });
+async function crossCrewHttpHarness(
+  currentScopeId = 'scope',
+  backend: 'memory' | 'sqlite' = 'memory',
+) {
+  const shared = await sharedHarness(backend, { inProcess: true });
   for (const credential of shared.shared.credentials) credential.scopeIds = [currentScopeId];
   await shared.services.shared!.execute('scope_put', tokens.operator, {
     ...scopeInput(),
@@ -165,7 +168,8 @@ it.each(['scope', 'owner/repository'])(
       const snapshot = await shared.snapshot();
       expect(board.statusCode).toBe(200);
       expect(snapshot.statusCode).toBe(200);
-      const summary = board.json().crossCrewSummary;
+      const summary = board.json().crossCrew;
+      expect(board.json()).not.toHaveProperty('crossCrewSummary');
       expect(summary).toEqual({
         pacts: ['proposed', 'countered', 'accepted', 'rejected', 'escalated', 'superseded'].map(
           (state, index) => ({
@@ -208,7 +212,7 @@ it.each(['scope', 'owner/repository'])(
         snapshot
           .json()
           .buckets.active.find((entry: { runId: string }) => entry.runId === shared.run.runId)
-          .crossCrewSummary,
+          .crossCrew,
       ).toEqual(summary);
       expect(Value.Check(CrossCrewSummarySchema, summary)).toBe(true);
       expect(Value.Check(RunBoardProjectionSchema, board.json())).toBe(true);
@@ -232,13 +236,60 @@ it.each(['scope', 'owner/repository'])(
   },
 );
 
+it.each(['memory', 'sqlite'] as const)(
+  'cross-crew summary HTTP preserves a persisted private-path-only conflict on %s',
+  async (backend) => {
+    const shared = await crossCrewHttpHarness('scope', backend);
+    try {
+      const rawWarning = {
+        peerRunId: 'summary-peer',
+        paths: ['.env', '.ssh/id_rsa', '/private/absolute.ts'],
+        reportedAt: shared.now,
+        message: 'PRIVATE_PEER_PROSE',
+      };
+      const metadata: SharedRunRecord & { crossCrewConflictWarnings: unknown } = {
+        ...shared.run,
+        crossCrewConflictWarnings: [rawWarning],
+      };
+      shared.store.putSharedRun(metadata);
+      expect(shared.store.getSharedRun(tenant, shared.run.runId)).toMatchObject({
+        crossCrewConflictWarnings: [rawWarning],
+      });
+      const board = await shared.board();
+      const snapshot = await shared.snapshot();
+      expect(board.statusCode).toBe(200);
+      expect(snapshot.statusCode).toBe(200);
+      const expected = {
+        pacts: [],
+        dependencies: [],
+        conflictWarnings: [{ peerRunId: 'summary-peer', paths: [], reportedAt: shared.now }],
+      };
+      expect(board.json().crossCrew).toEqual(expected);
+      const own = snapshot
+        .json()
+        .buckets.active.find((entry: { runId: string }) => entry.runId === shared.run.runId);
+      expect(own.crossCrew).toEqual(expected);
+      expect(board.json()).not.toHaveProperty('crossCrewSummary');
+      expect(own).not.toHaveProperty('crossCrewSummary');
+      expect(Value.Check(CrossCrewSummarySchema, expected)).toBe(true);
+      expect(Value.Check(RunBoardProjectionSchema, board.json())).toBe(true);
+      expect(Value.Check(MissionControlSnapshotSchema, snapshot.json())).toBe(true);
+      for (const response of [board, snapshot])
+        for (const privateValue of [...rawWarning.paths, rawWarning.message])
+          expect(response.body).not.toContain(privateValue);
+    } finally {
+      await shared.close();
+    }
+  },
+);
+
 it.each(['scope', 'owner/repository'])(
   'cross-crew summary HTTP isolates tenant, scope and participating peers and omits no-activity summaries under %s',
   async (scopeId) => {
     const shared = await crossCrewHttpHarness(scopeId);
     try {
       const before = (await shared.board()).json();
-      expect(before).not.toHaveProperty('crossCrewSummary');
+      expect(before).not.toHaveProperty('crossCrew');
       const scope = shared.store.getSharedScope(tenant, scopeId)!;
       shared.store.putSharedScope({ ...scope, scopeId: 'private-scope' });
       shared.seed('private-scope-peer', 'private-scope');
@@ -318,7 +369,7 @@ it('cross-crew summary HTTP bounds arrays, paths and strings and publishes a str
     shared.store.putSharedRun(metadata);
     shared.pact('x'.repeat(129));
     shared.dependency('y'.repeat(129));
-    const summary = (await shared.board()).json().crossCrewSummary;
+    const summary = (await shared.board()).json().crossCrew;
     expect(summary).toBeDefined();
     expect(summary.pacts).toHaveLength(50);
     expect(summary.dependencies).toHaveLength(50);
@@ -366,10 +417,10 @@ it('cross-crew summary HTTP keeps local responses unchanged without coordination
   const board = await h.app.inject(`/v1/crew/runs/${run.id}/board`);
   const snapshot = await h.app.inject('/v1/crew/now');
   expect(board.statusCode).toBe(200);
-  expect(board.json()).not.toHaveProperty('crossCrewSummary');
+  expect(board.json()).not.toHaveProperty('crossCrew');
   expect(board.json()).toEqual(h.services.missionControl.getBoard('default', run.id));
   expect(snapshot.statusCode).toBe(200);
-  expect(snapshot.body).not.toContain('crossCrewSummary');
+  expect(snapshot.body).not.toContain('crossCrew');
 });
 
 it('makes the GitHub dashboard link visible to a watcher without exposing another scope', async () => {

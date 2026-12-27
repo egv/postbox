@@ -105,6 +105,9 @@ describe('unified portal routes', () => {
       for (const selector of ['cross-crew-badges', 'cross-crew-details', 'cross-crew-row'])
         expect(styles[0]).toContain(`.${selector}`);
       expect(scripts[0]).not.toMatch(/innerHTML|\.style\b|setAttribute\(['"]style['"]/);
+      expect(scripts[0]).toContain('run.crossCrew)');
+      expect(scripts[0]).toContain('board.crossCrew, true)');
+      expect(scripts[0]).not.toContain('.crossCrewSummary');
     },
   );
 
@@ -257,7 +260,7 @@ function snapshot() {
     totalWaves: 2,
     horizon: { calibrating: true, stageTelemetry: [] },
     counts: { shippedTasks: 2, totalTasks: 12 },
-    crossCrewSummary: undefined as CrossCrewSummary | undefined,
+    crossCrew: undefined as CrossCrewSummary | undefined,
     tasks: [1, 2].flatMap((waveIndex) =>
       stages.map((stage, index) => ({
         taskId: `${runId}:${waveIndex}:${index}`,
@@ -551,7 +554,7 @@ describe('unified emitted browser script', () => {
         summary: 'Private peer-authored planning prose',
         scopeId: 'private-peer-scope',
       });
-      b.data.buckets.active[0]!.crossCrewSummary = summary;
+      b.data.buckets.active[0]!.crossCrew = summary;
       await b.poll();
       expect(badges()).toHaveLength(1);
       expect(badges()[0]!.textContent).toContain('Pact: proposed');
@@ -585,7 +588,7 @@ describe('unified emitted browser script', () => {
       expect(details()[0]!.textContent).not.toContain('src/shared.ts');
       expect(withClass(details()[0]!, 'cross-crew-row')).toHaveLength(2);
 
-      b.data.buckets.active[0]!.crossCrewSummary = undefined;
+      b.data.buckets.active[0]!.crossCrew = undefined;
       await b.poll();
       expect(badges()).toHaveLength(0);
       expect(details()).toHaveLength(0);

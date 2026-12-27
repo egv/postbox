@@ -383,8 +383,8 @@ export const CrossCrewSummarySchema = Type.Object(
       Type.Object(
         {
           peerRunId: crossCrewIdentifier,
+          // A valid conflict remains visible when every path is withheld.
           paths: Type.Array(crossCrewPath, {
-            minItems: 1,
             maxItems: CROSS_CREW_SUMMARY_LIMITS.paths,
             uniqueItems: true,
           }),
@@ -451,7 +451,7 @@ export const RunBoardProjectionSchema = Type.Object({
   activeMembersCount: count,
   historicalMembersCount: count,
   tokenUsage: Type.Optional(nullable(TurnTokenUsageSchema)),
-  crossCrewSummary: Type.Optional(CrossCrewSummarySchema),
+  crossCrew: Type.Optional(CrossCrewSummarySchema),
   charterSha256: nullable(Type.String()),
   createdAt: Type.String(),
   updatedAt: Type.String(),

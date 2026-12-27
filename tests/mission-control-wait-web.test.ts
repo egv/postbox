@@ -290,7 +290,7 @@ async function renderHeaderless(
   };
 }
 
-const crossCrewSummary = (): CrossCrewSummary => ({
+const crossCrew = (): CrossCrewSummary => ({
   pacts: [
     {
       pactId: 'pact-1',
@@ -331,7 +331,7 @@ const withClass = (node: ElementFixture, className: string) =>
 
 describe('mission control web cross-crew summary DOM', () => {
   it('renders concise run badges and selected-board rows with fixed peers and safe text nodes', async () => {
-    const summary = crossCrewSummary();
+    const summary = crossCrew();
     const hostileLabel = '<img src=x onerror=alert(1)> private peer prose';
     const invalidPaths = [
       '../private-note.txt',
@@ -348,7 +348,7 @@ describe('mission control web cross-crew summary DOM', () => {
     summary.conflictWarnings[0]!.peerRunId = 'private-peer-run-alpha';
     summary.conflictWarnings[0]!.paths.push(...invalidPaths);
     const board = makeBoard({
-      crossCrewSummary: {
+      crossCrew: {
         ...summary,
         pacts: summary.pacts.map((pact) => ({
           ...pact,
@@ -409,7 +409,7 @@ describe('mission control web cross-crew summary DOM', () => {
       ['escalate', 'Escalate', 'escalated'],
       ['sequence', 'Sequence', 'superseded'],
     ] as const;
-    const summary = crossCrewSummary();
+    const summary = crossCrew();
     summary.pacts = cases.map(([kind, , state], index) => ({
       ...summary.pacts[0]!,
       pactId: `pact-${index + 1}`,
@@ -422,7 +422,7 @@ describe('mission control web cross-crew summary DOM', () => {
       state: 'upstream_failed',
     }));
     summary.conflictWarnings = [];
-    const rendered = await renderHeaderless(makeSnapshot(makeBoard({ crossCrewSummary: summary })));
+    const rendered = await renderHeaderless(makeSnapshot(makeBoard({ crossCrew: summary })));
     for (const [, kind, state] of cases) {
       expect(rendered.node('running').text).toContain(`Pact: ${state}`);
       expect(rendered.node('board').text).toContain(`${kind} pact: ${state} · Round 2`);
@@ -444,11 +444,11 @@ describe('mission control web cross-crew summary DOM', () => {
   });
 
   it('keeps conflict warnings visible when an Observer receives no paths', async () => {
-    const summary = crossCrewSummary();
+    const summary = crossCrew();
     summary.pacts = [];
     summary.dependencies = [];
     summary.conflictWarnings[0]!.paths = [];
-    const rendered = await renderHeaderless(makeSnapshot(makeBoard({ crossCrewSummary: summary })));
+    const rendered = await renderHeaderless(makeSnapshot(makeBoard({ crossCrew: summary })));
     expect(rendered.node('running').text).toContain('1 conflict warning');
     expect(withClass(rendered.node('board'), 'cross-crew-row')).toHaveLength(1);
     expect(rendered.node('board').text).toContain('Peer 1');
@@ -458,9 +458,7 @@ describe('mission control web cross-crew summary DOM', () => {
 
   it('creates no cross-crew UI when the summary is absent or empty', async () => {
     for (const summary of [undefined, { pacts: [], dependencies: [], conflictWarnings: [] }]) {
-      const rendered = await renderHeaderless(
-        makeSnapshot(makeBoard({ crossCrewSummary: summary })),
-      );
+      const rendered = await renderHeaderless(makeSnapshot(makeBoard({ crossCrew: summary })));
       expect(withClass(rendered.node('running'), 'cross-crew-badges')).toHaveLength(0);
       expect(withClass(rendered.node('board'), 'cross-crew-details')).toHaveLength(0);
       expect(withClass(rendered.node('board'), 'cross-crew-row')).toHaveLength(0);
@@ -469,14 +467,14 @@ describe('mission control web cross-crew summary DOM', () => {
   });
 
   it('replaces summary-only changes and removes stale badges and rows on the next poll', async () => {
-    const board = makeBoard({ crossCrewSummary: crossCrewSummary() });
+    const board = makeBoard({ crossCrew: crossCrew() });
     const rendered = await renderHeaderless(makeSnapshot(board, 'observer'));
     expect(rendered.node('running').text).toContain('Pact: proposed');
-    const updated = crossCrewSummary();
+    const updated = crossCrew();
     updated.pacts[0]!.state = 'accepted';
     updated.dependencies[0]!.state = 'satisfied';
     updated.conflictWarnings = [];
-    await rendered.poll(makeSnapshot({ ...board, crossCrewSummary: updated }, 'observer'));
+    await rendered.poll(makeSnapshot({ ...board, crossCrew: updated }, 'observer'));
     expect(rendered.node('running').text).toContain('Pact: accepted');
     expect(rendered.node('running').text).toContain('Upstream: satisfied');
     expect(rendered.node('running').text).not.toContain('Pact: proposed');
@@ -485,7 +483,7 @@ describe('mission control web cross-crew summary DOM', () => {
     expect(rendered.node('board').text).not.toContain('src/shared.ts');
     expect(withClass(rendered.node('board'), 'cross-crew-row')).toHaveLength(3);
 
-    await rendered.poll(makeSnapshot({ ...board, crossCrewSummary: undefined }, 'observer'));
+    await rendered.poll(makeSnapshot({ ...board, crossCrew: undefined }, 'observer'));
     expect(withClass(rendered.node('running'), 'cross-crew-badges')).toHaveLength(0);
     expect(withClass(rendered.node('board'), 'cross-crew-details')).toHaveLength(0);
     expect(rendered.node('board').text).not.toContain('Cross-crew');
@@ -521,7 +519,7 @@ describe('mission control web cross-crew summary DOM', () => {
         },
       };
       const board = makeBoard({
-        crossCrewSummary: crossCrewSummary(),
+        crossCrew: crossCrew(),
         waitReason: code,
         waitDiagnostic,
         tasks: [{ ...makeBoard().tasks[0]!, waitReason: code, waitDiagnostic }],

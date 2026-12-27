@@ -46,38 +46,8 @@ const portalAccess = Type.Union([
   Type.Literal('restricted'),
   Type.Literal('observer'),
 ]);
-// Public warnings survive path redaction; the internal summary still requires paths.
-const publicCrossCrewSchema = Type.Object(
-  {
-    ...CrossCrewSummarySchema.properties,
-    conflictWarnings: Type.Array(
-      Type.Object(
-        {
-          ...CrossCrewSummarySchema.properties.conflictWarnings.items.properties,
-          paths: Type.Array(
-            CrossCrewSummarySchema.properties.conflictWarnings.items.properties.paths.items,
-            { maxItems: CROSS_CREW_SUMMARY_LIMITS.paths, uniqueItems: true },
-          ),
-        },
-        { additionalProperties: false },
-      ),
-      { maxItems: CROSS_CREW_SUMMARY_LIMITS.entries },
-    ),
-  },
-  { additionalProperties: false },
-);
-const publicBoardSchema = Type.Object({
-  ...RunBoardProjectionSchema.properties,
-  crossCrewSummary: Type.Optional(publicCrossCrewSchema),
-});
 const response = Type.Object({
   ...MissionControlSnapshotSchema.properties,
-  buckets: Type.Object({
-    ...MissionControlSnapshotSchema.properties.buckets.properties,
-    needsAttention: Type.Array(publicBoardSchema),
-    active: Type.Array(publicBoardSchema),
-    recentCompleted: Type.Array(publicBoardSchema),
-  }),
   portalAccess: Type.Optional(portalAccess),
   history: Type.Array(Type.Pick(RunBoardProjectionSchema, ['runId', 'title', 'state'])),
 });
@@ -431,7 +401,7 @@ function publicCrossCrewSummary(
     };
     if (
       validTime(entry.expiresAt) &&
-      Value.Check(publicCrossCrewSchema.properties.pacts.items, entry)
+      Value.Check(CrossCrewSummarySchema.properties.pacts.items, entry)
     )
       summary.pacts.push(entry);
   }
@@ -443,7 +413,7 @@ function publicCrossCrewSummary(
       gitMode: dependency.gitMode,
       state: dependency.state,
     };
-    if (Value.Check(publicCrossCrewSchema.properties.dependencies.items, entry))
+    if (Value.Check(CrossCrewSummarySchema.properties.dependencies.items, entry))
       summary.dependencies.push(entry);
   }
   for (const warning of entries(value.conflictWarnings)) {
@@ -455,7 +425,7 @@ function publicCrossCrewSummary(
         .slice(0, CROSS_CREW_SUMMARY_LIMITS.paths),
       reportedAt: warning.reportedAt,
     };
-    if (Value.Check(publicCrossCrewSchema.properties.conflictWarnings.items, entry))
+    if (Value.Check(CrossCrewSummarySchema.properties.conflictWarnings.items, entry))
       summary.conflictWarnings.push(entry);
   }
   return summary.pacts.length || summary.dependencies.length || summary.conflictWarnings.length
@@ -469,7 +439,7 @@ function publicBoard(
   labels = taskLabels(board),
 ): CrewBoardResponse {
   const github = githubLinks(board.github);
-  const crossCrewSummary = publicCrossCrewSummary(board.crossCrewSummary, label);
+  const crossCrew = publicCrossCrewSummary(board.crossCrew, label);
   return {
     runId: board.runId,
     sourceKind: board.sourceKind,
@@ -533,7 +503,7 @@ function publicBoard(
     activeMembersCount: board.activeMembersCount,
     historicalMembersCount: board.historicalMembersCount,
     ...(board.tokenUsage !== undefined && { tokenUsage: board.tokenUsage }),
-    ...(crossCrewSummary && { crossCrewSummary }),
+    ...(crossCrew && { crossCrew }),
     charterSha256: null,
     createdAt: timestamp(board.createdAt) ?? '',
     updatedAt: timestamp(board.updatedAt) ?? '',
@@ -644,7 +614,7 @@ export function registerMissionControlWebRoutes(
       schema: {
         params: MissionControlBoardParams,
         querystring: projectQuery,
-        response: { 200: publicBoardSchema },
+        response: { 200: RunBoardProjectionSchema },
       },
     },
     async (request) => {
@@ -1660,7 +1630,7 @@ function paintRuns(id, runs, attention) {
     top.append(name);
     if (!run.attention?.length || run.waitReason === 'waiting_on_operator_triage') top.append(tag(run.waitReason === 'waiting_on_operator_triage' ? 'Needs Triage' : badgeText, badgeKind));
     button.append(top);
-    addCrossCrew(button, run.crossCrewSummary);
+    addCrossCrew(button, run.crossCrew);
     if (run.attention?.length) {
       const badges = el('span', undefined, 'pills');
       addAttention(badges, run, true);
@@ -1832,7 +1802,7 @@ function paintBoard(board) {
   }
 
   target.replaceChildren(head);
-  addCrossCrew(target, board.crossCrewSummary, true);
+  addCrossCrew(target, board.crossCrew, true);
 
   const names = new Map(board.tasks.map((task) => [task.taskId, cleanTaskTitle(task.title, task.taskId, board.runId)]));
   const delivered = new Set(board.tasks.filter((task) => task.stage === 'delivered').map((task) => task.taskId));

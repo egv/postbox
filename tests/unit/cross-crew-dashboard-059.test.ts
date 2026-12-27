@@ -194,7 +194,7 @@ describe('059 cross-crew dashboard formatter', () => {
       expect(body).not.toContain(value);
   });
 
-  it('drops invalid states, IDs, dates, paths, and private text before formatting', () => {
+  it('drops invalid records and withholds private paths without hiding a valid warning', () => {
     const { store, pact, dependency, read, warnings } = fixture();
     vi.spyOn(store, 'listCrossCrewPacts').mockReturnValue([
       null as unknown as CrossCrewPact,
@@ -225,17 +225,20 @@ describe('059 cross-crew dashboard formatter', () => {
       'src/a\nb.ts',
       'x'.repeat(241),
     ];
-    expect(
-      read(
-        warnings([
-          null,
-          'not-an-object',
-          { peerRunId: 'peer_run.1', paths: invalidPaths, reportedAt: now },
-          { peerRunId: 'peer_run.1', paths: ['src/a.ts'], reportedAt: 'yesterday' },
-          { peerRunId: 'peer_run.1', paths: 'src/a.ts', reportedAt: now },
-        ]),
-      ),
-    ).toBe('');
+    const body = read(
+      warnings([
+        null,
+        'not-an-object',
+        { peerRunId: 'peer_run.1', paths: invalidPaths, reportedAt: now },
+        { peerRunId: 'peer_run.1', paths: ['src/a.ts'], reportedAt: 'yesterday' },
+        { peerRunId: 'peer_run.1', paths: 'src/a.ts', reportedAt: now },
+      ]),
+    );
+    expect(body).toBe(
+      '### Cross-Crew Coordination\n\n' +
+        '- Conflict warning: peer peer\\_run\\.1 — paths withheld.',
+    );
+    for (const path of invalidPaths) expect(body).not.toContain(path);
   });
 
   it('revalidates every tenant, scope, participant, and peer reference', () => {

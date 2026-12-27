@@ -127,7 +127,7 @@ export function renderCrossCrewCoordination(
           warning.paths.length === CROSS_CREW_SUMMARY_LIMITS.paths ? 'at least ' : '';
         paths.push(`… (${qualifier}${omitted} more paths omitted)`);
       }
-      return `- Conflict warning: peer ${escapeMarkdown(warning.peerRunId)} — ${paths.join(', ')}.`;
+      return `- Conflict warning: peer ${escapeMarkdown(warning.peerRunId)} — ${paths.length ? paths.join(', ') : 'paths withheld'}.`;
     }),
     'conflict warnings',
   );
