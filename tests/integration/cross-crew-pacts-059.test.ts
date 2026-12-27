@@ -151,7 +151,7 @@ function pact(details?: CrossCrewPactDetails): CrossCrewPact {
   } as CrossCrewPact;
 }
 
-const negotiation = (record = pact()): ArbiterDirective => ({
+const negotiation = (record = pact()): Extract<ArbiterDirective, { kind: 'negotiate_pact' }> => ({
   kind: 'negotiate_pact',
   pacts: [record],
   dependencies: [],
@@ -586,11 +586,21 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew pact lifecycle', (ad
       }
       const before = readRun('b');
       clock.advanceMs(600_000);
-      expect(() => service.sweepTimeouts(scopeId)).toThrow(conflict);
-      expect(store.getCrossCrewPact(tenantId, scopeId, pending.pactId)).toEqual(pending);
-      expect(readRun('b')).toEqual(before);
+      if (invalid === 'scope') {
+        expect(() => service.sweepTimeouts(scopeId)).toThrow(conflict);
+        expect(store.getCrossCrewPact(tenantId, scopeId, pending.pactId)).toEqual(pending);
+        expect(readRun('b')).toEqual(before);
+      } else {
+        const active = store.getTask(tenantId, 'c:overlap');
+        expect(service.sweepTimeouts(scopeId)).toEqual([
+          expect.objectContaining({ pactId: pending.pactId, state: 'superseded' }),
+        ]);
+        expect(store.getTask(tenantId, 'c:overlap')).toEqual(active);
+        expect(readRun('b').taskLabels).toEqual(before.taskLabels);
+        expect(service.heldTaskIds(scopeId, 'b')).toEqual([]);
+      }
       expect(store.listCrossCrewDependencies(tenantId, scopeId)).toEqual([]);
-      expect(store.listTaskDecisions(tenantId, 'b')).toHaveLength(1);
+      expect(store.listTaskDecisions(tenantId, 'b')).toHaveLength(invalid === 'scope' ? 1 : 2);
     },
   );
 
@@ -807,6 +817,141 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew pact lifecycle', (ad
     service.sweepTimeouts(scopeId);
     expect(store.getTask(tenantId, active.id)).toEqual(active);
     expect(readRun('a').taskLabels).toEqual(peerBefore);
+    expectBothDecisions();
+  });
+
+  it.each([
+    { path: 'timeout', work: 'in_progress', run: 'executing' },
+    { path: 'timeout', work: 'completed', run: 'executing' },
+    { path: 'timeout', work: 'completed', run: 'done' },
+    { path: 'timeout', work: 'ready', run: 'failed' },
+    { path: 'timeout', work: 'ready', run: 'stopped' },
+    { path: 'round-2-impasse', work: 'in_progress', run: 'executing' },
+    { path: 'round-2-impasse', work: 'completed', run: 'executing' },
+    { path: 'round-2-impasse', work: 'completed', run: 'done' },
+  ] as const)(
+    'terminates $path when an older proposer meets newer $work work in a $run run',
+    ({ path, work, run }) => {
+      const record = pair('a', 'b', 'pact-1');
+      service.propose({
+        scopeId,
+        runId: 'a',
+        directive: { ...negotiation(record), blockedTaskIds: ['a:overlap'] },
+      });
+      expect(service.heldTaskIds(scopeId, 'a')).toEqual(['a:overlap']);
+      expect(service.heldTaskIds(scopeId, 'b')).toEqual([]);
+      if (path === 'round-2-impasse') {
+        service.respond({
+          ...response(),
+          runId: 'b',
+          action: 'counter',
+          proposal: {
+            kind: 'shared_contract',
+            terms: { reason: 'One shared API', contracts: ['API.v2'] },
+          },
+        });
+      }
+      const target = {
+        ...store.getTask(tenantId, 'b:overlap')!,
+        state: work,
+        claimedBy: work === 'in_progress' ? 'newer-worker' : null,
+      };
+      store.updateTask(target);
+      const targetRun = { ...store.getCrewRun(tenantId, 'b')!, state: run };
+      store.updateCrewRun(targetRun);
+      const labels = structuredClone(readRun('b').taskLabels);
+      const unresolved = readPact();
+      if (path === 'timeout') {
+        clock.advanceMs(600_000);
+        expect(() => service.expire(scopeId, record.pactId)).not.toThrow();
+      } else {
+        expect(() =>
+          service.respond({
+            ...response({
+              action: 'reject',
+              expectedState: 'countered',
+              expectedRound: 2,
+            }),
+            runId: 'a',
+          }),
+        ).not.toThrow();
+      }
+      expect(readPact()).toMatchObject({ state: 'superseded', terms: unresolved.terms });
+      expect(service.heldTaskIds(scopeId, 'a')).toEqual([]);
+      expect(service.heldTaskIds(scopeId, 'b')).toEqual([]);
+      expect(store.getTask(tenantId, target.id)).toEqual(target);
+      expect(store.getCrewRun(tenantId, targetRun.id)).toEqual(targetRun);
+      expect(readRun('b').taskLabels).toEqual(labels);
+      expect(store.listCrossCrewDependencies(tenantId, scopeId)).not.toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ dependentTaskId: target.id, state: 'waiting' }),
+        ]),
+      );
+      expectBothDecisions();
+      const resolved = readPact();
+      const decisions = ['a', 'b'].map((runId) => store.listTaskDecisions(tenantId, runId));
+      expect(service.sweepTimeouts(scopeId)).toEqual([]);
+      expect(readPact()).toEqual(resolved);
+      expect(['a', 'b'].map((runId) => store.listTaskDecisions(tenantId, runId))).toEqual(
+        decisions,
+      );
+    },
+  );
+
+  it('supersedes the entire impasse instead of partially constraining its mutable tasks', () => {
+    const record = pair('a', 'b', 'pact-1');
+    const labels = readRun('b');
+    labels.taskLabels['b:independent']!.territory = ['src/common'];
+    labels.taskLabels['b:independent']!.contracts = ['API.v1'];
+    store.putSharedRun(labels);
+    record.terms
+      .participants!.find((row) => row.runId === 'b')!
+      .tasks.push({
+        taskId: 'b:independent',
+        territory: ['src/common'],
+        contracts: ['API.v1'],
+      });
+    service.propose({
+      scopeId,
+      runId: 'a',
+      directive: { ...negotiation(record), blockedTaskIds: ['a:overlap'] },
+    });
+    const completed = { ...store.getTask(tenantId, 'b:overlap')!, state: 'completed' as const };
+    store.updateTask(completed);
+    const independent = store.getTask(tenantId, 'b:independent');
+    clock.advanceMs(600_000);
+    expect(() => service.expire(scopeId, record.pactId)).not.toThrow();
+    expect(readPact()).toMatchObject({ state: 'superseded', terms: record.terms });
+    expect(store.listCrossCrewDependencies(tenantId, scopeId)).toEqual([]);
+    expect(store.getTask(tenantId, completed.id)).toEqual(completed);
+    expect(store.getTask(tenantId, 'b:independent')).toEqual(independent);
+    expect(service.heldTaskIds(scopeId, 'a')).toEqual([]);
+    expectBothDecisions();
+  });
+
+  it('supersedes obsolete fallback without adding a reverse edge to an existing dependency', () => {
+    const record = pair('a', 'b', 'pact-1');
+    const existing = dependency({
+      dependentRunId: 'a',
+      dependentTaskId: 'a:overlap',
+      upstreamRunId: 'b',
+      upstreamTaskId: 'b:overlap',
+      state: 'waiting',
+    });
+    store.putCrossCrewDependency(existing);
+    service.propose({
+      scopeId,
+      runId: 'a',
+      directive: { ...negotiation(record), blockedTaskIds: ['a:overlap'] },
+    });
+    const completed = { ...store.getTask(tenantId, 'b:overlap')!, state: 'completed' as const };
+    store.updateTask(completed);
+    clock.advanceMs(600_000);
+    expect(() => service.expire(scopeId, record.pactId)).not.toThrow();
+    expect(readPact()).toMatchObject({ state: 'superseded', terms: record.terms });
+    expect(store.listCrossCrewDependencies(tenantId, scopeId)).toEqual([existing]);
+    expect(store.getTask(tenantId, completed.id)).toEqual(completed);
+    expect(service.heldTaskIds(scopeId, 'a')).toEqual([]);
     expectBothDecisions();
   });
 

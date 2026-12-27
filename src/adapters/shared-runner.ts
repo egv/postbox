@@ -5826,7 +5826,7 @@ export class SharedRunner {
             resultPact.proposerRunId === claimed.proposerRunId &&
             resultPact.targetRunId === claimed.targetRunId &&
             ((resultPact.round === assignment.pactRound &&
-              ['accepted', 'rejected', 'escalated'].includes(resultPact.state)) ||
+              ['accepted', 'rejected', 'escalated', 'superseded'].includes(resultPact.state)) ||
               (pending.body.action === 'counter' &&
                 assignment.pactRound === 1 &&
                 resultPact.round === 2 &&

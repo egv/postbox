@@ -41,6 +41,8 @@ const currentToolNames = [
   'postbox_shared_verification_renew',
   'postbox_shared_verification_report',
   'postbox_shared_blackboard',
+  'postbox_shared_pact_propose',
+  'postbox_shared_pact_respond',
 ].sort();
 
 it('keeps current catalog, schemas and MCP tools in parity without transport listeners', () => {
@@ -49,7 +51,7 @@ it('keeps current catalog, schemas and MCP tools in parity without transport lis
   expect(sharedOperations.map((operation) => `postbox_shared_${operation}`).sort()).toEqual(
     currentToolNames,
   );
-  expect(new Set(sharedCatalog.map((tool) => tool.http.path)).size).toBe(26);
+  expect(new Set(sharedCatalog.map((tool) => tool.http.path)).size).toBe(28);
   expect(sharedCatalog.find((tool) => tool.name === 'postbox_shared_blackboard')).toMatchObject({
     http: { method: 'POST', path: '/v1/shared/blackboard' },
     deliveryPhase: '059',
@@ -67,7 +69,7 @@ it('keeps current catalog, schemas and MCP tools in parity without transport lis
 });
 
 describe.each(['memory', 'sqlite'] as const)('%s current P1+P2 transport contract', (kind) => {
-  it('publishes 26 resolved pairs while retaining the 15 P1 tools and rejects wire schema errors before effects', async () => {
+  it('publishes 28 resolved pairs while retaining the 15 P1 tools and rejects wire schema errors before effects', async () => {
     const h = await e2eHarness(kind);
     try {
       const client = h.operator;

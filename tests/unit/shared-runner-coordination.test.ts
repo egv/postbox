@@ -411,6 +411,53 @@ describe('shared runner coordination', () => {
     expect(f.job.acknowledged).toBe(true);
     expect(f.job.done).toBe(true);
   });
+  it.each([
+    { round: 1, ambiguous: false },
+    { round: 1, ambiguous: true },
+    { round: 2, ambiguous: false },
+    { round: 2, ambiguous: true },
+  ] as const)(
+    'acknowledges a superseded pact in round $round with stable response retries (ambiguous: $ambiguous)',
+    async ({ round, ambiguous }) => {
+      const f = await fixture();
+      f.assignment.pactRound = round;
+      f.job.invitation.pactRound = round;
+      f.state.pactRound = round;
+      f.pact.round = round;
+      if (round === 2) {
+        f.pact.state = 'countered';
+        f.pact.proposerRunId = f.assignment.runId;
+        f.pact.targetRunId = 'peer-run';
+        f.executeTurn.mockResolvedValueOnce(completed({ action: 'reject' }));
+      }
+      f.state.responseOverride.state = 'superseded';
+      f.state.respondFailures = ambiguous ? 1 : 0;
+      await f.start();
+      expect(f.respondBodies).toHaveLength(1);
+      expect(f.operations('inbox_ack')).toHaveLength(ambiguous ? 0 : 1);
+      f.state.leaseState = 'completed';
+      await f.step();
+      expect(f.respondBodies).toHaveLength(ambiguous ? 2 : 1);
+      if (ambiguous) expect(f.respondBodies[1]).toEqual(f.respondBodies[0]);
+      expect(f.respondBodies[0]).toMatchObject({
+        pactId: f.assignment.pactId,
+        expectedRound: round,
+        expectedState: round === 1 ? 'proposed' : 'countered',
+      });
+      expect(f.operations('inbox_ack')).toHaveLength(1);
+      expect(f.executeTurn).toHaveBeenCalledOnce();
+      expect(f.job).toMatchObject({ done: true, acknowledged: true, fenced: false });
+      expect(f.job.pending).toBeUndefined();
+    },
+  );
+  it('does not acknowledge a superseded response for another round', async () => {
+    const f = await fixture();
+    f.state.responseOverride = { state: 'superseded', round: 2 };
+    await f.start();
+    expect(f.respondBodies).toHaveLength(1);
+    expect(f.operations('inbox_ack')).toHaveLength(0);
+    expect(f.job.pending?.operation).toBe('pact_respond');
+  });
   it('uses pact bindings for charter loading and lease renewal', async () => {
     const f = await fixture();
     const held = holdProvider(f);
