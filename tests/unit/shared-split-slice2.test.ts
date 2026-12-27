@@ -88,6 +88,7 @@ import {
   SharedQuestions,
   type SharedQuestionsCollaborators,
 } from '../../src/services/shared/shared-questions';
+import { deliverVerifiedPullRequest } from '../../src/services/shared-qa-pr';
 
 // Direct coverage for the slice-2 placement, planning, projection, and question collaborators.
 const scope = (patch: Partial<SharedScopeRecord> = {}): SharedScopeRecord => ({
@@ -4327,6 +4328,97 @@ describe('SharedProjection reconciliation', () => {
   });
 
   describe('SharedProjection reconciliation boundaries', () => {
+    it('projects exhausted PR claims across repeated reconciliations and later adoption', async () => {
+      const f = fixture();
+      const claimKey = 'pull-request:postbox/run-run';
+      f.store.putSharedRun({
+        ...f.metadata,
+        deliveryWriteClaims: [claimKey],
+        deliveryWriteClaimMetadata: {
+          [claimKey]: { attempts: 3, claimedAt: f.clock.now().toISOString() },
+        },
+      });
+      f.clock.advanceMs(60_000);
+      const pr: Coordination.SharedGitHubPullRequest = {
+        number: 54,
+        url: 'https://github.com/owner/repo/pull/54',
+        headBranch: 'postbox/run-run',
+        baseBranch: 'main',
+        headSha: 'a'.repeat(40),
+      };
+      const github = {
+        listIssues: vi.fn(async () => []),
+        createIssue: vi.fn(async () => {
+          throw new Error('unexpected follow-up creation');
+        }),
+        listPullRequests: vi.fn(async (): Promise<Coordination.SharedGitHubPullRequest[]> => []),
+        upsertPullRequest: vi.fn<
+          NonNullable<Coordination.SharedGitHubExtendedApi['upsertPullRequest']>
+        >(async (_scope, _input, authorize) => {
+          authorize?.();
+          return pr;
+        }),
+      };
+      f.collaborators.capabilityStarvation = () => [];
+      f.collaborators.verificationReadinessWaits = () => [];
+      f.collaborators.changes = () => [];
+      f.collaborators.deliveryEnabled = () => true;
+      f.collaborators.advanceDelivery = async (authorize) => {
+        const delivered = await deliverVerifiedPullRequest(github, {
+          scope: f.scope,
+          tenantId,
+          store: f.store,
+          runId: f.run.id,
+          title: 'Deliver run',
+          summary: 'Verified implementation',
+          parentIssueNumber: 7,
+          baseBranch: pr.baseBranch,
+          headSha: pr.headSha,
+          qaStage: 'off',
+          findings: [],
+          decisions: [],
+          clock: f.clock,
+          authorize,
+        });
+        const current = authorize();
+        Object.assign(current.metadata, delivered, { waitReason: 'none' });
+        f.store.putSharedRun(current.metadata);
+      };
+      vi.spyOn(f.projection, 'observeRemote').mockResolvedValue(true);
+      const dashboards: string[] = [];
+      const projector = f.projection.projector();
+      vi.spyOn(projector, 'reconcile').mockImplementation(async (_runId, authorize, render) => {
+        authorize();
+        dashboards.push(render(f.context().metadata, f.scope));
+        return result;
+      });
+      vi.spyOn(f.projection, 'projector').mockReturnValue(projector);
+
+      for (let pass = 0; pass < 3; pass++) {
+        await expect(
+          f.projection.runProjectionPass(f.context, `triage-${pass}`),
+        ).rejects.toMatchObject({ code: 'UNCERTAIN' });
+        expect(f.context().metadata.waitReason).toBe('waiting_on_operator_triage');
+        expect(dashboards.at(-1)).toContain(
+          'Delivery PR creation exhausted its automatic retry budget; operator triage is required.',
+        );
+        expect(github.upsertPullRequest).not.toHaveBeenCalled();
+        f.clock.advanceMs(60_000);
+      }
+
+      github.listPullRequests.mockResolvedValue([pr]);
+      await f.projection.runProjectionPass(f.context, 'adopt');
+      expect(github.upsertPullRequest).toHaveBeenCalledTimes(1);
+      expect(github.upsertPullRequest).toHaveBeenCalledWith(
+        f.scope,
+        expect.objectContaining({ number: pr.number }),
+        expect.any(Function),
+      );
+      expect(f.context().metadata.waitReason).toBe('none');
+      expect(dashboards.at(-1)).toContain('Delivery PR: #54');
+      expect(dashboards.at(-1)).not.toContain('operator triage');
+    });
+
     it.each([false, true])(
       'preserves callbacks and reprojects only after delivery changes: %s',
       async (changesDelivery) => {

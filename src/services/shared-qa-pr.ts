@@ -1,13 +1,20 @@
-import { GitHubFailure, type GitHubClient, type GitHubIssue } from '../adapters/github';
+import {
+  GitHubFailure,
+  GitHubPullRequestCreateConflict,
+  type GitHubClient,
+  type GitHubIssue,
+} from '../adapters/github';
 import { GitGuardError, sanitizeSubtaskMessage } from '../adapters/git-guards';
 import type { Clock } from '../domain/clock';
 import { PostboxError } from '../domain/errors';
+import { newId } from '../domain/ids';
 import type {
   DeliveryPullRequest,
   FollowUpIssueRecord,
   QaVerificationReport,
   SharedCheck,
   SharedGitHubExtendedApi,
+  SharedGitHubPullRequest,
   SharedOutcomeRecord,
   SharedQaSubmitInput,
   SharedRepositoryIdentity,
@@ -274,16 +281,11 @@ const markerId = /^[A-Za-z0-9_-]{1,128}$/;
 const sha = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
 const issueNumber = (value: number) => Number.isSafeInteger(value) && value > 0;
 
-interface DeliveryRun extends SharedRunRecord {
-  /** A retained claim requires readback before any caller can publish this identity again. */
-  deliveryWriteClaims?: string[];
-}
-
 function updateWriteClaim(input: DeliveryInput, key: string, action: 'claim' | 'release'): boolean {
   const { store, tenantId, runId, scope } = input;
   return store.transaction(() => {
     if (action === 'claim') input.authorize();
-    const run: DeliveryRun | undefined = store.getSharedRun(tenantId, runId);
+    const run = store.getSharedRun(tenantId, runId);
     if (!run || run.scopeId !== scope.scopeId)
       throw new PostboxError('STALE_REVISION', 'GitHub delivery run or scope changed');
     const claims = run.deliveryWriteClaims ?? [];
@@ -315,6 +317,194 @@ async function createOnce<T>(
       updateWriteClaim(input, key, 'release');
     throw error;
   }
+}
+
+const PR_CREATE_SETTLE_MS = 60_000;
+const PR_CREATE_MAX_ATTEMPTS = 3;
+type PrWriteClaim = NonNullable<SharedRunRecord['deliveryWriteClaimMetadata']>[string];
+interface PrClaimSnapshot {
+  claimed: boolean;
+  metadata?: PrWriteClaim;
+}
+interface PrClaimReadback extends PrClaimSnapshot {
+  startedAt: number;
+}
+// Persisted attempt IDs let separate Store instances share this guard. On restart,
+// readback and the settle window govern recovery of requests whose result was lost.
+const activePrCreates = new Set<string>();
+
+function deliveryRun(input: DeliveryInput): SharedRunRecord {
+  const run = input.store.getSharedRun(input.tenantId, input.runId);
+  if (!run || run.scopeId !== input.scope.scopeId)
+    throw new PostboxError('STALE_REVISION', 'GitHub delivery run or scope changed');
+  return run;
+}
+
+function prClaimSnapshot(run: SharedRunRecord, key: string): PrClaimSnapshot {
+  const metadata = run.deliveryWriteClaimMetadata?.[key];
+  return {
+    claimed: run.deliveryWriteClaims?.includes(key) ?? false,
+    ...(metadata ? { metadata: { ...metadata } } : {}),
+  };
+}
+
+function samePrClaim(left: PrClaimSnapshot, right: PrClaimSnapshot): boolean {
+  return (
+    left.claimed === right.claimed &&
+    left.metadata?.claimedAt === right.metadata?.claimedAt &&
+    left.metadata?.attempts === right.metadata?.attempts &&
+    left.metadata?.attemptId === right.metadata?.attemptId &&
+    left.metadata?.verifiedAt === right.metadata?.verifiedAt
+  );
+}
+
+function preparePrReadback(input: DeliveryInput, key: string): PrClaimReadback {
+  return input.store.transaction(() => {
+    input.authorize();
+    const run = deliveryRun(input);
+    if (run.deliveryWriteClaims?.includes(key) && !run.deliveryWriteClaimMetadata?.[key]) {
+      // Old claims have no known request time. Start one conservative settle window,
+      // consuming the original attempt, and persist it before any asynchronous read.
+      run.deliveryWriteClaimMetadata = {
+        ...run.deliveryWriteClaimMetadata,
+        [key]: { attempts: 1, claimedAt: input.clock.now().toISOString() },
+      };
+      input.store.putSharedRun(run);
+    }
+    return { ...prClaimSnapshot(run, key), startedAt: input.clock.now().getTime() };
+  });
+}
+
+function reservePrCreate(
+  input: DeliveryInput,
+  key: string,
+  readbackClaim: PrClaimReadback,
+): PrWriteClaim {
+  const reservation = input.store.transaction(() => {
+    input.authorize();
+    const run = deliveryRun(input);
+    const current = prClaimSnapshot(run, key);
+    const metadata = current.metadata;
+    if (
+      run.deliveryPr ||
+      metadata?.verifiedAt ||
+      !samePrClaim(current, readbackClaim) ||
+      (metadata?.attemptId && activePrCreates.has(metadata.attemptId))
+    )
+      return undefined;
+    const now = input.clock.now();
+    if (metadata) {
+      const settlesAt = Date.parse(metadata.claimedAt) + PR_CREATE_SETTLE_MS;
+      // An empty read started before settling cannot establish absence afterward.
+      if (!(now.getTime() >= settlesAt && readbackClaim.startedAt >= settlesAt)) return undefined;
+      if (metadata.attempts >= PR_CREATE_MAX_ATTEMPTS) {
+        run.waitReason = 'waiting_on_operator_triage';
+        input.store.putSharedRun(run);
+        return undefined;
+      }
+    }
+    const next: PrWriteClaim = {
+      attempts: (metadata?.attempts ?? 0) + 1,
+      claimedAt: now.toISOString(),
+      attemptId: newId(),
+    };
+    run.deliveryWriteClaimMetadata = { ...run.deliveryWriteClaimMetadata, [key]: next };
+    if (!current.claimed) run.deliveryWriteClaims = [...(run.deliveryWriteClaims ?? []), key];
+    input.store.putSharedRun(run);
+    return next;
+  });
+  // Throw outside the transaction so an exhausted budget's triage state is committed.
+  if (!reservation)
+    throw new PostboxError('UNCERTAIN', 'waiting for GitHub readback of an earlier PR create');
+  return reservation;
+}
+
+async function createPullRequestOnce(
+  input: DeliveryInput,
+  key: string,
+  readbackClaim: PrClaimReadback,
+  create: (authorize: () => void) => Promise<SharedGitHubPullRequest>,
+): Promise<SharedGitHubPullRequest> {
+  const reservation = reservePrCreate(input, key, readbackClaim);
+  activePrCreates.add(reservation.attemptId!);
+  try {
+    return await create(() => {
+      input.authorize();
+      const run = deliveryRun(input);
+      if (
+        run.deliveryPr ||
+        !samePrClaim(prClaimSnapshot(run, key), { claimed: true, metadata: reservation })
+      )
+        throw new PostboxError('STALE_REVISION', 'GitHub PR create claim changed');
+    });
+  } finally {
+    // Every reserved attempt remains consumed, including definitive validation errors.
+    activePrCreates.delete(reservation.attemptId!);
+  }
+}
+
+function verifyPrClaim(input: DeliveryInput, key: string): void {
+  input.store.transaction(() => {
+    input.authorize();
+    const run = deliveryRun(input);
+    const now = input.clock.now().toISOString();
+    const metadata = run.deliveryWriteClaimMetadata?.[key];
+    run.deliveryWriteClaimMetadata = {
+      ...run.deliveryWriteClaimMetadata,
+      [key]: {
+        ...(metadata ?? { attempts: 0, claimedAt: now }),
+        verifiedAt: metadata?.verifiedAt ?? now,
+      },
+    };
+    run.deliveryWriteClaims = (run.deliveryWriteClaims ?? []).filter((claim) => claim !== key);
+    input.store.putSharedRun(run);
+  });
+}
+
+function matchingPullRequest(
+  matches: SharedGitHubPullRequest[],
+  headBranch: string,
+  baseBranch: string,
+  headSha: string,
+): SharedGitHubPullRequest | undefined {
+  if (matches.length > 1)
+    throw new PostboxError('CONFLICT', 'multiple pull requests for the run branch');
+  const existing = matches[0];
+  if (
+    existing &&
+    (!issueNumber(existing.number) ||
+      !existing.url ||
+      existing.headBranch !== headBranch ||
+      existing.baseBranch !== baseBranch ||
+      existing.headSha !== headSha)
+  )
+    throw new PostboxError(
+      'CONFLICT',
+      'existing pull request does not match the verified integration commit',
+    );
+  return existing;
+}
+
+function verifyDeliveryPullRequest(
+  input: DeliveryInput,
+  pr: SharedGitHubPullRequest,
+  headBranch: string,
+  expectedNumber?: number,
+): void {
+  input.authorize();
+  if (
+    !issueNumber(pr.number) ||
+    !pr.url ||
+    pr.headBranch !== headBranch ||
+    pr.headSha !== input.headSha ||
+    pr.baseBranch !== input.baseBranch ||
+    (expectedNumber !== undefined && pr.number !== expectedNumber)
+  )
+    throw new PostboxError(
+      'UNCERTAIN',
+      'pull request does not match the verified integration commit',
+    );
+  verifyPrClaim(input, `pull-request:${headBranch}`);
 }
 
 async function deliverFollowUps(
@@ -461,21 +651,12 @@ export async function deliverVerifiedPullRequest(
     throw new PostboxError('UNSUPPORTED_CAPABILITY', 'GitHub pull request delivery is unavailable');
 
   const headBranch = `postbox/run-${runId}`;
-  const matches = await github.listPullRequests(scope, headBranch, baseBranch);
+  const prClaim = `pull-request:${headBranch}`;
+  const readbackClaim = preparePrReadback(input, prClaim);
+  const matches = await github.listPullRequests(scope, headBranch, baseBranch, { fresh: true });
   authorize();
-  if (matches.length > 1)
-    throw new PostboxError('CONFLICT', 'multiple pull requests for the run branch');
-  const existing = matches[0];
-  if (
-    existing &&
-    (existing.headBranch !== headBranch ||
-      existing.baseBranch !== baseBranch ||
-      existing.headSha !== headSha)
-  )
-    throw new PostboxError(
-      'CONFLICT',
-      'existing pull request does not match the verified integration commit',
-    );
+  let existing = matchingPullRequest(matches, headBranch, baseBranch, headSha);
+  if (existing) verifyPrClaim(input, prClaim);
 
   const followUpIssues = await deliverFollowUps(github, input);
   authorize();
@@ -485,28 +666,42 @@ export async function deliverVerifiedPullRequest(
     headBranch,
     headSha,
     baseBranch,
-    ...(existing ? { number: existing.number } : {}),
   };
-  const prClaim = `pull-request:${headBranch}`;
-  if (existing) updateWriteClaim(input, prClaim, 'claim');
-  const pr = existing
-    ? await github.upsertPullRequest(scope, pullRequest, authorize)
-    : await createOnce(input, prClaim, (authorizeWrite) =>
-        github.upsertPullRequest!(scope, pullRequest, authorizeWrite),
-      );
-  authorize();
-  if (
-    !issueNumber(pr.number) ||
-    !pr.url ||
-    pr.headBranch !== headBranch ||
-    pr.headSha !== headSha ||
-    pr.baseBranch !== baseBranch ||
-    (existing && pr.number !== existing.number)
-  )
-    throw new PostboxError(
-      'UNCERTAIN',
-      'pull request does not match the verified integration commit',
+  let pr: SharedGitHubPullRequest;
+  if (existing) {
+    pr = await github.upsertPullRequest(
+      scope,
+      { ...pullRequest, number: existing.number },
+      authorize,
     );
+  } else {
+    try {
+      pr = await createPullRequestOnce(input, prClaim, readbackClaim, async (authorizeWrite) => {
+        const created = await github.upsertPullRequest!(scope, pullRequest, authorizeWrite);
+        // Keep the live-call guard until successful verification has fenced every
+        // delayed empty readback, including when the POST outlived its settle window.
+        verifyDeliveryPullRequest(input, created, headBranch);
+        return created;
+      });
+    } catch (error) {
+      if (!(error instanceof GitHubPullRequestCreateConflict)) throw error;
+      authorize();
+      const readback = await github.listPullRequests(scope, headBranch, baseBranch, {
+        fresh: true,
+      });
+      authorize();
+      existing = matchingPullRequest(readback, headBranch, baseBranch, headSha);
+      if (!existing) throw error;
+      verifyPrClaim(input, prClaim);
+      pr = await github.upsertPullRequest(
+        scope,
+        { ...pullRequest, number: existing.number },
+        authorize,
+      );
+    }
+  }
+  authorize();
+  if (existing) verifyDeliveryPullRequest(input, pr, headBranch, existing.number);
   const deliveryPr = {
     runId,
     prNumber: pr.number,

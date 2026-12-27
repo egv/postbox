@@ -62,7 +62,12 @@ import {
 import { coordinationHarness, type Assignment } from './helpers/shared-026.coordination';
 import { githubHarness } from './helpers/shared-026.github';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { GitHubClient, GitHubIssue } from '../src/adapters/github';
+import {
+  GitHubFailure,
+  GitHubPullRequestCreateConflict,
+  type GitHubClient,
+  type GitHubIssue,
+} from '../src/adapters/github';
 import { FakeClock } from '../src/domain/clock';
 import type {
   QaVerificationReport,
@@ -266,7 +271,9 @@ function deliveryFixture(kind: 'memory' | 'sqlite' = 'memory') {
       issues.push(created);
       return created;
     }),
-    listPullRequests: vi.fn(async () => prs.slice()),
+    listPullRequests: vi.fn<NonNullable<SharedGitHubExtendedApi['listPullRequests']>>(async () =>
+      prs.slice(),
+    ),
     upsertPullRequest: vi.fn<NonNullable<SharedGitHubExtendedApi['upsertPullRequest']>>(
       async (_scope, input, write) => {
         write?.();
@@ -329,7 +336,14 @@ function deliveryFixture(kind: 'memory' | 'sqlite' = 'memory') {
     poolCleanup.push(() => reopened.close());
     return reopened;
   };
-  return { issues, prs, github, input, retryStore };
+  const restartStore = () => {
+    if (sqlitePath) {
+      input.store.close();
+      input.store = new SqliteStore(sqlitePath);
+    }
+    return input.store;
+  };
+  return { issues, prs, github, input, retryStore, restartStore };
 }
 
 describe('GitHub PR delivery', () => {
@@ -455,6 +469,11 @@ describe('GitHub PR delivery', () => {
       await expect(deliverVerifiedPullRequest({ ...github }, retry)).rejects.toMatchObject({
         code: 'UNCERTAIN',
       });
+      input.clock.advanceMs(180_000);
+      github.listIssues.mockResolvedValueOnce([]);
+      await expect(deliverVerifiedPullRequest(github, retry)).rejects.toMatchObject({
+        code: 'UNCERTAIN',
+      });
       expect(github.createIssue).toHaveBeenCalledTimes(1);
       await expect(deliverVerifiedPullRequest(github, retry)).resolves.toMatchObject({
         followUpIssues: [{ findingId: finding.id, issueNumber: 52 }],
@@ -472,6 +491,560 @@ describe('GitHub PR delivery', () => {
     expect(github.upsertPullRequest).toHaveBeenCalledTimes(1);
     await expect(deliverVerifiedPullRequest(github, delivery)).resolves.toMatchObject({
       deliveryPr: { prNumber: 54 },
+    });
+  });
+
+  describe.each(['memory', 'sqlite'] as const)('PR create recovery on %s', (kind) => {
+    const prClaim = `pull-request:postbox/run-${qa.runId}`;
+    const remotePr = {
+      number: 54,
+      url: 'https://github.com/owner/repo/pull/54',
+      headBranch: `postbox/run-${qa.runId}`,
+      baseBranch: 'main',
+      headSha,
+    };
+    const fixture = () => {
+      const current = deliveryFixture(kind);
+      const input = { ...current.input, findings: [], qaReport: { ...qa, findings: [] } };
+      const run = () => input.store.getSharedRun(tenant, input.runId)!;
+      const metadata = () => run().deliveryWriteClaimMetadata?.[prClaim];
+      return { ...current, input, run, metadata };
+    };
+    const deferred = <T>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((done) => {
+        resolve = done;
+      });
+      return { promise, resolve };
+    };
+    const transientFailure: NonNullable<SharedGitHubExtendedApi['upsertPullRequest']> = async (
+      _scope,
+      _pr,
+      authorize,
+    ) => {
+      authorize?.();
+      throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
+    };
+
+    it('retains attempt metadata and verified cleanup after closing and reopening the store', async () => {
+      const { github, input, restartStore } = deliveryFixture(kind);
+      const delivery = { ...input, findings: [], qaReport: { ...qa, findings: [] } };
+      github.upsertPullRequest.mockImplementationOnce(transientFailure);
+      await expect(deliverVerifiedPullRequest(github, delivery)).rejects.toMatchObject({
+        code: 'EXTERNAL_UNAVAILABLE',
+      });
+      const persisted = delivery.store.getSharedRun(tenant, input.runId)!;
+      const retry = { ...delivery, store: restartStore() };
+      expect(retry.store.getSharedRun(tenant, input.runId)).toEqual(persisted);
+      await expect(deliverVerifiedPullRequest(github, retry)).rejects.toMatchObject({
+        code: 'UNCERTAIN',
+      });
+      input.clock.advanceMs(60_000);
+      await deliverVerifiedPullRequest(github, retry);
+      const verified = retry.store.getSharedRun(tenant, input.runId)!;
+      expect(verified.deliveryWriteClaimMetadata?.[prClaim]).toMatchObject({
+        attempts: 2,
+        claimedAt: input.clock.now().toISOString(),
+        verifiedAt: input.clock.now().toISOString(),
+      });
+      expect(verified.deliveryWriteClaims).not.toContain(prClaim);
+      const restored = { ...delivery, store: restartStore() };
+      expect(restored.store.getSharedRun(tenant, input.runId)).toEqual(verified);
+      github.listPullRequests.mockResolvedValueOnce([]);
+      input.clock.advanceMs(60_000);
+      await expect(deliverVerifiedPullRequest(github, restored)).rejects.toMatchObject({
+        code: 'UNCERTAIN',
+      });
+      expect(github.upsertPullRequest).toHaveBeenCalledTimes(2);
+    });
+
+    it('persists a transient failure and retries only after the full settle window', async () => {
+      const { github, input, run, metadata, retryStore } = fixture();
+      const firstTimestamp = input.clock.now().toISOString();
+      github.upsertPullRequest.mockImplementationOnce(transientFailure);
+      await expect(deliverVerifiedPullRequest(github, input)).rejects.toMatchObject({
+        code: 'EXTERNAL_UNAVAILABLE',
+      });
+      expect(run().deliveryWriteClaims).toContain(prClaim);
+      expect(metadata()).toMatchObject({ attempts: 1, claimedAt: firstTimestamp });
+      expect(metadata()?.verifiedAt).toBeUndefined();
+      const retry = { ...input, store: retryStore() };
+      expect(retry.store.getSharedRun(tenant, input.runId)?.deliveryWriteClaimMetadata).toEqual(
+        run().deliveryWriteClaimMetadata,
+      );
+
+      await expect(deliverVerifiedPullRequest(github, retry)).rejects.toMatchObject({
+        code: 'UNCERTAIN',
+      });
+      input.clock.advanceMs(59_999);
+      await expect(deliverVerifiedPullRequest(github, retry)).rejects.toMatchObject({
+        code: 'UNCERTAIN',
+      });
+      expect(github.upsertPullRequest).toHaveBeenCalledTimes(1);
+      expect(metadata()).toMatchObject({ attempts: 1, claimedAt: firstTimestamp });
+
+      input.clock.advanceMs(1);
+      await expect(deliverVerifiedPullRequest(github, retry)).resolves.toMatchObject({
+        deliveryPr: { prNumber: 54, headSha },
+      });
+      expect(github.upsertPullRequest).toHaveBeenCalledTimes(2);
+      expect(github.upsertPullRequest.mock.calls.every(([, pr]) => !pr.number)).toBe(true);
+      expect(run().deliveryWriteClaims).not.toContain(prClaim);
+      expect(metadata()).toMatchObject({
+        attempts: 2,
+        claimedAt: input.clock.now().toISOString(),
+        verifiedAt: input.clock.now().toISOString(),
+      });
+    });
+
+    it('adopts a remotely committed create after temporarily empty readback', async () => {
+      const { github, input, run, metadata, retryStore } = fixture();
+      const create = github.upsertPullRequest.getMockImplementation()!;
+      github.upsertPullRequest.mockImplementationOnce(async (...args) => {
+        await create(...args);
+        throw new Error('response lost after remote PR commit');
+      });
+      await expect(deliverVerifiedPullRequest(github, input)).rejects.toThrow('response lost');
+      const retry = { ...input, store: retryStore() };
+      github.listPullRequests.mockResolvedValueOnce([]);
+      await expect(deliverVerifiedPullRequest(github, retry)).rejects.toMatchObject({
+        code: 'UNCERTAIN',
+      });
+      input.clock.advanceMs(60_000);
+      await expect(deliverVerifiedPullRequest(github, retry)).resolves.toMatchObject({
+        deliveryPr: { prNumber: 54 },
+      });
+      expect(github.upsertPullRequest.mock.calls.map(([, pr]) => pr.number)).toEqual([
+        undefined,
+        54,
+      ]);
+      expect(metadata()).toMatchObject({
+        attempts: 1,
+        verifiedAt: input.clock.now().toISOString(),
+      });
+      expect(run().deliveryWriteClaims).not.toContain(prClaim);
+    });
+
+    it('initializes a legacy PR claim once and preserves unrelated follow-up claims', async () => {
+      const { github, input, run, metadata, retryStore } = fixture();
+      const followUpClaim = `<!-- postbox-followup:${qa.runId}:${finding.id} -->`;
+      input.store.putSharedRun({ ...run(), deliveryWriteClaims: [prClaim, followUpClaim] });
+      const initializedAt = input.clock.now().toISOString();
+      await expect(deliverVerifiedPullRequest(github, input)).rejects.toMatchObject({
+        code: 'UNCERTAIN',
+      });
+      expect(metadata()).toMatchObject({ attempts: 1, claimedAt: initializedAt });
+      const retry = { ...input, store: retryStore() };
+      input.clock.advanceMs(30_000);
+      await expect(deliverVerifiedPullRequest(github, retry)).rejects.toMatchObject({
+        code: 'UNCERTAIN',
+      });
+      expect(metadata()).toMatchObject({ attempts: 1, claimedAt: initializedAt });
+      expect(run().deliveryWriteClaimMetadata?.[followUpClaim]).toBeUndefined();
+      expect(github.upsertPullRequest).not.toHaveBeenCalled();
+
+      input.clock.advanceMs(30_000);
+      await expect(deliverVerifiedPullRequest(github, retry)).resolves.toMatchObject({
+        deliveryPr: { prNumber: 54 },
+      });
+      expect(metadata()?.attempts).toBe(2);
+      expect(run().deliveryWriteClaims).toEqual([followUpClaim]);
+    });
+
+    it('requires successful empty readback before reserving a recovery attempt', async () => {
+      const { github, input, metadata } = fixture();
+      github.upsertPullRequest.mockImplementationOnce(transientFailure);
+      await expect(deliverVerifiedPullRequest(github, input)).rejects.toMatchObject({
+        code: 'EXTERNAL_UNAVAILABLE',
+      });
+      const retained = metadata();
+      input.clock.advanceMs(60_000);
+      github.listPullRequests.mockRejectedValueOnce(
+        new GitHubFailure('EXTERNAL_UNAVAILABLE', false),
+      );
+      await expect(deliverVerifiedPullRequest(github, input)).rejects.toMatchObject({
+        code: 'EXTERNAL_UNAVAILABLE',
+      });
+      expect(github.upsertPullRequest).toHaveBeenCalledTimes(1);
+      expect(metadata()).toEqual(retained);
+      await expect(deliverVerifiedPullRequest(github, input)).resolves.toMatchObject({
+        deliveryPr: { prNumber: 54 },
+      });
+      expect(metadata()?.attempts).toBe(2);
+    });
+
+    it('does not recover using an empty readback started before the settle window elapsed', async () => {
+      const { github, input, metadata } = fixture();
+      github.upsertPullRequest.mockImplementationOnce(transientFailure);
+      await expect(deliverVerifiedPullRequest(github, input)).rejects.toMatchObject({
+        code: 'EXTERNAL_UNAVAILABLE',
+      });
+      input.clock.advanceMs(30_000);
+      const started = deferred<void>();
+      const finish = deferred<SharedGitHubPullRequest[]>();
+      github.listPullRequests.mockImplementationOnce(async () => {
+        started.resolve();
+        return finish.promise;
+      });
+      const pending = deliverVerifiedPullRequest(github, input);
+      const rejected = expect(pending).rejects.toMatchObject({ code: 'UNCERTAIN' });
+      await started.promise;
+      input.clock.advanceMs(30_000);
+      finish.resolve([]);
+      await rejected;
+      expect(github.upsertPullRequest).toHaveBeenCalledTimes(1);
+      expect(metadata()?.attempts).toBe(1);
+      await expect(deliverVerifiedPullRequest(github, input)).resolves.toMatchObject({
+        deliveryPr: { prNumber: 54 },
+      });
+      expect(metadata()?.attempts).toBe(2);
+    });
+
+    it.each(['initial', 'recovery'] as const)(
+      'prevents concurrent POSTs while an %s create remains in flight past its settle window',
+      async (phase) => {
+        const { github, input, retryStore, metadata } = fixture();
+        if (phase === 'recovery') {
+          github.upsertPullRequest.mockImplementationOnce(transientFailure);
+          await expect(deliverVerifiedPullRequest(github, input)).rejects.toMatchObject({
+            code: 'EXTERNAL_UNAVAILABLE',
+          });
+          input.clock.advanceMs(60_000);
+        }
+        const started = deferred<void>();
+        const finish = deferred<void>();
+        const create = github.upsertPullRequest.getMockImplementation()!;
+        github.upsertPullRequest.mockImplementationOnce(async (...args) => {
+          args[2]?.();
+          started.resolve();
+          await finish.promise;
+          return create(...args);
+        });
+        const pending = deliverVerifiedPullRequest(github, input);
+        await started.promise;
+        const attempts = phase === 'initial' ? 1 : 2;
+        input.clock.advanceMs(60_000);
+        await expect(
+          deliverVerifiedPullRequest(github, { ...input, store: retryStore() }),
+        ).rejects.toMatchObject({ code: 'UNCERTAIN' });
+        expect(github.upsertPullRequest).toHaveBeenCalledTimes(attempts);
+        expect(metadata()?.attempts).toBe(attempts);
+        finish.resolve();
+        await expect(pending).resolves.toMatchObject({ deliveryPr: { prNumber: 54 } });
+      },
+    );
+
+    it.each(['initial', 'recovery'] as const)(
+      'fences an old empty readback after another %s claim was reserved',
+      async (phase) => {
+        const { github, input, retryStore, metadata } = fixture();
+        if (phase === 'recovery') {
+          github.upsertPullRequest.mockImplementationOnce(transientFailure);
+          await expect(deliverVerifiedPullRequest(github, input)).rejects.toMatchObject({
+            code: 'EXTERNAL_UNAVAILABLE',
+          });
+          input.clock.advanceMs(60_000);
+        }
+        const readStarted = deferred<void>();
+        const emptyReadback = deferred<SharedGitHubPullRequest[]>();
+        github.listPullRequests.mockImplementationOnce(async () => {
+          readStarted.resolve();
+          return emptyReadback.promise;
+        });
+        const delayed = deliverVerifiedPullRequest(github, input);
+        const rejected = expect(delayed).rejects.toMatchObject({ code: 'UNCERTAIN' });
+        await readStarted.promise;
+        github.upsertPullRequest.mockImplementationOnce(transientFailure);
+        await expect(
+          deliverVerifiedPullRequest(github, { ...input, store: retryStore() }),
+        ).rejects.toMatchObject({ code: 'EXTERNAL_UNAVAILABLE' });
+        input.clock.advanceMs(60_000);
+        emptyReadback.resolve([]);
+        await rejected;
+        const attempts = phase === 'initial' ? 1 : 2;
+        expect(github.upsertPullRequest).toHaveBeenCalledTimes(attempts);
+        expect(metadata()?.attempts).toBe(attempts);
+        await expect(deliverVerifiedPullRequest(github, input)).resolves.toMatchObject({
+          deliveryPr: { prNumber: 54 },
+        });
+        expect(metadata()?.attempts).toBe(attempts + 1);
+      },
+    );
+
+    it('retains a verified claim tombstone after cleanup so stale readbacks cannot recreate the PR', async () => {
+      const { github, input, retryStore, run, metadata } = fixture();
+      const started = deferred<void>();
+      const readback = deferred<SharedGitHubPullRequest[]>();
+      github.listPullRequests.mockImplementationOnce(async () => {
+        started.resolve();
+        return readback.promise;
+      });
+      const delayed = deliverVerifiedPullRequest(github, input);
+      const rejected = expect(delayed).rejects.toMatchObject({ code: 'UNCERTAIN' });
+      await started.promise;
+      await deliverVerifiedPullRequest(github, { ...input, store: retryStore() });
+      input.clock.advanceMs(60_000);
+      readback.resolve([]);
+      await rejected;
+      expect(run().deliveryWriteClaims).not.toContain(prClaim);
+      expect(metadata()).toMatchObject({ attempts: 1, verifiedAt: expect.any(String) });
+      github.listPullRequests.mockResolvedValueOnce([]);
+      await expect(deliverVerifiedPullRequest(github, input)).rejects.toMatchObject({
+        code: 'UNCERTAIN',
+      });
+      expect(github.upsertPullRequest).toHaveBeenCalledTimes(1);
+    });
+
+    it('verifies a successful create before releasing its in-flight guard to an overlapping recovery', async () => {
+      const { github, input, retryStore, metadata } = fixture();
+      const started = deferred<void>();
+      const response = deferred<SharedGitHubPullRequest>();
+      github.upsertPullRequest.mockImplementationOnce((_scope, _pr, authorize) => {
+        authorize?.();
+        started.resolve();
+        return response.promise;
+      });
+      const first = deliverVerifiedPullRequest(github, input);
+      await started.promise;
+      input.clock.advanceMs(60_000);
+
+      const emptyReadback = deferred<SharedGitHubPullRequest[]>();
+      github.listPullRequests.mockImplementationOnce(() => emptyReadback.promise);
+      const delayed = deliverVerifiedPullRequest(github, { ...input, store: retryStore() });
+      const rejected = expect(delayed).rejects.toMatchObject({ code: 'UNCERTAIN' });
+      // Queue recovery's empty-readback continuation ahead of the successful POST response.
+      // Verification must keep the create guarded through both promise continuations.
+      emptyReadback.resolve([]);
+      response.resolve(remotePr);
+
+      await rejected;
+      await expect(first).resolves.toMatchObject({ deliveryPr: { prNumber: 54 } });
+      expect(github.upsertPullRequest).toHaveBeenCalledTimes(1);
+      expect(metadata()).toMatchObject({ attempts: 1, verifiedAt: expect.any(String) });
+    });
+
+    it('preserves authorization fencing between recovery readback and the next POST', async () => {
+      const { github, input, metadata } = fixture();
+      github.upsertPullRequest.mockImplementationOnce(transientFailure);
+      await expect(deliverVerifiedPullRequest(github, input)).rejects.toMatchObject({
+        code: 'EXTERNAL_UNAVAILABLE',
+      });
+      input.clock.advanceMs(60_000);
+      const retained = metadata();
+      github.listPullRequests.mockImplementationOnce(async () => {
+        input.authorize.mockImplementation(() => {
+          throw new GitHubFailure('FORBIDDEN', true);
+        });
+        return [];
+      });
+      await expect(deliverVerifiedPullRequest(github, input)).rejects.toMatchObject({
+        code: 'FORBIDDEN',
+      });
+      expect(github.upsertPullRequest).toHaveBeenCalledTimes(1);
+      expect(metadata()).toEqual(retained);
+    });
+
+    it('fences a delayed create authorization after another caller adopted the PR', async () => {
+      const { github, input, prs, metadata } = fixture();
+      const prepared = deferred<void>();
+      const authorizeCreate = deferred<void>();
+      const posted = vi.fn();
+      github.upsertPullRequest.mockImplementationOnce(async (_scope, _pr, authorize) => {
+        prepared.resolve();
+        await authorizeCreate.promise;
+        authorize?.();
+        posted();
+        return remotePr;
+      });
+      const delayed = deliverVerifiedPullRequest(github, input);
+      const rejected = expect(delayed).rejects.toMatchObject({ code: 'STALE_REVISION' });
+      await prepared.promise;
+      prs.push(remotePr);
+      await expect(deliverVerifiedPullRequest(github, input)).resolves.toMatchObject({
+        deliveryPr: { prNumber: 54 },
+      });
+      authorizeCreate.resolve();
+      await rejected;
+      expect(posted).not.toHaveBeenCalled();
+      expect(metadata()).toMatchObject({ attempts: 1, verifiedAt: expect.any(String) });
+    });
+
+    it('reads back a create conflict freshly and PATCHes the uniquely verified existing PR', async () => {
+      const { github, input, prs, run, metadata } = fixture();
+      github.upsertPullRequest.mockImplementationOnce(async (_scope, _pr, authorize) => {
+        authorize?.();
+        prs.push(remotePr);
+        throw new GitHubPullRequestCreateConflict();
+      });
+      await expect(deliverVerifiedPullRequest(github, input)).resolves.toMatchObject({
+        deliveryPr: { prNumber: 54, headSha },
+      });
+      expect(github.listPullRequests).toHaveBeenLastCalledWith(
+        input.scope,
+        remotePr.headBranch,
+        'main',
+        { fresh: true },
+      );
+      expect(github.upsertPullRequest.mock.calls.map(([, pr]) => pr.number)).toEqual([
+        undefined,
+        54,
+      ]);
+      expect(metadata()).toMatchObject({ attempts: 1, verifiedAt: expect.any(String) });
+      expect(run().deliveryWriteClaims).not.toContain(prClaim);
+    });
+
+    it('retains the consumed attempt when a conflict has no matching PR in fresh readback', async () => {
+      const { github, input, metadata } = fixture();
+      const conflict = new GitHubPullRequestCreateConflict();
+      github.upsertPullRequest.mockImplementationOnce(async (_scope, _pr, authorize) => {
+        authorize?.();
+        throw conflict;
+      });
+      await expect(deliverVerifiedPullRequest(github, input)).rejects.toBe(conflict);
+      expect(github.listPullRequests).toHaveBeenCalledTimes(2);
+      expect(metadata()).toMatchObject({ attempts: 1 });
+      expect(metadata()?.verifiedAt).toBeUndefined();
+      await expect(deliverVerifiedPullRequest(github, input)).rejects.toMatchObject({
+        code: 'UNCERTAIN',
+      });
+      expect(github.upsertPullRequest).toHaveBeenCalledTimes(1);
+      input.clock.advanceMs(60_000);
+      await expect(deliverVerifiedPullRequest(github, input)).resolves.toMatchObject({
+        deliveryPr: { prNumber: 54 },
+      });
+      expect(metadata()?.attempts).toBe(2);
+    });
+
+    it('does not deliver an unrelated validation failure even when a PR has become visible', async () => {
+      const { github, input, prs, metadata } = fixture();
+      const validation = new GitHubFailure('UNSUPPORTED_CAPABILITY', true);
+      github.upsertPullRequest.mockImplementationOnce(async (_scope, _pr, authorize) => {
+        authorize?.();
+        prs.push(remotePr);
+        throw validation;
+      });
+      await expect(deliverVerifiedPullRequest(github, input)).rejects.toBe(validation);
+      expect(github.listPullRequests).toHaveBeenCalledTimes(1);
+      expect(github.upsertPullRequest).toHaveBeenCalledTimes(1);
+      expect(metadata()?.attempts).toBe(1);
+      expect(metadata()?.verifiedAt).toBeUndefined();
+    });
+
+    it('keeps verified readback fenced when PATCH fails or returns an unverified response', async () => {
+      const { github, input, prs, run, metadata } = fixture();
+      prs.push(remotePr);
+      github.upsertPullRequest.mockImplementationOnce(transientFailure);
+      await expect(deliverVerifiedPullRequest(github, input)).rejects.toMatchObject({
+        code: 'EXTERNAL_UNAVAILABLE',
+      });
+      expect(metadata()).toMatchObject({ attempts: 0, verifiedAt: expect.any(String) });
+      expect(run().deliveryWriteClaims).not.toContain(prClaim);
+      input.clock.advanceMs(60_000);
+      github.listPullRequests.mockResolvedValueOnce([]);
+      await expect(deliverVerifiedPullRequest(github, input)).rejects.toMatchObject({
+        code: 'UNCERTAIN',
+      });
+      expect(github.upsertPullRequest).toHaveBeenCalledTimes(1);
+      github.upsertPullRequest.mockImplementationOnce(async (_scope, _pr, authorize) => {
+        authorize?.();
+        return { ...remotePr, number: 55, headSha: treeSha };
+      });
+      await expect(deliverVerifiedPullRequest(github, input)).rejects.toMatchObject({
+        code: 'UNCERTAIN',
+      });
+      expect(github.upsertPullRequest.mock.calls.every(([, pr]) => pr.number === 54)).toBe(true);
+      expect(metadata()?.attempts).toBe(0);
+      await expect(deliverVerifiedPullRequest(github, input)).resolves.toMatchObject({
+        deliveryPr: { prNumber: 54 },
+      });
+    });
+
+    it.each([
+      ['head branch', [{ ...remotePr, headBranch: 'postbox/run-another' }]],
+      ['base branch', [{ ...remotePr, baseBranch: 'release' }]],
+      ['pinned SHA', [{ ...remotePr, headSha: treeSha }]],
+      ['ambiguous identity', [remotePr, { ...remotePr, number: 55 }]],
+    ] as const)('rejects conflict readback with mismatched %s', async (_label, readback) => {
+      const { github, input, prs, metadata } = fixture();
+      github.upsertPullRequest.mockImplementationOnce(async (_scope, _pr, authorize) => {
+        authorize?.();
+        prs.push(...readback);
+        throw new GitHubPullRequestCreateConflict();
+      });
+      await expect(deliverVerifiedPullRequest(github, input)).rejects.toMatchObject({
+        code: 'CONFLICT',
+      });
+      expect(github.upsertPullRequest).toHaveBeenCalledTimes(1);
+      expect(metadata()?.attempts).toBe(1);
+      expect(metadata()?.verifiedAt).toBeUndefined();
+      input.clock.advanceMs(60_000);
+      await expect(deliverVerifiedPullRequest(github, input)).rejects.toMatchObject({
+        code: 'CONFLICT',
+      });
+      expect(github.upsertPullRequest).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not adopt or reset the budget for unrelated validation failures', async () => {
+      const { github, input, metadata } = fixture();
+      github.upsertPullRequest.mockImplementation(async (_scope, _pr, authorize) => {
+        authorize?.();
+        throw new GitHubFailure('UNSUPPORTED_CAPABILITY', true);
+      });
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        await expect(deliverVerifiedPullRequest(github, input)).rejects.toMatchObject({
+          code: 'UNSUPPORTED_CAPABILITY',
+        });
+        expect(metadata()?.attempts).toBe(attempt);
+        expect(github.listPullRequests).toHaveBeenCalledTimes(attempt);
+        input.clock.advanceMs(60_000);
+      }
+      await expect(deliverVerifiedPullRequest(github, input)).rejects.toMatchObject({
+        code: 'UNCERTAIN',
+      });
+      expect(metadata()?.attempts).toBe(3);
+      expect(github.upsertPullRequest).toHaveBeenCalledTimes(3);
+    });
+
+    it('persists exhausted-budget triage across retries and still adopts a later verified PR', async () => {
+      const { github, input, prs, retryStore, run, metadata } = fixture();
+      const patch = github.upsertPullRequest.getMockImplementation()!;
+      github.upsertPullRequest.mockImplementation(transientFailure);
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        if (attempt > 1) input.clock.advanceMs(60_000);
+        await expect(
+          deliverVerifiedPullRequest(github, { ...input, store: retryStore() }),
+        ).rejects.toMatchObject({ code: 'EXTERNAL_UNAVAILABLE' });
+        expect(metadata()?.attempts).toBe(attempt);
+      }
+      input.clock.advanceMs(59_999);
+      await expect(deliverVerifiedPullRequest(github, input)).rejects.toMatchObject({
+        code: 'UNCERTAIN',
+      });
+      expect(run().waitReason).not.toBe('waiting_on_operator_triage');
+      input.clock.advanceMs(1);
+      for (let reconciliation = 0; reconciliation < 3; reconciliation++) {
+        await expect(
+          deliverVerifiedPullRequest(github, { ...input, store: retryStore() }),
+        ).rejects.toMatchObject({ code: 'UNCERTAIN' });
+        expect(run().waitReason).toBe('waiting_on_operator_triage');
+        expect(metadata()?.attempts).toBe(3);
+        input.clock.advanceMs(60_000);
+      }
+      expect(github.upsertPullRequest).toHaveBeenCalledTimes(3);
+
+      prs.push(remotePr);
+      github.upsertPullRequest.mockImplementation(patch);
+      await expect(deliverVerifiedPullRequest(github, input)).resolves.toMatchObject({
+        deliveryPr: { prNumber: 54, headSha },
+      });
+      expect(github.upsertPullRequest.mock.calls.map(([, pr]) => pr.number)).toEqual([
+        undefined,
+        undefined,
+        undefined,
+        54,
+      ]);
+      expect(metadata()).toMatchObject({ attempts: 3, verifiedAt: expect.any(String) });
+      expect(run().deliveryWriteClaims).not.toContain(prClaim);
     });
   });
 });

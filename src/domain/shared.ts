@@ -158,6 +158,7 @@ export interface SharedGitHubExtendedApi {
     scope: SharedRepositoryIdentity,
     headBranch: string,
     baseBranch: string,
+    options?: { fresh?: boolean },
   ): Promise<SharedGitHubPullRequest[]>;
   upsertPullRequest?(
     scope: SharedRepositoryIdentity,
@@ -540,6 +541,18 @@ export interface SharedRunRecord {
   questions?: GitHubQuestionThread[];
   qaReports?: QaVerificationReport[];
   deliveryPr?: DeliveryPullRequest;
+  /** Retained identities require readback before another create can be attempted. */
+  deliveryWriteClaims?: string[];
+  /** PR-only recovery state; verified entries fence delayed empty readbacks after cleanup. */
+  deliveryWriteClaimMetadata?: Record<
+    string,
+    {
+      claimedAt: string;
+      attempts: number;
+      attemptId?: string;
+      verifiedAt?: string;
+    }
+  >;
   deliveryCiReworkCount?: number;
   followUpIssues?: FollowUpIssueRecord[];
   coordination?: SharedCoordinationState;
