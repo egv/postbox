@@ -396,6 +396,22 @@ export const CrossCrewPeerDisplaySchema = Type.Object(
 );
 export type CrossCrewPeerDisplay = Static<typeof CrossCrewPeerDisplaySchema>;
 
+/** Counts cover the full validated ledger, before either dependency display budget. */
+export const CrossCrewDependencyGroupSchema = Type.Object(
+  {
+    peerRunId: crossCrewIdentifier,
+    direction: literals(['upstream', 'downstream']),
+    gitMode: literals(['wait_only', 'rebase_onto_peer']),
+    state: literals(['waiting', 'satisfied', 'upstream_failed']),
+    // Distinct dependent task IDs; rows without a task never contribute to this count.
+    dependentTaskCount: Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }),
+    runWideDependencyCount: Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }),
+    peerDisplay: Type.Optional(CrossCrewPeerDisplaySchema),
+  },
+  { additionalProperties: false },
+);
+export type CrossCrewDependencyGroup = Static<typeof CrossCrewDependencyGroupSchema>;
+
 export const CrossCrewSummarySchema = Type.Object(
   {
     pacts: Type.Array(
@@ -433,6 +449,10 @@ export const CrossCrewSummarySchema = Type.Object(
         { additionalProperties: false },
       ),
       { maxItems: CROSS_CREW_SUMMARY_LIMITS.entries },
+    ),
+    // Optional so stored projections and clients that only know depId rows remain valid.
+    dependencyGroups: Type.Optional(
+      Type.Array(CrossCrewDependencyGroupSchema, { maxItems: CROSS_CREW_SUMMARY_LIMITS.entries }),
     ),
     conflictWarnings: Type.Array(
       Type.Object(

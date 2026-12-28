@@ -254,6 +254,221 @@ it('cached issue preview contracts remain optional and reject unbounded or stora
   }
 });
 
+it('grouped dependency contracts remain optional and strictly bound counts, peer metadata and groups', () => {
+  const legacy = { pacts: [], dependencies: [], conflictWarnings: [] };
+  const group = {
+    peerRunId: 'peer-run',
+    direction: 'upstream',
+    gitMode: 'wait_only',
+    state: 'waiting',
+    dependentTaskCount: 2,
+    runWideDependencyCount: 1,
+    peerDisplay: {
+      runId: 'peer-run',
+      repo: 'owner/repo',
+      issueNumber: 7,
+      issueUrl: 'https://github.com/owner/repo/issues/7',
+    },
+  };
+  expect(Value.Check(CrossCrewSummarySchema, legacy)).toBe(true);
+  expect(Value.Check(CrossCrewSummarySchema, { ...legacy, dependencyGroups: [group] })).toBe(true);
+  expect(
+    Value.Check(CrossCrewSummarySchema, {
+      ...legacy,
+      dependencyGroups: Array.from({ length: 50 }, (_, index) => ({
+        ...group,
+        peerRunId: `peer-${index}`,
+      })),
+    }),
+  ).toBe(true);
+  for (const invalid of [
+    { ...group, dependentTaskCount: -1 },
+    { ...group, dependentTaskCount: 1.5 },
+    { ...group, dependentTaskCount: Number.MAX_SAFE_INTEGER + 1 },
+    { ...group, dependentTaskCount: '2' },
+    { ...group, dependentTaskCount: undefined },
+    { ...group, runWideDependencyCount: -1 },
+    { ...group, runWideDependencyCount: 0.5 },
+    { ...group, runWideDependencyCount: Number.MAX_SAFE_INTEGER + 1 },
+    { ...group, runWideDependencyCount: undefined },
+    { ...group, direction: 'sideways' },
+    { ...group, gitMode: 'unknown' },
+    { ...group, state: 'cancelled' },
+    { ...group, peerRunId: 'private prose' },
+    { ...group, peerRunId: 'p'.repeat(129) },
+    { ...group, depId: 'internal-id' },
+    { ...group, dependentTaskIds: ['internal-task'] },
+    { ...group, tenantId: 'private-tenant' },
+    { ...group, peerDisplay: { ...group.peerDisplay, brief: 'PRIVATE_BRIEF' } },
+    { ...group, peerDisplay: { ...group.peerDisplay, issueNumber: 0 } },
+  ]) {
+    expect(Value.Check(CrossCrewSummarySchema, { ...legacy, dependencyGroups: [invalid] })).toBe(
+      false,
+    );
+  }
+  expect(
+    Value.Check(CrossCrewSummarySchema, {
+      ...legacy,
+      dependencyGroups: Array.from({ length: 51 }, () => group),
+    }),
+  ).toBe(false);
+  for (const counts of [
+    { dependentTaskCount: 0, runWideDependencyCount: 2 },
+    { dependentTaskCount: 2, runWideDependencyCount: 0 },
+  ]) {
+    expect(
+      Value.Check(CrossCrewSummarySchema, {
+        ...legacy,
+        dependencyGroups: [{ ...group, ...counts }],
+      }),
+    ).toBe(true);
+  }
+});
+
+it.each(['memory', 'sqlite'] as const)(
+  'grouped dependency HTTP counts distinct tasks and run-wide rows across directions on %s',
+  async (backend) => {
+    const shared = await crossCrewHttpHarness('scope', backend);
+    try {
+      shared.dependency('dep-a', { dependentTaskId: 'task-a' });
+      shared.dependency('dep-b', { dependentTaskId: 'task-a', upstreamTaskId: 'other-task' });
+      shared.dependency('dep-c', { dependentTaskId: 'task-b' });
+      shared.dependency('dep-d');
+      shared.dependency('dep-e');
+      shared.dependency('dep-f', { dependentTaskId: 'task-a', gitMode: 'rebase_onto_peer' });
+      shared.dependency('dep-g', { dependentTaskId: 'task-a', state: 'satisfied' });
+      shared.dependency('dep-h', { state: 'upstream_failed' });
+      shared.dependency('dep-i', {
+        dependentRunId: 'summary-peer',
+        upstreamRunId: shared.run.runId,
+        dependentTaskId: 'task-a',
+      });
+      shared.dependency('dep-cancelled', { state: 'cancelled' });
+      const readDependencies = shared.store.listCrossCrewDependencies.bind(shared.store);
+      const rows = [
+        ...readDependencies(tenant, 'scope', { dependentRunId: shared.run.runId }),
+        ...readDependencies(tenant, 'scope', { upstreamRunId: shared.run.runId }),
+      ];
+      // Both ledger reads deliberately overlap, including repeated task and run-wide rows.
+      const ledger = vi
+        .spyOn(shared.store, 'listCrossCrewDependencies')
+        .mockReturnValue([...rows, ...rows]);
+      const board = await shared.board();
+      expect(board.statusCode).toBe(200);
+      const summary = board.json().crossCrew;
+      expect(summary.dependencies.map(({ depId }: { depId: string }) => depId)).toEqual([
+        'dep-a',
+        'dep-b',
+        'dep-c',
+        'dep-d',
+        'dep-e',
+        'dep-f',
+        'dep-g',
+        'dep-h',
+        'dep-i',
+      ]);
+      expect(summary.dependencyGroups).toEqual([
+        {
+          peerRunId: 'summary-peer',
+          direction: 'downstream',
+          gitMode: 'wait_only',
+          state: 'waiting',
+          dependentTaskCount: 1,
+          runWideDependencyCount: 0,
+        },
+        {
+          peerRunId: 'summary-peer',
+          direction: 'upstream',
+          gitMode: 'rebase_onto_peer',
+          state: 'waiting',
+          dependentTaskCount: 1,
+          runWideDependencyCount: 0,
+        },
+        {
+          peerRunId: 'summary-peer',
+          direction: 'upstream',
+          gitMode: 'wait_only',
+          state: 'satisfied',
+          dependentTaskCount: 1,
+          runWideDependencyCount: 0,
+        },
+        {
+          peerRunId: 'summary-peer',
+          direction: 'upstream',
+          gitMode: 'wait_only',
+          state: 'upstream_failed',
+          dependentTaskCount: 0,
+          runWideDependencyCount: 1,
+        },
+        {
+          peerRunId: 'summary-peer',
+          direction: 'upstream',
+          gitMode: 'wait_only',
+          state: 'waiting',
+          dependentTaskCount: 2,
+          runWideDependencyCount: 2,
+        },
+      ]);
+      ledger.mockReturnValue([...rows].reverse());
+      const reordered = await shared.board();
+      expect(reordered.json().crossCrew).toEqual(summary);
+      const snapshot = await shared.snapshot();
+      expect(
+        snapshot
+          .json()
+          .buckets.active.find(({ runId }: { runId: string }) => runId === shared.run.runId)
+          .crossCrew,
+      ).toEqual(summary);
+      expect(Value.Check(CrossCrewSummarySchema, summary)).toBe(true);
+      expect(board.body).not.toContain('dependentTaskId');
+      expect(board.body).not.toContain('PRIVATE_DEP_');
+    } finally {
+      vi.restoreAllMocks();
+      await shared.close();
+    }
+  },
+);
+
+it('grouped dependency HTTP counts all rows before independently limiting records and groups', async () => {
+  const shared = await crossCrewHttpHarness();
+  try {
+    for (let index = 59; index >= 0; index--) {
+      shared.dependency(`a-dep-${String(index).padStart(3, '0')}`, {
+        dependentTaskId: `task-${index}`,
+      });
+    }
+    for (let index = 50; index >= 0; index--) {
+      const peerRunId = `z-peer-${String(index).padStart(3, '0')}`;
+      shared.seed(peerRunId);
+      shared.dependency(`z-dep-${index}`, { upstreamRunId: peerRunId });
+    }
+    const board = await shared.board();
+    expect(board.statusCode).toBe(200);
+    const summary = board.json().crossCrew;
+    expect(summary.dependencies).toHaveLength(50);
+    expect(summary.dependencyGroups).toHaveLength(50);
+    expect(summary.dependencyGroups[0]).toEqual({
+      peerRunId: 'summary-peer',
+      direction: 'upstream',
+      gitMode: 'wait_only',
+      state: 'waiting',
+      dependentTaskCount: 60,
+      runWideDependencyCount: 0,
+    });
+    expect(summary.dependencyGroups.at(-1)).toEqual({
+      peerRunId: 'z-peer-048',
+      direction: 'upstream',
+      gitMode: 'wait_only',
+      state: 'waiting',
+      dependentTaskCount: 0,
+      runWideDependencyCount: 1,
+    });
+    expect(Value.Check(CrossCrewSummarySchema, summary)).toBe(true);
+  } finally {
+    await shared.close();
+  }
+});
+
 it.each(
   (['memory', 'sqlite'] as const).flatMap((backend) =>
     (['fresh', 'stale', 'absent'] as const).map((cacheState) => ({ backend, cacheState })),
@@ -359,6 +574,7 @@ it.each(
         }
         expect(board.crossCrew?.pacts[0]).toHaveProperty('peerDisplay', expectedPeer);
         expect(board.crossCrew?.dependencies[0]).toHaveProperty('peerDisplay', expectedPeer);
+        expect(board.crossCrew?.dependencyGroups?.[0]).toHaveProperty('peerDisplay', expectedPeer);
         expect(board.crossCrew?.conflictWarnings[0]).toHaveProperty('peerDisplay', expectedPeer);
         for (const response of [boardResponse, snapshotResponse]) {
           for (const privateValue of [
@@ -491,6 +707,32 @@ it.each(['scope', 'owner/repository'])(
             state: 'upstream_failed',
           },
         ],
+        dependencyGroups: [
+          {
+            peerRunId: 'summary-peer',
+            direction: 'downstream',
+            gitMode: 'rebase_onto_peer',
+            state: 'satisfied',
+            dependentTaskCount: 0,
+            runWideDependencyCount: 1,
+          },
+          {
+            peerRunId: 'summary-peer',
+            direction: 'upstream',
+            gitMode: 'wait_only',
+            state: 'upstream_failed',
+            dependentTaskCount: 0,
+            runWideDependencyCount: 1,
+          },
+          {
+            peerRunId: 'summary-peer',
+            direction: 'upstream',
+            gitMode: 'wait_only',
+            state: 'waiting',
+            dependentTaskCount: 0,
+            runWideDependencyCount: 1,
+          },
+        ],
         conflictWarnings: [
           { peerRunId: 'summary-peer', paths: ['src/a.ts', 'src/z.ts'], reportedAt: shared.now },
         ],
@@ -551,6 +793,7 @@ it.each(['memory', 'sqlite'] as const)(
       const expected = {
         pacts: [],
         dependencies: [],
+        dependencyGroups: [],
         conflictWarnings: [{ peerRunId: 'summary-peer', paths: [], reportedAt: shared.now }],
       };
       expect(board.json().crossCrew).toEqual(expected);
@@ -631,6 +874,21 @@ it.each(['scope', 'owner/repository'])(
         shared.store.putSharedRun(metadata as SharedRunRecord);
         expect((await shared.board()).json()).toEqual(before);
       }
+      shared.dependency('visible-dep', { dependentTaskId: 'visible-task' });
+      const visible = await shared.board();
+      expect(visible.json().crossCrew.dependencyGroups).toEqual([
+        {
+          peerRunId: 'summary-peer',
+          direction: 'upstream',
+          gitMode: 'wait_only',
+          state: 'waiting',
+          dependentTaskCount: 1,
+          runWideDependencyCount: 0,
+        },
+      ]);
+      expect(
+        visible.json().crossCrew.dependencies.map(({ depId }: { depId: string }) => depId),
+      ).toEqual(['visible-dep']);
     } finally {
       await shared.close();
     }
@@ -666,6 +924,16 @@ it('cross-crew summary HTTP bounds arrays, paths and strings and publishes a str
     expect(summary).toBeDefined();
     expect(summary.pacts).toHaveLength(50);
     expect(summary.dependencies).toHaveLength(50);
+    expect(summary.dependencyGroups).toEqual([
+      {
+        peerRunId: 'summary-peer',
+        direction: 'upstream',
+        gitMode: 'wait_only',
+        state: 'waiting',
+        dependentTaskCount: 0,
+        runWideDependencyCount: 60,
+      },
+    ]);
     expect(summary.conflictWarnings).toHaveLength(50);
     expect(summary.pacts[0].pactId).toBe('pact-000');
     expect(summary.dependencies[0].depId).toBe('dep-000');

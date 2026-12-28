@@ -9,6 +9,7 @@ import {
   MissionControlSnapshotSchema,
   RunBoardProjectionSchema,
   CROSS_CREW_SUMMARY_LIMITS,
+  CrossCrewDependencyGroupSchema,
   CrossCrewSummarySchema,
   IssueMetadataSchema,
   ISSUE_METADATA_LIMITS,
@@ -557,7 +558,26 @@ function publicCrossCrewSummary(
     if (Value.Check(CrossCrewSummarySchema.properties.conflictWarnings.items, entry))
       summary.conflictWarnings.push(entry);
   }
-  return summary.pacts.length || summary.dependencies.length || summary.conflictWarnings.length
+  if (Array.isArray(value.dependencyGroups)) {
+    summary.dependencyGroups = [];
+    // Keep service aggregation intact and reuse legacy peer aliases before adding new peers.
+    for (const group of entries(value.dependencyGroups)) {
+      const entry = {
+        peerRunId: peer(group.peerRunId),
+        direction: group.direction,
+        gitMode: group.gitMode,
+        state: group.state,
+        dependentTaskCount: group.dependentTaskCount,
+        runWideDependencyCount: group.runWideDependencyCount,
+        ...display(group),
+      };
+      if (Value.Check(CrossCrewDependencyGroupSchema, entry)) summary.dependencyGroups.push(entry);
+    }
+  }
+  return summary.pacts.length ||
+    summary.dependencies.length ||
+    summary.dependencyGroups?.length ||
+    summary.conflictWarnings.length
     ? summary
     : undefined;
 }

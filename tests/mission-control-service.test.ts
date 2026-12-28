@@ -670,6 +670,140 @@ function crossCrewFixture(scope = 'scope', currentTenant = tenant) {
   return { store, now, nowMs, at, run, seed, pact, dependency, read };
 }
 
+it('cross-crew groups distinct tasks and run-wide dependencies after deduplicating ledger reads', () => {
+  const { store, run, seed, dependency, read } = crossCrewFixture();
+  seed('other-peer');
+  const rows = [
+    dependency('task-a-1', { dependentTaskId: 'task-a', upstreamTaskId: 'upstream-a' }),
+    dependency('task-a-2', { dependentTaskId: 'task-a', upstreamTaskId: 'upstream-b' }),
+    dependency('task-b', { dependentTaskId: 'task-b' }),
+    dependency('run-wide-a'),
+    dependency('run-wide-b', { upstreamTaskId: 'upstream-a' }),
+    dependency('other-peer-task', { upstreamRunId: 'other-peer', dependentTaskId: 'task-a' }),
+  ];
+  const expected = [
+    {
+      peerRunId: 'other-peer',
+      direction: 'upstream',
+      gitMode: 'wait_only',
+      state: 'waiting',
+      dependentTaskCount: 1,
+      runWideDependencyCount: 0,
+    },
+  ];
+  for (const direction of ['downstream', 'upstream'] as const) {
+    for (const gitMode of ['rebase_onto_peer', 'wait_only'] as const) {
+      for (const state of ['satisfied', 'upstream_failed', 'waiting'] as const) {
+        const baseGroup =
+          direction === 'upstream' && gitMode === 'wait_only' && state === 'waiting';
+        if (!baseGroup)
+          rows.push(
+            dependency(`${direction}-${gitMode}-${state}`, {
+              dependentRunId: direction === 'upstream' ? run.runId : 'peer-run',
+              upstreamRunId: direction === 'upstream' ? 'peer-run' : run.runId,
+              dependentTaskId: 'task-a',
+              gitMode,
+              state,
+            }),
+          );
+        expected.push({
+          peerRunId: 'peer-run',
+          direction,
+          gitMode,
+          state,
+          dependentTaskCount: baseGroup ? 2 : 1,
+          runWideDependencyCount: baseGroup ? 2 : 0,
+        });
+      }
+    }
+  }
+  const query = vi
+    .spyOn(store, 'listCrossCrewDependencies')
+    .mockReturnValue([...rows, rows[0]!, rows[3]!].reverse());
+  const summary = read()!;
+  expect(summary.dependencyGroups).toEqual(expected);
+  expect(summary.dependencies).toHaveLength(rows.length);
+  expect(summary.dependencies.map(({ depId }) => depId)).toEqual(
+    rows.map(({ depId }) => depId).sort(),
+  );
+  expect(summary.dependencies.find(({ depId }) => depId === 'task-a-1')).toEqual({
+    depId: 'task-a-1',
+    peerRunId: 'peer-run',
+    direction: 'upstream',
+    gitMode: 'wait_only',
+    state: 'waiting',
+  });
+  expect(Value.Check(CrossCrewSummarySchema, summary)).toBe(true);
+  query.mockReturnValue([...rows, rows[3]!, rows[0]!]);
+  expect(read()).toEqual(summary);
+});
+
+it.each([49, 50, 51])(
+  'cross-crew applies the group display limit after counting all rows across %s peers',
+  (peerCount) => {
+    const { store, seed, dependency, read } = crossCrewFixture();
+    const rows: CrossCrewDependency[] = [];
+    const expected = [];
+    for (let peerIndex = 0; peerIndex < peerCount; peerIndex += 1) {
+      const peerRunId = `group-peer-${String(peerIndex).padStart(3, '0')}`;
+      seed(peerRunId);
+      const taskCount = peerIndex === 0 ? 60 : 1;
+      for (let taskIndex = 0; taskIndex < taskCount; taskIndex += 1)
+        rows.push(
+          dependency(`${peerRunId}-dep-${String(taskIndex).padStart(3, '0')}`, {
+            upstreamRunId: peerRunId,
+            dependentTaskId: `task-${taskIndex}`,
+          }),
+        );
+      rows.push(dependency(`${peerRunId}-run-wide`, { upstreamRunId: peerRunId }));
+      expected.push({
+        peerRunId,
+        direction: 'upstream',
+        gitMode: 'wait_only',
+        state: 'waiting',
+        dependentTaskCount: taskCount,
+        runWideDependencyCount: 1,
+      });
+    }
+    const query = vi.spyOn(store, 'listCrossCrewDependencies').mockReturnValue([...rows].reverse());
+    const summary = read()!;
+    expect(summary.dependencyGroups).toEqual(expected.slice(0, 50));
+    expect(summary.dependencies).toHaveLength(50);
+    expect(summary.dependencies.every(({ peerRunId }) => peerRunId === 'group-peer-000')).toBe(
+      true,
+    );
+    query.mockReturnValue(rows);
+    expect(read()).toEqual(summary);
+  },
+);
+
+it('cross-crew keeps internal task references private and never counts malformed references as run-wide', () => {
+  const { store, dependency, read } = crossCrewFixture();
+  const rows = [
+    dependency('valid-task', { dependentTaskId: 'private/task-reference' }),
+    dependency('repeated-task', { dependentTaskId: 'private/task-reference' }),
+    dependency('run-wide'),
+    ...['', null, 123, {}, 'x'.repeat(129)].map((dependentTaskId, index) =>
+      dependency(`malformed-task-${index}`, { dependentTaskId } as Partial<CrossCrewDependency>),
+    ),
+  ];
+  vi.spyOn(store, 'listCrossCrewDependencies').mockReturnValue(rows);
+  const summary = read()!;
+  expect(summary.dependencies).toHaveLength(rows.length);
+  expect(summary.dependencyGroups).toEqual([
+    {
+      peerRunId: 'peer-run',
+      direction: 'upstream',
+      gitMode: 'wait_only',
+      state: 'waiting',
+      dependentTaskCount: 1,
+      runWideDependencyCount: 1,
+    },
+  ]);
+  expect(JSON.stringify(summary)).not.toContain('private/task-reference');
+  expect(JSON.stringify(summary)).not.toContain('dependentTaskId');
+});
+
 it.each(['fresh', 'stale', 'absent'] as const)(
   'cached issue service projections are store-only with %s entries',
   async (cacheState) => {
@@ -842,8 +976,13 @@ it('cached peer display bounds prose and revalidates every cache identity field'
   };
   store.putIssueMetadata(record);
   const summary = read(metadata)!;
-  const entries = [...summary.pacts, ...summary.dependencies, ...summary.conflictWarnings];
-  expect(entries).toHaveLength(3);
+  const entries = [
+    ...summary.pacts,
+    ...summary.dependencies,
+    ...summary.dependencyGroups!,
+    ...summary.conflictWarnings,
+  ];
+  expect(entries).toHaveLength(4);
   for (const entry of entries) {
     const preview = entry.peerDisplay!.issueMetadata!;
     expect(preview.title.length).toBe(ISSUE_METADATA_LIMITS.titleLength);
@@ -871,7 +1010,12 @@ it('cached peer display bounds prose and revalidates every cache identity field'
   ]) {
     cache.mockReturnValue({ ...record, ...override });
     const result = read(metadata)!;
-    for (const entry of [...result.pacts, ...result.dependencies, ...result.conflictWarnings]) {
+    for (const entry of [
+      ...result.pacts,
+      ...result.dependencies,
+      ...result.dependencyGroups!,
+      ...result.conflictWarnings,
+    ]) {
       expect(entry.peerDisplay).toEqual({
         runId: 'peer-run',
         repo: 'owner/repo',
@@ -953,6 +1097,16 @@ it.each([
           state: 'waiting',
         },
       ],
+      dependencyGroups: [
+        {
+          peerRunId: 'peer-run',
+          direction: 'upstream',
+          gitMode: 'wait_only',
+          state: 'waiting',
+          dependentTaskCount: 0,
+          runWideDependencyCount: 1,
+        },
+      ],
       conflictWarnings: [{ peerRunId: 'peer-run', paths: ['src/a.ts'], reportedAt: now }],
     });
     expect(pactQuery).toHaveBeenCalledTimes(1);
@@ -1032,6 +1186,14 @@ it('cross-crew includes live and recent terminal pacts and deduplicates both dep
       gitMode,
       state,
     })),
+    dependencyGroups: [deps[1]!, deps[2]!, deps[0]!].map(({ dependentRunId, gitMode, state }) => ({
+      peerRunId: 'peer-run',
+      direction: dependentRunId === run.runId ? 'upstream' : 'downstream',
+      gitMode,
+      state,
+      dependentTaskCount: 0,
+      runWideDependencyCount: 1,
+    })),
     conflictWarnings: [],
   });
   expect(pactQuery).toHaveBeenCalledTimes(1);
@@ -1055,6 +1217,8 @@ it('cross-crew revalidates tenant, scope, participation and peer membership on e
     ...peers.map((targetRunId, index) => pact(`bad-peer-${index}`, { targetRunId })),
   ]);
   vi.spyOn(store, 'listCrossCrewDependencies').mockReturnValue([
+    dependency('visible', { tenantId: 'shared:other', dependentTaskId: 'foreign-task' }),
+    dependency('visible', { scopeId: 'other-scope', dependentTaskId: 'foreign-task' }),
     dependency('visible'),
     dependency('wrong-tenant', { tenantId: 'shared:other' }),
     dependency('wrong-scope', { scopeId: 'other-scope' }),
@@ -1064,6 +1228,16 @@ it('cross-crew revalidates tenant, scope, participation and peer membership on e
   const summary = read()!;
   expect(summary.pacts.map(({ pactId }) => pactId)).toEqual(['visible']);
   expect(summary.dependencies.map(({ depId }) => depId)).toEqual(['visible']);
+  expect(summary.dependencyGroups).toEqual([
+    {
+      peerRunId: 'peer-run',
+      direction: 'upstream',
+      gitMode: 'wait_only',
+      state: 'waiting',
+      dependentTaskCount: 0,
+      runWideDependencyCount: 1,
+    },
+  ]);
   const realGetSharedRun = store.getSharedRun.bind(store);
   const sharedLookup = vi
     .spyOn(store, 'getSharedRun')
@@ -1137,6 +1311,7 @@ it('cross-crew keeps validated warnings when private paths are withheld and igno
   ).toEqual({
     pacts: [],
     dependencies: [],
+    dependencyGroups: [],
     conflictWarnings: [
       { peerRunId: 'peer-run', paths: ['src/a.ts', 'src/z.ts'], reportedAt: now },
       { peerRunId: 'peer-run', paths: [], reportedAt: now },
@@ -1205,6 +1380,16 @@ it('cross-crew bounds and deterministically orders allowlisted output and reject
   const result = read(metadata)!;
   expect(result.pacts).toHaveLength(50);
   expect(result.dependencies).toHaveLength(50);
+  expect(result.dependencyGroups).toEqual([
+    {
+      peerRunId: 'peer-run',
+      direction: 'upstream',
+      gitMode: 'wait_only',
+      state: 'waiting',
+      dependentTaskCount: 0,
+      runWideDependencyCount: 60,
+    },
+  ]);
   expect(result.conflictWarnings).toHaveLength(50);
   expect(result.pacts.map(({ pactId }) => pactId)).toEqual(
     pacts.slice(0, 50).map(({ pactId }) => pactId),
@@ -1281,6 +1466,16 @@ it('cross-crew preserves generated ledger IDs and normalizes offset timestamps',
         peerRunId: 'peer-run',
         gitMode: 'wait_only',
         state: 'waiting',
+      },
+    ],
+    dependencyGroups: [
+      {
+        peerRunId: 'peer-run',
+        direction: 'upstream',
+        gitMode: 'wait_only',
+        state: 'waiting',
+        dependentTaskCount: 0,
+        runWideDependencyCount: 1,
       },
     ],
     conflictWarnings: [

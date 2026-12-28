@@ -17,6 +17,7 @@ import {
   type CrewHistoryResponse,
   type CrewStatsQuery,
   type CrewStatsResponse,
+  type CrossCrewDependencyGroup,
   type CrossCrewSummary,
   type CrossCrewPeerDisplay,
   type IssueMetadataPreview,
@@ -1098,8 +1099,8 @@ function cachedIssueMetadata(
   return Value.Check(IssueMetadataSchema, preview) ? preview : undefined;
 }
 
-/** Sort before limiting; duplicate query results never consume the display budget. */
-function boundedCrossCrewEntries<T>(entries: T[], key: (entry: T) => string): T[] {
+/** Deduplicate validated projections deterministically, without consuming a display budget. */
+function distinctCrossCrewEntries<T>(entries: T[], key: (entry: T) => string): T[] {
   const seen = new Set<string>();
   return entries
     .sort(
@@ -1111,8 +1112,12 @@ function boundedCrossCrewEntries<T>(entries: T[], key: (entry: T) => string): T[
       if (seen.has(id)) return false;
       seen.add(id);
       return true;
-    })
-    .slice(0, CROSS_CREW_SUMMARY_LIMITS.entries);
+    });
+}
+
+/** Sort before limiting; duplicate query results never consume the display budget. */
+function boundedCrossCrewEntries<T>(entries: T[], key: (entry: T) => string): T[] {
+  return distinctCrossCrewEntries(entries, key).slice(0, CROSS_CREW_SUMMARY_LIMITS.entries);
 }
 
 /**
@@ -1223,7 +1228,10 @@ export function buildCrossCrewSummary(
       continue;
     pacts.push({ ...entry, ...peerDisplay(peerRunId) });
   }
-  const dependencies: CrossCrewSummary['dependencies'] = [];
+  const dependencies: {
+    entry: CrossCrewSummary['dependencies'][number];
+    dependentTaskId: string | null | undefined;
+  }[] = [];
   const rows = [
     ...store.listCrossCrewDependencies(tenantId, scopeId, { dependentRunId: runId }),
     ...store.listCrossCrewDependencies(tenantId, scopeId, { upstreamRunId: runId }),
@@ -1241,7 +1249,52 @@ export function buildCrossCrewSummary(
       state: row.state,
     };
     if (Value.Check(crossCrewSchemas.dependencies.items, entry))
-      dependencies.push({ ...entry, ...peerDisplay(peerRunId) });
+      dependencies.push({
+        entry: { ...entry, ...peerDisplay(peerRunId) },
+        // Task references stay internal. Malformed references must not become run-wide counts.
+        dependentTaskId:
+          row.dependentTaskId === undefined
+            ? undefined
+            : typeof row.dependentTaskId === 'string' &&
+                Value.Check(crossCrewLookupKeySchema, row.dependentTaskId)
+              ? row.dependentTaskId
+              : null,
+      });
+  }
+  // Both ledger reads may contain the same depId. Deduplicate before counting or limiting.
+  const distinctDependencies = distinctCrossCrewEntries(dependencies, ({ entry }) => entry.depId);
+  const groupKey = ({
+    peerRunId,
+    direction,
+    gitMode,
+    state,
+  }: Omit<CrossCrewDependencyGroup, 'dependentTaskCount' | 'runWideDependencyCount'>) =>
+    JSON.stringify([peerRunId, direction, gitMode, state]);
+  const groups = new Map<string, { group: CrossCrewDependencyGroup; taskIds: Set<string> }>();
+  for (const { entry, dependentTaskId } of distinctDependencies) {
+    if (dependentTaskId === null) continue;
+    const key = groupKey(entry);
+    let aggregate = groups.get(key);
+    if (!aggregate) {
+      aggregate = {
+        group: {
+          peerRunId: entry.peerRunId,
+          direction: entry.direction,
+          gitMode: entry.gitMode,
+          state: entry.state,
+          dependentTaskCount: 0,
+          runWideDependencyCount: 0,
+          ...(entry.peerDisplay && { peerDisplay: entry.peerDisplay }),
+        },
+        taskIds: new Set<string>(),
+      };
+      groups.set(key, aggregate);
+    }
+    if (dependentTaskId === undefined) aggregate.group.runWideDependencyCount += 1;
+    else {
+      aggregate.taskIds.add(dependentTaskId);
+      aggregate.group.dependentTaskCount = aggregate.taskIds.size;
+    }
   }
   const conflictWarnings: CrossCrewSummary['conflictWarnings'] = [];
   const warnings: unknown = run.crossCrewConflictWarnings;
@@ -1261,7 +1314,13 @@ export function buildCrossCrewSummary(
   }
   const summary: CrossCrewSummary = {
     pacts: boundedCrossCrewEntries(pacts, ({ pactId }) => pactId),
-    dependencies: boundedCrossCrewEntries(dependencies, ({ depId }) => depId),
+    dependencies: distinctDependencies
+      .slice(0, CROSS_CREW_SUMMARY_LIMITS.entries)
+      .map(({ entry }) => entry),
+    dependencyGroups: boundedCrossCrewEntries(
+      [...groups.values()].map(({ group }) => group),
+      groupKey,
+    ),
     conflictWarnings: boundedCrossCrewEntries(
       conflictWarnings,
       ({ peerRunId, reportedAt, paths }) => JSON.stringify([peerRunId, reportedAt, paths]),

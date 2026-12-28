@@ -1175,6 +1175,7 @@ it.each(['anonymous Observer', 'cookie-only portal viewer'])(
       const expected = {
         pacts: [],
         dependencies: [],
+        dependencyGroups: [],
         conflictWarnings: [{ peerRunId: 'peer-1', paths: [], reportedAt: now }],
       };
       expect(snapshot.json().buckets.active).toHaveLength(1);
@@ -1222,6 +1223,182 @@ it('omits missing cross-crew summaries on both public JSON routes', async () => 
     await fixture.close();
   }
 });
+
+it('public dependency groups retain counts and peer aliases while rejecting malformed groups', async () => {
+  const fixture = await crossCrewProjectionFixture();
+  try {
+    const { shared, runId } = fixture;
+    shared.services.config.missionControlPublicScopes = ['scope'];
+    const group = {
+      peerRunId: 'private-group-peer',
+      direction: 'upstream',
+      gitMode: 'wait_only',
+      state: 'waiting',
+      dependentTaskCount: 3,
+      runWideDependencyCount: 2,
+    };
+    fixture.setSummary({
+      pacts: [],
+      dependencies: [{ ...group, depId: 'private-dependency-id' }],
+      dependencyGroups: [
+        null,
+        { ...group, direction: 'sideways' },
+        { ...group, gitMode: 'private-mode' },
+        { ...group, state: 'cancelled' },
+        { ...group, dependentTaskCount: -1 },
+        { ...group, dependentTaskCount: 1.5 },
+        { ...group, dependentTaskCount: Number.MAX_SAFE_INTEGER + 1 },
+        { ...group, runWideDependencyCount: -1 },
+        { ...group, runWideDependencyCount: 1.5 },
+        { ...group, runWideDependencyCount: Number.MAX_SAFE_INTEGER + 1 },
+        { ...group, runWideDependencyCount: '2' },
+        { ...group, peerRunId: {} },
+        { ...group, dependentTaskCount: undefined },
+        {
+          ...group,
+          dependentTaskIds: ['PRIVATE_TASK'],
+          tenantId: 'PRIVATE_TENANT',
+          satisfiedBranch: 'PRIVATE_BRANCH',
+        },
+        { ...group, direction: 'downstream', gitMode: 'rebase_onto_peer', state: 'satisfied' },
+      ],
+      conflictWarnings: [],
+    });
+    for (const url of ['/mission-control/data', `/mission-control/runs/${runId}/board`]) {
+      const response = await shared.app.inject(url);
+      expect(response.statusCode, response.body).toBe(200);
+      const board = url.endsWith('/data') ? response.json().buckets.active[0] : response.json();
+      expect(board.crossCrew.dependencyGroups).toEqual([
+        { ...group, peerRunId: 'peer-1' },
+        {
+          ...group,
+          peerRunId: 'peer-1',
+          direction: 'downstream',
+          gitMode: 'rebase_onto_peer',
+          state: 'satisfied',
+        },
+      ]);
+      expect(board.crossCrew.dependencies).toEqual([
+        {
+          depId: 'dependency-1',
+          peerRunId: 'peer-1',
+          direction: 'upstream',
+          gitMode: 'wait_only',
+          state: 'waiting',
+        },
+      ]);
+      expect(response.body).not.toContain('private-group-peer');
+      expect(response.body).not.toContain('PRIVATE_');
+    }
+    fixture.setSummary({
+      pacts: [],
+      dependencies: [],
+      dependencyGroups: Array.from({ length: 51 }, (_, index) => ({
+        ...group,
+        peerRunId: `private-group-peer-${index}`,
+        dependentTaskCount: 0,
+        runWideDependencyCount: 1,
+      })),
+      conflictWarnings: [],
+    });
+    for (const url of ['/mission-control/data', `/mission-control/runs/${runId}/board`]) {
+      const response = await shared.app.inject(url);
+      expect(response.statusCode, response.body).toBe(200);
+      const board = url.endsWith('/data') ? response.json().buckets.active[0] : response.json();
+      expect(board.crossCrew.dependencyGroups).toHaveLength(50);
+      expect(board.crossCrew.dependencyGroups[49]).toEqual({
+        ...group,
+        peerRunId: 'peer-50',
+        dependentTaskCount: 0,
+        runWideDependencyCount: 1,
+      });
+      expect(board.crossCrew.dependencies).toEqual([]);
+    }
+  } finally {
+    await fixture.close();
+  }
+});
+
+it.each(['anonymous Observer', 'cookie-only portal viewer', 'scoped bearer viewer'])(
+  'public dependency groups disclose only permitted peer metadata for %s',
+  async (viewer) => {
+    const fixture = await crossCrewProjectionFixture();
+    try {
+      const { shared, portalApp, runId, hiddenRunId, seed, now } = fixture;
+      const visiblePeer = seed('scope');
+      shared.store.putSharedRun({
+        ...shared.store.getSharedRun(tenant, visiblePeer)!,
+        projection: { parentIssueNumber: 42, tasks: {}, intents: [] },
+      });
+      const foreignTenantPeer = newId();
+      shared.store.insertTenant({ id: 'shared:other', name: 'Other', createdAt: now });
+      shared.store.insertCrewRun({
+        ...shared.store.getCrewRun(tenant, visiblePeer)!,
+        tenantId: 'shared:other',
+        id: foreignTenantPeer,
+      });
+      shared.store.putSharedRun({
+        ...shared.store.getSharedRun(tenant, visiblePeer)!,
+        tenantId: 'shared:other',
+        runId: foreignTenantPeer,
+      });
+      const peerDisplay = {
+        runId: hiddenRunId,
+        repo: 'owner/repo',
+        issueNumber: 42,
+        issueUrl: 'https://github.com/owner/repo/issues/42',
+        issueMetadata: { ...previewMetadata(42, now), nextRefreshAt: 'PRIVATE_REFRESH' },
+      };
+      fixture.setSummary({
+        pacts: [],
+        dependencies: [],
+        dependencyGroups: [visiblePeer, hiddenRunId, foreignTenantPeer].map((peerRunId) => ({
+          peerRunId,
+          direction: 'upstream',
+          gitMode: 'wait_only',
+          state: 'waiting',
+          dependentTaskCount: 2,
+          runWideDependencyCount: 1,
+          peerDisplay,
+        })),
+        conflictWarnings: [],
+      });
+      const cookieOnly = viewer === 'cookie-only portal viewer';
+      const anonymous = viewer === 'anonymous Observer';
+      shared.services.config.missionControlPublicScopes = anonymous ? ['scope'] : [];
+      const app = cookieOnly ? portalApp : shared.app;
+      const headers = cookieOnly
+        ? { cookie: 'postbox_portal_session=synthetic-cookie' }
+        : anonymous
+          ? {}
+          : { authorization: `Bearer ${tokens.operator}` };
+      for (const url of ['/mission-control/data', `/mission-control/runs/${runId}/board`]) {
+        const response = await app.inject({ url, headers });
+        expect(response.statusCode, response.body).toBe(200);
+        const board = url.endsWith('/data')
+          ? response.json().buckets.active.find((entry: { runId: string }) => entry.runId === runId)
+          : response.json();
+        const groups = board.crossCrew.dependencyGroups;
+        expect(groups.map((entry: { peerRunId: string }) => entry.peerRunId)).toEqual([
+          'peer-1',
+          'peer-2',
+          'peer-3',
+        ]);
+        expect(groups[0].peerDisplay).toEqual({
+          ...peerDisplay,
+          runId: visiblePeer,
+          issueMetadata: previewMetadata(42, now),
+        });
+        expect(groups[1]).not.toHaveProperty('peerDisplay');
+        expect(groups[2]).not.toHaveProperty('peerDisplay');
+        for (const canary of [hiddenRunId, foreignTenantPeer, 'PRIVATE_REFRESH', 'nextRefreshAt'])
+          expect(response.body).not.toContain(canary);
+      }
+    } finally {
+      await fixture.close();
+    }
+  },
+);
 
 it('withholds malformed cross-crew entries and normalizes untrusted peer labels on both public routes', async () => {
   const fixture = await crossCrewProjectionFixture();
@@ -1418,6 +1595,7 @@ it.each(
           for (const entry of [
             ...projection.crossCrew.pacts,
             ...projection.crossCrew.dependencies,
+            ...projection.crossCrew.dependencyGroups,
             ...projection.crossCrew.conflictWarnings,
           ]) {
             expect(entry.peerRunId).toBe('peer-1');
