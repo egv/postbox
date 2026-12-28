@@ -11,6 +11,8 @@ import { FakeClock } from '../../src/domain/clock';
 import type { SharedConfiguration, SharedPlannerProposal } from '../../src/domain/shared';
 import { buildApp } from '../../src/http/app';
 import { buildServices } from '../../src/services/container';
+import { CrossCrewBulletins } from '../../src/services/cross-crew-bulletins';
+import { sharedServiceAccess } from '../../src/services/shared-access';
 import { MemoryStore } from '../../src/store/memory';
 import { SqliteStore } from '../../src/store/sqlite/sqlite-store';
 import type { Store } from '../../src/store/store';
@@ -28,6 +30,8 @@ import {
 type RunnerInternals = {
   pool: WorktreeSlotPool;
   prepareTurnkeyRun: SharedRunner['prepareTurnkeyRun'];
+  jobs: Map<string, Parameters<SharedRunner['startExecution']>[0]>;
+  renew: SharedRunner['renew'];
 };
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -126,6 +130,7 @@ async function harness(kind: 'memory' | 'sqlite', oneSlotPerHost = false) {
   await app.ready();
   const requests: Array<{ operation: string; body: Record<string, unknown> }> = [];
   let loseNextResponse = false;
+  let loseNextCompletion = false;
   // Exercise the real HTTP schemas and services in process; never bind a socket.
   vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
@@ -145,6 +150,14 @@ async function harness(kind: 'memory' | 'sqlite', oneSlotPerHost = false) {
     if (operation === 'pact_respond' && response.statusCode === 200 && loseNextResponse) {
       loseNextResponse = false;
       throw new Error('simulated response lost after durable commit');
+    }
+    if (
+      operation === 'coordination_complete' &&
+      response.statusCode === 200 &&
+      loseNextCompletion
+    ) {
+      loseNextCompletion = false;
+      throw new Error('simulated completion lost after durable commit');
     }
     return new Response(response.body, {
       status: response.statusCode,
@@ -173,6 +186,7 @@ fs.writeSync(1, JSON.stringify({type:'result', subtype:'success', session_id:'fi
   const credentialFile = join(root, 'credential');
   await writeFile(credentialFile, tokens.contributor, { mode: 0o600 });
   const driver = new ClaudeCodeDriver({ executable });
+  const runProvider = driver.executeTurn.bind(driver);
   const executeTurn = vi.spyOn(driver, 'executeTurn');
   const events: Array<Readonly<Record<string, unknown>>> = [];
   function makeRunner(hostId: string, workspaceIds: string[]) {
@@ -321,7 +335,26 @@ fs.writeSync(1, JSON.stringify({type:'result', subtype:'success', session_id:'fi
     loseNextPactResponse: () => {
       loseNextResponse = true;
     },
+    loseNextCompletion: () => {
+      loseNextCompletion = true;
+    },
+    publishBulletin: (milestoneId: string) =>
+      sharedServiceAccess(
+        { credentialId: 'operator', userId: 'operator', poolId: null, tenantId: tenant },
+        'scope',
+        'reconcile',
+      )(() =>
+        new CrossCrewBulletins(store, clock, services.bus, tenant).publish({
+          scopeId: 'scope',
+          sourceRunId: newer,
+          milestoneId,
+          kind: 'peer_contract_changed',
+          summary: `Review peer milestone ${milestoneId}`,
+          paths: ['src/common/api.ts'],
+        }),
+      )[0]!,
     executeTurn,
+    runProvider,
     logs,
     enqueue,
     turn,
@@ -409,6 +442,116 @@ function expectAcknowledged(
 describe.each(['memory', 'sqlite'] as const)(
   '%s runner pact lifecycle through actual provider',
   (kind) => {
+    it('presents the claimed bulletin snapshot to the pact Planner before consuming it', async () => {
+      const h = await harness(kind);
+      const bulletin = h.publishBulletin('attached-to-pact');
+      await h.enqueue({ action: 'accept' });
+      await h.turn();
+      expect(h.pact().state).toBe('accepted');
+      const prompt = (await h.logs()).at(-1)!.prompt;
+      expect(prompt).toContain(bulletin.summary);
+      expect(prompt).toContain(bulletin.bulletinId);
+      expect(prompt).toContain('src/common/api.ts');
+      expect(h.metadata(h.older).pendingBulletins).toEqual([]);
+    });
+
+    it('completes and retries a bulletin-only turn, renews its snapshot and unblocks a queued pact', async () => {
+      const h = await harness(kind);
+      await h.enqueue({ action: 'accept' });
+      await h.turn();
+      const first = h.publishBulletin('bulletin-only');
+      let originalTasks = h.store.listTasks(h.older);
+      const originalReservations = h.store.listHeldReservations(tenant);
+      const internal = h.runner as unknown as RunnerInternals;
+      let secondPactId: string | undefined;
+      let laterId: string | undefined;
+      h.executeTurn.mockImplementationOnce(async (input) => {
+        const job = [...internal.jobs.values()].find(
+          (row) => row.assignment.kind === 'coordination' && !row.done && !row.fenced,
+        )!;
+        await internal.renew(job);
+        expect(job.fenced, JSON.stringify(h.events)).toBe(false);
+        const later = h.publishBulletin('arrived-during-execution');
+        laterId = later.bulletinId;
+        const planner = [...internal.jobs.values()].find(
+          (row) => row.assignment.kind === 'planning' && row.assignment.runId === h.newer,
+        )!.assignment;
+        const pact = (await h.service.execute('pact_propose', tokens.contributor, {
+          ...envelope('pact-behind-bulletin'),
+          sessionId: planner.sessionId,
+          generation: planner.generation,
+          runId: planner.runId,
+          assignmentId: planner.assignmentId,
+          processInstanceId: planner.processInstanceId,
+          token: planner.token,
+          expectedRevision: h.store.getCrewRevision(tenant, h.newer),
+          targetRunId: h.older,
+          proposal: {
+            kind: 'shared_contract',
+            terms: { reason: 'Confirm the shared API', contracts: ['API.v1'] },
+          },
+        })) as { pactId: string };
+        secondPactId = pact.pactId;
+        originalTasks = h.store.listTasks(h.older);
+        expect(
+          h
+            .metadata(h.older)
+            .coordination!.invitations.filter(
+              (row) => row.kind === 'coordination' && row.state !== 'retired',
+            ),
+        ).toHaveLength(1);
+        expect(input.prompt).toContain(first.summary);
+        expect(input.prompt).not.toContain(later.summary);
+        return h.runProvider(input);
+      });
+      h.loseNextCompletion();
+      await h.enqueue({ action: 'no_action' });
+      await h.turn();
+      const completions = h.requests.filter(
+        ({ operation }) => operation === 'coordination_complete',
+      );
+      expect(completions, JSON.stringify(h.events)).toHaveLength(2);
+      expect(completions[1]!.body).toEqual(completions[0]!.body);
+      const completed = h
+        .metadata(h.older)
+        .coordination!.assignments.find(
+          (row) => row.assignmentId === completions[0]!.body.assignmentId,
+        )!;
+      expect(completed).toMatchObject({ state: 'completed', coordinationKind: 'bulletin' });
+      expect(completed.bulletinBatch?.bulletinIds).toEqual([first.bulletinId]);
+      expect(h.requests).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            operation: 'lease_renew',
+            body: expect.objectContaining({
+              assignmentId: completed.assignmentId,
+              coordinationKind: 'bulletin',
+              bulletinBatch: completed.bulletinBatch,
+            }),
+          }),
+        ]),
+      );
+      const invitation = h
+        .metadata(h.older)
+        .coordination!.invitations.find((row) => row.assignmentId === completed.assignmentId)!;
+      expect(
+        h.store.getDeliveryForMessageAndRecipient(
+          tenant,
+          invitation.messageId,
+          invitation.mailboxActorId,
+        )?.state,
+      ).toBe('acknowledged');
+      expect(h.metadata(h.older).pendingBulletins?.map((row) => row.bulletinId)).toEqual([laterId]);
+      expect(h.store.listTasks(h.older)).toEqual(originalTasks);
+      expect(h.store.listHeldReservations(tenant)).toEqual(originalReservations);
+      expect(coordinationInvitation(h, h.older).pactId).toBe(secondPactId);
+      await h.enqueue({ action: 'accept' });
+      await h.turn();
+      expect(h.store.getCrossCrewPact(tenant, 'scope', secondPactId!)?.state).toBe('accepted');
+      expect((await h.logs()).at(-1)!.prompt).toContain('arrived-during-execution');
+      expect(h.metadata(h.older).pendingBulletins).toEqual([]);
+    });
+
     it('proposes from a real plan, counters, accepts and durably acknowledges both rounds', async () => {
       const h = await harness(kind);
       const first = coordinationInvitation(h, h.older);
