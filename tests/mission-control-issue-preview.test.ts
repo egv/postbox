@@ -332,6 +332,46 @@ it.each(['running', 'board'])(
   },
 );
 
+it.each(['running', 'board'])(
+  'keeps the surviving %s preview pinned when an inactive peer preview merges with run-link focus',
+  async (container) => {
+    const browser = await dashboard();
+    const dependency = browser.board.crossCrew.dependencyGroups[0]!;
+    browser.board.crossCrew.dependencyGroups = [
+      { ...dependency, state: 'satisfied', dependentTaskCount: 1 },
+      { ...dependency, state: 'waiting', dependentTaskCount: 2 },
+    ];
+    await browser.poll();
+    const groups = descendants(browser.node(container), 'dependency-group');
+    expect(groups).toHaveLength(2);
+    first(groups[0]!, 'issue-preview-toggle').click();
+    first(groups[1]!, 'peer-run-link').focus();
+    expect(first(groups[0]!, 'issue-preview').hidden).toBe(false);
+    expect(first(groups[1]!, 'issue-preview').hidden).toBe(true);
+
+    browser.board.crossCrew.dependencyGroups = [
+      { ...dependency, state: 'satisfied', dependentTaskCount: 3 },
+    ];
+    for (let tick = 0; tick < 3; tick += 1) {
+      await browser.poll();
+      const merged = descendants(browser.node(container), 'dependency-group');
+      expect(merged).toHaveLength(1);
+      expect(
+        browser.document.activeElement === first(merged[0]!, 'peer-run-link'),
+        'run-link focus migrates without dismissing the surviving preview',
+      ).toBe(true);
+      expect(browser.document.activeElement?.isConnected).toBe(true);
+      expect(first(merged[0]!, 'issue-preview').hidden).toBe(false);
+      expect(first(merged[0]!, 'issue-preview-toggle').getAttribute('aria-expanded')).toBe('true');
+    }
+    const merged = first(browser.node(container), 'dependency-group');
+    first(browser.node('running'), 'run-select').focus();
+    expect(first(merged, 'issue-preview').hidden).toBe(false);
+    first(merged, 'issue-preview-toggle').click();
+    expect(first(merged, 'issue-preview').hidden).toBe(true);
+  },
+);
+
 it('groups duplicate legacy dependency rows once without inventing task counts', async () => {
   const browser = await dashboard();
   Object.assign(browser.board.crossCrew, { dependencyGroups: undefined });

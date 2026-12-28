@@ -1385,7 +1385,10 @@ function preserveDisplayFocus(paint) {
     replacement = [...displayFocusNodes.values()].find((node) =>
       node.isConnected !== false && node.dataset.displayFocusFallbackKey === fallbackKey);
     const survivingPreview = previewFor(replacement);
-    if (previousPreview && survivingPreview && survivingPreview !== previousPreview) {
+    // Run-link focus alone must not replace an existing pin with untouched preview defaults.
+    const hasSourceDisclosure = previousPreview &&
+      (previousPreview.open || previousPreview.pinned || previousPreview.focused || previousPreview.dismissed);
+    if (hasSourceDisclosure && survivingPreview && survivingPreview !== previousPreview) {
       for (const field of ['open', 'pinned', 'dismissed', 'hovered', 'focused']) survivingPreview[field] = previousPreview[field];
       survivingPreview.paint();
     }
