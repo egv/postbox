@@ -68,6 +68,7 @@ function mockGitHub() {
     state: 'open',
     labels: state.labels.map((name) => ({ name })),
     repository_url: baseUrl + call.path.split('/issues/')[0],
+    html_url: `https://github.example.test${call.path.replace('/repos', '')}`,
     user: { id: '90', login: 'octocat', type: 'User' },
     ...state.overrides,
   });
@@ -136,10 +137,36 @@ function mockGitHub() {
 }
 
 describe('GitHubClient.getIssue conditional requests', () => {
+  it('preserves canonical HTML URL casing when repository names differ only by case', async () => {
+    const mock = mockGitHub();
+    mock.state.overrides.html_url = 'https://github.example.test/Owner/Repo/issues/1';
+    expect(await mock.client.getIssue(scope, 1)).toHaveProperty(
+      'htmlUrl',
+      'https://github.example.test/Owner/Repo/issues/1',
+    );
+  });
+
+  it.each([
+    'javascript:alert(1)',
+    'https://attacker.example/owner/repo/issues/1',
+    'https://github.example.test/owner/other/issues/1',
+    'https://github.example.test/owner/repo/issues/2',
+    'https://user:secret@github.example.test/owner/repo/issues/1',
+  ])('does not preserve an untrusted issue HTML URL %s', async (htmlUrl) => {
+    const mock = mockGitHub();
+    mock.state.overrides.html_url = htmlUrl;
+    expect(await mock.client.getIssue(scope, 1)).not.toHaveProperty('htmlUrl');
+  });
+
   it('reuses validated data on 304 without reading, parsing, or mapping a payload and returns clones', async () => {
     const mock = mockGitHub();
     const first = await mock.client.getIssue(scope, 1);
-    expect(first).toMatchObject({ number: 1, title: 'Initial issue', labels: ['postbox:ready'] });
+    expect(first).toMatchObject({
+      number: 1,
+      title: 'Initial issue',
+      labels: ['postbox:ready'],
+      htmlUrl: 'https://github.example.test/owner/repo/issues/1',
+    });
     expect(mock.issueCalls()[0]!.headers.has('if-none-match')).toBe(false);
     first.title = 'Caller edit';
     first.labels.push('caller label');

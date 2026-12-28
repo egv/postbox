@@ -35,6 +35,7 @@ import {
 } from '../domain/placement-rules';
 import { canonicalCrewPayload, type Store } from '../store/store';
 import { buildCrossCrewSummary } from './mission-control';
+import { captureIssueMetadataObservation, observeIssueMetadata } from './issue-metadata';
 
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 export const escapeMarkdown = (value: string) => value.replace(/[\\`*_{}[\]()#+.!|<>@]/g, '\\$&');
@@ -646,8 +647,16 @@ export class SharedGitHubProjector {
     };
     authorize();
     const initial = load();
+    const observation = captureIssueMetadataObservation(
+      this.store,
+      this.tenantId,
+      initial.scope,
+      initial.projection.parentIssueNumber,
+    );
     const parent = await this.github.getIssue(initial.scope, initial.projection.parentIssueNumber);
     authorize();
+    if (parent.id === initial.metadata.parentIssueId)
+      observeIssueMetadata(this.store, this.clock, initial.scope, parent, observation);
     if (
       parent.id !== initial.metadata.parentIssueId ||
       parent.pullRequest ||
@@ -1099,8 +1108,11 @@ export class SharedGitHubProjector {
         )
           throw new PostboxError('STALE_REVISION', 'GitHub stage labels superseded');
       };
+      const observation = captureIssueMetadataObservation(this.store, this.tenantId, scope, number);
       const issue = await this.github.getIssue(scope, number);
       authorizeLabels();
+      if (issue.id === metadata.parentIssueId)
+        observeIssueMetadata(this.store, this.clock, scope, issue, observation);
       if (
         issue.id !== metadata.parentIssueId ||
         issue.pullRequest ||
