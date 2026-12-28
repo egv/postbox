@@ -1,7 +1,7 @@
 import { SharedProjection } from './shared/shared-projection';
 import { SharedPlanning, declarationView, isCrossCrewDecision } from './shared/shared-planning';
 import { SharedCrossCrewRuntime } from './shared/shared-cross-crew-runtime';
-import type { CrossCrewPactRun } from './cross-crew-pacts';
+import { SharedPactOperations } from './shared/shared-pact-operations';
 import { SharedLeases } from './shared/shared-leases';
 import { SharedInvitations } from './shared/shared-invitations';
 import { SharedQuestions, waitingOnAuthor } from './shared/shared-questions';
@@ -150,13 +150,7 @@ import type { WakeupRegistry } from './wakeup';
 import { logger } from '../obs/logger';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import type { Clock } from '../domain/clock';
-import type {
-  CrossCrewArbiter,
-  CrossCrewDeclarations,
-  CrossCrewPact,
-  CrossCrewPactParticipantScope,
-} from '../domain/cross-crew';
-import { normalizeTerritory, territoryOverlap } from '../domain/territory';
+import type { CrossCrewArbiter, CrossCrewDeclarations } from '../domain/cross-crew';
 import { buildBlackboardSnapshot, type BlackboardRunSource } from './cross-crew';
 import { PostboxError } from '../domain/errors';
 import { newId } from '../domain/ids';
@@ -304,6 +298,7 @@ export class SharedService {
   private readonly delivery: SharedDelivery;
   private readonly projection: SharedProjection;
   private readonly crossCrewRuntime: SharedCrossCrewRuntime;
+  private readonly pactOperations: SharedPactOperations;
   private readonly verificationJobs: SharedVerificationJobs<ReturnType<SharedService['status']>>;
   constructor(
     private readonly store: Store,
@@ -597,6 +592,26 @@ export class SharedService {
             operation,
           ),
         prerequisites: (metadata, scope, task) => this.prerequisites(metadata, scope, task),
+        evaluateReviewRecoveryJobsInTx: (
+          credential,
+          scope,
+          metadata,
+          target,
+          policyDigest,
+          requiredChecksDigest,
+          correlationId,
+          operation,
+        ) =>
+          this.evaluateReviewRecoveryJobsInTx(
+            credential,
+            scope,
+            metadata,
+            target,
+            policyDigest,
+            requiredChecksDigest,
+            correlationId,
+            operation,
+          ),
         publishInvitation: (credential, context, kind, correlationId, operation, task) =>
           this.publishInvitation(credential, context, kind, correlationId, operation, task),
         outcomeFor: (metadata, task) => this.outcomeFor(metadata, task),
@@ -609,6 +624,33 @@ export class SharedService {
           this.delivery.completeRun(context, verifiedQaChecksDigest, completionContext),
       },
       crossCrewArbiters,
+    );
+    this.pactOperations = new SharedPactOperations(
+      store,
+      clock,
+      this.tenantId,
+      this.crossCrewRuntime,
+      {
+        asyncCredential: (bearer, principal) => this.asyncCredential(bearer, principal),
+        boundRun: (credential, runId) => this.boundRun(credential, runId),
+        currentAssignment: (credential, input, kind, terminal) =>
+          this.currentAssignment(credential, input, kind, terminal),
+        questionBlocks: (metadata) => this.questionBlocks(metadata),
+        resolveCrossCrewCoordination: (scope) => this.resolveCrossCrewCoordination(scope),
+        replay: (credential, operation, input, action) =>
+          this.replay(credential, operation, input, action),
+        projectQuestion: (runId, integrationId, correlationId, authorize) =>
+          this.projectQuestion(runId, integrationId, correlationId, authorize),
+        crossCrewRunSources: (scopeId) => this.crossCrewRunSources(scopeId),
+        publishCoordinationInvitation: (credential, context, pact, correlationId, operation) =>
+          this.invitations.publishCoordinationInvitation(
+            credential,
+            context,
+            pact,
+            correlationId,
+            operation,
+          ),
+      },
     );
     this.questions = new SharedQuestions(store, clock, config, this.tenantId, {
       asyncCredential: (bearer, principal) => this.asyncCredential(bearer, principal),
@@ -1009,7 +1051,7 @@ export class SharedService {
     if (operation === 'plan')
       return this.plan(bearer, input as Coordination.SharedPlanInput, principal);
     if (operation === 'pact_propose' || operation === 'pact_respond')
-      return this.executePact(
+      return this.pactOperations.execute(
         bearer,
         operation,
         input as Coordination.SharedPactProposeInput | Coordination.SharedPactRespondInput,
@@ -1123,194 +1165,6 @@ export class SharedService {
           return this.ackInbox(current.credential, input as Coordination.SharedInboxAckInput);
       }
     });
-  }
-
-  private pactAuthority(
-    credential: SharedCredential,
-    operation: 'pact_propose' | 'pact_respond',
-    input: Coordination.SharedPactProposeInput | Coordination.SharedPactRespondInput,
-  ): SharedAssignmentContext {
-    reject(credential.permissions.includes('plan'), 'Planner permission required');
-    const bound = this.boundRun(credential, input.runId);
-    reject(!bound.metadata.reconciliation?.blocked, 'repository execution is quarantined');
-    const assignment = bound.coordination.assignments.find(
-      (row) => row.assignmentId === input.assignmentId,
-    );
-    if (
-      !assignment ||
-      (operation === 'pact_respond'
-        ? assignment.kind !== 'coordination'
-        : !['planning', 'coordination'].includes(assignment.kind))
-    )
-      throw new PostboxError('STALE_ASSIGNMENT', 'current Planner assignment required');
-    // A terminal assignment authenticates only a stored response, never a new
-    // transition. Replay still checks the complete request fingerprint below.
-    const receipt = this.store.getSharedRequest(
-      this.tenantId,
-      credential.id,
-      operation,
-      input.requestId,
-    );
-    const response =
-      operation === 'pact_respond' ? (input as Coordination.SharedPactRespondInput) : undefined;
-    return this.currentAssignment(
-      credential,
-      {
-        ...input,
-        planningAttempt: assignment.planningAttempt,
-        pactId: response?.pactId ?? assignment.pactId,
-        pactRound: response?.expectedRound ?? assignment.pactRound,
-      },
-      assignment.kind,
-      receipt ? 'completed' : undefined,
-    );
-  }
-
-  private pactParticipants(
-    proposer: SharedRunContext,
-    target: SharedRunContext,
-  ): CrossCrewPactParticipantScope[] {
-    const snapshots = [proposer, target].map(({ run, metadata: record }) => {
-      const metadata = record as CrossCrewPactRun;
-      return {
-        runId: run.id,
-        createdAt: run.createdAt,
-        tasks: this.store
-          .listTasks(run.id)
-          .filter((task) => task.tenantId === this.tenantId && task.crewRunId === run.id)
-          .map((task) => ({
-            taskId: task.id,
-            territory: [
-              ...new Set(
-                normalizeTerritory(
-                  metadata.taskLabels[task.id]?.territory ??
-                    metadata.territory ??
-                    run.territory ??
-                    [],
-                ),
-              ),
-            ].sort(),
-            contracts: [
-              ...new Set(metadata.taskLabels[task.id]?.contracts ?? metadata.contracts ?? []),
-            ].sort(),
-          }))
-          .sort((a, b) => a.taskId.localeCompare(b.taskId)),
-      };
-    });
-    return snapshots.map((participant, index) => ({
-      ...participant,
-      tasks: participant.tasks.filter((task) =>
-        snapshots[1 - index]!.tasks.some(
-          (peer) =>
-            territoryOverlap(task.territory, peer.territory).length > 0 ||
-            task.contracts.some((contract) => peer.contracts.includes(contract)),
-        ),
-      ),
-    }));
-  }
-
-  private async executePact(
-    bearer: string | undefined,
-    operation: 'pact_propose' | 'pact_respond',
-    input: Coordination.SharedPactProposeInput | Coordination.SharedPactRespondInput,
-    principal: SharedPrincipal,
-  ): Promise<CrossCrewPact> {
-    const authorize = () => {
-      const credential = this.asyncCredential(bearer, principal);
-      return { ...this.pactAuthority(credential, operation, input), credential };
-    };
-    const { pact, scope } = this.store.transaction(() => {
-      const context = authorize();
-      const { credential, scope } = context;
-      const pact = this.replay(
-        credential,
-        operation,
-        { ...input, scopeId: scope.scopeId },
-        (): CrossCrewPact => {
-          if (operation === 'pact_respond') {
-            const response = input as Coordination.SharedPactRespondInput;
-            const action =
-              response.action === 'counter'
-                ? { action: response.action, proposal: response.proposal }
-                : response.action === 'escalate'
-                  ? { action: response.action, escalation: response.escalation }
-                  : { action: response.action };
-            // Lifecycle validation rechecks the participant, state and round in
-            // this same transaction before applying any decisions or graph edits.
-            return this.crossCrewRuntime.respondPact(
-              credential,
-              {
-                scopeId: scope.scopeId,
-                runId: input.runId,
-                pactId: response.pactId,
-                expectedState: response.expectedState,
-                expectedRound: response.expectedRound,
-                ...action,
-              },
-              input.correlationId,
-            );
-          }
-          const proposal = input as Coordination.SharedPactProposeInput;
-          if (this.store.getCrewRevision(this.tenantId, input.runId) !== proposal.expectedRevision)
-            throw new PostboxError('STALE_REVISION', 'graph revision changed');
-          if (this.questionBlocks(context.metadata))
-            throw new PostboxError('CONFLICT', 'waiting on GitHub issue author');
-          const target = this.boundRun(credential, proposal.targetRunId);
-          reject(
-            target.scope.scopeId === scope.scopeId && target.run.id !== context.run.id,
-            'pact requires another run in the same scope',
-          );
-          const participants = this.pactParticipants(context, target);
-          if (participants.some((participant) => !participant.tasks.length))
-            throw new PostboxError('CONFLICT', 'pact requires overlapping participant tasks');
-          const { coordinationMode, pactTimeoutSeconds } = this.resolveCrossCrewCoordination(scope);
-          const now = this.clock.now();
-          const record = {
-            ...proposal.proposal,
-            terms: { ...proposal.proposal.terms, participants },
-            pactId: newId(),
-            tenantId: this.tenantId,
-            scopeId: scope.scopeId,
-            proposerRunId: input.runId,
-            targetRunId: proposal.targetRunId,
-            arbiterMode: coordinationMode,
-            state: 'proposed',
-            round: 1,
-            createdAt: now.toISOString(),
-            updatedAt: now.toISOString(),
-            expiresAt: new Date(now.getTime() + pactTimeoutSeconds * 1000).toISOString(),
-          } as CrossCrewPact;
-          this.crossCrewRuntime.proposePacts(
-            credential,
-            context,
-            {
-              kind: 'negotiate_pact',
-              pacts: [record],
-              dependencies: [],
-              blockedTaskIds: participants[0]!.tasks.map((task) => task.taskId),
-              recipientRole: coordinationMode === 'team_lead' ? 'team_lead' : 'planner',
-            },
-            input.correlationId,
-            operation,
-          );
-          return this.store.getCrossCrewPact(this.tenantId, scope.scopeId, record.pactId)!;
-        },
-      );
-      return { pact, scope };
-    });
-    if (pact.state === 'escalated')
-      await this.projectQuestion(
-        pact.proposerRunId,
-        scope.integrationId,
-        input.correlationId,
-        () => {
-          reject(
-            authorize().scope.revision === scope.revision,
-            'scope changed during pact projection',
-          );
-        },
-      );
-    return pact;
   }
 
   private authorized<T>(
@@ -3227,35 +3081,8 @@ export class SharedService {
       renewBy,
       artifacts: this.assignmentArtifacts(context, assignment),
     };
-    if (kind === 'coordination') {
-      const pact =
-        assignment.pactId &&
-        this.store.getCrossCrewPact(this.tenantId, context.scope.scopeId, assignment.pactId);
-      if (
-        !pact ||
-        !['proposed', 'countered'].includes(pact.state) ||
-        pact.round !== assignment.pactRound ||
-        (pact.round === 1 ? pact.targetRunId : pact.proposerRunId) !== runId
-      )
-        throw new PostboxError('STALE_ASSIGNMENT', 'coordination pact or round changed');
-      return {
-        ...common,
-        kind: 'coordination' as const,
-        scopeId: context.scope.scopeId,
-        pactId: pact.pactId,
-        pactRound: pact.round,
-        pact,
-        context:
-          'Respond to the current peer pact using the participant task scopes and project blackboard.',
-        projectBlackboard: buildBlackboardSnapshot({
-          tenantId: this.tenantId,
-          scopeId: context.scope.scopeId,
-          runId,
-          now: this.clock.now().toISOString(),
-          runs: this.crossCrewRunSources(context.scope.scopeId),
-        }),
-      };
-    }
+    if (kind === 'coordination')
+      return { ...common, ...this.pactOperations.assignmentView(context, assignment) };
     if (kind === 'planning')
       return {
         ...common,
@@ -6474,21 +6301,7 @@ export class SharedService {
           'coordinator generation explicitly recovered',
         );
       } else if (assignment.kind === 'coordination') {
-        const pact =
-          assignment.pactId &&
-          this.store.getCrossCrewPact(this.tenantId, context.scope.scopeId, assignment.pactId);
-        if (
-          pact &&
-          ['proposed', 'countered'].includes(pact.state) &&
-          (pact.round === 1 ? pact.targetRunId : pact.proposerRunId) === context.run.id
-        )
-          this.invitations.publishCoordinationInvitation(
-            credential,
-            context,
-            pact,
-            input.correlationId,
-            'recover',
-          );
+        this.pactOperations.recoverInvitation(credential, context, assignment, input.correlationId);
       } else if (assignment.kind === 'qa') {
         if (
           context.metadata.qaState === 'in_qa' &&

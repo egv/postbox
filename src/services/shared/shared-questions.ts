@@ -13,6 +13,7 @@ import type {
 import type { Task } from '../../domain/types';
 import { logger } from '../../obs/logger';
 import { canonicalCrewPayload, type Store } from '../../store/store';
+import type { CrossCrewPactRun } from '../cross-crew-pacts';
 import {
   createGitHubQuestionIntent,
   fenceGitHubReplyAsData,
@@ -99,6 +100,8 @@ export class SharedQuestions {
       | 'putSharedRun'
       | 'transaction'
       | 'getSharedRun'
+      | 'getCrossCrewPact'
+      | 'putCrossCrewPact'
       | 'getSharedRequest'
       | 'listSharedWebhooks'
       | 'listTaskDecisions'
@@ -532,23 +535,22 @@ export class SharedQuestions {
       return false;
     const login = comment.userLogin.toLowerCase();
     const now = this.clock.now().toISOString();
-    this.store.appendTaskDecisions(this.tenantId, [
-      {
-        id: decisionId,
-        tenantId: this.tenantId,
-        crewRunId: run.id,
-        taskId: current.taskId ?? null,
-        decisionClass: 'C',
-        question: current.question,
-        choice: fenceGitHubReplyAsData(login, comment.id, comment.body),
-        rationale: editedParentHash
-          ? 'Verified GitHub issue clarification'
-          : 'Verified GitHub issue reply',
-        alternativesRejected: [],
-        decidedBy: 'github:@' + login,
-        createdAt: now,
-      },
-    ]);
+    const decision = {
+      id: decisionId,
+      tenantId: this.tenantId,
+      crewRunId: run.id,
+      taskId: current.taskId ?? null,
+      decisionClass: 'C' as const,
+      question: current.question,
+      choice: fenceGitHubReplyAsData(login, comment.id, comment.body),
+      rationale: editedParentHash
+        ? 'Verified GitHub issue clarification'
+        : 'Verified GitHub issue reply',
+      alternativesRejected: [],
+      decidedBy: 'github:@' + login,
+      createdAt: now,
+    };
+    this.store.appendTaskDecisions(this.tenantId, [decision]);
     current.status = 'answered';
     current.answeredByLogin = login;
     if (!editedParentHash) current.answerCommentId = comment.id;
@@ -556,27 +558,87 @@ export class SharedQuestions {
       metadata.reconciliation.parentHash = editedParentHash;
       delete metadata.reconciliation.decisions.scope;
     }
-    if (!metadata.questions?.some((thread) => thread.status === 'open')) {
-      metadata.ownerNeeded = false;
-      metadata.waitReason = 'none';
-    }
-    if (!current.taskId && run.state === 'paused' && !this.questionBlocks(metadata)) {
-      this.store.updateCrewRun({
-        ...run,
-        state: this.store.listTasks(run.id).length ? 'executing' : 'planning',
+    const participants = new Map<string, SharedRunContext>([[run.id, context]]);
+    for (const [pactId, questionId] of Object.entries(
+      (metadata as CrossCrewPactRun).pactQuestions ?? {},
+    )) {
+      if (questionId !== current.questionId) continue;
+      const pact = this.store.getCrossCrewPact(this.tenantId, scope.scopeId, pactId);
+      if (pact?.state !== 'escalated' || pact.proposerRunId !== run.id) continue;
+      // The authorized answer resolves the escalation, without interpreting the
+      // untrusted reply as a new agreement or changing task declarations.
+      this.store.putCrossCrewPact({
+        ...pact,
+        state: 'superseded',
+        decidedBy: decision.decidedBy,
         updatedAt: now,
       });
-      if (metadata.planningState === 'queued')
-        this.collaborators.resumePlanning(
-          credential,
-          context,
-          correlationId,
-          operation,
-          'GitHub clarification received',
-        );
+      for (const runId of [pact.proposerRunId, pact.targetRunId]) {
+        const participant =
+          participants.get(runId) ?? this.collaborators.boundRun(credential, runId);
+        participants.set(runId, participant);
+        const pactMetadata = participant.metadata as CrossCrewPactRun;
+        delete pactMetadata.pactHolds?.[pactId];
+        delete pactMetadata.pactQuestions?.[pactId];
+        if (runId === run.id) continue;
+        const peerDecisionId = sha256(canonicalCrewPayload({ runId, ...source }));
+        if (
+          !this.store
+            .listTaskDecisions(this.tenantId, runId)
+            .some((row) => row.id === peerDecisionId)
+        )
+          this.store.appendTaskDecisions(this.tenantId, [
+            { ...decision, id: peerDecisionId, crewRunId: runId, taskId: null },
+          ]);
+      }
     }
-    this.collaborators.refreshReady(credential, context, correlationId, operation);
-    this.store.putSharedRun(metadata);
+    for (const participant of participants.values()) {
+      const participantMetadata = participant.metadata as CrossCrewPactRun;
+      const awaitingPactAnswer = Object.keys(participantMetadata.pactQuestions ?? {}).some(
+        (pactId) =>
+          this.store.getCrossCrewPact(this.tenantId, scope.scopeId, pactId)?.state === 'escalated',
+      );
+      const questionPaused =
+        participant.run.state === 'paused' &&
+        participantMetadata.waitReason === waitingOnAuthor &&
+        participantMetadata.questions?.some(
+          (thread) => !thread.taskId && thread.status === 'answered',
+        );
+      if (
+        !participantMetadata.questions?.some((thread) => thread.status === 'open') &&
+        !awaitingPactAnswer &&
+        participantMetadata.waitReason === waitingOnAuthor
+      ) {
+        participantMetadata.ownerNeeded = false;
+        participantMetadata.waitReason = 'none';
+      }
+      if (
+        questionPaused &&
+        !awaitingPactAnswer &&
+        !participantMetadata.reconciliation?.blocked &&
+        !this.questionBlocks(participantMetadata)
+      ) {
+        participant.run = {
+          ...participant.run,
+          state: this.store.listTasks(participant.run.id).length ? 'executing' : 'planning',
+          updatedAt: now,
+        };
+        this.store.updateCrewRun(participant.run);
+        if (participantMetadata.planningState === 'queued')
+          this.collaborators.resumePlanning(
+            credential,
+            participant,
+            correlationId,
+            operation,
+            'GitHub clarification received',
+          );
+      }
+      this.store.putSharedRun(participantMetadata);
+    }
+    for (const participant of participants.values()) {
+      this.collaborators.refreshReady(credential, participant, correlationId, operation);
+      this.store.putSharedRun(participant.metadata);
+    }
     this.collaborators.notify(scope.scopeId);
     return true;
   }

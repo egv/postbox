@@ -37,6 +37,16 @@ export interface SharedCrossCrewRuntimeCollaborators {
     correlationId: string,
     operation: SharedOperation,
   ): void;
+  evaluateReviewRecoveryJobsInTx(
+    credential: SharedCredential,
+    scope: SharedScopeRecord,
+    metadata: Coordination.SharedRunRecord,
+    target: Coordination.VerificationCandidateIdentity,
+    policyDigest: string,
+    requiredChecksDigest: string,
+    correlationId: string,
+    operation: SharedOperation,
+  ): void;
   prerequisites(
     metadata: Coordination.SharedRunRecord,
     scope: SharedScopeRecord,
@@ -160,15 +170,18 @@ export class SharedCrossCrewRuntime {
     for (const scope of this.store.listSharedScopes(this.tenantId)) {
       if (!scope.enabled) continue;
       for (const pact of this.store.listCrossCrewPacts(this.tenantId, scope.scopeId)) {
+        const acceptedSequence = pact.state === 'accepted' && pact.kind === 'sequence';
         if (
-          !['proposed', 'countered', 'rejected'].includes(pact.state) ||
-          !(Date.parse(pact.expiresAt) <= now)
+          !acceptedSequence &&
+          (!['proposed', 'countered', 'rejected'].includes(pact.state) ||
+            !(Date.parse(pact.expiresAt) <= now))
         )
           continue;
         try {
           // Re-read and validate under this pact's own transaction. An unavailable
           // participant must not block other pacts, even in the same scope.
-          this.pacts.expire(scope.scopeId, pact.pactId);
+          if (acceptedSequence) this.refreshDrainedPactHolds(scope, pact);
+          else this.pacts.expire(scope.scopeId, pact.pactId);
         } catch (error) {
           logger.warn(
             {
@@ -177,10 +190,30 @@ export class SharedCrossCrewRuntime {
               pactId: pact.pactId,
               code: error instanceof PostboxError ? error.code : 'INTERNAL',
             },
-            'Cross-crew pact timeout deferred',
+            'Cross-crew pact reconciliation deferred',
           );
         }
       }
+    }
+  }
+
+  private refreshDrainedPactHolds(scope: SharedScopeRecord, pact: CrossCrewPact): void {
+    for (const runId of [pact.proposerRunId, pact.targetRunId]) {
+      const metadata = this.store.getSharedRun(this.tenantId, runId) as
+        CrossCrewPactRun | undefined;
+      if (
+        !metadata?.pactHolds?.[pact.pactId]?.length ||
+        this.holdsForRun(metadata, scope)[pact.pactId]?.length
+      )
+        continue;
+      const credential = this.scopeCoordinatorCredential(scope);
+      if (!credential) continue;
+      this.store.transaction(() => {
+        const context = this.collaborators.boundRun(credential, runId);
+        this.refreshReady(credential, context, `cross-crew-pact:${pact.pactId}`, 'reconcile');
+        this.store.putSharedRun(context.metadata);
+        this.store.afterCommit(() => this.collaborators.notify(scope.scopeId));
+      });
     }
   }
 
@@ -321,10 +354,52 @@ export class SharedCrossCrewRuntime {
     for (const pact of this.store.listCrossCrewPacts(this.tenantId, scope.scopeId, {
       runId: metadata.runId,
     })) {
+      const [older, newer] = [...(pact.terms.participants ?? [])].sort(
+        (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt) || (a.runId < b.runId ? -1 : 1),
+      );
+      if (
+        pact.state === 'accepted' &&
+        pact.kind === 'sequence' &&
+        older?.runId === metadata.runId &&
+        newer &&
+        pact.terms.dependencies.some(
+          (dependency) =>
+            dependency.dependentRunId === newer.runId &&
+            dependency.upstreamRunId === older.runId &&
+            dependency.gitMode === 'rebase_onto_peer',
+        )
+      ) {
+        // A legacy invitation may already have started the newer task before
+        // fallback reserved it. Keep existing processes intact while withholding
+        // the older side until that ownership drains.
+        const newerTaskIds = new Set(newer.tasks.map((task) => task.taskId));
+        const newerMetadata = this.store.getSharedRun(this.tenantId, newer.runId);
+        const newerActive =
+          this.store
+            .listTasks(newer.runId)
+            .some(
+              (task) =>
+                newerTaskIds.has(task.id) && ['claimed', 'in_progress'].includes(task.state),
+            ) ||
+          newerMetadata?.coordination?.assignments.some(
+            (assignment) =>
+              assignment.taskId &&
+              newerTaskIds.has(assignment.taskId) &&
+              ['active', 'suspect'].includes(assignment.state),
+          );
+        if (newerActive) holds[pact.pactId] = older.tasks.map((task) => task.taskId);
+        continue;
+      }
       if (!['proposed', 'countered', 'rejected', 'escalated'].includes(pact.state)) continue;
-      // A proposal parks its proposer; a counter parks both sides. The snapshot
-      // is durable authority even if a process restarts without cached hold maps.
-      if (pact.proposerRunId !== metadata.runId && pact.round !== 2) continue;
+      // Reserve the newer participant for the deterministic timeout fallback,
+      // even when the older participant proposed. A counter parks both sides.
+      // The snapshot remains authoritative after a restart without hold maps.
+      if (
+        pact.proposerRunId !== metadata.runId &&
+        pact.round !== 2 &&
+        newer?.runId !== metadata.runId
+      )
+        continue;
       const tasks = pact.terms.participants?.find((p) => p.runId === metadata.runId)?.tasks;
       if (tasks?.length) holds[pact.pactId] = tasks.map((task) => task.taskId);
     }
@@ -378,7 +453,7 @@ export class SharedCrossCrewRuntime {
           'pact round is no longer awaiting response',
         );
       } else if (
-        invitation.kind === 'work' &&
+        (invitation.kind === 'work' || invitation.kind === 'review') &&
         invitation.state === 'active' &&
         invitation.taskId &&
         heldIds.has(invitation.taskId)
@@ -637,7 +712,38 @@ export class SharedCrossCrewRuntime {
           continue;
         }
       }
-      if (activeRecheckForTask(metadata, task)) {
+      const activeRecheck = activeRecheckForTask(metadata, task);
+      if (activeRecheck) {
+        if (
+          activeRecheck.state === 'review_ready' &&
+          !this.collaborators.questionBlocks(metadata, task.id)
+        ) {
+          // Pact holds retire unclaimed review invitations. A legacy recheck
+          // keeps its task blocked, so ordinary completed-task publication
+          // cannot restore its invitation once the hold clears.
+          this.collaborators.evaluateReviewRecoveryJobsInTx(
+            credential,
+            scope,
+            metadata,
+            {
+              kind: 'candidate',
+              scopeId: scope.scopeId,
+              runId: metadata.runId,
+              taskId: task.id,
+              workAttempt: activeRecheck.sourceAttempt,
+              originalProducerMemberId: activeRecheck.originalProducerMemberId,
+              originalProducerUserId: activeRecheck.originalProducerUserId,
+              baseSha: activeRecheck.baseSha,
+              commitSha: activeRecheck.commitSha,
+              treeSha: activeRecheck.treeSha,
+              sourceDigest: activeRecheck.sourceDigest,
+            },
+            activeRecheck.policyDigest,
+            activeRecheck.requiredChecksDigest,
+            correlationId,
+            operation,
+          );
+        }
         continue;
       }
       if (
