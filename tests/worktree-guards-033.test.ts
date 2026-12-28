@@ -564,6 +564,7 @@ process.stdin.on("end", () => {
         expect(ordinaryArgv).toContain('--pids-limit=512');
         expect(ordinaryArgv).toContain('--memory=5g');
         expect(ordinaryArgv).toContain('--cpus=2');
+        expect(ordinaryArgv).toContain('NODE_OPTIONS=--max-old-space-size=3072');
         expect(ordinaryArgv).not.toContain('--entrypoint=/bin/sh');
         expect(ordinaryArgv).toContain(longTest);
 

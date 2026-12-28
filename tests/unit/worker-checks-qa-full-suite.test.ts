@@ -152,6 +152,8 @@ it('passes changed and task-requested tests to the worker entrypoint once, with 
       '--pids-limit=512',
       '--memory=5g',
       '--cpus=2',
+      '-e',
+      'NODE_OPTIONS=--max-old-space-size=3072',
       '--timeout=420',
       image,
       tree,

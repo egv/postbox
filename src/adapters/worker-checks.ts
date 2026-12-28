@@ -363,6 +363,8 @@ export function postboxChecks(
             '--pids-limit=512',
             '--memory=5g',
             '--cpus=2',
+            '-e',
+            'NODE_OPTIONS=--max-old-space-size=3072',
             `--timeout=${WORKER_TIMEOUT_SECONDS}`,
             image,
             tree,
