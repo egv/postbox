@@ -599,7 +599,11 @@ export class SharedLeases<AssignmentView> {
     if (!invitation || invitation.kind !== input.kind || invitation.state === 'retired')
       throw new PostboxError('STALE_ASSIGNMENT', 'invitation is not current');
     if (input.kind === 'coordination') {
-      if (invitation.pactId !== input.pactId || invitation.pactRound !== input.expectedPactRound)
+      if (
+        input.coordinationKind === 'bulletin' ||
+        invitation.pactId !== input.pactId ||
+        invitation.pactRound !== input.expectedPactRound
+      )
         throw new PostboxError('STALE_ASSIGNMENT', 'pact invitation changed');
       this.currentPact(context, input.pactId, input.expectedPactRound);
     }

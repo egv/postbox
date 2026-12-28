@@ -363,6 +363,7 @@ export class BbDriver implements ProviderDriver {
             result?.output,
             turn.allowNoAction,
             turn.mode,
+            turn.coordinationKind,
           );
           progress.report({ terminal: 'success' });
           if (turn.role === 'worker') {

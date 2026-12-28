@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PlannerPactResponseSchema } from '../../contracts/pact-contracts';
+import { plannerCoordinationResponseSchema } from '../../contracts/pact-contracts';
 import { PEER_RELATION_KINDS } from '../../domain/cross-crew';
 import {
   InvalidProviderOutcome,
@@ -27,6 +27,9 @@ const CODEX_OBSERVATION_ENVELOPE_DIRECTIVE =
 
 const CODEX_COORDINATION_DIRECTIVE =
   'Codex structured output directive: for this coordination turn, return ONLY a single closed JSON object with exact keys "action", "proposal", and "escalation". Choose "accept", "reject", "counter", or "escalate". Supply proposal only for counter and escalation only for escalate; use null otherwise. Follow the supplied pact-response schema for proposal kinds and terms. Use null for omitted optional dependencies, upstreamTaskId, or partition taskIds; preserve explicit empty arrays. Return only the pact decision and permitted terms. Execution identity, credentials, lease tokens, participant binding, request IDs, and pact state belong to the runner and must never appear in the response.';
+
+const CODEX_BULLETIN_DIRECTIVE =
+  'Codex structured output directive: for this bulletin coordination turn, return ONLY the closed JSON object {"action":"no_action"}. Observe the supplied bulletin batch. Execution identity, credentials, lease tokens, request IDs, and batch identity belong to the runner and must never appear in the response.';
 
 const CODEX_QA_REPORT_DIRECTIVE =
   'Codex structured output directive: for this QA turn, return ONLY a single closed JSON object with exact keys "verdict" ("QA_PASS" or "QA_FAIL"), "criteriaChecks", "commandEvidence", and "findings" — no surrounding prose and no extra or authority keys. Every criteriaChecks item must include "criterion" (string), "passed" (boolean), and "evidence" (string). Every commandEvidence item must include "command" (string), "exitCode" (integer), and "evidence" (string). Every findings item must include "id" (string), "severity" ("P1"|"P2"|"P3"), "filePath" (string or null), "line" (integer >= 1 or null), "inDiff" (boolean), "title" (string), and "detail" (string), even for QA_FAIL. Preserve the genuine verdict, failed commands/criteria, and substantive findings intact, grounded strictly in real evidence — no defaults, invented evidence, dropped failures, pass coercion, provider-supplied authority fields, or retries. Record only authoritative verification commands in commandEvidence (exclude ad hoc exploratory rg/grep/diff probes whose exitCode 1 merely reflects no matches or expected text differences, while never dropping genuine verification failures).';
@@ -493,8 +496,8 @@ export class CodexDriver extends StreamingDriver {
           return isCoordination(turn)
             ? writeOutputSchemaArgs(
                 args,
-                'postbox-pact-',
-                codexPactSchema(PlannerPactResponseSchema),
+                'postbox-coordination-',
+                codexPactSchema(plannerCoordinationResponseSchema(turn.coordinationKind)),
               )
             : turn.role === 'planner'
               ? plannerArgs(args, isCodexChildObservation(turn))
@@ -504,7 +507,7 @@ export class CodexDriver extends StreamingDriver {
         },
         prompt: (turn) =>
           isCoordination(turn)
-            ? `${CODEX_COORDINATION_DIRECTIVE}\n\n${turn.prompt}`
+            ? `${turn.coordinationKind === 'bulletin' ? CODEX_BULLETIN_DIRECTIVE : CODEX_COORDINATION_DIRECTIVE}\n\n${turn.prompt}`
             : isCodexChildObservation(turn)
               ? codexObservationPrompt(turn.prompt)
               : isCodexOrdinaryPlanner(turn)
@@ -517,9 +520,10 @@ export class CodexDriver extends StreamingDriver {
             ? validatedOutcome(
                 'codex',
                 turn.role,
-                normalizeCodexPactOutcome(value),
+                turn.coordinationKind === 'bulletin' ? value : normalizeCodexPactOutcome(value),
                 false,
                 turn.mode,
+                turn.coordinationKind,
               )
             : isCodexChildObservation(turn)
               ? validatedOutcome('codex', 'planner', unwrapCodexObservationOutcome(value), true)
@@ -527,7 +531,14 @@ export class CodexDriver extends StreamingDriver {
                 ? normalizeCodexPlannerOutcome(validatedOutcome('codex', 'planner', value, false))
                 : turn.role === 'qa'
                   ? validateCodexQaOutcome(value)
-                  : validatedOutcome('codex', turn.role, value, turn.allowNoAction, turn.mode),
+                  : validatedOutcome(
+                      'codex',
+                      turn.role,
+                      value,
+                      turn.allowNoAction,
+                      turn.mode,
+                      turn.coordinationKind,
+                    ),
         read: readCodexTurn,
       },
       options,

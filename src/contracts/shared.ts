@@ -54,7 +54,12 @@ FormatRegistry.Set(
  * cross-kind forbidden fields. All exported tool inputs remain object schemas. */
 function toTypeBox(value: unknown, inherited: Record<string, unknown> = {}): TSchema {
   const schema = value as Record<string, unknown>;
-  const properties = (schema.properties ?? inherited.properties ?? {}) as Record<string, unknown>;
+  // Nested conditionals may narrow one property while requiring another. Keep
+  // the enclosing field schemas so those required-only fragments remain typed.
+  const properties = {
+    ...((inherited.properties ?? {}) as Record<string, unknown>),
+    ...((schema.properties ?? {}) as Record<string, unknown>),
+  };
   const context = { type: 'object', properties };
   const type = schema.type ?? (schema.properties || schema.required ? 'object' : inherited.type);
   let base: TSchema = Type.Unknown();

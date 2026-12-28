@@ -440,6 +440,7 @@ export interface SharedInputs {
   blackboard: SharedBlackboardInput;
   pact_propose: SharedPactProposeInput;
   pact_respond: SharedPactRespondInput;
+  coordination_complete: SharedCoordinationCompleteInput;
   status: SharedStatusInput;
   claim: SharedClaimInput;
   lease_renew: SharedLeaseRenewInput;
@@ -650,6 +651,45 @@ export type SharedPactProposal =
   | { kind: 'partition'; terms: SharedPactTerms<CrossCrewPartitionTerms> }
   | { kind: 'shared_contract'; terms: SharedPactTerms<CrossCrewSharedContractTerms> };
 
+/** Exact coordinator-owned membership captured at claim time; never append later bulletins. */
+export interface SharedBulletinBatchIdentity {
+  readonly batchId: string;
+  readonly bulletinIds: readonly string[];
+}
+
+/** An omitted discriminator preserves the existing pact wire identity. */
+export type SharedCoordinationIdentity =
+  | {
+      coordinationKind?: 'pact';
+      pactId: string;
+      pactRound: 1 | 2;
+      bulletinBatch?: never;
+    }
+  | {
+      coordinationKind: 'bulletin';
+      readonly bulletinBatch: SharedBulletinBatchIdentity;
+      pactId?: never;
+      pactRound?: never;
+    };
+
+/** Bulletin awareness can finish without proposing or responding to a pact. */
+export interface SharedPlannerBulletinResponse {
+  action: 'no_action';
+}
+
+export type SharedCoordinationCompleteInput = SharedPactAssignmentIdentity &
+  Extract<SharedCoordinationIdentity, { coordinationKind: 'bulletin' }> &
+  SharedPlannerBulletinResponse;
+
+/** Acknowledges exactly the claimed batch; later bulletins belong to another claim. */
+export type SharedCoordinationCompletionReceipt = SharedExecutionIdentity &
+  Extract<SharedCoordinationIdentity, { coordinationKind: 'bulletin' }> &
+  SharedPlannerBulletinResponse & {
+    assignmentId: string;
+    completedAt: string;
+    replayed: boolean;
+  };
+
 /** Reusable provider output: the runner supplies all identity and fencing fields. */
 export type SharedPlannerPactResponse =
   | { action: 'accept' | 'reject'; proposal?: never; escalation?: never }
@@ -688,8 +728,23 @@ export type SharedClaimInput = SharedEnvelope &
       }
     | {
         kind: 'coordination';
+        coordinationKind?: 'pact';
         pactId: string;
         expectedPactRound: 1 | 2;
+        bulletinBatch?: never;
+        taskId?: never;
+        expectedAttempt?: never;
+        expectedSourceDigest?: never;
+        expectedPlanningAttempt?: never;
+        designReviewReceiptId?: never;
+        expectedIntegrationSha?: never;
+      }
+    | {
+        kind: 'coordination';
+        coordinationKind: 'bulletin';
+        readonly bulletinBatch: SharedBulletinBatchIdentity;
+        pactId?: never;
+        expectedPactRound?: never;
         taskId?: never;
         expectedAttempt?: never;
         expectedSourceDigest?: never;
@@ -748,16 +803,14 @@ export type SharedLeaseRenewInput = SharedEnvelope &
         expectedIntegrationSha?: never;
         processState: 'running' | 'waiting';
       }
-    | {
+    | (SharedCoordinationIdentity & {
         kind: 'coordination';
-        pactId: string;
-        pactRound: 1 | 2;
         taskId?: never;
         attempt?: never;
         planningAttempt?: never;
         expectedIntegrationSha?: never;
         processState: 'running';
-      }
+      })
     | {
         kind: 'work' | 'review';
         taskId: string;
@@ -909,6 +962,8 @@ export interface SharedInvitationRecord {
   taskId?: string;
   attempt?: number;
   planningAttempt?: number;
+  coordinationKind?: 'pact' | 'bulletin';
+  readonly bulletinBatch?: SharedBulletinBatchIdentity;
   pactId?: string;
   pactRound?: 1 | 2;
   sourceDigest?: string;
@@ -941,6 +996,8 @@ export interface SharedAssignmentRecord {
   taskId?: string;
   attempt?: number;
   planningAttempt?: number;
+  coordinationKind?: 'pact' | 'bulletin';
+  readonly bulletinBatch?: SharedBulletinBatchIdentity;
   pactId?: string;
   pactRound?: 1 | 2;
   credentialId: string;

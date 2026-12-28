@@ -155,6 +155,12 @@ const fixtures = {
     expectedRound: 1,
     action: 'accept',
   },
+  coordination_complete: {
+    ...assignment,
+    coordinationKind: 'bulletin',
+    bulletinBatch: { batchId: 'batch', bulletinIds: ['bulletin'] },
+    action: 'no_action',
+  },
   status: { contractVersion: '1.0', correlationId: 'correlation', runId: 'run' },
   claim: {
     ...session,

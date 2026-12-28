@@ -1791,6 +1791,59 @@ describe.skipIf(process.platform === 'win32')(
   'provider coordination turn response contracts',
   () => {
     it.each(['codex', 'claude-code', 'bb'] as const)(
+      '%s accepts only no_action for bulletin coordination and preserves pact response fencing',
+      async (provider) => {
+        const { run, capturePath } = await pactProviderFixture(provider);
+        const bulletinTurn = {
+          mode: 'coordination',
+          coordinationKind: 'bulletin',
+        } as const;
+        const decision = { action: 'no_action' };
+        await expect(run(decision, bulletinTurn)).resolves.toEqual({
+          kind: 'completed',
+          sessionId: provider === 'bb' ? 'thr_job' : 'pact-session',
+          outcome: decision,
+        });
+        if (provider !== 'bb') {
+          const capture = JSON.parse(await readFile(capturePath, 'utf8')) as {
+            shape: Record<string, unknown>;
+            prompt: string;
+          };
+          const schema = Type.Unsafe(capture.shape);
+          expect(conforms(schema, decision)).toBe(true);
+          expect(conforms(schema, { action: 'accept' })).toBe(false);
+          expect(conforms(schema, { ...decision, batchId: 'forged' })).toBe(false);
+          if (provider === 'codex') {
+            expect(capture.shape.required).toEqual(['action']);
+            expect(capture.prompt).toContain('bulletin');
+            expect(capture.prompt).toContain('no_action');
+            expect(capture.prompt).not.toContain('Choose "accept"');
+          }
+        }
+        for (const value of [
+          ...pactDecisions,
+          pactPlannerPlan,
+          { decision },
+          { ...decision, batchId: 'forged' },
+          { ...decision, bulletinBatch: { batchId: 'forged', bulletinIds: ['bulletin'] } },
+          { ...decision, coordinationKind: 'bulletin' },
+          { ...decision, proposal: null, escalation: null },
+        ]) {
+          await expect(run(value, bulletinTurn)).rejects.toBeInstanceOf(InvalidProviderOutcome);
+        }
+        await expect(
+          run(decision, { mode: 'coordination', coordinationKind: 'pact', allowNoAction: true }),
+        ).rejects.toBeInstanceOf(InvalidProviderOutcome);
+        await expect(
+          run({ action: 'accept' }, { mode: 'coordination', coordinationKind: 'pact' }),
+        ).resolves.toMatchObject({ kind: 'completed', outcome: { action: 'accept' } });
+        await expect(run(decision, { ...bulletinTurn, role: 'worker' })).rejects.toBeInstanceOf(
+          InvalidProviderOutcome,
+        );
+      },
+    );
+
+    it.each(['codex', 'claude-code', 'bb'] as const)(
       '%s accepts pact decisions only in coordination mode and preserves ordinary planner output',
       async (provider) => {
         const { run, capturePath } = await pactProviderFixture(provider);

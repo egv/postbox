@@ -342,6 +342,41 @@ function pactResponse(properties: Record<string, TSchema> = {}) {
 function forbid(...fields: string[]) {
   return { not: { anyOf: fields.map((field) => ({ required: [field] })) } };
 }
+const bulletinBinding = {
+  coordinationKind: Type.Literal('bulletin'),
+  bulletinBatch: ref('BulletinBatchIdentity'),
+};
+/** Pact requests predate the discriminator. A batch always opts in explicitly. */
+function coordinationBinding(roundField = 'pactRound') {
+  return {
+    coordinationKind: values('pact', 'bulletin'),
+    bulletinBatch: ref('BulletinBatchIdentity'),
+    pactId: ref('Id'),
+    [roundField]: Type.Integer({ minimum: 1, maximum: 2 }),
+  };
+}
+function coordinationBindingRule(roundField = 'pactRound', pactSnapshot = false) {
+  return {
+    if: { required: ['coordinationKind'], properties: { coordinationKind: { const: 'bulletin' } } },
+    then: {
+      required: ['bulletinBatch'],
+      ...forbid('pactId', roundField, ...(pactSnapshot ? ['pact'] : [])),
+    },
+    else: {
+      required: ['pactId', roundField, ...(pactSnapshot ? ['pact'] : [])],
+      ...forbid('bulletinBatch'),
+    },
+  };
+}
+function coordinationObject(properties: Record<string, TSchema>, pactSnapshot = false) {
+  return {
+    ...object(
+      { ...properties, ...coordinationBinding() },
+      Object.keys(properties).filter((key) => !pactSnapshot || key !== 'pact'),
+    ),
+    allOf: [coordinationBindingRule('pactRound', pactSnapshot)],
+  };
+}
 const isQa = { properties: { kind: { const: 'qa' } } };
 function withQaBinding(
   schema: typeof legacy.ClaimInput | typeof legacy.LeaseRenewInput | typeof legacy.LeaseSummary,
@@ -355,24 +390,29 @@ function withQaBinding(
       ...schema.properties,
       kind: assignmentKind,
       [shaField]: gitSha,
-      pactId: ref('Id'),
-      [schema === legacy.ClaimInput ? 'expectedPactRound' : 'pactRound']: Type.Integer({
-        minimum: 1,
-        maximum: 2,
-      }),
+      ...coordinationBinding(schema === legacy.ClaimInput ? 'expectedPactRound' : 'pactRound'),
     },
     allOf: [
       {
         if: { properties: { kind: { const: 'coordination' } } },
         then: {
-          required: ['pactId', schema === legacy.ClaimInput ? 'expectedPactRound' : 'pactRound'],
+          allOf: [
+            coordinationBindingRule(
+              schema === legacy.ClaimInput ? 'expectedPactRound' : 'pactRound',
+            ),
+          ],
           ...forbid(shaField, attemptField, ...qaForbidden),
           ...(schema === legacy.LeaseRenewInput
             ? { properties: { processState: { const: 'running' } } }
             : {}),
         },
         else: {
-          ...forbid('pactId', schema === legacy.ClaimInput ? 'expectedPactRound' : 'pactRound'),
+          ...forbid(
+            'coordinationKind',
+            'bulletinBatch',
+            'pactId',
+            schema === legacy.ClaimInput ? 'expectedPactRound' : 'pactRound',
+          ),
           if: isQa,
           then: {
             required: [attemptField, shaField],
@@ -692,6 +732,29 @@ const extendedDefinitions: Record<string, TSchema> = {
     ),
   }),
   PlannerPactResponse: pactResponse(),
+  PlannerBulletinResponse: object({ action: Type.Literal('no_action') }),
+  BulletinBatchIdentity: object({
+    batchId: Type.Readonly(ref('Id')),
+    bulletinIds: Type.Readonly(
+      Type.Array(ref('Id'), { minItems: 1, maxItems: 32, uniqueItems: true }),
+    ),
+  }),
+  CoordinationCompleteInput: object({
+    ...pactAssignmentIdentity,
+    ...bulletinBinding,
+    action: Type.Literal('no_action'),
+  }),
+  CoordinationCompletionReceipt: object({
+    runId: ref('Id'),
+    sessionId: ref('Id'),
+    generation: count,
+    processInstanceId: ref('Id'),
+    assignmentId: ref('Id'),
+    ...bulletinBinding,
+    action: Type.Literal('no_action'),
+    completedAt: ref('Time'),
+    replayed: flag,
+  }),
   PactProposeInput: object({
     ...pactAssignmentIdentity,
     expectedRevision: count,
@@ -1230,30 +1293,31 @@ const extendedDefinitions: Record<string, TSchema> = {
     continuousDeadlineAt: ref('Time'),
     renewBy: ref('Time'),
   }),
-  CoordinationAssignment: object({
-    assignmentId: ref('Id'),
-    kind: Type.Literal('coordination'),
-    scopeId: ref('Id'),
-    runId: ref('Id'),
-    pactId: ref('Id'),
-    pactRound: Type.Integer({ minimum: 1, maximum: 2 }),
-    pact: ref('CrossCrewPact'),
-    projectBlackboard: ref('ProjectBlackboardSnapshot'),
-    memberId: ref('Id'),
-    sessionId: ref('Id'),
-    generation: count,
-    workspaceId: ref('Id'),
-    leaseExpiresAt: ref('Time'),
-    token,
-    context: string(8192),
-    artifacts: Type.Unsafe(legacy.ExecutionAssignment.properties.artifacts),
-    leaseRevision: count,
-    processInstanceId: ref('Id'),
-    progressSequence: count,
-    noProgressDeadlineAt: ref('Time'),
-    continuousDeadlineAt: ref('Time'),
-    renewBy: ref('Time'),
-  }),
+  CoordinationAssignment: coordinationObject(
+    {
+      assignmentId: ref('Id'),
+      kind: Type.Literal('coordination'),
+      scopeId: ref('Id'),
+      runId: ref('Id'),
+      pact: ref('CrossCrewPact'),
+      projectBlackboard: ref('ProjectBlackboardSnapshot'),
+      memberId: ref('Id'),
+      sessionId: ref('Id'),
+      generation: count,
+      workspaceId: ref('Id'),
+      leaseExpiresAt: ref('Time'),
+      token,
+      context: string(8192),
+      artifacts: Type.Unsafe(legacy.ExecutionAssignment.properties.artifacts),
+      leaseRevision: count,
+      processInstanceId: ref('Id'),
+      progressSequence: count,
+      noProgressDeadlineAt: ref('Time'),
+      continuousDeadlineAt: ref('Time'),
+      renewBy: ref('Time'),
+    },
+    true,
+  ),
   AssignmentView: Type.Unsafe({
     oneOf: [...legacy.AssignmentView.oneOf, ref('QaAssignment'), ref('CoordinationAssignment')],
   }),
@@ -1374,7 +1438,7 @@ const extendedDefinitions: Record<string, TSchema> = {
         assignmentId: ref('Id'),
         generation: count,
       }),
-      object({
+      coordinationObject({
         messageId: ref('Id'),
         correlationId: ref('Id'),
         scopeId: ref('Id'),
@@ -1382,10 +1446,8 @@ const extendedDefinitions: Record<string, TSchema> = {
         summary: string(2048),
         createdAt: ref('Time'),
         kind: Type.Literal('coordination_request'),
-        pactId: ref('Id'),
-        pactRound: Type.Integer({ minimum: 1, maximum: 2 }),
       }),
-      object({
+      coordinationObject({
         messageId: ref('Id'),
         correlationId: ref('Id'),
         scopeId: ref('Id'),
@@ -1394,8 +1456,6 @@ const extendedDefinitions: Record<string, TSchema> = {
         createdAt: ref('Time'),
         kind: values('coordination_assigned', 'assignment_fenced'),
         assignmentKind: Type.Literal('coordination'),
-        pactId: ref('Id'),
-        pactRound: Type.Integer({ minimum: 1, maximum: 2 }),
         assignmentId: ref('Id'),
         generation: count,
       }),
@@ -2048,6 +2108,7 @@ export const sharedOperationDefinitions = {
   blackboard: 'BlackboardInput',
   pact_propose: 'PactProposeInput',
   pact_respond: 'PactRespondInput',
+  coordination_complete: 'CoordinationCompleteInput',
   status: 'StatusInput',
   claim: 'ClaimInput',
   lease_renew: 'LeaseRenewInput',
@@ -2131,6 +2192,14 @@ export const sharedCatalog = [
     http: { method: 'POST', path: '/v1/shared/blackboard' },
     inputSchema: ref(sharedOperationDefinitions.blackboard),
     outputSchema: ref('ProjectBlackboardSnapshot'),
+    deliveryPhase: '059',
+  },
+  {
+    name: 'postbox_shared_coordination_complete',
+    description: 'Complete awareness of exactly the claimed bulletin batch without a pact action.',
+    http: { method: 'POST', path: '/v1/shared/coordination/complete' },
+    inputSchema: ref(sharedOperationDefinitions.coordination_complete),
+    outputSchema: ref('CoordinationCompletionReceipt'),
     deliveryPhase: '059',
   },
   ...(

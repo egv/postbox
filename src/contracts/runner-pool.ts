@@ -1,7 +1,11 @@
 import { Type, type Static, type TSchema } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
 import { PostboxError } from '../domain/errors';
-import type { SharedGrantRecord, SharedWorkspace } from '../domain/shared';
+import type {
+  SharedBulletinBatchIdentity,
+  SharedGrantRecord,
+  SharedWorkspace,
+} from '../domain/shared';
 import type { ContributorPoolNodeView, PoolInvite, ProviderDriverId } from '../domain/wave1-types';
 
 const closed = { additionalProperties: false };
@@ -92,16 +96,47 @@ const quotaAuthority = {
   provider,
   resetsAt: timestamp,
 };
-const quotaReleaseSchema = Type.Object(
-  {
-    ...quotaAuthority,
-    taskId: Type.Optional(id),
-    attempt: Type.Optional(counter),
-    planningAttempt: Type.Optional(counter),
-    pactId: Type.Optional(id),
-    pactRound: Type.Optional(Type.Integer({ minimum: 1, maximum: 2 })),
-  },
-  closed,
+const bulletinBatch = Type.Unsafe<SharedBulletinBatchIdentity>(
+  Type.Object(
+    {
+      batchId: Type.Readonly(id),
+      bulletinIds: Type.Readonly(Type.Array(id, { minItems: 1, maxItems: 32, uniqueItems: true })),
+    },
+    closed,
+  ),
+);
+// Every target has exactly one identity. Declaring forbidden fields also keeps
+// existing consumers able to inspect optional target fields before narrowing.
+const absentTarget = {
+  taskId: Type.Optional(Type.Never()),
+  attempt: Type.Optional(Type.Never()),
+  planningAttempt: Type.Optional(Type.Never()),
+  coordinationKind: Type.Optional(Type.Never()),
+  pactId: Type.Optional(Type.Never()),
+  pactRound: Type.Optional(Type.Never()),
+  bulletinBatch: Type.Optional(Type.Never()),
+};
+const taskTarget = { ...absentTarget, taskId: id, attempt: counter };
+const planningTarget = { ...absentTarget, planningAttempt: counter };
+const pactTarget = {
+  ...absentTarget,
+  coordinationKind: Type.Optional(Type.Literal('pact')),
+  pactId: id,
+  pactRound: Type.Integer({ minimum: 1, maximum: 2 }),
+};
+const bulletinTarget = {
+  ...absentTarget,
+  coordinationKind: Type.Literal('bulletin'),
+  bulletinBatch,
+};
+const quotaReleaseSchema = Type.Union(
+  [
+    Type.Object({ ...quotaAuthority, ...taskTarget }, closed),
+    Type.Object({ ...quotaAuthority, ...planningTarget }, closed),
+    Type.Object({ ...quotaAuthority, ...pactTarget }, closed),
+    Type.Object({ ...quotaAuthority, ...bulletinTarget }, closed),
+  ],
+  { type: 'object' },
 );
 const pausedQuota = Type.Object(
   {
@@ -116,10 +151,8 @@ const pausedQuota = Type.Object(
 );
 const quotaReleaseResult = { assignmentId: id, retryCost: Type.Literal(0), quota: pausedQuota };
 const quotaReleaseResultSchema = Type.Union([
-  Type.Object(
-    { ...quotaReleaseResult, pactId: id, pactRound: Type.Integer({ minimum: 1, maximum: 2 }) },
-    closed,
-  ),
+  Type.Object({ ...quotaReleaseResult, ...pactTarget }, closed),
+  Type.Object({ ...quotaReleaseResult, ...bulletinTarget }, closed),
   Type.Object(
     {
       ...quotaReleaseResult,
@@ -177,12 +210,10 @@ const gitStateRun = { ...contributorSession, runId: id };
 const charterAuthority = { ...gitStateRun, ...assignmentLease };
 const runCharterInput = Type.Union(
   [
-    Type.Object({ ...charterAuthority, taskId: id, attempt: counter }, closed),
-    Type.Object({ ...charterAuthority, planningAttempt: counter }, closed),
-    Type.Object(
-      { ...charterAuthority, pactId: id, pactRound: Type.Integer({ minimum: 1, maximum: 2 }) },
-      closed,
-    ),
+    Type.Object({ ...charterAuthority, ...taskTarget }, closed),
+    Type.Object({ ...charterAuthority, ...planningTarget }, closed),
+    Type.Object({ ...charterAuthority, ...pactTarget }, closed),
+    Type.Object({ ...charterAuthority, ...bulletinTarget }, closed),
   ],
   { type: 'object' },
 );

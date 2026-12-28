@@ -1,4 +1,4 @@
-import { PlannerPactResponseSchema } from '../../contracts/pact-contracts';
+import { plannerCoordinationResponseSchema } from '../../contracts/pact-contracts';
 import {
   isCoordination,
   isReview,
@@ -142,7 +142,12 @@ export function claudeCodeProtocol(options: ClaudeCodeDriverOptions = {}): Strea
       ...(options.model ? ['--model', options.model] : []),
       ...(resume ? ['--resume', resume] : []),
       ...(turn.role === 'worker' ? [] : ['--no-session-persistence']),
-      ...(isCoordination(turn) ? ['--json-schema', JSON.stringify(PlannerPactResponseSchema)] : []),
+      ...(isCoordination(turn)
+        ? [
+            '--json-schema',
+            JSON.stringify(plannerCoordinationResponseSchema(turn.coordinationKind)),
+          ]
+        : []),
     ],
     read: readClaudeTurn,
     ...(options.envOverrides ? { env: options.envOverrides } : {}),
