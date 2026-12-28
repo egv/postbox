@@ -67,6 +67,15 @@ type Audience = {
 
 /** Use only bounded display labels from the authorized projection. */
 function scopedLabels(services: Services): DisplayLabel {
+  return filteredDisplayText(services, /^[\p{L}\p{N}][\p{L}\p{N} .,'_:/#-]*$/u);
+}
+
+/** Issue text is rendered as text nodes and can include punctuation and paragraphs. */
+function cachedIssueProse(services: Services): DisplayLabel {
+  return filteredDisplayText(services, /^[\p{L}\p{M}\p{N}\p{P}\p{S}\p{Zs}\t\r\n]*$/u);
+}
+
+function filteredDisplayText(services: Services, allowedCharacters: RegExp): DisplayLabel {
   const credentialHashes = new Set(
     services.config.shared?.credentials.map(({ tokenHash }) => tokenHash),
   );
@@ -75,8 +84,10 @@ function scopedLabels(services: Services): DisplayLabel {
     if (
       !label ||
       label.length > maxLength ||
-      !/^[\p{L}\p{N}][\p{L}\p{N} .,'_:/#-]*$/u.test(label) ||
-      /(?:^|[\s:/])(?:~?\/|\.\.\/)|\/\.\.(?:\/|$)/.test(label) ||
+      !allowedCharacters.test(label) ||
+      /<\/?[a-z][^>]*>/i.test(label) ||
+      /(?:^|[\s("'`=:/\[{])(?:[a-z]:[\\/]|~?[\\/]|\.\.[\\/])|[\\/]\.\.(?:[\\/]|$)/i.test(label) ||
+      /\b(?:token|api[_-]?key|[a-z][\w-]*(?:token|api[_-]?key)[\w-]*)\s*[:=]/i.test(label) ||
       /[a-z\d_-]{24,}|\b(?:bearer|password|secret|credential)\b|\b(?:tok_|github_pat_|sk-|gh[pousr]_)[\w-]+/i.test(
         label,
       )
@@ -347,7 +358,7 @@ function githubLinks(
 
 function webDisclosure(services: Services, viewer: Audience, projectPath?: string) {
   // Public scope access permits sanitized issue cache text, not authored run/ledger prose.
-  const cacheLabel = scopedLabels(services);
+  const cacheLabel = cachedIssueProse(services);
   return {
     cacheLabel,
     peerDisplay(runId: string, peerId: unknown, value: unknown): CrossCrewPeerDisplay | undefined {

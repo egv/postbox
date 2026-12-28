@@ -1479,18 +1479,20 @@ it('withholds malformed cross-crew entries and normalizes untrusted peer labels 
 function previewMetadata(issueNumber: number, fetchedAt: string) {
   return {
     issueNumber,
-    title: `Cached issue ${issueNumber}`,
+    title: `feat(mission-control): cached GitHub issue titles #${issueNumber}`,
     state: 'open' as const,
     htmlUrl: `https://github.com/owner/repo/issues/${issueNumber}`,
-    labels: ['enhancement', 'ui'],
-    bodyExcerpt: 'A readable cached issue description.',
+    labels: ['enhancement', 'ui (preview)'],
+    bodyExcerpt:
+      'A readable cached issue description (with punctuation).\n\nSecond paragraph: use `Preview` & keyboard focus — café ✅.',
     fetchedAt,
   };
 }
 
 it.each(
-  (['anonymous Observer', 'cookie-only portal viewer'] as const).flatMap((viewer) =>
-    (['fresh', 'stale', 'absent'] as const).map((cacheState) => ({ viewer, cacheState })),
+  (['anonymous Observer', 'cookie-only portal viewer', 'scoped bearer viewer'] as const).flatMap(
+    (viewer) =>
+      (['fresh', 'stale', 'absent'] as const).map((cacheState) => ({ viewer, cacheState })),
   ),
 )(
   'serializes cached issue previews for $viewer with $cacheState cache without refresh work',
@@ -1572,10 +1574,15 @@ it.each(
       const refreshScan = vi.spyOn(shared.store, 'listDueIssueMetadata');
       const repositoryCall = vi.spyOn(shared.shared, 'verifyRepository');
       spies.push(refreshWrite, refreshScan, repositoryCall);
+      const anonymous = viewer === 'anonymous Observer';
       const cookieOnly = viewer === 'cookie-only portal viewer';
-      shared.services.config.missionControlPublicScopes = cookieOnly ? [] : ['scope'];
+      shared.services.config.missionControlPublicScopes = anonymous ? ['scope'] : [];
       const app = cookieOnly ? portalApp : shared.app;
-      const headers = cookieOnly ? { cookie: 'postbox_portal_session=synthetic-cookie' } : {};
+      const headers = cookieOnly
+        ? { cookie: 'postbox_portal_session=synthetic-cookie' }
+        : anonymous
+          ? {}
+          : { authorization: `Bearer ${tokens.operator}` };
       for (let repetition = 0; repetition < 3; repetition++) {
         const responses = await Promise.all([
           app.inject({ url: '/mission-control/data', headers }),
@@ -1587,7 +1594,7 @@ it.each(
         expect(snapshot.buckets.active).toHaveLength(1);
         expect(snapshot.buckets.historyCount).toBe(1);
         for (const projection of [snapshot.buckets.active[0], board]) {
-          expect(projection.title).toBe(cookieOnly ? 'Visible coordination run' : 'Issue #41');
+          expect(projection.title).toBe(anonymous ? 'Issue #41' : 'Visible coordination run');
           expect(projection.github).toMatchObject({ repo: 'owner/repo', issueNumber: 41 });
           if (cacheState === 'absent')
             expect(projection.github).not.toHaveProperty('issueMetadata');
@@ -1704,6 +1711,81 @@ it.each(['anonymous Observer', 'cookie-only portal viewer'])(
           'nextRefreshAt',
         ]) {
           expect(response.body).not.toContain(canary);
+        }
+      }
+    } finally {
+      await fixture.close();
+    }
+  },
+);
+
+it.each(['anonymous Observer', 'cookie-only portal viewer'])(
+  'cached peer prose keeps sensitive punctuation-wrapped text withheld for %s',
+  async (viewer) => {
+    const fixture = await crossCrewProjectionFixture();
+    try {
+      const { shared, portalApp, runId, seed, now } = fixture;
+      const peerRunId = seed('scope');
+      shared.store.putSharedRun({
+        ...shared.store.getSharedRun(tenant, peerRunId)!,
+        projection: { parentIssueNumber: 42, tasks: {}, intents: [] },
+      });
+      const sensitiveProse = [
+        'Inspect (/private/worktree/file.ts)',
+        'Inspect "/private/worktree/file.ts"',
+        'Inspect `/private/worktree/file.ts`',
+        'Inspect (C:\\private\\file.ts)',
+        'Inspect (../private/file.ts)',
+        'Inspect `..\\private\\file.ts`',
+        `Issue (${tokens.operator})`,
+        `Issue notes:\n\n"${tokens.operator}"`,
+        'Use (api_key=PRIVATE_VALUE)',
+        'Use `token="PRIVATE_VALUE"`',
+        'Use (access_token: PRIVATE_VALUE)',
+        hash(tokens.operator),
+        '<script>private payload</script>',
+      ];
+      fixture.setSummary({
+        pacts: [],
+        dependencies: sensitiveProse.map((text, index) => ({
+          depId: `sensitive-prose-${index}`,
+          direction: 'upstream',
+          peerRunId,
+          gitMode: 'wait_only',
+          state: 'waiting',
+          peerDisplay: {
+            runId: peerRunId,
+            repo: 'owner/repo',
+            issueNumber: 42,
+            issueUrl: 'https://github.com/owner/repo/issues/42',
+            issueMetadata: {
+              ...previewMetadata(42, now),
+              title: text,
+              labels: ['enhancement', text],
+              bodyExcerpt: `Paragraph one.\n\n${text}`,
+            },
+          },
+        })),
+        conflictWarnings: [],
+      });
+      const cookieOnly = viewer === 'cookie-only portal viewer';
+      shared.services.config.missionControlPublicScopes = cookieOnly ? [] : ['scope'];
+      const app = cookieOnly ? portalApp : shared.app;
+      const headers = cookieOnly ? { cookie: 'postbox_portal_session=synthetic-cookie' } : {};
+      for (const url of ['/mission-control/data', `/mission-control/runs/${runId}/board`]) {
+        const response = await app.inject({ url, headers });
+        expect(response.statusCode, response.body).toBe(200);
+        const projection = url.endsWith('/data')
+          ? response.json().buckets.active.find((board: { runId: string }) => board.runId === runId)
+          : response.json();
+        expect(projection.crossCrew.dependencies).toHaveLength(sensitiveProse.length);
+        for (const [index, entry] of projection.crossCrew.dependencies.entries()) {
+          expect(entry.peerDisplay?.issueMetadata, sensitiveProse[index]).toEqual({
+            ...previewMetadata(42, now),
+            title: 'Issue #42',
+            labels: ['enhancement'],
+            bodyExcerpt: '',
+          });
         }
       }
     } finally {

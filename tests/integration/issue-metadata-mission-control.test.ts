@@ -122,9 +122,9 @@ it('keeps observed SQLite issue previews and stopped dependencies readable acros
     const issues: GitHubIssue[] = [218, 219].map((number) => ({
       id: String(1000 + number),
       number,
-      title: `Cached issue ${number}: ${'complete persisted title '.repeat(10)}end`,
-      body: `Persisted excerpt for issue ${number}.`,
-      labels: ['crew', 'preview'],
+      title: `feat(mission-control): cached GitHub issue titles #${number} — ${'complete persisted title '.repeat(10)}end`,
+      body: `Persisted excerpt for issue ${number} (first paragraph).\n\nSecond paragraph: use \`Preview\` & keyboard focus — café ✅.`,
+      labels: ['crew', 'preview (cached)'],
       state: number === 218 ? 'closed' : 'open',
       htmlUrl: `https://github.com/owner/repo/issues/${number}`,
       pullRequest: false,
@@ -228,12 +228,29 @@ it('keeps observed SQLite issue previews and stopped dependencies readable acros
         expect(labels.some((label) => label.text.includes('#218'))).toBe(true);
         expect(labels.some((label) => label.text.includes('#219'))).toBe(true);
         expect(descendants(browser.node('finished'), 'issue-label')[0]!.text).toContain('#218');
-        const trigger = descendants(content, 'issue-preview-toggle')[0]!;
-        trigger.focus();
-        const preview = descendants(content, 'issue-preview')[0]!;
-        expect(preview.hidden).toBe(false);
-        expect(preview.text).toContain(issues[0]!.title);
-        expect(preview.text).toContain(issues[0]!.body);
+        for (const [index, issue] of issues.entries()) {
+          const label = labels[index]!;
+          const link = descendants(label, 'issue-link')[0]!;
+          expect(link.text).toContain(issue.title);
+          expect(link.href).toBe(issue.htmlUrl);
+          expect(link.target).toBe('_blank');
+          expect(link.rel).toBe('noopener noreferrer');
+          const trigger = descendants(label, 'issue-preview-toggle')[0]!;
+          trigger.focus();
+          const preview = descendants(label, 'issue-preview')[0]!;
+          expect(preview.hidden).toBe(false);
+          expect(preview.text).toContain(issue.title);
+          expect(preview.text).toContain(issue.body);
+          for (const tag of issue.labels) expect(preview.text).toContain(tag);
+          trigger.fire('keydown', { key: 'Escape' });
+          label.fire('mouseenter');
+          expect(preview.hidden).toBe(false);
+          label.fire('mouseleave');
+          trigger.fire('keydown', { key: 'Escape' });
+          trigger.click();
+          expect(preview.hidden).toBe(false);
+          trigger.fire('keydown', { key: 'Escape' });
+        }
       };
       assertDisplay();
       for (let tick = 0; tick < 3; tick++) {

@@ -105,8 +105,6 @@ describe('unified portal routes', () => {
       for (const selector of ['cross-crew-badges', 'cross-crew-details', 'cross-crew-row'])
         expect(styles[0]).toContain(`.${selector}`);
       expect(scripts[0]).not.toMatch(/innerHTML|\.style\b|setAttribute\(['"]style['"]/);
-      expect(scripts[0]).toContain('run.crossCrew)');
-      expect(scripts[0]).toContain('board.crossCrew, true)');
       expect(scripts[0]).not.toContain('.crossCrewSummary');
     },
   );
@@ -558,7 +556,7 @@ describe('unified emitted browser script', () => {
       await b.poll();
       expect(badges()).toHaveLength(1);
       expect(badges()[0]!.textContent).toContain('Pact: proposed');
-      expect(badges()[0]!.textContent).toContain('Upstream: waiting');
+      expect(badges()[0]!.textContent).toContain('Upstream Peer 1 waiting');
       expect(badges()[0]!.textContent).toContain('1 conflict warning');
       expect(details()).toHaveLength(1);
       expect(details()[0]!.textContent).toContain('Cross-crew');
@@ -566,6 +564,13 @@ describe('unified emitted browser script', () => {
       expect(details()[0]!.textContent).toContain('Wait only');
       expect(details()[0]!.textContent).toContain('src/shared.ts');
       expect(withClass(details()[0]!, 'cross-crew-row')).toHaveLength(3);
+      for (const section of [badges()[0]!, details()[0]!]) {
+        const groups = withClass(section, 'dependency-group');
+        expect(groups).toHaveLength(1);
+        expect(groups[0]!.textContent).toContain(
+          'Upstream Peer 1 waiting · Wait only · Dependent task count unavailable',
+        );
+      }
       for (const value of ['<img', 'Private peer-authored', 'private-peer-scope']) {
         expect(b.node('running').textContent).not.toContain(value);
         expect(b.node('board').textContent).not.toContain(value);
@@ -582,17 +587,29 @@ describe('unified emitted browser script', () => {
       selectedView(b, 'kanban');
       expect(b.location.searchParams.get('run')).toBe(runId);
       expect(badges()[0]!.textContent).toContain('Pact: accepted');
-      expect(badges()[0]!.textContent).toContain('Upstream: satisfied');
+      expect(badges()[0]!.textContent).toContain('Upstream Peer 1 satisfied');
       expect(details()[0]!.textContent).toContain('accepted');
       expect(details()[0]!.textContent).not.toContain('proposed');
       expect(details()[0]!.textContent).not.toContain('src/shared.ts');
       expect(withClass(details()[0]!, 'cross-crew-row')).toHaveLength(2);
 
+      // The renderer needs each run's state in both placements to explain stopped prerequisites.
+      b.data.buckets.active[0]!.state = 'stopped';
+      summary.dependencies[0]!.direction = 'downstream';
+      summary.dependencies[0]!.state = 'upstream_failed';
+      await b.poll();
+      for (const section of [badges()[0]!, details()[0]!]) {
+        const groups = withClass(section, 'dependency-group');
+        expect(groups).toHaveLength(1);
+        expect(groups[0]!.textContent).toContain('Downstream Peer 1 blocked (this run stopped)');
+        expect(groups[0]!.textContent).not.toContain('upstream failed');
+      }
+
       b.data.buckets.active[0]!.crossCrew = undefined;
       await b.poll();
       expect(badges()).toHaveLength(0);
       expect(details()).toHaveLength(0);
-      expect(b.calls.filter((url) => url === '/mission-control/data')).toHaveLength(4);
+      expect(b.calls.filter((url) => url === '/mission-control/data')).toHaveLength(5);
       expect(b.calls.some((url) => url.startsWith('/factory/'))).toBe(false);
       expect(b.timers.size).toBe(1);
       expect(b.reload).not.toHaveBeenCalled();
