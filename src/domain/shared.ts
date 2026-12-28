@@ -103,6 +103,7 @@ export interface DeliveryPullRequest {
   updatedAt: string;
   mergedAt?: string;
   mergeCommitSha?: string;
+  closedAt?: string;
   ciRerunHeadSha?: string;
   ciRerunCount?: number;
 }

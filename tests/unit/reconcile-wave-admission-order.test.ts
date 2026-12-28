@@ -313,9 +313,14 @@ describe('dependency-aware wave admission', () => {
     expect(h.github.scanEligibleIssues).not.toHaveBeenCalled();
   });
 
-  it.each(['body', 'native'] as const)(
-    'automatically admits a %s-dependent #125 only after #119 closes, finishes, and merges',
-    async (source) => {
+  it.each([
+    ['body', 'mergedAt'],
+    ['native', 'mergedAt'],
+    ['body', 'closedAt'],
+    ['native', 'closedAt'],
+  ] as const)(
+    'automatically admits a %s-dependent #125 only after #119 closes, finishes, and records %s',
+    async (source, terminalPrField) => {
       const h = await harness([issue(125, source === 'body' ? 'Blocked-by: #119' : '')]);
       const blocker = issue(119);
       h.issues.set(119, blocker);
@@ -350,7 +355,7 @@ describe('dependency-aware wave admission', () => {
       h.clock.advanceMs(scanIntervalMs);
       await h.reconciler.runOnce();
       expect(h.admissions()).toEqual([]);
-      run.deliveryPr.mergedAt = h.clock.now().toISOString();
+      run.deliveryPr[terminalPrField] = h.clock.now().toISOString();
       h.store.putSharedRun(run);
       h.clock.advanceMs(scanIntervalMs);
       await h.reconciler.runOnce();
