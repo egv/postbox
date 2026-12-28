@@ -84,6 +84,7 @@ import {
   factoryRepositoryScopeId,
   type AuthenticateFactoryOperator,
 } from './factory-repositories';
+import { resolveFactoryOperator } from './factory-operator-context';
 
 const authenticatedRepositoryTools = [
   'factory_scopes_list',
@@ -92,6 +93,7 @@ const authenticatedRepositoryTools = [
   'factory_scope_settings_update',
   'factory_repository_labels_list',
   'factory_repository_label_ensure',
+  'factory_invite_create',
 ] as const;
 export type FactoryAuthenticatedOperatorTool = (typeof authenticatedRepositoryTools)[number];
 
@@ -179,12 +181,20 @@ export interface FactoryInviteAdapter {
     bearer: string,
     input: Static<typeof createPoolInviteSchema>,
   ): MaybePromise<PoolInviteCreated>;
+  createAuthenticatedOperator?(
+    authenticate: AuthenticateFactoryOperator,
+    input: Static<typeof createPoolInviteSchema>,
+  ): MaybePromise<PoolInviteCreated>;
   list(bearer: string, filter: FactoryInviteFilter): MaybePromise<FactoryInvite[]>;
   revoke(bearer: string, inviteId: string): MaybePromise<FactoryInvite>;
 }
 /** What 057 needs from `PoolInvitesService`; `list`/`revoke` are optional so an authority that lacks them fails explicitly instead of shadowing state. */
 export interface PoolInviteAuthority {
   create(bearer: string | undefined, raw: unknown): PoolInviteCreated;
+  createAuthenticatedOperator?(
+    authenticate: AuthenticateFactoryOperator,
+    raw: unknown,
+  ): PoolInviteCreated;
   list?(bearer: string, filter: FactoryInviteFilter): MaybePromise<FactoryInvite[]>;
   revoke?(bearer: string, inviteId: string): MaybePromise<FactoryInvite>;
 }
@@ -209,6 +219,14 @@ export function poolInviteAdapter(authority: PoolInviteAuthority): FactoryInvite
     );
   return {
     create: async (bearer, input) => authority.create(bearer, input),
+    ...(authority.createAuthenticatedOperator
+      ? {
+          createAuthenticatedOperator: (
+            authenticate: AuthenticateFactoryOperator,
+            input: Static<typeof createPoolInviteSchema>,
+          ) => authority.createAuthenticatedOperator!(authenticate, input),
+        }
+      : {}),
     list: (bearer, filter) => {
       if (!authority.list) throw unsupported('listing');
       return authority.list(bearer, filter);
@@ -481,7 +499,7 @@ export class FactoryOperatorService {
   }
 
   /**
-   * Server-only repository management seam for an authenticated portal adapter.
+   * Server-only onboarding seam for an authenticated portal adapter.
    * The adapter supplies a resolver that revalidates its session and returns the
    * associated current operator credential. Neither this resolver nor a claimed
    * principal can be supplied through the HTTP/MCP catalog.
@@ -509,27 +527,18 @@ export class FactoryOperatorService {
     // Authority precedes input validation so non-operators learn nothing about shapes.
     let subject: { id: string; userId: string; poolId: string | null } | undefined;
     const currentOperator = () => {
-      const asserted = authenticate();
-      const current = this.services.config.shared!.credentials.find(
-        (entry) => entry.id === asserted.id,
+      if (this.services.config.listenerProfile !== 'shared')
+        throw new PostboxError('UNAUTHENTICATED', 'current operator credential required');
+      const current = resolveFactoryOperator(
+        authenticate,
+        this.services.config.shared!,
+        this.clock.now(),
       );
       if (
-        this.services.config.listenerProfile !== 'shared' ||
-        !current ||
-        current.audience !== 'shared-v1' ||
-        current.revokedAt !== null ||
-        !Number.isFinite(Date.parse(current.expiresAt)) ||
-        Date.parse(current.expiresAt) <= this.clock.now().getTime()
-      )
-        throw new PostboxError('UNAUTHENTICATED', 'current operator credential required');
-      if (
-        !current.permissions.includes('operator') ||
-        current.userId !== asserted.userId ||
-        current.poolId !== asserted.poolId ||
-        (subject &&
-          (current.id !== subject.id ||
-            current.userId !== subject.userId ||
-            current.poolId !== subject.poolId))
+        subject &&
+        (current.id !== subject.id ||
+          current.userId !== subject.userId ||
+          current.poolId !== subject.poolId)
       )
         throw new PostboxError('FORBIDDEN', 'current operator authority required');
       subject ??= { id: current.id, userId: current.userId, poolId: current.poolId };
@@ -678,7 +687,7 @@ export class FactoryOperatorService {
           credential,
           correlation,
           { action: 'invite_create', targetType: 'scope', targetId: null, detail },
-          () => this.inviteCreate(credential, token, correlation, body, detail),
+          () => this.inviteCreate(credential, token, correlation, body, detail, authenticate),
         );
       }
       case 'factory_invite_revoke': {
@@ -1359,6 +1368,7 @@ export class FactoryOperatorService {
     correlation: string,
     input: FactoryOperatorInputs['factory_invite_create'],
     detail: AuditDetail,
+    authenticate: AuthenticateFactoryOperator,
   ): Promise<FactoryOperatorOutputs['factory_invite_create']> {
     // Same rule as pool-invites.ts: QA is granted through allowedRoles, never as a tag.
     if (input.allowedCapabilities?.includes('qa'))
@@ -1368,7 +1378,7 @@ export class FactoryOperatorService {
       );
     const scope = this.inviteScope(credential, input);
     detail.scopeId = scope.scopeId;
-    const created = await this.requireInvites().create(token, {
+    const request = {
       correlationId: correlation,
       repoScope: repoScopeOf(scope),
       allowedRoles: [...input.allowedRoles],
@@ -1378,7 +1388,16 @@ export class FactoryOperatorService {
       ...(input.maxSlotsCeiling === undefined ? {} : { maxSlotsCeiling: input.maxSlotsCeiling }),
       ...(input.ttlSeconds === undefined ? {} : { expiresInSeconds: input.ttlSeconds }),
       ...(input.maxUses === undefined ? {} : { maxUses: input.maxUses }),
-    });
+    };
+    const authority = this.requireInvites();
+    if (!token && !authority.createAuthenticatedOperator)
+      throw new PostboxError(
+        'UNSUPPORTED_CAPABILITY',
+        'authenticated invite minting is unavailable',
+      );
+    const created = token
+      ? await authority.create(token, request)
+      : await authority.createAuthenticatedOperator!(authenticate, request);
     // The redemption authority owns the code; only its hash lives in pool storage.
     const invite: FactoryInvite = {
       ...without(created.invite, 'tenantId', 'codeHash'),

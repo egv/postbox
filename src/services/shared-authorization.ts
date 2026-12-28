@@ -1,5 +1,6 @@
 import type { SharedAcceptedDesign, SharedCredential, SharedRepository } from '../domain/shared';
 import type { Store } from '../store/store';
+import { factoryRepositoryAllowed, isFactoryOperatorContext } from './factory-operator-context';
 
 type ScopeBinding = SharedRepository & { scopeId: string };
 
@@ -10,6 +11,10 @@ export function hasSharedScopeAuthority(
   credential: SharedCredential,
   scope: ScopeBinding,
 ): boolean {
+  if (isFactoryOperatorContext(credential)) {
+    const current = store.getSharedScope(tenantId, scope.scopeId);
+    if (current && !factoryRepositoryAllowed(credential, current)) return false;
+  }
   if (
     credential.scopeIds.includes(scope.scopeId) &&
     credential.repositories.some(

@@ -79,7 +79,7 @@ function fixture(storage: 'memory' | 'sqlite', overrides: Partial<SharedPortalCo
         : Response.json({ permission: github.permission, user: { login: github.login } });
     throw new Error(`unexpected GitHub request: ${path}`);
   });
-  const auth = new PortalAuthService({
+  const authOptions = {
     shared,
     portal,
     store,
@@ -87,7 +87,8 @@ function fixture(storage: 'memory' | 'sqlite', overrides: Partial<SharedPortalCo
     clock,
     fetch,
     coordinatorUrl: 'https://factory.example',
-  });
+  };
+  const auth = new PortalAuthService(authOptions);
   store.insertTenant({ id: tenantId, name: tenantId, createdAt: clock.now().toISOString() });
   function putScope(enabled: boolean, changes: Partial<SharedScopeRecord> = {}) {
     store.putSharedScope({
@@ -119,10 +120,61 @@ function fixture(storage: 'memory' | 'sqlite', overrides: Partial<SharedPortalCo
       cookieToken: cookieToken(start.cookie),
     });
   }
-  return { auth, clock, fetch, github, login, portal, putScope };
+  return {
+    auth,
+    clock,
+    fetch,
+    github,
+    login,
+    portal,
+    putScope,
+    store,
+    reload: () => new PortalAuthService(authOptions),
+  };
 }
 
 describe.each(['memory', 'sqlite'] as const)('portal standing (%s sessions)', (storage) => {
+  it('persists completed denied onboarding checks separately from granted scopes', async () => {
+    const h = fixture(storage, { operatorLogins: ['octocat'] });
+    const result = await h.login();
+    const cookie = cookieToken(result.cookie);
+    h.putScope(true);
+    const now = h.clock.now().toISOString();
+    h.store.putSharedScopeAuthorization({
+      tenantId,
+      scopeId,
+      installationId: '1',
+      repositoryId: '456',
+      operatorUserId: '123',
+      automationCredentialId: 'automation',
+      acceptedDesignReceiptId: 'design',
+      requestId: 'onboard',
+      correlationId: 'onboard',
+      createdAt: now,
+      updatedAt: now,
+    });
+    // A failed sweep must remain due, even though the ordinary TTL has not elapsed.
+    h.github.userStatus = 503;
+    await expect(h.auth.me(cookie)).rejects.toMatchObject({ code: 'EXTERNAL_UNAVAILABLE' });
+    h.github.userStatus = 200;
+    h.github.permission = 'none';
+    h.fetch.mockClear();
+    await expect(h.auth.me(cookie)).resolves.toMatchObject({ role: 'operator', scopes: [] });
+    expect(h.fetch).toHaveBeenCalledTimes(3);
+    // SQLite reload must retain the negative check; it is not just process-local state.
+    const auth = storage === 'sqlite' ? h.reload() : h.auth;
+    h.github.userStatus = 503;
+    h.fetch.mockClear();
+    await expect(auth.me(cookie)).resolves.toMatchObject({ role: 'operator', scopes: [] });
+    expect(h.fetch).not.toHaveBeenCalled();
+    h.clock.advanceMs(standingTtl);
+    await expect(auth.me(cookie)).rejects.toMatchObject({ code: 'EXTERNAL_UNAVAILABLE' });
+    expect(h.fetch).toHaveBeenCalledTimes(1);
+    h.github.userStatus = 200;
+    h.github.permission = 'admin';
+    await expect(auth.me(cookie)).resolves.toMatchObject({ authorizedScopeIds: [scopeId] });
+  });
+
   it.each(['oauth', 'device'] as const)(
     'admits a configured operator through %s with no scopes and refreshes without extending expiry',
     async (flow) => {

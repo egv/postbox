@@ -15,6 +15,7 @@ import type {
 } from '../domain/shared';
 import { canonicalCrewPayload } from '../store/store';
 import type { Services } from './container';
+import { factoryRepositoryAllowed } from './factory-operator-context';
 import { hasSharedScopeAuthority } from './shared-authorization';
 import { resolveSharedDesignAuthorization } from './shared-design-authorization';
 
@@ -115,6 +116,7 @@ export class FactoryRepositoriesService {
         repositories.set(repositoryKey(identity), identity);
     }
     return [...repositories.values()]
+      .filter((identity) => factoryRepositoryAllowed(current, identity))
       .map((identity) => ({
         ...identity,
         repoScope: `${identity.owner}/${identity.repository}`.toLowerCase(),
@@ -190,6 +192,16 @@ export class FactoryRepositoriesService {
     correlationId: string,
   ): Promise<SharedScopeRecord> {
     const canonicalRepoScope = input.repoScope.toLowerCase();
+    const [owner, repository] = input.repoScope.split('/') as [string, string];
+    if (
+      !factoryRepositoryAllowed(authenticate(), {
+        installationId: '',
+        repositoryId: '',
+        owner,
+        repository,
+      })
+    )
+      throw new PostboxError('FORBIDDEN', 'operator lacks authority for this repository');
     const scopeId = factoryRepositoryScopeId(canonicalRepoScope);
     const request = {
       scopeId,
@@ -203,24 +215,26 @@ export class FactoryRepositoriesService {
       const installations = this.installations(authenticate());
       if (!installations.length)
         throw new PostboxError('FORBIDDEN', 'trusted installation authority required');
-      const [owner, repository] = input.repoScope.split('/') as [string, string];
       const github = this.github();
       const matches: SharedRepositoryIdentity[] = [];
       for (const installationId of installations) {
         authenticate();
+        let identity: SharedRepositoryIdentity;
         try {
           const value = await this.upstream(() =>
             github.resolveRepository(installationId, owner, repository),
           );
-          const identity = this.identity(value, installationId);
+          identity = this.identity(value, installationId);
           if (`${identity.owner}/${identity.repository}`.toLowerCase() !== canonicalRepoScope)
             throw new PostboxError('FORBIDDEN', 'repository identity mismatch');
-          matches.push(identity);
         } catch (error) {
           if (error instanceof PostboxError && ['NOT_FOUND', 'FORBIDDEN'].includes(error.code))
             continue;
           throw error;
         }
+        if (!factoryRepositoryAllowed(authenticate(), identity))
+          throw new PostboxError('FORBIDDEN', 'operator lacks authority for this repository');
+        matches.push(identity);
       }
       if (matches.length !== 1)
         throw new PostboxError(
@@ -232,6 +246,8 @@ export class FactoryRepositoriesService {
       const snapshot = canonicalCrewPayload(defaults);
       const revalidate = () => {
         const current = authenticate();
+        if (!factoryRepositoryAllowed(current, identity))
+          throw new PostboxError('FORBIDDEN', 'operator lacks authority for this repository');
         if (canonicalCrewPayload(this.defaults(current, identity.installationId)) !== snapshot)
           throw new PostboxError('CONFLICT', 'coordinator repository defaults changed');
         if (
