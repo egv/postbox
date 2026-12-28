@@ -291,6 +291,8 @@ const boardTaskCard = Type.Object({
   description: Type.String(),
   stage,
   state: Type.String(),
+  // Display overlay only; the native task state and pipeline stage remain unchanged.
+  displayState: Type.Optional(literals(['stopped', 'cancelled'])),
   waveIndex: count,
   dependsOn: Type.Array(Type.String()),
   role: nullable(Type.String()),
@@ -399,6 +401,18 @@ export const CrossCrewSummarySchema = Type.Object(
 );
 export type CrossCrewSummary = Static<typeof CrossCrewSummarySchema>;
 
+/**
+ * Optional for older clients/records. Cancellation activity supplies the stop time when
+ * present; legacy records and other stop reasons fall back to the run's updatedAt.
+ * The fallback is a last-known update, not proof of an exact stop time.
+ */
+export const RunTerminalDisplaySchema = Type.Object({
+  kind: literals(['stopped', 'cancelled']),
+  reason: nullable(Type.String({ maxLength: 240 })),
+  at: Type.String(),
+  timestampSource: literals(['cancellation_activity', 'run_updated_at']),
+});
+
 export const RunBoardProjectionSchema = Type.Object({
   runId: Type.String(),
   sourceKind: literals(['local_crew', 'shared_github']),
@@ -414,6 +428,7 @@ export const RunBoardProjectionSchema = Type.Object({
     'stopped',
     'failed',
   ]),
+  terminal: Type.Optional(RunTerminalDisplaySchema),
   bucket: literals(['needs_attention', 'active', 'recent_completed', 'history']),
   stage,
   ownerNeeded: Type.Boolean(),
