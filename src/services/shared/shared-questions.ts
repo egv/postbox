@@ -11,6 +11,7 @@ import type {
   SharedSessionRecord,
 } from '../../domain/shared';
 import type { Task } from '../../domain/types';
+import type { TaskDecisionRecord } from '../../domain/wave1-types';
 import { logger } from '../../obs/logger';
 import { canonicalCrewPayload, type Store } from '../../store/store';
 import {
@@ -104,6 +105,8 @@ export class SharedQuestions {
       | 'listTaskDecisions'
       | 'appendTaskDecisions'
       | 'listTasks'
+      | 'getCrossCrewPact'
+      | 'putCrossCrewPact'
     >,
     private readonly clock: Clock,
     private readonly config: Pick<SharedConfiguration, 'github'>,
@@ -236,7 +239,11 @@ export class SharedQuestions {
         held.some((assignment) => assignment.kind === 'work' && assignment.attempt === task.attempt)
       )
         this.store.updateTask({ ...task, state: 'blocked', claimedBy: null, updatedAt: now });
-    } else this.store.updateCrewRun({ ...run, state: 'paused', updatedAt: now });
+    } else {
+      if (run.state !== 'paused' && run.summary?.manualPause !== true)
+        metadata.pausedByQuestionId = question.questionId;
+      this.store.updateCrewRun({ ...run, state: 'paused', updatedAt: now });
+    }
     this.store.putSharedRun(metadata);
     this.collaborators.notify(context.scope.scopeId);
     return question;
@@ -532,23 +539,22 @@ export class SharedQuestions {
       return false;
     const login = comment.userLogin.toLowerCase();
     const now = this.clock.now().toISOString();
-    this.store.appendTaskDecisions(this.tenantId, [
-      {
-        id: decisionId,
-        tenantId: this.tenantId,
-        crewRunId: run.id,
-        taskId: current.taskId ?? null,
-        decisionClass: 'C',
-        question: current.question,
-        choice: fenceGitHubReplyAsData(login, comment.id, comment.body),
-        rationale: editedParentHash
-          ? 'Verified GitHub issue clarification'
-          : 'Verified GitHub issue reply',
-        alternativesRejected: [],
-        decidedBy: 'github:@' + login,
-        createdAt: now,
-      },
-    ]);
+    const decision: TaskDecisionRecord = {
+      id: decisionId,
+      tenantId: this.tenantId,
+      crewRunId: run.id,
+      taskId: current.taskId ?? null,
+      decisionClass: 'C',
+      question: current.question,
+      choice: fenceGitHubReplyAsData(login, comment.id, comment.body),
+      rationale: editedParentHash
+        ? 'Verified GitHub issue clarification'
+        : 'Verified GitHub issue reply',
+      alternativesRejected: [],
+      decidedBy: 'github:@' + login,
+      createdAt: now,
+    };
+    this.store.appendTaskDecisions(this.tenantId, [decision]);
     current.status = 'answered';
     current.answeredByLogin = login;
     if (!editedParentHash) current.answerCommentId = comment.id;
@@ -556,16 +562,65 @@ export class SharedQuestions {
       metadata.reconciliation.parentHash = editedParentHash;
       delete metadata.reconciliation.decisions.scope;
     }
-    if (!metadata.questions?.some((thread) => thread.status === 'open')) {
-      metadata.ownerNeeded = false;
-      metadata.waitReason = 'none';
+    // Both participants link to the proposer's single durable question. Resolving
+    // that question terminates its escalation, without changing accepted work.
+    const participants = new Map<string, SharedRunContext>([[run.id, context]]);
+    for (const [pactId, questionId] of Object.entries(metadata.pactQuestions ?? {})) {
+      if (questionId !== current.questionId) continue;
+      const pact = this.store.getCrossCrewPact(this.tenantId, scope.scopeId, pactId);
+      if (!pact || pact.state !== 'escalated' || pact.proposerRunId !== run.id) continue;
+      this.store.putCrossCrewPact({ ...pact, state: 'superseded', updatedAt: now });
+      for (const runId of [pact.proposerRunId, pact.targetRunId]) {
+        const participant =
+          participants.get(runId) ?? this.collaborators.boundRun(credential, runId);
+        delete participant.metadata.pactQuestions?.[pactId];
+        delete participant.metadata.pactHolds?.[pactId];
+        participants.set(runId, participant);
+      }
     }
-    if (!current.taskId && run.state === 'paused' && !this.questionBlocks(metadata)) {
-      this.store.updateCrewRun({
+    const ownsPause = metadata.pausedByQuestionId === current.questionId;
+    if (ownsPause) delete metadata.pausedByQuestionId;
+    for (const participant of participants.values()) {
+      const peerMetadata = participant.metadata;
+      if (participant.run.id !== run.id) {
+        const peerDecisionId = sha256(
+          canonicalCrewPayload({ runId: participant.run.id, ...source }),
+        );
+        if (
+          !this.store
+            .listTaskDecisions(this.tenantId, participant.run.id)
+            .some((entry) => entry.id === peerDecisionId)
+        )
+          this.store.appendTaskDecisions(this.tenantId, [
+            { ...decision, id: peerDecisionId, crewRunId: participant.run.id, taskId: null },
+          ]);
+      }
+      const hasOpenQuestion =
+        peerMetadata.questions?.some((thread) => thread.status === 'open') ||
+        Object.keys(peerMetadata.pactQuestions ?? {}).some(
+          (pactId) =>
+            this.store.getCrossCrewPact(this.tenantId, scope.scopeId, pactId)?.state ===
+            'escalated',
+        );
+      if (!hasOpenQuestion && peerMetadata.waitReason === waitingOnAuthor) {
+        peerMetadata.ownerNeeded = false;
+        peerMetadata.waitReason =
+          participant.run.summary?.manualPause === true ? 'waiting_on_operator_triage' : 'none';
+      }
+      this.store.putSharedRun(peerMetadata);
+    }
+    if (
+      ownsPause &&
+      run.state === 'paused' &&
+      run.summary?.manualPause !== true &&
+      !this.questionBlocks(metadata)
+    ) {
+      context.run = {
         ...run,
         state: this.store.listTasks(run.id).length ? 'executing' : 'planning',
         updatedAt: now,
-      });
+      };
+      this.store.updateCrewRun(context.run);
       if (metadata.planningState === 'queued')
         this.collaborators.resumePlanning(
           credential,
@@ -575,8 +630,10 @@ export class SharedQuestions {
           'GitHub clarification received',
         );
     }
-    this.collaborators.refreshReady(credential, context, correlationId, operation);
-    this.store.putSharedRun(metadata);
+    for (const participant of participants.values()) {
+      this.collaborators.refreshReady(credential, participant, correlationId, operation);
+      this.store.putSharedRun(participant.metadata);
+    }
     this.collaborators.notify(scope.scopeId);
     return true;
   }
