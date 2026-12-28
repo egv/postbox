@@ -253,6 +253,14 @@ export interface CrossCrewBulletin {
   createdAt: string;
 }
 
+/** Bounded per-target awareness; the bus retains individual milestone identities. */
+export interface CrossCrewBulletinAggregate {
+  entries: CrossCrewBulletin[];
+  summary: string;
+  paths: string[];
+  updatedAt: string;
+}
+
 /** All state and time are supplied by the caller; policy performs no I/O. */
 export interface CrossCrewContext {
   tenantId: string;

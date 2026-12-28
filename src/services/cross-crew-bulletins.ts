@@ -1,0 +1,241 @@
+import { createHash } from 'node:crypto';
+import type { Clock } from '../domain/clock';
+import type {
+  CrossCrewBulletin,
+  CrossCrewBulletinAggregate,
+  CrossCrewBulletinKind,
+  CrossCrewDeclarations,
+} from '../domain/cross-crew';
+import { PostboxError } from '../domain/errors';
+import type { SharedRunRecord } from '../domain/shared';
+import { territoryOverlap } from '../domain/territory';
+import type { CrewRun } from '../domain/types';
+import type { Store } from '../store/store';
+import type { BusService } from './bus';
+
+export const BULLETIN_MAX_ENTRIES = 32;
+export const BULLETIN_MAX_BYTES = 16_384;
+
+export interface CrossCrewMilestone {
+  scopeId: string;
+  sourceRunId: string;
+  /** Durable caller-owned identity, e.g. plan revision or task ID/attempt/SHIP SHA. */
+  milestoneId: string;
+  kind: CrossCrewBulletinKind;
+  summary: string;
+  paths: string[];
+}
+
+type BulletinRun = SharedRunRecord & CrossCrewDeclarations;
+interface Participant {
+  metadata: BulletinRun;
+  run: CrewRun;
+}
+
+const kinds: readonly CrossCrewBulletinKind[] = [
+  'peer_planned',
+  'peer_shipped_task',
+  'peer_contract_changed',
+  'merge_conflict_detected',
+  'peer_pr_merged',
+  'peer_failed',
+];
+const unique = (values: readonly string[]) => [...new Set(values)];
+const bytes = (value: CrossCrewBulletinAggregate) =>
+  Buffer.byteLength(JSON.stringify(value), 'utf8');
+
+function valid(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new PostboxError('BAD_REQUEST', message);
+}
+
+function aggregate(entries: CrossCrewBulletin[], updatedAt: string): CrossCrewBulletinAggregate {
+  return {
+    entries,
+    summary: unique(entries.map((entry) => entry.summary)).join('\n'),
+    paths: unique(entries.flatMap((entry) => entry.paths)).sort(),
+    updatedAt,
+  };
+}
+
+function append(
+  previous: CrossCrewBulletinAggregate | undefined,
+  bulletin: CrossCrewBulletin,
+): CrossCrewBulletinAggregate {
+  valid(
+    bytes(aggregate([bulletin], bulletin.createdAt)) <= BULLETIN_MAX_BYTES,
+    `A bulletin aggregate must fit within ${BULLETIN_MAX_BYTES} bytes`,
+  );
+  const entries = [...(previous?.entries ?? []), bulletin].slice(-BULLETIN_MAX_ENTRIES);
+  let result = aggregate(entries, bulletin.createdAt);
+  // Whole-entry eviction preserves exact filenames and keeps the summaries and paths
+  // consistent with the retained milestones. Individual strings are never clipped.
+  while (bytes(result) > BULLETIN_MAX_BYTES) {
+    entries.shift();
+    result = aggregate(entries, bulletin.createdAt);
+  }
+  return result;
+}
+
+/**
+ * Publishes coordinator-owned milestones under the caller's existing shared access.
+ * Uses the complete native task and coordination ledgers, never the bounded blackboard.
+ * Assignment scheduling and milestone observation belong to callers; publication only
+ * records awareness and bus events, atomically, without touching active assignments.
+ */
+export class CrossCrewBulletins {
+  constructor(
+    private readonly store: Store,
+    private readonly clock: Clock,
+    private readonly bus: BusService,
+    private readonly tenantId: string,
+  ) {}
+
+  /** Returns newly published bulletins; replayed target/milestone pairs are no-ops. */
+  publish(input: CrossCrewMilestone): CrossCrewBulletin[] {
+    valid(
+      [input.scopeId, input.sourceRunId, input.milestoneId, input.summary].every(
+        (value) => typeof value === 'string' && value.trim().length > 0,
+      ) &&
+        kinds.includes(input.kind) &&
+        Array.isArray(input.paths) &&
+        input.paths.every((path) => typeof path === 'string' && path.length > 0),
+      'Invalid cross-crew milestone',
+    );
+    return this.store.transaction(() => {
+      const source = this.participant(
+        input.scopeId,
+        this.store.getSharedRun(this.tenantId, input.sourceRunId),
+      );
+      if (!source || source.run.id !== input.sourceRunId)
+        throw new PostboxError('CONFLICT', 'Cross-crew source is unavailable in this scope');
+
+      const pacts = this.store.listCrossCrewPacts(this.tenantId, input.scopeId);
+      const dependencies = this.store.listCrossCrewDependencies(this.tenantId, input.scopeId);
+      const sourceDeclarations = this.declarations(source);
+      const now = this.clock.now().toISOString();
+      const published: CrossCrewBulletin[] = [];
+      const connects = (first: string, second: string, target: string) =>
+        (first === input.sourceRunId && second === target) ||
+        (second === input.sourceRunId && first === target);
+
+      for (const metadata of this.store.listSharedRuns(this.tenantId)) {
+        // Check both native and metadata boundaries before inspecting relevance.
+        const target = this.participant(input.scopeId, metadata);
+        if (
+          !target ||
+          target.run.id === input.sourceRunId ||
+          target.metadata.reconciliation?.blocked ||
+          !['planning', 'executing', 'reviewing', 'paused'].includes(target.run.state)
+        )
+          continue;
+
+        const related =
+          pacts.some(
+            (pact) =>
+              pact.tenantId === this.tenantId &&
+              pact.scopeId === input.scopeId &&
+              ['proposed', 'countered', 'accepted'].includes(pact.state) &&
+              connects(pact.proposerRunId, pact.targetRunId, target.run.id),
+          ) ||
+          dependencies.some(
+            (dependency) =>
+              dependency.tenantId === this.tenantId &&
+              dependency.scopeId === input.scopeId &&
+              // Satisfied and upstream_failed dependencies still require peer recovery
+              // and merge coordination; only cancellation removes the relationship.
+              ['waiting', 'satisfied', 'upstream_failed'].includes(dependency.state) &&
+              connects(dependency.upstreamRunId, dependency.dependentRunId, target.run.id),
+          );
+        if (!related) {
+          const targetDeclarations = this.declarations(target);
+          if (
+            !sourceDeclarations.contracts.some((contract) =>
+              targetDeclarations.contracts.includes(contract),
+            ) &&
+            territoryOverlap(sourceDeclarations.territory, targetDeclarations.territory).length ===
+              0
+          )
+            continue;
+        }
+
+        const bulletinId = `cross-crew-bulletin-${createHash('sha256')
+          .update(
+            JSON.stringify([
+              this.tenantId,
+              input.scopeId,
+              input.sourceRunId,
+              target.run.id,
+              input.kind,
+              input.milestoneId,
+            ]),
+          )
+          .digest('hex')}`;
+        // The bus ledger outlives the bounded aggregate, including after reload or ack.
+        if (this.store.getMessageByIdempotencyKey(this.tenantId, bulletinId)) continue;
+
+        const bulletin: CrossCrewBulletin = {
+          bulletinId,
+          scopeId: input.scopeId,
+          sourceRunId: input.sourceRunId,
+          targetRunId: target.run.id,
+          kind: input.kind,
+          summary: input.summary,
+          paths: unique(input.paths).sort(),
+          createdAt: now,
+        };
+        const sender = source.metadata.coordination?.coordinatorActorId;
+        const recipient = target.metadata.coordination?.coordinatorActorId;
+        if (!sender || !recipient)
+          throw new PostboxError('CONFLICT', 'Cross-crew planner mailbox is unavailable');
+
+        this.store.putSharedRun({
+          ...target.metadata,
+          bulletins: append(target.metadata.bulletins, bulletin),
+        });
+        this.bus.send(
+          { tenantId: this.tenantId, actorId: sender },
+          {
+            destKind: 'actor',
+            dest: recipient,
+            body: bulletin,
+            type: 'event',
+            idempotencyKey: bulletinId,
+          },
+        );
+        published.push(bulletin);
+      }
+      return published;
+    });
+  }
+
+  private participant(scopeId: string, metadata: BulletinRun | undefined): Participant | undefined {
+    if (!metadata || metadata.tenantId !== this.tenantId || metadata.scopeId !== scopeId)
+      return undefined;
+    const run = this.store.getCrewRun(this.tenantId, metadata.runId);
+    if (!run || run.tenantId !== this.tenantId || run.id !== metadata.runId) return undefined;
+    return { metadata, run };
+  }
+
+  private declarations({ metadata, run }: Participant) {
+    const tasks = this.store
+      .listTasks(run.id)
+      .filter((task) => task.tenantId === this.tenantId && task.crewRunId === run.id);
+    const fallback = {
+      territory: metadata.territory ?? run.territory ?? [],
+      contracts: metadata.contracts ?? [],
+    };
+    const declarations = tasks.length
+      ? tasks.map((task) => {
+          const label = metadata.taskLabels[task.id] as CrossCrewDeclarations | undefined;
+          return {
+            territory: label?.territory ?? fallback.territory,
+            contracts: label?.contracts ?? fallback.contracts,
+          };
+        })
+      : [fallback];
+    return {
+      territory: unique(declarations.flatMap((entry) => entry.territory)),
+      contracts: unique(declarations.flatMap((entry) => entry.contracts)),
+    };
+  }
+}

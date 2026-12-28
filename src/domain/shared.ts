@@ -2,6 +2,7 @@ import type { VerifiedDiffEntry } from './verification-diff';
 import type { GitHubClient, GitHubIssue } from '../adapters/github';
 import type {
   CrossCrewArbiterMode,
+  CrossCrewBulletinAggregate,
   CrossCrewDeclarations,
   CrossCrewDeduplicateTerms,
   CrossCrewDependencyTerms,
@@ -528,6 +529,8 @@ export interface SharedRunRecord {
   planningState: 'queued' | 'claimed' | 'planned' | 'suspect' | 'complete';
   pactHolds?: Record<string, string[]>;
   pactQuestions?: Record<string, string>;
+  /** Coalesced peer milestones; scheduling consumes these separately from publication. */
+  bulletins?: CrossCrewBulletinAggregate;
   projectionState: 'pending' | 'confirmed' | 'uncertain' | 'blocked';
   dashboardCommentId?: string;
   taskLabels: Record<
