@@ -1241,6 +1241,9 @@ export class SharedLeases<AssignmentView> {
           assignment.noProgressDeadlineAt = new Date(now + noProgressWindow).toISOString();
         } else if (idlePlannedStandby) {
           assignment.noProgressDeadlineAt = new Date(now + noProgressWindow).toISOString();
+          assignment.continuousDeadlineAt = new Date(
+            now + (this.config.leasePolicy?.continuousMs ?? 14_400_000),
+          ).toISOString();
         }
         assignment.processState = input.processState;
         assignment.progressSequence = input.progressSequence;
