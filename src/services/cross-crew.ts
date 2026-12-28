@@ -669,7 +669,17 @@ function applyPact(context: CrossCrewContext, pact: CrossCrewPact): ArbiterDirec
   if (pact.state === 'accepted') {
     for (const terms of pactDependencyTerms(pact)) {
       if (existing.has(dependencyTermsKey(terms))) continue;
-      const depId = recordId('dependency', context, terms);
+      const canonicalId = recordId('dependency', context, terms);
+      const cancelled = context.dependencies.some(
+        (dependency) =>
+          dependency.tenantId === context.tenantId &&
+          dependency.scopeId === context.scopeId &&
+          dependency.depId === canonicalId &&
+          dependency.state === 'cancelled',
+      );
+      // Reusing the terms must preserve cancelled history. Pact identity keeps
+      // the replacement stable across retries while later pacts can renew it.
+      const depId = cancelled ? recordId('dependency', context, [terms, pact.pactId]) : canonicalId;
       dependencies.set(depId, {
         ...structuredClone(terms),
         depId,
