@@ -187,6 +187,7 @@ import { canonicalCrewPayload, type Store } from '../store/store';
 import type { ActorService } from './actors';
 import type { PresenceService } from './presence';
 import { sharedServiceAccess } from './shared-access';
+import { SharedMilestones } from './shared/shared-milestones';
 import type { PlacementRule } from '../domain/placement-rules';
 import { isAbsolute } from 'node:path';
 import { loadConfig } from '../config/config';
@@ -304,6 +305,7 @@ export class SharedService {
   private readonly delivery: SharedDelivery;
   private readonly projection: SharedProjection;
   private readonly crossCrewRuntime: SharedCrossCrewRuntime;
+  private readonly milestones: SharedMilestones;
   private readonly pacts: SharedPacts;
   private readonly verificationJobs: SharedVerificationJobs<ReturnType<SharedService['status']>>;
   constructor(
@@ -321,6 +323,15 @@ export class SharedService {
     validateSharedConfiguration(config);
     this.sharedRepoPaths = parseSharedRepoPaths(process.env[SHARED_REPO_PATHS_ENV]);
     this.tenantId = `shared:${config.collaborationId}`;
+    this.milestones = new SharedMilestones(store, clock, bus, this.tenantId, {
+      sweepTimeouts: () => this.crossCrewRuntime.sweepTimeouts(),
+      observeLeases: (metadata) => this.observeLeases(metadata),
+      sweepRecovery: (metadata, nowMs, now, scopes) =>
+        this.sweepVerificationRecoveryInTx(metadata, nowMs, now, scopes),
+      failDependencies: (scopeId, runId, now) =>
+        this.crossCrewRuntime.failDownstreamCrossCrewDependenciesInTx(scopeId, runId, now),
+      notify: (scopeId) => this.notify(scopeId),
+    });
     this.placement = new SharedPlacement(store, clock, config, this.tenantId, {
       repositoryPaths: () => this.sharedRepoPaths,
       placementRulesResolver,
@@ -547,25 +558,30 @@ export class SharedService {
         this.refreshReady(credential, context, correlationId, operation),
       projectQaSubmission: (authorize, input, verdict) =>
         this.projectQaSubmission(authorize, input, verdict),
-      deliveryPrView: (deliveryPr) => this.deliveryPrView(deliveryPr),
+      deliveryPrView: (deliveryPr) => this.delivery.deliveryPrView(deliveryPr),
       notifyTelemetryInvalidated: () => this.notifyTelemetryInvalidated(),
       notify: (scopeId) => this.notify(scopeId),
     });
     this.delivery = new SharedDelivery(store, clock, config, this.tenantId, {
+      publishMilestone: (input) => this.milestones.publish(input),
       github: () => this.github(),
       accepted: (metadata, scope, task) => this.accepted(metadata, scope, task),
       held: (assignment) => this.held(assignment),
       outcomeFor: (metadata, task) => this.outcomeFor(metadata, task),
       decisionsDigest: (metadata) => this.decisionsDigest(metadata),
       effectiveQaStage: (metadata, scope, taskCount) =>
-        this.effectiveQaStage(metadata, scope, taskCount),
+        this.qa.effectiveQaStage(metadata, scope, taskCount),
       supersedePriorQaVerificationJobsInTx: (metadata, now, keep) =>
         this.supersedePriorQaVerificationJobsInTx(metadata, now, keep),
       resolveAuthoritativeStageSnapshot: (params) => this.resolveAuthoritativeStageSnapshot(params),
       publishInvitation: (credential, context, kind, correlationId, operation) =>
         this.publishInvitation(credential, context, kind, correlationId, operation),
       satisfyDownstreamCrossCrewDependenciesInTx: (scopeId, upstreamRunId, options) =>
-        this.satisfyDownstreamCrossCrewDependenciesInTx(scopeId, upstreamRunId, options),
+        this.crossCrewRuntime.satisfyDownstreamCrossCrewDependenciesInTx(
+          scopeId,
+          upstreamRunId,
+          options,
+        ),
       refreshReady: (credential, context, correlationId, operation) =>
         this.refreshReady(credential, context, correlationId, operation),
       notifyTelemetryInvalidated: () => this.notifyTelemetryInvalidated(),
@@ -616,7 +632,7 @@ export class SharedService {
         changes: (runId) => this.planning.changes(runId),
         deliveryEnabled: (metadata, scope) => this.deliveryEnabled(metadata, scope),
         effectiveQaStage: (metadata, scope, taskCount) =>
-          this.effectiveQaStage(metadata, scope, taskCount),
+          this.qa.effectiveQaStage(metadata, scope, taskCount),
         completeRun: (context, verifiedQaChecksDigest, completionContext) =>
           this.delivery.completeRun(context, verifiedQaChecksDigest, completionContext),
       },
@@ -687,7 +703,7 @@ export class SharedService {
         qaCapabilitiesOf: (metadata) => this.qaCapabilitiesOf(metadata),
         hasRole,
         failDownstreamCrossCrewDependenciesInTx: (scopeId, runId, now) =>
-          this.failDownstreamCrossCrewDependenciesInTx(scopeId, runId, now),
+          this.milestones.failDependencies(scopeId, runId, now),
         notify: (scopeId) => this.notify(scopeId),
         ingestQuestionAnswers: (authorize, correlationId, operation) =>
           this.ingestQuestionAnswers(authorize, correlationId, operation),
@@ -696,7 +712,7 @@ export class SharedService {
         advanceDelivery: (authorize, correlationId, operation) =>
           this.advanceDelivery(authorize, correlationId, operation),
         reconcileDeliveryPullRequest: (authorize, correlationId) =>
-          this.reconcileDeliveryPullRequest(authorize, correlationId),
+          this.delivery.reconcileDeliveryPullRequest(authorize, correlationId),
       },
       missionControlUrl,
     );
@@ -707,6 +723,7 @@ export class SharedService {
       this.tenantId,
       actors,
       {
+        publishMilestone: (input) => this.milestones.publish(input),
         proposePacts: (credential, context, directive, correlationId, operation) =>
           this.crossCrewRuntime.proposePacts(
             credential,
@@ -782,7 +799,7 @@ export class SharedService {
       crossCrewArbiters,
     );
     this.webhooks = new SharedReconciler(store, clock, config, {
-      observe: () => this.observeConnections(),
+      observe: () => this.milestones.observe(),
       sweepVerificationRecovery: () => this.sweepVerificationRecovery(),
       authorize: (bearer, scopeId, permission) => {
         const { credential } = this.authenticate(bearer);
@@ -2142,7 +2159,9 @@ export class SharedService {
         ? { reviewedIntegrationSha: metadata.reviewedIntegrationSha }
         : {}),
       ...(metadata.qaReports?.length ? { qaReports: metadata.qaReports } : {}),
-      ...(metadata.deliveryPr ? { deliveryPr: this.deliveryPrView(metadata.deliveryPr) } : {}),
+      ...(metadata.deliveryPr
+        ? { deliveryPr: this.delivery.deliveryPrView(metadata.deliveryPr) }
+        : {}),
       ...(metadata.followUpIssues?.length ? { followUpIssues: metadata.followUpIssues } : {}),
       ...(decisionsDigest.length ? { decisionsDigest } : {}),
       ...(metadata.effectiveVerificationPolicy
@@ -2266,35 +2285,6 @@ export class SharedService {
   private role(kind: Coordination.SharedAssignmentKind): Coordination.CanonicalSharedRole {
     return assignmentRoles[kind];
   }
-  /** Server-owned observation only; neither timeout nor reboot establishes process cessation. */
-  private observeConnections() {
-    // Timeout failures are isolated before session, lease and recovery observation.
-    this.crossCrewRuntime.sweepTimeouts();
-    const notifyScopes = new Set<string>();
-    this.store.transaction(() => {
-      const nowDate = this.clock.now();
-      const nowMs = nowDate.getTime();
-      const now = nowDate.toISOString();
-      for (const session of this.store.listSharedSessions(this.tenantId))
-        if (session.status === 'active' && Date.parse(session.expiresAt) <= nowMs)
-          this.store.putSharedSession({ ...session, status: 'suspect', updatedAt: now });
-      for (const metadata of this.store.listSharedRuns(this.tenantId)) {
-        this.observeLeases(metadata);
-        this.sweepVerificationRecoveryInTx(metadata, nowMs, now, notifyScopes);
-        const run = this.store.getCrewRun(this.tenantId, metadata.runId);
-        if (
-          (run && ['failed', 'stopped'].includes(run.state)) ||
-          metadata.reconciliation?.blocked
-        ) {
-          if (this.failDownstreamCrossCrewDependenciesInTx(metadata.scopeId, metadata.runId, now)) {
-            notifyScopes.add(metadata.scopeId);
-          }
-        }
-      }
-    });
-    for (const scopeId of notifyScopes) this.notify(scopeId);
-  }
-
   /** Runs a fresh bounded C6 recovery sweep inside one atomic transaction with zero caching. */
   sweepVerificationRecovery(): void {
     const notifyScopes = new Set<string>();
@@ -3573,58 +3563,6 @@ export class SharedService {
       operation,
     );
   }
-  private deliveryPrView(
-    deliveryPr: Coordination.DeliveryPullRequest,
-  ): Coordination.DeliveryPullRequest {
-    return this.delivery.deliveryPrView(deliveryPr);
-  }
-
-  private effectiveQaStage(
-    metadata: Coordination.SharedRunRecord,
-    scope: SharedScopeRecord,
-    taskCount: number,
-  ): 'required' | 'off' {
-    return this.qa.effectiveQaStage(metadata, scope, taskCount);
-  }
-
-  private failDownstreamCrossCrewDependenciesInTx(
-    scopeId: string,
-    upstreamRunId: string,
-    now: string,
-    options?: {
-      credential?: SharedCredential;
-      correlationId?: string;
-      operation?: SharedOperation;
-    },
-  ): boolean {
-    return this.crossCrewRuntime.failDownstreamCrossCrewDependenciesInTx(
-      scopeId,
-      upstreamRunId,
-      now,
-      options,
-    );
-  }
-
-  private satisfyDownstreamCrossCrewDependenciesInTx(
-    scopeId: string,
-    upstreamRunId: string,
-    options: {
-      now: string;
-      upstreamTaskId?: string;
-      satisfiedBranch?: string;
-      satisfiedSha?: string;
-      credential?: SharedCredential;
-      correlationId: string;
-      operation: SharedOperation;
-    },
-  ): boolean {
-    return this.crossCrewRuntime.satisfyDownstreamCrossCrewDependenciesInTx(
-      scopeId,
-      upstreamRunId,
-      options,
-    );
-  }
-
   private refreshReady(
     credential: SharedCredential,
     context: SharedRunContext,
@@ -3644,13 +3582,6 @@ export class SharedService {
     operation: SharedOperation,
   ) {
     return this.delivery.advanceDelivery(authorize, correlationId, operation);
-  }
-
-  private async reconcileDeliveryPullRequest(
-    authorize: () => SharedReconcileContext,
-    correlationId: string,
-  ): Promise<void> {
-    return this.delivery.reconcileDeliveryPullRequest(authorize, correlationId);
   }
 
   private async blockQaAsync(
@@ -3692,7 +3623,7 @@ export class SharedService {
           };
           if (verdict === 'QA_PASS') {
             await this.advanceDelivery(current, input.correlationId, 'qa_submit');
-            await this.reconcileDeliveryPullRequest(current, input.correlationId);
+            await this.delivery.reconcileDeliveryPullRequest(current, input.correlationId);
           }
           await this.projector().reconcile(input.runId, current, (metadata, scope) =>
             this.dashboard(metadata, scope),
@@ -5589,15 +5520,19 @@ export class SharedService {
         }
         if (!this.deliveryEnabled(context.metadata, context.scope)) {
           const pin = this.store.getRunGitState(this.tenantId, context.run.id);
-          this.satisfyDownstreamCrossCrewDependenciesInTx(context.scope.scopeId, context.run.id, {
-            now,
-            upstreamTaskId: task.id,
-            satisfiedBranch: pin?.integrationBranch,
-            satisfiedSha: pin?.integrationSha,
-            credential,
-            correlationId: input.correlationId,
-            operation: 'review',
-          });
+          this.crossCrewRuntime.satisfyDownstreamCrossCrewDependenciesInTx(
+            context.scope.scopeId,
+            context.run.id,
+            {
+              now,
+              upstreamTaskId: task.id,
+              satisfiedBranch: pin?.integrationBranch,
+              satisfiedSha: pin?.integrationSha,
+              credential,
+              correlationId: input.correlationId,
+              operation: 'review',
+            },
+          );
         }
       } else if (activeRecheck) {
         activeRecheck.state = 'failed';
@@ -5630,6 +5565,7 @@ export class SharedService {
       }
       this.refreshReady(credential, context, input.correlationId, 'review');
       this.store.putSharedRun(context.metadata);
+      if (input.decision === 'SHIP') this.milestones.shippedTask(context, task, reviewId);
       this.notify(context.scope.scopeId);
       return this.taskView(
         context.metadata,

@@ -468,6 +468,21 @@ const nativeId = (store: Store, key: string) =>
     ([, label]) => label.key === key,
   )![0];
 
+function expectPeerAmendment(store: Store, before: SharedRunRecord) {
+  const bulletin = expect.objectContaining({
+    kind: 'peer_contract_changed',
+    sourceRunId: 'local',
+    targetRunId: before.runId,
+  });
+  expect(store.getSharedRun(tenantId, before.runId)).toEqual({
+    ...before,
+    bulletins: expect.objectContaining({
+      entries: [...(before.bulletins?.entries ?? []), bulletin],
+    }),
+    pendingBulletins: [...(before.pendingBulletins ?? before.bulletins?.entries ?? []), bulletin],
+  });
+}
+
 function makeImmutable(
   h: Harness,
   taskId: string,
@@ -522,6 +537,192 @@ describe.each(['memory', 'sqlite'] as const)('%s atomic cross-crew amendments', 
     store = kind === 'memory' ? new MemoryStore() : new SqliteStore(':memory:');
     return harness(store, arbiter, classification);
   };
+
+  it('publishes declaration amendments to removed and added territory and contract intersections', async () => {
+    const h = await setup(adapter(() => ({ kind: 'allow' })));
+    const local = store.getSharedRun(tenantId, 'local')!;
+    for (const label of Object.values(local.taskLabels)) {
+      delete label.territory;
+      delete label.contracts;
+    }
+    store.putSharedRun(local);
+    h.seedRun('removed-territory', { territory: ['src/original/api.ts'] });
+    h.seedRun('removed-contract', { contracts: ['original-api'] });
+    h.seedRun('added-territory', { territory: ['src/changed/api.ts'] });
+    h.seedRun('added-contract', { contracts: ['changed-api'] });
+    h.seedRun('pact-peer', { territory: ['src/pact'] });
+    h.seedRun('dependency-peer', { territory: ['src/dependency'] });
+    h.seedRun('unrelated', { territory: ['src/unrelated'], contracts: ['other-api'] });
+    h.seedRun('foreign-scope', { scopeId: 'elsewhere', contracts: ['original-api'] });
+    h.seedRun('foreign-tenant', { tenantId: 'shared:other', contracts: ['original-api'] });
+    const now = h.clock.now().toISOString();
+    store.putCrossCrewPact({
+      pactId: 'milestone-pact',
+      tenantId,
+      scopeId: 'scope',
+      proposerRunId: 'local',
+      targetRunId: 'pact-peer',
+      kind: 'shared_contract',
+      terms: { reason: 'Existing shared agreement', contracts: ['separate-api'] },
+      state: 'accepted',
+      arbiterMode: 'team_lead',
+      round: 1,
+      expiresAt: '2026-12-20T11:00:00.000Z',
+      createdAt: now,
+      updatedAt: now,
+    });
+    store.putCrossCrewDependency(
+      dependency({ dependentRunId: 'dependency-peer', state: 'satisfied' }),
+    );
+    h.input.territory = ['src/changed'];
+    h.input.contracts = ['changed-api'];
+    h.input.expectedRevision = store.getCrewRevision(tenantId, 'local');
+    await h.submit();
+    const peers = [
+      'removed-territory',
+      'removed-contract',
+      'added-territory',
+      'added-contract',
+      'pact-peer',
+      'dependency-peer',
+    ];
+    for (const peer of peers)
+      expect(store.getSharedRun(tenantId, peer)?.bulletins?.entries).toEqual([
+        expect.objectContaining({
+          sourceRunId: 'local',
+          targetRunId: peer,
+          kind: 'peer_contract_changed',
+          paths: ['src/changed', 'src/original'],
+        }),
+      ]);
+    const beforeReplay = peers.map((peer) => store.getSharedRun(tenantId, peer)?.bulletins);
+    await h.submit();
+    expect(peers.map((peer) => store.getSharedRun(tenantId, peer)?.bulletins)).toEqual(
+      beforeReplay,
+    );
+    for (const peer of ['unrelated', 'foreign-scope'])
+      expect(store.getSharedRun(tenantId, peer)?.bulletins).toBeUndefined();
+    expect(store.getSharedRun('shared:other', 'foreign-tenant')?.bulletins).toBeUndefined();
+  });
+
+  it('does not emit a contract milestone when an amendment leaves effective declarations unchanged', async () => {
+    const h = await setup(adapter(() => ({ kind: 'allow' })));
+    h.seedRun('intersection', { territory: ['src/affected'], contracts: ['affected-api'] });
+    h.input.territory = ['src/original/'];
+    h.input.contracts = ['original-api'];
+    h.input.newTasks[0]!.territory = [];
+    h.input.newTasks[0]!.contracts = [];
+    await h.submit();
+    expect(store.getSharedRun(tenantId, 'intersection')?.bulletins).toBeUndefined();
+  });
+
+  it('bounds oversized amendment bulletins while routing full before-and-after declarations', async () => {
+    const h = await setup(adapter(() => ({ kind: 'allow' })));
+    const removedPath = 'src/z-removed/api.ts';
+    const addedPath = 'src/z-added/api.ts';
+    const territory = (version: string, lastPath: string) => [
+      ...Array.from(
+        { length: 96 },
+        (_, index) =>
+          `src/a-${String(index).padStart(3, '0')}/${'component-'.repeat(12)}${version}.ts`,
+      ),
+      lastPath,
+    ];
+    const beforeTerritory = territory('removed', removedPath);
+    const afterTerritory = territory('added', addedPath);
+    const fullPaths = [...beforeTerritory, ...afterTerritory].sort();
+    const local = store.getSharedRun(tenantId, 'local')!;
+    local.territory = beforeTerritory;
+    local.contracts = ['removed-api'];
+    for (const label of Object.values(local.taskLabels)) {
+      delete label.territory;
+      delete label.contracts;
+    }
+    store.putSharedRun(local);
+    store.updateCrewRun({ ...store.getCrewRun(tenantId, 'local')!, territory: beforeTerritory });
+    h.seedRun('late-removed', { territory: [removedPath], contracts: [] });
+    h.seedRun('late-added', { territory: [addedPath], contracts: [] });
+    h.seedRun('removed-contract', { territory: [], contracts: ['removed-api'] });
+    h.seedRun('added-contract', { territory: [], contracts: ['added-api'] });
+    h.seedRun('unrelated', { territory: ['src/unrelated'], contracts: ['unrelated-api'] });
+    h.input.territory = afterTerritory;
+    h.input.contracts = ['added-api'];
+    h.input.newTasks[0]!.territory = afterTerritory;
+    h.input.newTasks[0]!.contracts = ['added-api'];
+    h.input.expectedRevision = store.getCrewRevision(tenantId, 'local');
+
+    await h.submit();
+
+    expect(store.getCrewRun(tenantId, 'local')!.territory).toEqual(afterTerritory);
+    const amended = store.getSharedRun(tenantId, 'local')!;
+    expect(amended.territory).toEqual(afterTerritory);
+    expect(amended.contracts).toEqual(['added-api']);
+    expect(amended.taskLabels[nativeId(store, 'prerequisite')]).toMatchObject({
+      territory: afterTerritory,
+      contracts: ['added-api'],
+    });
+    const peers = ['late-removed', 'late-added', 'removed-contract', 'added-contract'];
+    for (const peer of peers) {
+      const aggregate = store.getSharedRun(tenantId, peer)!.bulletins!;
+      expect(aggregate.entries).toHaveLength(1);
+      expect(Buffer.byteLength(JSON.stringify(aggregate), 'utf8')).toBeLessThanOrEqual(16_384);
+      const bulletin = aggregate.entries[0]!;
+      expect(bulletin).toMatchObject({
+        sourceRunId: 'local',
+        targetRunId: peer,
+        kind: 'peer_contract_changed',
+      });
+      expect(bulletin.paths.length).toBeGreaterThan(0);
+      expect(bulletin.paths).toEqual(fullPaths.slice(0, bulletin.paths.length));
+      expect(bulletin.paths).not.toContain(removedPath);
+      expect(bulletin.paths).not.toContain(addedPath);
+      expect(bulletin.summary).toMatch(
+        new RegExp(`\\b${fullPaths.length - bulletin.paths.length}\\b.*omitted`),
+      );
+    }
+    expect(store.getSharedRun(tenantId, 'unrelated')!.bulletins).toBeUndefined();
+    const beforeReplay = peers.map((peer) => store.getSharedRun(tenantId, peer)!.bulletins);
+    await h.submit();
+    expect(peers.map((peer) => store.getSharedRun(tenantId, peer)!.bulletins)).toEqual(
+      beforeReplay,
+    );
+    expect(store.getSharedRun(tenantId, 'local')).toEqual(amended);
+  });
+
+  it('publishes an added task contract boundary even when the aggregate contracts are unchanged', async () => {
+    const h = await setup(adapter(() => ({ kind: 'allow' })));
+    h.seedRun('intersection', { contracts: ['affected-api'] });
+    h.input.newTasks[0]!.territory = [];
+    h.input.newTasks[0]!.contracts = ['affected-api'];
+    await h.submit();
+    expect(store.getSharedRun(tenantId, 'intersection')?.bulletins?.entries).toEqual([
+      expect.objectContaining({ kind: 'peer_contract_changed', sourceRunId: 'local' }),
+    ]);
+  });
+
+  it('publishes task-only contract changes while preserving existing execution leases', async () => {
+    const h = await setup(adapter(() => ({ kind: 'allow' })));
+    const peer = h.seedRun('intersection', { contracts: ['new-task-api'] });
+    const local = store.getSharedRun(tenantId, 'local')!;
+    peer.coordination!.assignments.push({
+      ...local.coordination!.assignments[0]!,
+      assignmentId: 'peer-active-worker',
+      runId: 'intersection',
+      kind: 'work',
+      taskId: 'peer-task',
+      attempt: 0,
+    });
+    store.putSharedRun(peer);
+    const leases = structuredClone(peer.coordination!.assignments);
+    h.input.newTasks[0]!.territory = [];
+    h.input.newTasks[0]!.contracts = ['new-task-api'];
+    await h.submit();
+    const updated = store.getSharedRun(tenantId, 'intersection')!;
+    expect(updated.bulletins?.entries).toEqual([
+      expect.objectContaining({ kind: 'peer_contract_changed', sourceRunId: 'local' }),
+    ]);
+    expect(updated.coordination!.assignments).toEqual(leases);
+  });
 
   it.each(['sequence', 'deduplicate'] as const)(
     'persists amended metadata and accepted %s coordination with native task IDs',
@@ -590,7 +791,17 @@ describe.each(['memory', 'sqlite'] as const)('%s atomic cross-crew amendments', 
         }),
       );
       expect(store.getSharedRequest(tenantId, 'planner', 'change_amend', 'amend')).toBeDefined();
-      expect(store.getSharedRun(tenantId, 'peer')).toEqual(peerBefore);
+      expect(store.getSharedRun(tenantId, 'peer')).toEqual({
+        ...peerBefore,
+        bulletins: expect.objectContaining({
+          entries: [
+            expect.objectContaining({ kind: 'peer_contract_changed', sourceRunId: 'local' }),
+          ],
+        }),
+        pendingBulletins: [
+          expect.objectContaining({ kind: 'peer_contract_changed', sourceRunId: 'local' }),
+        ],
+      });
       expect(store.listTasks('peer')).toEqual(peerTasksBefore);
     },
   );
@@ -926,7 +1137,7 @@ describe.each(['memory', 'sqlite'] as const)('%s atomic cross-crew amendments', 
       expect(store.getTask(tenantId, nativeId(store, 'prerequisite'))?.state).toBe('ready');
       expect(store.listCrossCrewPacts(tenantId, 'scope')).toEqual(before.pacts);
       expect(store.listCrossCrewDependencies(tenantId, 'scope')).toEqual(before.dependencies);
-      expect(store.getSharedRun(tenantId, 'younger-peer')).toEqual(before.peer);
+      expectPeerAmendment(store, before.peer!);
       expect(store.listTasks('younger-peer')).toEqual(before.peerTasks);
       expect(store.listTaskDecisions(tenantId, 'local')).toEqual([]);
       const committed = h.snapshot();
@@ -1034,8 +1245,9 @@ describe.each(['memory', 'sqlite'] as const)('%s atomic cross-crew amendments', 
               expect(store.listCrossCrewDependencies(tenantId, 'scope')).toEqual(
                 before.dependencies,
               );
-              expect(store.getSharedRun(tenantId, input.runId)).toEqual(
-                before.metadata.find((run) => run.runId === input.runId),
+              expectPeerAmendment(
+                store,
+                before.metadata.find((run) => run.runId === input.runId)!,
               );
               expect(store.listTasks(input.runId)).toEqual(
                 before.tasks.filter((task) => task.crewRunId === input.runId),
@@ -1076,8 +1288,9 @@ describe.each(['memory', 'sqlite'] as const)('%s atomic cross-crew amendments', 
               expect(store.listCrossCrewDependencies(tenantId, 'scope')).toEqual(
                 before.dependencies,
               );
-              expect(store.getSharedRun(tenantId, input.runId)).toEqual(
-                before.metadata.find((run) => run.runId === input.runId),
+              expectPeerAmendment(
+                store,
+                before.metadata.find((run) => run.runId === input.runId)!,
               );
               expect(store.listTasks(input.runId)).toEqual(
                 before.tasks.filter((task) => task.crewRunId === input.runId),
@@ -1264,7 +1477,7 @@ describe.each(['memory', 'sqlite'] as const)('%s atomic cross-crew amendments', 
           expect(store.getTask(tenantId, 'local:existing')).toEqual(before.existing);
           expect(store.listCrossCrewPacts(tenantId, 'scope')).toEqual(before.pacts);
           expect(store.listCrossCrewDependencies(tenantId, 'scope')).toEqual(before.dependencies);
-          expect(store.getSharedRun(tenantId, 'younger-peer')).toEqual(before.peer);
+          expectPeerAmendment(store, before.peer!);
           expect(store.listTasks('younger-peer')).toEqual(before.peerTasks);
           expect(store.listTaskDecisions(tenantId, 'local')).toEqual([]);
           const committed = h.snapshot();

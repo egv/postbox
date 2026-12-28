@@ -13,6 +13,7 @@ import type { Task } from '../../domain/types';
 import type { TaskDecisionRecord } from '../../domain/wave1-types';
 import { logger } from '../../obs/logger';
 import type { Store } from '../../store/store';
+import type { CrossCrewMilestone } from '../cross-crew-bulletins';
 import type {
   AuthoritativeStageSnapshot,
   AuthoritativeStageSnapshotParams,
@@ -46,6 +47,7 @@ function projectedChildIssueNumbers(projection?: Coordination.SharedGitHubProjec
 
 /** Facade-owned callbacks connect delivery to QA, readiness and cross-crew coordination. */
 export interface SharedDeliveryCollaborators {
+  publishMilestone?(input: CrossCrewMilestone): void;
   github(): NonNullable<SharedConfiguration['github']>;
   accepted(metadata: Coordination.SharedRunRecord, scope: SharedScopeRecord, task: Task): boolean;
   held(assignment: Coordination.SharedAssignmentRecord): boolean;
@@ -561,15 +563,6 @@ export class SharedDelivery {
       return;
     }
     const shouldAutoMerge = Boolean(this.config.autoMergePullRequests);
-    const hasDownstreamWaiters =
-      shouldAutoMerge ||
-      this.store.listCrossCrewDependencies(this.tenantId, scope.scopeId, {
-        upstreamRunId: context.run.id,
-        state: 'waiting',
-      }).length > 0;
-    if (!shouldAutoMerge && !hasDownstreamWaiters) {
-      return;
-    }
     const pr = { ...metadata.deliveryPr };
     const github = this.collaborators.github();
     let merged = false;
@@ -654,6 +647,18 @@ export class SharedDelivery {
           updatedAt: now,
         };
         this.store.putSharedRun(current.metadata);
+        const tasks = this.store.listTasks(current.run.id);
+        const territory = current.metadata.territory ?? current.run.territory ?? [];
+        this.collaborators.publishMilestone?.({
+          scopeId: current.scope.scopeId,
+          sourceRunId: current.run.id,
+          milestoneId: `pr-merged:${currentPr.prNumber}:${currentPr.headSha}`,
+          kind: 'peer_pr_merged',
+          summary: `Peer delivery PR #${currentPr.prNumber} merged`,
+          paths: tasks.length
+            ? tasks.flatMap((task) => current.metadata.taskLabels[task.id]?.territory ?? territory)
+            : territory,
+        });
         recordedMerge = true;
         childIssuesToClose = projectedChildIssueNumbers(current.metadata.projection);
       }

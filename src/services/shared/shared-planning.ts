@@ -24,6 +24,7 @@ import type {
   SharedStatusInput,
 } from '../../domain/shared';
 import { amendTaskGraph, sharedInitialPlan } from '../../domain/taskgraph';
+import { normalizeTerritory } from '../../domain/territory';
 import type { Task } from '../../domain/types';
 import { isVerificationReadinessRequired } from '../../domain/verification-eligibility';
 import type { TaskDecisionRecord } from '../../domain/wave1-types';
@@ -39,6 +40,7 @@ import {
   HybridPeerArbiter,
   type BlackboardRunSource,
 } from '../cross-crew';
+import type { CrossCrewMilestone } from '../cross-crew-bulletins';
 import { escapeMarkdown } from '../shared-github';
 import { AutomaticAdmissionConflict, AutomaticParentIneligible } from '../shared-reconcile';
 import type {
@@ -165,6 +167,7 @@ export interface SharedPlanningCollaborators<
     correlationId: string,
     operation: SharedOperation,
   ): void;
+  publishMilestone?(input: CrossCrewMilestone): void;
 }
 
 const subset = <T>(values: T[], ceiling: T[]) => values.every((value) => ceiling.includes(value));
@@ -1137,6 +1140,14 @@ export class SharedPlanning<StatusResult extends SharedPlanningStatus = SharedPl
             dashboard.state = 'pending';
           }
           this.store.putSharedRun(context.metadata);
+          this.collaborators.publishMilestone?.({
+            scopeId: context.scope.scopeId,
+            sourceRunId: input.runId,
+            milestoneId: `planning:${context.assignment.assignmentId}:${context.assignment.planningAttempt}`,
+            kind: 'peer_planned',
+            summary: 'Peer plan accepted',
+            paths: this.milestoneDeclarations(context).territory,
+          });
           return this.collaborators.status(context.credential, {
             contractVersion: '1.0',
             correlationId: input.correlationId,
@@ -1153,6 +1164,36 @@ export class SharedPlanning<StatusResult extends SharedPlanningStatus = SharedPl
     const control = this.collaborators.control?.();
     if (!control) throw new Error('shared planning control collaborators are required');
     return control;
+  }
+
+  /** Resolve the same task overrides and run fallback used by milestone routing. */
+  private milestoneDeclarations({ metadata, run }: SharedRunContext) {
+    const tasks = this.store
+      .listTasks(run.id)
+      .filter((task) => task.tenantId === this.tenantId && task.crewRunId === run.id);
+    const fallback = {
+      territory: metadata.territory ?? run.territory ?? [],
+      contracts: metadata.contracts ?? [],
+    };
+    const declarations = tasks.length
+      ? tasks.map((task) => ({
+          taskId: task.id,
+          territory: metadata.taskLabels[task.id]?.territory ?? fallback.territory,
+          contracts: metadata.taskLabels[task.id]?.contracts ?? fallback.contracts,
+        }))
+      : [{ taskId: '', ...fallback }];
+    return {
+      territory: normalizeTerritory(declarations.flatMap((entry) => entry.territory)).sort(),
+      contracts: [...new Set(declarations.flatMap((entry) => entry.contracts))].sort(),
+      tasks: declarations
+        .filter((entry) => entry.territory.length || entry.contracts.length)
+        .map((entry) => ({
+          taskId: entry.taskId,
+          territory: normalizeTerritory(entry.territory).sort(),
+          contracts: [...new Set(entry.contracts)].sort(),
+        }))
+        .sort((left, right) => left.taskId.localeCompare(right.taskId)),
+    };
   }
 
   changes(runId: string): SharedPlanningChange[] {
@@ -1403,6 +1444,7 @@ export class SharedPlanning<StatusResult extends SharedPlanningStatus = SharedPl
             throw new PostboxError('CONFLICT', 'issue already mapped');
           const now = this.clock.now().toISOString(),
             projection = context.metadata.projection!;
+          const beforeDeclarations = this.milestoneDeclarations(context);
           const declarations = context.metadata as Coordination.SharedRunRecord &
             CrossCrewDeclarations;
           // Arbitrate the complete amended graph. Existing task keys keep their native IDs;
@@ -1625,6 +1667,28 @@ export class SharedPlanning<StatusResult extends SharedPlanningStatus = SharedPl
           const revision = this.store.getCrewRevision(this.tenantId, input.runId);
           for (const intent of intents) intent.desiredRevision = revision;
           this.store.putSharedRun(context.metadata);
+          const afterDeclarations = this.milestoneDeclarations(context);
+          if (
+            canonicalCrewPayload(beforeDeclarations) !== canonicalCrewPayload(afterDeclarations)
+          ) {
+            const declarations = {
+              territory: [
+                ...new Set([...beforeDeclarations.territory, ...afterDeclarations.territory]),
+              ].sort(),
+              contracts: [
+                ...new Set([...beforeDeclarations.contracts, ...afterDeclarations.contracts]),
+              ].sort(),
+            };
+            this.collaborators.publishMilestone?.({
+              scopeId: context.scope.scopeId,
+              sourceRunId: input.runId,
+              milestoneId: `change:${change.record.key}`,
+              kind: 'peer_contract_changed',
+              summary: 'Peer territory or contracts amended',
+              paths: declarations.territory,
+              declarations,
+            });
+          }
           controlCollaborators.notify(context.scope.scopeId);
           return this.collaborators.status(context.credential, {
             contractVersion: '1.0',

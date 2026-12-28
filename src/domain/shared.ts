@@ -515,7 +515,7 @@ export interface SharedRequestRecord {
   response: unknown;
 }
 /** Native crew rows stay authoritative; this contains projection/identity metadata only. */
-export interface SharedRunRecord {
+export interface SharedRunRecord extends CrossCrewDeclarations {
   reconciliation?: {
     blocked?: 'opted_out' | 'repository_revoked';
     parentHash?: string;
@@ -535,14 +535,17 @@ export interface SharedRunRecord {
   bulletins?: CrossCrewBulletinAggregate;
   /** Durable pending milestones, including those outside the bounded display aggregate. */
   pendingBulletins?: CrossCrewBulletin[];
+  /** Persisted failure observation, retained through recovery to identify later transitions. */
+  failureMilestone?: { causes: string[]; revision: number };
   projectionState: 'pending' | 'confirmed' | 'uncertain' | 'blocked';
   dashboardCommentId?: string;
   taskLabels: Record<
     string,
-    SharedTaskDefinition & {
-      /** Redacted operator input for exactly one work attempt, including reissued invitations. */
-      retryGuidance?: { attempt: number; text: string };
-    }
+    SharedTaskDefinition &
+      CrossCrewDeclarations & {
+        /** Redacted operator input for exactly one work attempt, including reissued invitations. */
+        retryGuidance?: { attempt: number; text: string };
+      }
   >;
   requiredChecks?: string[];
   stage?: PipelineStage;
