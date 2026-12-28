@@ -5,8 +5,8 @@ import { blockingCrossCrewDependencies } from './shared/shared-cross-crew-depend
 import { SharedPacts } from './shared/shared-pacts';
 import { SharedConflicts } from './shared/shared-conflicts';
 import {
+  completeCoordinationAssignment,
   coordinationIdentity,
-  consumeBulletins,
   restoreBulletins,
 } from './shared/shared-coordination-queue';
 import { SharedLeases } from './shared/shared-leases';
@@ -1183,156 +1183,20 @@ export class SharedService {
     credential: SharedCredential,
     input: Coordination.SharedConflictReportInput,
   ): Coordination.SharedConflictReportResult {
-    reject(credential.permissions.includes('contribute') && credential.poolId);
-    const context = this.boundRun(credential, input.runId);
-    if (
-      context.metadata.tenantId !== this.tenantId ||
-      context.metadata.runId !== input.runId ||
-      context.metadata.scopeId !== input.scopeId ||
-      context.scope.tenantId !== this.tenantId ||
-      context.run.tenantId !== this.tenantId ||
-      context.run.id !== input.runId
-    )
-      throw new PostboxError('NOT_FOUND', 'conflict run not found in scope');
-    const session = this.currentSession(
-      credential,
-      input.scopeId,
-      input.sessionId,
-      input.generation,
-    );
-    if (session.tenantId !== this.tenantId)
-      throw new PostboxError('STALE_ASSIGNMENT', 'session is not current');
-    if (input.authority === 'review') {
-      // SHIP completes the review before publication. Only this terminal state
-      // retains its exact owner/process/token authority; leases are not relaxed.
-      const { assignment } = this.currentAssignment(credential, input, 'review', 'reviewed');
-      if (
-        assignment.state !== 'reviewed' ||
-        assignment.runId !== input.runId ||
-        assignment.scopeId !== input.scopeId
-      )
-        throw new PostboxError('STALE_ASSIGNMENT', 'completed review authority required');
-    } else {
-      // Recovery has no live assignment. Its separate authority is a current
-      // contributor session plus an independently accepted, published SHIP below.
-      reject(hasRole(session, 'worker') || hasRole(session, 'reviewer'));
-    }
-    this.grant(credential, context.scope);
-    if (input.peerRunId === input.runId)
-      throw new PostboxError('BAD_REQUEST', 'a conflict requires distinct runs');
-    const peer = this.store.getSharedRun(this.tenantId, input.peerRunId);
-    const peerRun = this.store.getCrewRun(this.tenantId, input.peerRunId);
-    if (
-      !peer ||
-      !peerRun ||
-      peer.tenantId !== this.tenantId ||
-      peer.scopeId !== input.scopeId ||
-      peer.runId !== input.peerRunId ||
-      peerRun.tenantId !== this.tenantId ||
-      peerRun.id !== input.peerRunId
-    )
-      throw new PostboxError('NOT_FOUND', 'conflict run not found in scope');
-
-    // Recovery has no assignment fence, so validate its task even for cached receipts.
-    const task = this.store.getTask(this.tenantId, input.taskId);
-    if (
-      !task ||
-      task.tenantId !== this.tenantId ||
-      task.crewRunId !== input.runId ||
-      task.attempt !== input.attempt
-    )
-      throw new PostboxError('STALE_ASSIGNMENT', 'published task attempt changed');
-
-    return this.replay(credential, 'conflict_report', input, () => {
-      const outcome = this.outcomeFor(context.metadata, task);
-      const recheck = boundRecheckForTaskReview({
-        metadata: context.metadata,
-        task,
-        mode: 'cleared',
-      });
-      const sourceAttempt = recheck?.sourceAttempt ?? task.attempt;
-      const producer = context.coordination.assignments.find(
-        (assignment) => assignment.assignmentId === outcome?.assignmentId,
-      );
-      const bindings = context.coordination.reviewBindings.filter((binding) => {
-        const assignment = context.coordination.assignments.find(
-          (row) => row.assignmentId === binding.assignmentId,
-        );
-        return (
-          (input.authority !== 'review' || binding.assignmentId === input.assignmentId) &&
-          assignment?.runId === input.runId &&
-          assignment.scopeId === input.scopeId &&
-          assignment.taskId === input.taskId &&
-          assignment.attempt === input.attempt
-        );
-      });
-      const acceptedMetadata = {
-        ...context.metadata,
-        coordination: {
-          ...context.coordination,
-          // Legacy recheck validation also needs the prior review binding.
-          reviewBindings: context.coordination.reviewBindings.filter(
-            (binding) =>
-              binding.taskId !== task.id ||
-              binding.attempt !== task.attempt ||
-              bindings.includes(binding),
-          ),
-        },
-      };
-      const reviews = this.store
-        .listReviewsForTask(task.id)
-        .filter(
-          (review) =>
-            review.tenantId === this.tenantId &&
-            review.crewRunId === input.runId &&
-            review.taskId === input.taskId,
-        );
-      const git = this.store.getTaskAttemptGit(this.tenantId, input.runId, task.id, sourceAttempt);
-      const pin = this.store.getRunGitState(this.tenantId, input.runId);
-      if (
-        context.metadata.reconciliation?.blocked ||
-        outcome?.sourceDigest !== input.sourceDigest ||
-        producer?.runId !== input.runId ||
-        producer.scopeId !== input.scopeId ||
-        producer.taskId !== input.taskId ||
-        producer.attempt !== sourceAttempt ||
-        !this.accepted(acceptedMetadata, context.scope, task, reviews) ||
-        !git ||
-        git.tenantId !== this.tenantId ||
-        git.crewRunId !== input.runId ||
-        git.taskId !== input.taskId ||
-        git.attempt !== sourceAttempt ||
-        git.baseSha !== input.baseSha ||
-        git.reviewedSha !== input.reviewedSha ||
-        git.integratedSha !== input.integratedSha ||
-        git.baseSha === git.reviewedSha ||
-        !pin ||
-        pin.tenantId !== this.tenantId ||
-        pin.crewRunId !== input.runId ||
-        pin.integrationBranch !== `postbox/run-${input.runId}` ||
-        pin.integrationSha !== input.integratedSha
-      )
-        throw new PostboxError('STALE_ASSIGNMENT', 'authoritative published SHIP required');
-
-      const publicationId = canonicalCrewPayload({
-        taskId: task.id,
-        attempt: task.attempt,
-        sourceAttempt,
-        sourceDigest: outcome.sourceDigest,
-        baseSha: git.baseSha,
-        reviewedSha: git.reviewedSha,
-        integratedSha: git.integratedSha,
-      });
-      const { conflicts } = this.authorized(credential, input.scopeId, 'conflict_report', () =>
-        this.conflicts.report({
-          scopeId: input.scopeId,
-          runId: input.runId,
-          publicationId,
-          conflicts: [{ peerRunId: input.peerRunId, paths: input.paths }],
-        }),
-      );
-      this.notify(input.scopeId);
-      return { runId: input.runId, ...conflicts[0]! };
+    return this.conflicts.reportAuthorized(credential, input, {
+      boundRun: (cred, runId) => this.boundRun(cred, runId),
+      currentSession: (cred, scopeId, sessionId, generation) =>
+        this.currentSession(cred, scopeId, sessionId, generation),
+      currentAssignment: (cred, req, kind, terminal) =>
+        this.currentAssignment(cred, req, kind, terminal),
+      grant: (cred, scope) => this.grant(cred, scope),
+      replay: (cred, operation, req, action) => this.replay(cred, operation, req, action),
+      outcomeFor: (metadata, task) => this.outcomeFor(metadata, task),
+      accepted: (metadata, scope, task, reviews) => this.accepted(metadata, scope, task, reviews),
+      authorized: (cred, scopeId, operation, action) =>
+        this.authorized(cred, scopeId, operation, action),
+      notify: (scopeId) => this.notify(scopeId),
+      hasRole,
     });
   }
 
@@ -3546,58 +3410,22 @@ export class SharedService {
     credential: SharedCredential,
     input: Coordination.SharedCoordinationCompleteInput,
   ) {
-    reject(credential.permissions.includes('plan'), 'Planner permission required');
-    const previous = this.store.getSharedRequest(
+    return completeCoordinationAssignment(
+      this.store,
+      this.clock,
       this.tenantId,
-      credential.id,
-      'coordination_complete',
-      input.requestId,
-    );
-    const context = this.currentAssignment(
       credential,
       input,
-      'coordination',
-      previous ? 'completed' : undefined,
-    );
-    reject(!context.metadata.reconciliation?.blocked, 'repository execution is quarantined');
-    const receipt = this.replay(
-      credential,
-      'coordination_complete',
-      { ...input, scopeId: context.scope.scopeId },
-      (): Coordination.SharedCoordinationCompletionReceipt => {
-        const completedAt = this.clock.now().toISOString();
-        context.assignment.state = 'completed';
-        context.assignment.updatedAt = completedAt;
-        consumeBulletins(context.assignment);
-        for (const invitation of context.coordination.invitations)
-          if (
-            invitation.assignmentId === context.assignment.assignmentId &&
-            invitation.state !== 'retired'
-          )
-            this.retireInvitation(invitation, 'bulletin snapshot completed');
-        this.invitations.scheduleCoordination(
-          credential,
-          context,
-          input.correlationId,
-          'coordination_complete',
-        );
-        this.store.putSharedRun(context.metadata);
-        this.notify(context.scope.scopeId);
-        return {
-          runId: input.runId,
-          sessionId: input.sessionId,
-          generation: input.generation,
-          processInstanceId: input.processInstanceId,
-          assignmentId: input.assignmentId,
-          coordinationKind: 'bulletin',
-          bulletinBatch: context.assignment.bulletinBatch!,
-          action: 'no_action',
-          completedAt,
-          replayed: false,
-        };
+      {
+        currentAssignment: (cred, req, kind, terminal) =>
+          this.currentAssignment(cred, req, kind, terminal),
+        replay: (cred, operation, req, action) => this.replay(cred, operation, req, action),
+        retireInvitation: (invitation, reason) => this.retireInvitation(invitation, reason),
+        scheduleCoordination: (cred, context, correlationId, operation) =>
+          this.invitations.scheduleCoordination(cred, context, correlationId, operation),
+        notify: (scopeId) => this.notify(scopeId),
       },
     );
-    return { ...receipt, replayed: !!previous };
   }
 
   private async inbox(bearer: string | undefined, input: Coordination.SharedInboxInput) {
