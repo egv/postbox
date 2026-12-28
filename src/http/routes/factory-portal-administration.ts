@@ -197,8 +197,9 @@ export const FACTORY_ADMINISTRATION_SCRIPT = String.raw`
           : status === 'scopes-status' ? 'Configured scope loading' : 'Repository save';
         adminNote(status, operation + ' was denied. Check repository permissions and coordinator prerequisites, then try again.', true);
         // GitHub permissions, accepted designs and trusted defaults can all deny an
-        // operation while the cookie session is still valid. Only /me decides that.
-        await loadMe({ background: true, preserveOnUnavailable: true });
+        // operation while the cookie session is still valid. Check /me after this denial;
+        // an already-running identity read may have captured standing before it changed.
+        await loadMe({ background: true, preserveOnUnavailable: true, fresh: true });
         return null;
       }
       if (!res.ok) {

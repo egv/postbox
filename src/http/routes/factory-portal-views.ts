@@ -355,10 +355,11 @@ ${FACTORY_ADMINISTRATION_SCRIPT}
   }
   function loadMe(loadOptions) {
     if (signingOut) return Promise.resolve();
-    // A denied operation may share an ongoing identity read. An inconclusive recheck
-    // must not erase its draft; explicit authentication failures still clear everything.
+    // A denial requires a read started after that denial. Starting a fresh read advances
+    // identityVersion so an older fetch or JSON response cannot restore stale authority.
+    // Ordinary shell refreshes still coalesce with the latest read.
     var preserveOnUnavailable = Boolean(loadOptions && loadOptions.preserveOnUnavailable);
-    if (inFlightIdentity) {
+    if (inFlightIdentity && !(loadOptions && loadOptions.fresh)) {
       if (preserveOnUnavailable) inFlightIdentityOptions.preserveOnUnavailable = true;
       return inFlightIdentity;
     }

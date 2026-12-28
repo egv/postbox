@@ -20,7 +20,13 @@ import { FactoryOperatorService } from '../../src/services/factory-operator';
 import { PoolInvitesService } from '../../src/services/pool-invites';
 import { PortalAuthService, type PortalMeResponse } from '../../src/services/portal-auth';
 import { MemoryStore } from '../../src/store/memory';
-import { browser, flush, response } from '../helpers/factory-browser';
+import {
+  browser,
+  deferred,
+  flush,
+  response,
+  type FactoryResponse,
+} from '../helpers/factory-browser';
 
 const tenantId = 'shared:browser-onboarding';
 const origin = 'https://factory.example';
@@ -192,6 +198,7 @@ async function fixture() {
     ],
   );
   cleanup.push(() => services.shared!.webhooks.stop());
+  let operatorStanding = true;
   const auth = new PortalAuthService({
     shared,
     store,
@@ -213,7 +220,7 @@ async function fixture() {
         return Response.json({
           id: Number(identity.repositoryId),
           full_name: `${identity.owner}/${identity.repository}`,
-          permissions: { pull: true, admin: true },
+          permissions: { pull: true, push: true, admin: operatorStanding },
         });
       }
       throw new Error(`Unexpected identity request: ${path}`);
@@ -289,6 +296,10 @@ async function fixture() {
     shared,
     services,
     automationFile,
+    loseOperatorStanding() {
+      operatorStanding = false;
+      clock.advanceMs(900_000);
+    },
   };
 }
 
@@ -496,5 +507,54 @@ describe('Factory browser onboarding with injected HTTP', () => {
     expect(client.text()).not.toContain('SECRET-');
     await client.node('factory-btn-mint-invite').dispatch('click');
     expect(client.node('factory-join-command').value).toMatch(/^postbox join /);
+  });
+
+  it('rechecks identity after a denial even when an older successful identity response is pending', async () => {
+    const h = await fixture();
+    const { client } = h;
+    await client.controller.loadMe();
+    client.node('factory-repo-scope').value = 'owner/new';
+    client.node('factory-coordination-mode').value = 'team_lead';
+    client.node('factory-required-checks').value = 'test';
+    await client.node('factory-scope-form').dispatch('submit');
+    await h.settle();
+    await client.node('factory-btn-mint-invite').dispatch('click');
+    expect(client.node('factory-join-command').value).toMatch(/^postbox join /);
+
+    const capturedIdentity = deferred<FactoryResponse>();
+    const releaseIdentity = deferred<void>();
+    const injectedFetch = client.fetch.getMockImplementation()!;
+    let holdIdentity = true;
+    client.fetch.mockImplementation(async (url, init) => {
+      const result = await injectedFetch(url, init);
+      if (url === '/v1/portal/me' && holdIdentity) {
+        holdIdentity = false;
+        capturedIdentity.resolve(result);
+        await releaseIdentity.promise;
+      }
+      return result;
+    });
+    const background = client.controller.loadMe({ background: true });
+    const oldIdentity = await capturedIdentity.promise;
+    expect(oldIdentity.status).toBe(200);
+    expect(await oldIdentity.json()).toMatchObject({ role: 'operator' });
+    h.loseOperatorStanding();
+    const denied = client.node('factory-btn-load-labels').dispatch('click');
+    try {
+      await h.settle();
+      expect(h.requests.filter(({ url }) => url === '/v1/portal/me')).toHaveLength(3);
+      await denied;
+      expect(h.identities.at(-1)).toMatchObject({ role: 'contributor' });
+      expect(client.node('factory-panel-admin').hidden).toBe(true);
+      expect(client.node('factory-panel-invite').hidden).toBe(true);
+      expect(client.node('factory-repo-scope').value).toBe('');
+      expect(client.node('factory-join-command').value).toBe('');
+    } finally {
+      releaseIdentity.resolve();
+      await Promise.all([background, denied]);
+    }
+    expect(client.node('factory-badge-role').textContent).toBe('contributor');
+    expect(client.node('factory-panel-admin').hidden).toBe(true);
+    expect(client.node('factory-join-command').value).toBe('');
   });
 });
