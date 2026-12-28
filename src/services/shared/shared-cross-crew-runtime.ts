@@ -563,12 +563,10 @@ export class SharedCrossCrewRuntime {
   ) {
     const { metadata, scope, run } = context;
     this.reconcilePactState(context);
-    if (
-      ['failed', 'stopped', 'paused'].includes(run.state) ||
-      metadata.reconciliation?.blocked ||
-      this.collaborators.questionBlocks(metadata)
-    )
-      return;
+    const executionBlocked =
+      ['done', 'failed', 'stopped', 'paused'].includes(run.state) ||
+      Boolean(metadata.reconciliation?.blocked) ||
+      this.collaborators.questionBlocks(metadata);
     const now = this.clock.now().toISOString();
     for (const dep of this.store.listCrossCrewDependencies(this.tenantId, scope.scopeId, {
       dependentRunId: metadata.runId,
@@ -579,9 +577,9 @@ export class SharedCrossCrewRuntime {
       const upstreamPrClosed = Boolean(
         upstreamMetadata?.deliveryPr?.closedAt && !upstreamMetadata.deliveryPr.mergedAt,
       );
-      // Pact fallback can add dependencies after delivery. Recover closure for
-      // those rows without reopening completed work or changing other terminal handling.
-      if (run.state === 'done' && !upstreamPrClosed) continue;
+      // Timeout fallback can add dependencies after execution stops. Resolve
+      // closed upstreams before returning without changing other guarded work.
+      if (executionBlocked && !upstreamPrClosed) continue;
       if (
         (upstreamRun && ['failed', 'stopped'].includes(upstreamRun.state)) ||
         upstreamMetadata?.reconciliation?.blocked
@@ -613,7 +611,7 @@ export class SharedCrossCrewRuntime {
         });
       }
     }
-    if (run.state === 'done') return;
+    if (executionBlocked) return;
     for (const task of this.store.listTasks(context.run.id)) {
       for (const invitation of context.coordination.invitations.filter(
         (invite) => invite.taskId === task.id && invite.state !== 'retired',

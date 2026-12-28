@@ -645,44 +645,119 @@ describe.each(['memory', 'sqlite'] as const)(
       },
     );
 
-    it.each(['wait_only', 'rebase_onto_peer'] as const)(
-      'recovers a late %s closure dependency for a done run without reopening work',
-      async (gitMode) => {
+    it.each(
+      (['done', 'stopped', 'failed', 'paused', 'question', 'reconciliation'] as const).flatMap(
+        (guard) =>
+          (['wait_only', 'rebase_onto_peer'] as const).map((gitMode) => ({ guard, gitMode })),
+      ),
+    )(
+      'recovers late $gitMode closure dependencies for a $guard run without reopening work',
+      async ({ guard, gitMode }) => {
         const h = await setup();
         setUpstream(h, 'done', {
           deliveryPr: deliveryPr({ mergedAt: undefined, closedAt: initialUpdatedAt }),
         });
         prepareDependent(h);
-        store.updateCrewRun({ ...store.getCrewRun(tenantId, 'dependent')!, state: 'done' });
+        const dependent = store.getCrewRun(tenantId, 'dependent')!;
+        if (guard !== 'question' && guard !== 'reconciliation')
+          store.updateCrewRun({ ...dependent, state: guard });
         store.putSharedRun({
           ...store.getSharedRun(tenantId, 'dependent')!,
           deliveryPr: deliveryPr({ runId: 'dependent', mergedAt: undefined }),
+          ...(guard === 'question'
+            ? {
+                questions: [
+                  {
+                    questionId: 'pending-question',
+                    runId: 'dependent',
+                    githubIssueNumber: 1,
+                    question: 'Which behavior should this run implement?',
+                    reasonCategory: 'user_behavior_scope' as const,
+                    impactedBoundary: 'User behavior',
+                    askedAt: initialUpdatedAt,
+                    status: 'open' as const,
+                  },
+                ],
+              }
+            : {}),
+          ...(guard === 'reconciliation'
+            ? { reconciliation: { blocked: 'opted_out' as const, decisions: {} } }
+            : {}),
         });
-        store.putCrossCrewDependency(dependency({ gitMode }));
-        h.seedRun('merged-peer');
-        store.updateCrewRun({ ...store.getCrewRun(tenantId, 'merged-peer')!, state: 'done' });
-        const unrelated = dependency({ depId: 'unrelated', upstreamRunId: 'merged-peer' });
-        store.putCrossCrewDependency(unrelated);
+        const closedRows = [dependency({ gitMode })];
+        store.putCrossCrewDependency(closedRows[0]!);
+        for (const failure of ['failed', 'stopped', 'blocked'] as const) {
+          const upstreamRunId = 'closed-' + failure;
+          const upstream = h.seedRun(upstreamRunId);
+          store.updateCrewRun({
+            ...store.getCrewRun(tenantId, upstreamRunId)!,
+            state: failure === 'blocked' ? 'done' : failure,
+          });
+          store.putSharedRun({
+            ...upstream,
+            deliveryPr: deliveryPr({
+              runId: upstreamRunId,
+              mergedAt: undefined,
+              closedAt: initialUpdatedAt,
+            }),
+            ...(failure === 'blocked'
+              ? { reconciliation: { blocked: 'opted_out' as const, decisions: {} } }
+              : {}),
+          });
+          const row = dependency({ depId: upstreamRunId, upstreamRunId, gitMode });
+          closedRows.push(row);
+          store.putCrossCrewDependency(row);
+        }
+        const unrelatedRows = (['open', 'merged', 'no-pr'] as const).map((status) => {
+          const upstreamRunId = status + '-peer';
+          const upstream = h.seedRun(upstreamRunId, { terminal: true });
+          store.putSharedRun({
+            ...upstream,
+            deliveryPr:
+              status === 'no-pr'
+                ? undefined
+                : deliveryPr({
+                    runId: upstreamRunId,
+                    mergedAt: status === 'merged' ? initialUpdatedAt : undefined,
+                  }),
+          });
+          const row = dependency({ depId: upstreamRunId, upstreamRunId, gitMode });
+          store.putCrossCrewDependency(row);
+          return row;
+        });
         const metadata = store.getSharedRun(tenantId, 'dependent');
+        const run = store.getCrewRun(tenantId, 'dependent');
         const tasks = store.listTasks('dependent');
         const put = vi.spyOn(store, 'putCrossCrewDependency');
+        const updateTask = vi.spyOn(store, 'updateTask');
 
         h.refresh();
 
-        const resolved = store.getCrossCrewDependency(tenantId, 'scope', 'dependency');
-        expect(resolved).toEqual({
-          ...dependency({ gitMode }),
-          state: gitMode === 'wait_only' ? 'cancelled' : 'upstream_failed',
-          updatedAt: h.clock.now().toISOString(),
+        for (const row of closedRows)
+          expect(store.getCrossCrewDependency(tenantId, 'scope', row.depId)).toEqual({
+            ...row,
+            state:
+              row.upstreamRunId === 'peer' && gitMode === 'wait_only'
+                ? 'cancelled'
+                : 'upstream_failed',
+            updatedAt: h.clock.now().toISOString(),
+          });
+        const resolved = store.listCrossCrewDependencies(tenantId, 'scope', {
+          dependentRunId: 'dependent',
         });
         h.clock.advanceMs(1000);
         h.refresh();
-        expect(store.getCrossCrewDependency(tenantId, 'scope', 'dependency')).toEqual(resolved);
-        expect(store.getCrossCrewDependency(tenantId, 'scope', 'unrelated')).toEqual(unrelated);
-        expect(put).toHaveBeenCalledOnce();
+        h.refresh();
+        expect(
+          store.listCrossCrewDependencies(tenantId, 'scope', { dependentRunId: 'dependent' }),
+        ).toEqual(resolved);
+        for (const row of unrelatedRows)
+          expect(store.getCrossCrewDependency(tenantId, 'scope', row.depId)).toEqual(row);
+        expect(put).toHaveBeenCalledTimes(closedRows.length);
+        expect(updateTask).not.toHaveBeenCalled();
         expect(store.listTasks('dependent')).toEqual(tasks);
         expect(store.getSharedRun(tenantId, 'dependent')).toEqual(metadata);
-        expect(store.getCrewRun(tenantId, 'dependent')?.state).toBe('done');
+        expect(store.getCrewRun(tenantId, 'dependent')).toEqual(run);
       },
     );
 

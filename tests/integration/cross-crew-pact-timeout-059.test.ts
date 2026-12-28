@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { CrossCrewPact } from '../../src/domain/cross-crew';
 import type { SharedCredential } from '../../src/domain/shared';
+import type { BlackboardRunSource } from '../../src/services/cross-crew';
 import type { CrossCrewPactRun } from '../../src/services/cross-crew-pacts';
 import { pactHarness } from '../helpers/cross-crew-pact-059';
 import {
@@ -34,6 +35,86 @@ describe.each(['memory', 'sqlite'] as const)('%s bounded pact timeout scheduling
       waitMs: 0,
       limit: 100,
     });
+
+  it('resolves timeout fallback for a stopped proposer after its peer PR closed', async () => {
+    await h.service.execute('scope_put', tokens.operator, {
+      ...scopeInput('closed-peer-timeout'),
+      expectedRevision: 1,
+      pactTimeoutSeconds: 1,
+    });
+    const proposed = (await h.service.execute(
+      'pact_propose',
+      tokens.contributor,
+      h.proposeInput('stopped-proposer'),
+    )) as CrossCrewPact;
+    const now = h.clock.now().toISOString();
+    h.store.putSharedRun({
+      ...metadata(h.older),
+      stage: 'delivered',
+      deliveryPr: {
+        runId: h.older,
+        prNumber: 42,
+        prUrl: 'https://github.com/owner/repo/pull/42',
+        headBranch: `postbox/run-${h.older}`,
+        headSha: 'a'.repeat(40),
+        baseBranch: 'main',
+        updatedAt: now,
+        closedAt: now,
+      },
+    });
+    h.store.updateCrewRun({
+      ...h.store.getCrewRun(tenant, h.older)!,
+      state: 'done',
+      updatedAt: now,
+    });
+    h.store.updateCrewRun({
+      ...h.store.getCrewRun(tenant, h.newer)!,
+      state: 'stopped',
+      updatedAt: now,
+    });
+    const stopped = metadata(h.newer);
+    for (const invitation of stopped.coordination!.invitations) invitation.state = 'retired';
+    h.store.putSharedRun(stopped);
+    const tasks = h.store.listTasks(h.newer);
+    const invitations = invites(h.newer);
+    expect(h.store.listCrossCrewDependencies(tenant, 'scope')).toEqual([]);
+
+    h.clock.advanceMs(1000);
+    await h.service.webhooks.runOnce();
+    expect(pact()).toMatchObject({ pactId: proposed.pactId, state: 'accepted', kind: 'sequence' });
+    expect(h.store.listCrossCrewDependencies(tenant, 'scope')).toEqual([
+      expect.objectContaining({
+        dependentRunId: h.newer,
+        dependentTaskId: h.taskId(h.newer),
+        upstreamRunId: h.older,
+        gitMode: 'rebase_onto_peer',
+        state: 'upstream_failed',
+        updatedAt: h.clock.now().toISOString(),
+      }),
+    ]);
+    expect(h.store.getCrewRun(tenant, h.newer)!.state).toBe('stopped');
+    expect(h.store.listTasks(h.newer)).toEqual(tasks);
+    expect(invites(h.newer)).toEqual(invitations);
+    expect(metadata(h.older).deliveryPr).toMatchObject({ closedAt: now, updatedAt: now });
+
+    const ledger = h.store.listCrossCrewDependencies(tenant, 'scope');
+    const resolvedPact = pact();
+    h.clock.advanceMs(1000);
+    await h.service.webhooks.runOnce();
+    expect(h.store.listCrossCrewDependencies(tenant, 'scope')).toEqual(ledger);
+    expect(pact()).toEqual(resolvedPact);
+    expect(h.store.listTasks(h.newer)).toEqual(tasks);
+    expect(invites(h.newer)).toEqual(invitations);
+
+    const planning = h.service as unknown as {
+      crossCrewRunSources(scopeId: string): BlackboardRunSource[];
+    };
+    expect(planning.crossCrewRunSources('scope').map(({ runId }) => runId)).toEqual(
+      expect.arrayContaining([h.older, h.newer]),
+    );
+    h.clock.advanceMs(24 * 60 * 60 * 1000);
+    expect(planning.crossCrewRunSources('scope')).toEqual([]);
+  });
 
   it.each(['active', 'completed'] as const)(
     'sweeps an older proposer timeout without altering newer %s worker work',
