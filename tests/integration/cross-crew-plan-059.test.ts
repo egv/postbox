@@ -19,6 +19,7 @@ import type {
 } from '../../src/domain/shared';
 import { buildServices } from '../../src/services/container';
 import { HybridPeerArbiter } from '../../src/services/cross-crew';
+import { BULLETIN_MAX_BYTES } from '../../src/services/cross-crew-bulletins';
 import { MemoryStore } from '../../src/store/memory';
 import { SqliteStore } from '../../src/store/sqlite/sqlite-store';
 import type { Store } from '../../src/store/store';
@@ -484,6 +485,55 @@ describe.each(['memory', 'sqlite'] as const)('%s atomic cross-crew planning', (k
     h.input.expectedRevision += 1;
     await expect(h.submit()).rejects.toMatchObject({ code: 'STALE_REVISION' });
     expect(store.getSharedRun(tenantId, 'territory-peer')?.bulletins).toBeUndefined();
+  });
+
+  it('accepts a large plan with a bounded milestone while routing through omitted paths', async () => {
+    const h = await setup(adapter(() => ({ kind: 'allow' })));
+    const tasks = Array.from({ length: 25 }, (_, index) =>
+      task(`component-${index}`, {
+        territory: Array.from(
+          { length: 5 },
+          (_, file) =>
+            `src/components/billing/subscriptions/generated/interfaces/customer/account-${String(index).padStart(3, '0')}-field-${file}.ts`,
+        ),
+      }),
+    );
+    const paths = tasks.flatMap((entry) => entry.territory!);
+    h.input.tasks = [
+      ...tasks,
+      task('integration', {
+        integration: true,
+        dependsOn: tasks.map((entry) => entry.key),
+        territory: [],
+      }),
+    ];
+    h.seedRun('last-path-peer', { territory: [paths.at(-1)!] });
+    h.seedRun('unrelated', { territory: ['src/unrelated'] });
+
+    const response = await h.submit();
+    const metadata = store.getSharedRun(tenantId, 'local')!;
+    expect(store.getCrewRun(tenantId, 'local')?.state).toBe('executing');
+    expect(store.listTasks('local')).toHaveLength(26);
+    expect(
+      Object.values(metadata.taskLabels)
+        .flatMap((label) => label.territory ?? [])
+        .sort(),
+    ).toEqual([...paths].sort());
+    const aggregate = store.getSharedRun(tenantId, 'last-path-peer')!.bulletins!;
+    expect(aggregate.entries).toEqual([
+      expect.objectContaining({ kind: 'peer_planned', sourceRunId: 'local' }),
+    ]);
+    expect(Buffer.byteLength(JSON.stringify(aggregate), 'utf8')).toBeLessThanOrEqual(
+      BULLETIN_MAX_BYTES,
+    );
+    expect(aggregate.paths.length).toBeLessThan(paths.length);
+    expect(aggregate.paths).not.toContain(paths.at(-1));
+    expect(aggregate.paths.every((path) => paths.includes(path))).toBe(true);
+    expect(store.getSharedRun(tenantId, 'unrelated')!.bulletins).toBeUndefined();
+
+    expect(await h.submit()).toEqual(response);
+    expect(store.listTasks('local')).toHaveLength(26);
+    expect(store.getSharedRun(tenantId, 'last-path-peer')!.bulletins).toEqual(aggregate);
   });
 
   it.each(['sequence', 'deduplicate'] as const)(

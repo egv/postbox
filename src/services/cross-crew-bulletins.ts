@@ -59,6 +59,40 @@ function aggregate(entries: CrossCrewBulletin[], updatedAt: string): CrossCrewBu
   };
 }
 
+/** Automatic awareness must not reject an accepted transition because its plan is large. */
+function boundPayload(bulletin: CrossCrewBulletin): CrossCrewBulletin {
+  const fits = (value: CrossCrewBulletin) =>
+    bytes(aggregate([value], value.createdAt)) <= BULLETIN_MAX_BYTES;
+  if (fits(bulletin)) return bulletin;
+
+  let summary = bulletin.summary;
+  const candidate = (count: number): CrossCrewBulletin => ({
+    ...bulletin,
+    summary:
+      summary +
+      (count < bulletin.paths.length
+        ? `\n${bulletin.paths.length - count} paths omitted; consult the peer declarations.`
+        : ''),
+    paths: bulletin.paths.slice(0, count),
+  });
+  // Native producers use short summaries; retain the event kind even for legacy
+  // metadata with an oversized title. No filename is ever partially retained.
+  if (!fits(candidate(0))) {
+    summary = `Peer milestone: ${bulletin.kind} (summary omitted)`;
+    // The full list has no omission suffix, so check it before searching prefixes.
+    const full = candidate(bulletin.paths.length);
+    if (fits(full)) return full;
+  }
+  let low = 0;
+  let high = bulletin.paths.length;
+  while (low < high) {
+    const count = Math.ceil((low + high) / 2);
+    if (fits(candidate(count))) low = count;
+    else high = count - 1;
+  }
+  return candidate(low);
+}
+
 function append(
   previous: CrossCrewBulletinAggregate | undefined,
   bulletin: CrossCrewBulletin,
@@ -93,7 +127,10 @@ export class CrossCrewBulletins {
   ) {}
 
   /** Returns newly published bulletins; replayed target/milestone pairs are no-ops. */
-  publish(input: CrossCrewMilestone): CrossCrewBulletin[] {
+  publish(
+    input: CrossCrewMilestone,
+    options: { boundPayload?: boolean } = {},
+  ): CrossCrewBulletin[] {
     valid(
       [input.scopeId, input.sourceRunId, input.milestoneId, input.summary].every(
         (value) => typeof value === 'string' && value.trim().length > 0,
@@ -185,7 +222,7 @@ export class CrossCrewBulletins {
         // The bus ledger outlives the bounded aggregate, including after reload or ack.
         if (this.store.getMessageByIdempotencyKey(this.tenantId, bulletinId)) continue;
 
-        const bulletin: CrossCrewBulletin = {
+        let bulletin: CrossCrewBulletin = {
           bulletinId,
           scopeId: input.scopeId,
           sourceRunId: input.sourceRunId,
@@ -195,6 +232,9 @@ export class CrossCrewBulletins {
           paths: unique(input.paths).sort(),
           createdAt: now,
         };
+        // Routing and identity use complete declarations above. Only the displayed
+        // automatic payload is bounded, using the actual recipient envelope size.
+        if (options.boundPayload) bulletin = boundPayload(bulletin);
         const sender = source.metadata.coordination?.coordinatorActorId;
         const recipient = target.metadata.coordination?.coordinatorActorId;
         if (!sender || !recipient)

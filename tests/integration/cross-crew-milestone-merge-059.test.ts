@@ -3,6 +3,7 @@ import { FakeClock } from '../../src/domain/clock';
 import type { SharedCredential, SharedGitHubAdapter } from '../../src/domain/shared';
 import { BusService } from '../../src/services/bus';
 import {
+  BULLETIN_MAX_BYTES,
   CrossCrewBulletins,
   type CrossCrewMilestone,
 } from '../../src/services/cross-crew-bulletins';
@@ -234,33 +235,41 @@ describe.each(['memory', 'sqlite'] as const)('%s merge milestone facade wiring',
   let h: Awaited<ReturnType<typeof pactHarness>>;
   afterEach(async () => h?.close());
 
-  it('delivers one planner invitation after a merge observation through the shared facade', async () => {
-    h = await pactHarness(kind);
-    const source = h.store.getSharedRun(tenant, h.newer)!;
-    source.deliveryPr = {
-      runId: h.newer,
-      prNumber: 42,
-      prUrl: 'https://github.com/owner/repo/pull/42',
-      headBranch: `postbox/run-${h.newer}`,
-      headSha: 'a'.repeat(40),
-      baseBranch: 'main',
-      updatedAt: h.clock.now().toISOString(),
-    };
-    h.store.putSharedRun(source);
-    h.config.github!.getPullRequestStatus = async () => ({
-      number: 42,
-      url: source.deliveryPr!.prUrl,
-      headBranch: source.deliveryPr!.headBranch,
-      headSha: source.deliveryPr!.headSha,
-      baseBranch: 'main',
-      state: 'closed',
-      merged: true,
-      mergeCommitSha: 'b'.repeat(40),
-    });
-    const before = h.store.getSharedRun(tenant, h.older)!.coordination!.assignments;
-    const merge = () =>
-      (h.service as unknown as { delivery: SharedDelivery }).delivery.reconcileDeliveryPullRequest(
-        () => {
+  it.each([false, true])(
+    'delivers one planner invitation after a merge observation through the shared facade (large territory %s)',
+    async (large) => {
+      h = await pactHarness(kind);
+      const source = h.store.getSharedRun(tenant, h.newer)!;
+      const paths = Array.from(
+        { length: 125 },
+        (_, index) => `src/common/${String(index).padStart(3, '0')}/${'component'.repeat(10)}.ts`,
+      );
+      if (large) for (const label of Object.values(source.taskLabels)) label.territory = paths;
+      source.deliveryPr = {
+        runId: h.newer,
+        prNumber: 42,
+        prUrl: 'https://github.com/owner/repo/pull/42',
+        headBranch: `postbox/run-${h.newer}`,
+        headSha: 'a'.repeat(40),
+        baseBranch: 'main',
+        updatedAt: h.clock.now().toISOString(),
+      };
+      h.store.putSharedRun(source);
+      h.config.github!.getPullRequestStatus = async () => ({
+        number: 42,
+        url: source.deliveryPr!.prUrl,
+        headBranch: source.deliveryPr!.headBranch,
+        headSha: source.deliveryPr!.headSha,
+        baseBranch: 'main',
+        state: 'closed',
+        merged: true,
+        mergeCommitSha: 'b'.repeat(40),
+      });
+      const before = h.store.getSharedRun(tenant, h.older)!.coordination!.assignments;
+      const merge = () =>
+        (
+          h.service as unknown as { delivery: SharedDelivery }
+        ).delivery.reconcileDeliveryPullRequest(() => {
           const current = h.store.getSharedRun(tenant, h.newer)!;
           return {
             metadata: current,
@@ -269,39 +278,48 @@ describe.each(['memory', 'sqlite'] as const)('%s merge milestone facade wiring',
             run: h.store.getCrewRun(tenant, h.newer)!,
             credential: h.config.credentials.find((entry) => entry.id === 'operator')!,
           };
-        },
-        'facade-merge',
+        }, 'facade-merge');
+      await merge();
+      h.restart();
+      await merge();
+      const result = await h.service.execute('inbox', tokens.contributor, {
+        contractVersion: '1.0',
+        correlationId: 'merged-peer-inbox',
+        scopeId: 'scope',
+        ...h.session,
+        role: 'planner',
+        waitMs: 0,
+        limit: 100,
+      });
+      expect(result).toMatchObject({
+        deliveries: expect.arrayContaining([
+          expect.objectContaining({
+            runId: h.older,
+            kind: 'coordination_request',
+            coordinationKind: 'bulletin',
+          }),
+        ]),
+      });
+      const target = h.store.getSharedRun(tenant, h.older)!;
+      expect(target.bulletins?.entries).toEqual([
+        expect.objectContaining({ kind: 'peer_pr_merged', sourceRunId: h.newer }),
+      ]);
+      expect(Buffer.byteLength(JSON.stringify(target.bulletins))).toBeLessThanOrEqual(
+        BULLETIN_MAX_BYTES,
       );
-    await merge();
-    h.restart();
-    await merge();
-    const result = await h.service.execute('inbox', tokens.contributor, {
-      contractVersion: '1.0',
-      correlationId: 'merged-peer-inbox',
-      scopeId: 'scope',
-      ...h.session,
-      role: 'planner',
-      waitMs: 0,
-      limit: 100,
-    });
-    expect(result).toMatchObject({
-      deliveries: expect.arrayContaining([
-        expect.objectContaining({
-          runId: h.older,
-          kind: 'coordination_request',
-          coordinationKind: 'bulletin',
-        }),
-      ]),
-    });
-    const target = h.store.getSharedRun(tenant, h.older)!;
-    expect(target.bulletins?.entries).toEqual([
-      expect.objectContaining({ kind: 'peer_pr_merged', sourceRunId: h.newer }),
-    ]);
-    expect(target.coordination!.assignments).toEqual(before);
-    expect(
-      target.coordination!.invitations.filter(
-        (entry) => entry.kind === 'coordination' && entry.state !== 'retired',
-      ),
-    ).toHaveLength(1);
-  });
+      if (large) {
+        const event = target.bulletins!.entries[0]!;
+        expect(event.paths.length).toBeLessThan(paths.length);
+        expect(event.paths.every((path) => paths.includes(path))).toBe(true);
+        expect(event.summary).toContain(`${paths.length - event.paths.length} paths omitted`);
+        expect(h.store.getSharedRun(tenant, h.newer)!.taskLabels).toEqual(source.taskLabels);
+      }
+      expect(target.coordination!.assignments).toEqual(before);
+      expect(
+        target.coordination!.invitations.filter(
+          (entry) => entry.kind === 'coordination' && entry.state !== 'retired',
+        ),
+      ).toHaveLength(1);
+    },
+  );
 });

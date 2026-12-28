@@ -95,7 +95,7 @@ export class SharedMilestones {
       },
       input.scopeId,
       'reconcile',
-    )(() => this.bulletins.publish(input));
+    )(() => this.bulletins.publish(input, { boundPayload: true }));
   }
 
   observeFailure(scopeId: string, runId: string): boolean {

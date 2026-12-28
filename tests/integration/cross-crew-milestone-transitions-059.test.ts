@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { CrossCrewPact } from '../../src/domain/cross-crew';
 import type { SharedCredential, SharedReviewInput } from '../../src/domain/shared';
+import { BULLETIN_MAX_BYTES } from '../../src/services/cross-crew-bulletins';
 import { SqliteStore } from '../../src/store/sqlite/sqlite-store';
 import { seedRun } from '../helpers/cross-crew-bulletins';
 import { pactHarness } from '../helpers/cross-crew-pact-059';
@@ -124,6 +125,50 @@ describe.each(['memory', 'sqlite'] as const)('%s lifecycle milestone producers',
     expect(metadata('foreign-scope').bulletins).toBeUndefined();
     expect(h.store.getSharedRun('shared:foreign', 'foreign-tenant')!.bulletins).toBeUndefined();
   }
+
+  it('bounds large failure milestones without aborting other observations or replaying after restart', async () => {
+    peers();
+    await claimWork(h.older, 'independent');
+    const leases = metadata(h.older).coordination!.assignments;
+    const paths = Array.from(
+      { length: 125 },
+      (_, index) => `src/common/${String(index).padStart(3, '0')}/${'component'.repeat(10)}.ts`,
+    );
+    const source = metadata(h.newer);
+    for (const label of Object.values(source.taskLabels)) label.territory = paths;
+    h.store.putSharedRun(source);
+    seedRun(h.store, 'last-path-peer', { tenantId: tenant, territory: [paths.at(-1)!] });
+    seedRun(h.store, 'other-failure', { tenantId: tenant, territory: ['src/common'] });
+    for (const runId of [h.newer, 'other-failure'])
+      h.store.updateCrewRun({ ...h.store.getCrewRun(tenant, runId)!, state: 'failed' });
+
+    await h.service.webhooks.runOnce();
+    const events = metadata('last-path-peer').pendingBulletins!;
+    expect(events).toHaveLength(2);
+    expect(new Set(events.map((entry) => entry.sourceRunId))).toEqual(
+      new Set([h.newer, 'other-failure']),
+    );
+    const large = events.find((entry) => entry.sourceRunId === h.newer)!;
+    expect(large.paths.length).toBeGreaterThan(0);
+    expect(large.paths.length).toBeLessThan(paths.length);
+    expect(large.paths.every((path) => paths.includes(path))).toBe(true);
+    expect(large.paths).not.toContain(paths.at(-1));
+    expect(large.summary).toContain(`${paths.length - large.paths.length} paths omitted`);
+    expect(
+      Buffer.byteLength(JSON.stringify(metadata('last-path-peer').bulletins)),
+    ).toBeLessThanOrEqual(BULLETIN_MAX_BYTES);
+    expect(metadata(h.newer).taskLabels).toEqual(source.taskLabels);
+    expect(metadata(h.newer).failureMilestone?.revision).toBe(1);
+    await inbox();
+    restart();
+    await h.service.webhooks.runOnce();
+    await h.service.webhooks.runOnce();
+    expect(metadata('last-path-peer').pendingBulletins).toEqual(events);
+    expect(metadata(h.newer).failureMilestone?.revision).toBe(1);
+    expect(metadata(h.older).coordination!.assignments).toEqual(leases);
+    expect(activeCoordination(h.older)).toHaveLength(1);
+    expectIsolated();
+  });
 
   it.each(['failed', 'stopped', 'quarantined'] as const)(
     'publishes %s to every relevance route without waiting dependencies, once across reconciliation',
