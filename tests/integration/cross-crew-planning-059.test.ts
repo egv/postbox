@@ -11,6 +11,7 @@ import type {
   SharedRunRecord,
 } from '../../src/domain/shared';
 import { buildServices } from '../../src/services/container';
+import type { BlackboardRunSource } from '../../src/services/cross-crew';
 import { MemoryStore } from '../../src/store/memory';
 import { SqliteStore } from '../../src/store/sqlite/sqlite-store';
 import type { Store } from '../../src/store/store';
@@ -344,6 +345,67 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew planning assignments
     expect(peer.tasks.some((entry) => entry.description?.endsWith('…'))).toBe(true);
     expect(conforms(sharedDefinition('PlanningAssignment'), assignment)).toBe(true);
   });
+
+  it.each([
+    ['open', 24 * 60 * 60 * 1000 + 1, true],
+    ['merged', 24 * 60 * 60 * 1000 + 1, false],
+    ['closed', 24 * 60 * 60 * 1000 + 1, false],
+    ['closed', 24 * 60 * 60 * 1000, true],
+  ] as const)(
+    'applies the terminal run cutoff to %s PRs updated %i ms ago',
+    (status, ageMs, retained) => {
+      const updatedAt = new Date(h.clock.now().getTime() - ageMs).toISOString();
+      const metadata = store.getSharedRun(tenant, h.older)!;
+      store.updateCrewRun({ ...store.getCrewRun(tenant, h.older)!, state: 'done', updatedAt });
+      store.putSharedRun({
+        ...metadata,
+        stage: 'delivered',
+        deliveryPr: {
+          runId: h.older,
+          prNumber: 42,
+          prUrl: 'https://example.test/pull/42',
+          headBranch: 'postbox/' + h.older,
+          headSha: 'b'.repeat(40),
+          baseBranch: 'main',
+          updatedAt,
+          ...(status === 'merged' ? { mergedAt: updatedAt, mergeCommitSha: 'c'.repeat(40) } : {}),
+          ...(status === 'closed' ? { closedAt: updatedAt } : {}),
+        },
+      });
+      const planning = h.service as unknown as {
+        crossCrewRunSources(
+          scopeId: string,
+          inheritTaskDeclarations?: boolean,
+          includeRunIds?: ReadonlySet<string>,
+        ): BlackboardRunSource[];
+      };
+      const sourceIds = () => planning.crossCrewRunSources('scope').map(({ runId }) => runId);
+      expect(sourceIds().includes(h.older)).toBe(retained);
+
+      if (status !== 'open' && !retained) {
+        expect(
+          planning
+            .crossCrewRunSources('scope', false, new Set([h.older]))
+            .map(({ runId }) => runId),
+        ).toContain(h.older);
+        const dependency = {
+          depId: 'old-upstream',
+          tenantId: tenant,
+          scopeId: 'scope',
+          dependentRunId: h.newer,
+          upstreamRunId: h.older,
+          gitMode: 'wait_only' as const,
+          state: 'waiting' as const,
+          createdAt: updatedAt,
+          updatedAt,
+        };
+        store.putCrossCrewDependency(dependency);
+        expect(sourceIds()).toContain(h.older);
+        store.putCrossCrewDependency({ ...dependency, state: 'cancelled' });
+        expect(sourceIds()).not.toContain(h.older);
+      }
+    },
+  );
 
   it('replays the original snapshot after peer changes without reading peers again', async () => {
     const assignment = await h.claim(h.input);

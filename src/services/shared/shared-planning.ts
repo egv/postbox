@@ -1776,7 +1776,7 @@ export class SharedPlanning<StatusResult extends SharedPlanningStatus = SharedPl
       if (
         ['done', 'failed', 'stopped'].includes(run.state) &&
         !includeRunIds?.has(run.id) &&
-        !(metadata.deliveryPr && !metadata.deliveryPr.mergedAt) &&
+        !(metadata.deliveryPr && !metadata.deliveryPr.mergedAt && !metadata.deliveryPr.closedAt) &&
         !runsWithWaitingDeps.has(run.id)
       ) {
         const updatedAtMs = Date.parse(run.updatedAt);

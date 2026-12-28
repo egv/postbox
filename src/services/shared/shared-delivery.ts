@@ -458,6 +458,7 @@ export class SharedDelivery {
         currentPr.prNumber !== pr.prNumber ||
         currentPr.headSha !== pr.headSha ||
         currentPr.mergedAt ||
+        currentPr.closedAt ||
         current.metadata.reconciliation?.blocked
       )
         return undefined;
@@ -559,13 +560,19 @@ export class SharedDelivery {
   ): Promise<void> {
     const context = authorize();
     const { metadata, scope } = context;
-    if (!metadata.deliveryPr || metadata.deliveryPr.mergedAt || metadata.reconciliation?.blocked) {
+    if (
+      !metadata.deliveryPr ||
+      metadata.deliveryPr.mergedAt ||
+      metadata.deliveryPr.closedAt ||
+      metadata.reconciliation?.blocked
+    ) {
       return;
     }
     const shouldAutoMerge = Boolean(this.config.autoMergePullRequests);
     const pr = { ...metadata.deliveryPr };
     const github = this.collaborators.github();
     let merged = false;
+    let closed = false;
     let checksFailed = false;
     let mergeCommitSha: string | undefined;
     try {
@@ -603,11 +610,13 @@ export class SharedDelivery {
         if (status.merged) {
           merged = true;
           mergeCommitSha = status.mergeCommitSha;
+        } else if (status.state === 'closed') {
+          closed = true;
         } else if (checksFailed && (status.headSha !== pr.headSha || status.state !== 'open')) {
           return;
         }
       }
-      if (!merged && checksFailed) {
+      if (!merged && !closed && checksFailed) {
         await this.recoverDeliveryCi(authorize, pr, correlationId);
         return;
       }
@@ -624,7 +633,7 @@ export class SharedDelivery {
       );
       return;
     }
-    if (!merged) return;
+    if (!merged && !closed) return;
     let recordedMerge = false;
     let childIssuesToClose: number[] = [];
     this.store.transaction(() => {
@@ -634,34 +643,78 @@ export class SharedDelivery {
         !currentPr ||
         currentPr.prNumber !== pr.prNumber ||
         currentPr.headSha !== pr.headSha ||
+        currentPr.mergedAt ||
+        currentPr.closedAt ||
         current.metadata.reconciliation?.blocked
       ) {
         return;
       }
       const now = this.clock.now().toISOString();
-      if (!currentPr.mergedAt) {
-        current.metadata.deliveryPr = {
-          ...currentPr,
-          mergedAt: now,
-          ...(mergeCommitSha ? { mergeCommitSha } : {}),
-          updatedAt: now,
-        };
+      if (closed) {
+        current.metadata.deliveryPr = { ...currentPr, closedAt: now, updatedAt: now };
         this.store.putSharedRun(current.metadata);
-        const tasks = this.store.listTasks(current.run.id);
-        const territory = current.metadata.territory ?? current.run.territory ?? [];
-        this.collaborators.publishMilestone?.({
-          scopeId: current.scope.scopeId,
-          sourceRunId: current.run.id,
-          milestoneId: `pr-merged:${currentPr.prNumber}:${currentPr.headSha}`,
-          kind: 'peer_pr_merged',
-          summary: `Peer delivery PR #${currentPr.prNumber} merged`,
-          paths: tasks.length
-            ? tasks.flatMap((task) => current.metadata.taskLabels[task.id]?.territory ?? territory)
-            : territory,
-        });
-        recordedMerge = true;
-        childIssuesToClose = projectedChildIssueNumbers(current.metadata.projection);
+        const dependentRunIds = new Set<string>();
+        for (const dep of this.store.listCrossCrewDependencies(this.tenantId, scope.scopeId, {
+          upstreamRunId: current.run.id,
+          state: 'waiting',
+        })) {
+          this.store.putCrossCrewDependency({
+            ...dep,
+            state:
+              dep.gitMode === 'wait_only' && !['failed', 'stopped'].includes(current.run.state)
+                ? 'cancelled'
+                : 'upstream_failed',
+            updatedAt: now,
+          });
+          dependentRunIds.add(dep.dependentRunId);
+        }
+        for (const dependentRunId of dependentRunIds) {
+          const dependentMetadata = this.store.getSharedRun(this.tenantId, dependentRunId);
+          const dependentRun = this.store.getCrewRun(this.tenantId, dependentRunId);
+          if (
+            !dependentMetadata?.coordination ||
+            !dependentRun ||
+            ['done', 'failed', 'stopped'].includes(dependentRun.state) ||
+            dependentMetadata.reconciliation?.blocked
+          )
+            continue;
+          this.collaborators.refreshReady?.(
+            current.credential,
+            {
+              metadata: dependentMetadata,
+              coordination: dependentMetadata.coordination,
+              run: dependentRun,
+              scope: current.scope,
+            },
+            correlationId,
+            'reconcile',
+          );
+          this.store.putSharedRun(dependentMetadata);
+        }
+        this.collaborators.notify(current.scope.scopeId);
+        return;
       }
+      current.metadata.deliveryPr = {
+        ...currentPr,
+        mergedAt: now,
+        ...(mergeCommitSha ? { mergeCommitSha } : {}),
+        updatedAt: now,
+      };
+      this.store.putSharedRun(current.metadata);
+      const tasks = this.store.listTasks(current.run.id);
+      const territory = current.metadata.territory ?? current.run.territory ?? [];
+      this.collaborators.publishMilestone?.({
+        scopeId: current.scope.scopeId,
+        sourceRunId: current.run.id,
+        milestoneId: `pr-merged:${currentPr.prNumber}:${currentPr.headSha}`,
+        kind: 'peer_pr_merged',
+        summary: `Peer delivery PR #${currentPr.prNumber} merged`,
+        paths: tasks.length
+          ? tasks.flatMap((task) => current.metadata.taskLabels[task.id]?.territory ?? territory)
+          : territory,
+      });
+      recordedMerge = true;
+      childIssuesToClose = projectedChildIssueNumbers(current.metadata.projection);
       this.collaborators.satisfyDownstreamCrossCrewDependenciesInTx(
         current.scope.scopeId,
         current.run.id,

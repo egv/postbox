@@ -429,6 +429,18 @@ describe('SqliteStore prepared statement cache & SharedReconciler idle rate-limi
       await reconciler.runOnce();
       expect(githubCalls).toBe(0);
       expect(projectedRuns).toEqual([]);
+
+      // Closure without a merge also settles the delivery poll on repeated ticks.
+      store.putSharedRun({
+        ...unmergedRun,
+        deliveryPr: { ...openDeliveryPr, closedAt: clock.now().toISOString() },
+      });
+      clock.advanceMs(1_000);
+      await reconciler.runOnce();
+      clock.advanceMs(1_000);
+      await reconciler.runOnce();
+      expect(githubCalls).toBe(0);
+      expect(projectedRuns).toEqual([]);
     } finally {
       await reconciler?.stop();
       store.close();

@@ -597,12 +597,10 @@ export class SharedCrossCrewRuntime {
   ) {
     const { metadata, scope, run } = context;
     this.reconcileCoordination(credential, context, correlationId, operation);
-    if (
+    const executionBlocked =
       ['done', 'failed', 'stopped', 'paused'].includes(run.state) ||
-      metadata.reconciliation?.blocked ||
-      this.collaborators.questionBlocks(metadata)
-    )
-      return;
+      Boolean(metadata.reconciliation?.blocked) ||
+      this.collaborators.questionBlocks(metadata);
     const now = this.clock.now().toISOString();
     for (const dep of this.store.listCrossCrewDependencies(this.tenantId, scope.scopeId, {
       dependentRunId: metadata.runId,
@@ -610,6 +608,12 @@ export class SharedCrossCrewRuntime {
     })) {
       const upstreamRun = this.store.getCrewRun(this.tenantId, dep.upstreamRunId);
       const upstreamMetadata = this.store.getSharedRun(this.tenantId, dep.upstreamRunId);
+      const upstreamPrClosed = Boolean(
+        upstreamMetadata?.deliveryPr?.closedAt && !upstreamMetadata.deliveryPr.mergedAt,
+      );
+      // Timeout fallback can add dependencies after execution stops. Resolve
+      // closed upstreams before returning without changing other guarded work.
+      if (executionBlocked && !upstreamPrClosed) continue;
       if (
         (upstreamRun && ['failed', 'stopped'].includes(upstreamRun.state)) ||
         upstreamMetadata?.reconciliation?.blocked
@@ -617,6 +621,12 @@ export class SharedCrossCrewRuntime {
         this.store.putCrossCrewDependency({
           ...dep,
           state: 'upstream_failed',
+          updatedAt: now,
+        });
+      } else if (upstreamPrClosed) {
+        this.store.putCrossCrewDependency({
+          ...dep,
+          state: dep.gitMode === 'wait_only' ? 'cancelled' : 'upstream_failed',
           updatedAt: now,
         });
       } else if (
@@ -635,6 +645,7 @@ export class SharedCrossCrewRuntime {
         });
       }
     }
+    if (executionBlocked) return;
     for (const task of this.store.listTasks(context.run.id)) {
       for (const invitation of context.coordination.invitations.filter(
         (invite) => invite.taskId === task.id && invite.state !== 'retired',

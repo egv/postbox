@@ -11,7 +11,7 @@ import type {
   PeerRelationDeclaration,
 } from '../../src/domain/cross-crew';
 import type { SharedPlanTask } from '../../src/domain/shared';
-import { HybridPeerArbiter } from '../../src/services/cross-crew';
+import { buildBlackboardSnapshot, HybridPeerArbiter } from '../../src/services/cross-crew';
 
 const now = '2026-12-20T12:00:00.000Z';
 const createdAt = '2026-12-20T11:00:00.000Z';
@@ -1740,6 +1740,57 @@ describe('059 HybridPeerArbiter bilateral negotiation policy', () => {
     input.blackboard.entries[1]!.createdAt = input.runCreatedAt;
     expect(compatible.evaluatePlan(input)).toEqual({ kind: 'allow' });
   });
+
+  it.each(['open', 'merged', 'closed'] as const)(
+    'sequences a done peer only while its projected delivery PR is open: %s',
+    (status) => {
+      const compatible = new HybridPeerArbiter({
+        bilateralNegotiation: true,
+        deterministicOverlapSequencing: true,
+      });
+      const input = overlapping();
+      const peer = input.blackboard.entries[0]!;
+      const local = input.blackboard.entries[1]!;
+      input.blackboard = buildBlackboardSnapshot({
+        tenantId: input.tenantId,
+        scopeId: input.scopeId,
+        runId: input.runId,
+        now,
+        runs: [
+          {
+            ...peer,
+            tenantId: input.tenantId,
+            scopeId: input.scopeId,
+            brief: peer.title,
+            state: 'done',
+            deliveryPr: {
+              runId: peer.runId,
+              prNumber: 42,
+              prUrl: 'https://example.test/pull/42',
+              headBranch: 'postbox/run-a',
+              headSha: 'b'.repeat(40),
+              baseBranch: 'main',
+              updatedAt: now,
+              ...(status === 'merged' ? { mergedAt: now, mergeCommitSha: 'c'.repeat(40) } : {}),
+              ...(status === 'closed' ? { closedAt: now } : {}),
+            },
+          },
+        ],
+      });
+      input.blackboard.entries.push(local);
+
+      const result = compatible.evaluatePlan(input);
+      if (status === 'open') {
+        expect(result.kind).toBe('apply_pact');
+        if (result.kind !== 'apply_pact') throw new Error('Expected deterministic sequence');
+        expect(result.dependencies).toEqual([
+          expect.objectContaining({ upstreamRunId: peer.runId, gitMode: 'wait_only' }),
+        ]);
+      } else {
+        expect(result).toEqual({ kind: 'allow' });
+      }
+    },
+  );
 
   it.each(['territory', 'contracts'] as const)(
     'does not reuse accepted scopes when the peer expands the intersecting %s',
