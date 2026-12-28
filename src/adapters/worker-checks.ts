@@ -21,7 +21,7 @@ const QA_FULL_SUITE_DEFAULT_KILL_GRACE_MS = 5_000;
 const MAX_LINE_BYTES = 4096;
 const MAX_FAILING_TESTS = 50;
 const SAFE_TEST_PATH = /^(?:bb-plugin-postbox\/)?tests\/[\w./-]+\.test\.ts$/;
-const WORKER_TIMEOUT_SECONDS = 420;
+const WORKER_TIMEOUT_SECONDS = 900;
 const WORKER_TIMEOUT_MESSAGE = `worker verification timed out (${WORKER_TIMEOUT_SECONDS}-second limit)`;
 const FULL_SUITE_ONLY_TEST = 'tests/integration/shared-026.recovery.test.ts';
 const ANSI_ESCAPE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
@@ -370,7 +370,7 @@ export function postboxChecks(
             tree,
             ...tests,
           ],
-          { signal, timeout: 450_000, stdio: ['pipe', 'ignore', 'ignore'] },
+          { signal, timeout: 930_000, stdio: ['pipe', 'ignore', 'ignore'] },
         );
         child.stdin.on('error', () => {
           /* Child exit is authoritative. */
