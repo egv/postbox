@@ -253,6 +253,85 @@ it.each(['issue-link', 'peer-run-link'])(
   },
 );
 
+it.each([
+  ['running', 'issue-preview-toggle'],
+  ['board', 'issue-preview-toggle'],
+  ['board', 'issue-link'],
+  ['board', 'peer-run-link'],
+] as const)(
+  'preserves %s peer %s focus when dependency groups merge',
+  async (container, className) => {
+    const browser = await dashboard();
+    const dependency = browser.board.crossCrew.dependencyGroups[0]!;
+    browser.board.crossCrew.dependencyGroups = [
+      { ...dependency, state: 'satisfied', dependentTaskCount: 1 },
+      { ...dependency, state: 'waiting', dependentTaskCount: 2 },
+    ];
+    await browser.poll();
+    const groups = descendants(browser.node(container), 'dependency-group');
+    expect(groups).toHaveLength(2);
+    const focused = first(groups[1]!, className);
+    if (className === 'issue-preview-toggle') focused.click();
+    else focused.focus();
+    browser.board.updatedAt = '2026-01-01T00:01:00.000Z';
+    await browser.poll();
+    expect(
+      browser.document.activeElement ===
+        first(descendants(browser.node(container), 'dependency-group')[1]!, className),
+      'focus stays on the exact group while both groups exist',
+    ).toBe(true);
+
+    browser.board.crossCrew.dependencyGroups = [
+      { ...dependency, state: 'satisfied', dependentTaskCount: 3 },
+    ];
+    for (let tick = 0; tick < 2; tick += 1) {
+      await browser.poll();
+      const merged = descendants(browser.node(container), 'dependency-group');
+      expect(merged).toHaveLength(1);
+      expect(merged[0]!.text).toContain('3 dependent tasks');
+      expect(
+        browser.document.activeElement === first(merged[0]!, className),
+        'focus moves to the corresponding surviving peer control',
+      ).toBe(true);
+      expect(browser.document.activeElement?.isConnected).toBe(true);
+    }
+    if (className === 'issue-preview-toggle') {
+      first(browser.node('running'), 'run-select').focus();
+      expect(
+        first(first(browser.node(container), 'dependency-group'), 'issue-preview').hidden,
+      ).toBe(false);
+    }
+  },
+);
+
+it.each(['running', 'board'])(
+  'retains Escape dismissal when the focused %s dependency preview merges into another group',
+  async (container) => {
+    const browser = await dashboard();
+    const dependency = browser.board.crossCrew.dependencyGroups[0]!;
+    browser.board.crossCrew.dependencyGroups = [
+      { ...dependency, state: 'satisfied' },
+      { ...dependency, state: 'waiting' },
+    ];
+    await browser.poll();
+    const second = descendants(browser.node(container), 'dependency-group')[1]!;
+    const toggle = first(second, 'issue-preview-toggle');
+    toggle.focus();
+    toggle.fire('keydown', { key: 'Escape' });
+    browser.board.crossCrew.dependencyGroups.splice(1, 1);
+    for (let tick = 0; tick < 2; tick += 1) {
+      await browser.poll();
+      const merged = first(browser.node(container), 'dependency-group');
+      expect(
+        browser.document.activeElement === first(merged, 'issue-preview-toggle'),
+        'dismissed preview retains focus on the surviving control',
+      ).toBe(true);
+      expect(first(merged, 'issue-preview').hidden).toBe(true);
+      expect(first(merged, 'issue-preview-toggle').getAttribute('aria-expanded')).toBe('false');
+    }
+  },
+);
+
 it('groups duplicate legacy dependency rows once without inventing task counts', async () => {
   const browser = await dashboard();
   Object.assign(browser.board.crossCrew, { dependencyGroups: undefined });

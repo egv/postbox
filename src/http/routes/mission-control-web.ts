@@ -1365,17 +1365,31 @@ const issuePreviews = new Map();
 let previewSequence = 0;
 let displayPaintDepth = 0;
 
-function displayFocus(node, key) {
+function displayFocus(node, key, fallbackKey = key) {
   node.dataset.displayFocusKey = key;
+  node.dataset.displayFocusFallbackKey = fallbackKey;
   displayFocusNodes.set(key, node);
   return node;
 }
 function preserveDisplayFocus(paint) {
   const active = document.activeElement;
   const key = active?.dataset?.displayFocusKey;
+  const fallbackKey = active?.dataset?.displayFocusFallbackKey;
+  const previewFor = (node) => issuePreviews.get(node?.closest?.('[data-issue-preview-key]')?.dataset?.issuePreviewKey);
+  const previousPreview = previewFor(active);
   displayPaintDepth += 1;
   try { paint(); } finally { displayPaintDepth -= 1; }
-  const replacement = key && displayFocusNodes.get(key);
+  let replacement = key && displayFocusNodes.get(key);
+  if ((!replacement || replacement.isConnected === false) && fallbackKey) {
+    // A group can disappear into another state group for the same peer on a poll.
+    replacement = [...displayFocusNodes.values()].find((node) =>
+      node.isConnected !== false && node.dataset.displayFocusFallbackKey === fallbackKey);
+    const survivingPreview = previewFor(replacement);
+    if (previousPreview && survivingPreview && survivingPreview !== previousPreview) {
+      for (const field of ['open', 'pinned', 'dismissed', 'hovered', 'focused']) survivingPreview[field] = previousPreview[field];
+      survivingPreview.paint();
+    }
+  }
   if (replacement && replacement !== active && replacement.isConnected !== false) replacement.focus?.({ preventScroll: true });
 }
 function dismissIssuePreviews() {
@@ -1399,18 +1413,19 @@ document.addEventListener?.('keydown', (event) => {
 });
 
 // Every placement uses the same cached text and disclosure behavior. No preview fetches.
-function issueLabel(identity, key) {
+function issueLabel(identity, key, focusKey = key) {
   const number = identity?.issueNumber;
   if (!Number.isSafeInteger(number) || number < 1) return null;
   const metadata = identity.issueMetadata?.issueNumber === number ? identity.issueMetadata : null;
   const title = metadata?.title ? scrub(metadata.title) : 'Title unavailable';
   const root = el('span', undefined, 'issue-label');
+  root.dataset.issuePreviewKey = key;
   const url = identity.issueUrl;
   const safeUrl = typeof url === 'string' && /^https:\\/\\/github\\.com\\/[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+\\/issues\\/[1-9][0-9]*$/.test(url);
   const name = safeUrl ? link('#' + number + ' · ' + title, url) : el('span', '#' + number + ' · ' + title);
   name.className = safeUrl ? 'issue-link' : 'issue-name';
-  if (safeUrl) displayFocus(name, key + ':issue');
-  const toggle = displayFocus(el('button', 'Preview', 'issue-preview-toggle'), key + ':preview');
+  if (safeUrl) displayFocus(name, key + ':issue', focusKey + ':issue');
+  const toggle = displayFocus(el('button', 'Preview', 'issue-preview-toggle'), key + ':preview', focusKey + ':preview');
   toggle.type = 'button';
   toggle.setAttribute('aria-label', 'Preview issue #' + number);
   const preview = el('span', undefined, 'issue-preview');
@@ -1480,10 +1495,11 @@ function visiblePeerState(display) {
   return runs.find((run) => run.runId === display.runId)?.state || null;
 }
 
-function peerIdentity(entry, key, fallback) {
+function peerIdentity(entry, key, fallback, focusKey = key) {
   const identity = el('span', undefined, 'peer-identity');
+  identity.dataset.issuePreviewKey = key;
   const display = entry.peerDisplay;
-  const issue = issueLabel(display, key);
+  const issue = issueLabel(display, key, focusKey);
   if (issue) identity.append(issue);
   else identity.append(el('span', fallback + ' · Issue metadata unavailable', 'muted'));
   // Only peerDisplay.runId is authorized for navigation; peerRunId may be an opaque alias.
@@ -1491,7 +1507,7 @@ function peerIdentity(entry, key, fallback) {
     const params = new URLSearchParams(location.search);
     params.set('run', display.runId);
     params.delete('task');
-    const runLink = displayFocus(el('a', 'View run', 'peer-run-link'), key + ':run');
+    const runLink = displayFocus(el('a', 'View run', 'peer-run-link'), key + ':run', focusKey + ':run');
     runLink.href = base + '?' + params.toString();
     identity.append(runLink);
   } else identity.append(el('span', 'Run link unavailable', 'muted'));
@@ -1604,7 +1620,7 @@ function addCrossCrew(target, summary, details = false, board = {}) {
     const placement = JSON.stringify([dependency.peerDisplay?.runId || dependency.peerRunId, dependency.direction, dependency.gitMode]);
     const ordinal = placements.get(placement) || 0;
     placements.set(placement, ordinal + 1);
-    rows.push({ entry: dependency, key: 'dependency:' + placement + ':' + ordinal, description, warning, dependency: true });
+    rows.push({ entry: dependency, key: 'dependency:' + placement + ':' + ordinal, focusKey: 'dependency:' + placement, description, warning, dependency: true });
   }
   let conflicts = 0;
   for (const conflict of entries(summary.conflictWarnings)) {
@@ -1621,7 +1637,7 @@ function addCrossCrew(target, summary, details = false, board = {}) {
   for (const row of rows) {
     const node = el('div', undefined, (details ? 'cross-crew-row' : 'cross-crew-badge') + (row.dependency ? ' dependency-group' : '') + (row.warning ? ' amber' : ''));
     if (row.description) node.append(el('span', row.description));
-    node.append(peerIdentity(row.entry, context + row.key, peer(row.entry.peerRunId)));
+    node.append(peerIdentity(row.entry, context + row.key, peer(row.entry.peerRunId), row.focusKey ? context + row.focusKey : undefined));
     section.append(node);
   }
   target.append(section);
