@@ -204,7 +204,7 @@ async function portalFixture(
     allowedOrgs: ['owner'],
     ...options.portal,
   };
-  const standing: { permission: 'admin' | 'push'; newPermission?: 'admin' | 'push' } = {
+  const standing: { permission: 'admin' | 'push'; newPermission?: 'admin' | 'push' | 'none' } = {
     permission: options.permission ?? 'admin',
   };
   const fetch = vi.fn(async (input: string | URL | Request) => {
@@ -212,6 +212,8 @@ async function portalFixture(
     if (path === '/login/oauth/access_token')
       return Response.json({ access_token: 'github-test-access' });
     if (path === '/user') return Response.json({ id: 123, login: 'octocat', type: 'User' });
+    if (path === '/repos/owner/new' && standing.newPermission === 'none')
+      return Response.json({}, { status: 404 });
     if (path.startsWith('/repos/')) {
       const identity = path.includes('/new') ? newIdentity : existingIdentity;
       return Response.json({
@@ -522,6 +524,36 @@ describe('portal factory route allowlist', () => {
     });
     for (const response of [scopes, settings, invite]) privateResponse(response);
   });
+
+  it.each(['repository', 'configured'] as const)(
+    'caches denied onboarding standing while retaining %s operator authority',
+    async (authority) => {
+      const h = await portalFixture(
+        authority === 'configured'
+          ? { permission: 'push', portal: { operatorLogins: ['octocat'] } }
+          : {},
+      );
+      expect((await h.post('/repositories/onboard', onboardInput)).statusCode).toBe(200);
+      h.standing.newPermission = 'none';
+      h.fetch.mockClear();
+      const checked = await h.get('/scopes');
+      expect(checked.statusCode).toBe(200);
+      expect(h.fetch).toHaveBeenCalledTimes(3);
+      const me = await h.auth.me(cookieToken(h.identity.cookie));
+      expect(me.authorizedScopeIds).toEqual(['seed']);
+      expect(h.fetch).toHaveBeenCalledTimes(3);
+      h.fetch.mockClear();
+      h.fetch.mockImplementation(async () => Response.json({}, { status: 503 }));
+      const cached = await h.get('/scopes');
+      expect(cached.statusCode).toBe(200);
+      expect(h.fetch).not.toHaveBeenCalled();
+      h.clock.advanceMs(1000);
+      const expired = await h.get('/scopes');
+      expect(expired.statusCode).toBe(503);
+      expect(h.fetch).toHaveBeenCalledTimes(1);
+      for (const response of [checked, cached, expired]) privateResponse(response);
+    },
+  );
 
   it('onboards using cookies alone and records the actual portal actor', async () => {
     const h = await portalFixture();

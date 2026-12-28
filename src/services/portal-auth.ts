@@ -206,6 +206,8 @@ interface StoredSession {
   githubLogin: string;
   role: PortalRole;
   scopes: PortalAuthorizedScope[];
+  /** Repository bindings checked at verifiedAt, including repositories that denied standing. */
+  checkedScopes: string[];
   /** AES-256-GCM sealed GitHub access token; bound to `sessionId` as AAD. */
   tokenCiphertext: string;
   createdAt: string;
@@ -249,6 +251,7 @@ interface PortalStorage {
       githubLogin: string;
       role: PortalRole;
       scopes: PortalAuthorizedScope[];
+      checkedScopes: string[];
       verifiedAt: string;
     },
   ): boolean;
@@ -376,7 +379,12 @@ function memoryPortalStorage(tenantId: string): PortalStorage {
       const key = scoped(sessionId);
       const current = sessions.get(key);
       if (!current || current.revokedAt !== null) return false;
-      sessions.set(key, { ...current, ...standing, scopes: [...standing.scopes] });
+      sessions.set(key, {
+        ...current,
+        ...standing,
+        scopes: [...standing.scopes],
+        checkedScopes: [...standing.checkedScopes],
+      });
       return true;
     },
     insertState: (state) => void states.set(scoped(state.stateId), structuredClone(state)),
@@ -413,13 +421,17 @@ function sqlitePortalStorage(database: Database.Database, tenantId: string): Por
   // Every row is bound to the shared tenant (composite keys) and every statement below scopes
   // by `tenant_id`, so portal records of one collaboration can never surface in another.
   initializePortalAuthSchema(database);
-  type SessionRow = Omit<StoredSession, 'scopes'> & { scopes: string };
+  type SessionRow = Omit<StoredSession, 'scopes' | 'checkedScopes'> & {
+    scopes: string;
+    checkedScopes: string;
+  };
   const sessionColumns = `session_id AS sessionId, github_user_id AS githubUserId,
-    github_login AS githubLogin, role, scopes, token_ciphertext AS tokenCiphertext,
+    github_login AS githubLogin, role, scopes, checked_scopes AS checkedScopes, token_ciphertext AS tokenCiphertext,
     created_at AS createdAt, expires_at AS expiresAt, verified_at AS verifiedAt, revoked_at AS revokedAt`;
   const fromSessionRow = (row: SessionRow): StoredSession => ({
     ...row,
     scopes: JSON.parse(row.scopes) as PortalAuthorizedScope[],
+    checkedScopes: JSON.parse(row.checkedScopes) as string[],
   });
   const sweepSessions = database.prepare(
     'DELETE FROM portal_session WHERE tenant_id = ? AND expires_at <= ?',
@@ -431,16 +443,16 @@ function sqlitePortalStorage(database: Database.Database, tenantId: string): Por
     'DELETE FROM portal_device_flow WHERE tenant_id = ? AND (expires_at <= ? OR consumed_at IS NOT NULL)',
   );
   const insertSession = database.prepare(
-    'INSERT INTO portal_session (tenant_id, session_id, github_user_id, github_login, role, scopes, token_ciphertext, created_at, expires_at, verified_at, revoked_at) VALUES (@tenantId, @sessionId, @githubUserId, @githubLogin, @role, @scopes, @tokenCiphertext, @createdAt, @expiresAt, @verifiedAt, @revokedAt)',
+    'INSERT INTO portal_session (tenant_id, session_id, github_user_id, github_login, role, scopes, checked_scopes, token_ciphertext, created_at, expires_at, verified_at, revoked_at) VALUES (@tenantId, @sessionId, @githubUserId, @githubLogin, @role, @scopes, @checkedScopes, @tokenCiphertext, @createdAt, @expiresAt, @verifiedAt, @revokedAt)',
   );
   const getSession = database.prepare<[string, string], SessionRow>(
     `SELECT ${sessionColumns} FROM portal_session WHERE tenant_id = ? AND session_id = ?`,
   );
   const updateSession = database.prepare(
-    'UPDATE portal_session SET github_login = ?, role = ?, scopes = ?, verified_at = ?, revoked_at = ? WHERE tenant_id = ? AND session_id = ?',
+    'UPDATE portal_session SET github_login = ?, role = ?, scopes = ?, checked_scopes = ?, verified_at = ?, revoked_at = ? WHERE tenant_id = ? AND session_id = ?',
   );
   const refreshStanding = database.prepare(
-    'UPDATE portal_session SET github_login = ?, role = ?, scopes = ?, verified_at = ? WHERE tenant_id = ? AND session_id = ? AND revoked_at IS NULL',
+    'UPDATE portal_session SET github_login = ?, role = ?, scopes = ?, checked_scopes = ?, verified_at = ? WHERE tenant_id = ? AND session_id = ? AND revoked_at IS NULL',
   );
   const insertState = database.prepare(
     'INSERT INTO portal_oauth_state (tenant_id, state_id, state_hash, nonce_hash, verifier_ciphertext, created_at, expires_at) VALUES (@tenantId, @stateId, @stateHash, @nonceHash, @verifierCiphertext, @createdAt, @expiresAt)',
@@ -475,7 +487,12 @@ function sqlitePortalStorage(database: Database.Database, tenantId: string): Por
       sweepFlows.run(tenantId, now);
     },
     insertSession(session) {
-      insertSession.run({ ...session, scopes: JSON.stringify(session.scopes), tenantId });
+      insertSession.run({
+        ...session,
+        scopes: JSON.stringify(session.scopes),
+        checkedScopes: JSON.stringify(session.checkedScopes),
+        tenantId,
+      });
     },
     getSession: (sessionId) => {
       const row = getSession.get(tenantId, sessionId);
@@ -486,6 +503,7 @@ function sqlitePortalStorage(database: Database.Database, tenantId: string): Por
         session.githubLogin,
         session.role,
         JSON.stringify(session.scopes),
+        JSON.stringify(session.checkedScopes),
         session.verifiedAt,
         session.revokedAt,
         tenantId,
@@ -497,6 +515,7 @@ function sqlitePortalStorage(database: Database.Database, tenantId: string): Por
           standing.githubLogin,
           standing.role,
           JSON.stringify(standing.scopes),
+          JSON.stringify(standing.checkedScopes),
           standing.verifiedAt,
           tenantId,
           sessionId,
@@ -535,7 +554,18 @@ interface Standing {
   githubUserId: string;
   githubLogin: string;
   scopes: PortalAuthorizedScope[];
+  checkedScopes: string[];
 }
+
+/** Scope identity, independent of whether GitHub granted standing for it. */
+const standingScopeKey = (scope: SharedScopeRecord): string =>
+  JSON.stringify([
+    scope.scopeId,
+    scope.installationId,
+    scope.repositoryId,
+    scope.owner.toLowerCase(),
+    scope.repository.toLowerCase(),
+  ]);
 interface GithubResponse {
   status: number;
   headers: Headers;
@@ -1041,10 +1071,13 @@ export class PortalAuthService {
   /** Verifies the GitHub identity and standing, including potential disabled-scope operators. */
   private async verifyStanding(accessToken: string): Promise<Standing> {
     const user = await this.githubUser(accessToken);
-    const scopes = await mapLimit(this.candidateScopes(), STANDING_CONCURRENCY, (scope) =>
+    const candidates = this.candidateScopes();
+    const checkedScopes = candidates.map(standingScopeKey);
+    const scopes = await mapLimit(candidates, STANDING_CONCURRENCY, (scope) =>
       this.scopeAccess(accessToken, user.githubLogin, scope),
     );
-    return { ...user, scopes: scopes.filter((scope) => scope !== undefined) };
+    // Only completed sweeps are recorded; candidates added during I/O remain unchecked.
+    return { ...user, scopes: scopes.filter((scope) => scope !== undefined), checkedScopes };
   }
   private async establish(accessToken: string): Promise<PortalLoginResult> {
     const standing = await this.verifyStanding(accessToken);
@@ -1062,6 +1095,7 @@ export class PortalAuthService {
       githubLogin: standing.githubLogin,
       role,
       scopes,
+      checkedScopes: standing.checkedScopes,
       tokenCiphertext: seal(this.tokenKey, accessToken, sessionId),
       createdAt: now.toISOString(),
       expiresAt: new Date(now.getTime() + this.sessionTtlMs).toISOString(),
@@ -1238,12 +1272,7 @@ export class PortalAuthService {
     }
     const newlyOnboarded = candidates.some(
       (candidate) =>
-        !stored.scopes.some(
-          (scope) =>
-            scope.scopeId === candidate.scopeId &&
-            scope.owner.toLowerCase() === candidate.owner.toLowerCase() &&
-            scope.repository.toLowerCase() === candidate.repository.toLowerCase(),
-        ) &&
+        !stored.checkedScopes.includes(standingScopeKey(candidate)) &&
         this.store.getSharedScopeAuthorization(
           this.tenantId,
           candidate.scopeId,
@@ -1287,6 +1316,7 @@ export class PortalAuthService {
       githubLogin: standing.githubLogin,
       role,
       scopes: admitted,
+      checkedScopes: standing.checkedScopes,
       verifiedAt,
     };
     // Conditional on `revoked_at IS NULL`: a logout that raced the GitHub round trip wins.
@@ -1295,6 +1325,7 @@ export class PortalAuthService {
         githubLogin: updated.githubLogin,
         role: updated.role,
         scopes: updated.scopes,
+        checkedScopes: updated.checkedScopes,
         verifiedAt,
       }),
     );

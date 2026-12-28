@@ -9,6 +9,7 @@ import { PoolInvitesService } from '../../src/services/pool-invites';
 import { PortalAuthService } from '../../src/services/portal-auth';
 import { MemoryStore } from '../../src/store/memory';
 import { SqliteStore } from '../../src/store/sqlite/sqlite-store';
+import { initializePortalAuthSchema } from '../../src/store/sqlite/schema';
 
 const NOW = '2026-12-24T12:00:00.000Z';
 const TENANT = 'shared:schema-test';
@@ -318,13 +319,21 @@ describe('SQLite schema initialization', () => {
       expect(db.prepare('SELECT * FROM charter_snapshot').get()).toEqual(originalCharter);
       if (reopen === 0) {
         for (const table of serviceTables) {
-          if (table !== 'pool_invite_scope')
+          if (table === 'portal_session')
+            expect(db.prepare('SELECT * FROM portal_session').all()).toEqual(
+              (originalServiceRows.portal_session as object[]).map((row) => ({
+                ...row,
+                checked_scopes: '[]',
+              })),
+            );
+          else if (table !== 'pool_invite_scope')
             expect(db.prepare(`SELECT * FROM ${table}`).all()).toEqual(originalServiceRows[table]);
         }
         db.exec(`
           UPDATE pool_invite_scope SET allowed_capabilities = '["typescript"]';
           UPDATE crew_run SET charter_sha256 = 'charter-a';
           UPDATE run_git_state SET charter_sha256 = 'charter-a';
+          UPDATE portal_session SET checked_scopes = '["scope-a"]';
         `);
         persistedRows = serviceRows(db);
         initializedSchema = schema(db);
@@ -367,6 +376,25 @@ describe('SQLite schema initialization', () => {
     expect(new CharterSnapshots(db).get(TENANT, 'missing')).toBeNull();
     expect(schema(db)).toEqual(before);
     expect(db.open).toBe(true);
+  });
+
+  it('migrates completed portal checks on standalone legacy connections and preserves them on reinitialization', () => {
+    const db = openDatabase();
+    seedLegacy(db);
+    seedServiceRows(db);
+    const original = db.prepare('SELECT * FROM portal_session').get() as object;
+    initializePortalAuthSchema(db);
+    expect(db.prepare('SELECT * FROM portal_session').get()).toEqual({
+      ...original,
+      checked_scopes: '[]',
+    });
+    db.prepare('UPDATE portal_session SET checked_scopes = ?').run('["scope-a"]');
+    initializePortalAuthSchema(db);
+    expect(db.prepare('SELECT * FROM portal_session').get()).toEqual({
+      ...original,
+      checked_scopes: '["scope-a"]',
+    });
+    expect(db.inTransaction).toBe(false);
   });
 
   it('supports standalone charter initialization on a caller-owned legacy connection', () => {
