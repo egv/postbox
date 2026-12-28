@@ -52,6 +52,7 @@ import {
 import { canonicalCrewPayload, type Store } from '../../store/store';
 import type { PlacementRulesResolver, SharedRunWithPlacement } from './shared-context';
 import { verificationGrantAllows } from './shared-verification-jobs';
+import { blockingCrossCrewDependencies } from './shared-cross-crew-dependencies';
 import {
   pinnedStageChecks,
   sha256,
@@ -415,7 +416,7 @@ export class SharedPlacement {
   constructor(
     private readonly store: Pick<
       Store,
-      'getCrewRun' | 'listSharedSessions' | 'listTasks' | 'getTask'
+      'getCrewRun' | 'listSharedSessions' | 'listTasks' | 'getTask' | 'listCrossCrewDependencies'
     > &
       Partial<Pick<Store, 'getCrossCrewPact'>>,
     private readonly clock: Clock,
@@ -1324,6 +1325,10 @@ export class SharedPlacement {
       );
     if (invitation.kind === 'qa') {
       if (
+        // A later fallback blocks new QA admission, while the current owner can
+        // still replay its committed claim and receive an unacknowledged invitation.
+        (blockingCrossCrewDependencies(this.store, metadata, scope).length > 0 &&
+          !this.isOwnedActiveClaimedInvitation(metadata, session, invitation)) ||
         metadata.qaState !== 'in_qa' ||
         invitation.attempt !== metadata.qaAttempt ||
         invitation.reviewedIntegrationSha !== metadata.reviewedIntegrationSha ||

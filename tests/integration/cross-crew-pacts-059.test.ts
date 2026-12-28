@@ -572,7 +572,7 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew pact lifecycle', (ad
   });
 
   it.each(['scope', 'active_work'] as const)(
-    'still validates %s when resolving a stale pact',
+    'preserves %s authority when resolving a stale pact',
     (invalid) => {
       const pending = changeSharedTask();
       if (invalid === 'scope') {
@@ -593,13 +593,15 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew pact lifecycle', (ad
       } else {
         const active = store.getTask(tenantId, 'c:overlap');
         expect(service.sweepTimeouts(scopeId)).toEqual([
-          expect.objectContaining({ pactId: pending.pactId, state: 'superseded' }),
+          expect.objectContaining({ pactId: pending.pactId, state: 'accepted', kind: 'sequence' }),
         ]);
         expect(store.getTask(tenantId, 'c:overlap')).toEqual(active);
         expect(readRun('b').taskLabels).toEqual(before.taskLabels);
-        expect(service.heldTaskIds(scopeId, 'b')).toEqual([]);
+        expect(service.heldTaskIds(scopeId, 'b')).toEqual(['b:overlap']);
       }
-      expect(store.listCrossCrewDependencies(tenantId, scopeId)).toEqual([]);
+      expect(store.listCrossCrewDependencies(tenantId, scopeId)).toHaveLength(
+        invalid === 'scope' ? 0 : 1,
+      );
       expect(store.listTaskDecisions(tenantId, 'b')).toHaveLength(invalid === 'scope' ? 1 : 2);
     },
   );
@@ -860,7 +862,6 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew pact lifecycle', (ad
       const targetRun = { ...store.getCrewRun(tenantId, 'b')!, state: run };
       store.updateCrewRun(targetRun);
       const labels = structuredClone(readRun('b').taskLabels);
-      const unresolved = readPact();
       if (path === 'timeout') {
         clock.advanceMs(600_000);
         expect(() => service.expire(scopeId, record.pactId)).not.toThrow();
@@ -876,13 +877,15 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew pact lifecycle', (ad
           }),
         ).not.toThrow();
       }
-      expect(readPact()).toMatchObject({ state: 'superseded', terms: unresolved.terms });
-      expect(service.heldTaskIds(scopeId, 'a')).toEqual([]);
+      expect(readPact()).toMatchObject({ state: 'accepted', kind: 'sequence' });
+      expect(service.heldTaskIds(scopeId, 'a')).toEqual(
+        work === 'in_progress' ? ['a:overlap'] : [],
+      );
       expect(service.heldTaskIds(scopeId, 'b')).toEqual([]);
       expect(store.getTask(tenantId, target.id)).toEqual(target);
       expect(store.getCrewRun(tenantId, targetRun.id)).toEqual(targetRun);
       expect(readRun('b').taskLabels).toEqual(labels);
-      expect(store.listCrossCrewDependencies(tenantId, scopeId)).not.toEqual(
+      expect(store.listCrossCrewDependencies(tenantId, scopeId)).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ dependentTaskId: target.id, state: 'waiting' }),
         ]),
@@ -898,7 +901,7 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew pact lifecycle', (ad
     },
   );
 
-  it('supersedes the entire impasse instead of partially constraining its mutable tasks', () => {
+  it('sequences every overlapping task while preserving completed newer work', () => {
     const record = pair('a', 'b', 'pact-1');
     const labels = readRun('b');
     labels.taskLabels['b:independent']!.territory = ['src/common'];
@@ -921,15 +924,19 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew pact lifecycle', (ad
     const independent = store.getTask(tenantId, 'b:independent');
     clock.advanceMs(600_000);
     expect(() => service.expire(scopeId, record.pactId)).not.toThrow();
-    expect(readPact()).toMatchObject({ state: 'superseded', terms: record.terms });
-    expect(store.listCrossCrewDependencies(tenantId, scopeId)).toEqual([]);
+    expect(readPact()).toMatchObject({ state: 'accepted', kind: 'sequence' });
+    expect(store.listCrossCrewDependencies(tenantId, scopeId)).toHaveLength(2);
     expect(store.getTask(tenantId, completed.id)).toEqual(completed);
-    expect(store.getTask(tenantId, 'b:independent')).toEqual(independent);
+    expect(store.getTask(tenantId, 'b:independent')).toEqual({
+      ...independent,
+      state: 'blocked',
+      updatedAt: clock.now().toISOString(),
+    });
     expect(service.heldTaskIds(scopeId, 'a')).toEqual([]);
     expectBothDecisions();
   });
 
-  it('supersedes obsolete fallback without adding a reverse edge to an existing dependency', () => {
+  it('replaces a reverse wait with older-wins sequencing while preserving completed work', () => {
     const record = pair('a', 'b', 'pact-1');
     const existing = dependency({
       dependentRunId: 'a',
@@ -948,8 +955,13 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew pact lifecycle', (ad
     store.updateTask(completed);
     clock.advanceMs(600_000);
     expect(() => service.expire(scopeId, record.pactId)).not.toThrow();
-    expect(readPact()).toMatchObject({ state: 'superseded', terms: record.terms });
-    expect(store.listCrossCrewDependencies(tenantId, scopeId)).toEqual([existing]);
+    expect(readPact()).toMatchObject({ state: 'accepted', kind: 'sequence' });
+    expect(store.listCrossCrewDependencies(tenantId, scopeId)).toEqual(
+      expect.arrayContaining([
+        { ...existing, state: 'cancelled', updatedAt: clock.now().toISOString() },
+        expect.objectContaining({ dependentRunId: 'b', upstreamRunId: 'a', state: 'waiting' }),
+      ]),
+    );
     expect(store.getTask(tenantId, completed.id)).toEqual(completed);
     expect(service.heldTaskIds(scopeId, 'a')).toEqual([]);
     expectBothDecisions();
@@ -969,7 +981,7 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew pact lifecycle', (ad
     expect(store.listTaskDecisions(tenantId, 'b')).toEqual([]);
   });
 
-  it('checks the complete scoped dependency ledger and rolls back a cyclic fallback', () => {
+  it('cuts a conflicting transitive wait in the complete ledger and terminates fallback', () => {
     propose();
     // Neither edge involves just the two participants, and neither is waiting.
     store.putCrossCrewDependency(dependency());
@@ -981,14 +993,107 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew pact lifecycle', (ad
         state: 'upstream_failed',
       }),
     );
-    const before = readRun('b');
     clock.advanceMs(600_000);
-    expect(() => service.sweepTimeouts(scopeId)).toThrow(conflict);
-    expect(readPact()).toEqual(pact());
-    expect(readRun('b')).toEqual(before);
-    expect(store.listCrossCrewDependencies(tenantId, scopeId)).toHaveLength(2);
-    expect(store.listTaskDecisions(tenantId, 'a')).toEqual([]);
-    expect(store.listTaskDecisions(tenantId, 'b')).toEqual([]);
+    expect(service.sweepTimeouts(scopeId)).toHaveLength(1);
+    expect(readPact()).toMatchObject({ state: 'accepted', kind: 'sequence' });
+    expect(store.listCrossCrewDependencies(tenantId, scopeId)).toHaveLength(3);
+    expect(store.getCrossCrewDependency(tenantId, scopeId, 'existing')!.state).toBe('cancelled');
+    expect(store.getCrossCrewDependency(tenantId, scopeId, 'second')!.state).toBe(
+      'upstream_failed',
+    );
+    expectBothDecisions();
+    expect(service.sweepTimeouts(scopeId)).toEqual([]);
+  });
+
+  it('renews a cancelled obligation after successive three-run fallbacks without rewriting history', () => {
+    seedRun(store, 'c');
+    const offer = (proposer: string, target: string, pactId: string): CrossCrewPact => ({
+      ...pair(proposer, target, pactId),
+      createdAt: clock.now().toISOString(),
+      updatedAt: clock.now().toISOString(),
+      expiresAt: new Date(clock.now().getTime() + 600_000).toISOString(),
+    });
+    const proposePair = (record: CrossCrewPact) =>
+      service.propose({
+        scopeId,
+        runId: record.proposerRunId,
+        directive: {
+          ...negotiation(record),
+          blockedTaskIds: [`${record.proposerRunId}:overlap`],
+        },
+      });
+    const acceptWait = (dependentRunId: string, upstreamRunId: string, pactId: string) => {
+      const record = offer(dependentRunId, upstreamRunId, pactId);
+      proposePair({
+        ...record,
+        kind: 'sequence',
+        terms: {
+          reason: 'Agreed prerequisite before overlapping work',
+          participants: record.terms.participants,
+          dependencies: [
+            {
+              dependentRunId,
+              dependentTaskId: `${dependentRunId}:overlap`,
+              upstreamRunId,
+              gitMode: 'rebase_onto_peer',
+            },
+          ],
+        },
+      });
+      service.respond({ ...response(), runId: upstreamRunId, pactId });
+    };
+
+    // a is oldest: first b waits on a, while a agrees to wait on newest c.
+    acceptWait('b', 'a', 'initial-b-a');
+    acceptWait('a', 'c', 'initial-a-c');
+    const original = store
+      .listCrossCrewDependencies(tenantId, scopeId)
+      .find((row) => row.dependentRunId === 'b')!;
+    proposePair(offer('c', 'b', 'fallback-c-b'));
+    clock.advanceMs(600_000);
+    expect(service.expire(scopeId, 'fallback-c-b')).toMatchObject({
+      state: 'accepted',
+      kind: 'sequence',
+    });
+    const cancelled = store.getCrossCrewDependency(tenantId, scopeId, original.depId)!;
+    expect(cancelled.state).toBe('cancelled');
+
+    // The next fallback needs b -> a again; the cancelled row remains historical.
+    proposePair(offer('b', 'a', 'fallback-b-a'));
+    clock.advanceMs(600_000);
+    let attemptedId: string | undefined;
+    const persistDependency = store.putCrossCrewDependency.bind(store);
+    const interruptedWrite = vi.spyOn(store, 'putCrossCrewDependency').mockImplementation((row) => {
+      if (row.state === 'waiting' && row.dependentRunId === 'b' && row.upstreamRunId === 'a') {
+        attemptedId = row.depId;
+        throw new Error('interrupted replacement dependency write');
+      }
+      persistDependency(row);
+    });
+    expect(() => service.expire(scopeId, 'fallback-b-a')).toThrow(
+      'interrupted replacement dependency write',
+    );
+    interruptedWrite.mockRestore();
+    clock.advanceMs(1);
+    expect(service.expire(scopeId, 'fallback-b-a')).toMatchObject({
+      state: 'accepted',
+      kind: 'sequence',
+    });
+    const ledger = store.listCrossCrewDependencies(tenantId, scopeId);
+    expect(store.getCrossCrewDependency(tenantId, scopeId, original.depId)).toEqual(cancelled);
+    const replacement = ledger.find(
+      (row) => row.dependentRunId === 'b' && row.upstreamRunId === 'a' && row.state === 'waiting',
+    )!;
+    expect(replacement, JSON.stringify(ledger)).toBeDefined();
+    expect(replacement.depId).toBe(attemptedId);
+    expect(replacement.depId).not.toBe(original.depId);
+    expect(ledger).toHaveLength(4);
+    expect(service.expire(scopeId, 'fallback-b-a')).toBeUndefined();
+    expect(store.listCrossCrewDependencies(tenantId, scopeId)).toEqual(ledger);
+
+    // A further agreement reuses the active replacement instead of adding another row.
+    acceptWait('b', 'a', 'repeat-b-a');
+    expect(store.listCrossCrewDependencies(tenantId, scopeId)).toEqual(ledger);
   });
 
   it('does not let foreign tenant/scope ledger edges influence a fallback', () => {

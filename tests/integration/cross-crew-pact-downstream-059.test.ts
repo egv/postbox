@@ -1,0 +1,386 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { CrossCrewDependency, CrossCrewPact } from '../../src/domain/cross-crew';
+import type { SharedCredential, SharedInvitationRecord } from '../../src/domain/shared';
+import type { SharedInvitations } from '../../src/services/shared/shared-invitations';
+import type { SharedPlacement } from '../../src/services/shared/shared-placement';
+import { pactHarness } from '../helpers/cross-crew-pact-059';
+import {
+  envelope,
+  grantInput,
+  hash,
+  registerInput,
+  scopeInput,
+  tenant,
+  tokens,
+} from '../helpers/shared-026';
+
+type Assignment = {
+  assignmentId: string;
+  token: string;
+  processInstanceId: string;
+};
+
+describe.each(['memory', 'sqlite'] as const)('%s downstream pact sequencing', (kind) => {
+  let h: Awaited<ReturnType<typeof pactHarness>>;
+  let reviewer: SharedCredential;
+  let reviewSession: { sessionId: string; generation: number };
+  let request = 0;
+  beforeEach(async () => {
+    h = await pactHarness(kind);
+    h.config.artifactOrigins = ['https://artifacts.invalid'];
+    reviewer = {
+      ...h.config.credentials.find((credential) => credential.id === 'contributor')!,
+      id: 'other',
+      tokenHash: hash(tokens.other),
+      userId: 'independent-reviewer',
+      poolId: 'pool-b',
+      roles: ['reviewer', 'qa'],
+      permissions: ['contribute'],
+      workspaces: [{ id: 'reviewer', repositoryId: '20', isolation: 'isolated' }],
+    };
+    h.config.credentials.push(reviewer);
+    await h.service.execute('grant_put', tokens.other, {
+      ...grantInput('reviewer-grant'),
+      poolId: 'pool-b',
+      roles: reviewer.roles,
+      workspaces: reviewer.workspaces,
+    });
+    const registered = (await h.service.execute('host_register', tokens.other, {
+      ...registerInput('reviewer-register'),
+      hostId: 'reviewer-host',
+      agentId: 'reviewer-agent',
+      bootId: 'reviewer-boot',
+      roles: reviewer.roles,
+      workspaceIds: ['reviewer'],
+    })) as typeof reviewSession;
+    reviewSession = { sessionId: registered.sessionId, generation: registered.generation };
+    await h.service.execute('scope_put', tokens.operator, {
+      ...scopeInput('downstream-short-timeout'),
+      expectedRevision: 1,
+      pactTimeoutSeconds: 1,
+    });
+  });
+  afterEach(async () => h?.close());
+
+  const metadata = (runId: string) => h.store.getSharedRun(tenant, runId)!;
+  const invite = (runId: string, key: string, kind: 'work' | 'review' = 'work') =>
+    metadata(runId).coordination!.invitations.find(
+      (row) => row.kind === kind && row.taskId === h.taskId(runId, key) && row.state === 'active',
+    );
+  async function claim(runId: string, key: string) {
+    const invitation = invite(runId, key)!;
+    expect(invitation).toBeDefined();
+    return (await h.service.execute('claim', tokens.contributor, {
+      ...envelope(`work-claim-${++request}`),
+      ...h.session,
+      runId,
+      kind: 'work',
+      taskId: h.taskId(runId, key),
+      expectedAttempt: 0,
+      invitationMessageId: invitation.messageId,
+      processInstanceId: `work-process-${request}`,
+    })) as Assignment;
+  }
+  async function finish(runId: string, key: string, worker?: Assignment) {
+    worker ??= await claim(runId, key);
+    const taskId = h.taskId(runId, key);
+    const sourceDigest = hash(`source-${taskId}`);
+    const evidenceDigest = hash(`evidence-${taskId}`);
+    await h.service.execute('outcome', tokens.contributor, {
+      ...envelope(`outcome-${++request}`),
+      ...h.session,
+      assignmentId: worker.assignmentId,
+      token: worker.token,
+      processInstanceId: worker.processInstanceId,
+      runId,
+      taskId,
+      attempt: 0,
+      outcome: 'completed',
+      sourceDigest,
+      evidenceDigest,
+      checks: [{ name: 'test', status: 'pass', evidenceDigest }],
+      artifacts: [
+        {
+          uri: `https://artifacts.invalid/${taskId}/source`,
+          digest: sourceDigest,
+          kind: 'source',
+          shareWithTaskIds: h.store.listTasks(runId).map((task) => task.id),
+        },
+        {
+          uri: `https://artifacts.invalid/${taskId}/evidence`,
+          digest: evidenceDigest,
+          kind: 'evidence',
+          shareWithTaskIds: h.store.listTasks(runId).map((task) => task.id),
+        },
+      ],
+    });
+    const invitation = invite(runId, key, 'review')!;
+    expect(invitation).toBeDefined();
+    const review = (await h.service.execute('claim', tokens.other, {
+      ...envelope(`review-claim-${++request}`),
+      ...reviewSession,
+      runId,
+      kind: 'review',
+      taskId,
+      expectedAttempt: 0,
+      expectedSourceDigest: sourceDigest,
+      invitationMessageId: invitation.messageId,
+      processInstanceId: `review-process-${request}`,
+    })) as Assignment;
+    await h.service.execute('review', tokens.other, {
+      ...envelope(`review-${++request}`),
+      ...reviewSession,
+      assignmentId: review.assignmentId,
+      token: review.token,
+      processInstanceId: review.processInstanceId,
+      runId,
+      taskId,
+      attempt: 0,
+      sourceDigest,
+      evidenceDigest,
+      decision: 'SHIP',
+      feedback: 'Independently verified the source and required test evidence.',
+    });
+  }
+  async function propose() {
+    const planner = h.olderAssignment;
+    return (await h.service.execute('pact_propose', tokens.contributor, {
+      ...envelope('older-proposal'),
+      ...h.session,
+      runId: h.older,
+      assignmentId: planner.assignmentId,
+      token: planner.token,
+      processInstanceId: planner.processInstanceId,
+      expectedRevision: h.store.getCrewRevision(tenant, h.older),
+      targetRunId: h.newer,
+      proposal: {
+        kind: 'shared_contract',
+        terms: { reason: 'One shared billing contract', contracts: ['API.v2'] },
+      },
+    })) as CrossCrewPact;
+  }
+
+  it.each(['ready', 'claimed'] as const)(
+    'keeps %s downstream integration behind fallback without discarding accepted work',
+    async (integrationState) => {
+      const pact = await propose();
+      await finish(h.newer, 'schema');
+      await finish(h.newer, 'independent');
+      const integrationInvitation = invite(h.newer, 'integration')!;
+      expect(integrationInvitation).toBeDefined();
+      const integrationWorker =
+        integrationState === 'claimed' ? await claim(h.newer, 'integration') : undefined;
+      const schemaBefore = h.store.getTask(tenant, h.taskId(h.newer));
+      const outcomesBefore = metadata(h.newer).coordination!.outcomes;
+      h.clock.advanceMs(1000);
+      await h.service.webhooks.runOnce();
+      expect(h.store.getCrossCrewPact(tenant, 'scope', pact.pactId)).toMatchObject({
+        state: 'accepted',
+        kind: 'sequence',
+      });
+      expect(h.store.listCrossCrewDependencies(tenant, 'scope')).toEqual([
+        expect.objectContaining({
+          dependentRunId: h.newer,
+          dependentTaskId: h.taskId(h.newer),
+          upstreamRunId: h.older,
+          state: 'waiting',
+        }),
+      ]);
+      expect(h.store.getTask(tenant, h.taskId(h.newer))).toEqual(schemaBefore);
+      expect(metadata(h.newer).coordination!.outcomes).toEqual(outcomesBefore);
+      if (integrationWorker) {
+        await finish(h.newer, 'integration', integrationWorker);
+        expect(h.store.getTask(tenant, h.taskId(h.newer, 'integration'))!.state).toBe('completed');
+        expect(h.store.getCrewRun(tenant, h.newer)!.state).not.toBe('done');
+      } else {
+        expect(h.store.getTask(tenant, h.taskId(h.newer, 'integration'))!.state).toBe('blocked');
+        expect(invite(h.newer, 'integration')).toBeUndefined();
+        expect(
+          metadata(h.newer).coordination!.invitations.find(
+            (row) => row.messageId === integrationInvitation.messageId,
+          )!.state,
+        ).toBe('retired');
+      }
+      expect(metadata(h.newer).waitReason).toBe('waiting_on_peer_run');
+      await finish(h.older, 'schema');
+      await finish(h.older, 'independent');
+      await finish(h.older, 'integration');
+      expect(h.store.getCrewRun(tenant, h.older)!.state).toBe('done');
+      expect(h.store.listCrossCrewDependencies(tenant, 'scope')[0]!.state).toBe('satisfied');
+      if (!integrationWorker) {
+        expect(invite(h.newer, 'integration')).toBeDefined();
+        await finish(h.newer, 'integration');
+      }
+      expect(h.store.getCrewRun(tenant, h.newer)!.state).toBe('done');
+      expect(metadata(h.newer).waitReason).toBe('none');
+      expect(h.store.getTask(tenant, h.taskId(h.newer))).toEqual(schemaBefore);
+      expect(metadata(h.newer).coordination!.outcomes.slice(0, 2)).toEqual(outcomesBefore);
+    },
+  );
+
+  it('gates QA only on live cross-crew waits while ordinary work prerequisites remain unfinished', () => {
+    const record = metadata(h.newer);
+    record.qaState = 'in_qa';
+    record.qaAttempt = 0;
+    record.reviewedIntegrationSha = 'a'.repeat(40);
+    const invitation: SharedInvitationRecord = {
+      messageId: 'qa-invitation',
+      mailboxActorId: 'qa-mailbox',
+      kind: 'qa',
+      state: 'active',
+      eligibilityGeneration: 0,
+      attempt: 0,
+      reviewedIntegrationSha: record.reviewedIntegrationSha,
+    };
+    const placement = (h.service as unknown as { placement: SharedPlacement }).placement;
+    const eligible = () =>
+      placement.eligible(
+        reviewer,
+        h.store.getSharedSession(tenant, reviewSession.sessionId)!,
+        h.store.getSharedScope(tenant, 'scope')!,
+        record,
+        invitation,
+      );
+    expect(h.store.listTasks(h.newer).some((task) => task.state !== 'completed')).toBe(true);
+    expect(eligible()).toBe(true);
+    const dependency: CrossCrewDependency = {
+      tenantId: tenant,
+      scopeId: 'scope',
+      depId: 'qa-sequence',
+      dependentRunId: h.newer,
+      dependentTaskId: h.taskId(h.newer),
+      upstreamRunId: h.older,
+      gitMode: 'rebase_onto_peer',
+      state: 'waiting',
+      createdAt: h.clock.now().toISOString(),
+      updatedAt: h.clock.now().toISOString(),
+    };
+    for (const state of ['waiting', 'upstream_failed', 'satisfied', 'cancelled'] as const) {
+      h.store.putCrossCrewDependency({ ...dependency, state });
+      expect(eligible(), state).toBe(state === 'satisfied' || state === 'cancelled');
+    }
+  });
+
+  it.each([false, true])(
+    'gates new QA admission while preserving an existing owner after fallback (claimed: %s)',
+    async (claimedBeforeFallback) => {
+      const pact = await propose();
+      const record = metadata(h.newer);
+      record.qaState = 'in_qa';
+      record.qaAttempt = 0;
+      record.reviewedIntegrationSha = 'a'.repeat(40);
+      const invitations = (h.service as unknown as { invitations: SharedInvitations }).invitations;
+      invitations.publishInvitation(
+        reviewer,
+        {
+          metadata: record,
+          coordination: record.coordination!,
+          run: h.store.getCrewRun(tenant, h.newer)!,
+          scope: h.store.getSharedScope(tenant, 'scope')!,
+        },
+        'qa',
+        'qa-discovery',
+        'claim',
+      );
+      h.store.putSharedRun(record);
+      const inbox = async (session = reviewSession) =>
+        (await h.service.execute('inbox', tokens.other, {
+          contractVersion: '1.0',
+          correlationId: 'qa-inbox',
+          scopeId: 'scope',
+          sessionId: session.sessionId,
+          generation: session.generation,
+          role: 'qa',
+          limit: 100,
+          waitMs: 0,
+        })) as { deliveries: { kind: string; messageId: string }[] };
+      const invitation = (await inbox()).deliveries.find((row) => row.kind === 'qa_available')!;
+      expect(invitation).toBeDefined();
+      const input = {
+        ...envelope('qa-claim'),
+        ...reviewSession,
+        runId: h.newer,
+        kind: 'qa',
+        expectedAttempt: 0,
+        expectedIntegrationSha: record.reviewedIntegrationSha,
+        invitationMessageId: invitation.messageId,
+        processInstanceId: 'qa-process',
+      };
+      const committed = claimedBeforeFallback
+        ? await h.service.execute('claim', tokens.other, input)
+        : undefined;
+      const ownerBeforeFallback = metadata(h.newer).coordination!.assignments.find(
+        (row) => row.kind === 'qa',
+      );
+      h.clock.advanceMs(1000);
+      await h.service.webhooks.runOnce();
+      expect(h.store.getCrossCrewPact(tenant, 'scope', pact.pactId)).toMatchObject({
+        kind: 'sequence',
+        state: 'accepted',
+      });
+      expect(h.store.listCrossCrewDependencies(tenant, 'scope')).toEqual([
+        expect.objectContaining({ dependentRunId: h.newer, state: 'waiting' }),
+      ]);
+      h.restart();
+      if (claimedBeforeFallback) {
+        expect(await h.service.execute('claim', tokens.other, input)).toEqual(committed);
+        expect((await inbox()).deliveries).toContainEqual(invitation);
+        await expect(
+          h.service.execute('claim', tokens.other, {
+            ...input,
+            processInstanceId: 'different-qa-process',
+          }),
+        ).rejects.toMatchObject({ code: 'CONFLICT' });
+        await expect(
+          h.service.execute('claim', tokens.other, { ...input, requestId: 'different-qa-claim' }),
+        ).rejects.toMatchObject({ code: 'CONFLICT' });
+        expect(
+          metadata(h.newer).coordination!.assignments.filter((row) => row.kind === 'qa'),
+        ).toEqual([ownerBeforeFallback]);
+        expect(metadata(h.newer).coordination!.assignments).toContainEqual(
+          expect.objectContaining({
+            kind: 'qa',
+            state: 'active',
+            sessionId: reviewSession.sessionId,
+          }),
+        );
+      } else {
+        await expect(h.service.execute('claim', tokens.other, input)).rejects.toMatchObject({
+          code: 'FORBIDDEN',
+        });
+        expect((await inbox()).deliveries).not.toContainEqual(invitation);
+      }
+
+      const competitor = (await h.service.execute('host_register', tokens.other, {
+        ...registerInput('competing-qa-register'),
+        hostId: 'competing-qa-host',
+        agentId: 'competing-qa-agent',
+        bootId: 'competing-qa-boot',
+        roles: reviewer.roles,
+        workspaceIds: ['reviewer'],
+      })) as typeof reviewSession;
+      expect((await inbox(competitor)).deliveries).not.toContainEqual(invitation);
+      await expect(
+        h.service.execute('claim', tokens.other, {
+          ...input,
+          sessionId: competitor.sessionId,
+          generation: competitor.generation,
+        }),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      await expect(h.service.execute('claim', tokens.contributor, input)).rejects.toMatchObject({
+        code: 'STALE_ASSIGNMENT',
+      });
+      if (claimedBeforeFallback) {
+        const expired = metadata(h.newer);
+        expired.coordination!.assignments.find((row) => row.kind === 'qa')!.leaseExpiresAt = h.clock
+          .now()
+          .toISOString();
+        h.store.putSharedRun(expired);
+        expect((await inbox()).deliveries).not.toContainEqual(invitation);
+        await expect(h.service.execute('claim', tokens.other, input)).rejects.toMatchObject({
+          code: 'FORBIDDEN',
+        });
+      }
+    },
+  );
+});

@@ -151,7 +151,13 @@ const createPlacement = (collaborators: ConfigurationCollaborators) => {
     throw new Error('placement configuration must not call eligibility collaborators');
   };
   return new SharedPlacement(
-    { getCrewRun: unused, listSharedSessions: unused, listTasks: unused, getTask: unused },
+    {
+      getCrewRun: unused,
+      listSharedSessions: unused,
+      listTasks: unused,
+      getTask: unused,
+      listCrossCrewDependencies: unused,
+    },
     { now: unused },
     {
       collaborationId: 'test',
@@ -1463,7 +1469,11 @@ describe('SharedPlacement live eligibility', () => {
       listSharedSessions: vi.fn(() => [session]),
       listTasks: vi.fn(() => [task]),
       getTask: vi.fn(() => task),
-    } satisfies Pick<Store, 'getCrewRun' | 'listSharedSessions' | 'listTasks' | 'getTask'>;
+      listCrossCrewDependencies: vi.fn(() => []),
+    } satisfies Pick<
+      Store,
+      'getCrewRun' | 'listSharedSessions' | 'listTasks' | 'getTask' | 'listCrossCrewDependencies'
+    >;
     const collaborators = {
       repositoryPaths: () => new Map<string, string>(),
       repositoryConfigReader: () => ({ read: () => ({}) }),
@@ -1865,6 +1875,7 @@ describe('SharedPlacement readiness history', () => {
         listSharedSessions: vi.fn(() => []),
         listTasks: vi.fn(() => []),
         getTask: vi.fn(() => undefined),
+        listCrossCrewDependencies: unused,
       },
       new FakeClock(new Date(nowMs)),
       config,
@@ -2384,6 +2395,7 @@ describe('SharedPlacement split eligibility', () => {
         getTask: vi.fn(),
         listTasks: () => [],
         listSharedSessions: () => sessions,
+        listCrossCrewDependencies: () => [],
       },
       clock,
       config,
@@ -5903,6 +5915,7 @@ describe('SharedQuestions lifecycle', () => {
       const f = fixture();
       f.store.updateCrewRun({ ...f.run, state: 'paused' });
       f.save((metadata) => {
+        metadata.pausedByQuestionId = 'question';
         metadata.questions = [
           question(),
           question({ questionId: 'task-question', taskId: 'task' }),
