@@ -6,12 +6,14 @@ import { ClaudeCodeDriver } from '../../src/adapters/providers/claude-code';
 import { SharedRunner, type RunnerConfiguration } from '../../src/adapters/shared-runner';
 import type { WorktreeSlot, WorktreeSlotPool } from '../../src/adapters/worktree-slots';
 import { loadConfig } from '../../src/config/config';
+import { poolInviteContract } from '../../src/contracts/runner-pool';
 import { sharedCatalog } from '../../src/contracts/shared';
 import { FakeClock } from '../../src/domain/clock';
 import type { SharedConfiguration, SharedPlannerProposal } from '../../src/domain/shared';
 import { buildApp } from '../../src/http/app';
 import { buildServices } from '../../src/services/container';
 import { CrossCrewBulletins } from '../../src/services/cross-crew-bulletins';
+import { PoolInvitesService } from '../../src/services/pool-invites';
 import { sharedServiceAccess } from '../../src/services/shared-access';
 import { MemoryStore } from '../../src/store/memory';
 import { SqliteStore } from '../../src/store/sqlite/sqlite-store';
@@ -127,6 +129,20 @@ async function harness(kind: 'memory' | 'sqlite', oneSlotPerHost = false) {
   });
   await service.webhooks.stop();
   const app = buildApp(services);
+  const pool = new PoolInvitesService({
+    store,
+    shared: config,
+    clock,
+    bus: services.bus,
+    coordinatorUrl: 'https://coordinator.invalid',
+    binaryBaseUrl: 'https://artifacts.invalid',
+    verifyGitHubIdentity: async () => null,
+  });
+  app.post(
+    poolInviteContract.quotaRelease.path,
+    { schema: { response: { 200: poolInviteContract.quotaRelease.outputSchema } } },
+    (request) => pool.releaseQuota(tokens.contributor, request.body),
+  );
   await app.ready();
   const requests: Array<{ operation: string; body: Record<string, unknown> }> = [];
   let loseNextResponse = false;
@@ -135,9 +151,12 @@ async function harness(kind: 'memory' | 'sqlite', oneSlotPerHost = false) {
   vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
     if (url.origin !== 'https://coordinator.invalid') throw new Error('unexpected network request');
-    const operation = sharedCatalog
-      .find((tool) => tool.http.path === url.pathname)
-      ?.name.slice('postbox_shared_'.length);
+    const operation =
+      url.pathname === poolInviteContract.quotaRelease.path
+        ? 'quota_release'
+        : sharedCatalog
+            .find((tool) => tool.http.path === url.pathname)
+            ?.name.slice('postbox_shared_'.length);
     if (!operation) throw new Error('unexpected coordinator path: ' + url.pathname);
     const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
     requests.push({ operation, body });
@@ -223,6 +242,7 @@ fs.writeSync(1, JSON.stringify({type:'result', subtype:'success', session_id:'fi
         repoScope: 'owner/repo',
         remoteUrl: join(root, 'remote.git'),
         loadCharter: async () => null,
+        quota: { memoryProbe: () => 8192, clock },
       },
     });
     const internal = runner as unknown as RunnerInternals;
@@ -425,9 +445,10 @@ function expectAcknowledged(
       invitation.mailboxActorId,
     )?.state,
   ).toBe('acknowledged');
-  const respond = h.requests.findIndex(
-    ({ operation, body }) =>
-      operation === 'pact_respond' && body.expectedRound === invitation.pactRound,
+  const respond = h.requests.findIndex(({ operation, body }) =>
+    invitation.coordinationKind === 'bulletin'
+      ? operation === 'coordination_complete' && body.assignmentId === invitation.assignmentId
+      : operation === 'pact_respond' && body.expectedRound === invitation.pactRound,
   );
   const ack = h.requests.findIndex(
     ({ operation, body }) =>
@@ -534,13 +555,7 @@ describe.each(['memory', 'sqlite'] as const)(
       const invitation = h
         .metadata(h.older)
         .coordination!.invitations.find((row) => row.assignmentId === completed.assignmentId)!;
-      expect(
-        h.store.getDeliveryForMessageAndRecipient(
-          tenant,
-          invitation.messageId,
-          invitation.mailboxActorId,
-        )?.state,
-      ).toBe('acknowledged');
+      expectAcknowledged(h, invitation);
       expect(h.metadata(h.older).pendingBulletins?.map((row) => row.bulletinId)).toEqual([laterId]);
       expect(h.store.listTasks(h.older)).toEqual(originalTasks);
       expect(h.store.listHeldReservations(tenant)).toEqual(originalReservations);
@@ -550,6 +565,145 @@ describe.each(['memory', 'sqlite'] as const)(
       expect(h.store.getCrossCrewPact(tenant, 'scope', secondPactId!)?.state).toBe('accepted');
       expect((await h.logs()).at(-1)!.prompt).toContain('arrived-during-execution');
       expect(h.metadata(h.older).pendingBulletins).toEqual([]);
+    });
+
+    it('reclaims a quota-released bulletin with later arrivals after the provider cooldown', async () => {
+      const h = await harness(kind);
+      await h.enqueue({ action: 'accept' });
+      await h.turn();
+      const first = h.publishBulletin('before-quota');
+      const internal = h.runner as unknown as RunnerInternals;
+      const planners = [...internal.jobs.values()].filter(
+        (job) => job.assignment.kind === 'planning',
+      );
+      const tasks = h.store.listTasks(h.older);
+      const reservations = h.store.listHeldReservations(tenant);
+      let laterId: string | undefined;
+      h.executeTurn.mockImplementationOnce(async () => {
+        laterId = h.publishBulletin('during-quota').bulletinId;
+        return {
+          kind: 'quota',
+          sessionId: null,
+          quota: {
+            provider: 'claude-code',
+            state: 'paused_limit',
+            utilizationPct: null,
+            resetsAt: new Date(h.clock.now().getTime() + 1000).toISOString(),
+            reason: 'Quota exhausted',
+            updatedAt: h.clock.now().toISOString(),
+          },
+        };
+      });
+      await h.turn();
+      const releases = h.requests.filter(({ operation }) => operation === 'quota_release');
+      expect(releases, JSON.stringify(h.events)).toHaveLength(1);
+      const released = h
+        .metadata(h.older)
+        .coordination!.assignments.find(
+          (row) => row.assignmentId === releases[0]!.body.assignmentId,
+        )!;
+      expect(released).toMatchObject({ state: 'fenced', coordinationKind: 'bulletin' });
+      expect(releases[0]!.body).toMatchObject({
+        assignmentId: released.assignmentId,
+        coordinationKind: 'bulletin',
+        bulletinBatch: { bulletinIds: [first.bulletinId] },
+      });
+      expect(h.requests.filter(({ operation }) => operation === 'coordination_complete')).toEqual(
+        [],
+      );
+      expect(h.metadata(h.older).pendingBulletins?.map((row) => row.bulletinId)).toEqual([
+        first.bulletinId,
+        laterId,
+      ]);
+      const turnsBeforeCooldown = h.executeTurn.mock.calls.length;
+      await h.turn();
+      expect(h.executeTurn).toHaveBeenCalledTimes(turnsBeforeCooldown);
+      h.clock.advanceMs(1000);
+      await h.enqueue({ action: 'no_action' });
+      await h.turn();
+      const completed = h
+        .metadata(h.older)
+        .coordination!.assignments.find(
+          (row) => row.coordinationKind === 'bulletin' && row.state === 'completed',
+        )!;
+      expect(completed, JSON.stringify(h.events)).toBeDefined();
+      expect(completed.assignmentId).not.toBe(released.assignmentId);
+      expect(completed.bulletinBatch?.bulletinIds).toEqual([first.bulletinId, laterId]);
+      expectAcknowledged(
+        h,
+        h
+          .metadata(h.older)
+          .coordination!.invitations.find((row) => row.assignmentId === completed.assignmentId)!,
+      );
+      expect(h.metadata(h.older).pendingBulletins).toEqual([]);
+      expect(h.store.listTasks(h.older)).toEqual(tasks);
+      expect(h.store.listHeldReservations(tenant)).toEqual(reservations);
+      for (const planner of planners) {
+        expect(planner.waiting).toBe(true);
+        expect(planner.controller.signal.aborted).toBe(false);
+      }
+    });
+
+    it('fences a recovered bulletin turn and completes its replacement with later arrivals', async () => {
+      const h = await harness(kind);
+      await h.enqueue({ action: 'accept' });
+      await h.turn();
+      const first = h.publishBulletin('before-recovery');
+      const internal = h.runner as unknown as RunnerInternals;
+      const tasks = h.store.listTasks(h.older);
+      const reservations = h.store.listHeldReservations(tenant);
+      let recoveredJob: Parameters<SharedRunner['startExecution']>[0] | undefined;
+      let laterId: string | undefined;
+      h.executeTurn.mockImplementationOnce(async (input) => {
+        recoveredJob = [...internal.jobs.values()].find(
+          (job) => job.assignment.coordinationKind === 'bulletin' && !job.done && !job.fenced,
+        )!;
+        laterId = h.publishBulletin('during-recovery').bulletinId;
+        const { assignment } = recoveredJob;
+        await h.service.execute('recover', tokens.operator, {
+          ...envelope('recover-runner-bulletin'),
+          runId: h.older,
+          assignmentId: assignment.assignmentId,
+          expectedRevision: h.store.getCrewRevision(tenant, h.older),
+          expectedLeaseRevision: assignment.leaseRevision,
+          proofKind: 'verified_stop',
+          replacementWorkspaceId: 'worker',
+          proofEvidenceDigest: hash('coordination provider stopped'),
+          note: 'Recover the interrupted bulletin turn',
+        });
+        return h.runProvider(input);
+      });
+      await h.enqueue({ action: 'no_action' });
+      await h.turn();
+      expect(recoveredJob).toBeDefined();
+      expect(recoveredJob!.controller.signal.aborted, JSON.stringify(h.events)).toBe(true);
+      expect(recoveredJob!.fenced).toBe(true);
+      expect(h.requests.filter(({ operation }) => operation === 'coordination_complete')).toEqual(
+        [],
+      );
+      expect(h.metadata(h.older).pendingBulletins?.map((row) => row.bulletinId)).toEqual([
+        first.bulletinId,
+        laterId,
+      ]);
+      await h.enqueue({ action: 'no_action' });
+      await h.turn();
+      const completed = h
+        .metadata(h.older)
+        .coordination!.assignments.find(
+          (row) => row.coordinationKind === 'bulletin' && row.state === 'completed',
+        )!;
+      expect(completed, JSON.stringify(h.events)).toBeDefined();
+      expect(completed.assignmentId).not.toBe(recoveredJob!.assignment.assignmentId);
+      expect(completed.bulletinBatch?.bulletinIds).toEqual([first.bulletinId, laterId]);
+      expectAcknowledged(
+        h,
+        h
+          .metadata(h.older)
+          .coordination!.invitations.find((row) => row.assignmentId === completed.assignmentId)!,
+      );
+      expect(h.metadata(h.older).pendingBulletins).toEqual([]);
+      expect(h.store.listTasks(h.older)).toEqual(tasks);
+      expect(h.store.listHeldReservations(tenant)).toEqual(reservations);
     });
 
     it('proposes from a real plan, counters, accepts and durably acknowledges both rounds', async () => {

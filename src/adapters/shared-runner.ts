@@ -778,6 +778,10 @@ interface Assignment {
   projectBlackboard?: ProjectBlackboardSnapshot;
 }
 
+// Match the coordinator's aggregate budget. Delimiter escaping expands this by
+// at most six times, while retaining every claimed bulletin and exact path.
+const MAX_COORDINATION_BULLETIN_BYTES = 16_384;
+
 function coordinationBinding(assignment: Assignment) {
   return assignment.coordinationKind === 'bulletin'
     ? { coordinationKind: 'bulletin' as const, bulletinBatch: assignment.bulletinBatch! }
@@ -3167,32 +3171,37 @@ export class SharedRunner {
     return occupied + checks + this.activeVerificationClaimCount() < this.config.maxConcurrent;
   }
   private coordinationIdentityCurrent(assignment: Assignment): boolean {
+    const { bulletinBatch, bulletins } = assignment;
+    if (
+      assignment.scopeId !== this.config.scopeId ||
+      assignment.projectBlackboard?.scopeId !== assignment.scopeId ||
+      (bulletins &&
+        (Buffer.byteLength(JSON.stringify(bulletins), 'utf8') > MAX_COORDINATION_BULLETIN_BYTES ||
+          !matches(definitions.CrossCrewBulletinAggregate, bulletins) ||
+          bulletins.entries.some(
+            (entry) =>
+              entry.scopeId !== assignment.scopeId || entry.targetRunId !== assignment.runId,
+          )))
+    )
+      return false;
     if (assignment.coordinationKind === 'bulletin') {
-      const { bulletinBatch, bulletins } = assignment;
       // Invitations describe pending work. Only the claim's snapshot is authoritative;
       // it may contain arrivals after the invitation was published.
       return Boolean(
-        assignment.scopeId === this.config.scopeId &&
-        assignment.projectBlackboard?.scopeId === assignment.scopeId &&
         bulletinBatch &&
         bulletins?.entries.length &&
         canonicalCrewPayload(bulletinBatch.bulletinIds) ===
-          canonicalCrewPayload(bulletins.entries.map((entry) => entry.bulletinId)) &&
-        bulletins.entries.every(
-          (entry) => entry.scopeId === assignment.scopeId && entry.targetRunId === assignment.runId,
-        ),
+          canonicalCrewPayload(bulletins.entries.map((entry) => entry.bulletinId)),
       );
     }
     const pact = assignment.pact;
     return Boolean(
       pact &&
-      assignment.scopeId === this.config.scopeId &&
       pact.scopeId === assignment.scopeId &&
       pact.pactId === assignment.pactId &&
       pact.round === assignment.pactRound &&
       pact.state === (assignment.pactRound === 1 ? 'proposed' : 'countered') &&
-      (pact.round === 1 ? pact.targetRunId : pact.proposerRunId) === assignment.runId &&
-      assignment.projectBlackboard?.scopeId === assignment.scopeId,
+      (pact.round === 1 ? pact.targetRunId : pact.proposerRunId) === assignment.runId,
     );
   }
   private executionOpen(job: Job) {
@@ -3698,7 +3707,10 @@ export class SharedRunner {
         cwd: slot.path,
         role: job.profile.role,
         ...(assignment.kind === 'coordination'
-          ? { mode: 'coordination' as const, coordinationKind: assignment.coordinationKind }
+          ? {
+              mode: 'coordination' as const,
+              coordinationKind: assignment.coordinationKind ?? 'pact',
+            }
           : {}),
         ...(assignment.kind === 'planning' && job.childResults && !job.change
           ? { allowNoAction: true }
@@ -5197,7 +5209,7 @@ export class SharedRunner {
       ...(assignment.kind === 'coordination'
         ? {
             mode: 'coordination' as const,
-            coordinationKind: assignment.coordinationKind,
+            coordinationKind: assignment.coordinationKind ?? 'pact',
             prompt: this.coordinationPrompt(job),
           }
         : {}),
@@ -6180,8 +6192,11 @@ export class SharedRunner {
       checked('LeaseView', lease);
       ensure(
         lease.assignmentId === assignment.assignmentId &&
+          lease.kind === assignment.kind &&
           lease.processInstanceId === assignment.processInstanceId &&
-          lease.leaseRevision === assignment.leaseRevision + 1,
+          lease.leaseRevision === assignment.leaseRevision + 1 &&
+          lease.renewSequence === body.renewSequence &&
+          lease.progressSequence === body.progressSequence,
         'invalid renewal identity',
       );
       Object.assign(assignment, {
