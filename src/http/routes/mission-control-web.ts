@@ -440,6 +440,7 @@ function publicBoard(
 ): CrewBoardResponse {
   const github = githubLinks(board.github);
   const crossCrew = publicCrossCrewSummary(board.crossCrew, label);
+  const terminal = board.state === 'stopped' ? board.terminal : undefined;
   return {
     runId: board.runId,
     sourceKind: board.sourceKind,
@@ -448,6 +449,17 @@ function publicBoard(
       (github?.issueNumber ? `Issue #${github.issueNumber}` : runLabel(board.runId)),
     brief: '',
     state: board.state,
+    ...(terminal && {
+      terminal: {
+        kind: terminal.kind,
+        reason:
+          terminal.reason === 'cancelled'
+            ? 'cancelled'
+            : (label?.(terminal.reason, 240) ?? (terminal.reason ? 'Stop reason withheld' : null)),
+        at: timestamp(terminal.at) ?? timestamp(board.updatedAt) ?? '',
+        timestampSource: terminal.timestampSource,
+      },
+    }),
     bucket: board.bucket,
     stage: board.stage,
     ownerNeeded: board.ownerNeeded,
@@ -464,6 +476,7 @@ function publicBoard(
       title: label?.(task.title, 160) ?? `Task ${index + 1}`,
       description: '',
       stage: task.stage,
+      ...(task.displayState && { displayState: task.displayState }),
       state: [
         'needs_human',
         'ready',
@@ -1171,6 +1184,35 @@ const historyPanel = byId('history');
 const keyFor = (value) => String(value ?? '').replaceAll('_', ' ');
 const tag = (value, kind) =>
   el('span', value, kind === true || kind === 'amber' ? 'tag amber' : kind ? 'tag ' + kind : 'tag');
+// Legacy snapshots lack display metadata: stopped never implies cancellation, and
+// updatedAt is the best available timestamp rather than a claimed stop event time.
+function stoppedDisplay(board) {
+  if (board?.state !== 'stopped') return null;
+  const terminal = board.terminal;
+  const kind = terminal?.kind === 'cancelled' ? 'cancelled' : 'stopped';
+  const recordedAt = typeof terminal?.at === 'string' && Number.isFinite(Date.parse(terminal.at)) ? terminal.at : null;
+  const fallbackAt = typeof board.updatedAt === 'string' && Number.isFinite(Date.parse(board.updatedAt)) ? board.updatedAt : null;
+  return {
+    kind,
+    label: kind === 'cancelled' ? 'Cancelled' : 'Stopped',
+    reason: typeof terminal?.reason === 'string' && terminal.reason.trim() ? scrub(terminal.reason).slice(0, 512) : null,
+    at: recordedAt || fallbackAt,
+    fallback: !recordedAt || terminal?.timestampSource !== 'cancellation_activity',
+  };
+}
+const stoppedNextAction = 'Next action: Inspect retained results and start a new run for unfinished work.';
+function appendStoppedBanner(target, stopped) {
+  if (!stopped) return;
+  const banner = el('div', undefined, 'insp-box terminal-banner');
+  banner.setAttribute('data-terminal', stopped.kind);
+  banner.append(
+    el('strong', stopped.label + (stopped.at ? ' · ' + (stopped.fallback ? 'Last updated ' : '') + stopped.at : ' · Timestamp unavailable')),
+    el('p', stopped.reason ? 'Reason: ' + stopped.reason : 'Reason not recorded.', 'muted'),
+  );
+  if (stopped.fallback && stopped.at) banner.append(el('p', 'The last run update is shown because no cancellation timestamp is recorded; it may be later than the stop.', 'muted'));
+  banner.append(el('p', stoppedNextAction, 'muted'));
+  target.append(banner);
+}
 const crossCrewPathRe = ${crossCrewPathPattern};
 const crossCrewSensitiveRe = ${crossCrewSensitivePattern};
 const crossCrewPrivatePathRe = ${crossCrewPrivatePathPattern};
@@ -1183,7 +1225,7 @@ function safeCrossCrewPath(path) {
   return typeof path === 'string' && path.length <= ${CROSS_CREW_SUMMARY_LIMITS.pathLength}
     && crossCrewPathRe.test(path) && !crossCrewSensitiveRe.test(path) && !crossCrewPrivatePathRe.test(path);
 }
-function addCrossCrew(target, summary, details = false) {
+function addCrossCrew(target, summary, details = false, stopped = false) {
   if (!summary || typeof summary !== 'object' || Array.isArray(summary)) return;
   const entries = (items) => Array.isArray(items)
     ? items.slice(0, ${CROSS_CREW_SUMMARY_LIMITS.entries}).filter((item) => item && typeof item === 'object' && !Array.isArray(item)
@@ -1204,6 +1246,7 @@ function addCrossCrew(target, summary, details = false) {
     rows.push([peer(pact.peerRunId) + ' · ' + crossCrewKinds[pact.kind] + ' pact: ' + state + ' · Round ' + pact.round, warning]);
   }
   for (const dependency of entries(summary.dependencies)) {
+    if (stopped && dependency.state === 'waiting') continue;
     if (!Object.hasOwn(crossCrewDirections, dependency.direction) || !Object.hasOwn(crossCrewDependencyStates, dependency.state) || !Object.hasOwn(crossCrewGitModes, dependency.gitMode)) continue;
     const description = crossCrewDirections[dependency.direction] + ': ' + crossCrewDependencyStates[dependency.state] + ' · ' + crossCrewGitModes[dependency.gitMode];
     const warning = dependency.state === 'upstream_failed';
@@ -1621,17 +1664,18 @@ function paintRuns(id, runs, attention) {
     const top = el('span', undefined, 'run-top');
     const name = el('span', cleanRunTitle(run.title, run.runId), 'run-name');
     name.title = scrub(run.title || run.runId);
-    const badgeKind = attention ? 'amber' : run.state === 'done' ? 'green' : run.state === 'executing' ? 'blue' : '';
-    const badgeText = attention
+    const stopped = stoppedDisplay(run);
+    const badgeKind = stopped ? '' : attention ? 'amber' : run.state === 'done' ? 'green' : run.state === 'executing' ? 'blue' : '';
+    const badgeText = stopped ? stopped.label : attention
       ? run.ownerNeeded
         ? 'Needs Author'
         : 'Needs Triage'
       : keyFor(run.state);
     top.append(name);
-    if (!run.attention?.length || run.waitReason === 'waiting_on_operator_triage') top.append(tag(run.waitReason === 'waiting_on_operator_triage' ? 'Needs Triage' : badgeText, badgeKind));
+    if (stopped || !run.attention?.length || run.waitReason === 'waiting_on_operator_triage') top.append(tag(!stopped && run.waitReason === 'waiting_on_operator_triage' ? 'Needs Triage' : badgeText, badgeKind));
     button.append(top);
-    addCrossCrew(button, run.crossCrew);
-    if (run.attention?.length) {
+    addCrossCrew(button, run.crossCrew, false, !!stopped);
+    if (!stopped && run.attention?.length) {
       const badges = el('span', undefined, 'pills');
       addAttention(badges, run, true);
       button.append(badges);
@@ -1735,21 +1779,22 @@ function paintBoard(board) {
   waveScrollers.clear();
   const timelines = new Map();
 
+  const stopped = stoppedDisplay(board);
   const head = el('div', undefined, 'board-head');
   const left = el('div');
   const heading = el('header', undefined, 'board-title');
   heading.append(
     el('h2', scrub(board.title)),
-    tag(keyFor(board.state), board.bucket === 'needs_attention' ? 'amber' : board.state === 'done' ? 'green' : 'blue'),
+    tag(stopped?.label || keyFor(board.state), stopped ? '' : board.bucket === 'needs_attention' ? 'amber' : board.state === 'done' ? 'green' : 'blue'),
   );
-  addAttention(heading, board, board.tasks.length > 0);
+  if (!stopped) addAttention(heading, board, board.tasks.length > 0);
   addUsagePills(heading, board.tokenUsage);
   if (board.github?.issueUrl) heading.append(link('GitHub issue #' + board.github.issueNumber, board.github.issueUrl));
   if (board.github?.prUrl) heading.append(link('PR #' + board.github.prNumber, board.github.prUrl));
   left.append(heading);
 
-  const waveLabel = board.totalWaves ? 'Wave ' + board.currentWave + ' of ' + board.totalWaves : 'Awaiting plan';
-  const horizon = board.horizon.calibrating
+  const waveLabel = board.totalWaves ? 'Wave ' + board.currentWave + ' of ' + board.totalWaves : stopped ? 'No task plan' : 'Awaiting plan';
+  const horizon = stopped ? '' : board.horizon.calibrating
     ? ' (calibrating)'
     : board.horizon.estimatedRemainingSeconds > 0
       ? ' · about ' + Math.ceil(board.horizon.estimatedRemainingSeconds / 60) + ' min remaining'
@@ -1758,12 +1803,16 @@ function paintBoard(board) {
   if (board.counts) {
     progress.append(tag(board.counts.shippedTasks + '/' + board.counts.totalTasks + ' SHIP', board.counts.shippedTasks === board.counts.totalTasks && board.counts.totalTasks > 0 ? 'green' : ''));
   }
-  if (board.activeMembersCount) progress.append(tag(board.activeMembersCount + ' active'));
+  if (!stopped && board.activeMembersCount) progress.append(tag(board.activeMembersCount + ' active'));
   if (board.historicalMembersCount) progress.append(' ', tag('+' + board.historicalMembersCount + ' finished'));
   left.append(progress);
   head.append(left);
 
-  if (operatorMode) {
+  if (stopped) {
+    const steerBar = byId('steer-bar');
+    if (steerBar) steerBar.hidden = true;
+  }
+  if (operatorMode && !stopped) {
     const controls = el('div', undefined, 'board-controls');
     const terminal = ['done', 'stopped', 'failed'].includes(board.state);
     const pauseBtn = el('button', 'Pause', 'btn');
@@ -1802,7 +1851,8 @@ function paintBoard(board) {
   }
 
   target.replaceChildren(head);
-  addCrossCrew(target, board.crossCrew, true);
+  appendStoppedBanner(target, stopped);
+  addCrossCrew(target, board.crossCrew, true, !!stopped);
 
   const names = new Map(board.tasks.map((task) => [task.taskId, cleanTaskTitle(task.title, task.taskId, board.runId)]));
   const delivered = new Set(board.tasks.filter((task) => task.stage === 'delivered').map((task) => task.taskId));
@@ -1817,12 +1867,14 @@ function paintBoard(board) {
     waves.get(task.waveIndex).push(task);
   }
   const boardVw =
-    board.stage !== 'delivered' ? safeVerificationWait(board.waitDiagnostic?.verificationWait) : null;
+    !stopped && board.stage !== 'delivered' ? safeVerificationWait(board.waitDiagnostic?.verificationWait) : null;
   if (boardVw) {
     target.append(el('p', formatVerificationWaitLine(boardVw), boardVw.needsTriage ? 'tag amber' : 'muted'));
   }
   if (!waves.size) {
-    target.append(board.waitReason === 'waiting_on_operator_triage'
+    target.append(stopped
+      ? el('p', stopped.label + ' before a task plan was available.', 'muted')
+      : board.waitReason === 'waiting_on_operator_triage'
       ? el('p', 'Planning is blocked. Operator attention required.', 'tag amber')
       : el('p', 'Waiting for the task plan.', 'muted'));
     lastPaintedBoardSignature = signature;
@@ -1864,16 +1916,18 @@ function paintBoard(board) {
     waveSection.append(waveHead, columns);
 
     const waveComplete = tasks.length > 0 && waveShipped === tasks.length && board.totalWaves > 1 && selectedWave === 'all';
-    const visibleStages = stages.filter(([key]) =>
+    const displayStages = stopped ? [[stopped.kind, stopped.label], ['delivered', 'Delivered']] : stages;
+    const displayStage = (task) => stopped && task.stage !== 'delivered' ? stopped.kind : task.stage;
+    const visibleStages = displayStages.filter(([key]) =>
       waveComplete
-        ? tasks.some((item) => item.stage === key)
-        : coreStageKeys.has(key) || tasks.some((item) => item.stage === key),
+        ? tasks.some((item) => displayStage(item) === key)
+        : (!stopped && coreStageKeys.has(key)) || tasks.some((item) => displayStage(item) === key),
     );
     for (const [key, label] of visibleStages) {
-      const stageTasks = tasks.filter((item) => item.stage === key);
+      const stageTasks = tasks.filter((item) => displayStage(item) === key);
       const stage = el('section', undefined, 'stage');
       const stageHead = el('div', undefined, 'stage-head');
-      const median = medians.get(key);
+      const median = stopped ? null : medians.get(key);
       const medTxt = median != null ? ' · ' + (median < 60 ? median + 's' : Math.ceil(median / 60) + 'm') : '';
       stageHead.append(el('h4', label + medTxt), el('span', String(stageTasks.length)));
       stage.append(stageHead);
@@ -1883,7 +1937,7 @@ function paintBoard(board) {
       for (const task of stageTasks) {
         const card = el('article', undefined, 'card');
         if (task.taskId === selectedTaskId) card.setAttribute('aria-selected', 'true');
-        if (task.ownerNeeded || task.attention?.some((a) => a.kind !== 'deferred') || task.state === 'needs_human' || task.state === 'failed') {
+        if (!stopped && (task.ownerNeeded || task.attention?.some((a) => a.kind !== 'deferred') || task.state === 'needs_human' || task.state === 'failed')) {
           card.setAttribute('data-attention', 'true');
         }
         card.addEventListener('click', () => selectTask(task.taskId));
@@ -1905,7 +1959,7 @@ function paintBoard(board) {
 
         const dependencies =
           task.waitDiagnostic?.dependencyIds || task.dependsOn.filter((id) => !delivered.has(id));
-        if (dependencies?.length) {
+        if (!stopped && dependencies?.length) {
           card.append(
             el(
               'p',
@@ -1913,14 +1967,15 @@ function paintBoard(board) {
               'muted',
             ),
           );
-        } else if (!task.attention?.length && task.waitDiagnostic && task.stage !== 'delivered') {
+        } else if (!stopped && !task.attention?.length && task.waitDiagnostic && task.stage !== 'delivered') {
           card.append(el('p', scrub(task.waitDiagnostic.detail), 'muted'));
         }
-        const taskVw = task.stage !== 'delivered' ? safeVerificationWait(task.waitDiagnostic?.verificationWait) : null;
+        const taskVw = !stopped && task.stage !== 'delivered' ? safeVerificationWait(task.waitDiagnostic?.verificationWait) : null;
         if (taskVw) card.append(el('p', formatVerificationWaitLine(taskVw), taskVw.needsTriage ? 'tag amber' : 'muted'));
 
         const pills = el('div', undefined, 'pills');
-        addAttention(pills, task);
+        if (stopped && task.stage !== 'delivered') pills.append(tag(stopped.label));
+        if (!stopped) addAttention(pills, task);
         if (task.stage === 'delivered' && !task.findingsSummary.p1 && !task.findingsSummary.p2) {
           pills.append(tag('SHIP', 'green'));
         }
@@ -1931,7 +1986,7 @@ function paintBoard(board) {
         if (task.decisionsCount) {
           pills.append(tag(task.decisionsCount + (task.decisionsCount === 1 ? ' decision' : ' decisions')));
         }
-        const pulse = task.assignee?.pulse;
+        const pulse = stopped ? null : task.assignee?.pulse;
         if (pulse?.isSilent) pills.append(tag(silence(pulse), 'amber'));
         if (pulse) addPulsePills(pills, pulse);
         if (pills.childElementCount) card.append(pills);
@@ -1954,11 +2009,13 @@ function paintInspector(board, detail) {
   const insp = byId('inspector');
   if (!insp) return;
   insp.replaceChildren();
+  const stopped = stoppedDisplay(board);
   if (!board || !board.tasks?.length) {
     insp.append(
       el('div', 'X-Ray · Native Step Telemetry', 'insp-kicker'),
-      el('p', 'Select a crew run and task card to inspect live hook steps, decisions, and approvals.', 'muted'),
+      el('p', stopped ? stopped.label + ' before a task plan was available.' : 'Select a crew run and task card to inspect live hook steps, decisions, and approvals.', 'muted'),
     );
+    if (stopped) appendStoppedBanner(insp, stopped);
     return;
   }
   const task = board.tasks.find((t) => t.taskId === selectedTaskId) || board.tasks[0];
@@ -1980,7 +2037,7 @@ function paintInspector(board, detail) {
   );
 
   const pills = el('div', undefined, 'pills');
-  const stageName = stages.find(([k]) => k === task.stage)?.[1] || task.stage;
+  const stageName = stopped && task.stage !== 'delivered' ? stopped.label : stages.find(([k]) => k === task.stage)?.[1] || task.stage;
   pills.append(
     tag(stageName, task.stage === 'delivered' ? 'green' : 'blue'),
     tag('Wave ' + task.waveIndex),
@@ -1991,19 +2048,20 @@ function paintInspector(board, detail) {
     if (task.assignee.provider) pills.append(tag(scrub(task.assignee.provider)));
     if (task.assignee.host) pills.append(tag(scrub(task.assignee.host)));
   }
-  addAttention(pills, task);
+  if (!stopped) addAttention(pills, task);
   if (task.assignee?.pulse?.tokenUsage) addUsagePills(pills, task.assignee.pulse.tokenUsage);
   if (task.reviewedSha) pills.append(tag('SHA ' + String(task.reviewedSha).slice(0, 7)));
   insp.append(pills);
   if (task.failureReason) insp.append(el('p', 'Failure: ' + scrub(task.failureReason), 'tag amber'));
 
-  if (task.attention?.some((item) => item.reason !== 'approval')) {
+  if (stopped && task.stage !== 'delivered') insp.append(el('p', stoppedNextAction, 'muted'));
+  if (!stopped && task.attention?.some((item) => item.reason !== 'approval')) {
     const hint = task.attention.some((item) => item.reason === 'owner_decision')
       ? 'The supervisor can relay the decision from its private Postbox inbox.'
       : 'The crew supervisor handles this technical hold. No author decision is required for it.';
     insp.append(el('p', hint, 'muted'));
   }
-  if (operatorMode && (pendingReqs.length > 0 || task.state === 'needs_human' || task.state === 'failed' || (task.ownerNeeded && !task.attention?.length))) {
+  if (operatorMode && !stopped && (pendingReqs.length > 0 || task.state === 'needs_human' || task.state === 'failed' || (task.ownerNeeded && !task.attention?.length))) {
     const actionBox = el('div', undefined, 'insp-box');
     actionBox.setAttribute('data-alert', 'true');
     actionBox.append(
@@ -2099,9 +2157,9 @@ function paintInspector(board, detail) {
   const stepBox = el('div', undefined, 'insp-box');
   stepBox.append(el('div', 'Sanitized Hook Events', 'insp-kicker'));
   if (pulse) {
-    const summaryText = [keyFor(pulse.phase), scrub(pulse.summary)].filter(Boolean).join(' · ');
+    const summaryText = stopped ? 'Recorded task activity.' : [keyFor(pulse.phase), scrub(pulse.summary)].filter(Boolean).join(' · ');
     const line = el('p', summaryText);
-    if (pulse.isSilent) line.append(' ', tag(silence(pulse), 'amber'));
+    if (!stopped && pulse.isSilent) line.append(' ', tag(silence(pulse), 'amber'));
     stepBox.append(line);
     if (pulse.recentSteps?.length) {
       const ul = el('ul', undefined, 'step-list');
@@ -2110,13 +2168,13 @@ function paintInspector(board, detail) {
         li.append(
           el('span', s.category, 'step-category'),
           el('span', scrub(s.label), 'step-label'),
-          el('span', stepDuration(s.durationMs), 'step-dur'),
+          el('span', stopped && s.durationMs == null ? 'Duration not recorded' : stepDuration(s.durationMs), 'step-dur'),
         );
         ul.append(li);
       }
       stepBox.append(ul);
     } else {
-      stepBox.append(el('p', 'No hook step events recorded for this attempt yet.', 'muted'));
+      stepBox.append(el('p', stopped ? 'No hook step events recorded for this attempt.' : 'No hook step events recorded for this attempt yet.', 'muted'));
     }
   } else {
     stepBox.append(
@@ -2124,7 +2182,9 @@ function paintInspector(board, detail) {
         'p',
         task.stage === 'delivered'
           ? 'Task shipped and verified by independent reviewer.'
-          : task.waitDiagnostic?.detail
+          : stopped
+            ? stopped.label + '. Retained task history.'
+            : task.waitDiagnostic?.detail
             ? scrub(task.waitDiagnostic.detail)
             : 'Waiting for an active worker assignment.',
         'muted',
@@ -2133,7 +2193,7 @@ function paintInspector(board, detail) {
   }
   insp.append(stepBox);
 
-  const inspVw = task.stage !== 'delivered' ? safeVerificationWait(task.waitDiagnostic?.verificationWait) : null;
+  const inspVw = !stopped && task.stage !== 'delivered' ? safeVerificationWait(task.waitDiagnostic?.verificationWait) : null;
   if (inspVw) appendVerificationWaitBox(insp, inspVw);
 
   const fullDesc = scrub(rawTask?.description || task.description || task.title || '');

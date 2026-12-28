@@ -826,6 +826,39 @@ function lifecycle(run: CrewRun, state: RunState, cutoff: number): RunLifecycleB
   return 'active';
 }
 
+/**
+ * A display-only overlay: an explicit non-cancellation reason wins over old activity.
+ * Legacy stopped records have no dedicated stop timestamp. Use the latest valid
+ * cancellation activity when applicable, otherwise updatedAt is the documented
+ * last-known-time fallback (it may include later bookkeeping).
+ */
+function terminalDisplay(
+  run: CrewRun,
+  events: readonly CrewActivityEvent[],
+): CrewBoardResponse['terminal'] {
+  if (run.state !== 'stopped') return undefined;
+  const reason = typeof run.summary?.reason === 'string' ? run.summary.reason.trim() : '';
+  const cancellations = events.filter(({ kind }) => kind === 'run_cancelled');
+  const kind =
+    reason === 'cancelled' || (!reason && cancellations.length) ? 'cancelled' : 'stopped';
+  const at =
+    kind === 'cancelled'
+      ? cancellations
+          .flatMap(({ createdAt }) => {
+            const timestamp = isoTimestamp(createdAt);
+            return timestamp ? [timestamp] : [];
+          })
+          .sort()
+          .at(-1)
+      : undefined;
+  return {
+    kind,
+    reason: reason ? displayText(reason, 240) : kind === 'cancelled' ? 'cancelled' : null,
+    at: at ?? run.updatedAt,
+    timestampSource: at ? 'cancellation_activity' : 'run_updated_at',
+  };
+}
+
 export function topologicalWaves(tasks: readonly Task[]): Map<string, number> {
   const byId = new Map(tasks.map((task) => [task.id, task]));
   const waves = new Map<string, number>();
@@ -1568,6 +1601,7 @@ export class MissionControlService {
       })[0]?.value.failure;
     if (stalled) bucket = 'needs_attention';
     const data = this.data(entry);
+    const terminal = terminalDisplay(run, data.events);
     const recovery = shared && bucket === 'active' && requiresLeaseRecovery(shared);
     if (
       recovery ||
@@ -1624,7 +1658,7 @@ export class MissionControlService {
       now,
     );
     const eligible = this.capabilityHosts(entry, now, sessions);
-    const readiness = this.readiness(entry, data, records, now);
+    const readiness = terminal ? nothingReady : this.readiness(entry, data, records, now);
     const qaWait = qaVerificationWaitForRun(entry, now);
     const verificationWaits: { jobId: string; display: VerificationWaitDisplay }[] = qaWait
       ? [{ jobId: 'qa', display: qaWait }]
@@ -1689,6 +1723,7 @@ export class MissionControlService {
         description: displayText(task.description, 360),
         stage,
         state: task.state,
+        ...(terminal && stage !== 'delivered' ? { displayState: terminal.kind } : {}),
         waveIndex: waves.get(task.id) ?? 1,
         dependsOn: task.dependsOn,
         role: task.role ?? 'worker',
@@ -1742,7 +1777,9 @@ export class MissionControlService {
       : state === 'done'
         ? 'delivered'
         : 'clarifying';
-    const horizon = this.horizon(remaining, telemetry, stage);
+    const horizon = terminal
+      ? { calibrating: false, estimatedRemainingSeconds: null, stageTelemetry: telemetry }
+      : this.horizon(remaining, telemetry, stage);
     const boardVerificationWait = pickHigherPriorityWait(verificationWaits);
     if (boardVerificationWait?.needsTriage && bucket === 'active') {
       bucket = 'needs_attention';
@@ -1841,6 +1878,7 @@ export class MissionControlService {
       title: displayText(deriveRunTitle(run.brief, run.id), 160),
       brief: displayText(run.brief, 500),
       state,
+      ...(terminal && { terminal }),
       bucket,
       stage,
       ownerNeeded,
@@ -1852,22 +1890,27 @@ export class MissionControlService {
       counts: {
         totalTasks: cards.length,
         shippedTasks: data.shipped.size,
-        activeTasks: cards.filter(
-          ({ stage }) => stage === 'in_dev' || stage === 'in_review' || stage === 'in_qa',
-        ).length,
-        blockedTasks: cards.filter(({ state }) => state === 'blocked' || state === 'needs_human')
-          .length,
+        activeTasks: terminal
+          ? 0
+          : cards.filter(
+              ({ stage }) => stage === 'in_dev' || stage === 'in_review' || stage === 'in_qa',
+            ).length,
+        blockedTasks: terminal
+          ? 0
+          : cards.filter(({ state }) => state === 'blocked' || state === 'needs_human').length,
         needsAuthorTasks: countAttention(cards, 'needsAuthor'),
         needsSupervisorTasks: countAttention(cards, 'needsSupervisor'),
         deferredTasks: countAttention(cards, 'deferred'),
         overdueTasks: countAttention(cards, 'overdue'),
-        needsTriageTasks: cards.filter(
-          ({ attention, state, waitDiagnostic }) =>
-            !attention?.length &&
-            (state === 'needs_human' ||
-              state === 'failed' ||
-              waitDiagnostic?.verificationWait?.needsTriage === true),
-        ).length,
+        needsTriageTasks: terminal
+          ? 0
+          : cards.filter(
+              ({ attention, state, waitDiagnostic }) =>
+                !attention?.length &&
+                (state === 'needs_human' ||
+                  state === 'failed' ||
+                  waitDiagnostic?.verificationWait?.needsTriage === true),
+            ).length,
       },
       github: scope
         ? {
@@ -1991,7 +2034,7 @@ export class MissionControlService {
     verificationWait: VerificationWaitDisplay | null = null,
   ): Wait {
     const { run, shared } = entry;
-    if (stage === 'delivered' || isWorking(task)) return noWait;
+    if (state === 'stopped' || stage === 'delivered' || isWorking(task)) return noWait;
     if (task.state === 'failed' || task.state === 'needs_human' || state === 'paused') {
       const base = diagnostic(
         'waiting_on_operator_triage',

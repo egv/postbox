@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { Value } from '@sinclair/typebox/value';
+import { RunBoardProjectionSchema } from '../src/contracts/mission-control';
 import type { CrossCrewDependency, CrossCrewPact } from '../src/domain/cross-crew';
 import type { SharedRunRecord } from '../src/domain/shared';
+import type { CrewRun } from '../src/domain/types';
 import type { QuotaWindowState, TaskDecisionRecord } from '../src/domain/wave1-types';
 import { buildCrossCrewSummary } from '../src/services/mission-control';
 import { makeHarness, type TestHarness } from './helpers';
@@ -26,6 +29,234 @@ async function start(brief = 'Implement the project') {
   const planner = h.services.store.listCrewMembers(run.id).find(({ role }) => role === 'planner')!;
   return { run, planner: { ...operator, actorId: planner.id } };
 }
+
+function cancellationActivity(run: CrewRun, createdAt: string, suffix = '') {
+  h.services.store.insertCrewActivity({
+    id: `cancellation-${run.id}${suffix}`,
+    tenantId: run.tenantId,
+    crewRunId: run.id,
+    kind: 'run_cancelled',
+    actorId: 'operator',
+    role: 'operator',
+    taskId: null,
+    summary: 'cancelled the run',
+    detail: null,
+    createdAt,
+  });
+}
+
+it.each(['cancelled', 'review_iteration_cap'])(
+  'terminal display projects %s without rewriting native task states or delivery evidence',
+  async (reason) => {
+    const { run, planner } = await start();
+    await h.services.crew.submitPlan(planner, run.id, [
+      { id: 'ready', description: 'Ready work' },
+      { id: 'blocked', description: 'Dependent work', dependsOn: ['ready'] },
+      { id: 'failed', description: 'Failed work' },
+      { id: 'needs_human', description: 'Triage work' },
+      { id: 'in_progress', description: 'Interrupted work' },
+      { id: 'completed', description: 'Completed but unshipped work' },
+      { id: 'delivered', description: 'Delivered work' },
+    ]);
+    const store = h.services.store;
+    const now = h.clock.now().toISOString();
+    const taskStates = [
+      'ready',
+      'blocked',
+      'failed',
+      'needs_human',
+      'in_progress',
+      'completed',
+    ] as const;
+    for (const task of store.listTasks(run.id)) {
+      const state = taskStates.find((state) => task.id === `${run.id}:${state}`) ?? 'completed';
+      store.updateTask({ ...task, state });
+      store.upsertTaskAttemptGit({
+        tenantId: run.tenantId,
+        crewRunId: run.id,
+        taskId: task.id,
+        attempt: task.attempt,
+        baseSha: 'a'.repeat(40),
+        reviewedSha: 'b'.repeat(40),
+        integratedSha: 'c'.repeat(40),
+        rescueRef: null,
+        updatedAt: now,
+      });
+    }
+    store.insertReview({
+      id: 'terminal-shipped-review',
+      tenantId: run.tenantId,
+      crewRunId: run.id,
+      taskId: `${run.id}:delivered`,
+      attempt: 0,
+      decision: 'SHIP',
+      feedback: 'Accepted delivery',
+      findings: [
+        {
+          id: 'terminal-finding',
+          severity: 'P3',
+          title: 'Historical finding',
+          detail: 'Retained advisory evidence',
+          filePath: null,
+          line: null,
+          inDiff: false,
+        },
+      ],
+      createdAt: now,
+    });
+    const at = now;
+    // Activity remains the cancellation time even if a later record update touches the run.
+    cancellationActivity(run, at);
+    h.clock.advanceMs(60_000);
+    const stopped = {
+      ...run,
+      state: 'stopped' as const,
+      summary: { reason, qaCapabilities: ['unavailable-runner'] },
+      updatedAt: h.clock.now().toISOString(),
+    };
+    store.updateCrewRun(stopped);
+    const nativeTasks = store.listTasks(run.id);
+    const nativeReviews = store.listReviewsForRun(run.id);
+
+    const board = h.services.missionControl.getBoard('default', run.id);
+    const kind = reason === 'cancelled' ? 'cancelled' : 'stopped';
+    expect(board.terminal).toEqual({
+      kind,
+      reason,
+      at: kind === 'cancelled' ? at : stopped.updatedAt,
+      timestampSource: kind === 'cancelled' ? 'cancellation_activity' : 'run_updated_at',
+    });
+    expect(board).toMatchObject({
+      state: 'stopped',
+      bucket: 'recent_completed',
+      ownerNeeded: false,
+      attention: [],
+      waitReason: 'none',
+      horizon: { calibrating: false, estimatedRemainingSeconds: null },
+      counts: {
+        totalTasks: 7,
+        shippedTasks: 1,
+        activeTasks: 0,
+        blockedTasks: 0,
+        needsTriageTasks: 0,
+        needsAuthorTasks: 0,
+      },
+    });
+    expect(board.waitDiagnostic).toBeUndefined();
+    for (const state of taskStates) {
+      const card = board.tasks.find(({ taskId }) => taskId === `${run.id}:${state}`)!;
+      expect(card).toMatchObject({
+        state,
+        stage: state === 'completed' ? 'in_review' : state === 'in_progress' ? 'in_dev' : 'queued',
+        displayState: kind,
+        ownerNeeded: false,
+        attention: [],
+        waitReason: 'none',
+        reviewedSha: 'b'.repeat(40),
+        integratedSha: 'c'.repeat(40),
+      });
+      expect(card.waitDiagnostic).toBeUndefined();
+    }
+    const delivered = board.tasks.find(({ taskId }) => taskId === `${run.id}:delivered`)!;
+    expect(delivered).toMatchObject({
+      state: 'completed',
+      stage: 'delivered',
+      findingsSummary: { p1: 0, p2: 0, p3: 1 },
+      reviewedSha: 'b'.repeat(40),
+      integratedSha: 'c'.repeat(40),
+    });
+    expect(delivered.displayState).toBeUndefined();
+    expect(Value.Check(RunBoardProjectionSchema, board)).toBe(true);
+    expect(h.services.missionControl.getNow('default').buckets.recentCompleted[0]).toEqual(board);
+    expect(store.getCrewRun('default', run.id)).toEqual(stopped);
+    expect(store.listTasks(run.id)).toEqual(nativeTasks);
+    expect(store.listReviewsForRun(run.id)).toEqual(nativeReviews);
+  },
+);
+
+it.each([
+  { reason: 'cancelled', activity: false, kind: 'cancelled' },
+  { reason: undefined, activity: false, kind: 'stopped' },
+  { reason: undefined, activity: true, kind: 'cancelled' },
+  { reason: '', activity: false, kind: 'stopped' },
+  { reason: 'worker_exhausted', activity: true, kind: 'stopped' },
+])(
+  'terminal display supports stopped runs without a plan: %j',
+  async ({ reason, activity, kind }) => {
+    const { run } = await start();
+    const activityAt = h.clock.now().toISOString();
+    if (activity) {
+      cancellationActivity(run, '2025-01-01T00:00:00.000Z', '-old');
+      cancellationActivity(run, activityAt);
+      cancellationActivity(run, 'invalid-timestamp', '-invalid');
+    }
+    h.clock.advanceMs(120_000);
+    const updatedAt = h.clock.now().toISOString();
+    h.services.store.updateCrewRun({
+      ...run,
+      state: 'stopped',
+      summary: reason === undefined ? null : { reason },
+      updatedAt,
+    });
+    const board = h.services.missionControl.getBoard('default', run.id);
+    const fromActivity = activity && kind === 'cancelled';
+    expect(board.terminal).toEqual({
+      kind,
+      reason: reason || (fromActivity ? 'cancelled' : null),
+      at: fromActivity ? activityAt : updatedAt,
+      timestampSource: fromActivity ? 'cancellation_activity' : 'run_updated_at',
+    });
+    expect(board).toMatchObject({
+      state: 'stopped',
+      stage: 'clarifying',
+      waitReason: 'none',
+      tasks: [],
+      horizon: { calibrating: false, estimatedRemainingSeconds: null },
+    });
+    expect(board.waitDiagnostic).toBeUndefined();
+  },
+);
+
+it('terminal display sanitizes the retained reason and ignores old cancellations on active runs', async () => {
+  const { run, planner } = await start();
+  await h.services.crew.submitPlan(planner, run.id, [
+    { id: 'a', description: 'Ready work' },
+    { id: 'b', description: 'Dependent work', dependsOn: ['a'] },
+    { id: 'c', description: 'Triage work' },
+    { id: 'd', description: 'Review work' },
+  ]);
+  const store = h.services.store;
+  for (const task of store.listTasks(run.id)) {
+    if (task.id.endsWith(':c')) store.updateTask({ ...task, state: 'failed' });
+    if (task.id.endsWith(':d')) store.updateTask({ ...task, state: 'completed' });
+  }
+  const current = store.getCrewRun('default', run.id)!;
+  cancellationActivity(run, run.createdAt);
+  store.updateCrewRun({ ...current, summary: { reason: 'cancelled' } });
+  const active = h.services.missionControl.getBoard('default', run.id);
+  expect(active.terminal).toBeUndefined();
+  expect(active.tasks.every((card) => card.displayState === undefined)).toBe(true);
+  expect(active.horizon.calibrating).toBe(true);
+  expect(active.counts).toMatchObject({ activeTasks: 1, blockedTasks: 1, needsTriageTasks: 1 });
+  expect(active.tasks.map(({ waitReason }) => waitReason)).toEqual([
+    'waiting_on_worker_slot',
+    'waiting_on_dependencies',
+    'waiting_on_operator_triage',
+    'waiting_on_reviewer_slot',
+  ]);
+  expect(Value.Check(RunBoardProjectionSchema, active)).toBe(true);
+
+  store.updateCrewRun({
+    ...current,
+    state: 'stopped',
+    summary: { reason: 'operator_stop Bearer terminal-secret /home/private/terminal' },
+  });
+  const stopped = h.services.missionControl.getBoard('default', run.id);
+  expect(stopped.terminal).toMatchObject({ kind: 'stopped', timestampSource: 'run_updated_at' });
+  expect(stopped.terminal?.reason).toContain('operator_stop');
+  expect(JSON.stringify(stopped.terminal)).not.toContain('terminal-secret');
+  expect(JSON.stringify(stopped.terminal)).not.toContain('/home/private/terminal');
+});
 
 it('projects scoped decisions, current-attempt Git evidence, and sanitized local quota state', async () => {
   const { run, planner } = await start();
