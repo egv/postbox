@@ -170,6 +170,7 @@ import type {
   SharedGrantRecord,
   SharedHeartbeatInput,
   SharedOperation,
+  SharedMutationOperation,
   SharedPrincipal,
   SharedRegisterInput,
   SharedScopeInput,
@@ -288,6 +289,31 @@ function sharedFields<T extends SharedEnvelope>(
   for (const key of ['contractVersion', 'requestId', 'correlationId', 'expectedRevision'])
     Reflect.deleteProperty(fields, key);
   return fields;
+}
+
+export type SharedOperatorScopeSettings = Partial<
+  Pick<
+    SharedScopeInput,
+    | 'eligibleLabel'
+    | 'requiredChecks'
+    | 'maxConcurrent'
+    | 'enabled'
+    | 'qaStage'
+    | 'baseBranch'
+    | 'coordinationMode'
+    | 'pactTimeoutSeconds'
+  >
+>;
+export interface SharedOperatorScopeRequest {
+  scopeId: string;
+  requestId: string;
+  correlationId: string;
+}
+export interface SharedOperatorScopePreparation {
+  scope: SharedScopeInput;
+  automationCredentialId: string;
+  /** Recheck server-derived coordinator defaults after GitHub I/O, inside the commit. */
+  revalidate?: () => void;
 }
 
 /** Dedicated credential, scope and grant checks precede persistence/replay. */
@@ -1008,6 +1034,237 @@ export class SharedService {
     return { principal, credential };
   }
 
+  /** Server-only callback seam; the registry still supplies current identity and permissions. */
+  private authenticateOperator(authenticate: () => SharedCredential): SharedCredential {
+    const asserted = authenticate();
+    const current = this.config.credentials.find((entry) => entry.id === asserted.id);
+    if (
+      !current ||
+      current.audience !== 'shared-v1' ||
+      current.revokedAt !== null ||
+      !Number.isFinite(Date.parse(current.expiresAt)) ||
+      Date.parse(current.expiresAt) <= this.clock.now().getTime()
+    )
+      throw new PostboxError('UNAUTHENTICATED', 'current operator credential required');
+    reject(
+      current.userId === asserted.userId &&
+        current.poolId === asserted.poolId &&
+        current.poolId === null &&
+        current.permissions.includes('operator'),
+      'factory operator authority required',
+    );
+    return current;
+  }
+
+  private operatorScope(credential: SharedCredential, scopeId: string): SharedScopeRecord {
+    const scope = this.store.getSharedScope(this.tenantId, scopeId);
+    if (!scope) throw new PostboxError('NOT_FOUND', 'scope not found');
+    reject(
+      hasSharedScopeAuthority(this.store, this.tenantId, credential, scope),
+      'current repository authority required',
+    );
+    return scope;
+  }
+
+  private async verifyOperatorRepository(input: SharedScopeInput): Promise<void> {
+    let verified;
+    try {
+      verified = await this.config.verifyRepository({
+        installationId: input.installationId,
+        repositoryId: input.repositoryId,
+        owner: input.owner,
+        repository: input.repository,
+      });
+    } catch (error) {
+      if (error instanceof PostboxError) throw error;
+      throw new PostboxError(
+        'EXTERNAL_UNAVAILABLE',
+        'repository identity verification unavailable',
+      );
+    }
+    reject(
+      verified.installationId === input.installationId &&
+        verified.repositoryId === input.repositoryId &&
+        verified.owner === input.owner &&
+        verified.repository === input.repository,
+      'repository identity mismatch',
+    );
+  }
+
+  /** Commit verified scope, durable operator/automation/design authorization and replay together. */
+  async onboardOperatorScope<T extends SharedOperatorScopeRequest>(
+    authenticate: () => SharedCredential,
+    original: T,
+    prepare: () => Promise<SharedOperatorScopePreparation>,
+  ): Promise<SharedScopeRecord> {
+    const credential = this.authenticateOperator(authenticate);
+    const identity = { id: credential.id, userId: credential.userId, poolId: credential.poolId };
+    const request = structuredClone(original);
+    const operation = 'factory_repository_onboard';
+    const previous = this.replayed<SharedScopeRecord>(credential, operation, request);
+    if (previous.found) {
+      this.operatorScope(credential, request.scopeId);
+      return previous.response;
+    }
+    const prepared = await prepare();
+    const preparedOperator = this.authenticateOperator(authenticate);
+    reject(
+      preparedOperator.id === identity.id &&
+        preparedOperator.userId === identity.userId &&
+        preparedOperator.poolId === identity.poolId,
+      'operator identity changed during repository preparation',
+    );
+    const input = parseSharedInput(
+      'scope_put',
+      structuredClone(prepared.scope),
+    ) as SharedScopeInput;
+    reject(
+      input.scopeId === request.scopeId && input.expectedRevision === 0,
+      'onboarding requires a new scope binding',
+    );
+    await this.verifyOperatorRepository(input);
+    return this.store.transaction(() => {
+      const current = this.authenticateOperator(authenticate);
+      reject(
+        current.id === identity.id &&
+          current.userId === identity.userId &&
+          current.poolId === identity.poolId,
+        'operator identity changed during repository verification',
+      );
+      const replay = this.replayed<SharedScopeRecord>(current, operation, request);
+      if (replay.found) {
+        this.operatorScope(current, request.scopeId);
+        return replay.response;
+      }
+      return this.replay(current, operation, request, () => {
+        prepared.revalidate?.();
+        const automation = this.config.credentials.find(
+          (entry) => entry.id === prepared.automationCredentialId,
+        );
+        reject(
+          automation !== undefined &&
+            automation.audience === 'shared-v1' &&
+            automation.poolId === null &&
+            automation.revokedAt === null &&
+            Number.isFinite(Date.parse(automation.expiresAt)) &&
+            Date.parse(automation.expiresAt) > this.clock.now().getTime() &&
+            automation.permissions.includes('reconcile'),
+          'current coordinator automation authority required',
+        );
+        if (this.store.getSharedScope(this.tenantId, input.scopeId))
+          throw new PostboxError('STALE_REVISION', 'scope revision changed');
+        const timestamp = this.clock.now().toISOString();
+        this.store.putSharedScopeAuthorization({
+          tenantId: this.tenantId,
+          scopeId: input.scopeId,
+          installationId: input.installationId,
+          repositoryId: input.repositoryId,
+          operatorUserId: current.userId,
+          automationCredentialId: automation!.id,
+          acceptedDesignReceiptId: input.acceptedDesignReceiptId,
+          requestId: request.requestId,
+          correlationId: request.correlationId,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        });
+        const coordination = this.authorizeScope(current, input);
+        const candidate = {
+          ...input,
+          tenantId: this.tenantId,
+          revision: 1,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        };
+        reject(
+          resolveSharedDesignAuthorization(
+            this.store,
+            this.tenantId,
+            this.config,
+            candidate,
+            '',
+          ) !== undefined,
+          'current accepted design authority required',
+        );
+        return this.writeScope(input, coordination);
+      });
+    });
+  }
+
+  /** Merge requested editable settings; the stored scope supplies every hidden policy. */
+  async updateOperatorScopeSettings(
+    authenticate: () => SharedCredential,
+    original: SharedOperatorScopeRequest & {
+      expectedRevision: number;
+      settings: SharedOperatorScopeSettings;
+    },
+  ): Promise<SharedScopeRecord> {
+    const credential = this.authenticateOperator(authenticate);
+    const identity = { id: credential.id, userId: credential.userId, poolId: credential.poolId };
+    const request = structuredClone(original);
+    const fields = new Set([
+      'eligibleLabel',
+      'requiredChecks',
+      'maxConcurrent',
+      'enabled',
+      'qaStage',
+      'baseBranch',
+      'coordinationMode',
+      'pactTimeoutSeconds',
+    ]);
+    if (
+      !request.settings ||
+      typeof request.settings !== 'object' ||
+      Array.isArray(request.settings) ||
+      Object.keys(request.settings).some((key) => !fields.has(key))
+    )
+      throw new PostboxError('BAD_REQUEST', 'unsupported editable scope setting');
+    const scope = this.operatorScope(credential, request.scopeId);
+    const operation = 'factory_scope_settings_update';
+    const previous = this.replayed<SharedScopeRecord>(credential, operation, request);
+    if (previous.found) return previous.response;
+    const merge = (stored: SharedScopeRecord): SharedScopeInput => {
+      const settings = { ...stored } as Record<string, unknown>;
+      for (const key of [
+        'tenantId',
+        'revision',
+        'createdAt',
+        'updatedAt',
+        'mailboxes',
+        'environmentRepairs',
+      ])
+        delete settings[key];
+      return parseSharedInput('scope_put', {
+        ...settings,
+        ...request.settings,
+        contractVersion: '1.0',
+        scopeId: request.scopeId,
+        requestId: request.requestId,
+        correlationId: request.correlationId,
+        expectedRevision: request.expectedRevision,
+      }) as SharedScopeInput;
+    };
+    const input = merge(scope);
+    this.authorizeScope(credential, input);
+    if (scope.revision !== input.expectedRevision)
+      throw new PostboxError('STALE_REVISION', 'scope revision changed');
+    await this.verifyOperatorRepository(input);
+    return this.store.transaction(() => {
+      const current = this.authenticateOperator(authenticate);
+      reject(
+        current.id === identity.id &&
+          current.userId === identity.userId &&
+          current.poolId === identity.poolId,
+        'operator identity changed during repository verification',
+      );
+      const stored = this.operatorScope(current, request.scopeId);
+      return this.replay(current, operation, request, () => {
+        const merged = merge(stored);
+        const coordination = this.authorizeScope(current, merged);
+        return this.writeScope(merged, coordination);
+      });
+    });
+  }
+
   async execute(
     operation: SharedOperation,
     bearer: string | undefined,
@@ -1279,28 +1536,52 @@ export class SharedService {
     );
     return grant!;
   }
-  private replay<T>(
+  private replayFingerprint(
     credential: SharedCredential,
-    operation: SharedOperation,
-    input: { requestId: string; scopeId: string; correlationId: string },
-    action: () => T,
-  ): T {
-    const fingerprint = sha256(
+    operation: SharedMutationOperation,
+    original: SharedOperatorScopeRequest,
+  ): string {
+    // Transport correlation changes do not change the intent of a factory mutation.
+    const input = { ...original } as Record<string, unknown>;
+    if (operation === 'factory_repository_onboard' || operation === 'factory_scope_settings_update')
+      delete input.correlationId;
+    return sha256(
       canonicalCrewPayload({ userId: credential.userId, poolId: credential.poolId, input }),
     );
+  }
+
+  private replayed<T>(
+    credential: SharedCredential,
+    operation: SharedMutationOperation,
+    input: SharedOperatorScopeRequest,
+  ): { found: false } | { found: true; response: T } {
     const previous = this.store.getSharedRequest(
       this.tenantId,
       credential.id,
       operation,
       input.requestId,
     );
-    if (previous) {
-      if (previous.fingerprint !== fingerprint)
-        throw new PostboxError('CONFLICT', 'request ID reused with changed payload');
-      return operation === 'claim' || operation === 'verification_claim'
-        ? this.openReplay<T>(previous.response)
-        : (structuredClone(previous.response) as T);
-    }
+    if (!previous) return { found: false };
+    if (previous.fingerprint !== this.replayFingerprint(credential, operation, input))
+      throw new PostboxError('CONFLICT', 'request ID reused with changed payload');
+    return {
+      found: true,
+      response:
+        operation === 'claim' || operation === 'verification_claim'
+          ? this.openReplay<T>(previous.response)
+          : (structuredClone(previous.response) as T),
+    };
+  }
+
+  private replay<T>(
+    credential: SharedCredential,
+    operation: SharedMutationOperation,
+    input: SharedOperatorScopeRequest,
+    action: () => T,
+  ): T {
+    const previous = this.replayed<T>(credential, operation, input);
+    if (previous.found) return previous.response;
+    const fingerprint = this.replayFingerprint(credential, operation, input);
     const response = action();
     this.store.putSharedRequest({
       tenantId: this.tenantId,
@@ -1334,37 +1615,49 @@ export class SharedService {
     );
     return response;
   }
+  /** All scope mutation paths share policy validation, revision checks and record preservation. */
+  private writeScope(
+    input: SharedScopeInput & SharedIssueGate,
+    {
+      coordinationMode,
+      pactTimeoutSeconds,
+    }: Pick<ResolvedCrossCrewCoordination, 'coordinationMode' | 'pactTimeoutSeconds'>,
+  ): SharedScopeRecord & SharedIssueGate {
+    const existing = this.store.getSharedScope(this.tenantId, input.scopeId);
+    if ((existing?.revision ?? 0) !== input.expectedRevision)
+      throw new PostboxError('STALE_REVISION', 'scope revision changed');
+    const fields = sharedFields(input);
+    const validatedPolicy =
+      fields.verificationPolicy === undefined
+        ? undefined
+        : validateScopeVerificationPolicy(fields.verificationPolicy);
+    const now = this.clock.now().toISOString();
+    const record: SharedScopeRecord & SharedIssueGate = {
+      ...fields,
+      coordinationMode,
+      pactTimeoutSeconds,
+      ...(validatedPolicy === undefined
+        ? {}
+        : { verificationPolicy: structuredClone(validatedPolicy) }),
+      ...(existing?.mailboxes ? { mailboxes: existing.mailboxes } : {}),
+      ...(existing?.environmentRepairs
+        ? { environmentRepairs: structuredClone(existing.environmentRepairs) }
+        : {}),
+      tenantId: this.tenantId,
+      revision: (existing?.revision ?? 0) + 1,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    this.store.putSharedScope(record);
+    if (!this.store.getTenant(this.tenantId))
+      this.store.insertTenant({ id: this.tenantId, name: this.tenantId, createdAt: now });
+    return record;
+  }
+
   private scopePut(credential: SharedCredential, input: SharedScopeInput & SharedIssueGate) {
     const { coordinationMode, pactTimeoutSeconds } = this.authorizeScope(credential, input);
     return this.replay(credential, 'scope_put', input, () => {
-      const existing = this.store.getSharedScope(this.tenantId, input.scopeId);
-      if ((existing?.revision ?? 0) !== input.expectedRevision)
-        throw new PostboxError('STALE_REVISION', 'scope revision changed');
-      const fields = sharedFields(input);
-      const validatedPolicy =
-        fields.verificationPolicy === undefined
-          ? undefined
-          : validateScopeVerificationPolicy(fields.verificationPolicy);
-      const now = this.clock.now().toISOString();
-      const record: SharedScopeRecord & SharedIssueGate = {
-        ...fields,
-        coordinationMode,
-        pactTimeoutSeconds,
-        ...(validatedPolicy === undefined
-          ? {}
-          : { verificationPolicy: structuredClone(validatedPolicy) }),
-        ...(existing?.mailboxes ? { mailboxes: existing.mailboxes } : {}),
-        ...(existing?.environmentRepairs
-          ? { environmentRepairs: structuredClone(existing.environmentRepairs) }
-          : {}),
-        tenantId: this.tenantId,
-        revision: (existing?.revision ?? 0) + 1,
-        createdAt: existing?.createdAt ?? now,
-        updatedAt: now,
-      };
-      this.store.putSharedScope(record);
-      if (!this.store.getTenant(this.tenantId))
-        this.store.insertTenant({ id: this.tenantId, name: this.tenantId, createdAt: now });
+      const record = this.writeScope(input, { coordinationMode, pactTimeoutSeconds });
       const {
         scopeId,
         revision,

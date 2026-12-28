@@ -464,6 +464,9 @@ export interface SharedInputs {
   verification_report: SharedVerificationReportInput;
 }
 export type SharedOperation = keyof SharedInputs;
+/** Durable internal mutations share replay storage without becoming public shared operations. */
+export type SharedMutationOperation =
+  SharedOperation | 'factory_repository_onboard' | 'factory_scope_settings_update';
 export interface SharedScopeRecord extends Omit<
   SharedScopeInput,
   keyof SharedEnvelope | 'expectedRevision'
@@ -525,7 +528,7 @@ export interface SharedSessionRecord extends Omit<SharedRegisterInput, keyof Sha
 export interface SharedRequestRecord {
   tenantId: string;
   credentialId: string;
-  operation: SharedOperation;
+  operation: SharedMutationOperation;
   requestId: string;
   scopeId: string;
   correlationId: string;
