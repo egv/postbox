@@ -305,7 +305,7 @@ export class SharedReconciler {
     if (!crewRun || !['done', 'failed', 'stopped'].includes(crewRun.state)) return false;
     if (run.reconciliation?.blocked) return false;
     if (run.projectionState !== 'confirmed') return false;
-    if (run.deliveryPr && !run.deliveryPr.mergedAt) return false;
+    if (run.deliveryPr && !run.deliveryPr.mergedAt && !run.deliveryPr.closedAt) return false;
     const intents = run.projection?.intents ?? [];
     if (
       !intents.every(
@@ -614,7 +614,7 @@ export class SharedReconciler {
             (run.parentIssueId === issue.id ||
               run.projection?.parentIssueNumber === issue.number) &&
             (this.store.getCrewRun(this.tenantId, run.runId)?.state !== 'done' ||
-              (run.deliveryPr && !run.deliveryPr.mergedAt)),
+              (run.deliveryPr && !run.deliveryPr.mergedAt && !run.deliveryPr.closedAt)),
         )
       )
         return false;

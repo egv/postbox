@@ -564,7 +564,7 @@ export class SharedCrossCrewRuntime {
     const { metadata, scope, run } = context;
     this.reconcilePactState(context);
     if (
-      ['done', 'failed', 'stopped', 'paused'].includes(run.state) ||
+      ['failed', 'stopped', 'paused'].includes(run.state) ||
       metadata.reconciliation?.blocked ||
       this.collaborators.questionBlocks(metadata)
     )
@@ -576,6 +576,12 @@ export class SharedCrossCrewRuntime {
     })) {
       const upstreamRun = this.store.getCrewRun(this.tenantId, dep.upstreamRunId);
       const upstreamMetadata = this.store.getSharedRun(this.tenantId, dep.upstreamRunId);
+      const upstreamPrClosed = Boolean(
+        upstreamMetadata?.deliveryPr?.closedAt && !upstreamMetadata.deliveryPr.mergedAt,
+      );
+      // Pact fallback can add dependencies after delivery. Recover closure for
+      // those rows without reopening completed work or changing other terminal handling.
+      if (run.state === 'done' && !upstreamPrClosed) continue;
       if (
         (upstreamRun && ['failed', 'stopped'].includes(upstreamRun.state)) ||
         upstreamMetadata?.reconciliation?.blocked
@@ -583,6 +589,12 @@ export class SharedCrossCrewRuntime {
         this.store.putCrossCrewDependency({
           ...dep,
           state: 'upstream_failed',
+          updatedAt: now,
+        });
+      } else if (upstreamPrClosed) {
+        this.store.putCrossCrewDependency({
+          ...dep,
+          state: dep.gitMode === 'wait_only' ? 'cancelled' : 'upstream_failed',
           updatedAt: now,
         });
       } else if (
@@ -601,6 +613,7 @@ export class SharedCrossCrewRuntime {
         });
       }
     }
+    if (run.state === 'done') return;
     for (const task of this.store.listTasks(context.run.id)) {
       for (const invitation of context.coordination.invitations.filter(
         (invite) => invite.taskId === task.id && invite.state !== 'retired',

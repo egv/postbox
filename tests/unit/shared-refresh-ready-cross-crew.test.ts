@@ -562,6 +562,7 @@ describe.each(['memory', 'sqlite'] as const)(
     it.each([
       ['merge commit', deliveryPr(), 'b'.repeat(40)],
       ['head SHA fallback', deliveryPr({ mergeCommitSha: undefined }), 'a'.repeat(40)],
+      ['merged and closed PR', deliveryPr({ closedAt: initialUpdatedAt }), 'b'.repeat(40)],
     ] as const)('persists merged PR coordinates using %s', async (_label, pr, sha) => {
       const h = await setup();
       setUpstream(h, 'done', { deliveryPr: pr });
@@ -576,6 +577,114 @@ describe.each(['memory', 'sqlite'] as const)(
       });
       assertReady(h);
     });
+
+    it.each(['wait_only', 'rebase_onto_peer'] as const)(
+      'recovers a persisted waiting %s dependency after PR closure exactly once',
+      async (gitMode) => {
+        const h = await setup();
+        setUpstream(h, 'done', {
+          deliveryPr: deliveryPr({
+            mergedAt: undefined,
+            mergeCommitSha: undefined,
+            closedAt: initialUpdatedAt,
+          }),
+        });
+        prepareDependent(h);
+        store.putCrossCrewDependency(dependency({ gitMode }));
+        const put = vi.spyOn(store, 'putCrossCrewDependency');
+
+        h.refresh();
+
+        const expected = {
+          ...dependency({ gitMode }),
+          state: gitMode === 'wait_only' ? 'cancelled' : 'upstream_failed',
+          updatedAt: h.clock.now().toISOString(),
+        };
+        expect(store.getCrossCrewDependency(tenantId, 'scope', 'dependency')).toEqual(expected);
+        if (gitMode === 'wait_only') assertReady(h);
+        else {
+          expect(store.getTask(tenantId, 'dependent:task-0')?.state).toBe('blocked');
+          expect(store.getSharedRun(tenantId, 'dependent')).toMatchObject({
+            waitReason: 'waiting_on_operator_triage',
+            coordination: { invitations: [] },
+          });
+        }
+        const invitations = store.getSharedRun(tenantId, 'dependent')!.coordination!.invitations;
+        h.clock.advanceMs(1000);
+        h.refresh();
+        h.refresh();
+        expect(store.getCrossCrewDependency(tenantId, 'scope', 'dependency')).toEqual(expected);
+        expect(put).toHaveBeenCalledOnce();
+        expect(store.getSharedRun(tenantId, 'dependent')!.coordination!.invitations).toEqual(
+          invitations,
+        );
+      },
+    );
+
+    it.each(['failed', 'stopped', 'blocked'] as const)(
+      'preserves %s upstream failure precedence over closed PR cancellation',
+      async (failure) => {
+        const h = await setup();
+        setUpstream(h, failure === 'blocked' ? 'done' : failure, {
+          deliveryPr: deliveryPr({ mergedAt: undefined, closedAt: initialUpdatedAt }),
+          ...(failure === 'blocked'
+            ? { reconciliation: { blocked: 'opted_out' as const, decisions: {} } }
+            : {}),
+        });
+        prepareDependent(h);
+        h.refresh();
+        expect(store.getCrossCrewDependency(tenantId, 'scope', 'dependency')).toEqual({
+          ...dependency(),
+          state: 'upstream_failed',
+          updatedAt: h.clock.now().toISOString(),
+        });
+        expect(store.getSharedRun(tenantId, 'dependent')).toMatchObject({
+          waitReason: 'waiting_on_operator_triage',
+          coordination: { invitations: [] },
+        });
+      },
+    );
+
+    it.each(['wait_only', 'rebase_onto_peer'] as const)(
+      'recovers a late %s closure dependency for a done run without reopening work',
+      async (gitMode) => {
+        const h = await setup();
+        setUpstream(h, 'done', {
+          deliveryPr: deliveryPr({ mergedAt: undefined, closedAt: initialUpdatedAt }),
+        });
+        prepareDependent(h);
+        store.updateCrewRun({ ...store.getCrewRun(tenantId, 'dependent')!, state: 'done' });
+        store.putSharedRun({
+          ...store.getSharedRun(tenantId, 'dependent')!,
+          deliveryPr: deliveryPr({ runId: 'dependent', mergedAt: undefined }),
+        });
+        store.putCrossCrewDependency(dependency({ gitMode }));
+        h.seedRun('merged-peer');
+        store.updateCrewRun({ ...store.getCrewRun(tenantId, 'merged-peer')!, state: 'done' });
+        const unrelated = dependency({ depId: 'unrelated', upstreamRunId: 'merged-peer' });
+        store.putCrossCrewDependency(unrelated);
+        const metadata = store.getSharedRun(tenantId, 'dependent');
+        const tasks = store.listTasks('dependent');
+        const put = vi.spyOn(store, 'putCrossCrewDependency');
+
+        h.refresh();
+
+        const resolved = store.getCrossCrewDependency(tenantId, 'scope', 'dependency');
+        expect(resolved).toEqual({
+          ...dependency({ gitMode }),
+          state: gitMode === 'wait_only' ? 'cancelled' : 'upstream_failed',
+          updatedAt: h.clock.now().toISOString(),
+        });
+        h.clock.advanceMs(1000);
+        h.refresh();
+        expect(store.getCrossCrewDependency(tenantId, 'scope', 'dependency')).toEqual(resolved);
+        expect(store.getCrossCrewDependency(tenantId, 'scope', 'unrelated')).toEqual(unrelated);
+        expect(put).toHaveBeenCalledOnce();
+        expect(store.listTasks('dependent')).toEqual(tasks);
+        expect(store.getSharedRun(tenantId, 'dependent')).toEqual(metadata);
+        expect(store.getCrewRun(tenantId, 'dependent')?.state).toBe('done');
+      },
+    );
 
     it.each([
       ['unmerged PR', 'done', deliveryPr({ mergedAt: undefined })],

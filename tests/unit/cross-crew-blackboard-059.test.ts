@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { sharedDefinition } from '../../src/contracts/shared';
+import { conforms } from '../../src/contracts/validation';
 import type { BlackboardTaskEntry, ProjectBlackboardSnapshot } from '../../src/domain/cross-crew';
 import type { TaskDecisionRecord } from '../../src/domain/wave1-types';
 import { buildBlackboardSnapshot, type BlackboardRunSource } from '../../src/services/cross-crew';
@@ -264,6 +266,32 @@ describe('059 project blackboard snapshot', () => {
       integrationBranch: deliveryPr.headBranch,
       integrationSha: deliveryPr.headSha,
     });
+  });
+
+  it.each([
+    { mergedAt: '2026-12-20T11:00:00.000Z', mergeCommitSha: 'c'.repeat(40) },
+    { closedAt: '2026-12-20T11:30:00.000Z' },
+    {
+      mergedAt: '2026-12-20T11:00:00.000Z',
+      mergeCommitSha: 'c'.repeat(40),
+      closedAt: '2026-12-20T11:30:00.000Z',
+    },
+  ])('preserves delivery terminal timestamps and merge coordinates: %j', (terminal) => {
+    const deliveryPr = {
+      runId: 'peer',
+      prNumber: 42,
+      prUrl: 'https://example.test/pull/42',
+      headBranch: 'postbox/run-peer',
+      headSha: 'b'.repeat(40),
+      baseBranch: 'main',
+      updatedAt: now,
+      ...terminal,
+    };
+    const result = snapshot([run('peer', { state: 'done', deliveryPr })]);
+
+    expect(result.entries[0]!.deliveryPr).toStrictEqual(deliveryPr);
+    expect(conforms(sharedDefinition('ProjectBlackboardSnapshot'), result)).toBe(true);
+    expectBounded(result);
   });
 
   it.each([{ integrationBranch: 'postbox/new-branch' }, { integrationSha: 'a'.repeat(40) }])(

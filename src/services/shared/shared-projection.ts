@@ -530,7 +530,8 @@ export class SharedProjection {
       before.qaState !== after.qaState ||
       before.waitReason !== after.waitReason ||
       before.deliveryPr?.prNumber !== after.deliveryPr?.prNumber ||
-      before.deliveryPr?.mergedAt !== after.deliveryPr?.mergedAt
+      before.deliveryPr?.mergedAt !== after.deliveryPr?.mergedAt ||
+      before.deliveryPr?.closedAt !== after.deliveryPr?.closedAt
       ? project()
       : result;
   }

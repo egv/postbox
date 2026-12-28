@@ -132,6 +132,11 @@ function projectBlackboardRun(source: BlackboardRunSource): BlackboardRunEntry |
         headSha: rawDeliveryPr.headSha,
         baseBranch: rawDeliveryPr.baseBranch,
         updatedAt: rawDeliveryPr.updatedAt,
+        ...(rawDeliveryPr.mergedAt === undefined ? {} : { mergedAt: rawDeliveryPr.mergedAt }),
+        ...(rawDeliveryPr.mergeCommitSha === undefined
+          ? {}
+          : { mergeCommitSha: rawDeliveryPr.mergeCommitSha }),
+        ...(rawDeliveryPr.closedAt === undefined ? {} : { closedAt: rawDeliveryPr.closedAt }),
       }
     : undefined;
   // A partial pin is still its own source; never pair it with another revision.
@@ -781,7 +786,7 @@ function isPeerActiveOrUnmerged(peer: BlackboardRunEntry, waitForUnmergedPr: boo
   return (
     waitForUnmergedPr &&
     peer.state === 'done' &&
-    Boolean(peer.deliveryPr && !peer.deliveryPr.mergedAt)
+    Boolean(peer.deliveryPr && !peer.deliveryPr.mergedAt && !peer.deliveryPr.closedAt)
   );
 }
 

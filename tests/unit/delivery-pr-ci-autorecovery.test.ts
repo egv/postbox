@@ -1261,6 +1261,8 @@ describe('SharedDelivery CI autorecovery', () => {
     ['head', false],
     ['merged', true],
     ['merged', false],
+    ['closed', true],
+    ['closed', false],
   ] as const)(
     'rejects a changed %s after the adapter await (rerunTriggered=%s)',
     async (change, rerunTriggered) => {
@@ -1268,7 +1270,10 @@ describe('SharedDelivery CI autorecovery', () => {
       f.rerunFailedCheckRuns.mockImplementation(async () => {
         f.change((current) => {
           if (change === 'head') current.deliveryPr!.headSha = 'b'.repeat(40);
-          else current.deliveryPr!.mergedAt = f.clock.now().toISOString();
+          else
+            current.deliveryPr![change === 'merged' ? 'mergedAt' : 'closedAt'] = f.clock
+              .now()
+              .toISOString();
         });
         return { rerunTriggered, workflowRunIds: [], failedChecks: ['test: failure'] };
       });
@@ -1299,7 +1304,7 @@ describe('SharedDelivery CI autorecovery', () => {
     expect(f.read().deliveryCiReworkCount).toBeUndefined();
   });
 
-  it.each(['head', 'merged'] as const)(
+  it.each(['head', 'merged', 'closed'] as const)(
     'does not record an attempted rerun after an error if the tracked PR became %s',
     async (change) => {
       const f = deliveryFixture();
@@ -1307,7 +1312,10 @@ describe('SharedDelivery CI autorecovery', () => {
         authorizeWrite!();
         f.change((current) => {
           if (change === 'head') current.deliveryPr!.headSha = 'b'.repeat(40);
-          else current.deliveryPr!.mergedAt = f.clock.now().toISOString();
+          else
+            current.deliveryPr![change === 'merged' ? 'mergedAt' : 'closedAt'] = f.clock
+              .now()
+              .toISOString();
         });
         throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
       });
