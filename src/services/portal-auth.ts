@@ -22,7 +22,8 @@ export type PortalRole = 'operator' | 'contributor';
  * repository `permissions` object, where `pull` is ambient on public repositories. */
 export type PortalRepositoryPermission = 'read' | 'triage' | 'push' | 'maintain' | 'admin';
 
-/** An enabled factory scope on which the signed-in GitHub user holds standing. */
+/** A factory scope on which the signed-in GitHub user holds standing. Disabled scopes require
+ * admin/maintain standing so operators can manage and re-enable them. */
 export interface PortalAuthorizedScope {
   scopeId: string;
   owner: string;
@@ -190,6 +191,8 @@ const COLLABORATOR_PERMISSION: Readonly<Record<string, PortalRepositoryPermissio
   maintain: 'maintain',
   admin: 'admin',
 };
+const operatorPermission = (permission: PortalRepositoryPermission) =>
+  permission === 'admin' || permission === 'maintain';
 
 interface StoredSession {
   sessionId: string;
@@ -899,11 +902,11 @@ export class PortalAuthService {
   }
 
   /** ===== Collaborator standing ===== */
-  /** Enabled scopes of the shared tenant that the portal allow-lists admit. */
-  private liveScopes(): SharedScopeRecord[] {
+  /** Scopes of the shared tenant that the portal allow-lists admit, including disabled ones
+   * whose repository standing may supply operator authority. */
+  private candidateScopes(): SharedScopeRecord[] {
     const { allowedOrgs, allowedRepos } = this.portal;
     return this.store.listSharedScopes(this.tenantId).filter((scope) => {
-      if (!scope.enabled) return false;
       if (!allowedOrgs && !allowedRepos) return true;
       const full = `${scope.owner}/${scope.repository}`.toLowerCase();
       return (
@@ -912,20 +915,27 @@ export class PortalAuthService {
       );
     });
   }
-  private scopeAllowedNow(scope: PortalAuthorizedScope, live: SharedScopeRecord[]) {
-    return live.some((record) => record.scopeId === scope.scopeId);
+  private scopeAllowedNow(scope: PortalAuthorizedScope, candidates: SharedScopeRecord[]) {
+    return candidates.some(
+      (record) =>
+        record.scopeId === scope.scopeId &&
+        (record.enabled || operatorPermission(scope.permission)),
+    );
   }
-  /** Re-checks standing against a freshly read enabled scope set: it may have changed across an
-   * `await`, and an empty result must never be persisted or returned as a live session. */
+  /** Re-checks scope eligibility after an `await`. Disabled scopes never admit contributors. */
   private stillAdmitted(scopes: PortalAuthorizedScope[]): PortalAuthorizedScope[] {
-    const live = this.liveScopes();
-    return scopes.filter((scope) => this.scopeAllowedNow(scope, live));
+    const candidates = this.candidateScopes();
+    return scopes.filter((scope) => this.scopeAllowedNow(scope, candidates));
+  }
+  private configuredOperator(login: string): boolean {
+    return (
+      this.portal.operatorLogins?.some((entry) => entry.toLowerCase() === login.toLowerCase()) ===
+      true
+    );
   }
   private deriveRole(scopes: PortalAuthorizedScope[], login: string): PortalRole {
-    const operators = this.portal.operatorLogins?.map((entry) => entry.toLowerCase());
-    return scopes.some(
-      (scope) => scope.permission === 'admin' || scope.permission === 'maintain',
-    ) || operators?.includes(login.toLowerCase()) === true
+    return scopes.some((scope) => operatorPermission(scope.permission)) ||
+      this.configuredOperator(login)
       ? 'operator'
       : 'contributor';
   }
@@ -1017,20 +1027,21 @@ export class PortalAuthService {
         : undefined;
     return mapped ? authorized(mapped) : undefined;
   }
-  /** Verifies the GitHub identity and its standing on every enabled factory scope. */
+  /** Verifies the GitHub identity and standing, including potential disabled-scope operators. */
   private async verifyStanding(accessToken: string): Promise<Standing> {
     const user = await this.githubUser(accessToken);
-    const scopes = await mapLimit(this.liveScopes(), STANDING_CONCURRENCY, (scope) =>
+    const scopes = await mapLimit(this.candidateScopes(), STANDING_CONCURRENCY, (scope) =>
       this.scopeAccess(accessToken, user.githubLogin, scope),
     );
     return { ...user, scopes: scopes.filter((scope) => scope !== undefined) };
   }
   private async establish(accessToken: string): Promise<PortalLoginResult> {
     const standing = await this.verifyStanding(accessToken);
-    // The enabled scope set may have changed during the GitHub round trip: re-check before
-    // persisting, so an empty visible set can never yield a session.
+    // Scope eligibility may have changed during the GitHub round trip. Only an explicitly
+    // configured operator can authenticate without any admitted repository standing.
     const scopes = this.stillAdmitted(standing.scopes);
-    if (scopes.length === 0)
+    const role = this.deriveRole(scopes, standing.githubLogin);
+    if (scopes.length === 0 && role !== 'operator')
       throw forbidden('GitHub account has no standing on an enabled factory scope');
     const now = this.clock.now();
     const sessionId = newId();
@@ -1038,7 +1049,7 @@ export class PortalAuthService {
       sessionId,
       githubUserId: standing.githubUserId,
       githubLogin: standing.githubLogin,
-      role: this.deriveRole(scopes, standing.githubLogin),
+      role,
       scopes,
       tokenCiphertext: seal(this.tokenKey, accessToken, sessionId),
       createdAt: now.toISOString(),
@@ -1090,8 +1101,7 @@ export class PortalAuthService {
     stored: StoredSession,
     scopes: PortalAuthorizedScope[],
   ): PortalAuthenticatedSession {
-    const live = this.liveScopes();
-    const visible = scopes.filter((scope) => this.scopeAllowedNow(scope, live));
+    const visible = this.stillAdmitted(scopes);
     const session: PortalSession = {
       sessionId: stored.sessionId,
       githubUserId: stored.githubUserId,
@@ -1137,15 +1147,18 @@ export class PortalAuthService {
     if (stored.revokedAt !== null) throw unauthenticated('portal session revoked');
     if (Date.parse(stored.expiresAt) <= now.getTime())
       throw unauthenticated('portal session expired');
-    const live = this.liveScopes();
-    // Task §6: when no eligible scope remains the session is revoked, not merely denied.
-    if (live.length === 0) {
+    const candidates = this.candidateScopes();
+    const visible = stored.scopes.filter((scope) => this.scopeAllowedNow(scope, candidates));
+    const currentRole = this.deriveRole(visible, stored.githubLogin);
+    // Disabling the last scope must not lock out operators. Contributors still lose their
+    // session immediately when no enabled scope remains.
+    if (!candidates.some((scope) => scope.enabled) && currentRole !== 'operator') {
       this.revoke(stored, now.toISOString());
       throw forbidden('no enabled factory scope');
     }
-    const visible = stored.scopes.filter((scope) => this.scopeAllowedNow(scope, live));
     const due = now.getTime() - Date.parse(stored.verifiedAt) >= this.standingVerifyTtlMs;
-    if (!due && visible.length > 0) return this.present(stored, stored.scopes);
+    if (!due && (visible.length > 0 || currentRole === 'operator'))
+      return this.present(stored, stored.scopes);
     let accessToken: string;
     try {
       accessToken = open(this.tokenKey, stored.tokenCiphertext, stored.sessionId);
@@ -1165,16 +1178,18 @@ export class PortalAuthService {
       throw unauthenticated('portal session identity changed');
     }
     const verifiedAt = now.toISOString();
-    // Re-read the enabled scope set after the await: an empty result must not refresh a session.
+    // Re-evaluate operator eligibility from the current login and verified standing, never
+    // the stored role. Empty scopes are valid only while configured operator authority remains.
     const admitted = this.stillAdmitted(standing.scopes);
-    if (admitted.length === 0) {
+    const role = this.deriveRole(admitted, standing.githubLogin);
+    if (admitted.length === 0 && role !== 'operator') {
       this.revoke(stored, verifiedAt);
       throw forbidden('portal access has been revoked');
     }
     const updated: StoredSession = {
       ...stored,
       githubLogin: standing.githubLogin,
-      role: this.deriveRole(admitted, standing.githubLogin),
+      role,
       scopes: admitted,
       verifiedAt,
     };
