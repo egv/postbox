@@ -81,6 +81,7 @@ import { topologicalWaves } from './mission-control';
 import { hasSharedScopeAuthority } from './shared-authorization';
 import {
   FactoryRepositoriesService,
+  factoryRepositoryScopeId,
   type AuthenticateFactoryOperator,
 } from './factory-repositories';
 
@@ -584,8 +585,8 @@ export class FactoryOperatorService {
           {
             action: 'repository_onboard',
             targetType: 'scope',
-            targetId: body.repoScope.toLowerCase(),
-            detail: { scopeId: body.repoScope.toLowerCase() },
+            targetId: factoryRepositoryScopeId(body.repoScope),
+            detail: { scopeId: factoryRepositoryScopeId(body.repoScope) },
           },
           async () =>
             this.scopeView(await this.repositories.onboard(authenticate, body, correlation)),
@@ -1099,16 +1100,14 @@ export class FactoryOperatorService {
     input: FactoryOperatorInputs['factory_scope_upsert'],
   ): Promise<FactoryScope> {
     const fields = without(input, 'correlationId', 'requestId', 'expectedRevision');
-    const existing = this.store.getSharedScope(this.tenantId, input.scopeId);
     const scopeInput: ScopeGate = {
-      ...(existing ? this.scopeFields(existing) : {}),
       ...fields,
       contractVersion: '1.0',
       correlationId: correlation,
       requestId: input.requestId ?? newId(),
       expectedRevision: input.expectedRevision,
     };
-    await this.services.shared!.execute('scope_put', token, scopeInput);
+    await this.services.shared!.upsertOperatorScope(token, scopeInput);
     return this.scopeView(this.store.getSharedScope(this.tenantId, input.scopeId)!);
   }
 

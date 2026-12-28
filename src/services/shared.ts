@@ -1270,6 +1270,20 @@ export class SharedService {
     bearer: string | undefined,
     raw: unknown,
   ): Promise<unknown> {
+    return this.executeOperation(operation, bearer, raw);
+  }
+
+  /** Factory upserts retain stored policies without adding them to the caller's replay identity. */
+  async upsertOperatorScope(bearer: string | undefined, raw: unknown): Promise<unknown> {
+    return this.executeOperation('scope_put', bearer, raw, true);
+  }
+
+  private async executeOperation(
+    operation: SharedOperation,
+    bearer: string | undefined,
+    raw: unknown,
+    preserveStoredScopeFields = false,
+  ): Promise<unknown> {
     const { principal, credential } = this.authenticate(bearer);
     const input = parseSharedInput(operation, raw);
     // Repository identity I/O is outside the store transaction; all authority and
@@ -1387,7 +1401,11 @@ export class SharedService {
       );
       switch (operation) {
         case 'scope_put':
-          return this.scopePut(current.credential, input as SharedScopeInput);
+          return this.scopePut(
+            current.credential,
+            input as SharedScopeInput,
+            preserveStoredScopeFields,
+          );
         case 'grant_put':
           return this.grantPut(current.credential, input as SharedGrantInput);
         case 'host_register':
@@ -1654,10 +1672,34 @@ export class SharedService {
     return record;
   }
 
-  private scopePut(credential: SharedCredential, input: SharedScopeInput & SharedIssueGate) {
+  private scopePut(
+    credential: SharedCredential,
+    input: SharedScopeInput & SharedIssueGate,
+    preserveStoredFields = false,
+  ) {
     const { coordinationMode, pactTimeoutSeconds } = this.authorizeScope(credential, input);
     return this.replay(credential, 'scope_put', input, () => {
-      const record = this.writeScope(input, { coordinationMode, pactTimeoutSeconds });
+      // Merge only after replay lookup, while holding the write transaction. Resolved
+      // defaults and hidden policies belong to storage, not to the original request.
+      let writeInput = input;
+      if (preserveStoredFields) {
+        const stored = this.store.getSharedScope(this.tenantId, input.scopeId);
+        if (stored) {
+          const fields = { ...stored };
+          for (const key of [
+            'tenantId',
+            'revision',
+            'createdAt',
+            'updatedAt',
+            'mailboxes',
+            'environmentRepairs',
+          ])
+            Reflect.deleteProperty(fields, key);
+          writeInput = parseSharedInput('scope_put', { ...fields, ...input }) as SharedScopeInput &
+            SharedIssueGate;
+        }
+      }
+      const record = this.writeScope(writeInput, { coordinationMode, pactTimeoutSeconds });
       const {
         scopeId,
         revision,

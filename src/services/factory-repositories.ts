@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Value } from '@sinclair/typebox/value';
 import {
   FactoryRepositoryIdentitySchema,
@@ -22,6 +23,14 @@ export type AuthenticateFactoryOperator = () => SharedCredential;
 
 const repositoryKey = (identity: SharedRepositoryIdentity) =>
   `${identity.installationId}/${identity.repositoryId}`;
+
+/** Preserve existing IDs; long names use a distinct namespace within the 128-character limit. */
+export function factoryRepositoryScopeId(repoScope: string): string {
+  const canonical = repoScope.toLowerCase();
+  return canonical.length <= 128
+    ? canonical
+    : `github:${createHash('sha256').update(canonical).digest('hex')}`;
+}
 
 /** Repository discovery and defaults come only from current coordinator authority. */
 export class FactoryRepositoriesService {
@@ -180,7 +189,8 @@ export class FactoryRepositoriesService {
     input: FactoryOperatorInputs['factory_repository_onboard'],
     correlationId: string,
   ): Promise<SharedScopeRecord> {
-    const scopeId = input.repoScope.toLowerCase();
+    const canonicalRepoScope = input.repoScope.toLowerCase();
+    const scopeId = factoryRepositoryScopeId(canonicalRepoScope);
     const request = {
       scopeId,
       repoScope: input.repoScope,
@@ -203,7 +213,7 @@ export class FactoryRepositoriesService {
             github.resolveRepository(installationId, owner, repository),
           );
           const identity = this.identity(value, installationId);
-          if (`${identity.owner}/${identity.repository}`.toLowerCase() !== scopeId)
+          if (`${identity.owner}/${identity.repository}`.toLowerCase() !== canonicalRepoScope)
             throw new PostboxError('FORBIDDEN', 'repository identity mismatch');
           matches.push(identity);
         } catch (error) {

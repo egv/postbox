@@ -268,6 +268,98 @@ describe('factory repository operator transport', () => {
 });
 
 describe.each(['memory', 'sqlite'] as const)('%s factory repository mutations', (kind) => {
+  it.each(['service', 'http'] as const)(
+    'replays an immediate legacy upsert retry with omitted coordination defaults over %s',
+    async (transport) => {
+      const h = fixture(kind);
+      h.operator.scopeIds.push('legacy-created');
+      const input = {
+        scopeId: 'legacy-created',
+        ...existingIdentity,
+        integrationId: h.seed.integrationId,
+        eligibleLabel: h.seed.eligibleLabel,
+        allowedPoolIds: h.seed.allowedPoolIds,
+        plannerPoolIds: h.seed.plannerPoolIds,
+        requiredChecks: h.seed.requiredChecks,
+        maxConcurrent: h.seed.maxConcurrent,
+        enabled: true,
+        acceptedDesignReceiptId: h.seed.acceptedDesignReceiptId,
+        expectedRevision: 0,
+        requestId: 'legacy-create',
+      };
+      const app = transport === 'http' ? h.app() : undefined;
+      const upsert = async (payload = input) => {
+        if (!app)
+          return h.factory.execute('factory_scope_upsert', bearer, payload, 'legacy-create');
+        const response = await app.inject({
+          method: 'POST',
+          url: '/v1/factory/scopes/upsert',
+          headers: { authorization: `Bearer ${bearer}`, 'x-correlation-id': 'legacy-create' },
+          payload,
+        });
+        expect(response.statusCode).toBe(200);
+        return response.json();
+      };
+      const write = vi.spyOn(h.store, 'putSharedScope');
+      const first = await upsert();
+      expect(first).toMatchObject({
+        revision: 1,
+        coordinationMode: 'hybrid',
+        pactTimeoutSeconds: 600,
+      });
+      expect(await upsert()).toEqual(first);
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(h.store.getSharedScope(tenantId, input.scopeId)).toMatchObject({ revision: 1 });
+      await expect(
+        h.factory.execute(
+          'factory_scope_upsert',
+          bearer,
+          {
+            ...input,
+            eligibleLabel: 'different',
+          },
+          'legacy-create',
+        ),
+      ).rejects.toMatchObject({ code: 'CONFLICT' });
+    },
+  );
+
+  it('keeps legacy edit replay independent of hidden stored policies', async () => {
+    const h = fixture(kind);
+    const { scopes } = await h.factory.execute('factory_scopes_list', bearer, {}, 'list');
+    const scope = structuredClone(scopes[0]!);
+    for (const key of [
+      'repoScope',
+      'revision',
+      'createdAt',
+      'updatedAt',
+      'coordinationMode',
+      'pactTimeoutSeconds',
+    ])
+      Reflect.deleteProperty(scope, key);
+    const input = {
+      ...scope,
+      expectedRevision: 1,
+      eligibleLabel: 'approved',
+      requestId: 'legacy-policy-edit',
+    };
+    await h.factory.execute('factory_scope_upsert', bearer, input, 'legacy-policy-edit');
+    const stored = h.store.getSharedScope(tenantId, 'seed')!;
+    expect(stored).toMatchObject({ ...h.seed, revision: 2, eligibleLabel: 'approved' });
+    const updated = {
+      ...stored,
+      revision: 3,
+      verificationPolicy: { rules: [], policyVersion: 'new-policy' },
+    };
+    h.store.putSharedScope(updated);
+    const write = vi.spyOn(h.store, 'putSharedScope');
+    await expect(
+      h.factory.execute('factory_scope_upsert', bearer, input, 'legacy-policy-edit'),
+    ).resolves.toMatchObject({ scopeId: 'seed' });
+    expect(write).not.toHaveBeenCalled();
+    expect(h.store.getSharedScope(tenantId, 'seed')).toEqual(updated);
+  });
+
   it('onboards a server-resolved repository and replays its original result after later edits', async () => {
     const h = fixture(kind);
     const originalCredentials = structuredClone(h.shared.credentials);
