@@ -213,6 +213,41 @@ export async function probeCleanMergeTree({
   return { clean: false, conflictingPaths: [...new Set(entries.slice(0, recordsEnd))] };
 }
 
+export interface PeerRef {
+  runId: string;
+  ref: string;
+}
+
+export interface PeerConflict {
+  peerRunId: string;
+  paths: string[];
+}
+
+/**
+ * Probes already available peer refs, writing merge objects only. Missing refs
+ * (including unpushed peers) are skipped; operational Git failures propagate.
+ * Fetching refs and reporting conflicts are the caller's responsibility.
+ */
+export async function probePeerConflicts(
+  repositoryPath: string,
+  localSha: string,
+  peerRefs: readonly PeerRef[],
+): Promise<PeerConflict[]> {
+  if (!validSha(localSha)) throw new Error('Invalid Git commit SHA');
+  const conflicts: PeerConflict[] = [];
+  for (const { runId, ref } of peerRefs) {
+    const peerSha = await optionalGitRef(repositoryPath, ref);
+    if (!peerSha) continue;
+    const merge = await probeCleanMergeTree({
+      repoPath: repositoryPath,
+      baseRefOrSha: localSha,
+      headRefOrSha: peerSha,
+    });
+    if (!merge.clean) conflicts.push({ peerRunId: runId, paths: merge.conflictingPaths });
+  }
+  return conflicts;
+}
+
 async function dirty(cwd: string): Promise<boolean> {
   const { stdout } = await runGit(cwd, [
     'status',
