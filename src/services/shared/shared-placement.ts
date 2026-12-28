@@ -52,6 +52,7 @@ import {
 import { canonicalCrewPayload, type Store } from '../../store/store';
 import type { PlacementRulesResolver, SharedRunWithPlacement } from './shared-context';
 import { verificationGrantAllows } from './shared-verification-jobs';
+import { blockingCrossCrewDependencies } from './shared-cross-crew-dependencies';
 import {
   pinnedStageChecks,
   sha256,
@@ -256,6 +257,7 @@ const hasRole = (
   (role === 'qa' && authority.capabilities.includes('qa'));
 const assignmentRoles = {
   planning: 'planner',
+  coordination: 'planner',
   work: 'worker',
   review: 'reviewer',
   qa: 'qa',
@@ -414,8 +416,9 @@ export class SharedPlacement {
   constructor(
     private readonly store: Pick<
       Store,
-      'getCrewRun' | 'listSharedSessions' | 'listTasks' | 'getTask'
-    >,
+      'getCrewRun' | 'listSharedSessions' | 'listTasks' | 'getTask' | 'listCrossCrewDependencies'
+    > &
+      Partial<Pick<Store, 'getCrossCrewPact'>>,
     private readonly clock: Clock,
     private readonly config: SharedConfiguration,
     private readonly tenantId: string,
@@ -598,6 +601,7 @@ export class SharedPlacement {
     kind: Coordination.SharedAssignmentKind,
     taskId?: string,
   ): string[] {
+    if (kind === 'coordination') return [];
     if (kind === 'planning') return this.planningChecksOf(metadata);
     return pinnedStageChecks(metadata, kind, taskId);
   }
@@ -798,7 +802,7 @@ export class SharedPlacement {
       return undefined;
     }
     if (
-      options?.kind === 'planning' &&
+      (options?.kind === 'planning' || options?.kind === 'coordination') &&
       (!credential.permissions.includes('plan') || !scope.plannerPoolIds.includes(grant.poolId))
     ) {
       return undefined;
@@ -1251,6 +1255,24 @@ export class SharedPlacement {
         this.collaborators.workspaceKey(invitation.kind, invitation.taskId)
       ];
     if (pin && !session.workspaceIds.includes(pin)) return false;
+    if (invitation.kind === 'coordination') {
+      const pact =
+        invitation.pactId &&
+        this.store.getCrossCrewPact?.(this.tenantId, scope.scopeId, invitation.pactId);
+      return Boolean(
+        pact &&
+        ['proposed', 'countered'].includes(pact.state) &&
+        pact.round === invitation.pactRound &&
+        (pact.round === 1 ? pact.targetRunId : pact.proposerRunId) === metadata.runId &&
+        this.currentCandidateAuthority(scope, session, this.clock.now().getTime(), {
+          requireNotDraining: true,
+          role: 'planner',
+          kind: 'coordination',
+          workspaceId: pin,
+        })?.credential.id === credential.id,
+      );
+    }
+    const assignmentKind = invitation.kind;
     const nowMs = this.clock.now().getTime();
     const requiredChecks = this.requiredChecksForStage(
       metadata,
@@ -1286,7 +1308,7 @@ export class SharedPlacement {
       return this.evaluateSessionReadiness(
         scope.scopeId,
         metadata,
-        invitation.kind,
+        assignmentKind,
         requiredChecks,
         session,
         authority.grant.capabilities,
@@ -1303,6 +1325,10 @@ export class SharedPlacement {
       );
     if (invitation.kind === 'qa') {
       if (
+        // A later fallback blocks new QA admission, while the current owner can
+        // still replay its committed claim and receive an unacknowledged invitation.
+        (blockingCrossCrewDependencies(this.store, metadata, scope).length > 0 &&
+          !this.isOwnedActiveClaimedInvitation(metadata, session, invitation)) ||
         metadata.qaState !== 'in_qa' ||
         invitation.attempt !== metadata.qaAttempt ||
         invitation.reviewedIntegrationSha !== metadata.reviewedIntegrationSha ||

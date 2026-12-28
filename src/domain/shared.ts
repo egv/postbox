@@ -1,6 +1,14 @@
 import type { VerifiedDiffEntry } from './verification-diff';
 import type { GitHubClient, GitHubIssue } from '../adapters/github';
-import type { CrossCrewArbiterMode, CrossCrewDeclarations } from './cross-crew';
+import type {
+  CrossCrewArbiterMode,
+  CrossCrewDeclarations,
+  CrossCrewDeduplicateTerms,
+  CrossCrewDependencyTerms,
+  CrossCrewEscalationTerms,
+  CrossCrewPartitionTerms,
+  CrossCrewSharedContractTerms,
+} from './cross-crew';
 import type { ApprovedProfileManifest } from '../adapters/verification-profiles';
 import type { PipelineStage, ReviewFinding, SlotProgressPhase, WaitReason } from './wave1-types';
 import type {
@@ -429,6 +437,8 @@ export interface SharedInputs {
   host_register: SharedRegisterInput;
   heartbeat: SharedHeartbeatInput;
   blackboard: SharedBlackboardInput;
+  pact_propose: SharedPactProposeInput;
+  pact_respond: SharedPactRespondInput;
   status: SharedStatusInput;
   claim: SharedClaimInput;
   lease_renew: SharedLeaseRenewInput;
@@ -516,6 +526,8 @@ export interface SharedRunRecord {
   projection?: SharedGitHubProjection;
   planningAttempt: number;
   planningState: 'queued' | 'claimed' | 'planned' | 'suspect' | 'complete';
+  pactHolds?: Record<string, string[]>;
+  pactQuestions?: Record<string, string>;
   projectionState: 'pending' | 'confirmed' | 'uncertain' | 'blocked';
   dashboardCommentId?: string;
   taskLabels: Record<
@@ -539,6 +551,8 @@ export interface SharedRunRecord {
   waitReason?: WaitReason | 'waiting_on_verification_checks';
   ownerNeeded?: boolean;
   questions?: GitHubQuestionThread[];
+  /** The question that paused this run; an operator pause remains independent. */
+  pausedByQuestionId?: string;
   qaReports?: QaVerificationReport[];
   deliveryPr?: DeliveryPullRequest;
   /** Retained identities require readback before another create can be attempted. */
@@ -564,7 +578,7 @@ export interface SharedRunRecord {
   }>;
 }
 
-export type SharedAssignmentKind = 'planning' | 'work' | 'review' | 'qa';
+export type SharedAssignmentKind = 'planning' | 'coordination' | 'work' | 'review' | 'qa';
 export interface SharedCheck {
   name: string;
   status: 'pass' | 'fail' | 'pending';
@@ -615,6 +629,49 @@ export interface SharedExecutionIdentity {
   generation: number;
   processInstanceId: string;
 }
+
+/** Planner-authored terms never supply coordinator-owned participant snapshots. */
+type SharedPactTerms<T> = Omit<T, 'participants'> & { participants?: never };
+type SharedPactDependencyTerms = CrossCrewDependencyTerms & { dependentTaskId: string };
+export type SharedPactProposal =
+  | {
+      kind: 'sequence';
+      terms: SharedPactTerms<{ reason: string; dependencies: SharedPactDependencyTerms[] }>;
+    }
+  | {
+      kind: 'deduplicate';
+      terms: SharedPactTerms<Omit<CrossCrewDeduplicateTerms, 'dependencies'>> & {
+        dependencies?: SharedPactDependencyTerms[];
+      };
+    }
+  | { kind: 'partition'; terms: SharedPactTerms<CrossCrewPartitionTerms> }
+  | { kind: 'shared_contract'; terms: SharedPactTerms<CrossCrewSharedContractTerms> };
+
+/** Reusable provider output: the runner supplies all identity and fencing fields. */
+export type SharedPlannerPactResponse =
+  | { action: 'accept' | 'reject'; proposal?: never; escalation?: never }
+  | { action: 'counter'; proposal: SharedPactProposal; escalation?: never }
+  | {
+      action: 'escalate';
+      escalation: SharedPactTerms<CrossCrewEscalationTerms>;
+      proposal?: never;
+    };
+
+interface SharedPactAssignmentIdentity extends SharedEnvelope, SharedExecutionIdentity {
+  assignmentId: string;
+  token: string;
+}
+export interface SharedPactProposeInput extends SharedPactAssignmentIdentity {
+  expectedRevision: number;
+  targetRunId: string;
+  proposal: SharedPactProposal;
+}
+export type SharedPactRespondInput = SharedPactAssignmentIdentity &
+  SharedPlannerPactResponse & { pactId: string } & (
+    | { expectedState: 'proposed'; expectedRound: 1 }
+    | { expectedState: 'countered'; expectedRound: 2 }
+  );
+
 export type SharedClaimInput = SharedEnvelope &
   SharedExecutionIdentity & { invitationMessageId: string } & (
     | {
@@ -624,6 +681,17 @@ export type SharedClaimInput = SharedEnvelope &
         taskId?: never;
         expectedAttempt?: never;
         expectedSourceDigest?: never;
+        expectedIntegrationSha?: never;
+      }
+    | {
+        kind: 'coordination';
+        pactId: string;
+        expectedPactRound: 1 | 2;
+        taskId?: never;
+        expectedAttempt?: never;
+        expectedSourceDigest?: never;
+        expectedPlanningAttempt?: never;
+        designReviewReceiptId?: never;
         expectedIntegrationSha?: never;
       }
     | {
@@ -676,6 +744,16 @@ export type SharedLeaseRenewInput = SharedEnvelope &
         attempt?: never;
         expectedIntegrationSha?: never;
         processState: 'running' | 'waiting';
+      }
+    | {
+        kind: 'coordination';
+        pactId: string;
+        pactRound: 1 | 2;
+        taskId?: never;
+        attempt?: never;
+        planningAttempt?: never;
+        expectedIntegrationSha?: never;
+        processState: 'running';
       }
     | {
         kind: 'work' | 'review';
@@ -828,6 +906,8 @@ export interface SharedInvitationRecord {
   taskId?: string;
   attempt?: number;
   planningAttempt?: number;
+  pactId?: string;
+  pactRound?: 1 | 2;
   sourceDigest?: string;
   reviewedIntegrationSha?: string;
   checksDigest?: string;
@@ -858,6 +938,8 @@ export interface SharedAssignmentRecord {
   taskId?: string;
   attempt?: number;
   planningAttempt?: number;
+  pactId?: string;
+  pactRound?: 1 | 2;
   credentialId: string;
   userId: string;
   poolId: string;
@@ -873,6 +955,8 @@ export interface SharedAssignmentRecord {
   renewSequence: number;
   progressSequence: number;
   progressDigest: string | null;
+  /** Last authenticated process state; used only for parked Planner admission. */
+  processState?: 'running' | 'waiting';
   progress?: SharedProgressReport & { lastProgressAt: string };
   leaseExpiresAt: string;
   renewBy: string;

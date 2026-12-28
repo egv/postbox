@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { newId } from '../../src/domain/ids';
 import { canonicalCrewPayload } from '../../src/store/store';
 import { sharedServiceAccess } from '../../src/services/shared-access';
+import { inProcessFetch } from './in-process-fetch';
 import {
   sharedHarness,
   tenant,
@@ -53,8 +54,12 @@ export interface Invitation {
   sourceDigest?: string;
   checksDigest?: string;
 }
-export async function coordinationHarness(kind: 'memory' | 'sqlite', planning = false) {
-  const h = await sharedHarness(kind);
+export async function coordinationHarness(
+  kind: 'memory' | 'sqlite',
+  planning = false,
+  options: { inProcess?: boolean } = {},
+) {
+  const h = await sharedHarness(kind, options);
   const files = new Map<string, string>();
   const artifacts = createServer(async (request, response) => {
     const path = files.get(request.url ?? '');
@@ -71,18 +76,38 @@ export async function coordinationHarness(kind: 'memory' | 'sqlite', planning = 
       response.end();
     }
   });
-  artifacts.listen(0, '127.0.0.1');
-  await once(artifacts, 'listening');
-  const address = artifacts.address();
-  if (!address || typeof address === 'string') throw new Error('artifact fixture missing address');
-  const origin = `http://127.0.0.1:${address.port}`;
+  const artifactRoute = options.inProcess
+    ? inProcessFetch(async (request) => {
+        const path = files.get(new URL(request.url).pathname);
+        if (!path) return new Response(null, { status: 404 });
+        try {
+          return new Response(new Uint8Array(await readFile(path)), {
+            headers: { 'content-type': 'application/octet-stream' },
+          });
+        } catch {
+          return new Response(null, { status: 500 });
+        }
+      })
+    : undefined;
+  let origin = artifactRoute?.origin ?? '';
+  if (!options.inProcess) {
+    artifacts.listen(0, '127.0.0.1');
+    await once(artifacts, 'listening');
+    const address = artifacts.address();
+    if (!address || typeof address === 'string')
+      throw new Error('artifact fixture missing address');
+    origin = `http://127.0.0.1:${address.port}`;
+  }
   const close = async () => {
     try {
-      artifacts.closeAllConnections();
-      await new Promise<void>((resolve, reject) =>
-        artifacts.close((error) => (error ? reject(error) : resolve())),
-      );
+      if (artifacts.listening) {
+        artifacts.closeAllConnections();
+        await new Promise<void>((resolve, reject) =>
+          artifacts.close((error) => (error ? reject(error) : resolve())),
+        );
+      }
     } finally {
+      artifactRoute?.close();
       await h.close();
     }
   };

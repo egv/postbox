@@ -26,6 +26,7 @@ import {
   stageVerificationGateBlocked,
 } from './shared-verification-authority';
 import { gitSha, validateQaStageAcceptedProofs } from './shared-verification-proofs';
+import { blockingCrossCrewDependencies } from './shared-cross-crew-dependencies';
 
 function projectedChildIssueNumbers(projection?: Coordination.SharedGitHubProjection): number[] {
   if (!projection) return [];
@@ -138,6 +139,8 @@ export class SharedDelivery {
   ) {
     const now = this.clock.now().toISOString();
     const { metadata, coordination, run } = context;
+    if (blockingCrossCrewDependencies(this.store, metadata, context.scope).length)
+      throw new PostboxError('DEPENDENCY_BLOCKED', 'Run is waiting on cross-crew dependencies');
     const taskCount = this.store.listTasks(run.id).length;
     if (
       stageVerificationGateBlocked(metadata, 'qa') &&
@@ -185,6 +188,7 @@ export class SharedDelivery {
       pin.integrationSha === pin.baseSha ||
       pin.integrationBranch !== 'postbox/run-' + run.id ||
       !tasks.length ||
+      blockingCrossCrewDependencies(this.store, metadata, scope).length > 0 ||
       tasks.some(
         (task) =>
           !this.collaborators.accepted(metadata, scope, task) ||
@@ -572,7 +576,11 @@ export class SharedDelivery {
     let checksFailed = false;
     let mergeCommitSha: string | undefined;
     try {
-      if (shouldAutoMerge && github.mergePullRequestIfReady) {
+      if (
+        shouldAutoMerge &&
+        github.mergePullRequestIfReady &&
+        !blockingCrossCrewDependencies(this.store, metadata, scope).length
+      ) {
         const mergeResult = await github.mergePullRequestIfReady(
           scope,
           {
@@ -580,7 +588,14 @@ export class SharedDelivery {
             expectedHeadSha: pr.headSha,
             mergeMethod: 'squash',
           },
-          authorize,
+          () => {
+            const current = authorize();
+            if (blockingCrossCrewDependencies(this.store, current.metadata, current.scope).length)
+              throw new PostboxError(
+                'DEPENDENCY_BLOCKED',
+                'Run is waiting on cross-crew dependencies',
+              );
+          },
         );
         if (mergeResult.merged) {
           merged = true;

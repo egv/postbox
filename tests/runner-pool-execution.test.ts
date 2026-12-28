@@ -40,6 +40,7 @@ import { registerPoolJoinRoutes } from '../src/http/routes/pool-join';
 import { PoolInvitesService } from '../src/services/pool-invites';
 import { canonicalCrewPayload } from '../src/store/store';
 import { coordinationHarness } from './helpers/shared-026.coordination';
+import { inProcessApp, inProcessFetch } from './helpers/in-process-fetch';
 import { envelope, hash, tenant, tokens } from './helpers/shared-026';
 
 const execute = promisify(execFile);
@@ -53,8 +54,8 @@ async function git(cwd: string, ...args: string[]) {
   ).stdout.trim();
 }
 
-async function fixture(planning = false) {
-  const h = await coordinationHarness('memory', planning);
+async function fixture(planning = false, options: { inProcess?: boolean } = {}) {
+  const h = await coordinationHarness('memory', planning, options);
   const repository = join(h.root, 'FleetOS');
   const remoteUrl = join(h.root, 'remote.git');
   await mkdir(repository);
@@ -70,11 +71,22 @@ async function fixture(planning = false) {
     response.statusCode = value === undefined ? 404 : 200;
     response.end(value);
   });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const address = server.address();
-  if (!address || typeof address === 'string') throw new Error('missing artifact listener');
-  const origin = `http://127.0.0.1:${address.port}`;
+  const artifactRoute = options.inProcess
+    ? inProcessFetch(async (request) => {
+        const value = artifacts.get(decodeURI(new URL(request.url).pathname));
+        return new Response(value === undefined ? null : new Uint8Array(Buffer.from(value)), {
+          status: value === undefined ? 404 : 200,
+        });
+      })
+    : undefined;
+  let origin = artifactRoute?.origin ?? '';
+  if (!options.inProcess) {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('missing artifact listener');
+    origin = `http://127.0.0.1:${address.port}`;
+  }
   h.services.config.shared!.artifactOrigins!.push(origin);
   const publishArtifacts: NonNullable<TurnkeyRunnerOptions['publishArtifacts']> = async (
     source,
@@ -90,6 +102,7 @@ async function fixture(planning = false) {
   };
 
   const app = buildApp(h.services);
+  const coordinatorRoute = options.inProcess ? inProcessApp(app) : undefined;
   let unavailableQuotaResponses = 0;
   let rejectReview = false;
   let lostReviewResponses = 0;
@@ -137,7 +150,7 @@ async function fixture(planning = false) {
   registerPoolJoinRoutes(
     app,
     new PoolInvitesService({
-      coordinatorUrl: h.baseUrl,
+      coordinatorUrl: coordinatorRoute?.origin ?? h.baseUrl,
       binaryBaseUrl: origin,
       clock: h.clock,
       store: h.store,
@@ -148,7 +161,9 @@ async function fixture(planning = false) {
       verifyGitHubIdentity: async () => null,
     }),
   );
-  const coordinatorUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+  const coordinatorUrl =
+    coordinatorRoute?.origin ?? (await app.listen({ host: '127.0.0.1', port: 0 }));
+  if (options.inProcess) await app.ready();
   const runners: SharedRunner[] = [];
   async function runner(
     user: 'alice' | 'bob',
@@ -215,10 +230,17 @@ async function fixture(planning = false) {
   }
   const close = async () => {
     await Promise.all(runners.map((runner) => runner.stop()));
-    await app.close();
-    server.closeAllConnections();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    await h.close();
+    try {
+      await app.close();
+      if (server.listening) {
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+      await h.close();
+    } finally {
+      coordinatorRoute?.close();
+      artifactRoute?.close();
+    }
   };
   return {
     h,
@@ -685,8 +707,8 @@ describe('Planner project blackboard prompt with a fake spawner', () => {
     expect(prompt).toContain('proposal and individual tasks');
     for (const field of ['territory', 'contracts', 'peerRelations', 'targetRunId', 'taskKeys'])
       expect(prompt).toContain(field);
-    for (const kind of ['sequence', 'deduplicate']) expect(prompt).toContain(kind);
-    for (const kind of ['partition', 'shared_contract']) expect(prompt).not.toContain(kind);
+    for (const kind of ['sequence', 'deduplicate', 'partition', 'shared_contract'])
+      expect(prompt).toContain(kind);
     expect(prompt).toContain('intent');
   }
 
@@ -14065,9 +14087,9 @@ async function seedQaTurnkeyFixture(f: Awaited<ReturnType<typeof fixture>>) {
 }
 
 it('integrated QA full-suite precheck: pass evidence replaces prompt, keeps role isolation and off-path unchanged', async () => {
-  const f = await fixture();
-  const qaF = await fixture();
-  const offF = await fixture();
+  const f = await fixture(false, { inProcess: true });
+  const qaF = await fixture(false, { inProcess: true });
+  const offF = await fixture(false, { inProcess: true });
   try {
     const verifyQaFullSuite = vi.fn(async (_slot: unknown, sha: string) => qaPassResult(sha));
     const verify = vi.fn(async (_slot: unknown, _sha: string) => {});
@@ -14204,7 +14226,7 @@ it('integrated QA full-suite precheck: real postboxChecks failure parses into Sh
     },
   ] as const;
   for (const c of cases) {
-    const f = await fixture();
+    const f = await fixture(false, { inProcess: true });
     const prevPath = process.env.PATH;
     try {
       const { qaSha } = await seedQaTurnkeyFixture(f);
@@ -14214,10 +14236,11 @@ it('integrated QA full-suite precheck: real postboxChecks failure parses into Sh
       await writeFile(
         podman,
         `#!${process.execPath}
+const { writeSync } = require('node:fs');
 process.stdin.resume();
 process.stdin.on("end", () => {
-  process.stderr.write("\\x1b[31mFAIL\\x1b[39m  ./tests//integration/./shared-026.store.test.ts > s\\n");
-  process.stdout.write(" Test Files  1 failed | 11 passed | 1 skipped (13)\\n      Tests  2 failed | 97 passed | 2 skipped (101)\\n");
+  writeSync(2, "\\x1b[31mFAIL\\x1b[39m  ./tests//integration/./shared-026.store.test.ts > s\\n");
+  writeSync(1, " Test Files  1 failed | 11 passed | 1 skipped (13)\\n      Tests  2 failed | 97 passed | 2 skipped (101)\\n");
   process.exit(26);
 });
 `,
@@ -14238,7 +14261,9 @@ process.stdin.on("end", () => {
       );
       await qaRunner.step();
       await qaRunner.settle();
-      expect(capturedPrompt).toContain(`completed Vitest assertion failures on ${qaSha}`);
+      expect(capturedPrompt, JSON.stringify(qaRunner.events)).toContain(
+        `completed Vitest assertion failures on ${qaSha}`,
+      );
       expect(capturedPrompt).toContain('tests/integration/shared-026.store.test.ts');
       expect(capturedPrompt).toContain('failed criterion name or finding detail');
       expect(capturedPrompt).not.toContain('changed/task-named test files');
@@ -14257,8 +14282,8 @@ process.stdin.on("end", () => {
 }, 30_000);
 
 it('integrated QA full-suite precheck: output digest advances renew progressSequence while silence/fenced jobs do not, and errors/mismatches skip provider', async () => {
-  const f = await fixture();
-  const errF = await fixture();
+  const f = await fixture(false, { inProcess: true });
+  const errF = await fixture(false, { inProcess: true });
   try {
     const { qaSha } = await seedQaTurnkeyFixture(f);
     let emitDigest: ((digest: string) => void) | undefined;

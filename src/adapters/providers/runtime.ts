@@ -3,6 +3,8 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { constants } from 'node:fs';
 import { access, lstat, realpath, stat } from 'node:fs/promises';
 import { delimiter, extname, isAbsolute, join } from 'node:path';
+import { PlannerPactResponseSchema } from '../../contracts/pact-contracts';
+import { conforms } from '../../contracts/validation';
 import { accumulateTokenUsage, StepRingBuffer } from '../../domain/step-telemetry';
 import type { NativeStepInput, TokenUsageSample } from '../../domain/step-telemetry';
 import type {
@@ -135,6 +137,10 @@ export function workerResumeId(turn: ProviderTurnRequest): string | null {
 
 export function isReview(turn: ProviderTurnRequest): boolean {
   return turn.role === 'reviewer' || turn.role === 'qa';
+}
+
+export function isCoordination(turn: ProviderTurnRequest): boolean {
+  return turn.role === 'planner' && turn.mode === 'coordination';
 }
 
 export async function checkedCwd(cwd: string): Promise<string> {
@@ -427,9 +433,15 @@ export function validatedOutcome(
   role: ProviderTurnRequest['role'],
   value: unknown,
   allowNoAction = false,
+  mode?: ProviderTurnRequest['mode'],
 ) {
   value = parseOutcomeJson(value);
   const outcome = record(value);
+  if (mode === 'coordination') {
+    if (role !== 'planner' || !outcome || !conforms(PlannerPactResponseSchema, outcome))
+      throw new InvalidProviderOutcome(`${provider} did not return a structured ${role} outcome`);
+    return outcome;
+  }
   const valid =
     outcome &&
     (role === 'planner'
@@ -581,7 +593,7 @@ export class StreamingDriver implements ProviderDriver {
           sessionId: session,
           outcome: this.protocol.validateOutcome
             ? this.protocol.validateOutcome(turn, outcome)
-            : validatedOutcome(this.id, turn.role, outcome, turn.allowNoAction),
+            : validatedOutcome(this.id, turn.role, outcome, turn.allowNoAction, turn.mode),
           ...(progress.tokenUsage ? { tokenUsage: progress.tokenUsage } : {}),
         };
       }

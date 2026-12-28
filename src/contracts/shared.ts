@@ -5,7 +5,12 @@ import catalog from '../../specs/026-github-crosshost-crews/contracts/mcp.schema
 import type { CrossCrewDeclarations } from '../domain/cross-crew';
 import { PostboxError } from '../domain/errors';
 import { isValidCheckId } from '../domain/placement-rules';
-import type { SharedInputs, SharedOperation, SharedTacticalDecisionInput } from '../domain/shared';
+import type {
+  SharedInputs,
+  SharedOperation,
+  SharedPactProposal,
+  SharedTacticalDecisionInput,
+} from '../domain/shared';
 import { normalizeTerritory } from '../domain/territory';
 import {
   sharedCatalog,
@@ -177,6 +182,17 @@ function normalizedDeclarations<T extends CrossCrewDeclarations>(input: T): T {
     : { ...normalized, peerRelations: input.peerRelations.map(normalizedTerritory) };
 }
 
+function normalizedPactProposal(proposal: SharedPactProposal): SharedPactProposal {
+  if (proposal.kind !== 'partition') return proposal;
+  return {
+    ...proposal,
+    terms: {
+      ...proposal.terms,
+      partitions: proposal.terms.partitions.map(normalizedTerritory),
+    },
+  };
+}
+
 const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function hasValidVerificationPolicyKeys(input: unknown): boolean {
@@ -237,6 +253,18 @@ export function parseSharedInput<K extends SharedOperation>(
       ...amendment,
       newTasks: amendment.newTasks.map(normalizedDeclarations),
     } as SharedInputs[K];
+  }
+  if (operation === 'pact_propose') {
+    const request = input as SharedInputs['pact_propose'];
+    return { ...request, proposal: normalizedPactProposal(request.proposal) } as SharedInputs[K];
+  }
+  if (operation === 'pact_respond') {
+    const response = input as SharedInputs['pact_respond'];
+    return (
+      response.action === 'counter'
+        ? { ...response, proposal: normalizedPactProposal(response.proposal) }
+        : response
+    ) as SharedInputs[K];
   }
   return input as SharedInputs[K];
 }

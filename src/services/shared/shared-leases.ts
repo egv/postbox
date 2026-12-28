@@ -139,6 +139,7 @@ type LeasesStore = Pick<
   | 'insertCrewMember'
   | 'listSharedRuns'
   | 'transaction'
+  | 'getCrossCrewPact'
   | 'getTask'
   | 'updateTask'
   | 'listTasks'
@@ -372,13 +373,16 @@ export class SharedLeases<AssignmentView> {
       );
   }
 
-  heldCapacityUnits(filter: { poolId?: string; hostId?: string; runId?: string }): number {
+  heldCapacityUnits(
+    filter: { poolId?: string; hostId?: string; runId?: string },
+    ignoredAssignmentIds: ReadonlySet<string> = new Set(),
+  ): number {
     let count = 0;
     for (const run of this.store.listSharedRuns(this.tenantId)) {
       const coord = run.coordination;
       if (!coord) continue;
       for (const a of coord.assignments) {
-        if (!this.held(a)) continue;
+        if (!this.held(a) || ignoredAssignmentIds.has(a.assignmentId)) continue;
         if (filter.poolId !== undefined && a.poolId !== filter.poolId) continue;
         if (filter.hostId !== undefined && a.hostId !== filter.hostId) continue;
         if (filter.runId !== undefined && a.runId !== filter.runId) continue;
@@ -409,13 +413,44 @@ export class SharedLeases<AssignmentView> {
       .listSharedRuns(this.tenantId)
       .flatMap((run) => run.coordination?.assignments ?? [])
       .filter((a) => this.held(a));
+    // Coordination is control work. A parked Planner may retain its lease and
+    // wake invitations while this session handles a pact; executable work keeps
+    // all its capacity and workspace reservations.
+    const parked = new Set(
+      kind === 'coordination' &&
+        context.metadata.planningState === 'planned' &&
+        !this.collaborators
+          .changes(context.run.id)
+          .some(
+            (change) =>
+              change.view.state === 'approved' ||
+              (change.view.state === 'pending' &&
+                change.blocker.classification === 'in_scope_prerequisite'),
+          )
+        ? all
+            .filter(
+              (a) =>
+                a.kind === 'planning' &&
+                a.state === 'active' &&
+                a.processState === 'waiting' &&
+                !this.leaseExpired(a) &&
+                a.runId === context.run.id &&
+                a.sessionId === session.sessionId &&
+                a.generation === session.generation &&
+                a.poolId === session.poolId &&
+                a.hostId === session.hostId &&
+                a.userId === credential.userId,
+            )
+            .map((a) => a.assignmentId)
+        : [],
+    );
     const heldVjobs = this.heldVerificationGenerations();
     if (
-      this.heldCapacityUnits({ poolId: session.poolId }) >=
+      this.heldCapacityUnits({ poolId: session.poolId }, parked) >=
         Math.min(grant.maxConcurrent, credential.maxConcurrent) ||
-      this.heldCapacityUnits({ poolId: session.poolId, hostId: session.hostId }) >=
+      this.heldCapacityUnits({ poolId: session.poolId, hostId: session.hostId }, parked) >=
         session.maxConcurrent ||
-      this.heldCapacityUnits({ runId: context.run.id }) >= context.scope.maxConcurrent
+      this.heldCapacityUnits({ runId: context.run.id }, parked) >= context.scope.maxConcurrent
     )
       throw new PostboxError('CAPACITY_EXCEEDED', 'pool, host or run capacity unavailable');
     const pinned = context.coordination.replacementWorkspaces?.[this.workspaceKey(kind, taskId)];
@@ -430,7 +465,10 @@ export class SharedLeases<AssignmentView> {
         (!pinned || w.id === pinned) &&
         !all.some(
           (a) =>
-            a.poolId === session.poolId && a.hostId === session.hostId && a.workspaceId === w.id,
+            !parked.has(a.assignmentId) &&
+            a.poolId === session.poolId &&
+            a.hostId === session.hostId &&
+            a.workspaceId === w.id,
         ) &&
         !heldVjobs.some(
           ({ gen }) =>
@@ -560,6 +598,11 @@ export class SharedLeases<AssignmentView> {
     );
     if (!invitation || invitation.kind !== input.kind || invitation.state === 'retired')
       throw new PostboxError('STALE_ASSIGNMENT', 'invitation is not current');
+    if (input.kind === 'coordination') {
+      if (invitation.pactId !== input.pactId || invitation.pactRound !== input.expectedPactRound)
+        throw new PostboxError('STALE_ASSIGNMENT', 'pact invitation changed');
+      this.currentPact(context, input.pactId, input.expectedPactRound);
+    }
     reject(
       this.collaborators.eligible(
         credential,
@@ -586,9 +629,10 @@ export class SharedLeases<AssignmentView> {
       )
         throw new PostboxError('STALE_ASSIGNMENT', 'QA attempt or integration SHA changed');
     } else if (
-      invitation.taskId !== input.taskId ||
-      invitation.attempt !== input.expectedAttempt ||
-      (input.kind === 'review' && invitation.sourceDigest !== input.expectedSourceDigest)
+      input.kind !== 'coordination' &&
+      (invitation.taskId !== input.taskId ||
+        invitation.attempt !== input.expectedAttempt ||
+        (input.kind === 'review' && invitation.sourceDigest !== input.expectedSourceDigest))
     )
       throw new PostboxError('STALE_ASSIGNMENT', 'task/source attempt changed');
     if (
@@ -835,12 +879,14 @@ export class SharedLeases<AssignmentView> {
           scopeId: context.scope.scopeId,
           ...(input.kind === 'planning'
             ? { planningAttempt: input.expectedPlanningAttempt, designAuthorization: design }
-            : input.kind === 'qa'
-              ? {
-                  attempt: input.expectedAttempt,
-                  reviewedIntegrationSha: input.expectedIntegrationSha,
-                }
-              : { taskId: task!.id, attempt: task!.attempt }),
+            : input.kind === 'coordination'
+              ? { pactId: input.pactId, pactRound: input.expectedPactRound }
+              : input.kind === 'qa'
+                ? {
+                    attempt: input.expectedAttempt,
+                    reviewedIntegrationSha: input.expectedIntegrationSha,
+                  }
+                : { taskId: task!.id, attempt: task!.attempt }),
           credentialId: credential.id,
           userId: credential.userId,
           poolId: session.poolId,
@@ -856,6 +902,7 @@ export class SharedLeases<AssignmentView> {
           renewSequence: 0,
           progressSequence: 0,
           progressDigest: null,
+          processState: 'running',
           leaseExpiresAt: new Date(now + 60_000).toISOString(),
           renewBy: new Date(now + 20_000).toISOString(),
           noProgressDeadlineAt: new Date(
@@ -865,7 +912,10 @@ export class SharedLeases<AssignmentView> {
             now + (this.config.leasePolicy?.continuousMs ?? 14_400_000),
           ).toISOString(),
           state: 'active',
-          requiredChecks: [...this.collaborators.requiredChecks(context.metadata, context.scope)],
+          requiredChecks:
+            input.kind === 'coordination'
+              ? []
+              : [...this.collaborators.requiredChecks(context.metadata, context.scope)],
           ...(input.kind === 'review'
             ? { sourceDigest: outcome!.sourceDigest, checksDigest: outcome!.checksDigest }
             : {}),
@@ -909,18 +959,22 @@ export class SharedLeases<AssignmentView> {
                     scopeId: context.scope.scopeId,
                     runId: input.runId,
                     kind:
-                      input.kind === 'qa'
-                        ? 'qa_assigned'
-                        : input.kind === 'work'
-                          ? 'assignment'
-                          : 'review_assigned',
+                      input.kind === 'coordination'
+                        ? 'coordination_assigned'
+                        : input.kind === 'qa'
+                          ? 'qa_assigned'
+                          : input.kind === 'work'
+                            ? 'assignment'
+                            : 'review_assigned',
                     summary: 'Authoritative ' + input.kind + ' assignment',
-                    ...(input.kind === 'qa'
-                      ? {
-                          attempt: input.expectedAttempt,
-                          reviewedIntegrationSha: input.expectedIntegrationSha,
-                        }
-                      : { taskId: task!.id, attempt: task!.attempt }),
+                    ...(input.kind === 'coordination'
+                      ? { pactId: input.pactId, pactRound: input.expectedPactRound }
+                      : input.kind === 'qa'
+                        ? {
+                            attempt: input.expectedAttempt,
+                            reviewedIntegrationSha: input.expectedIntegrationSha,
+                          }
+                        : { taskId: task!.id, attempt: task!.attempt }),
                     assignmentId: assignment.assignmentId,
                     generation: session.generation,
                     assignmentKind: input.kind,
@@ -941,6 +995,24 @@ export class SharedLeases<AssignmentView> {
     );
   }
 
+  private currentPact(context: SharedRunContext, pactId: string, pactRound: 1 | 2) {
+    const pact = this.store.getCrossCrewPact(this.tenantId, context.scope.scopeId, pactId);
+    if (
+      !pact ||
+      pact.round !== pactRound ||
+      !(
+        (pact.state === 'proposed' && pact.round === 1) ||
+        (pact.state === 'countered' && pact.round === 2)
+      ) ||
+      (pact.round === 1 ? pact.targetRunId : pact.proposerRunId) !== context.run.id
+    )
+      throw new PostboxError(
+        'STALE_ASSIGNMENT',
+        'pact state, round or responding participant changed',
+      );
+    return pact;
+  }
+
   currentAssignment(
     credential: SharedCredential,
     input: Coordination.SharedExecutionIdentity & {
@@ -950,6 +1022,8 @@ export class SharedLeases<AssignmentView> {
       attempt?: number;
       planningAttempt?: number;
       expectedIntegrationSha?: string;
+      pactId?: string;
+      pactRound?: 1 | 2;
     },
     kind: Coordination.SharedAssignmentKind,
     terminal?: 'completed' | 'reviewed',
@@ -1005,6 +1079,13 @@ export class SharedLeases<AssignmentView> {
       );
       if (canonicalCrewPayload(design) !== canonicalCrewPayload(assignment.designAuthorization))
         throw new PostboxError('DESIGN_NOT_ACCEPTED', 'design authorization changed');
+    } else if (kind === 'coordination') {
+      if (input.pactId !== assignment.pactId || input.pactRound !== assignment.pactRound)
+        throw new PostboxError('STALE_ASSIGNMENT', 'pact assignment changed');
+      // Completed coordination assignments can authenticate an already committed
+      // response receipt, just as completed work authenticates outcome replay.
+      if (assignment.state !== 'completed')
+        this.currentPact(context, assignment.pactId!, assignment.pactRound!);
     } else if (kind === 'qa') {
       if (
         input.attempt !== assignment.attempt ||
@@ -1099,6 +1180,7 @@ export class SharedLeases<AssignmentView> {
         } else if (idlePlannedStandby) {
           assignment.noProgressDeadlineAt = new Date(now + noProgressWindow).toISOString();
         }
+        assignment.processState = input.processState;
         assignment.progressSequence = input.progressSequence;
         assignment.progressDigest = input.progressDigest ?? null;
         assignment.leaseRevision++;
@@ -1144,7 +1226,15 @@ export class SharedLeases<AssignmentView> {
     assignment.updatedAt = at;
     const { coordination } = context;
     const member = this.store.getCrewMember(this.tenantId, assignment.memberId)!;
-    this.store.updateCrewMember({ ...member, state: 'dead', currentActivity: reason });
+    if (
+      !coordination.assignments.some(
+        (other) =>
+          other.assignmentId !== assignment.assignmentId &&
+          other.memberId === assignment.memberId &&
+          this.held(other),
+      )
+    )
+      this.store.updateCrewMember({ ...member, state: 'dead', currentActivity: reason });
     const invitation = coordination.invitations.find(
       ({ messageId }) => messageId === assignment.invitationMessageId,
     );

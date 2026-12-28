@@ -1,0 +1,613 @@
+import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ClaudeCodeDriver } from '../../src/adapters/providers/claude-code';
+import { SharedRunner, type RunnerConfiguration } from '../../src/adapters/shared-runner';
+import type { WorktreeSlot, WorktreeSlotPool } from '../../src/adapters/worktree-slots';
+import { loadConfig } from '../../src/config/config';
+import { sharedCatalog } from '../../src/contracts/shared';
+import { FakeClock } from '../../src/domain/clock';
+import type { SharedConfiguration, SharedPlannerProposal } from '../../src/domain/shared';
+import { buildApp } from '../../src/http/app';
+import { buildServices } from '../../src/services/container';
+import { MemoryStore } from '../../src/store/memory';
+import { SqliteStore } from '../../src/store/sqlite/sqlite-store';
+import type { Store } from '../../src/store/store';
+import { installPactQuestionProjection } from '../helpers/cross-crew-pact-059';
+import {
+  envelope,
+  grantInput,
+  hash,
+  scopeInput,
+  tenant,
+  tokens,
+  workspace,
+} from '../helpers/shared-026';
+
+type RunnerInternals = {
+  pool: WorktreeSlotPool;
+  prepareTurnkeyRun: SharedRunner['prepareTurnkeyRun'];
+};
+
+const cleanups: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  for (const close of cleanups.splice(0).reverse()) await close();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+async function harness(kind: 'memory' | 'sqlite', oneSlotPerHost = false) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'postbox-runner-coordination-')));
+  const store: Store = kind === 'memory' ? new MemoryStore() : new SqliteStore(join(root, 'db'));
+  const clock = new FakeClock(new Date('2026-12-20T12:00:00.000Z'));
+  const workspaces = [workspace, { ...workspace, id: 'planner-2' }, { ...workspace, id: 'worker' }];
+  const manifestDigest = hash('accepted design');
+  const identity = { installationId: '10', repositoryId: '20', owner: 'owner', repository: 'repo' };
+  // Admission reads only these methods; no network or listener is used.
+  const github: Pick<
+    NonNullable<SharedConfiguration['github']>,
+    'verifyRepository' | 'getIssue'
+  > = {
+    verifyRepository: async () => identity,
+    getIssue: async (_scope, number) => ({
+      id: String(number),
+      number,
+      title: number === 30 ? 'Billing schema' : 'Billing consumer',
+      body: 'Private full issue context',
+      labels: ['crew'],
+      state: 'open',
+      pullRequest: false,
+      appCreator: false,
+    }),
+  };
+  const config: SharedConfiguration = {
+    collaborationId: 'collaboration',
+    keyId: 'test-key',
+    replayKey: Buffer.alloc(32, 7),
+    credentials: (['operator', 'contributor'] as const).map((id) => ({
+      id,
+      audience: 'shared-v1',
+      tokenHash: hash(tokens[id]),
+      userId: id,
+      poolId: id === 'operator' ? null : 'pool-a',
+      scopeIds: id === 'operator' ? ['scope', 'other-scope'] : ['scope'],
+      permissions: id === 'operator' ? ['operator', 'audit'] : ['contribute', 'plan'],
+      repositories: [{ installationId: '10', repositoryId: '20' }],
+      roles: ['planner', 'worker', 'reviewer'],
+      capabilities: ['typescript'],
+      workspaces,
+      maxConcurrent: 3,
+      expiresAt: '2099-01-01T00:00:00.000Z',
+      revokedAt: null,
+    })),
+    acceptedDesigns: [
+      {
+        receiptId: 'design',
+        registryRevision: 1,
+        enabled: true,
+        authorizedScopeIds: ['scope'],
+        receipt: {
+          id: 'design',
+          runId: 'design-run',
+          taskId: 'design-task',
+          attempt: 0,
+          authorMemberId: 'design-author',
+          reviewerMemberId: 'design-reviewer',
+          reviewerUserId: 'design-review-user',
+          manifestDigest,
+          decision: 'SHIP',
+          proofEvidenceDigest: hash('proof'),
+          validatedByOperatorId: 'operator',
+        },
+      },
+    ],
+    verifyRepository: async () => identity,
+    github: github as SharedConfiguration['github'],
+  };
+  const services = buildServices(
+    { ...loadConfig({ AUTH_MODE: 'local' }), listenerProfile: 'shared', shared: config },
+    store,
+    clock,
+  );
+  const service = services.shared!;
+  await service.execute('scope_put', tokens.operator, scopeInput());
+  await service.execute('scope_put', tokens.operator, {
+    ...scopeInput('other-scope'),
+    scopeId: 'other-scope',
+  });
+  await service.execute('grant_put', tokens.contributor, {
+    ...grantInput(),
+    workspaces,
+    maxConcurrent: 3,
+  });
+  await service.webhooks.stop();
+  const app = buildApp(services);
+  await app.ready();
+  const requests: Array<{ operation: string; body: Record<string, unknown> }> = [];
+  let loseNextResponse = false;
+  // Exercise the real HTTP schemas and services in process; never bind a socket.
+  vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.origin !== 'https://coordinator.invalid') throw new Error('unexpected network request');
+    const operation = sharedCatalog
+      .find((tool) => tool.http.path === url.pathname)
+      ?.name.slice('postbox_shared_'.length);
+    if (!operation) throw new Error('unexpected coordinator path: ' + url.pathname);
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    requests.push({ operation, body });
+    const response = await app.inject({
+      method: 'POST',
+      url: url.pathname,
+      headers: { authorization: `Bearer ${tokens.contributor}` },
+      payload: body,
+    });
+    if (operation === 'pact_respond' && response.statusCode === 200 && loseNextResponse) {
+      loseNextResponse = false;
+      throw new Error('simulated response lost after durable commit');
+    }
+    return new Response(response.body, {
+      status: response.statusCode,
+      headers: { 'content-type': 'application/json' },
+    });
+  });
+  const queuePath = join(root, 'provider-queue.json');
+  const logPath = join(root, 'provider-turns.jsonl');
+  const executable = join(root, 'fake-claude');
+  await writeFile(queuePath, '[]');
+  await writeFile(logPath, '');
+  await writeFile(
+    executable,
+    String.raw`#!${process.execPath}
+const fs = require('node:fs');
+const prompt = fs.readFileSync(0, 'utf8');
+const queue = JSON.parse(fs.readFileSync(${JSON.stringify(queuePath)}, 'utf8'));
+const result = queue.shift();
+fs.writeFileSync(${JSON.stringify(queuePath)}, JSON.stringify(queue));
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({prompt, args: process.argv.slice(2)}) + '\n');
+if (!result) { process.stderr.write('Unexpected provider turn'); process.exit(2); }
+fs.writeSync(1, JSON.stringify({type:'result', subtype:'success', session_id:'fixture-provider', structured_output:result}) + '\n');
+`,
+  );
+  await chmod(executable, 0o700);
+  const credentialFile = join(root, 'credential');
+  await writeFile(credentialFile, tokens.contributor, { mode: 0o600 });
+  const driver = new ClaudeCodeDriver({ executable });
+  const executeTurn = vi.spyOn(driver, 'executeTurn');
+  const events: Array<Readonly<Record<string, unknown>>> = [];
+  function makeRunner(hostId: string, workspaceIds: string[]) {
+    const runnerConfig: RunnerConfiguration = {
+      coordinatorUrl: 'https://coordinator.invalid',
+      credentialFile,
+      scopeId: 'scope',
+      hostId,
+      agentId: 'agent-a',
+      maxConcurrent: oneSlotPerHost ? 1 : 3,
+      capabilities: ['typescript'],
+      acceptedDesignReceiptId: 'design',
+      artifactOrigins: [],
+      workspaces: workspaces
+        .filter((row) => workspaceIds.includes(row.id))
+        .map((row) => ({ ...row, root: join(root, row.id) })),
+      profiles: [
+        {
+          role: 'planner',
+          provider: driver.id,
+          transport: 'cli',
+          executable,
+          args: [],
+          allowedEnvKeys: [],
+        },
+      ],
+    };
+    const runner = new SharedRunner(runnerConfig, {
+      now: () => clock.now().getTime(),
+      onEvent: (event) => events.push(event),
+      turnkey: {
+        driver,
+        postboxHome: join(root, 'pool'),
+        repoScope: 'owner/repo',
+        remoteUrl: join(root, 'remote.git'),
+        loadCharter: async () => null,
+      },
+    });
+    const internal = runner as unknown as RunnerInternals;
+    // Git workspace setup is unrelated to negotiation. Keep actual runner scheduling,
+    // provider spawning/parsing, schemas, claims, leases, durable pacts and bus delivery.
+    const baseSha = 'a'.repeat(40);
+    vi.spyOn(internal, 'prepareTurnkeyRun').mockImplementation(async (runId) => ({
+      crewRunId: runId,
+      tenantId: 'scope',
+      baseBranch: 'fixture',
+      baseSha,
+      integrationBranch: 'fixture',
+      integrationSha: baseSha,
+      updatedAt: clock.now().toISOString(),
+    }));
+    vi.spyOn(internal.pool, 'claimWork').mockImplementation(
+      async (input): Promise<WorktreeSlot> => ({
+        ...input,
+        leaseId: 'slot-' + input.taskId,
+        path: root,
+        repositoryPath: root,
+        role: 'worker',
+        branch: 'fixture',
+        baseSha,
+        reviewedSha: null,
+      }),
+    );
+    vi.spyOn(internal.pool, 'verifySlot').mockResolvedValue(undefined);
+    vi.spyOn(internal.pool, 'recordProviderProcess').mockImplementation(() => {});
+    vi.spyOn(internal.pool, 'recordBbDispatch').mockImplementation(() => {});
+    vi.spyOn(internal.pool, 'release').mockResolvedValue(null);
+    return runner;
+  }
+  const runner = makeRunner(
+    'host-a',
+    oneSlotPerHost ? [workspace.id] : workspaces.map((row) => row.id),
+  );
+  const runners = [runner];
+  let selectedRunner = runner;
+  const projection = installPactQuestionProjection(config);
+  cleanups.push(async () => {
+    await Promise.all(runners.map((item) => item.stop()));
+    await app.close();
+    await service.webhooks.stop();
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const enqueue = async (outcome: object) => {
+    const queue = JSON.parse(await readFile(queuePath, 'utf8')) as unknown[];
+    queue.push(outcome);
+    await writeFile(queuePath, JSON.stringify(queue));
+  };
+  async function admit(number: number) {
+    return (
+      (await service.execute('admit', tokens.operator, {
+        ...envelope('admit-' + number),
+        scopeId: 'scope',
+        parentIssueId: String(number),
+        parentIssueNumber: number,
+      })) as { runId: string }
+    ).runId;
+  }
+  const metadata = (runId: string) => store.getSharedRun(tenant, runId)!;
+  const taskId = (runId: string, key: string) =>
+    Object.entries(metadata(runId).taskLabels).find(([, label]) => label.key === key)![0];
+  const pact = () => store.listCrossCrewPacts(tenant, 'scope')[0]!;
+  const turn = async () => {
+    const target = oneSlotPerHost && pact()?.round === 2 ? runners[1]! : selectedRunner;
+    await target.step();
+    await target.settle();
+  };
+  const logs = async () =>
+    (await readFile(logPath, 'utf8'))
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { prompt: string; args: string[] });
+  const older = await admit(30);
+  await enqueue(plan(older));
+  await turn();
+  expect(metadata(older).planningState, JSON.stringify(events)).toBe('planned');
+  clock.advanceMs(1000);
+  const newer = await admit(31);
+  if (oneSlotPerHost) {
+    selectedRunner = makeRunner('host-b', ['planner-2']);
+    runners.push(selectedRunner);
+  }
+  const proposal = plan(newer);
+  proposal.tasks[0]!.peerRelations = [
+    { kind: 'partition', targetRunId: older, territory: ['src/newer'] },
+  ];
+  await enqueue(proposal);
+  await turn();
+  expect(metadata(newer).planningState, JSON.stringify(events)).toBe('planned');
+  expect(pact(), JSON.stringify(events)).toMatchObject({
+    state: 'proposed',
+    round: 1,
+    proposerRunId: newer,
+    targetRunId: older,
+  });
+  selectedRunner = runner;
+  return {
+    runner,
+    service,
+    store,
+    clock,
+    bus: services.bus,
+    events,
+    requests,
+    loseNextPactResponse: () => {
+      loseNextResponse = true;
+    },
+    executeTurn,
+    logs,
+    enqueue,
+    turn,
+    older,
+    newer,
+    metadata,
+    taskId,
+    pact,
+    projection,
+  };
+}
+
+function plan(runId: string): SharedPlannerProposal {
+  const task = {
+    key: 'schema',
+    title: 'Shared schema',
+    description: 'Implement billing schema',
+    dependsOn: [],
+    substantial: false,
+    integration: false,
+    role: 'worker' as const,
+    capabilities: [],
+    reviewCapabilities: [],
+    territory: ['src/common'],
+    contracts: ['API.v1'],
+  };
+  return {
+    territory: ['src/common'],
+    contracts: ['API.v1'],
+    tasks: [
+      task,
+      {
+        ...task,
+        key: 'independent',
+        title: 'Independent documentation',
+        territory: ['docs/independent/' + runId],
+        contracts: [],
+      },
+      {
+        ...task,
+        key: 'integration',
+        title: 'Integrate',
+        integration: true,
+        dependsOn: ['schema', 'independent'],
+        territory: ['src/integration/' + runId],
+        contracts: [],
+      },
+    ],
+  };
+}
+
+function coordinationInvitation(h: Awaited<ReturnType<typeof harness>>, runId: string) {
+  return h
+    .metadata(runId)
+    .coordination!.invitations.find(
+      (row) => row.kind === 'coordination' && row.state === 'active',
+    )!;
+}
+
+function expectAcknowledged(
+  h: Awaited<ReturnType<typeof harness>>,
+  invitation: ReturnType<typeof coordinationInvitation>,
+) {
+  expect(
+    h.store.getDeliveryForMessageAndRecipient(
+      tenant,
+      invitation.messageId,
+      invitation.mailboxActorId,
+    )?.state,
+  ).toBe('acknowledged');
+  const respond = h.requests.findIndex(
+    ({ operation, body }) =>
+      operation === 'pact_respond' && body.expectedRound === invitation.pactRound,
+  );
+  const ack = h.requests.findIndex(
+    ({ operation, body }) =>
+      operation === 'inbox_ack' &&
+      Array.isArray(body.messageIds) &&
+      body.messageIds.includes(invitation.messageId),
+  );
+  expect(respond).toBeGreaterThan(-1);
+  expect(ack).toBeGreaterThan(respond);
+}
+
+describe.each(['memory', 'sqlite'] as const)(
+  '%s runner pact lifecycle through actual provider',
+  (kind) => {
+    it('proposes from a real plan, counters, accepts and durably acknowledges both rounds', async () => {
+      const h = await harness(kind);
+      const first = coordinationInvitation(h, h.older);
+      expect(h.store.getMessage(tenant, first.messageId)?.body).toMatchObject({
+        kind: 'coordination_request',
+        pactId: h.pact().pactId,
+        pactRound: 1,
+      });
+      expect(h.store.getTask(tenant, h.taskId(h.newer, 'schema'))?.state).toBe('blocked');
+      h.loseNextPactResponse();
+      await h.enqueue({
+        action: 'counter',
+        proposal: {
+          kind: 'shared_contract',
+          terms: { reason: 'One versioned billing API', contracts: ['API.v2'] },
+        },
+      });
+      await h.turn();
+      expect(h.pact(), JSON.stringify(h.events)).toMatchObject({ state: 'countered', round: 2 });
+      expectAcknowledged(h, first);
+      const retries = h.requests.filter(({ operation }) => operation === 'pact_respond');
+      expect(retries).toHaveLength(2);
+      expect(retries[1]!.body).toEqual(retries[0]!.body);
+      const second = coordinationInvitation(h, h.newer);
+      expect(second).toMatchObject({ pactRound: 2, pactId: first.pactId });
+      await h.enqueue({ action: 'accept' });
+      await h.turn();
+      expect(h.pact(), JSON.stringify(h.events)).toMatchObject({
+        state: 'accepted',
+        round: 2,
+        kind: 'shared_contract',
+        terms: { contracts: ['API.v2'] },
+      });
+      expectAcknowledged(h, second);
+      for (const runId of [h.older, h.newer]) {
+        expect(h.store.getTask(tenant, h.taskId(runId, 'schema'))?.state).toBe('ready');
+        expect(h.metadata(runId).waitReason).toBe('none');
+        expect(h.store.listTaskDecisions(tenant, runId)).toHaveLength(1);
+      }
+      expect(h.executeTurn.mock.calls.map(([turn]) => turn.mode)).toEqual([
+        undefined,
+        undefined,
+        'coordination',
+        'coordination',
+      ]);
+      const logs = await h.logs();
+      expect(logs).toHaveLength(4);
+      for (const log of logs.slice(2)) {
+        expect(log.args).toContain('--json-schema');
+        expect(log.prompt).toContain('API.v1');
+        expect(log.prompt).not.toContain(tokens.contributor);
+      }
+      await h.turn();
+      expect(await h.logs()).toHaveLength(4);
+    });
+
+    it('coordinates with a parked Planner at maxConcurrent=1 and processes its later planning wake', async () => {
+      const h = await harness(kind, true);
+      const planner = h
+        .metadata(h.older)
+        .coordination!.assignments.find((row) => row.kind === 'planning')!;
+      expect(h.store.getSharedSession(tenant, planner.sessionId)?.maxConcurrent).toBe(1);
+      const invitation = coordinationInvitation(h, h.older);
+      await h.enqueue({ action: 'accept' });
+      await h.turn();
+      expect(h.pact(), JSON.stringify(h.events)).toMatchObject({ state: 'accepted' });
+      expectAcknowledged(h, invitation);
+      expect(
+        h
+          .metadata(h.older)
+          .coordination!.assignments.find((row) => row.assignmentId === planner.assignmentId),
+      ).toMatchObject({ state: 'active', processState: 'waiting' });
+      expect(h.requests).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            operation: 'lease_renew',
+            body: expect.objectContaining({
+              assignmentId: planner.assignmentId,
+              kind: 'planning',
+              processState: 'waiting',
+            }),
+          }),
+        ]),
+      );
+      const change = (await h.service.execute('change_request', tokens.contributor, {
+        ...envelope('wake-after-pact'),
+        runId: h.older,
+        blocker: {
+          classification: 'in_scope_prerequisite',
+          reason: 'Prepare independent documentation before implementation',
+          affectedTaskIds: [h.taskId(h.older, 'independent')],
+          evidenceDigest: hash('missing local documentation prerequisite'),
+        },
+      })) as { requestId: string };
+      await h.enqueue({
+        tasks: [
+          {
+            ...plan(h.older).tasks[1]!,
+            key: 'prepare-docs',
+            title: 'Prepare documentation prerequisite',
+            description: 'Add the prerequisite documentation.',
+            territory: ['docs/prerequisite/' + h.older],
+          },
+        ],
+      });
+      await h.turn();
+      expect(h.requests, JSON.stringify(h.events)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            operation: 'change_amend',
+            body: expect.objectContaining({
+              assignmentId: planner.assignmentId,
+              planningAttempt: planner.planningAttempt,
+              changeRequestId: change.requestId,
+            }),
+          }),
+        ]),
+      );
+      const prerequisite = h.taskId(h.older, 'prepare-docs');
+      expect(h.store.getTask(tenant, h.taskId(h.older, 'independent'))?.dependsOn).toContain(
+        prerequisite,
+      );
+      expect(
+        h
+          .metadata(h.older)
+          .coordination!.assignments.find((row) => row.assignmentId === planner.assignmentId)
+          ?.state,
+      ).toBe('active');
+      expect(h.executeTurn.mock.calls.map(([turn]) => turn.mode)).toEqual([
+        undefined,
+        undefined,
+        'coordination',
+        undefined,
+      ]);
+      expect(await h.logs()).toHaveLength(4);
+    });
+
+    it('uses the deterministic sequence fallback after a provider rejects the counter', async () => {
+      const h = await harness(kind);
+      const first = coordinationInvitation(h, h.older);
+      await h.enqueue({
+        action: 'counter',
+        proposal: {
+          kind: 'shared_contract',
+          terms: { reason: 'One versioned billing API', contracts: ['API.v2'] },
+        },
+      });
+      await h.turn();
+      expect(h.pact()).toMatchObject({ state: 'countered', round: 2 });
+      expectAcknowledged(h, first);
+      const invitation = coordinationInvitation(h, h.newer);
+      await h.enqueue({ action: 'reject' });
+      await h.turn();
+      expect(h.pact(), JSON.stringify(h.events)).toMatchObject({
+        state: 'accepted',
+        kind: 'sequence',
+      });
+      expectAcknowledged(h, invitation);
+      const dependencies = h.store.listCrossCrewDependencies(tenant, 'scope');
+      expect(dependencies).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            dependentRunId: h.newer,
+            upstreamRunId: h.older,
+            state: 'waiting',
+          }),
+        ]),
+      );
+      expect(h.store.getTask(tenant, h.taskId(h.newer, 'schema'))?.state).toBe('blocked');
+      expect(h.store.getTask(tenant, h.taskId(h.newer, 'independent'))?.state).toBe('ready');
+      expect(h.metadata(h.newer).ownerNeeded).toBe(false);
+    });
+
+    it('escalates an architecture question once and keeps the affected work held', async () => {
+      const h = await harness(kind);
+      const invitation = coordinationInvitation(h, h.older);
+      await h.enqueue({
+        action: 'escalate',
+        escalation: {
+          reason: 'Parents disagree on the billing API',
+          reasonCategory: 'architecture_or_schema_boundary',
+          question: 'Which billing schema should both crews use?',
+          impactedBoundary: 'Shared billing schema',
+        },
+      });
+      await h.turn();
+      expect(h.pact(), JSON.stringify(h.events)).toMatchObject({ state: 'escalated' });
+      expectAcknowledged(h, invitation);
+      for (const runId of [h.older, h.newer]) expect(h.metadata(runId).ownerNeeded).toBe(true);
+      const owner = h.metadata(h.newer);
+      expect(owner.questions).toHaveLength(1);
+      expect(owner.questions![0]).toMatchObject({
+        question: expect.stringContaining('Which billing schema should both crews use?'),
+        status: 'open',
+      });
+      expect(h.store.getTask(tenant, h.taskId(h.newer, 'schema'))?.state).toBe('blocked');
+      await h.turn();
+      expect(h.metadata(h.newer).questions).toHaveLength(1);
+      expect(await h.logs()).toHaveLength(3);
+    });
+  },
+);

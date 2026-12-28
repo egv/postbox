@@ -227,32 +227,131 @@ afterEach(async () => {
 });
 
 describe('shared runner initial-plan peer relation preflight', () => {
-  it('advertises only supported kinds and omits relations for disjoint peer territories', async () => {
+  it('advertises every supported kind and omits relations for disjoint peer territories', async () => {
     const f = await fixture();
     const prompt = f.internal.turnkeyPrompt(f.job, f.slot);
     expect(prompt).toContain('on the proposal and individual tasks');
-    expect(prompt).toContain('kind (sequence or deduplicate) and targetRunId');
+    expect(prompt).toContain(
+      'kind (sequence, deduplicate, partition, or shared_contract) and targetRunId',
+    );
     expect(prompt).toContain('Omit peerRelations when peer runs have disjoint file territories.');
-    expect(prompt).not.toContain('partition');
-    expect(prompt).not.toContain('shared_contract');
   });
 
   it.each([
+    { kind: 'sequence', level: 'proposal' },
+    { kind: 'sequence', level: 'task' },
+    { kind: 'deduplicate', level: 'proposal' },
+    { kind: 'deduplicate', level: 'task' },
     { kind: 'partition', level: 'proposal' },
     { kind: 'partition', level: 'task' },
     { kind: 'shared_contract', level: 'proposal' },
     { kind: 'shared_contract', level: 'task' },
   ] as const)(
-    'corrects $level $kind in the same lease before submitting a plan',
+    'preserves valid $level $kind declarations without correction',
     async ({ kind, level }) => {
       const f = await fixture();
+      const value = withRelation(kind, level);
+      const declaration = level === 'proposal' ? value : value.tasks[1]!;
+      declaration.territory = ['src/shared/**'];
+      declaration.contracts = ['shared-interface'];
       const assignment = structuredClone(f.job.assignment);
-      f.executeTurn
-        .mockResolvedValueOnce(completed(withRelation(kind, level)))
-        .mockResolvedValueOnce(completed(proposal()));
-
+      f.executeTurn.mockResolvedValueOnce(completed(value));
       await f.start();
       expect(f.executeTurn).toHaveBeenCalledOnce();
+      expect(f.reportResult).toHaveBeenCalledOnce();
+      expect(f.plans()).toHaveLength(1);
+      expect(f.plans()[0]![1]).toMatchObject({
+        ...value,
+        assignmentId: assignment.assignmentId,
+        token: assignment.token,
+        planningAttempt: assignment.planningAttempt,
+        sessionId: assignment.sessionId,
+        generation: assignment.generation,
+      });
+      expect(f.job.assignment).toEqual(assignment);
+      expect(f.job.planCorrectionUsed).toBeUndefined();
+      expect(f.job.guardRetry).toBeUndefined();
+      expect(f.job).toMatchObject({ waiting: true, fenced: false, done: false });
+    },
+  );
+
+  const invalidCases: Array<{
+    name: string;
+    invalidate: (value: SharedPlannerProposal) => void;
+  }> = [
+    {
+      name: 'duplicate task keys',
+      invalidate: (value) => {
+        value.tasks[1]!.key = value.tasks[0]!.key;
+      },
+    },
+    {
+      name: 'unknown dependencies',
+      invalidate: (value) => {
+        value.tasks[1]!.dependsOn = ['missing'];
+      },
+    },
+    {
+      name: 'cyclic dependencies',
+      invalidate: (value) => {
+        value.tasks[0]!.dependsOn = [value.tasks[1]!.key];
+      },
+    },
+    {
+      name: 'missing integration task',
+      invalidate: (value) => {
+        value.tasks[1]!.integration = false;
+      },
+    },
+    {
+      name: 'multiple integration tasks',
+      invalidate: (value) => {
+        value.tasks[0]!.integration = true;
+      },
+    },
+    {
+      name: 'disconnected integration task',
+      invalidate: (value) => {
+        value.tasks[1]!.dependsOn = [];
+      },
+    },
+    {
+      name: 'invalid capability schema',
+      invalidate: (value) => {
+        value.tasks[1]!.capabilities = [''];
+      },
+    },
+    ...(['proposal', 'task'] as const).flatMap((level) => [
+      {
+        name: `invalid ${level} relation kind`,
+        invalidate: (value: SharedPlannerProposal) => {
+          const declaration = level === 'proposal' ? value : value.tasks[1]!;
+          declaration.peerRelations = [
+            { kind: 'invalid' as PeerRelationKind, targetRunId: 'peer-run' },
+          ];
+        },
+      },
+      {
+        name: `empty ${level} relation target`,
+        invalidate: (value: SharedPlannerProposal) => {
+          const declaration = level === 'proposal' ? value : value.tasks[1]!;
+          declaration.peerRelations = [{ kind: 'partition', targetRunId: '' }];
+        },
+      },
+    ]),
+  ];
+
+  it.each(invalidCases)(
+    'corrects $name before any coordinator plan write',
+    async ({ invalidate }) => {
+      const f = await fixture();
+      const invalid = proposal();
+      invalidate(invalid);
+      const valid = withRelation('shared_contract', 'task');
+      f.executeTurn
+        .mockResolvedValueOnce(completed(invalid))
+        .mockResolvedValueOnce(completed(valid));
+      await f.start();
       expect(f.reportResult).not.toHaveBeenCalled();
       expect(f.plans()).toHaveLength(0);
       expect(f.job.pending).toBeUndefined();
@@ -263,71 +362,32 @@ describe('shared runner initial-plan peer relation preflight', () => {
         fenced: false,
         waiting: false,
       });
-      expect(f.runner.events).toContainEqual(
-        expect.objectContaining({
-          event: 'provider_result_rejected',
-          assignmentId: assignment.assignmentId,
-          code: 'INVALID_INITIAL_PLAN',
-        }),
-      );
-
       await f.retry();
       expect(f.executeTurn).toHaveBeenCalledTimes(2);
       expect(f.executeTurn.mock.calls[1]![0].prompt).toContain('INVALID_INITIAL_PLAN');
       expect(f.reportResult).toHaveBeenCalledOnce();
       expect(f.plans()).toHaveLength(1);
-      const body = f.plans()[0]![1];
-      expect(body).toMatchObject({
-        assignmentId: assignment.assignmentId,
-        token: assignment.token,
-        planningAttempt: assignment.planningAttempt,
-        sessionId: assignment.sessionId,
-        generation: assignment.generation,
-        tasks: proposal().tasks,
-      });
-      expect(body).not.toHaveProperty('peerRelations');
-      expect(body.tasks).toEqual(proposal().tasks);
-      expect(f.job.assignment).toEqual(assignment);
+      expect(f.plans()[0]![1]).toMatchObject(valid);
       expect(f.job.guardRetry).toBeUndefined();
-      expect(f.job).toMatchObject({ waiting: true, fenced: false, done: false });
     },
   );
-
-  it.each([
-    { kind: 'sequence', level: 'proposal' },
-    { kind: 'sequence', level: 'task' },
-    { kind: 'deduplicate', level: 'proposal' },
-    { kind: 'deduplicate', level: 'task' },
-  ] as const)('preserves supported $level $kind declarations', async ({ kind, level }) => {
-    const f = await fixture();
-    const value = withRelation(kind, level);
-    f.executeTurn.mockResolvedValueOnce(completed(value));
-    await f.start();
-    expect(f.executeTurn).toHaveBeenCalledOnce();
-    expect(f.reportResult).toHaveBeenCalledOnce();
-    expect(f.plans()).toHaveLength(1);
-    expect(f.plans()[0]![1]).toMatchObject(value);
-    expect(f.job.planCorrectionUsed).toBeUndefined();
-    expect(f.job.guardRetry).toBeUndefined();
-  });
 
   it.each(['relations', 'graph', 'schema', 'format'] as const)(
     'shares the single correction budget with an initial %s failure',
     async (failure) => {
       const f = await fixture();
-      const invalid = withRelation('partition', 'proposal');
-      if (failure === 'graph') {
-        delete invalid.peerRelations;
-        invalid.tasks[1]!.integration = false;
+      const invalid = proposal();
+      if (failure === 'relations') {
+        invalid.peerRelations = [{ kind: 'partition', targetRunId: '' }];
       }
-      if (failure === 'schema') {
-        delete invalid.peerRelations;
-        invalid.tasks[1]!.capabilities = [''];
-      }
+      if (failure === 'graph') invalid.tasks[1]!.integration = false;
+      if (failure === 'schema') invalid.tasks[1]!.capabilities = [''];
       if (failure === 'format')
         f.executeTurn.mockRejectedValueOnce(new InvalidProviderOutcome('Invalid planner outcome'));
       else f.executeTurn.mockResolvedValueOnce(completed(invalid));
-      f.executeTurn.mockResolvedValueOnce(completed(withRelation('shared_contract', 'task')));
+      const invalidCorrection = withRelation('shared_contract', 'task');
+      invalidCorrection.tasks[1]!.dependsOn = ['missing'];
+      f.executeTurn.mockResolvedValueOnce(completed(invalidCorrection));
 
       await f.start();
       expect(f.job.guardRetry).toEqual({ code: 'INVALID_INITIAL_PLAN' });
