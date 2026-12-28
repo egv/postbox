@@ -1421,6 +1421,58 @@ describe('SharedDelivery CI autorecovery', () => {
     ]);
   });
 
+  it.each(['waiting', 'upstream_failed'] as const)(
+    'persists a completed QA assignment while deferring run completion for a %s peer obligation',
+    (state) => {
+      const f = deliveryFixture();
+      const now = f.clock.now().toISOString();
+      f.store.updateCrewRun({ ...f.authorize().run, state: 'executing' });
+      f.change((current) => {
+        delete current.deliveryPr;
+        current.stage = 'in_qa';
+        current.qaState = 'in_qa';
+        current.planningState = 'planned';
+        current.coordination!.assignments = [
+          f.assignment({ assignmentId: 'active-qa', kind: 'qa', state: 'active' }),
+        ];
+      });
+      const dependency = {
+        depId: 'pending-peer',
+        tenantId: f.tenantId,
+        scopeId: f.scope.scopeId,
+        dependentRunId: f.runId,
+        dependentTaskId: f.task.id,
+        upstreamRunId: 'older-peer',
+        gitMode: 'rebase_onto_peer' as const,
+        state,
+        createdAt: now,
+        updatedAt: now,
+      };
+      f.store.putCrossCrewDependency(dependency);
+      f.store.transaction(() => {
+        const context = f.authorize();
+        context.metadata.qaState = 'passed';
+        context.coordination.assignments[0]!.state = 'reviewed';
+        f.delivery.completeRun(context);
+        f.store.putSharedRun(context.metadata);
+      });
+      expect(f.authorize().run.state).toBe('executing');
+      expect(f.read()).toMatchObject({ qaState: 'passed', planningState: 'planned' });
+      expect(f.read().coordination!.assignments[0]!.state).toBe('reviewed');
+      expect(f.notifyTelemetryInvalidated).not.toHaveBeenCalled();
+
+      f.store.putCrossCrewDependency({ ...dependency, state: 'satisfied' });
+      f.store.transaction(() => {
+        const context = f.authorize();
+        f.delivery.completeRun(context);
+        f.store.putSharedRun(context.metadata);
+      });
+      expect(f.authorize().run.state).toBe('done');
+      expect(f.read().planningState).toBe('complete');
+      expect(f.read().coordination!.assignments[0]!.state).toBe('reviewed');
+    },
+  );
+
   it('updates the existing open PR after the recovered integration has a newly verified revision', async () => {
     const f = deliveryFixture();
     const originalPr = f.read().deliveryPr!;

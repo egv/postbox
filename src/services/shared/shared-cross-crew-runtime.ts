@@ -17,7 +17,7 @@ import type {
 import type { Task } from '../../domain/types';
 import { logger } from '../../obs/logger';
 import { canonicalCrewPayload, type Store } from '../../store/store';
-import { CrossCrewPacts, type CrossCrewPactRun } from '../cross-crew-pacts';
+import { CrossCrewPacts, pactHeldRunIds, type CrossCrewPactRun } from '../cross-crew-pacts';
 import type { SharedRunContext } from './shared-context';
 import { stageVerificationGateBlocked } from './shared-verification-authority';
 import { activeWaitingCandidateForTask } from './shared-verification-proofs';
@@ -181,6 +181,46 @@ export class SharedCrossCrewRuntime {
           );
         }
       }
+      this.refreshDrainedPactHolds(scope);
+    }
+  }
+
+  private refreshDrainedPactHolds(scope: SharedScopeRecord): void {
+    const participants = new Set(
+      this.store
+        .listCrossCrewPacts(this.tenantId, scope.scopeId)
+        .filter((pact) => pact.state === 'accepted' && pact.kind === 'sequence')
+        .flatMap((pact) => [pact.proposerRunId, pact.targetRunId]),
+    );
+    for (const runId of participants) {
+      try {
+        this.store.transaction(() => {
+          const metadata = this.store.getSharedRun(this.tenantId, runId) as
+            CrossCrewPactRun | undefined;
+          if (
+            !metadata ||
+            canonicalCrewPayload(metadata.pactHolds ?? {}) ===
+              canonicalCrewPayload(this.holdsForRun(metadata, scope))
+          )
+            return;
+          const credential = this.scopeCoordinatorCredential(scope);
+          if (!credential) return;
+          const context = this.collaborators.boundRun(credential, runId);
+          this.refreshReady(credential, context, 'cross-crew-pact-drained', 'reconcile');
+          this.store.putSharedRun(context.metadata);
+          this.store.afterCommit(() => this.collaborators.notify(scope.scopeId));
+        });
+      } catch (error) {
+        logger.warn(
+          {
+            tenantId: this.tenantId,
+            scopeId: scope.scopeId,
+            runId,
+            code: error instanceof PostboxError ? error.code : 'INTERNAL',
+          },
+          'Cross-crew pact drain refresh deferred',
+        );
+      }
     }
   }
 
@@ -321,14 +361,71 @@ export class SharedCrossCrewRuntime {
     for (const pact of this.store.listCrossCrewPacts(this.tenantId, scope.scopeId, {
       runId: metadata.runId,
     })) {
+      if (this.acceptedPactDraining(pact, metadata.runId)) {
+        const tasks = pact.terms.participants?.find((p) => p.runId === metadata.runId)?.tasks;
+        if (tasks?.length) holds[pact.pactId] = tasks.map((task) => task.taskId);
+        continue;
+      }
       if (!['proposed', 'countered', 'rejected', 'escalated'].includes(pact.state)) continue;
-      // A proposal parks its proposer; a counter parks both sides. The snapshot
-      // is durable authority even if a process restarts without cached hold maps.
-      if (pact.proposerRunId !== metadata.runId && pact.round !== 2) continue;
+      // Fence the newer side from the first proposal so timeout can always
+      // sequence its work. Rebuild the same holds after process restarts.
+      if (!pactHeldRunIds(pact).includes(metadata.runId)) continue;
       const tasks = pact.terms.participants?.find((p) => p.runId === metadata.runId)?.tasks;
       if (tasks?.length) holds[pact.pactId] = tasks.map((task) => task.taskId);
     }
     return holds;
+  }
+
+  private acceptedPactDraining(pact: CrossCrewPact, runId: string): boolean {
+    if (pact.state !== 'accepted' || pact.kind !== 'sequence') return false;
+    const [older, newer] = [...(pact.terms.participants ?? [])].sort(
+      (left, right) =>
+        Date.parse(left.createdAt) - Date.parse(right.createdAt) ||
+        (left.runId < right.runId ? -1 : 1),
+    );
+    if (!older || !newer || older.runId !== runId) return false;
+    const taskIds = new Set(newer.tasks.map((task) => task.taskId));
+    const waiting = this.store.listCrossCrewDependencies(this.tenantId, pact.scopeId, {
+      dependentRunId: newer.runId,
+      upstreamRunId: older.runId,
+      state: 'waiting',
+    });
+    if (
+      !pact.terms.dependencies?.some(
+        (terms) =>
+          terms.dependentRunId === newer.runId &&
+          terms.upstreamRunId === older.runId &&
+          terms.gitMode === 'rebase_onto_peer' &&
+          waiting.some(
+            (dependency) =>
+              dependency.dependentTaskId === terms.dependentTaskId &&
+              dependency.upstreamTaskId === terms.upstreamTaskId &&
+              dependency.gitMode === terms.gitMode,
+          ),
+      )
+    )
+      return false;
+    // Older releases may contain work claimed before negotiation held the newer
+    // participant. Preserve that process while it drains, then let the canonical
+    // dependency fence any later work. Waiting for the newer run would deadlock.
+    if (
+      this.store
+        .listTasks(newer.runId)
+        .some((task) => taskIds.has(task.id) && ['claimed', 'in_progress'].includes(task.state))
+    )
+      return true;
+    return Boolean(
+      this.store
+        .getSharedRun(this.tenantId, newer.runId)
+        ?.coordination?.assignments.some(
+          (assignment) =>
+            ['active', 'suspect', 'waiting_verification'].includes(assignment.state) &&
+            (assignment.kind === 'qa' ||
+              ((assignment.kind === 'work' || assignment.kind === 'review') &&
+                assignment.taskId !== undefined &&
+                taskIds.has(assignment.taskId))),
+        ),
+    );
   }
 
   taskHeldByPact(
@@ -378,7 +475,7 @@ export class SharedCrossCrewRuntime {
           'pact round is no longer awaiting response',
         );
       } else if (
-        invitation.kind === 'work' &&
+        (invitation.kind === 'work' || invitation.kind === 'review') &&
         invitation.state === 'active' &&
         invitation.taskId &&
         heldIds.has(invitation.taskId)
@@ -673,6 +770,16 @@ export class SharedCrossCrewRuntime {
         this.collaborators.outcomeFor(metadata, task)?.sourceDigest &&
         !this.collaborators.accepted(metadata, scope, task)
       ) {
+        if (!this.collaborators.prerequisites(metadata, scope, task)) {
+          for (const invitation of context.coordination.invitations)
+            if (
+              invitation.kind === 'review' &&
+              invitation.taskId === task.id &&
+              invitation.state === 'active'
+            )
+              this.collaborators.retireInvitation(invitation, 'task prerequisites are not ready');
+          continue;
+        }
         this.collaborators.publishInvitation(
           credential,
           context,
@@ -692,14 +799,15 @@ export class SharedCrossCrewRuntime {
         (task) => task.state === 'completed' && !this.collaborators.accepted(metadata, scope, task),
       );
       metadata.stage = awaitingReview ? 'in_review' : 'in_dev';
-      const hasActiveOrReadyWork =
-        awaitingReview ||
-        tasks.some(
-          (task) =>
-            ['ready', 'claimed', 'in_progress'].includes(task.state) ||
-            Boolean(activeWaitingCandidateForTask(metadata, task)) ||
-            Boolean(activeRecheckForTask(metadata, task)),
-        );
+      const hasActiveOrReadyWork = tasks.some(
+        (task) =>
+          ['ready', 'claimed', 'in_progress'].includes(task.state) ||
+          (task.state === 'completed' &&
+            !this.collaborators.accepted(metadata, scope, task) &&
+            this.collaborators.prerequisites(metadata, scope, task)) ||
+          Boolean(activeWaitingCandidateForTask(metadata, task)) ||
+          Boolean(activeRecheckForTask(metadata, task)),
+      );
       if (hasActiveOrReadyWork) {
         if (metadata.waitReason === 'waiting_on_peer_run') {
           metadata.waitReason = 'none';
@@ -714,7 +822,7 @@ export class SharedCrossCrewRuntime {
         let heldByUpstreamFailed = false;
         let heldSolelyByWaitingPeer = false;
         for (const task of tasks) {
-          if (task.state !== 'blocked') continue;
+          if (task.state !== 'blocked' && task.state !== 'completed') continue;
           if (this.collaborators.isEvidenceOnlyTask(metadata, task.id)) continue;
           if (this.collaborators.questionBlocks(metadata, task.id)) continue;
           if (
@@ -763,6 +871,22 @@ export class SharedCrossCrewRuntime {
       }
       return;
     }
+    const unresolved = this.store
+      .listCrossCrewDependencies(this.tenantId, scope.scopeId, { dependentRunId: metadata.runId })
+      .filter((dependency) => ['waiting', 'upstream_failed'].includes(dependency.state));
+    if (unresolved.length || tasks.some((task) => this.taskHeldByPact(metadata, scope, task.id))) {
+      for (const invitation of context.coordination.invitations)
+        if (invitation.kind === 'qa' && invitation.state === 'active')
+          this.collaborators.retireInvitation(invitation, 'waiting on peer run');
+      if (unresolved.length && !metadata.ownerNeeded)
+        metadata.waitReason = unresolved.some(
+          (dependency) => dependency.state === 'upstream_failed',
+        )
+          ? 'waiting_on_operator_triage'
+          : 'waiting_on_peer_run';
+      return;
+    }
+    if (metadata.waitReason === 'waiting_on_peer_run') metadata.waitReason = 'none';
     if (['uncertain', 'blocked'].includes(metadata.projectionState)) return;
     if (this.collaborators.deliveryEnabled(metadata, scope)) {
       const qaStage = this.collaborators.effectiveQaStage(metadata, scope, tasks.length);

@@ -140,6 +140,7 @@ type LeasesStore = Pick<
   | 'listSharedRuns'
   | 'transaction'
   | 'getCrossCrewPact'
+  | 'listCrossCrewDependencies'
   | 'getTask'
   | 'updateTask'
   | 'listTasks'
@@ -740,7 +741,21 @@ export class SharedLeases<AssignmentView> {
             (!reviewStateReady || !this.collaborators.outcomeFor(context.metadata, task))
           )
             throw new PostboxError('DEPENDENCY_BLOCKED', 'current immutable outcome required');
+          if (
+            input.kind === 'review' &&
+            !this.collaborators.prerequisites(context.metadata, context.scope, task)
+          )
+            throw new PostboxError('DEPENDENCY_BLOCKED', 'current accepted prerequisites required');
         }
+        if (
+          input.kind === 'qa' &&
+          this.store
+            .listCrossCrewDependencies(this.tenantId, context.scope.scopeId, {
+              dependentRunId: context.run.id,
+            })
+            .some((dependency) => ['waiting', 'upstream_failed'].includes(dependency.state))
+        )
+          throw new PostboxError('DEPENDENCY_BLOCKED', 'peer obligations must resolve before QA');
         if (
           input.kind === 'qa' &&
           context.coordination.assignments.some(

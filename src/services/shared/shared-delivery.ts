@@ -127,6 +127,14 @@ export class SharedDelivery {
     return isDeliveryEnabled(metadata, scope, Boolean(this.config.github?.upsertPullRequest));
   }
 
+  private waitingOnPeer(context: SharedRunContext): boolean {
+    return this.store
+      .listCrossCrewDependencies(this.tenantId, context.scope.scopeId, {
+        dependentRunId: context.run.id,
+      })
+      .some((dependency) => ['waiting', 'upstream_failed'].includes(dependency.state));
+  }
+
   completeRun(
     context: SharedRunContext,
     verifiedQaChecksDigest?: string,
@@ -136,6 +144,7 @@ export class SharedDelivery {
       operation: SharedOperation;
     },
   ) {
+    if (this.waitingOnPeer(context)) return;
     const now = this.clock.now().toISOString();
     const { metadata, coordination, run } = context;
     const taskCount = this.store.listTasks(run.id).length;
@@ -176,6 +185,7 @@ export class SharedDelivery {
   }
 
   private publishedRun(context: SharedRunContext) {
+    if (this.waitingOnPeer(context)) return undefined;
     const { metadata, scope, run } = context;
     const pin = this.store.getRunGitState(this.tenantId, run.id);
     const tasks = this.store.listTasks(run.id);

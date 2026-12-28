@@ -104,6 +104,8 @@ export class SharedQuestions {
       | 'listTaskDecisions'
       | 'appendTaskDecisions'
       | 'listTasks'
+      | 'getCrossCrewPact'
+      | 'putCrossCrewPact'
     >,
     private readonly clock: Clock,
     private readonly config: Pick<SharedConfiguration, 'github'>,
@@ -532,23 +534,6 @@ export class SharedQuestions {
       return false;
     const login = comment.userLogin.toLowerCase();
     const now = this.clock.now().toISOString();
-    this.store.appendTaskDecisions(this.tenantId, [
-      {
-        id: decisionId,
-        tenantId: this.tenantId,
-        crewRunId: run.id,
-        taskId: current.taskId ?? null,
-        decisionClass: 'C',
-        question: current.question,
-        choice: fenceGitHubReplyAsData(login, comment.id, comment.body),
-        rationale: editedParentHash
-          ? 'Verified GitHub issue clarification'
-          : 'Verified GitHub issue reply',
-        alternativesRejected: [],
-        decidedBy: 'github:@' + login,
-        createdAt: now,
-      },
-    ]);
     current.status = 'answered';
     current.answeredByLogin = login;
     if (!editedParentHash) current.answerCommentId = comment.id;
@@ -556,27 +541,94 @@ export class SharedQuestions {
       metadata.reconciliation.parentHash = editedParentHash;
       delete metadata.reconciliation.decisions.scope;
     }
-    if (!metadata.questions?.some((thread) => thread.status === 'open')) {
-      metadata.ownerNeeded = false;
-      metadata.waitReason = 'none';
-    }
-    if (!current.taskId && run.state === 'paused' && !this.questionBlocks(metadata)) {
-      this.store.updateCrewRun({
-        ...run,
-        state: this.store.listTasks(run.id).length ? 'executing' : 'planning',
+    const participants = new Map<string, SharedRunContext>([[run.id, context]]);
+    for (const [pactId, questionId] of Object.entries(metadata.pactQuestions ?? {})) {
+      if (questionId !== current.questionId) continue;
+      const pact = this.store.getCrossCrewPact(this.tenantId, scope.scopeId, pactId);
+      if (pact?.state !== 'escalated' || pact.kind !== 'escalate' || pact.proposerRunId !== run.id)
+        continue;
+      const peer = this.collaborators.boundRun(credential, pact.targetRunId);
+      if (peer.scope.scopeId !== scope.scopeId)
+        throw new PostboxError('CONFLICT', 'Pact question participant changed scope');
+      // The author clarification replaces the unresolved negotiation. Retire the
+      // durable pact as well as cached holds, so readiness cannot restore them
+      // after a restart. Its original terms remain available for audit.
+      this.store.putCrossCrewPact({
+        ...pact,
+        state: 'superseded',
+        decidedBy: 'github:@' + login,
         updatedAt: now,
       });
-      if (metadata.planningState === 'queued')
-        this.collaborators.resumePlanning(
-          credential,
-          context,
-          correlationId,
-          operation,
-          'GitHub clarification received',
-        );
+      delete metadata.pactHolds?.[pactId];
+      delete peer.metadata.pactHolds?.[pactId];
+      participants.set(peer.run.id, peer);
     }
-    this.collaborators.refreshReady(credential, context, correlationId, operation);
-    this.store.putSharedRun(metadata);
+    for (const participant of participants.values()) {
+      const { metadata: participantMetadata, run: participantRun } = participant;
+      const participantDecisionId = sha256(
+        canonicalCrewPayload({ runId: participantRun.id, ...source }),
+      );
+      if (
+        !this.store
+          .listTaskDecisions(this.tenantId, participantRun.id)
+          .some((entry) => entry.id === participantDecisionId)
+      )
+        this.store.appendTaskDecisions(this.tenantId, [
+          {
+            id: participantDecisionId,
+            tenantId: this.tenantId,
+            crewRunId: participantRun.id,
+            taskId: participantRun.id === run.id ? (current.taskId ?? null) : null,
+            decisionClass: 'C',
+            question: current.question,
+            choice: fenceGitHubReplyAsData(login, comment.id, comment.body),
+            rationale: editedParentHash
+              ? 'Verified GitHub issue clarification'
+              : 'Verified GitHub issue reply',
+            alternativesRejected: [],
+            decidedBy: 'github:@' + login,
+            createdAt: now,
+          },
+        ]);
+      const awaitingPactAnswer = Object.keys(participantMetadata.pactQuestions ?? {}).some(
+        (pactId) =>
+          this.store.getCrossCrewPact(this.tenantId, scope.scopeId, pactId)?.state === 'escalated',
+      );
+      const awaitingAuthor =
+        participantMetadata.questions?.some((thread) => thread.status === 'open') ||
+        awaitingPactAnswer;
+      if (
+        !awaitingAuthor &&
+        (participantRun.id === run.id || participantMetadata.waitReason === waitingOnAuthor)
+      ) {
+        participantMetadata.ownerNeeded = false;
+        participantMetadata.waitReason = 'none';
+      }
+      if (
+        participantRun.id === run.id &&
+        !current.taskId &&
+        participantRun.state === 'paused' &&
+        !this.questionBlocks(participantMetadata) &&
+        !awaitingPactAnswer &&
+        !participantMetadata.reconciliation?.blocked
+      ) {
+        this.store.updateCrewRun({
+          ...participantRun,
+          state: this.store.listTasks(participantRun.id).length ? 'executing' : 'planning',
+          updatedAt: now,
+        });
+        if (participantMetadata.planningState === 'queued')
+          this.collaborators.resumePlanning(
+            credential,
+            participant,
+            correlationId,
+            operation,
+            'GitHub clarification received',
+          );
+      }
+      this.collaborators.refreshReady(credential, participant, correlationId, operation);
+      this.store.putSharedRun(participantMetadata);
+    }
     this.collaborators.notify(scope.scopeId);
     return true;
   }

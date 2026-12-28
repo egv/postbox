@@ -2906,19 +2906,36 @@ export class SharedService {
   ): boolean {
     if (this.questionBlocks(metadata, task.id)) return false;
     if (this.crossCrewRuntime.taskHeldByPact(metadata, scope, task.id)) return false;
-    // Planning records waits here; fulfilling them and scheduling peers is separate.
-    if (
-      this.store
-        .listCrossCrewDependencies(this.tenantId, scope.scopeId, {
-          dependentRunId: metadata.runId,
-        })
-        .some(
+    // Accepted legacy work may acquire a peer obligation while its process
+    // drains. Downstream work must still wait for that obligation, even when
+    // the local ancestor already has an accepted outcome.
+    const peerDependencies = this.store
+      .listCrossCrewDependencies(this.tenantId, scope.scopeId, {
+        dependentRunId: metadata.runId,
+      })
+      .filter((dependency) => ['waiting', 'upstream_failed'].includes(dependency.state));
+    if (peerDependencies.length) {
+      const taskById = new Map(tasks.map((entry) => [entry.id, entry]));
+      const ancestors = new Set([task.id]);
+      const pending = [task.id];
+      for (const taskId of pending) {
+        const dependencies = metadata.taskLabels[taskId]?.integration
+          ? tasks.filter((entry) => entry.id !== taskId).map((entry) => entry.id)
+          : (taskById.get(taskId)?.dependsOn ?? []);
+        for (const dependencyId of dependencies) {
+          if (ancestors.has(dependencyId)) continue;
+          ancestors.add(dependencyId);
+          pending.push(dependencyId);
+        }
+      }
+      if (
+        peerDependencies.some(
           (dependency) =>
-            (dependency.state === 'waiting' || dependency.state === 'upstream_failed') &&
-            (dependency.dependentTaskId === undefined || dependency.dependentTaskId === task.id),
+            dependency.dependentTaskId === undefined || ancestors.has(dependency.dependentTaskId),
         )
-    )
-      return false;
+      )
+        return false;
+    }
     if (
       this.planning
         .changes(task.crewRunId)
@@ -3567,6 +3584,15 @@ export class SharedService {
     operation: SharedOperation,
     task?: Task,
   ) {
+    if (kind === 'review' && task && !this.prerequisites(context.metadata, context.scope, task))
+      return;
+    if (
+      kind === 'qa' &&
+      this.store
+        .listTasks(context.run.id)
+        .some((candidate) => !this.prerequisites(context.metadata, context.scope, candidate))
+    )
+      return;
     return this.invitations.publishInvitation(
       credential,
       context,

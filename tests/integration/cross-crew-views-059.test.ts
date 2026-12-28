@@ -328,9 +328,9 @@ async function harness(store: Store) {
       runId,
       ...(withSession ? session : {}),
     })) as Record<string, unknown>;
-  async function review() {
+  async function review(taskId = 'local:selected') {
     const metadata = store.getSharedRun(tenant, 'local')!;
-    const task = store.getTask(tenant, 'local:selected')!;
+    const task = store.getTask(tenant, taskId)!;
     store.updateTask({ ...task, state: 'completed' });
     const producer: SharedAssignmentRecord = {
       assignmentId: 'producer',
@@ -365,7 +365,15 @@ async function harness(store: Store) {
       invitationMessageId: 'worker-invitation',
     };
     metadata.coordination!.assignments.push(producer);
-    metadata.coordination!.outcomes.push(outcome());
+    metadata.coordination!.outcomes.push(
+      outcome({
+        taskId,
+        artifacts: outcome().artifacts.map((artifact) => ({
+          ...artifact,
+          shareWithTaskIds: [taskId],
+        })),
+      }),
+    );
     metadata.coordination!.invitations.push({
       messageId: 'review-invitation',
       mailboxActorId: 'coordinator',
@@ -734,7 +742,9 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew shared views', (kind
       code: 'NOT_FOUND',
     });
     await expect(h.status('foreign-tenant')).rejects.toMatchObject({ code: 'NOT_FOUND' });
-    await h.review();
+    // A reviewer of independent work can observe this run's waiting dependency
+    // without inheriting its hold or gaining access to foreign records.
+    await h.review('local:unrelated');
     expect(await h.status('local', tokens.contributor, true)).toMatchObject({
       pacts: [pact()],
       dependencies: [dependency()],

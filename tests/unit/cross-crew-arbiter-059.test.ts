@@ -427,6 +427,65 @@ describe('059 HybridPeerArbiter synchronous policy', () => {
     );
   });
 
+  it.each([false, true])(
+    'reinstates cancelled dependency terms during amendment with bilateral negotiation %s',
+    (bilateralNegotiation) => {
+      const policy = new HybridPeerArbiter({ bilateralNegotiation });
+      const input = context([
+        {
+          kind: 'sequence',
+          targetRunId: 'run-a',
+          taskKeys: ['billing'],
+          gitMode: 'rebase_onto_peer',
+          reason: 'Initial sequencing',
+        },
+      ]);
+      const evaluate = () => {
+        const result = policy.evaluatePlan(input);
+        if (result.kind !== 'apply_pact') throw new Error('Expected unilateral sequence');
+        return result;
+      };
+      const initial = evaluate();
+      input.pacts = initial.pacts.map((pact) => ({ ...pact, state: 'superseded' }));
+      input.dependencies = initial.dependencies.map((dependency) => ({
+        ...dependency,
+        state: 'cancelled',
+      }));
+      input.plan.peerRelations![0]!.reason = 'Reinstate sequencing after impasse';
+      input.now = '2026-12-20T12:01:00.000Z';
+      const history = structuredClone(input.dependencies);
+      const renewed = evaluate();
+      expect(renewed.dependencies).toHaveLength(1);
+      expect(renewed.dependencies[0]).toMatchObject({
+        dependentRunId: 'run-b',
+        dependentTaskId: 'persisted-run-b-billing',
+        upstreamRunId: 'run-a',
+        gitMode: 'rebase_onto_peer',
+        state: 'waiting',
+      });
+      expect(renewed.dependencies[0]!.depId).not.toBe(initial.dependencies[0]!.depId);
+      expect(evaluate()).toEqual(renewed);
+      expect(input.dependencies).toEqual(history);
+      // Foreign history must not change this scope's deterministic identity.
+      input.dependencies = [
+        ...input.dependencies,
+        { ...history[0]!, depId: 'foreign-tenant', tenantId: 'other' },
+        { ...history[0]!, depId: 'foreign-scope', scopeId: 'other' },
+      ];
+      expect(evaluate()).toEqual(renewed);
+      input.dependencies = [
+        ...input.dependencies,
+        { ...renewed.dependencies[0]!, state: 'cancelled' },
+      ];
+      input.pacts = [...input.pacts, { ...renewed.pacts[0]!, state: 'superseded' }];
+      input.plan.peerRelations![0]!.reason = 'Reinstate sequencing again';
+      const repeated = evaluate();
+      expect(repeated.dependencies[0]!.depId).not.toBe(initial.dependencies[0]!.depId);
+      expect(repeated.dependencies[0]!.depId).not.toBe(renewed.dependencies[0]!.depId);
+      expect(evaluate()).toEqual(repeated);
+    },
+  );
+
   describe.each(['sequence', 'deduplicate'] as const)('accepted %s coordination', (kind) => {
     function coordinated(wholeRun = false, taskKeys = ['billing']) {
       const input = context([

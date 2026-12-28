@@ -315,6 +315,21 @@ function existingDependencyTerms(context: CrossCrewContext): Set<string> {
   );
 }
 
+/** Preserve cancelled ledger history when a later agreement reinstates the same terms. */
+function freshDependencyId(context: CrossCrewContext, terms: CrossCrewDependencyTerms): string {
+  const cancelledIds = context.dependencies
+    .filter(
+      (dependency) =>
+        dependency.tenantId === context.tenantId &&
+        dependency.scopeId === context.scopeId &&
+        dependency.state === 'cancelled' &&
+        dependencyTermsKey(dependency) === dependencyTermsKey(terms),
+    )
+    .map((dependency) => dependency.depId)
+    .sort(compareText);
+  return recordId('dependency', context, cancelledIds.length ? { terms, cancelledIds } : terms);
+}
+
 /** Accepted terms remain binding after negotiation expiry, backed by the scoped ledger. */
 function acceptedPlanPacts(
   context: CrossCrewPlanContext,
@@ -669,7 +684,7 @@ function applyPact(context: CrossCrewContext, pact: CrossCrewPact): ArbiterDirec
   if (pact.state === 'accepted') {
     for (const terms of pactDependencyTerms(pact)) {
       if (existing.has(dependencyTermsKey(terms))) continue;
-      const depId = recordId('dependency', context, terms);
+      const depId = freshDependencyId(context, terms);
       dependencies.set(depId, {
         ...structuredClone(terms),
         depId,
@@ -1081,7 +1096,7 @@ export class HybridPeerArbiter implements CrossCrewArbiter {
       for (const terms of acceptedPact.dependencyTerms) {
         // New pact terms can share an existing obligation without rewriting its state or pins.
         if (persistedTerms.has(dependencyTermsKey(terms))) continue;
-        const depId = recordId('dependency', context, terms);
+        const depId = freshDependencyId(context, terms);
         dependencies.set(depId, {
           ...terms,
           depId,
