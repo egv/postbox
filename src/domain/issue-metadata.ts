@@ -1,3 +1,5 @@
+/** Maximum cached title length, retained in full by issue previews. */
+export const MAX_ISSUE_TITLE_LENGTH = 1024;
 /** Maximum stored excerpt length in UTF-16 code units; truncation preserves surrogate pairs. */
 export const MAX_ISSUE_BODY_EXCERPT_LENGTH = 4096;
 /** Hard upper bound on one refresh batch. */

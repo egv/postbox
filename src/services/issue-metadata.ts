@@ -2,6 +2,7 @@ import type { GitHubIssue } from '../adapters/github';
 import type { Clock } from '../domain/clock';
 import {
   MAX_ISSUE_BODY_EXCERPT_LENGTH,
+  MAX_ISSUE_TITLE_LENGTH,
   type IssueMetadataKey,
   type IssueMetadataRecord,
 } from '../domain/issue-metadata';
@@ -10,7 +11,6 @@ import { canonicalCrewPayload, type Store } from '../store/store';
 
 /** Display observations expire independently of admission and eligibility reads. */
 export const ISSUE_METADATA_TTL_MS = 5 * 60_000;
-const MAX_TITLE_LENGTH = 1024;
 const MAX_LABELS = 100;
 const MAX_LABEL_LENGTH = 128;
 
@@ -117,7 +117,7 @@ export function observeIssueMetadata(
     store.putIssueMetadata({
       ...key,
       issueId: issue.id,
-      title: boundedText(issue.title, MAX_TITLE_LENGTH),
+      title: boundedText(issue.title, MAX_ISSUE_TITLE_LENGTH),
       state,
       htmlUrl: issue.htmlUrl && issue.htmlUrl.length <= 2048 ? issue.htmlUrl : '',
       labels: issue.labels

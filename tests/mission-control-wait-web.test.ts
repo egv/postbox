@@ -695,8 +695,8 @@ describe('mission control web cross-crew summary DOM', () => {
     expect(withClass(rendered.node('running'), 'cross-crew-badges')).toHaveLength(1);
     for (const badge of [
       'Pact: proposed',
-      'Upstream: waiting · Wait only',
-      'Downstream: satisfied · Rebase onto peer',
+      'Upstream Peer 1 waiting · Wait only · Dependent task count unavailable',
+      'Downstream Peer 2 satisfied · Rebase onto peer · Dependent task count unavailable',
       '1 conflict warning',
     ]) {
       expect(rendered.node('running').text).toContain(badge);
@@ -760,8 +760,8 @@ describe('mission control web cross-crew summary DOM', () => {
       expect(rendered.node('board').text).toContain(`${kind} pact: ${state} · Round 2`);
     }
     for (const dependency of [
-      'Upstream: upstream failed · Wait only',
-      'Downstream: upstream failed · Rebase onto peer',
+      'Upstream Peer 1 blocked (prerequisite failed or stopped) · Wait only · Dependent task count unavailable',
+      'Downstream Peer 2 blocked (this prerequisite failed or stopped) · Rebase onto peer · Dependent task count unavailable',
     ]) {
       expect(rendered.node('running').text).toContain(dependency);
       expect(rendered.node('board').text).toContain(dependency);
@@ -772,7 +772,7 @@ describe('mission control web cross-crew summary DOM', () => {
     expect(warnings).toHaveLength(4);
     expect(warnings.map((row) => row.text).join(' ')).toContain('rejected');
     expect(warnings.map((row) => row.text).join(' ')).toContain('escalated');
-    expect(warnings.map((row) => row.text).join(' ')).toContain('upstream failed');
+    expect(warnings.map((row) => row.text).join(' ')).toContain('failed or stopped');
   });
 
   it('keeps conflict warnings visible when an Observer receives no paths', async () => {
@@ -808,7 +808,7 @@ describe('mission control web cross-crew summary DOM', () => {
     updated.conflictWarnings = [];
     await rendered.poll(makeSnapshot({ ...board, crossCrew: updated }, 'observer'));
     expect(rendered.node('running').text).toContain('Pact: accepted');
-    expect(rendered.node('running').text).toContain('Upstream: satisfied');
+    expect(rendered.node('running').text).toContain('Upstream Peer 1 satisfied');
     expect(rendered.node('running').text).not.toContain('Pact: proposed');
     expect(rendered.node('running').text).not.toContain('conflict warning');
     expect(rendered.node('board').text).toContain('accepted');
@@ -826,6 +826,43 @@ describe('mission control web cross-crew summary DOM', () => {
       { url: '/mission-control/data', method: 'GET' },
       { url: '/mission-control/data', method: 'GET' },
     ]);
+  });
+
+  it('updates prerequisite wording when only the visible peer state changes during polling', async () => {
+    const peerRunId = '01ARZ3NDEKTSV4RRFFQ69G5FAW';
+    const board = makeBoard({
+      crossCrew: {
+        pacts: [],
+        dependencies: [],
+        dependencyGroups: [
+          {
+            peerRunId: 'peer-1',
+            peerDisplay: { runId: peerRunId, issueNumber: 219 },
+            direction: 'upstream',
+            gitMode: 'wait_only',
+            state: 'upstream_failed',
+            dependentTaskCount: 2,
+            runWideDependencyCount: 0,
+          },
+        ],
+        conflictWarnings: [],
+      },
+    });
+    const snapshot = (state?: 'stopped' | 'failed') => {
+      const value = makeSnapshot(board, 'observer');
+      value.buckets.recentCompleted = state
+        ? [makeBoard({ runId: peerRunId, state, bucket: 'recent_completed' })]
+        : [];
+      return value;
+    };
+    const rendered = await renderHeaderless(snapshot('stopped'));
+    const text = () => withClass(rendered.node('board'), 'dependency-group')[0]!.text;
+    expect(text()).toContain('Upstream #219 blocked (prerequisite stopped)');
+    await rendered.poll(snapshot('failed'));
+    expect(text()).toContain('Upstream #219 blocked (prerequisite failed)');
+    expect(text()).not.toContain('prerequisite stopped');
+    await rendered.poll(snapshot());
+    expect(text()).toContain('Upstream #219 blocked (prerequisite failed or stopped)');
   });
 
   it.each([

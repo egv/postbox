@@ -930,6 +930,38 @@ const css = `
   margin-bottom: 4px;
 }
 .run:hover { background: var(--surface); border-color: var(--border); }
+.run-select {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.run-select:focus-visible, .issue-label a:focus-visible, .issue-preview-toggle:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 3px;
+}
+.issue-label { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; min-width: 0; max-width: 100%; }
+.issue-link, .issue-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; font-size: 12px; color: var(--blue); }
+.issue-preview-toggle { font: inherit; font-size: 11px; color: var(--text-2); background: var(--surface); border: 1px solid var(--border); border-radius: 4px; cursor: pointer; }
+.issue-preview {
+  flex-basis: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.issue-preview[hidden] { display: none; }
+.peer-identity { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; }
+.dependency-group { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
 .run[aria-current='true'] {
   background: var(--accent-soft);
   border-color: var(--accent-line);
@@ -1328,6 +1360,143 @@ let poolTimelines = new Map();
 let boardTimelines = new Map();
 const waveScrollPositions = new Map();
 const waveScrollers = new Map();
+const displayFocusNodes = new Map();
+const issuePreviews = new Map();
+let previewSequence = 0;
+let displayPaintDepth = 0;
+
+function displayFocus(node, key) {
+  node.dataset.displayFocusKey = key;
+  displayFocusNodes.set(key, node);
+  return node;
+}
+function preserveDisplayFocus(paint) {
+  const active = document.activeElement;
+  const key = active?.dataset?.displayFocusKey;
+  displayPaintDepth += 1;
+  try { paint(); } finally { displayPaintDepth -= 1; }
+  const replacement = key && displayFocusNodes.get(key);
+  if (replacement && replacement !== active && replacement.isConnected !== false) replacement.focus?.({ preventScroll: true });
+}
+function dismissIssuePreviews() {
+  for (const state of issuePreviews.values()) {
+    state.open = false;
+    state.pinned = false;
+    state.dismissed = state.focused || state.hovered;
+    state.paint();
+  }
+}
+function pruneDisplayState() {
+  for (const [key, node] of displayFocusNodes) {
+    if (node.isConnected === false) displayFocusNodes.delete(key);
+  }
+  for (const [key, state] of issuePreviews) {
+    if (state.root.isConnected === false) issuePreviews.delete(key);
+  }
+}
+document.addEventListener?.('keydown', (event) => {
+  if (event.key === 'Escape') dismissIssuePreviews();
+});
+
+// Every placement uses the same cached text and disclosure behavior. No preview fetches.
+function issueLabel(identity, key) {
+  const number = identity?.issueNumber;
+  if (!Number.isSafeInteger(number) || number < 1) return null;
+  const metadata = identity.issueMetadata?.issueNumber === number ? identity.issueMetadata : null;
+  const title = metadata?.title ? scrub(metadata.title) : 'Title unavailable';
+  const root = el('span', undefined, 'issue-label');
+  const url = identity.issueUrl;
+  const safeUrl = typeof url === 'string' && /^https:\\/\\/github\\.com\\/[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+\\/issues\\/[1-9][0-9]*$/.test(url);
+  const name = safeUrl ? link('#' + number + ' · ' + title, url) : el('span', '#' + number + ' · ' + title);
+  name.className = safeUrl ? 'issue-link' : 'issue-name';
+  if (safeUrl) displayFocus(name, key + ':issue');
+  const toggle = displayFocus(el('button', 'Preview', 'issue-preview-toggle'), key + ':preview');
+  toggle.type = 'button';
+  toggle.setAttribute('aria-label', 'Preview issue #' + number);
+  const preview = el('span', undefined, 'issue-preview');
+  const state = issuePreviews.get(key) || { id: 'issue-preview-' + (++previewSequence), open: false, pinned: false, hovered: false, focused: false, dismissed: false };
+  state.root = root;
+  preview.id = state.id;
+  preview.setAttribute('role', 'region');
+  preview.setAttribute('aria-label', 'Cached issue #' + number);
+  toggle.setAttribute('aria-controls', state.id);
+  preview.append(
+    el('strong', '#' + number + ' · ' + title),
+    el('span', 'State: ' + (metadata?.state === 'open' || metadata?.state === 'closed' ? metadata.state : 'Unavailable'), 'muted'),
+    el('span', 'Labels: ' + (metadata ? (metadata.labels?.length ? metadata.labels.map(scrub).join(', ') : 'None') : 'Unavailable'), 'muted'),
+    el('span', metadata?.bodyExcerpt ? scrub(metadata.bodyExcerpt) : 'Excerpt unavailable.', 'issue-excerpt'),
+  );
+  if (!metadata) preview.append(el('span', 'Cached issue metadata unavailable.', 'muted'));
+  state.paint = () => {
+    preview.hidden = !state.open;
+    toggle.setAttribute('aria-expanded', String(state.open));
+  };
+  issuePreviews.set(key, state);
+  state.paint();
+  const open = () => {
+    if (!state.dismissed) state.open = true;
+    state.paint();
+  };
+  const closeTransient = () => {
+    if (!state.pinned && !state.hovered && !state.focused) state.open = false;
+    state.paint();
+  };
+  root.addEventListener('mouseenter', () => {
+    if (!state.hovered) state.dismissed = false;
+    state.hovered = true;
+    open();
+  });
+  root.addEventListener('mouseleave', () => { state.hovered = false; closeTransient(); });
+  root.addEventListener('focusin', () => { state.focused = true; open(); });
+  root.addEventListener('focusout', (event) => {
+    // Removing a focused node during a repaint must not reset its disclosure state.
+    if (displayPaintDepth) return;
+    if (root.contains?.(event.relatedTarget)) return;
+    state.focused = false;
+    state.dismissed = false;
+    closeTransient();
+  });
+  toggle.addEventListener('click', (event) => {
+    event?.stopPropagation();
+    state.pinned = !state.pinned;
+    state.open = state.pinned;
+    state.dismissed = !state.open;
+    state.paint();
+  });
+  root.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    event.stopPropagation();
+    dismissIssuePreviews();
+  });
+  root.append(name, toggle, preview);
+  return root;
+}
+
+function visiblePeerState(display) {
+  if (!display?.runId) return null;
+  const buckets = lastSnapshot?.buckets;
+  const runs = [...(buckets?.needsAttention || []), ...(buckets?.active || []), ...(buckets?.recentCompleted || []), ...(lastSnapshot?.history || [])];
+  return runs.find((run) => run.runId === display.runId)?.state || null;
+}
+
+function peerIdentity(entry, key, fallback) {
+  const identity = el('span', undefined, 'peer-identity');
+  const display = entry.peerDisplay;
+  const issue = issueLabel(display, key);
+  if (issue) identity.append(issue);
+  else identity.append(el('span', fallback + ' · Issue metadata unavailable', 'muted'));
+  // Only peerDisplay.runId is authorized for navigation; peerRunId may be an opaque alias.
+  if (typeof display?.runId === 'string' && display.runId) {
+    const params = new URLSearchParams(location.search);
+    params.set('run', display.runId);
+    params.delete('task');
+    const runLink = displayFocus(el('a', 'View run', 'peer-run-link'), key + ':run');
+    runLink.href = base + '?' + params.toString();
+    identity.append(runLink);
+  } else identity.append(el('span', 'Run link unavailable', 'muted'));
+  return identity;
+}
 
 if (hasWindow) {
   try {
@@ -1380,7 +1549,7 @@ function safeCrossCrewPath(path) {
   return typeof path === 'string' && path.length <= ${CROSS_CREW_SUMMARY_LIMITS.pathLength}
     && crossCrewPathRe.test(path) && !crossCrewSensitiveRe.test(path) && !crossCrewPrivatePathRe.test(path);
 }
-function addCrossCrew(target, summary, details = false, stopped = false) {
+function addCrossCrew(target, summary, details = false, board = {}) {
   if (!summary || typeof summary !== 'object' || Array.isArray(summary)) return;
   const entries = (items) => Array.isArray(items)
     ? items.slice(0, ${CROSS_CREW_SUMMARY_LIMITS.entries}).filter((item) => item && typeof item === 'object' && !Array.isArray(item)
@@ -1392,41 +1561,70 @@ function addCrossCrew(target, summary, details = false, stopped = false) {
     return peers.get(id);
   };
   const rows = [];
-  const badges = new Map();
+  const context = (details ? 'board:' : 'rail:') + board.runId + ':peer:';
+  const identity = (entry) => Number.isSafeInteger(entry.peerDisplay?.issueNumber) && entry.peerDisplay.issueNumber > 0
+    ? '#' + entry.peerDisplay.issueNumber : peer(entry.peerRunId);
   for (const pact of entries(summary.pacts)) {
     if (!Object.hasOwn(crossCrewKinds, pact.kind) || !Object.hasOwn(crossCrewPactStates, pact.state) || ![1, 2].includes(pact.round)) continue;
     const state = crossCrewPactStates[pact.state];
     const warning = ['rejected', 'escalated'].includes(pact.state);
-    badges.set('Pact: ' + state, warning ? 'amber' : pact.state === 'accepted' ? 'green' : '');
-    rows.push([peer(pact.peerRunId) + ' · ' + crossCrewKinds[pact.kind] + ' pact: ' + state + ' · Round ' + pact.round, warning]);
+    peer(pact.peerRunId);
+    rows.push({ entry: pact, key: 'pact:' + pact.pactId, warning,
+      description: details ? identity(pact) + ' · ' + crossCrewKinds[pact.kind] + ' pact: ' + state + ' · Round ' + pact.round : 'Pact: ' + state });
   }
-  for (const dependency of entries(summary.dependencies)) {
-    if (stopped && dependency.state === 'waiting') continue;
+  // Grouped counts cover the full ledger. Legacy rows cannot supply distinct task counts.
+  const grouped = Array.isArray(summary.dependencyGroups);
+  const dependencies = grouped ? summary.dependencyGroups : summary.dependencies;
+  const seen = new Set();
+  const placements = new Map();
+  for (const dependency of entries(dependencies)) {
+    if (board.state === 'stopped' && dependency.direction === 'upstream' && dependency.state === 'waiting') continue;
     if (!Object.hasOwn(crossCrewDirections, dependency.direction) || !Object.hasOwn(crossCrewDependencyStates, dependency.state) || !Object.hasOwn(crossCrewGitModes, dependency.gitMode)) continue;
-    const description = crossCrewDirections[dependency.direction] + ': ' + crossCrewDependencyStates[dependency.state] + ' · ' + crossCrewGitModes[dependency.gitMode];
-    const warning = dependency.state === 'upstream_failed';
-    badges.set(description, warning ? 'amber' : dependency.state === 'satisfied' ? 'green' : '');
-    rows.push([peer(dependency.peerRunId) + ' · ' + description, warning]);
+    const key = JSON.stringify([dependency.peerRunId, dependency.direction, dependency.gitMode, dependency.state]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    let status = dependency.state;
+    const warning = dependency.state === 'upstream_failed'
+      || (dependency.direction === 'downstream' && dependency.state === 'waiting' && ['stopped', 'failed'].includes(board.state));
+    if (warning) {
+      const downstream = dependency.direction === 'downstream';
+      const prerequisite = downstream ? board.state : visiblePeerState(dependency.peerDisplay);
+      const reason = prerequisite === 'stopped' ? (downstream ? 'this run stopped' : 'prerequisite stopped')
+        : prerequisite === 'failed' ? (downstream ? 'this run failed' : 'prerequisite failed')
+        : downstream ? 'this prerequisite failed or stopped' : 'prerequisite failed or stopped';
+      status = 'blocked (' + reason + ')';
+    }
+    const validCount = (value) => Number.isSafeInteger(value) && value >= 0;
+    const counts = grouped && validCount(dependency.dependentTaskCount) && validCount(dependency.runWideDependencyCount)
+      ? dependency.dependentTaskCount + (dependency.dependentTaskCount === 1 ? ' dependent task' : ' dependent tasks')
+        + (dependency.runWideDependencyCount ? ' · ' + dependency.runWideDependencyCount + (dependency.runWideDependencyCount === 1 ? ' run-wide dependency' : ' run-wide dependencies') : '')
+      : 'Dependent task count unavailable';
+    const description = crossCrewDirections[dependency.direction] + ' ' + identity(dependency) + ' ' + status + ' · ' + crossCrewGitModes[dependency.gitMode] + ' · ' + counts;
+    // Keep an issue's controls stable when its dependency state changes on a poll.
+    const placement = JSON.stringify([dependency.peerDisplay?.runId || dependency.peerRunId, dependency.direction, dependency.gitMode]);
+    const ordinal = placements.get(placement) || 0;
+    placements.set(placement, ordinal + 1);
+    rows.push({ entry: dependency, key: 'dependency:' + placement + ':' + ordinal, description, warning, dependency: true });
   }
   let conflicts = 0;
   for (const conflict of entries(summary.conflictWarnings)) {
     if (!Array.isArray(conflict.paths)) continue;
     const paths = [...new Set(conflict.paths.filter(safeCrossCrewPath))].slice(0, ${CROSS_CREW_SUMMARY_LIMITS.paths});
-    rows.push(['Conflict warning · ' + peer(conflict.peerRunId) + ' · ' + (paths.length ? paths.join(', ') : 'paths withheld'), true]);
+    rows.push({ entry: conflict, key: 'conflict:' + conflict.peerRunId + ':' + conflict.reportedAt,
+      description: details ? 'Conflict warning · ' + identity(conflict) + ' · ' + (paths.length ? paths.join(', ') : 'paths withheld') : null, warning: true });
     conflicts += 1;
   }
-  if (conflicts) badges.set(conflicts + (conflicts === 1 ? ' conflict warning' : ' conflict warnings'), 'amber');
   if (!rows.length) return;
-  if (details) {
-    const section = el('section', undefined, 'cross-crew-details');
-    section.append(el('h3', 'Cross-crew'));
-    for (const [description, warning] of rows) section.append(el('p', description, 'cross-crew-row' + (warning ? ' amber' : '')));
-    target.append(section);
-  } else {
-    const group = el('span', undefined, 'cross-crew-badges');
-    for (const [description, kind] of badges) group.append(tag(description, kind));
-    target.append(group);
+  const section = el(details ? 'section' : 'div', undefined, details ? 'cross-crew-details' : 'cross-crew-badges');
+  if (details) section.append(el('h3', 'Cross-crew'));
+  else if (conflicts) section.append(tag(conflicts + (conflicts === 1 ? ' conflict warning' : ' conflict warnings'), 'amber'));
+  for (const row of rows) {
+    const node = el('div', undefined, (details ? 'cross-crew-row' : 'cross-crew-badge') + (row.dependency ? ' dependency-group' : '') + (row.warning ? ' amber' : ''));
+    if (row.description) node.append(el('span', row.description));
+    node.append(peerIdentity(row.entry, context + row.key, peer(row.entry.peerRunId)));
+    section.append(node);
   }
+  target.append(section);
 }
 const attentionNames = { needsAuthor: 'Needs Author', needsSupervisor: 'Needs Supervisor', deferred: 'Deferred', overdue: 'Overdue' };
 function addAttention(target, item, compact = false) {
@@ -1700,7 +1898,9 @@ function boardChildCount(node) {
 }
 
 function boardSignature(board) {
-  return JSON.stringify([board, selectedTaskId, selectedWave, operatorMode], (_, value) =>
+  const peerStates = (board.crossCrew?.dependencyGroups || board.crossCrew?.dependencies || [])
+    .map((entry) => visiblePeerState(entry.peerDisplay));
+  return JSON.stringify([board, selectedTaskId, selectedWave, operatorMode, peerStates], (_, value) =>
     value && typeof value === 'object' && !Array.isArray(value)
       ? Object.keys(value)
           .sort()
@@ -1795,14 +1995,19 @@ async function operatorPost(path, body) {
 }
 
 function paintRuns(id, runs, attention) {
+  preserveDisplayFocus(() => renderRuns(id, runs, attention));
+}
+
+function renderRuns(id, runs, attention) {
   const target = byId(id);
   if (!target) return;
-  const focused = document.activeElement?.dataset?.runId;
   target.replaceChildren();
   const needle = runFilterText.trim().toLowerCase();
   const filtered = needle
     ? runs.filter((r) =>
         String(r.title || '').toLowerCase().includes(needle) ||
+        String(r.github?.issueMetadata?.title || '').toLowerCase().includes(needle) ||
+        (r.github?.issueNumber && ('#' + r.github.issueNumber).includes(needle)) ||
         String(r.runId || '').toLowerCase().includes(needle),
       )
     : runs;
@@ -1811,7 +2016,14 @@ function paintRuns(id, runs, attention) {
     return;
   }
   for (const run of filtered) {
-    const button = el('button', undefined, 'run');
+    const card = el('article', undefined, 'run');
+    card.dataset.runId = run.runId;
+    if (run.runId === selected) card.setAttribute('aria-current', 'true');
+    card.addEventListener('click', (event) => {
+      if (event?.target?.closest?.('a, button, .issue-label')) return;
+      selectRun(run.runId);
+    });
+    const button = displayFocus(el('button', undefined, 'run-select'), 'rail:' + run.runId + ':select');
     button.type = 'button';
     button.dataset.runId = run.runId;
     if (run.runId === selected) button.setAttribute('aria-current', 'true');
@@ -1829,21 +2041,23 @@ function paintRuns(id, runs, attention) {
     top.append(name);
     if (stopped || !run.attention?.length || run.waitReason === 'waiting_on_operator_triage') top.append(tag(!stopped && run.waitReason === 'waiting_on_operator_triage' ? 'Needs Triage' : badgeText, badgeKind));
     button.append(top);
-    addCrossCrew(button, run.crossCrew, false, !!stopped);
+    card.append(button);
+    const issue = issueLabel(run.github, 'rail:' + run.runId + ':issue');
+    if (issue) card.append(issue);
+    addCrossCrew(card, run.crossCrew, false, run);
     if (!stopped && run.attention?.length) {
       const badges = el('span', undefined, 'pills');
       addAttention(badges, run, true);
-      button.append(badges);
+      card.append(badges);
     }
     if (run.counts) {
       const sub = el('span', undefined, 'run-sub');
       if (run.totalWaves) sub.append(el('span', 'W' + run.currentWave + '/' + run.totalWaves));
       sub.append(el('span', run.counts.shippedTasks + '/' + run.counts.totalTasks + ' SHIP'));
       sub.append(el('span', '#' + String(run.runId).slice(-6)));
-      button.append(sub);
+      card.append(sub);
     }
-    target.append(button);
-    if (focused === run.runId && button.focus) button.focus();
+    target.append(card);
   }
 }
 
@@ -1919,6 +2133,10 @@ function chooseDefaultTask(board) {
 }
 
 function paintBoard(board) {
+  preserveDisplayFocus(() => renderBoard(board));
+}
+
+function renderBoard(board) {
   const target = byId('board');
   if (!target) return;
   const hasChildren = boardChildCount(target) > 0;
@@ -1944,7 +2162,8 @@ function paintBoard(board) {
   );
   if (!stopped) addAttention(heading, board, board.tasks.length > 0);
   addUsagePills(heading, board.tokenUsage);
-  if (board.github?.issueUrl) heading.append(link('GitHub issue #' + board.github.issueNumber, board.github.issueUrl));
+  const issue = issueLabel(board.github, 'board:' + board.runId + ':issue');
+  if (issue) heading.append(issue);
   if (board.github?.prUrl) heading.append(link('PR #' + board.github.prNumber, board.github.prUrl));
   left.append(heading);
 
@@ -2007,7 +2226,7 @@ function paintBoard(board) {
 
   target.replaceChildren(head);
   appendStoppedBanner(target, stopped);
-  addCrossCrew(target, board.crossCrew, true, !!stopped);
+  addCrossCrew(target, board.crossCrew, true, board);
 
   const names = new Map(board.tasks.map((task) => [task.taskId, cleanTaskTitle(task.title, task.taskId, board.runId)]));
   const delivered = new Set(board.tasks.filter((task) => task.stage === 'delivered').map((task) => task.taskId));
@@ -2529,12 +2748,14 @@ async function refresh() {
     }
 
     paintPool(snapshot.contributorPool, runTitleMap);
-    paintRuns('attention', groups.needsAttention, true);
-    paintRuns('running', groups.active, false);
-    paintRuns('finished', groups.recentCompleted, false);
+    preserveDisplayFocus(() => {
+      paintRuns('attention', groups.needsAttention, true);
+      paintRuns('running', groups.active, false);
+      paintRuns('finished', groups.recentCompleted, false);
+      if (historyPanel?.open && dataQuery.has('history')) paintRuns('archive', historyItems, false);
+      else byId('archive')?.replaceChildren();
+    });
     if (byId('history-count')) byId('history-count').textContent = 'History (' + groups.historyCount + ')';
-    if (historyPanel?.open && dataQuery.has('history')) paintRuns('archive', historyItems, false);
-    else byId('archive')?.replaceChildren();
     if (byId('status')) byId('status').textContent = 'Updated ' + new Date(snapshot.generatedAt).toLocaleTimeString();
 
     const opened = selected;
@@ -2582,6 +2803,7 @@ async function refresh() {
       byId('status').textContent = 'Could not refresh Mission Control. Retrying…';
     }
   } finally {
+    pruneDisplayState();
     busy = false;
     if (prog) prog.setAttribute('data-busy', 'false');
     const delay = queued ? 0 : 3000;

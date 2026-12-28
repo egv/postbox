@@ -965,7 +965,7 @@ it('cached peer display bounds prose and revalidates every cache identity field'
     repositoryId: '20',
     issueNumber: 2,
     issueId: '32',
-    title: 'Cached title '.repeat(30),
+    title: 'Cached title '.repeat(100),
     state: 'closed',
     htmlUrl: 'https://github.com/owner/repo/issues/2',
     labels: Array.from({ length: 30 }, (_, index) => `${index} ${'label '.repeat(20)}`),

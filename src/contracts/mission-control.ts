@@ -9,7 +9,7 @@ import {
 } from '../domain/verification';
 import type { PipelineStage, SanitizedStepCategory, WaitReason } from '../domain/wave1-types';
 import { MAX_RECENT_STEPS } from '../domain/step-telemetry';
-import { MAX_ISSUE_BODY_EXCERPT_LENGTH } from '../domain/issue-metadata';
+import { MAX_ISSUE_BODY_EXCERPT_LENGTH, MAX_ISSUE_TITLE_LENGTH } from '../domain/issue-metadata';
 
 export const pipelineStages = [
   'clarifying',
@@ -347,7 +347,7 @@ const crossCrewPath = Type.String({
     '^(?!\\.{1,2}(?:/|$))(?!.*/\\.{1,2}(?:/|$))[A-Za-z0-9_@.-]+(?:/[A-Za-z0-9_@.-]+)*(?![\\s\\S])',
 });
 export const ISSUE_METADATA_LIMITS = {
-  titleLength: 256,
+  titleLength: MAX_ISSUE_TITLE_LENGTH,
   labels: 20,
   labelLength: 64,
   bodyExcerptLength: MAX_ISSUE_BODY_EXCERPT_LENGTH,
