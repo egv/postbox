@@ -526,6 +526,7 @@ it.each([
     const reports: Record<string, unknown>[] = [];
     const probes: Array<{ sha: string; peerIds: string[] }> = [];
     const fetched: string[] = [];
+    const trackingBefore = new Map<string, string>();
     const hasLaterPeer = ['fetch failure', 'probe failure', 'report failure'].includes(scenario);
     let loseResponse = true;
     try {
@@ -647,7 +648,21 @@ it.each([
       vi.spyOn(gitGuards, 'runGit').mockImplementation(async (repository, args, options) => {
         if (args[0] === 'fetch') {
           const peer = args.find((arg) => arg.startsWith('+refs/heads/postbox/run-'));
-          if (peer) fetched.push(peer);
+          if (peer) {
+            if (!trackingBefore.has(repository)) {
+              await git(
+                repository,
+                'config',
+                'remote.origin.fetch',
+                '+refs/heads/*:refs/remotes/origin/*',
+              );
+              trackingBefore.set(
+                repository,
+                await git(repository, 'for-each-ref', 'refs/remotes/origin/'),
+              );
+            }
+            fetched.push(peer);
+          }
         }
         if (
           scenario === 'fetch failure' &&
@@ -695,6 +710,10 @@ it.each([
         );
         await publisher.step();
         await publisher.settle();
+      }
+      for (const [repository, before] of trackingBefore) {
+        expect(await git(repository, 'for-each-ref', 'refs/remotes/origin/')).toBe(before);
+        expect(await git(repository, 'for-each-ref', 'refs/postbox/peer-probes/')).toBe('');
       }
       expect(f.h.store.listReviewsForTask(f.h.ids.a)).toMatchObject([{ decision: 'SHIP' }]);
       expect(publisher.events).toContainEqual(
@@ -799,12 +818,24 @@ it.each([
   30_000,
 );
 
-it.each(['ship', 'recovered publication'] as const)(
-  'post-publication peer delays preserve supervisor heartbeats after %s',
-  async (scenario) => {
+it.each(
+  (['ship', 'recovered publication'] as const).flatMap((scenario) =>
+    (['before fetch', 'during fetch'] as const).map((delay) => ({ scenario, delay })),
+  ),
+)(
+  'post-publication peer delays preserve supervisor heartbeats after $scenario ($delay)',
+  async ({ scenario, delay }) => {
     const originalFetch = globalThis.fetch;
     const f = await fixture(false, { inProcess: true });
     const dispatch = globalThis.fetch;
+    const fetchLocked = join(f.h.root, 'peer-fetch-locked');
+    const fetchRelease = join(f.h.root, 'peer-fetch-release');
+    let peerFetchStarted = false;
+    let peerFetchRunning = false;
+    let poolFetchFinished!: (error?: unknown) => void;
+    const poolFetched = new Promise<unknown>((resolve) => {
+      poolFetchFinished = resolve;
+    });
     let releasePeer!: () => void;
     let peerStarted!: () => void;
     let workerStarted!: () => void;
@@ -834,7 +865,7 @@ it.each(['ship', 'recovered publication'] as const)(
           new Promise<never>((_, reject) => {
             timer = setTimeout(
               () => reject(new Error('supervisor waited for blocked peer fetch')),
-              2000,
+              5000,
             );
           }),
         ]);
@@ -933,18 +964,79 @@ it.each(['ship', 'recovered publication'] as const)(
         return response;
       };
       const runGit = gitGuards.runGit;
+      const hooks = join(f.h.root, 'peer-fetch-hooks');
+      if (delay === 'during fetch') {
+        await mkdir(hooks);
+        // Git invokes this only after taking its real ref lock. Hold that lock
+        // until the next assignment's wildcard fetch has actually finished.
+        await writeFile(
+          join(hooks, 'reference-transaction'),
+          `#!${process.execPath}
+const fs = require('node:fs');
+if (process.argv[2] !== 'prepared') process.exit(0);
+fs.writeFileSync(${JSON.stringify(fetchLocked)}, fs.readFileSync(0, 'utf8'));
+while (!fs.existsSync(${JSON.stringify(fetchRelease)}))
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+`,
+          { mode: 0o755 },
+        );
+      }
       vi.spyOn(gitGuards, 'runGit').mockImplementation(async (repository, args, options) => {
         if (
           args[0] === 'fetch' &&
           args.some((arg) => arg.startsWith(`+refs/heads/postbox/run-${peerRunId}:`))
         ) {
-          peerStarted();
-          await peerGate;
+          if (delay === 'before fetch') {
+            peerStarted();
+            await peerGate;
+          } else {
+            peerFetchStarted = true;
+            // Both the scan and the pool must update a previously fetched tip.
+            // A configured refmap also catches opportunistic tracking updates.
+            await git(
+              repository,
+              'config',
+              'remote.origin.fetch',
+              '+refs/heads/*:refs/remotes/origin/*',
+            );
+            await writeFile(join(f.repository, 'tracked.txt'), 'advanced peer same-line change\n');
+            await git(f.repository, 'add', '.');
+            await git(f.repository, 'commit', '-m', 'Advance peer before overlapping fetches');
+            await git(
+              f.repository,
+              'push',
+              f.remoteUrl,
+              `HEAD:refs/heads/postbox/run-${peerRunId}`,
+            );
+            peerFetchRunning = true;
+            try {
+              return await runGit(repository, ['-c', `core.hooksPath=${hooks}`, ...args], options);
+            } finally {
+              peerFetchRunning = false;
+            }
+          }
+        }
+        if (delay === 'during fetch' && args[0] === 'fetch' && peerFetchStarted) {
+          expect(args).toContain('+refs/heads/*:refs/remotes/origin/*');
+          await vi.waitFor(() => expect(fsExistsSync(fetchLocked)).toBe(true), { timeout: 5000 });
+          expect(peerFetchRunning).toBe(true);
+          try {
+            const result = await runGit(repository, args, options);
+            poolFetchFinished();
+            return result;
+          } catch (error) {
+            poolFetchFinished(error);
+            throw error;
+          }
         }
         return runGit(repository, args, options);
       });
       const firstTurn = publisher.step();
-      await withinTurn(peerEntered).catch((error: unknown) => {
+      const peerBlocked =
+        delay === 'before fetch'
+          ? peerEntered
+          : vi.waitFor(() => expect(fsExistsSync(fetchLocked)).toBe(true), { timeout: 5000 });
+      await withinTurn(peerBlocked).catch((error: unknown) => {
         throw new Error(JSON.stringify(publisher.events), { cause: error });
       });
       expect(publisher.events).toContainEqual(
@@ -952,7 +1044,12 @@ it.each(['ship', 'recovered publication'] as const)(
       );
       await withinTurn(firstTurn);
       await withinTurn(publisher.step());
-      await workerEntered;
+      if (delay === 'during fetch') {
+        await withinTurn(poolFetched.then((error) => expect(error).toBeUndefined()));
+        expect(peerFetchRunning).toBe(true);
+        expect(await readFile(fetchLocked, 'utf8')).toContain('refs/');
+      }
+      await withinTurn(workerEntered);
       const active = () =>
         f.h.store
           .getSharedRun(tenant, f.h.runId)!
@@ -973,6 +1070,7 @@ it.each(['ship', 'recovered publication'] as const)(
         expect.objectContaining({ event: 'reconnecting' }),
       );
       releasePeer();
+      await writeFile(fetchRelease, 'release');
       await withinTurn(reported);
       for (const [runId, otherRunId] of [
         [f.h.runId, peerRunId],
@@ -984,9 +1082,20 @@ it.each(['ship', 'recovered publication'] as const)(
       expect(publisher.events).not.toContainEqual(
         expect.objectContaining({ event: 'peer_conflict_probe_failed' }),
       );
+      releaseWorker();
+      await publisher.stop();
+      const repository = join(
+        f.h.root,
+        scenario === 'ship' ? 'bob' : 'recovery-host',
+        'repos',
+        'owner',
+        'repo',
+      );
+      expect(await git(repository, 'for-each-ref', 'refs/postbox/peer-probes/')).toBe('');
     } finally {
       releasePeer();
       releaseWorker();
+      await writeFile(fetchRelease, 'release');
       // The in-process routes restore the original fetch when their dispatcher
       // is installed at close time; leaving our observer here leaks the dispatcher.
       globalThis.fetch = dispatch;

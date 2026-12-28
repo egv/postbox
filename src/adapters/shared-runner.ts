@@ -5782,10 +5782,12 @@ export class SharedRunner {
       for (const peerRunId of peers) {
         if (!current()) return;
         let stage = 'fetch';
+        // Pool setup and other scans can fetch concurrently. Each probe owns
+        // its destination ref and never updates the pool's origin tracking refs.
+        const peerRef = `refs/postbox/peer-probes/${randomUUID()}`;
         try {
           const branch = `postbox/run-${peerRunId}`;
           const source = `refs/heads/${branch}`;
-          const tracking = `refs/remotes/origin/${branch}`;
           await runGit(repositoryPath, ['check-ref-format', source]);
           if (!current()) return;
           await runGit(
@@ -5795,15 +5797,17 @@ export class SharedRunner {
               '--no-tags',
               '--no-recurse-submodules',
               '--no-write-fetch-head',
+              // Disable opportunistic tracking updates from remote.origin.fetch.
+              '--refmap=',
               'origin',
-              `+${source}:${tracking}`,
+              `+${source}:${peerRef}`,
             ],
             { authentication: this.options.turnkey?.gitAuthentication },
           );
           if (!current()) return;
           // A failed fetch must not fall back to a stale tracking tip. Pin only
           // a successfully fetched ref, ignoring local branches and blackboard SHAs.
-          const peerSha = await resolveGitCommit(repositoryPath, tracking);
+          const peerSha = await resolveGitCommit(repositoryPath, peerRef);
           if (!current()) return;
           stage = 'probe';
           const conflicts = await probePeerConflicts(repositoryPath, integratedSha, [
@@ -5840,6 +5844,10 @@ export class SharedRunner {
           }
         } catch (error) {
           failed(stage, error, peerRunId);
+        } finally {
+          await runGit(repositoryPath, ['update-ref', '-d', peerRef]).catch((error: unknown) =>
+            failed('cleanup', error, peerRunId),
+          );
         }
       }
     } catch (error) {
