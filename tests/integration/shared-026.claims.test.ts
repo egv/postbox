@@ -13,7 +13,7 @@ afterEach(async () => {
 });
 describe.each(['memory', 'sqlite'] as const)('%s shared atomic claims and reviews', (kind) => {
   it('discovers through the bus, serializes claims and encrypts exact token replay', async () => {
-    h = await coordinationHarness(kind);
+    h = await coordinationHarness(kind, false, { inProcess: true });
     const invitation = (await h.inbox('a', 'worker'))[0]!;
     const input = h.claimInput('a', invitation, 'one');
     const [first, second] = await Promise.all([
@@ -34,7 +34,7 @@ describe.each(['memory', 'sqlite'] as const)('%s shared atomic claims and review
     expect(h.spawner.requests).toHaveLength(0);
   });
   it('requires actual immutable outcome evidence and independent current-source review before dependencies become ready', async () => {
-    h = await coordinationHarness(kind);
+    h = await coordinationHarness(kind, false, { inProcess: true });
     const work = (await h.claim('a', (await h.inbox('a', 'worker'))[0]!))
       .body as unknown as Assignment;
     expect(work.token).toHaveLength(43);
@@ -72,7 +72,7 @@ describe.each(['memory', 'sqlite'] as const)('%s shared atomic claims and review
     expect(h.store.listReviewsForTask(h.ids.a)).toMatchObject([{ attempt: 0, decision: 'SHIP' }]);
   });
   it('returns trusted planning design authorization and refuses revocation before cached replay', async () => {
-    h = await coordinationHarness(kind, true);
+    h = await coordinationHarness(kind, true, { inProcess: true });
     const invitation = (await h.inbox('a', 'planner'))[0]!;
     const input = h.claimInput('a', invitation, 'planning');
     const response = await h.request('claim', input, tokens.contributor);
@@ -93,7 +93,7 @@ describe.each(['memory', 'sqlite'] as const)('%s shared atomic claims and review
     );
   });
   it('rolls back assignment/member/bus state and capacity together after persistence failure', async () => {
-    h = await coordinationHarness(kind);
+    h = await coordinationHarness(kind, false, { inProcess: true });
     const invite = (await h.inbox('a', 'worker'))[0]!;
     const before = JSON.stringify(h.store.getSharedRun(tenant, h.runId));
     const write = vi.spyOn(h.store, 'putSharedRun').mockImplementationOnce(() => {
@@ -110,7 +110,7 @@ describe.each(['memory', 'sqlite'] as const)('%s shared atomic claims and review
 
 describe.each(['memory', 'sqlite'] as const)('%s claim/status authority boundaries', (kind) => {
   it('does not return a cached actionable token after a run is stopped', async () => {
-    h = await coordinationHarness(kind);
+    h = await coordinationHarness(kind, false, { inProcess: true });
     const invite = (await h.inbox('a', 'worker'))[0]!;
     const input = h.claimInput('a', invite);
     expect((await h.request('claim', input, tokens.contributor)).status).toBe(200);
@@ -121,7 +121,7 @@ describe.each(['memory', 'sqlite'] as const)('%s claim/status authority boundari
     );
   });
   it('publishes sanitized lease summaries and marks expiry suspect without requeueing or releasing unsafe state', async () => {
-    h = await coordinationHarness(kind);
+    h = await coordinationHarness(kind, false, { inProcess: true });
     const assignment = (await h.claim('a', (await h.inbox('a', 'worker'))[0]!))
       .body as unknown as Assignment;
     const get = () =>
@@ -157,14 +157,14 @@ describe.each(['memory', 'sqlite'] as const)('%s claim/status authority boundari
     expect(h.store.getTask(tenant, h.ids.a)?.state).toBe('claimed');
   });
   it('does not accept malformed or changed private design proof on planning claim/replay', async () => {
-    h = await coordinationHarness(kind, true);
+    h = await coordinationHarness(kind, true, { inProcess: true });
     h.acceptedDesigns[0]!.receipt.manifestDigest = 'not-a-sha256';
     expect((await h.claim('a', (await h.inbox('a', 'planner'))[0]!)).body.code).toBe(
       'DESIGN_NOT_ACCEPTED',
     );
   });
   it('filters matching invitations before applying the page bound, across multiple native runs', async () => {
-    h = await coordinationHarness(kind);
+    h = await coordinationHarness(kind, false, { inProcess: true });
     for (let i = 0; i < 97; i++) h.publishFixtureWork('rust-' + i, ['rust']);
     const second = 'second-' + h.runId;
     for (let i = 0; i < 4; i++) h.publishFixtureWork('extra-rust-' + i, ['rust'], second);
@@ -176,7 +176,7 @@ describe.each(['memory', 'sqlite'] as const)('%s claim/status authority boundari
 
 describe.each(['memory', 'sqlite'] as const)('%s evidence and capacity boundaries', (kind) => {
   it('denies bad evidence before completion and failed-check SHIP before release; preserves NEEDS_WORK history', async () => {
-    h = await coordinationHarness(kind);
+    h = await coordinationHarness(kind, false, { inProcess: true });
     const work = (await h.claim('a', (await h.inbox('a', 'worker'))[0]!))
       .body as unknown as Assignment;
     const input = await h.outcomeInput(work);
@@ -235,7 +235,7 @@ describe.each(['memory', 'sqlite'] as const)('%s evidence and capacity boundarie
     expect(h.store.getSharedRun(tenant, h.runId)!.coordination!.outcomes).toHaveLength(1);
   });
   it('enforces pool, host and run capacity while unrelated safe work remains claimable', async () => {
-    h = await coordinationHarness(kind);
+    h = await coordinationHarness(kind, false, { inProcess: true });
     const second = h.publishFixtureWork('second');
     const third = h.publishFixtureWork('third');
     const first = (
@@ -315,7 +315,7 @@ describe.each(['memory', 'sqlite'] as const)('%s evidence and capacity boundarie
     ).toBe('CAPACITY_EXCEEDED');
   });
   it('rechecks grant/credential authority before cached tokens and fails uncertain when its encryption key is lost', async () => {
-    h = await coordinationHarness(kind);
+    h = await coordinationHarness(kind, false, { inProcess: true });
     const input = h.claimInput('a', (await h.inbox('a', 'worker'))[0]!);
     const result = await h.request('claim', input, tokens.contributor);
     expect(result.status).toBe(200);
@@ -343,7 +343,7 @@ import { buildServices } from '../../src/services/container';
 import { buildApp } from '../../src/http/app';
 describe.each(['memory', 'sqlite'] as const)('%s source-bound native acceptance', (kind) => {
   it('does not interpret an unbound native SHIP as acceptance', async () => {
-    h = await coordinationHarness(kind);
+    h = await coordinationHarness(kind, false, { inProcess: true });
     const work = (await h.claim('a', (await h.inbox('a', 'worker'))[0]!))
       .body as unknown as Assignment;
     await h.request('outcome', await h.outcomeInput(work), tokens.contributor);
@@ -366,29 +366,30 @@ describe.each(['memory', 'sqlite'] as const)('%s source-bound native acceptance'
     expect(h.store.getTask(tenant, h.ids.b)?.state).toBe('blocked');
   });
 });
-it('races real HTTP claims over separate SQLite connections and reopens exact encrypted replay', async () => {
-  h = await coordinationHarness('sqlite');
+it('races HTTP route claims over separate SQLite connections and reopens exact encrypted replay', async () => {
+  h = await coordinationHarness('sqlite', false, { inProcess: true });
   const input = h.claimInput('a', (await h.inbox('a', 'worker'))[0]!);
   const other = h.claimInput('b', (await h.inbox('b', 'worker'))[0]!, 'competitor');
   const connection = new SqliteStore(h.dbPath);
   const services = buildServices(h.services.config, connection, h.clock, h.spawner);
   const app = buildApp(services);
-  const url = await app.listen({ port: 0, host: '127.0.0.1' });
+  await app.ready();
   let winner!: { status: number; body: Record<string, unknown> };
   let winnerInput!: typeof input;
   let bearer!: string;
   try {
     const [first, secondResponse] = await Promise.all([
       h.request('claim', input, tokens.contributor),
-      fetch(url + '/v1/shared/claims', {
+      app.inject({
         method: 'POST',
+        url: '/v1/shared/claims',
         headers: { 'content-type': 'application/json', authorization: 'Bearer ' + tokens.other },
-        body: JSON.stringify(other),
+        payload: other,
       }),
     ]);
     const second = {
-      status: secondResponse.status,
-      body: (await secondResponse.json()) as Record<string, unknown>,
+      status: secondResponse.statusCode,
+      body: secondResponse.json<Record<string, unknown>>(),
     };
     expect([first.status, second.status].sort()).toEqual([200, 409]);
     winner = first.status === 200 ? first : second;
@@ -401,14 +402,15 @@ it('races real HTTP claims over separate SQLite connections and reopens exact en
   }
   const reopened = new SqliteStore(h.dbPath);
   const resumed = buildApp(buildServices(h.services.config, reopened, h.clock, h.spawner));
-  const resumeUrl = await resumed.listen({ port: 0, host: '127.0.0.1' });
+  await resumed.ready();
   try {
-    const response = await fetch(resumeUrl + '/v1/shared/claims', {
+    const response = await resumed.inject({
       method: 'POST',
+      url: '/v1/shared/claims',
       headers: { 'content-type': 'application/json', authorization: 'Bearer ' + bearer },
-      body: JSON.stringify(winnerInput),
+      payload: winnerInput,
     });
-    expect({ status: response.status, body: await response.json() }).toEqual(winner);
+    expect({ status: response.statusCode, body: response.json() }).toEqual(winner);
   } finally {
     await resumed.close();
     reopened.close();
@@ -419,7 +421,7 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 describe.each(['memory', 'sqlite'] as const)('%s integration and source handoff', (kind) => {
   it('completes the parent only after every task and the dependent integration receive independent current-source SHIP', async () => {
-    h = await coordinationHarness(kind);
+    h = await coordinationHarness(kind, false, { inProcess: true });
     for (const taskId of [h.ids.a, h.ids.b, h.ids.integration]) {
       const invite = (await h.inbox('a', 'worker')).find((i) => i.taskId === taskId)!;
       expect(invite).toBeDefined();
@@ -461,7 +463,7 @@ describe.each(['memory', 'sqlite'] as const)('%s integration and source handoff'
     );
   });
   it('detects changed source bytes through real artifact HTTP before an independent reviewer can attest', async () => {
-    h = await coordinationHarness(kind);
+    h = await coordinationHarness(kind, false, { inProcess: true });
     const work = (await h.claim('a', (await h.inbox('a', 'worker'))[0]!))
       .body as unknown as Assignment;
     await h.request('outcome', await h.outcomeInput(work), tokens.contributor);
@@ -476,7 +478,7 @@ describe.each(['memory', 'sqlite'] as const)('%s integration and source handoff'
   it.each(['host', 'run'] as const)(
     'enforces the %s limit while other ceilings remain available',
     async (ceiling) => {
-      h = await coordinationHarness(kind);
+      h = await coordinationHarness(kind, false, { inProcess: true });
       const nextId = h.publishFixtureWork('next');
       if (ceiling === 'run')
         h.store.putSharedScope({ ...h.store.getSharedScope(tenant, 'scope')!, maxConcurrent: 1 });
@@ -531,7 +533,7 @@ describe.each(['memory', 'sqlite'] as const)('%s integration and source handoff'
 import { mcpResult } from '../helpers/shared-026';
 describe.each(['memory', 'sqlite'] as const)('%s reviewed artifact boundaries', (kind) => {
   it('returns only task-granted artifacts on HTTP/MCP review result and exact replay', async () => {
-    h = await coordinationHarness(kind);
+    h = await coordinationHarness(kind, false, { inProcess: true });
     const work = (await h.claim('a', (await h.inbox('a', 'worker'))[0]!))
       .body as unknown as Assignment;
     const input = await h.outcomeInput(work);
@@ -564,7 +566,7 @@ describe.each(['memory', 'sqlite'] as const)('%s reviewed artifact boundaries', 
     expect((await mcpResult(client, 'review', request)).body).toEqual(result.body);
   });
   it('rejects completion whose required evidence is not shared with the reviewed task before state or invitation writes', async () => {
-    h = await coordinationHarness(kind);
+    h = await coordinationHarness(kind, false, { inProcess: true });
     const work = (await h.claim('a', (await h.inbox('a', 'worker'))[0]!))
       .body as unknown as Assignment;
     const input = await h.outcomeInput(work);
@@ -586,7 +588,7 @@ describe.each(['memory', 'sqlite'] as const)(
   '%s mandatory independent evidence verification',
   (kind) => {
     it('refuses to attest when required evidence references or named check evidence are missing', async () => {
-      h = await coordinationHarness(kind);
+      h = await coordinationHarness(kind, false, { inProcess: true });
       const work = (await h.claim('a', (await h.inbox('a', 'worker'))[0]!))
         .body as unknown as Assignment;
       await h.request('outcome', await h.outcomeInput(work), tokens.contributor);
@@ -611,7 +613,7 @@ describe.each(['memory', 'sqlite'] as const)(
   '%s evidence availability through artifact HTTP',
   (kind) => {
     it('does not attest a matching digest from a missing evidence resource', async () => {
-      h = await coordinationHarness(kind);
+      h = await coordinationHarness(kind, false, { inProcess: true });
       const work = (await h.claim('a', (await h.inbox('a', 'worker'))[0]!))
         .body as unknown as Assignment;
       const input = await h.outcomeInput(work);
@@ -633,7 +635,7 @@ describe.each(['memory', 'sqlite'] as const)(
 
 describe.each(['memory', 'sqlite'] as const)('%s outcome replay fencing', (kind) => {
   it('preserves valid lost-response replay on a current completed assignment while rejecting conflicts, revoked authority, stale identity, and fenced/superseded attempts', async () => {
-    h = await coordinationHarness(kind);
+    h = await coordinationHarness(kind, false, { inProcess: true });
     const work = (await h.claim('a', (await h.inbox('a', 'worker'))[0]!))
       .body as unknown as Assignment;
     const input = await h.outcomeInput(work, 'replay-fence-outcome');

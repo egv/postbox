@@ -1564,6 +1564,13 @@ export class FactoryOperatorService {
     );
   }
 
+  private hasOpenPactQuestion(metadata: SharedRunRecord): boolean {
+    return Object.keys(metadata.pactQuestions ?? {}).some(
+      (pactId) =>
+        this.store.getCrossCrewPact(this.tenantId, metadata.scopeId, pactId)?.state === 'escalated',
+    );
+  }
+
   /** Coordination requests that still need a decision and the tasks they affect (mirrors Mission Control's pending set). */
   private pendingRequests(run: CrewRun): Array<{ affectedTaskIds: string[] }> {
     return this.store
@@ -1890,20 +1897,27 @@ export class FactoryOperatorService {
     ).id;
   }
 
-  /** Mirror of SharedService.publishInvitation for work, review and QA invitations. */
+  /** Mirror of SharedService.publishInvitation for planning, work, review and QA invitations. */
   private publishInvitation(
     credential: SharedCredential,
     run: CrewRun,
     metadata: SharedRunRecord,
     scope: SharedScopeRecord,
-    kind: 'work' | 'review' | 'qa',
+    kind: 'planning' | 'work' | 'review' | 'qa',
     task: Task | undefined,
     correlation: string,
     extra: Record<string, unknown> = {},
   ): boolean {
     const coordination = metadata.coordination;
     if (!coordination) return false;
-    const role = kind === 'review' ? 'reviewer' : kind === 'qa' ? 'qa' : 'worker';
+    const role =
+      kind === 'planning'
+        ? 'planner'
+        : kind === 'review'
+          ? 'reviewer'
+          : kind === 'qa'
+            ? 'qa'
+            : 'worker';
     const outcome =
       task &&
       coordination.outcomes.find(
@@ -1912,6 +1926,7 @@ export class FactoryOperatorService {
     // A QA round targets the integrated attempt SharedService recorded; work and review
     // invitations target a task attempt (review needs the completed outcome's digests).
     const target = ((): Record<string, unknown> | undefined => {
+      if (kind === 'planning') return { planningAttempt: metadata.planningAttempt };
       if (kind === 'qa')
         return metadata.qaAttempt === undefined || !metadata.reviewedIntegrationSha
           ? undefined
@@ -1943,7 +1958,7 @@ export class FactoryOperatorService {
       )
     )
       return false;
-    if (!scope.mailboxes?.[role]) {
+    if (role !== 'planner' && !scope.mailboxes?.[role]) {
       scope.mailboxes ??= {
         worker: this.discoveryMailbox(credential, scope, 'worker'),
         reviewer: this.discoveryMailbox(credential, scope, 'reviewer'),
@@ -1951,12 +1966,15 @@ export class FactoryOperatorService {
       if (role === 'qa') scope.mailboxes.qa = this.discoveryMailbox(credential, scope, 'qa');
       this.store.putSharedScope(scope);
     }
-    const actorId = scope.mailboxes[role]!;
+    const actorId = role === 'planner' ? coordination.coordinatorActorId : scope.mailboxes![role]!;
     const label = task ? metadata.taskLabels[task.id] : undefined;
     const title =
-      kind === 'qa'
-        ? 'Verify integrated run'
-        : (task && (label?.title ?? redact(deriveRunTitle(task.description, task.id), 160))) || '';
+      kind === 'planning'
+        ? 'Scoped planning'
+        : kind === 'qa'
+          ? 'Verify integrated run'
+          : (task && (label?.title ?? redact(deriveRunTitle(task.description, task.id), 160))) ||
+            '';
     // SharedService's `inbox` forwards only `summary` to a runner, so operator guidance
     // for a retried attempt travels there (guidance first, so a long note is not cut off).
     const payload: Record<string, unknown> = { ...extra };
@@ -1966,16 +1984,26 @@ export class FactoryOperatorService {
       scopeId: scope.scopeId,
       runId: run.id,
       kind:
-        kind === 'qa' ? 'qa_available' : kind === 'review' ? 'review_available' : 'work_available',
+        kind === 'planning'
+          ? 'planning_request'
+          : kind === 'qa'
+            ? 'qa_available'
+            : kind === 'review'
+              ? 'review_available'
+              : 'work_available',
       summary: guidance ? clamp(`Operator guidance: ${guidance}\n\nTask: ${title}`, 2048) : title,
       createdAt: this.clock.now().toISOString(),
       ...target,
-      capabilities:
-        kind === 'qa'
-          ? []
-          : kind === 'review' && label
-            ? label.reviewCapabilities
-            : (label?.capabilities ?? []),
+      ...(kind === 'planning'
+        ? {}
+        : {
+            capabilities:
+              kind === 'qa'
+                ? []
+                : kind === 'review' && label
+                  ? label.reviewCapabilities
+                  : (label?.capabilities ?? []),
+          }),
       ...payload,
     };
     const sent = this.authorized(credential, scope.scopeId, () =>
@@ -2017,6 +2045,16 @@ export class FactoryOperatorService {
     const deferred = deferredGuidance(run);
     const publishedGuidance = new Set<string>();
     let published = 0;
+    // A question answer leaves planning queued while manually paused. Resume must
+    // replace the retired Planner invitation at the current planning attempt.
+    if (
+      !metadata.reconciliation?.blocked &&
+      !this.questionBlocks(metadata) &&
+      !this.hasOpenPactQuestion(metadata) &&
+      metadata.planningState === 'queued' &&
+      this.publishInvitation(credential, run, metadata, scope, 'planning', undefined, correlation)
+    )
+      published++;
     for (const task of tasks) {
       for (const invitation of coordination.invitations)
         if (
@@ -2095,6 +2133,7 @@ export class FactoryOperatorService {
     const reason = String(run.summary?.reason ?? '');
     const held =
       this.questionBlocks(metadata) ||
+      this.hasOpenPactQuestion(metadata) ||
       this.pendingRequests(run).length > 0 ||
       this.tasksOf(run).some((task) => task.state === 'needs_human') ||
       (reason !== '' && !['needs_human', 'needs_decision'].includes(reason));
@@ -2165,9 +2204,17 @@ export class FactoryOperatorService {
           delete summary.manualPause;
           // Nothing is held any more, so a recorded engine reason is resolved.
           delete summary.reason;
-          next = { ...run, state: 'executing', summary, updatedAt: now };
+          next = {
+            ...run,
+            state:
+              metadata.planningState === 'queued' && !this.tasksOf(run).length
+                ? 'planning'
+                : 'executing',
+            summary,
+            updatedAt: now,
+          };
           this.store.updateCrewRun(next);
-          // Executing again: the shared record waits on nothing until SharedService says otherwise.
+          // Running again: the shared record waits on nothing until SharedService says otherwise.
           metadata.waitReason = 'none';
           metadata.ownerNeeded = false;
           this.store.putSharedRun(metadata);

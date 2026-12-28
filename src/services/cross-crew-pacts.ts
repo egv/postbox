@@ -32,6 +32,8 @@ export type CrossCrewPactRun = SharedRunRecord &
   CrossCrewDeclarations & {
     taskLabels: Record<string, SharedRunRecord['taskLabels'][string] & CrossCrewDeclarations>;
     pactHolds?: Record<string, string[]>;
+    /** Older work waits until workers that predate a fallback release ownership. */
+    pactFallbacks?: Record<string, string[]>;
     /** Both participants point to one question, stored/projected on the proposer. */
     pactQuestions?: Record<string, string>;
   };
@@ -295,7 +297,43 @@ export class CrossCrewPacts {
   }
 
   heldTaskIds(scopeId: string, runId: string): string[] {
-    return unique(Object.values(this.run(scopeId, runId).metadata.pactHolds ?? {}).flat());
+    return unique(
+      Object.values({
+        ...this.run(scopeId, runId).metadata.pactHolds,
+        ...this.fallbackHolds(scopeId, runId),
+      }).flat(),
+    );
+  }
+
+  fallbackHolds(scopeId: string, runId: string): Record<string, string[]> {
+    const metadata = this.store.getSharedRun(this.tenantId, runId) as CrossCrewPactRun | undefined;
+    const holds: Record<string, string[]> = {};
+    if (!metadata || metadata.scopeId !== scopeId) return holds;
+    for (const [pactId, taskIds] of Object.entries(metadata.pactFallbacks ?? {})) {
+      const pact = this.store.getCrossCrewPact(this.tenantId, scopeId, pactId);
+      // Supersession cancels sequencing obligations, but existing workers still
+      // own their overlap. Drain holds end only when that ownership is released.
+      if (!pact || pact.kind !== 'sequence') continue;
+      const newer = pact.terms.participants?.find((participant) => participant.runId !== runId);
+      if (!newer) continue;
+      const newerMetadata = this.store.getSharedRun(this.tenantId, newer.runId);
+      if (
+        newer.tasks.some(({ taskId }) => {
+          const task = this.store.getTask(this.tenantId, taskId);
+          return (
+            (task && ['claimed', 'in_progress'].includes(task.state)) ||
+            newerMetadata?.coordination?.assignments.some(
+              (assignment) =>
+                assignment.kind === 'work' &&
+                assignment.taskId === taskId &&
+                ['active', 'suspect', 'waiting_verification'].includes(assignment.state),
+            )
+          );
+        })
+      )
+        holds[pactId] = taskIds;
+    }
+    return holds;
   }
 
   private scope(scopeId: string) {
@@ -311,6 +349,12 @@ export class CrossCrewPacts {
   }
 
   private run(scopeId: string, runId: string) {
+    const participant = this.storedRun(scopeId, runId);
+    current(!participant.metadata.reconciliation?.blocked, 'Cross-crew participant is quarantined');
+    return participant;
+  }
+
+  private storedRun(scopeId: string, runId: string) {
     const run = this.store.getCrewRun(this.tenantId, runId);
     const metadata = this.store.getSharedRun(this.tenantId, runId) as CrossCrewPactRun | undefined;
     current(
@@ -322,7 +366,6 @@ export class CrossCrewPacts {
         metadata.runId === run.id,
       'Cross-crew participant is unavailable in this scope',
     );
-    current(!metadata.reconciliation?.blocked, 'Cross-crew participant is quarantined');
     return { run, metadata };
   }
 
@@ -679,7 +722,7 @@ export class CrossCrewPacts {
     const now = this.clock.now().toISOString();
     // Other accepted pacts can change a shared task's declarations. Never apply stale
     // offers, but keep a termination path using the durable scope: these transitions
-    // preserve declarations, and applicable fallback dependencies still pass mutability checks.
+    // preserve declarations and add sequencing without rewriting existing work.
     const requireCurrentDeclarations = !(
       requiresFallback(previous, event, now) ||
       (event.kind === 'pact_response' && ['reject', 'escalate'].includes(event.action))
@@ -711,37 +754,80 @@ export class CrossCrewPacts {
     // Validate the arbiter's complete canonical dependency proposal before
     // checking whether new obligations can still attach to its dependent work.
     this.validateDependencies(scopeId, directive, now, false, !fallback);
-    const obsoleteFallback =
-      fallback &&
-      directive.dependencies.some(
-        (dependency) =>
-          !this.store.getCrossCrewDependency(this.tenantId, scopeId, dependency.depId) &&
-          !this.isMutable(
-            scopeId,
-            this.task(scopeId, dependency.dependentRunId, dependency.dependentTaskId!),
-          ),
+    if (fallback) {
+      const superseded = this.resolveFallbackCycles(scopeId, directive, now);
+      const [older] = ordered(next.terms.participants!);
+      const { metadata } = this.run(scopeId, older!.runId);
+      metadata.pactFallbacks = {
+        ...metadata.pactFallbacks,
+        [next.pactId]: older!.tasks.map((task) => task.taskId),
+      };
+      this.store.putSharedRun(metadata);
+      // A fallback adds sequencing obligations without rewriting completed work
+      // or cancelling live processes. Existing workers drain behind an older hold.
+      current(
+        !wouldCreateCrossCrewCycle({
+          tenantId: this.tenantId,
+          scopeId,
+          existing: this.store.listCrossCrewDependencies(this.tenantId, scopeId),
+          proposed: directive.dependencies,
+        }),
+        'Cross-crew dependency cycle',
       );
-    // Supersession inserts no edges. A hypothetical reverse edge must not keep
-    // an obsolete pact alive, while every applied fallback still passes both
-    // mutability and complete-ledger cycle validation.
-    if (fallback && !obsoleteFallback) this.validateDependencies(scopeId, directive, now);
-    // A round-one target is not held. When the older run proposed the pact, the
-    // newer target may have started or finished before its response deadline.
-    // Retire that stale agreement atomically instead of rewriting work or
-    // recording a partially applied older-run-wins agreement.
-    this.persist(
-      scopeId,
-      runId,
-      obsoleteFallback
-        ? {
-            kind: 'apply_pact',
-            pacts: [{ ...previous, state: 'superseded', updatedAt: now }],
-            dependencies: [],
-          }
-        : directive,
-      now,
-    );
+      this.persist(
+        scopeId,
+        runId,
+        { ...directive, pacts: [...superseded, ...directive.pacts] },
+        now,
+      );
+    } else {
+      this.persist(scopeId, runId, directive, now);
+    }
     return this.store.getCrossCrewPact(this.tenantId, scopeId, next.pactId)!;
+  }
+
+  private resolveFallbackCycles(
+    scopeId: string,
+    directive: RecordDirective,
+    now: string,
+  ): CrossCrewPact[] {
+    const existing = this.store.listCrossCrewDependencies(this.tenantId, scopeId);
+    const cancelled = new Set<string>();
+    const reaches = (from: string, target: string): boolean => {
+      const pending = [from];
+      const seen = new Set<string>();
+      for (const runId of pending) {
+        if (runId === target) return true;
+        if (seen.has(runId)) continue;
+        seen.add(runId);
+        for (const edge of existing)
+          if (edge.state !== 'cancelled' && edge.dependentRunId === runId)
+            pending.push(edge.upstreamRunId);
+      }
+      return false;
+    };
+    // Cut obligations leaving the older run that would make it wait on the
+    // newer participant. Preserve cancelled rows and superseded agreements as
+    // history; unrelated waits and the original work remain untouched.
+    for (const proposed of directive.dependencies)
+      for (const edge of existing) {
+        if (
+          edge.state !== 'cancelled' &&
+          edge.dependentRunId === proposed.upstreamRunId &&
+          reaches(edge.upstreamRunId, proposed.dependentRunId)
+        ) {
+          cancelled.add(dependencyKey(edge));
+          this.store.putCrossCrewDependency({ ...edge, state: 'cancelled', updatedAt: now });
+        }
+      }
+    return this.store
+      .listCrossCrewPacts(this.tenantId, scopeId)
+      .filter(
+        (pact) =>
+          pact.state === 'accepted' &&
+          dependencyTerms(pact).some((terms) => cancelled.has(dependencyKey(terms))),
+      )
+      .map((pact) => ({ ...pact, state: 'superseded', updatedAt: now }));
   }
 
   private validateTransition(
@@ -867,8 +953,9 @@ export class CrossCrewPacts {
       const tasks = dependency.dependentTaskId
         ? [this.task(scopeId, dependency.dependentRunId, dependency.dependentTaskId)]
         : this.tasks(dependency.dependentRunId);
+      const dependentRun = this.store.getCrewRun(this.tenantId, dependency.dependentRunId);
       for (const task of tasks)
-        if (task.state === 'ready')
+        if (task.state === 'ready' && !['done', 'failed', 'stopped'].includes(dependentRun!.state))
           this.store.updateTask({ ...task, state: 'blocked', updatedAt: now });
     }
     for (const record of directive.pacts) {
@@ -883,7 +970,10 @@ export class CrossCrewPacts {
       if (pact.state === 'accepted' || pact.state === 'superseded') {
         if (pact.state === 'accepted') this.applyAgreement(scopeId, pact, now);
         for (const runId of [pact.proposerRunId, pact.targetRunId]) {
-          const { metadata } = this.run(scopeId, runId);
+          // Historical supersession can include a quarantined third participant;
+          // removing its old pact hold must not require execution eligibility.
+          const { metadata } =
+            pact.state === 'superseded' ? this.storedRun(scopeId, runId) : this.run(scopeId, runId);
           delete metadata.pactHolds?.[pact.pactId];
           this.waitReason(metadata);
           this.store.putSharedRun(metadata);
@@ -1052,11 +1142,11 @@ export class CrossCrewPacts {
       choice: `${pact.state === 'superseded' ? 'superseded' : pact.kind}: pact ${pact.pactId}`,
       rationale:
         pact.state === 'superseded'
-          ? 'Retired stale negotiation because older-run-wins sequencing would add obligations to immutable newer work. Existing work and agreements are preserved.'
+          ? 'Superseded a conflicting agreement to enforce bounded older-run-wins sequencing. Existing work is preserved.'
           : pact.terms.reason,
       alternativesRejected: [
         pact.state === 'superseded'
-          ? 'Attach new sequencing obligations to immutable work'
+          ? 'Retain a cyclic wait between overlapping runs'
           : 'Execute the overlapping work independently',
       ],
       decidedBy: `cross-crew:${pact.arbiterMode}`,
