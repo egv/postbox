@@ -551,6 +551,8 @@ export interface SharedRunRecord {
   waitReason?: WaitReason | 'waiting_on_verification_checks';
   ownerNeeded?: boolean;
   questions?: GitHubQuestionThread[];
+  /** The question that paused this run; an operator pause remains independent. */
+  pausedByQuestionId?: string;
   qaReports?: QaVerificationReport[];
   deliveryPr?: DeliveryPullRequest;
   /** Retained identities require readback before another create can be attempted. */

@@ -19,6 +19,7 @@ import { logger } from '../../obs/logger';
 import { canonicalCrewPayload, type Store } from '../../store/store';
 import { CrossCrewPacts, type CrossCrewPactRun } from '../cross-crew-pacts';
 import type { SharedRunContext } from './shared-context';
+import { blockingCrossCrewDependencies } from './shared-cross-crew-dependencies';
 import { stageVerificationGateBlocked } from './shared-verification-authority';
 import { activeWaitingCandidateForTask } from './shared-verification-proofs';
 
@@ -181,6 +182,31 @@ export class SharedCrossCrewRuntime {
           );
         }
       }
+      const credential = this.scopeCoordinatorCredential(scope);
+      if (!credential) continue;
+      for (const record of this.store.listSharedRuns(this.tenantId)) {
+        const metadata = record as CrossCrewPactRun;
+        if (
+          metadata.scopeId !== scope.scopeId ||
+          metadata.reconciliation?.blocked ||
+          !Object.keys(metadata.pactFallbacks ?? {}).length
+        )
+          continue;
+        this.store.transaction(() => {
+          const context = this.collaborators.boundRun(credential, metadata.runId);
+          const current = context.metadata as CrossCrewPactRun;
+          const holds = this.pacts.fallbackHolds(scope.scopeId, metadata.runId);
+          const released = Object.keys(current.pactFallbacks ?? {}).filter(
+            (pactId) => !holds[pactId],
+          );
+          if (!released.length) return;
+          for (const pactId of released) delete current.pactFallbacks![pactId];
+          this.store.putSharedRun(current);
+          this.refreshReady(credential, context, 'cross-crew-fallback-drained', 'reconcile');
+          this.store.putSharedRun(context.metadata);
+          this.collaborators.notify(scope.scopeId);
+        });
+      }
     }
   }
 
@@ -317,14 +343,15 @@ export class SharedCrossCrewRuntime {
   }
 
   private holdsForRun(metadata: Coordination.SharedRunRecord, scope: SharedScopeRecord) {
-    const holds: Record<string, string[]> = {};
+    const holds = this.pacts.fallbackHolds(scope.scopeId, metadata.runId);
     for (const pact of this.store.listCrossCrewPacts(this.tenantId, scope.scopeId, {
       runId: metadata.runId,
     })) {
       if (!['proposed', 'countered', 'rejected', 'escalated'].includes(pact.state)) continue;
       // A proposal parks its proposer; a counter parks both sides. The snapshot
       // is durable authority even if a process restarts without cached hold maps.
-      if (pact.proposerRunId !== metadata.runId && pact.round !== 2) continue;
+      if (pact.proposerRunId !== metadata.runId && pact.round !== 2 && pact.state !== 'escalated')
+        continue;
       const tasks = pact.terms.participants?.find((p) => p.runId === metadata.runId)?.tasks;
       if (tasks?.length) holds[pact.pactId] = tasks.map((task) => task.taskId);
     }
@@ -735,10 +762,12 @@ export class SharedCrossCrewRuntime {
             return depTask !== undefined && this.collaborators.accepted(metadata, scope, depTask);
           });
           if (!intraSatisfied) continue;
-          const taskPeerDeps = crossCrewDeps.filter(
-            (dep) =>
-              (dep.state === 'waiting' || dep.state === 'upstream_failed') &&
-              (dep.dependentTaskId === undefined || dep.dependentTaskId === task.id),
+          const taskPeerDeps = blockingCrossCrewDependencies(
+            this.store,
+            metadata,
+            scope,
+            task,
+            tasks,
           );
           if (taskPeerDeps.some((dep) => dep.state === 'upstream_failed')) {
             heldByUpstreamFailed = true;
@@ -761,6 +790,14 @@ export class SharedCrossCrewRuntime {
           metadata.ownerNeeded = false;
         }
       }
+      return;
+    }
+    const blockingDependencies = blockingCrossCrewDependencies(this.store, metadata, scope);
+    if (blockingDependencies.length) {
+      if (!metadata.ownerNeeded)
+        metadata.waitReason = blockingDependencies.some((dep) => dep.state === 'upstream_failed')
+          ? 'waiting_on_operator_triage'
+          : 'waiting_on_peer_run';
       return;
     }
     if (['uncertain', 'blocked'].includes(metadata.projectionState)) return;

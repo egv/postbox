@@ -67,7 +67,7 @@ describe.each(['memory', 'sqlite'] as const)('%s bounded pact timeout scheduling
         invitationMessageId: workInvitation.messageId,
         processInstanceId: 'newer-worker-process',
       })) as { assignmentId: string; token: string; processInstanceId: string };
-      if (state === 'completed') {
+      const completeWork = async () => {
         h.config.artifactOrigins = ['https://artifacts.invalid'];
         await h.service.execute('outcome', tokens.contributor, {
           ...envelope('newer-worker-completed'),
@@ -97,7 +97,8 @@ describe.each(['memory', 'sqlite'] as const)('%s bounded pact timeout scheduling
             },
           ],
         });
-      }
+      };
+      if (state === 'completed') await completeWork();
       const before = h.store.getTask(tenant, overlap);
       const assignmentBefore = metadata(h.newer).coordination!.assignments.find(
         (row) => row.assignmentId === worker.assignmentId,
@@ -107,8 +108,8 @@ describe.each(['memory', 'sqlite'] as const)('%s bounded pact timeout scheduling
       await inbox();
       expect(pact()).toMatchObject({
         pactId: proposed.pactId,
-        state: 'superseded',
-        terms: proposed.terms,
+        state: 'accepted',
+        kind: 'sequence',
       });
       expect(h.store.getTask(tenant, overlap)).toEqual(before);
       expect(
@@ -116,15 +117,135 @@ describe.each(['memory', 'sqlite'] as const)('%s bounded pact timeout scheduling
           (row) => row.assignmentId === worker.assignmentId,
         ),
       ).toEqual(assignmentBefore);
-      expect(metadata(h.older).waitReason).toBe('none');
-      expect(h.store.getTask(tenant, h.taskId(h.older))?.state).toBe('ready');
-      expect(h.store.listCrossCrewDependencies(tenant, 'scope')).toEqual([]);
+      expect(metadata(h.older).waitReason).toBe(
+        state === 'active' ? 'waiting_on_peer_pact' : 'none',
+      );
+      expect(h.store.getTask(tenant, h.taskId(h.older))?.state).toBe(
+        state === 'active' ? 'blocked' : 'ready',
+      );
+      expect(h.store.listCrossCrewDependencies(tenant, 'scope')).toEqual([
+        expect.objectContaining({
+          dependentRunId: h.newer,
+          dependentTaskId: overlap,
+          upstreamRunId: h.older,
+          gitMode: 'rebase_onto_peer',
+          state: 'waiting',
+        }),
+      ]);
       expect(invites(h.newer).find((row) => row.messageId === coordination.messageId)?.state).toBe(
         'retired',
       );
       await h.service.webhooks.runOnce();
       await inbox();
-      expect(pact()).toMatchObject({ state: 'superseded' });
+      expect(pact()).toMatchObject({ state: 'accepted', kind: 'sequence' });
+      if (state === 'active') {
+        await completeWork();
+        await h.service.webhooks.runOnce();
+        await inbox();
+        expect(h.store.getTask(tenant, h.taskId(h.older))?.state).toBe('ready');
+        expect(h.store.getTask(tenant, overlap)?.state).toBe('completed');
+        expect(h.store.listCrossCrewDependencies(tenant, 'scope')[0]!.state).toBe('waiting');
+      }
+    },
+  );
+
+  it.each(['timeout', 'expired-response', 'round-2-impasse'] as const)(
+    'terminates a public reverse-sequence cycle through %s',
+    async (path) => {
+      await h.service.execute('scope_put', tokens.operator, {
+        ...scopeInput('cyclic-timeout'),
+        expectedRevision: 1,
+        pactTimeoutSeconds: 1,
+      });
+      const planner = h.olderAssignment;
+      const reverse = (await h.service.execute('pact_propose', tokens.contributor, {
+        ...envelope('older-reverse-proposal'),
+        ...h.session,
+        runId: h.older,
+        assignmentId: planner.assignmentId,
+        token: planner.token,
+        processInstanceId: planner.processInstanceId,
+        expectedRevision: h.store.getCrewRevision(tenant, h.older),
+        targetRunId: h.newer,
+        proposal: {
+          kind: 'sequence',
+          terms: {
+            reason: 'Initially consume the newer schema first',
+            dependencies: [
+              {
+                dependentRunId: h.older,
+                dependentTaskId: h.taskId(h.older),
+                upstreamRunId: h.newer,
+                gitMode: 'wait_only',
+              },
+            ],
+          },
+        },
+      })) as CrossCrewPact;
+      const reverseAssignment = await h.claimResponse(reverse, 'claim-reverse-response');
+      await h.service.execute(
+        'pact_respond',
+        tokens.contributor,
+        h.respondInput(reverse, reverseAssignment, 'accept-reverse'),
+      );
+      expect(h.store.getTask(tenant, h.taskId(h.older))!.state).toBe('blocked');
+      let pending = (await h.service.execute(
+        'pact_propose',
+        tokens.contributor,
+        h.proposeInput('newer-overlap-proposal'),
+      )) as CrossCrewPact;
+      expect(h.store.getTask(tenant, h.taskId(h.newer))!.state).toBe('blocked');
+      if (path === 'timeout') {
+        h.clock.advanceMs(1000);
+        await h.service.webhooks.runOnce();
+      } else {
+        let assignment = await h.claimResponse(pending, 'claim-overlap-response');
+        if (path === 'round-2-impasse') {
+          pending = (await h.service.execute('pact_respond', tokens.contributor, {
+            ...h.respondInput(pending, assignment, 'counter-overlap'),
+            action: 'counter',
+            proposal: {
+              kind: 'shared_contract',
+              terms: { reason: 'Try a shared contract', contracts: ['API.v2'] },
+            },
+          })) as CrossCrewPact;
+          assignment = await h.claimResponse(pending, 'claim-counter-response');
+        } else {
+          h.clock.advanceMs(1000);
+        }
+        await h.service.execute('pact_respond', tokens.contributor, {
+          ...h.respondInput(pending, assignment, 'resolve-overlap'),
+          action: path === 'round-2-impasse' ? 'reject' : 'accept',
+        });
+      }
+      await inbox();
+      expect(h.store.getCrossCrewPact(tenant, 'scope', pending.pactId)).toMatchObject({
+        state: 'accepted',
+        kind: 'sequence',
+      });
+      expect(h.store.getCrossCrewPact(tenant, 'scope', reverse.pactId)).toMatchObject({
+        state: 'superseded',
+      });
+      expect(h.store.listCrossCrewDependencies(tenant, 'scope')).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            dependentRunId: h.older,
+            upstreamRunId: h.newer,
+            state: 'cancelled',
+          }),
+          expect.objectContaining({
+            dependentRunId: h.newer,
+            upstreamRunId: h.older,
+            state: 'waiting',
+          }),
+        ]),
+      );
+      expect(h.store.getTask(tenant, h.taskId(h.older))!.state).toBe('ready');
+      expect(h.store.getTask(tenant, h.taskId(h.newer))!.state).toBe('blocked');
+      const ledger = h.store.listCrossCrewDependencies(tenant, 'scope');
+      await h.service.webhooks.runOnce();
+      await inbox();
+      expect(h.store.listCrossCrewDependencies(tenant, 'scope')).toEqual(ledger);
     },
   );
 });
