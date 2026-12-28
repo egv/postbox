@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { e2eHarness } from '../helpers/shared-026.e2e';
+import { createElapsedClockAdvance } from '../helpers/elapsed-clock';
 import { envelope, tenant, hash } from '../helpers/shared-026';
 import { readFile, access } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -488,9 +489,7 @@ describe.each([
             expect(config).not.toHaveProperty(key);
         }
         await h.bootstrap();
-        const advance = () => {
-          if (!standalone) h.clock.advanceMs(1000);
-        };
+        const advance = standalone ? () => {} : createElapsedClockAdvance(h.clock);
         await vi.waitFor(
           () => {
             advance();

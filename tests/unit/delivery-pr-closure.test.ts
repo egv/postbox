@@ -1,13 +1,17 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CrossCrewDependency, CrossCrewGitMode } from '../../src/domain/cross-crew';
 import type { SharedCredential, SharedGitHubExtendedApi } from '../../src/domain/shared';
 import type { SharedRunContext } from '../../src/services/shared/shared-context';
 import type { SharedDelivery } from '../../src/services/shared/shared-delivery';
-import { pactHarness } from '../helpers/cross-crew-pact-059';
-import { tenant } from '../helpers/shared-026';
+import { installPactQuestionProjection, pactHarness } from '../helpers/cross-crew-pact-059';
+import { tenant, tokens } from '../helpers/shared-026';
 
 interface DeliveryFacade {
   delivery: SharedDelivery;
+  crossCrewRunSources(scopeId: string): Array<{ runId: string }>;
   boundRun(credential: SharedCredential, runId: string): SharedRunContext;
   refreshReady(
     credential: SharedCredential,
@@ -275,6 +279,85 @@ describe('delivery PR terminal reconciliation', () => {
         });
       else expect(pr).toEqual(dependent.deliveryPr);
       expect(h.store.getSharedRun(tenant, h.older)).toEqual(upstream);
+    },
+  );
+
+  it.each(
+    (['wait_only', 'rebase_onto_peer'] as const).flatMap((gitMode) =>
+      (['none', 'mergedAt', 'closedAt'] as const).map((dependentPr) => ({ gitMode, dependentPr })),
+    ),
+  )(
+    'scheduled reconciliation recovers persisted $gitMode waits for a settled dependent with $dependentPr PR',
+    async ({ gitMode, dependentPr }) => {
+      const f = await setup(gitMode);
+      const root = await mkdtemp(join(tmpdir(), 'closed-pr-recovery-'));
+      try {
+        const credentialFile = join(root, 'automation.token');
+        await writeFile(credentialFile, tokens.operator, { mode: 0o600 });
+        h.config.automationCredentialFile = credentialFile;
+        h.config.credentials.find((entry) => entry.id === 'operator')!.permissions = ['reconcile'];
+        installPactQuestionProjection(h.config);
+        const closedAt = h.clock.now().toISOString();
+        for (const runId of [h.older, h.newer]) {
+          const metadata = h.store.getSharedRun(tenant, runId)!;
+          metadata.stage = 'delivered';
+          metadata.projectionState = 'confirmed';
+          metadata.projection!.intents = [];
+          metadata.projection!.tasks = {};
+          if (runId === h.older) metadata.deliveryPr!.closedAt = closedAt;
+          else if (dependentPr !== 'none')
+            metadata.deliveryPr = {
+              ...f.readPr(),
+              runId,
+              prNumber: 43,
+              closedAt: undefined,
+              [dependentPr]: closedAt,
+            };
+          h.store.putSharedRun(metadata);
+          h.store.updateCrewRun({ ...h.store.getCrewRun(tenant, runId)!, state: 'done' });
+          for (const task of h.store.listTasks(runId))
+            h.store.updateTask({ ...task, state: 'completed' });
+        }
+        h.clock.advanceMs(25 * 60 * 60 * 1000);
+        h.restart();
+        const internal = h.service as unknown as DeliveryFacade;
+        const retainedRunIds = () =>
+          internal
+            .crossCrewRunSources('scope')
+            .map((source) => source.runId)
+            .sort();
+        expect(retainedRunIds()).toEqual([h.older, h.newer].sort());
+        const dependent = h.store.getSharedRun(tenant, h.newer)!;
+        const tasks = h.store.listTasks(h.newer);
+        const putDependency = vi.spyOn(h.store, 'putCrossCrewDependency');
+        const now = h.clock.now().toISOString();
+
+        vi.useFakeTimers();
+        h.service.webhooks.start();
+        await h.service.webhooks.runOnce();
+
+        expect(f.readDependency()).toMatchObject({
+          state: gitMode === 'wait_only' ? 'cancelled' : 'upstream_failed',
+          updatedAt: now,
+        });
+        expect(retainedRunIds()).toEqual([]);
+        const recovered = f.readDependency();
+        h.clock.advanceMs(1000);
+        await h.service.webhooks.runOnce();
+        expect(f.readDependency()).toEqual(recovered);
+        expect(putDependency).toHaveBeenCalledOnce();
+        expect(h.store.getCrewRun(tenant, h.newer)!.state).toBe('done');
+        expect(h.store.listTasks(h.newer)).toEqual(tasks);
+        expect(h.store.getSharedRun(tenant, h.newer)!.coordination!.invitations).toEqual(
+          dependent.coordination!.invitations,
+        );
+        expect(f.getPullRequestStatus).not.toHaveBeenCalled();
+        expect(f.mergePullRequestIfReady).not.toHaveBeenCalled();
+      } finally {
+        await h.service.webhooks.stop();
+        vi.useRealTimers();
+        await rm(root, { recursive: true, force: true });
+      }
     },
   );
 
