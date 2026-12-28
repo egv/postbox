@@ -5,7 +5,10 @@ import { Value } from '@sinclair/typebox/value';
 import type { Config } from '../config/config';
 import {
   CROSS_CREW_SUMMARY_LIMITS,
+  ISSUE_METADATA_LIMITS,
+  CrossCrewPeerDisplaySchema,
   CrossCrewSummarySchema,
+  IssueMetadataSchema,
   pipelineStages,
   SanitizedStepEventSchema,
   TurnTokenUsageSchema,
@@ -15,6 +18,8 @@ import {
   type CrewStatsQuery,
   type CrewStatsResponse,
   type CrossCrewSummary,
+  type CrossCrewPeerDisplay,
+  type IssueMetadataPreview,
   type HistoryRunSummary,
   type MissionControlQuery,
   type MissionControlResponse,
@@ -1031,6 +1036,68 @@ function crossCrewTimestamp(value: unknown): string | undefined {
     : undefined;
 }
 
+const validIssueNumber = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+
+/** A cache miss or expired entry never schedules work on the dashboard read path. */
+function cachedIssueMetadata(
+  store: Pick<Store, 'getIssueMetadata'>,
+  run: SharedRunRecord,
+  scope: SharedScopeRecord,
+): IssueMetadataPreview | undefined {
+  const issueNumber = run.projection?.parentIssueNumber;
+  if (
+    scope.tenantId !== run.tenantId ||
+    scope.scopeId !== run.scopeId ||
+    !validIssueNumber(issueNumber)
+  )
+    return undefined;
+  const key = {
+    tenantId: run.tenantId,
+    integrationId: scope.integrationId,
+    installationId: scope.installationId,
+    repositoryId: scope.repositoryId,
+    issueNumber,
+  };
+  const record = store.getIssueMetadata(key);
+  if (
+    !record ||
+    record.tenantId !== key.tenantId ||
+    record.integrationId !== key.integrationId ||
+    record.installationId !== key.installationId ||
+    record.repositoryId !== key.repositoryId ||
+    record.issueNumber !== key.issueNumber ||
+    record.issueId !== run.parentIssueId ||
+    typeof record.title !== 'string' ||
+    typeof record.bodyExcerpt !== 'string' ||
+    !Array.isArray(record.labels)
+  )
+    return undefined;
+  const repo = `${scope.owner}/${scope.repository}`;
+  if (
+    !Value.Check(CrossCrewPeerDisplaySchema.properties.repo, repo) ||
+    record.htmlUrl !== `https://github.com/${repo}/issues/${issueNumber}`
+  )
+    return undefined;
+  const preview = {
+    issueNumber,
+    title: displayText(record.title, ISSUE_METADATA_LIMITS.titleLength),
+    state: record.state,
+    htmlUrl: record.htmlUrl,
+    labels: [
+      ...new Set(
+        record.labels
+          .filter((label): label is string => typeof label === 'string')
+          .map((label) => displayText(label, ISSUE_METADATA_LIMITS.labelLength).trim())
+          .filter(Boolean),
+      ),
+    ].slice(0, ISSUE_METADATA_LIMITS.labels),
+    bodyExcerpt: displayText(record.bodyExcerpt, ISSUE_METADATA_LIMITS.bodyExcerptLength),
+    fetchedAt: crossCrewTimestamp(record.fetchedAt),
+  };
+  return Value.Check(IssueMetadataSchema, preview) ? preview : undefined;
+}
+
 /** Sort before limiting; duplicate query results never consume the display budget. */
 function boundedCrossCrewEntries<T>(entries: T[], key: (entry: T) => string): T[] {
   const seen = new Set<string>();
@@ -1058,7 +1125,8 @@ export function buildCrossCrewSummary(
   store: Pick<
     Store,
     'getSharedRun' | 'getCrewRun' | 'listCrossCrewPacts' | 'listCrossCrewDependencies'
-  >,
+  > &
+    Partial<Pick<Store, 'getSharedScope' | 'getIssueMetadata'>>,
   run: SharedRunRecord,
   nowMs: number,
 ): CrossCrewSummary | undefined {
@@ -1071,6 +1139,7 @@ export function buildCrossCrewSummary(
   )
     return undefined;
   const membership = new Map<string, boolean>();
+  const members = new Map<string, SharedRunRecord>();
   const isMember = (id: unknown): id is string => {
     if (!crossCrewId(id)) return false;
     let member = membership.get(id);
@@ -1084,10 +1153,46 @@ export function buildCrossCrewSummary(
         native?.tenantId === tenantId &&
         native.id === id;
       membership.set(id, member);
+      if (member && shared) members.set(id, shared);
     }
     return member;
   };
   if (!isMember(runId)) return undefined;
+  const displays = new Map<string, CrossCrewPeerDisplay | undefined>();
+  const peerDisplay = (id: string): { peerDisplay?: CrossCrewPeerDisplay } => {
+    if (!store.getSharedScope || !store.getIssueMetadata) return {};
+    if (!displays.has(id)) {
+      const peer = members.get(id);
+      const scope = store.getSharedScope(tenantId, scopeId);
+      const issueNumber = peer?.projection?.parentIssueNumber;
+      if (
+        peer &&
+        scope?.tenantId === tenantId &&
+        scope.scopeId === scopeId &&
+        scope.enabled &&
+        validIssueNumber(issueNumber)
+      ) {
+        const repo = `${scope.owner}/${scope.repository}`;
+        const issueMetadata = cachedIssueMetadata(
+          { getIssueMetadata: (key) => store.getIssueMetadata!(key) },
+          peer,
+          scope,
+        );
+        const display = {
+          runId: id,
+          repo,
+          issueNumber,
+          issueUrl: `https://github.com/${repo}/issues/${issueNumber}`,
+          ...(issueMetadata && { issueMetadata }),
+        };
+        displays.set(id, Value.Check(CrossCrewPeerDisplaySchema, display) ? display : undefined);
+      } else {
+        displays.set(id, undefined);
+      }
+    }
+    const display = displays.get(id);
+    return display ? { peerDisplay: display } : {};
+  };
   const peerFor = (first: unknown, second: unknown) => {
     const peer = first === runId ? second : second === runId ? first : undefined;
     return peer !== runId && isMember(peer) ? peer : undefined;
@@ -1116,7 +1221,7 @@ export function buildCrossCrewSummary(
       (updatedMs < nowMs - 24 * HOUR_MS || updatedMs > nowMs)
     )
       continue;
-    pacts.push(entry);
+    pacts.push({ ...entry, ...peerDisplay(peerRunId) });
   }
   const dependencies: CrossCrewSummary['dependencies'] = [];
   const rows = [
@@ -1135,7 +1240,8 @@ export function buildCrossCrewSummary(
       gitMode: row.gitMode,
       state: row.state,
     };
-    if (Value.Check(crossCrewSchemas.dependencies.items, entry)) dependencies.push(entry);
+    if (Value.Check(crossCrewSchemas.dependencies.items, entry))
+      dependencies.push({ ...entry, ...peerDisplay(peerRunId) });
   }
   const conflictWarnings: CrossCrewSummary['conflictWarnings'] = [];
   const warnings: unknown = run.crossCrewConflictWarnings;
@@ -1150,7 +1256,7 @@ export function buildCrossCrewSummary(
         .sort(crossCrewCompare)
         .slice(0, CROSS_CREW_SUMMARY_LIMITS.paths);
       // The warning is meaningful even when no path can be disclosed.
-      conflictWarnings.push({ peerRunId, paths, reportedAt });
+      conflictWarnings.push({ peerRunId, paths, reportedAt, ...peerDisplay(peerRunId) });
     }
   }
   const summary: CrossCrewSummary = {
@@ -1857,7 +1963,10 @@ export class MissionControlService {
           ? withStarvation(verificationWaitResult(boardVerificationWait), starvation)
           : verificationWaitResult(boardVerificationWait)
         : withVerificationWait(preWait, boardVerificationWait);
-    const issueNumber = shared?.projection?.parentIssueNumber ?? null;
+    const projectedIssueNumber = shared?.projection?.parentIssueNumber;
+    const issueNumber = validIssueNumber(projectedIssueNumber) ? projectedIssueNumber : null;
+    const issueMetadata =
+      shared && scope ? cachedIssueMetadata(this.store, shared, scope) : undefined;
     const activePulses = shared
       ? [...sharedPulses.values()]
       : local.flatMap(({ activeAssignments }) => activeAssignments.map(({ pulse }) => pulse));
@@ -1916,6 +2025,7 @@ export class MissionControlService {
         ? {
             repo: entry.project,
             issueNumber,
+            ...(issueMetadata && { issueMetadata }),
             issueUrl: issueNumber
               ? `https://github.com/${encodeURIComponent(scope.owner)}/${encodeURIComponent(scope.repository)}/issues/${issueNumber}`
               : null,

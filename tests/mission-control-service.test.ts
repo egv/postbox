@@ -1,13 +1,26 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Value } from '@sinclair/typebox/value';
-import { RunBoardProjectionSchema } from '../src/contracts/mission-control';
+import {
+  ISSUE_METADATA_LIMITS,
+  CrossCrewSummarySchema,
+  RunBoardProjectionSchema,
+} from '../src/contracts/mission-control';
 import type { CrossCrewDependency, CrossCrewPact } from '../src/domain/cross-crew';
-import type { SharedRunRecord } from '../src/domain/shared';
+import type { SharedGitHubAdapter, SharedRunRecord } from '../src/domain/shared';
+import type { IssueMetadataRecord } from '../src/domain/issue-metadata';
 import type { CrewRun } from '../src/domain/types';
 import type { QuotaWindowState, TaskDecisionRecord } from '../src/domain/wave1-types';
 import { buildCrossCrewSummary } from '../src/services/mission-control';
 import { makeHarness, type TestHarness } from './helpers';
-import { envelope, grantInput, registerInput, tenant, tokens } from './helpers/shared-026';
+import {
+  envelope,
+  grantInput,
+  registerInput,
+  scopeInput,
+  sharedHarness,
+  tenant,
+  tokens,
+} from './helpers/shared-026';
 import { githubHarness } from './helpers/shared-026.github';
 
 let h: TestHarness;
@@ -656,6 +669,242 @@ function crossCrewFixture(scope = 'scope', currentTenant = tenant) {
   const read = (metadata: SharedRunRecord = run) => buildCrossCrewSummary(store, metadata, nowMs);
   return { store, now, nowMs, at, run, seed, pact, dependency, read };
 }
+
+it.each(['fresh', 'stale', 'absent'] as const)(
+  'cached issue service projections are store-only with %s entries',
+  async (cacheState) => {
+    const shared = await sharedHarness('memory', { inProcess: true });
+    try {
+      const { store, services, clock } = shared;
+      const now = clock.now().toISOString();
+      store.putSharedScope({
+        ...scopeInput(),
+        tenantId: tenant,
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+      });
+      const seed = (id: string, issueNumber: number) => {
+        store.insertCrewRun({
+          id,
+          tenantId: tenant,
+          brief: `Authored ${id} title`,
+          workingContext: { repoPath: '/private/worktree', isolation: 'shared' },
+          config: { mode: 'autonomous', workerConcurrency: 1, reviewIterationCap: 1, models: {} },
+          state: 'executing',
+          summary: null,
+          createdAt: now,
+          updatedAt: now,
+        });
+        store.putSharedRun({
+          tenantId: tenant,
+          runId: id,
+          scopeId: 'scope',
+          parentIssueId: String(30 + issueNumber),
+          planningAttempt: 0,
+          planningState: 'planned',
+          projectionState: 'confirmed',
+          projection: { parentIssueNumber: issueNumber, tasks: {}, intents: [] },
+          taskLabels: {},
+          memberIdentities: [],
+        });
+      };
+      seed('cached-current', 1);
+      seed('cached-peer', 2);
+      store.putCrossCrewDependency({
+        tenantId: tenant,
+        scopeId: 'scope',
+        depId: 'cached-dependency',
+        dependentRunId: 'cached-current',
+        upstreamRunId: 'cached-peer',
+        gitMode: 'wait_only',
+        state: 'waiting',
+        satisfiedBranch: 'PRIVATE_LEDGER_BRANCH',
+        satisfiedSha: 'PRIVATE_LEDGER_SHA',
+        createdAt: now,
+        updatedAt: now,
+      });
+      const records: IssueMetadataRecord[] = [1, 2].map((issueNumber) => ({
+        tenantId: tenant,
+        integrationId: 'integration',
+        installationId: '10',
+        repositoryId: '20',
+        issueNumber,
+        issueId: String(30 + issueNumber),
+        title: `Cached issue ${issueNumber}`,
+        state: 'open',
+        htmlUrl: `https://github.com/owner/repo/issues/${issueNumber}`,
+        labels: ['bug', 'review'],
+        bodyExcerpt: `Issue ${issueNumber} description`,
+        fetchedAt: now,
+        nextRefreshAt: new Date(
+          clock.now().getTime() + (cacheState === 'stale' ? -1 : 60_000),
+        ).toISOString(),
+      }));
+      if (cacheState !== 'absent') records.forEach((record) => store.putIssueMetadata(record));
+      const githubCalls = vi.fn(() => {
+        throw new Error('Read projections must not call GitHub');
+      });
+      services.config.shared!.github = new Proxy({} as SharedGitHubAdapter, { get: githubCalls });
+      const write = vi.spyOn(store, 'putIssueMetadata');
+      const refresh = vi.spyOn(store, 'listDueIssueMetadata');
+      const scopes = new Set(['scope']);
+      for (let read = 0; read < 3; read += 1) {
+        const board = services.missionControl.getBoard(tenant, 'cached-current', scopes);
+        const snapshot = services.missionControl.getNow(tenant, {}, scopes);
+        const projected = [...snapshot.buckets.active, ...snapshot.buckets.needsAttention].find(
+          ({ runId }) => runId === 'cached-current',
+        );
+        for (const result of [board, projected!]) {
+          expect(result.title).toBe('Authored cached-current title');
+          expect(result.crossCrew?.dependencies[0]).toMatchObject({
+            peerDisplay: {
+              runId: 'cached-peer',
+              repo: 'owner/repo',
+              issueNumber: 2,
+              issueUrl: 'https://github.com/owner/repo/issues/2',
+            },
+          });
+          if (cacheState === 'absent') {
+            expect(result.github).not.toHaveProperty('issueMetadata');
+            expect(result.crossCrew?.dependencies[0]?.peerDisplay).not.toHaveProperty(
+              'issueMetadata',
+            );
+          } else {
+            expect(result.github).toMatchObject({
+              issueMetadata: {
+                title: 'Cached issue 1',
+                bodyExcerpt: 'Issue 1 description',
+                fetchedAt: now,
+              },
+            });
+            expect(result.crossCrew?.dependencies[0]?.peerDisplay).toMatchObject({
+              issueMetadata: { title: 'Cached issue 2', labels: ['bug', 'review'] },
+            });
+          }
+          expect(Value.Check(RunBoardProjectionSchema, result)).toBe(true);
+          const serialized = JSON.stringify(result);
+          for (const field of [
+            'nextRefreshAt',
+            'issueId',
+            'integrationId',
+            'installationId',
+            'repositoryId',
+            'PRIVATE_LEDGER',
+          ])
+            expect(serialized).not.toContain(field);
+        }
+      }
+      expect(githubCalls).not.toHaveBeenCalled();
+      expect(write).not.toHaveBeenCalled();
+      expect(refresh).not.toHaveBeenCalled();
+    } finally {
+      await shared.close();
+    }
+  },
+);
+
+it('cached peer display bounds prose and revalidates every cache identity field', () => {
+  const { store, now, run, pact, dependency, read } = crossCrewFixture();
+  store.putSharedScope({
+    ...scopeInput(),
+    tenantId: tenant,
+    revision: 1,
+    createdAt: now,
+    updatedAt: now,
+  });
+  store.putSharedRun({
+    ...store.getSharedRun(tenant, 'peer-run')!,
+    parentIssueId: '32',
+    projection: { parentIssueNumber: 2, tasks: {}, intents: [] },
+  });
+  store.putCrossCrewPact(pact('preview-pact'));
+  store.putCrossCrewDependency(dependency('preview-dependency'));
+  const metadata = {
+    ...run,
+    crossCrewConflictWarnings: [{ peerRunId: 'peer-run', paths: [], reportedAt: now }],
+  };
+  const record: IssueMetadataRecord = {
+    tenantId: tenant,
+    integrationId: 'integration',
+    installationId: '10',
+    repositoryId: '20',
+    issueNumber: 2,
+    issueId: '32',
+    title: 'Cached title '.repeat(30),
+    state: 'closed',
+    htmlUrl: 'https://github.com/owner/repo/issues/2',
+    labels: Array.from({ length: 30 }, (_, index) => `${index} ${'label '.repeat(20)}`),
+    bodyExcerpt:
+      'Bearer PRIVATE_CREDENTIAL /private/path https://private.example\n' + 'x'.repeat(5000),
+    fetchedAt: now,
+    nextRefreshAt: now,
+  };
+  store.putIssueMetadata(record);
+  const summary = read(metadata)!;
+  const entries = [...summary.pacts, ...summary.dependencies, ...summary.conflictWarnings];
+  expect(entries).toHaveLength(3);
+  for (const entry of entries) {
+    const preview = entry.peerDisplay!.issueMetadata!;
+    expect(preview.title.length).toBe(ISSUE_METADATA_LIMITS.titleLength);
+    expect(preview.labels).toHaveLength(ISSUE_METADATA_LIMITS.labels);
+    expect(preview.labels.every((label) => label.length <= ISSUE_METADATA_LIMITS.labelLength)).toBe(
+      true,
+    );
+    expect(preview.bodyExcerpt.length).toBeLessThanOrEqual(ISSUE_METADATA_LIMITS.bodyExcerptLength);
+    expect(preview.bodyExcerpt).not.toContain('PRIVATE_CREDENTIAL');
+    expect(preview.bodyExcerpt).not.toContain('/private/path');
+    expect(preview.bodyExcerpt).not.toContain('https://private.example');
+  }
+  expect(Value.Check(CrossCrewSummarySchema, summary)).toBe(true);
+  const cache = vi.spyOn(store, 'getIssueMetadata');
+  for (const override of [
+    { tenantId: 'foreign-tenant' },
+    { integrationId: 'foreign-integration' },
+    { installationId: 'foreign-installation' },
+    { repositoryId: 'foreign-repository' },
+    { issueNumber: 3 },
+    { issueId: 'foreign-issue' },
+    { htmlUrl: 'https://github.com/foreign/repo/issues/2' },
+    { htmlUrl: 'https://github.com/owner/repo/issues/2?private=value' },
+    { fetchedAt: '2026-02-31T00:00:00.000Z' },
+  ]) {
+    cache.mockReturnValue({ ...record, ...override });
+    const result = read(metadata)!;
+    for (const entry of [...result.pacts, ...result.dependencies, ...result.conflictWarnings]) {
+      expect(entry.peerDisplay).toEqual({
+        runId: 'peer-run',
+        repo: 'owner/repo',
+        issueNumber: 2,
+        issueUrl: 'https://github.com/owner/repo/issues/2',
+      });
+    }
+  }
+});
+
+it('cached peer lookups occur only after tenant and scope membership validation', () => {
+  const { store, now, seed, pact, read } = crossCrewFixture();
+  store.putSharedScope({
+    ...scopeInput(),
+    tenantId: tenant,
+    revision: 1,
+    createdAt: now,
+    updatedAt: now,
+  });
+  for (const [runId, scopeId, tenantId] of [
+    ['wrong-scope', 'foreign-scope', tenant],
+    ['wrong-tenant', 'scope', 'shared:foreign'],
+  ] as const) {
+    store.putSharedRun({
+      ...seed(runId, scopeId, tenantId),
+      projection: { parentIssueNumber: 2, tasks: {}, intents: [] },
+    });
+    store.putCrossCrewPact(pact(`pact-${runId}`, { targetRunId: runId }));
+  }
+  const lookup = vi.spyOn(store, 'getIssueMetadata');
+  expect(read()).toBeUndefined();
+  expect(lookup).not.toHaveBeenCalled();
+});
 
 it.each([
   { scopeId: 'owner/repository', tenantId: tenant },

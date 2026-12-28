@@ -10,9 +10,13 @@ import {
   RunBoardProjectionSchema,
   CROSS_CREW_SUMMARY_LIMITS,
   CrossCrewSummarySchema,
+  IssueMetadataSchema,
+  ISSUE_METADATA_LIMITS,
   isValidVerificationWaitDiagnostic,
   type CrewBoardResponse,
+  type CrossCrewPeerDisplay,
   type CrossCrewSummary,
+  type IssueMetadataPreview,
   type VerificationWaitDiagnostic,
   type WaitDiagnostic,
 } from '../../contracts/mission-control';
@@ -153,17 +157,25 @@ function visibleRun(
   run: CrewRun,
   projectPath?: string,
 ): boolean {
-  if (!runIdPattern.test(run.id)) return false;
+  if (run.tenantId !== viewer.tenantId || !runIdPattern.test(run.id)) return false;
   if (!viewer.scopes) {
     return !projectPath || resolve(projectPath) === resolve(run.workingContext.repoPath);
   }
   const shared = services.store.getSharedRun(viewer.tenantId, run.id);
-  if (!shared || !viewer.scopes.has(shared.scopeId)) return false;
+  if (
+    shared?.tenantId !== viewer.tenantId ||
+    shared.runId !== run.id ||
+    !viewer.scopes.has(shared.scopeId)
+  )
+    return false;
   const scope = services.store.getSharedScope(viewer.tenantId, shared.scopeId);
   return (
-    !!scope?.enabled &&
+    scope?.tenantId === viewer.tenantId &&
+    scope.scopeId === shared.scopeId &&
+    scope.enabled &&
     (!projectPath ||
       projectPath === `${scope.owner}/${scope.repository}` ||
+      projectPath === `shared:${scope.repositoryId}` ||
       projectPath === run.workingContext.repoPath)
   );
 }
@@ -262,7 +274,48 @@ function publicPulse(pulse: SlotProgressPulse, label?: DisplayLabel): SlotProgre
   };
 }
 
-function githubLinks(github: CrewBoardResponse['github']): CrewBoardResponse['github'] {
+const record = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** Cache prose has its own allowlist; it never becomes the authored run title. */
+function publicIssueMetadata(
+  value: unknown,
+  issueNumber: number | null,
+  issueUrl: string | null,
+  label: DisplayLabel,
+): IssueMetadataPreview | undefined {
+  if (
+    !record(value) ||
+    !issueUrl ||
+    value.issueNumber !== issueNumber ||
+    value.htmlUrl !== issueUrl ||
+    typeof value.fetchedAt !== 'string'
+  )
+    return undefined;
+  const text = (value: unknown, length: number) =>
+    typeof value === 'string' ? label(value, length) : undefined;
+  const preview = {
+    issueNumber,
+    title: text(value.title, ISSUE_METADATA_LIMITS.titleLength) ?? `Issue #${issueNumber}`,
+    state: value.state,
+    htmlUrl: issueUrl,
+    labels: Array.isArray(value.labels)
+      ? [
+          ...new Set(
+            value.labels.flatMap((item) => text(item, ISSUE_METADATA_LIMITS.labelLength) ?? []),
+          ),
+        ].slice(0, ISSUE_METADATA_LIMITS.labels)
+      : [],
+    bodyExcerpt: text(value.bodyExcerpt, ISSUE_METADATA_LIMITS.bodyExcerptLength) ?? '',
+    fetchedAt: timestamp(value.fetchedAt),
+  };
+  return Value.Check(IssueMetadataSchema, preview) ? preview : undefined;
+}
+
+function githubLinks(
+  github: CrewBoardResponse['github'],
+  cacheLabel: DisplayLabel,
+): CrewBoardResponse['github'] {
   const repo = github?.repo;
   if (
     !repo ||
@@ -274,14 +327,83 @@ function githubLinks(github: CrewBoardResponse['github']): CrewBoardResponse['gi
     number !== null && Number.isSafeInteger(number) && number > 0
       ? `https://github.com/${repo}/${kind}/${number}`
       : null;
+  const issueUrl = link('issues', github.issueNumber);
+  const issueMetadata = publicIssueMetadata(
+    github.issueMetadata,
+    github.issueNumber,
+    issueUrl,
+    cacheLabel,
+  );
   return {
     repo,
     issueNumber: github.issueNumber,
-    issueUrl: link('issues', github.issueNumber),
+    issueUrl,
     prNumber: github.prNumber,
     prUrl: link('pull', github.prNumber),
+    ...(issueMetadata && { issueMetadata }),
   };
 }
+
+function webDisclosure(services: Services, viewer: Audience, projectPath?: string) {
+  // Public scope access permits sanitized issue cache text, not authored run/ledger prose.
+  const cacheLabel = scopedLabels(services);
+  return {
+    cacheLabel,
+    peerDisplay(runId: string, peerId: unknown, value: unknown): CrossCrewPeerDisplay | undefined {
+      if (typeof peerId !== 'string' || peerId === runId || !record(value)) return undefined;
+      const peer = services.store.getCrewRun(viewer.tenantId, peerId);
+      if (!peer || !visibleRun(services, viewer, peer, projectPath)) return undefined;
+      const current = services.store.getSharedRun(viewer.tenantId, runId);
+      const shared = services.store.getSharedRun(viewer.tenantId, peerId);
+      if (
+        current?.tenantId !== viewer.tenantId ||
+        current.runId !== runId ||
+        shared?.tenantId !== viewer.tenantId ||
+        shared.runId !== peerId ||
+        shared.scopeId !== current.scopeId
+      )
+        return undefined;
+      const scope = services.store.getSharedScope(viewer.tenantId, shared.scopeId);
+      const issueNumber = shared.projection?.parentIssueNumber;
+      if (
+        scope?.tenantId !== viewer.tenantId ||
+        scope.scopeId !== shared.scopeId ||
+        !scope.enabled ||
+        !Number.isSafeInteger(issueNumber) ||
+        !issueNumber ||
+        issueNumber < 1 ||
+        value.repo !== `${scope.owner}/${scope.repository}` ||
+        value.issueNumber !== issueNumber
+      )
+        return undefined;
+      const github = githubLinks(
+        {
+          repo: value.repo,
+          issueNumber,
+          issueUrl: null,
+          prNumber: null,
+          prUrl: null,
+        },
+        cacheLabel,
+      );
+      if (!github?.repo || !github.issueUrl) return undefined;
+      const issueMetadata = publicIssueMetadata(
+        value.issueMetadata,
+        issueNumber,
+        github.issueUrl,
+        cacheLabel,
+      );
+      return {
+        runId: peerId,
+        repo: github.repo,
+        issueNumber,
+        issueUrl: github.issueUrl,
+        ...(issueMetadata && { issueMetadata }),
+      };
+    },
+  };
+}
+type WebDisclosure = ReturnType<typeof webDisclosure>;
 
 const waitLabels: Record<WaitDiagnostic['code'], string> = {
   none: 'Ready',
@@ -354,13 +476,13 @@ const safeTasks = (ids: string[], labels: ReadonlyMap<string, string>) =>
     return label ? [label] : [];
   });
 
-/** A separate disclosure boundary: never forward peer prose or ledger identifiers. */
+/** Keep ledger prose/IDs private; disclose cached peer metadata only after visibility checks. */
 function publicCrossCrewSummary(
   value: unknown,
+  runId: string,
+  disclosure: WebDisclosure,
   label?: DisplayLabel,
 ): CrossCrewSummary | undefined {
-  const record = (item: unknown): item is Record<string, unknown> =>
-    typeof item === 'object' && item !== null && !Array.isArray(item);
   if (!record(value)) return undefined;
   const entries = (items: unknown) =>
     Array.isArray(items) ? items.filter(record).slice(0, CROSS_CREW_SUMMARY_LIMITS.entries) : [];
@@ -390,6 +512,10 @@ function publicCrossCrewSummary(
       .every((part) => !part || label(part, CROSS_CREW_SUMMARY_LIMITS.pathLength) === part);
   };
   const summary: CrossCrewSummary = { pacts: [], dependencies: [], conflictWarnings: [] };
+  const display = (row: Record<string, unknown>) => {
+    const peerDisplay = disclosure.peerDisplay(runId, row.peerRunId, row.peerDisplay);
+    return peerDisplay ? { peerDisplay } : {};
+  };
   for (const pact of entries(value.pacts)) {
     const entry = {
       pactId: `pact-${summary.pacts.length + 1}`,
@@ -398,6 +524,7 @@ function publicCrossCrewSummary(
       round: pact.round,
       peerRunId: peer(pact.peerRunId),
       expiresAt: pact.expiresAt,
+      ...display(pact),
     };
     if (
       validTime(entry.expiresAt) &&
@@ -412,6 +539,7 @@ function publicCrossCrewSummary(
       peerRunId: peer(dependency.peerRunId),
       gitMode: dependency.gitMode,
       state: dependency.state,
+      ...display(dependency),
     };
     if (Value.Check(CrossCrewSummarySchema.properties.dependencies.items, entry))
       summary.dependencies.push(entry);
@@ -424,6 +552,7 @@ function publicCrossCrewSummary(
         .sort()
         .slice(0, CROSS_CREW_SUMMARY_LIMITS.paths),
       reportedAt: warning.reportedAt,
+      ...display(warning),
     };
     if (Value.Check(CrossCrewSummarySchema.properties.conflictWarnings.items, entry))
       summary.conflictWarnings.push(entry);
@@ -435,11 +564,12 @@ function publicCrossCrewSummary(
 
 function publicBoard(
   board: CrewBoardResponse,
+  disclosure: WebDisclosure,
   label?: DisplayLabel,
   labels = taskLabels(board),
 ): CrewBoardResponse {
-  const github = githubLinks(board.github);
-  const crossCrew = publicCrossCrewSummary(board.crossCrew, label);
+  const github = githubLinks(board.github, disclosure.cacheLabel);
+  const crossCrew = publicCrossCrewSummary(board.crossCrew, board.runId, disclosure, label);
   const terminal = board.state === 'stopped' ? board.terminal : undefined;
   return {
     runId: board.runId,
@@ -593,16 +723,20 @@ export function registerMissionControlWebRoutes(
     async (request) => {
       const viewer = await audience(services, request, portal);
       const { projectPath, history } = request.query;
+      const disclosure = webDisclosure(services, viewer, projectPath);
       const { buckets, attentionCounts, generatedAt, contributorPool } =
         services.missionControl.getNow(viewer.tenantId, { projectPath }, viewer.scopes);
       const views = new Map<string, ReadonlyMap<string, string>>();
       const boards = (items: CrewBoardResponse[]) =>
         items
-          .filter(({ runId }) => runIdPattern.test(runId))
+          .filter(({ runId }) => {
+            const run = services.store.getCrewRun(viewer.tenantId, runId);
+            return !!run && visibleRun(services, viewer, run, projectPath);
+          })
           .map((board) => {
             const labels = taskLabels(board);
             views.set(board.runId, labels);
-            return publicBoard(board, viewer.label, labels);
+            return publicBoard(board, disclosure, viewer.label, labels);
           });
       return {
         ...(viewer.portalAccess ? { portalAccess: viewer.portalAccess } : {}),
@@ -637,6 +771,7 @@ export function registerMissionControlWebRoutes(
         throw new PostboxError('NOT_FOUND', 'run not found');
       return publicBoard(
         services.missionControl.getBoard(viewer.tenantId, run.id, viewer.scopes),
+        webDisclosure(services, viewer, request.query.projectPath),
         viewer.label,
       );
     },

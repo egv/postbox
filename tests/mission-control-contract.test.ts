@@ -1,11 +1,12 @@
 import { Value } from '@sinclair/typebox/value';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { buildOpenApiDocument } from '../src/contracts/openapi';
 import { buildApp } from '../src/http/app';
 import { crewTools } from '../src/mcp/tools/crew';
 import { buildServices } from '../src/services/container';
 import type { CrossCrewDependency, CrossCrewPact } from '../src/domain/cross-crew';
-import type { SharedRunRecord } from '../src/domain/shared';
+import type { SharedGitHubAdapter, SharedRunRecord } from '../src/domain/shared';
+import type { IssueMetadataRecord } from '../src/domain/issue-metadata';
 import { makeHarness, type TestHarness } from './helpers';
 import {
   envelope,
@@ -21,7 +22,11 @@ import {
 import { coordinationHarness, renewal, type Assignment } from './helpers/shared-026.coordination';
 import { githubHarness } from './helpers/shared-026.github';
 import {
+  type CrewBoardResponse,
+  CrossCrewPeerDisplaySchema,
   CrossCrewSummarySchema,
+  ISSUE_METADATA_LIMITS,
+  IssueMetadataSchema,
   MissionControlSnapshotSchema,
   RunBoardProjectionSchema,
 } from '../src/contracts/mission-control';
@@ -114,6 +119,286 @@ async function crossCrewHttpHarness(
   const snapshot = () => shared.app.inject({ url: '/v1/crew/now', headers });
   return { ...shared, now, run, seed, pact, dependency, headers, board, snapshot };
 }
+
+it('cached issue preview contracts remain optional and reject unbounded or storage-only display fields', () => {
+  const metadata = {
+    issueNumber: 7,
+    title: 'Cached issue title',
+    state: 'open',
+    htmlUrl: 'https://github.com/owner/repo/issues/7',
+    labels: ['enhancement'],
+    bodyExcerpt: 'Cached issue summary.',
+    fetchedAt: '2026-01-01T00:00:00.000Z',
+  };
+  const peerDisplay = {
+    runId: 'peer-run',
+    repo: 'owner/repo',
+    issueNumber: 7,
+    issueUrl: metadata.htmlUrl,
+    issueMetadata: metadata,
+  };
+  const summary = {
+    pacts: [
+      {
+        pactId: 'pact-1',
+        kind: 'sequence',
+        state: 'proposed',
+        round: 1,
+        peerRunId: 'peer-run',
+        expiresAt: metadata.fetchedAt,
+      },
+    ],
+    dependencies: [
+      {
+        depId: 'dep-1',
+        direction: 'upstream',
+        peerRunId: 'peer-run',
+        gitMode: 'wait_only',
+        state: 'waiting',
+      },
+    ],
+    conflictWarnings: [{ peerRunId: 'peer-run', paths: [], reportedAt: metadata.fetchedAt }],
+  };
+  expect(Value.Check(CrossCrewSummarySchema, summary)).toBe(true);
+  expect(
+    Value.Check(RunBoardProjectionSchema.properties.github, {
+      repo: 'owner/repo',
+      issueNumber: 7,
+      issueUrl: metadata.htmlUrl,
+      prNumber: null,
+      prUrl: null,
+    }),
+  ).toBe(true);
+  expect(Value.Check(IssueMetadataSchema, metadata)).toBe(true);
+  expect(Value.Check(CrossCrewPeerDisplaySchema, peerDisplay)).toBe(true);
+  const withPeer = {
+    pacts: summary.pacts.map((entry) => ({ ...entry, peerDisplay })),
+    dependencies: summary.dependencies.map((entry) => ({ ...entry, peerDisplay })),
+    conflictWarnings: summary.conflictWarnings.map((entry) => ({ ...entry, peerDisplay })),
+  };
+  expect(Value.Check(CrossCrewSummarySchema, withPeer)).toBe(true);
+  const boundary = {
+    ...metadata,
+    title: 't'.repeat(ISSUE_METADATA_LIMITS.titleLength),
+    htmlUrl: 'u'.repeat(ISSUE_METADATA_LIMITS.urlLength),
+    labels: Array.from({ length: ISSUE_METADATA_LIMITS.labels }, (_, index) =>
+      String(index).padStart(ISSUE_METADATA_LIMITS.labelLength, 'l'),
+    ),
+    bodyExcerpt: 'b'.repeat(ISSUE_METADATA_LIMITS.bodyExcerptLength),
+  };
+  expect(Value.Check(IssueMetadataSchema, boundary)).toBe(true);
+  const invalidMetadata = [
+    { ...metadata, issueNumber: 0 },
+    { ...metadata, issueNumber: -1 },
+    { ...metadata, issueNumber: 1.5 },
+    { ...metadata, issueNumber: Number.MAX_SAFE_INTEGER + 1 },
+    { ...metadata, title: '' },
+    { ...metadata, title: boundary.title + 't' },
+    { ...metadata, state: 'unknown' },
+    { ...metadata, htmlUrl: '' },
+    { ...metadata, htmlUrl: boundary.htmlUrl + 'u' },
+    { ...metadata, labels: [...boundary.labels, 'additional-label'] },
+    { ...metadata, labels: ['duplicate', 'duplicate'] },
+    { ...metadata, labels: [''] },
+    { ...metadata, labels: ['l'.repeat(ISSUE_METADATA_LIMITS.labelLength + 1)] },
+    { ...metadata, bodyExcerpt: boundary.bodyExcerpt + 'b' },
+    { ...metadata, fetchedAt: 'not-a-timestamp' },
+    { ...metadata, fetchedAt: metadata.fetchedAt + 'x' },
+  ];
+  const privateFields = [
+    'tenantId',
+    'integrationId',
+    'installationId',
+    'repositoryId',
+    'issueId',
+    'nextRefreshAt',
+    'terms',
+    'reason',
+    'satisfiedBranch',
+  ];
+  for (const field of privateFields) {
+    invalidMetadata.push({ ...metadata, [field]: 'PRIVATE_STORAGE_VALUE' });
+    expect(
+      Value.Check(CrossCrewPeerDisplaySchema, {
+        ...peerDisplay,
+        [field]: 'PRIVATE_STORAGE_VALUE',
+      }),
+    ).toBe(false);
+  }
+  for (const invalid of invalidMetadata) {
+    expect(Value.Check(IssueMetadataSchema, invalid)).toBe(false);
+    expect(
+      Value.Check(CrossCrewPeerDisplaySchema, {
+        ...peerDisplay,
+        issueMetadata: invalid,
+      }),
+    ).toBe(false);
+  }
+  for (const invalid of [
+    { ...peerDisplay, runId: 'private prose' },
+    { ...peerDisplay, runId: 'r'.repeat(129) },
+    { ...peerDisplay, repo: 'owner/..' },
+    { ...peerDisplay, repo: 'r'.repeat(ISSUE_METADATA_LIMITS.repoLength + 1) },
+    { ...peerDisplay, issueNumber: 0 },
+    { ...peerDisplay, issueNumber: 1.5 },
+    { ...peerDisplay, issueNumber: Number.MAX_SAFE_INTEGER + 1 },
+    { ...peerDisplay, issueUrl: 'u'.repeat(ISSUE_METADATA_LIMITS.urlLength + 1) },
+  ]) {
+    expect(Value.Check(CrossCrewPeerDisplaySchema, invalid)).toBe(false);
+    expect(
+      Value.Check(CrossCrewSummarySchema, {
+        ...summary,
+        pacts: [{ ...summary.pacts[0], peerDisplay: invalid }],
+      }),
+    ).toBe(false);
+  }
+});
+
+it.each(
+  (['memory', 'sqlite'] as const).flatMap((backend) =>
+    (['fresh', 'stale', 'absent'] as const).map((cacheState) => ({ backend, cacheState })),
+  ),
+)(
+  'cached issue preview HTTP serializes $cacheState store metadata on $backend without refreshing',
+  async ({ backend, cacheState }) => {
+    const shared = await crossCrewHttpHarness('scope', backend);
+    try {
+      const fetchedAt = cacheState === 'stale' ? '2020-01-01T00:00:00.000Z' : shared.now;
+      const nextRefreshAt =
+        cacheState === 'stale' ? '2020-01-02T00:00:00.000Z' : '2099-01-01T00:00:00.000Z';
+      const scope = shared.store.getSharedScope(tenant, 'scope')!;
+      const records: IssueMetadataRecord[] = [];
+      for (const [runId, issueNumber] of [
+        [shared.run.runId, 1],
+        ['summary-peer', 2],
+      ] as const) {
+        const metadata = shared.store.getSharedRun(tenant, runId)!;
+        shared.store.putSharedRun({
+          ...metadata,
+          parentIssueId: `issue-id-${issueNumber}`,
+          projection: { parentIssueNumber: issueNumber, tasks: {}, intents: [] },
+        });
+        const record: IssueMetadataRecord = {
+          tenantId: tenant,
+          integrationId: scope.integrationId,
+          installationId: scope.installationId,
+          repositoryId: scope.repositoryId,
+          issueNumber,
+          issueId: `issue-id-${issueNumber}`,
+          title: `Cached issue ${issueNumber}`,
+          state: issueNumber === 1 ? 'open' : 'closed',
+          htmlUrl: `https://github.com/owner/repo/issues/${issueNumber}`,
+          labels: ['enhancement', 'ready'],
+          bodyExcerpt: `Issue ${issueNumber} description from the stored cache.`,
+          fetchedAt,
+          nextRefreshAt,
+        };
+        records.push(record);
+        if (cacheState !== 'absent') shared.store.putIssueMetadata(record);
+      }
+      shared.pact('cached-issue-pact');
+      shared.dependency('cached-issue-dependency');
+      const own = shared.store.getSharedRun(tenant, shared.run.runId)!;
+      shared.store.putSharedRun({
+        ...own,
+        crossCrewConflictWarnings: [
+          { peerRunId: 'summary-peer', paths: ['src/shared.ts'], reportedAt: shared.now },
+        ],
+      });
+      // A peer need not be present in the current snapshot to retain its issue identity.
+      const peerRun = shared.store.getCrewRun(tenant, 'summary-peer')!;
+      shared.store.updateCrewRun({
+        ...peerRun,
+        state: 'done',
+        updatedAt: '2020-01-01T00:00:00.000Z',
+      });
+      const githubCall = vi.fn(() => {
+        throw new Error('Mission Control must not call GitHub');
+      });
+      shared.services.config.shared!.github = new Proxy({} as SharedGitHubAdapter, {
+        get: () => githubCall,
+      });
+      const githubIdentityCalls = shared.identityCalls();
+      const cacheWrites = vi.spyOn(shared.store, 'putIssueMetadata');
+      const refreshReads = vi.spyOn(shared.store, 'listDueIssueMetadata');
+      const cacheReads = vi.spyOn(shared.store, 'getIssueMetadata');
+      const preview = (record: IssueMetadataRecord) => ({
+        issueNumber: record.issueNumber,
+        title: record.title,
+        state: record.state,
+        htmlUrl: record.htmlUrl,
+        labels: record.labels,
+        bodyExcerpt: record.bodyExcerpt,
+        fetchedAt: record.fetchedAt,
+      });
+      for (let repeat = 0; repeat < 3; repeat++) {
+        const boardResponse = await shared.board();
+        const snapshotResponse = await shared.snapshot();
+        expect(boardResponse.statusCode).toBe(200);
+        expect(snapshotResponse.statusCode).toBe(200);
+        const board = boardResponse.json<CrewBoardResponse>();
+        const snapshot = snapshotResponse.json();
+        const snapshotBoard = snapshot.buckets.active.find(
+          ({ runId }: CrewBoardResponse) => runId === shared.run.runId,
+        ) as CrewBoardResponse;
+        expect(snapshotBoard).toEqual(board);
+        expect(Value.Check(RunBoardProjectionSchema, board)).toBe(true);
+        expect(Value.Check(MissionControlSnapshotSchema, snapshot)).toBe(true);
+        expect(board.title).toBe('Cross-crew coordination');
+        const expectedPeer = {
+          runId: 'summary-peer',
+          repo: 'owner/repo',
+          issueNumber: 2,
+          issueUrl: 'https://github.com/owner/repo/issues/2',
+          ...(cacheState !== 'absent' ? { issueMetadata: preview(records[1]!) } : {}),
+        };
+        if (cacheState === 'absent') {
+          expect(board.github).not.toHaveProperty('issueMetadata');
+        } else {
+          expect(board.github).toHaveProperty('issueMetadata', preview(records[0]!));
+        }
+        expect(board.crossCrew?.pacts[0]).toHaveProperty('peerDisplay', expectedPeer);
+        expect(board.crossCrew?.dependencies[0]).toHaveProperty('peerDisplay', expectedPeer);
+        expect(board.crossCrew?.conflictWarnings[0]).toHaveProperty('peerDisplay', expectedPeer);
+        for (const response of [boardResponse, snapshotResponse]) {
+          for (const privateValue of [
+            'PRIVATE_PACT_TERMS',
+            'PRIVATE_DEP_BRANCH',
+            'PRIVATE_DEP_SHA',
+            'private-token',
+            'issue-id-',
+            'nextRefreshAt',
+            'tenantId',
+            'integrationId',
+            'installationId',
+            'repositoryId',
+          ])
+            expect(response.body).not.toContain(privateValue);
+        }
+      }
+      for (const record of records) {
+        const key = {
+          tenantId: record.tenantId,
+          integrationId: record.integrationId,
+          installationId: record.installationId,
+          repositoryId: record.repositoryId,
+          issueNumber: record.issueNumber,
+        };
+        expect(cacheReads).toHaveBeenCalledWith(key);
+        expect(shared.store.getIssueMetadata(key)).toEqual(
+          cacheState === 'absent' ? undefined : record,
+        );
+      }
+      expect(githubCall).not.toHaveBeenCalled();
+      expect(shared.identityCalls()).toBe(githubIdentityCalls);
+      expect(cacheWrites).not.toHaveBeenCalled();
+      expect(refreshReads).not.toHaveBeenCalled();
+    } finally {
+      vi.restoreAllMocks();
+      await shared.close();
+    }
+  },
+);
 
 it.each(['scope', 'owner/repository'])(
   'cross-crew summary HTTP preserves states, directions and safe warning metadata in now and board under %s',

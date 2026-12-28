@@ -1298,3 +1298,397 @@ it('withholds malformed cross-crew entries and normalizes untrusted peer labels 
     await fixture.close();
   }
 });
+
+function previewMetadata(issueNumber: number, fetchedAt: string) {
+  return {
+    issueNumber,
+    title: `Cached issue ${issueNumber}`,
+    state: 'open' as const,
+    htmlUrl: `https://github.com/owner/repo/issues/${issueNumber}`,
+    labels: ['enhancement', 'ui'],
+    bodyExcerpt: 'A readable cached issue description.',
+    fetchedAt,
+  };
+}
+
+it.each(
+  (['anonymous Observer', 'cookie-only portal viewer'] as const).flatMap((viewer) =>
+    (['fresh', 'stale', 'absent'] as const).map((cacheState) => ({ viewer, cacheState })),
+  ),
+)(
+  'serializes cached issue previews for $viewer with $cacheState cache without refresh work',
+  async ({ viewer, cacheState }) => {
+    const fixture = await crossCrewProjectionFixture(false);
+    const { shared, portalApp, runId, seed, now } = fixture;
+    const spies: Array<{ mockRestore(): void }> = [];
+    try {
+      const peerRunId = seed('scope');
+      shared.store.updateCrewRun({
+        ...shared.store.getCrewRun(tenant, peerRunId)!,
+        brief: 'Authored historical peer title',
+        state: 'done',
+        updatedAt: new Date(Date.parse(now) - 48 * 3_600_000).toISOString(),
+      });
+      const fetchedAt = cacheState === 'stale' ? '2020-01-01T00:00:00.000Z' : now;
+      for (const [id, issueNumber] of [
+        [runId, 41],
+        [peerRunId, 42],
+      ] as const) {
+        shared.store.putSharedRun({
+          ...shared.store.getSharedRun(tenant, id)!,
+          parentIssueId: String(1000 + issueNumber),
+          projection: { parentIssueNumber: issueNumber, tasks: {}, intents: [] },
+        });
+        if (cacheState !== 'absent') {
+          shared.store.putIssueMetadata({
+            ...previewMetadata(issueNumber, fetchedAt),
+            tenantId: tenant,
+            integrationId: 'integration',
+            installationId: '10',
+            repositoryId: '20',
+            issueId: String(1000 + issueNumber),
+            nextRefreshAt:
+              cacheState === 'stale' ? '2020-01-02T00:00:00.000Z' : '2099-01-01T00:00:00.000Z',
+          });
+        }
+      }
+      shared.store.putCrossCrewPact({
+        tenantId: tenant,
+        scopeId: 'scope',
+        pactId: 'private-preview-pact',
+        proposerRunId: runId,
+        targetRunId: peerRunId,
+        kind: 'sequence',
+        terms: { reason: 'PRIVATE_PREVIEW_PACT_PROSE', dependencies: [] },
+        arbiterMode: 'hybrid',
+        state: 'accepted',
+        round: 1,
+        expiresAt: now,
+        createdAt: now,
+        updatedAt: now,
+      });
+      shared.store.putCrossCrewDependency({
+        tenantId: tenant,
+        scopeId: 'scope',
+        depId: 'private-preview-dependency',
+        dependentRunId: runId,
+        upstreamRunId: peerRunId,
+        gitMode: 'wait_only',
+        state: 'satisfied',
+        satisfiedBranch: 'PRIVATE_PREVIEW_BRANCH',
+        satisfiedSha: 'PRIVATE_PREVIEW_SHA',
+        createdAt: now,
+        updatedAt: now,
+      });
+      shared.store.putSharedRun({
+        ...shared.store.getSharedRun(tenant, runId)!,
+        crossCrewConflictWarnings: [{ peerRunId, paths: [], reportedAt: now }],
+      });
+      const githubCall = vi.fn(() => {
+        throw new Error('GitHub must not be called by reads');
+      });
+      shared.services.config.shared!.github = new Proxy(
+        {},
+        { get: () => githubCall },
+      ) as NonNullable<NonNullable<typeof shared.services.config.shared>['github']>;
+      const refreshWrite = vi.spyOn(shared.store, 'putIssueMetadata');
+      const refreshScan = vi.spyOn(shared.store, 'listDueIssueMetadata');
+      const repositoryCall = vi.spyOn(shared.shared, 'verifyRepository');
+      spies.push(refreshWrite, refreshScan, repositoryCall);
+      const cookieOnly = viewer === 'cookie-only portal viewer';
+      shared.services.config.missionControlPublicScopes = cookieOnly ? [] : ['scope'];
+      const app = cookieOnly ? portalApp : shared.app;
+      const headers = cookieOnly ? { cookie: 'postbox_portal_session=synthetic-cookie' } : {};
+      for (let repetition = 0; repetition < 3; repetition++) {
+        const responses = await Promise.all([
+          app.inject({ url: '/mission-control/data', headers }),
+          app.inject({ url: `/mission-control/runs/${runId}/board`, headers }),
+        ]);
+        for (const response of responses) expect(response.statusCode, response.body).toBe(200);
+        const snapshot = responses[0]!.json();
+        const board = responses[1]!.json();
+        expect(snapshot.buckets.active).toHaveLength(1);
+        expect(snapshot.buckets.historyCount).toBe(1);
+        for (const projection of [snapshot.buckets.active[0], board]) {
+          expect(projection.title).toBe(cookieOnly ? 'Visible coordination run' : 'Issue #41');
+          expect(projection.github).toMatchObject({ repo: 'owner/repo', issueNumber: 41 });
+          if (cacheState === 'absent')
+            expect(projection.github).not.toHaveProperty('issueMetadata');
+          else expect(projection.github.issueMetadata).toEqual(previewMetadata(41, fetchedAt));
+          for (const entry of [
+            ...projection.crossCrew.pacts,
+            ...projection.crossCrew.dependencies,
+            ...projection.crossCrew.conflictWarnings,
+          ]) {
+            expect(entry.peerRunId).toBe('peer-1');
+            expect(entry.peerDisplay).toMatchObject({
+              runId: peerRunId,
+              repo: 'owner/repo',
+              issueNumber: 42,
+              issueUrl: 'https://github.com/owner/repo/issues/42',
+            });
+            if (cacheState === 'absent')
+              expect(entry.peerDisplay).not.toHaveProperty('issueMetadata');
+            else expect(entry.peerDisplay.issueMetadata).toEqual(previewMetadata(42, fetchedAt));
+          }
+        }
+        for (const response of responses) {
+          expect(response.headers['cache-control']).toBe('no-store');
+          for (const canary of [
+            'PRIVATE_PREVIEW_',
+            'private-preview-pact',
+            'private-preview-dependency',
+            'Authored historical peer title',
+            'nextRefreshAt',
+            'issueId',
+            'integrationId',
+            'installationId',
+            'repositoryId',
+          ])
+            expect(response.body).not.toContain(canary);
+        }
+      }
+      expect(githubCall).not.toHaveBeenCalled();
+      expect(repositoryCall).not.toHaveBeenCalled();
+      expect(refreshWrite).not.toHaveBeenCalled();
+      expect(refreshScan).not.toHaveBeenCalled();
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+      await fixture.close();
+    }
+  },
+);
+
+it.each(['anonymous Observer', 'cookie-only portal viewer'])(
+  'cached issue previews gate forged peer navigation by direct visibility for %s',
+  async (viewer) => {
+    const fixture = await crossCrewProjectionFixture();
+    try {
+      const { shared, portalApp, runId, hiddenRunId, seed, now } = fixture;
+      const visiblePeer = seed('scope');
+      shared.store.updateCrewRun({
+        ...shared.store.getCrewRun(tenant, visiblePeer)!,
+        state: 'done',
+        updatedAt: '2020-01-01T00:00:00.000Z',
+      });
+      shared.store.putSharedRun({
+        ...shared.store.getSharedRun(tenant, visiblePeer)!,
+        projection: { parentIssueNumber: 42, tasks: {}, intents: [] },
+      });
+      const missingPeer = newId();
+      fixture.setSummary({
+        pacts: [],
+        dependencies: [visiblePeer, hiddenRunId, missingPeer].map((peerRunId, index) => ({
+          depId: `private-forged-${index}`,
+          direction: 'upstream',
+          peerRunId,
+          gitMode: 'wait_only',
+          state: 'waiting',
+          peerDisplay: {
+            runId: index === 0 ? hiddenRunId : visiblePeer,
+            repo: 'owner/repo',
+            issueNumber: 42,
+            issueUrl: 'https://github.com/owner/repo/issues/42',
+            issueMetadata: {
+              ...previewMetadata(42, now),
+              title: index === 0 ? 'Visible issue title' : 'HIDDEN_PEER_CACHED_TITLE',
+              bodyExcerpt: index === 0 ? 'Visible issue description' : 'HIDDEN_PEER_CACHED_BODY',
+              nextRefreshAt: 'PRIVATE_REFRESH_DEADLINE',
+            },
+          },
+        })),
+        conflictWarnings: [],
+      });
+      const cookieOnly = viewer === 'cookie-only portal viewer';
+      shared.services.config.missionControlPublicScopes = cookieOnly ? [] : ['scope'];
+      const app = cookieOnly ? portalApp : shared.app;
+      const headers = cookieOnly ? { cookie: 'postbox_portal_session=synthetic-cookie' } : {};
+      for (const url of ['/mission-control/data', `/mission-control/runs/${runId}/board`]) {
+        const response = await app.inject({ url, headers });
+        expect(response.statusCode, response.body).toBe(200);
+        const projection = url.endsWith('/data')
+          ? response.json().buckets.active.find((board: { runId: string }) => board.runId === runId)
+          : response.json();
+        const entries = projection.crossCrew.dependencies;
+        expect(entries.map((entry: { peerRunId: string }) => entry.peerRunId)).toEqual([
+          'peer-1',
+          'peer-2',
+          'peer-3',
+        ]);
+        expect(entries[0].peerDisplay?.runId).toBe(visiblePeer);
+        expect(entries[1]).not.toHaveProperty('peerDisplay');
+        expect(entries[2]).not.toHaveProperty('peerDisplay');
+        for (const canary of [
+          hiddenRunId,
+          missingPeer,
+          'HIDDEN_PEER_',
+          'PRIVATE_REFRESH_DEADLINE',
+          'nextRefreshAt',
+        ]) {
+          expect(response.body).not.toContain(canary);
+        }
+      }
+    } finally {
+      await fixture.close();
+    }
+  },
+);
+
+it.each(['anonymous Observer', 'cookie-only portal viewer'])(
+  'cached issue previews sanitize cache text and validate repository links for %s',
+  async (viewer) => {
+    const fixture = await crossCrewProjectionFixture(false);
+    try {
+      const { shared, portalApp, runId, now } = fixture;
+      shared.store.putSharedRun({
+        ...shared.store.getSharedRun(tenant, runId)!,
+        projection: { parentIssueNumber: 41, tasks: {}, intents: [] },
+      });
+      const cookieOnly = viewer === 'cookie-only portal viewer';
+      shared.services.config.missionControlPublicScopes = cookieOnly ? [] : ['scope'];
+      const app = cookieOnly ? portalApp : shared.app;
+      const headers = cookieOnly ? { cookie: 'postbox_portal_session=synthetic-cookie' } : {};
+      for (const htmlUrl of [
+        'https://github.com/owner/repo/issues/41',
+        'javascript:alert(1)',
+        'https://github.com.evil.example/owner/repo/issues/41',
+        'https://github.com/another/repo/issues/41',
+        'https://github.com/owner/repo/issues/42',
+        'https://github.com/owner/repo/issues/41?credential=PRIVATE_QUERY',
+        'https://github.com/owner/repo/issues/41#PRIVATE_FRAGMENT',
+      ]) {
+        shared.store.putIssueMetadata({
+          ...previewMetadata(41, now),
+          tenantId: tenant,
+          integrationId: 'integration',
+          installationId: '10',
+          repositoryId: '20',
+          issueId: '30',
+          title: `Do not disclose ${tokens.operator}`,
+          htmlUrl,
+          labels: ['enhancement', '<script>PRIVATE_LABEL</script>', tokens.operator],
+          bodyExcerpt: 'Inspect /private/worktree/PRIVATE_FILE with Bearer PRIVATE_BODY',
+          nextRefreshAt: '2099-01-01T00:00:00.000Z',
+        });
+        for (const url of ['/mission-control/data', `/mission-control/runs/${runId}/board`]) {
+          const response = await app.inject({ url, headers });
+          expect(response.statusCode, response.body).toBe(200);
+          const projection = url.endsWith('/data')
+            ? response.json().buckets.active[0]
+            : response.json();
+          expect(projection.github.issueUrl).toBe('https://github.com/owner/repo/issues/41');
+          if (htmlUrl === 'https://github.com/owner/repo/issues/41') {
+            expect(projection.github.issueMetadata).toEqual({
+              ...previewMetadata(41, now),
+              title: 'Issue #41',
+              labels: ['enhancement'],
+              bodyExcerpt: '',
+            });
+          } else {
+            expect(projection.github).not.toHaveProperty('issueMetadata');
+          }
+          for (const canary of [
+            tokens.operator,
+            'PRIVATE_',
+            'javascript:',
+            'evil.example',
+            'another/repo',
+            'issues/42',
+            '/private/worktree',
+            'nextRefreshAt',
+            '<script>',
+          ])
+            expect(response.body).not.toContain(canary);
+        }
+      }
+    } finally {
+      await fixture.close();
+    }
+  },
+);
+
+it('cached issue previews retain shared repository selectors and historical peer navigation', async () => {
+  const fixture = await crossCrewProjectionFixture(false);
+  try {
+    const { shared, portalApp, runId, hiddenRunId, seed, now } = fixture;
+    const peerRunId = seed('scope');
+    shared.store.updateCrewRun({
+      ...shared.store.getCrewRun(tenant, peerRunId)!,
+      state: 'done',
+      updatedAt: '2020-01-01T00:00:00.000Z',
+    });
+    for (const [id, issueNumber] of [
+      [runId, 41],
+      [peerRunId, 42],
+    ] as const) {
+      shared.store.putSharedRun({
+        ...shared.store.getSharedRun(tenant, id)!,
+        parentIssueId: String(1000 + issueNumber),
+        projection: { parentIssueNumber: issueNumber, tasks: {}, intents: [] },
+      });
+      shared.store.putIssueMetadata({
+        ...previewMetadata(issueNumber, now),
+        tenantId: tenant,
+        integrationId: 'integration',
+        installationId: '10',
+        repositoryId: '20',
+        issueId: String(1000 + issueNumber),
+        nextRefreshAt: '2099-01-01T00:00:00.000Z',
+      });
+    }
+    shared.store.putCrossCrewDependency({
+      tenantId: tenant,
+      scopeId: 'scope',
+      depId: 'private-selector-dependency',
+      dependentRunId: runId,
+      upstreamRunId: peerRunId,
+      gitMode: 'wait_only',
+      state: 'satisfied',
+      createdAt: now,
+      updatedAt: now,
+    });
+    shared.services.config.missionControlPublicScopes = ['scope'];
+    for (const { app, headers } of [
+      { app: shared.app, headers: {} },
+      { app: portalApp, headers: { cookie: 'postbox_portal_session=synthetic-cookie' } },
+    ]) {
+      const selector = 'projectPath=shared%3A20';
+      const snapshot = await app.inject({
+        url: `/mission-control/data?${selector}&history=true`,
+        headers,
+      });
+      const board = await app.inject({
+        url: `/mission-control/runs/${runId}/board?${selector}`,
+        headers,
+      });
+      const historical = await app.inject({
+        url: `/mission-control/runs/${peerRunId}/board?${selector}`,
+        headers,
+      });
+      for (const response of [snapshot, board, historical]) {
+        expect(response.statusCode, response.body).toBe(200);
+        expect(response.body).not.toContain(hiddenRunId);
+      }
+      expect(snapshot.json().buckets.active).toHaveLength(1);
+      expect(snapshot.json().history).toEqual([
+        expect.objectContaining({ runId: peerRunId, state: 'done' }),
+      ]);
+      for (const projection of [snapshot.json().buckets.active[0], board.json()]) {
+        expect(projection.runId).toBe(runId);
+        expect(projection.github.issueMetadata).toEqual(previewMetadata(41, now));
+        expect(projection.crossCrew.dependencies[0]).toMatchObject({
+          peerRunId: 'peer-1',
+          peerDisplay: {
+            runId: peerRunId,
+            repo: 'owner/repo',
+            issueNumber: 42,
+            issueMetadata: previewMetadata(42, now),
+          },
+        });
+      }
+      expect(historical.json().github.issueMetadata).toEqual(previewMetadata(42, now));
+    }
+  } finally {
+    await fixture.close();
+  }
+});
