@@ -35,6 +35,7 @@ import {
   type Store,
 } from '../../store/store';
 import type { ActorService } from '../actors';
+import { captureIssueMetadataObservation, observeIssueMetadata } from '../issue-metadata';
 import {
   buildBlackboardSnapshot,
   HybridPeerArbiter,
@@ -256,10 +257,23 @@ export class SharedPlanning<StatusResult extends SharedPlanningStatus = SharedPl
       );
     await this.collaborators.github().verifyRepository(initial.scope);
     automatic?.fence();
+    const observation = captureIssueMetadataObservation(
+      this.store,
+      this.tenantId,
+      initial.scope,
+      input.parentIssueNumber,
+    );
     const parent = await this.collaborators
       .github()
       .getIssue(initial.scope, input.parentIssueNumber);
     automatic?.fence();
+    this.store.transaction(() => {
+      automatic?.fence();
+      const { scope } = this.admissionAuthority(bearer, input.scopeId, principal);
+      reject(scope.revision === initial.scope.revision, 'scope changed during admission');
+      if (parent.id === input.parentIssueId)
+        observeIssueMetadata(this.store, this.clock, scope, parent, observation);
+    });
     if (
       parent.id !== input.parentIssueId ||
       parent.number !== input.parentIssueNumber ||

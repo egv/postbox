@@ -20,6 +20,15 @@ import { readAutomationCredential } from '../config/shared-file';
 import { canonicalCrewPayload } from '../store/store';
 import { logger } from '../obs/logger';
 import { isGitHubLogin } from './shared-github';
+import {
+  captureIssueMetadataBatch,
+  captureIssueMetadataObservation,
+  issueMetadataIdentity,
+  observeIssueMetadata,
+} from './issue-metadata';
+
+/** Additional getIssue requests per pass; existing authority/eligibility reads stay live. */
+export const ISSUE_METADATA_REFRESH_BUDGET = 4;
 
 /** Private automatic admission outcomes; ordinary manual admission keeps its public errors. */
 export class AutomaticAdmissionConflict extends PostboxError {
@@ -348,12 +357,135 @@ export class SharedReconciler {
       return false;
     return true;
   }
+  private metadataReferences(scope: SharedScopeRecord) {
+    const references = new Map<
+      number,
+      { issueNumber: number; issueId?: string; createdAt: string }
+    >();
+    for (const run of this.store.listSharedRuns(this.tenantId)) {
+      if (run.scopeId !== scope.scopeId || !run.projection) continue;
+      const createdAt =
+        this.store.getCrewRun(this.tenantId, run.runId)?.createdAt ?? scope.createdAt;
+      const add = (issueNumber: number | undefined, issueId?: string) => {
+        if (!issueNumber || !Number.isSafeInteger(issueNumber) || issueNumber < 1) return;
+        const old = references.get(issueNumber);
+        if (!old || createdAt < old.createdAt)
+          references.set(issueNumber, { issueNumber, issueId, createdAt });
+      };
+      add(run.projection.parentIssueNumber, run.parentIssueId);
+      for (const task of Object.values(run.projection.tasks)) add(task.issueNumber, task.issueId);
+    }
+    return [...references.values()];
+  }
+  private metadataRateLimited(integrationId: string): boolean {
+    const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId);
+    return Boolean(
+      lease?.lastError === 'RATE_LIMITED' &&
+      lease.nextAttemptAt &&
+      Date.parse(lease.nextAttemptAt) > this.clock.now().getTime(),
+    );
+  }
+  private async refreshIssueMetadata(
+    integrationId: string,
+    scopes: Array<{ scope: SharedScopeRecord; authorize: () => void }>,
+    budget: { remaining: number },
+  ) {
+    const github = this.config.github;
+    if (!github || budget.remaining <= 0 || this.metadataRateLimited(integrationId)) return;
+    const now = this.clock.now().toISOString();
+    const retries = this.store.getSharedReconcileLease(
+      this.tenantId,
+      integrationId,
+    )?.issueMetadataRetryAt;
+    const candidates = new Map<
+      string,
+      {
+        scope: SharedScopeRecord;
+        authorize: () => void;
+        issueNumber: number;
+        issueId?: string;
+        dueAt: string;
+      }
+    >();
+    for (const { scope, authorize } of scopes) {
+      authorize();
+      for (const reference of this.metadataReferences(scope)) {
+        const key = { ...scope, tenantId: this.tenantId, issueNumber: reference.issueNumber };
+        const identity = issueMetadataIdentity(key);
+        const record = this.store.getIssueMetadata(key);
+        const dueAt = record?.nextRefreshAt ?? reference.createdAt;
+        if (dueAt > now || (retries?.[identity] && retries[identity]! > now)) continue;
+        if (!candidates.has(identity))
+          candidates.set(identity, { scope, authorize, ...reference, dueAt });
+      }
+    }
+    const ordered = [...candidates.values()].sort(
+      (a, b) =>
+        a.dueAt.localeCompare(b.dueAt) ||
+        a.scope.installationId.localeCompare(b.scope.installationId) ||
+        a.scope.repositoryId.localeCompare(b.scope.repositoryId) ||
+        a.issueNumber - b.issueNumber,
+    );
+    for (const { scope, authorize, issueNumber, issueId } of ordered) {
+      if (budget.remaining <= 0 || this.metadataRateLimited(integrationId)) break;
+      authorize();
+      const observation = captureIssueMetadataObservation(
+        this.store,
+        this.tenantId,
+        scope,
+        issueNumber,
+      );
+      const identity = issueMetadataIdentity(observation.key);
+      const currentTime = this.clock.now().toISOString();
+      const retryAt = this.store.getSharedReconcileLease(this.tenantId, integrationId)
+        ?.issueMetadataRetryAt?.[identity];
+      // Another authorized read can refresh a later candidate while this pass awaits I/O.
+      if (
+        (observation.snapshot && observation.snapshot.nextRefreshAt > currentTime) ||
+        (retryAt && retryAt > currentTime)
+      )
+        continue;
+      budget.remaining--;
+      try {
+        const issue = await github.getIssue(scope, issueNumber);
+        authorize();
+        if (
+          issue.number !== issueNumber ||
+          (issueId && issue.id !== issueId) ||
+          issue.pullRequest ||
+          (issue.state !== 'open' && issue.state !== 'closed')
+        )
+          throw new GitHubIssueUnavailable();
+        observeIssueMetadata(this.store, this.clock, scope, issue, observation);
+      } catch (error) {
+        // Never replace a display payload with an error. Missing references need a
+        // persisted deadline too, and webhook hints must not bypass a retry wait.
+        authorize();
+        this.store.transaction(() => {
+          authorize();
+          const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId)!;
+          if ((lease.issueMetadataObservedVersions?.[identity] ?? 0) > observation.version) return;
+          const retryAt =
+            error instanceof GitHubFailure && error.retryAt
+              ? error.retryAt
+              : new Date(this.clock.now().getTime() + 60_000).toISOString();
+          (lease.issueMetadataRetryAt ??= {})[identity] = retryAt;
+          const current = this.store.getIssueMetadata(observation.key);
+          if (current && (lease.issueMetadataVersions?.[identity] ?? 0) === observation.version)
+            this.store.putIssueMetadata({ ...current, nextRefreshAt: retryAt });
+          this.store.putSharedReconcileLease(lease);
+        });
+        if (!(error instanceof GitHubIssueUnavailable)) throw error;
+      }
+    }
+  }
   async runOnce() {
     this.delegated.observe();
     const credentialFile = this.config.automationCredentialFile;
     if (!credentialFile) return;
     const scopes = this.store.listSharedScopes(this.tenantId).filter((s) => s.enabled);
     let budget = 16;
+    const metadataBudget = { remaining: ISSUE_METADATA_REFRESH_BUDGET };
     for (const integrationId of new Set(scopes.map((s) => s.integrationId))) {
       let acquired: { holder: string; generation: number } | undefined;
       const previous = this.store.getSharedReconcileLease(this.tenantId, integrationId);
@@ -404,6 +536,7 @@ export class SharedReconciler {
           const consumedScopes = new Set<string>();
           let complete = true;
           let authorized = false;
+          const metadataScopes: Array<{ scope: SharedScopeRecord; authorize: () => void }> = [];
           for (const scope of allowed) {
             let watch: ReturnType<DelegatedOperations['authorize']> | undefined;
             let project: ReturnType<DelegatedOperations['authorize']> | undefined;
@@ -430,6 +563,12 @@ export class SharedReconciler {
               )
                 throw new PostboxError('FORBIDDEN', 'delegated authority changed');
             };
+            metadataScopes.push({
+              scope,
+              authorize: project
+                ? guard('reconcile', project.credential)
+                : guard('watch', watch!.credential),
+            });
             if (watch) {
               const authorize = guard('watch', watch.credential);
               const result = await this.discover(
@@ -465,6 +604,7 @@ export class SharedReconciler {
           }
           if (!authorized)
             throw new PostboxError('FORBIDDEN', 'delegated scope permissions required');
+          await this.refreshIssueMetadata(integrationId, metadataScopes, metadataBudget);
           verifyCredential();
           this.store.transaction(() => {
             fence();
@@ -583,14 +723,14 @@ export class SharedReconciler {
     }));
     try {
       for (const number of numbers) {
-        const issue = await github.getIssue(scope, number);
+        const issue = await this.readObservedIssue(scope, number, fence);
         fence();
         blockers.set(issue.id, issue);
       }
       // Persist only ID/number mappings; state must be observed again on every retry.
       for (const reference of candidate.dependencyIssues) {
         if (reference.number === undefined || blockers.has(reference.id)) continue;
-        const issue = await github.getIssue(scope, reference.number);
+        const issue = await this.readObservedIssue(scope, reference.number, fence);
         fence();
         if (issue.id === reference.id) blockers.set(issue.id, issue);
         else delete reference.number;
@@ -633,6 +773,14 @@ export class SharedReconciler {
         return false;
     }
     return true;
+  }
+  private async readObservedIssue(scope: SharedScopeRecord, number: number, fence: () => void) {
+    fence();
+    const observation = captureIssueMetadataObservation(this.store, this.tenantId, scope, number);
+    const issue = await this.config.github!.getIssue(scope, number);
+    fence();
+    observeIssueMetadata(this.store, this.clock, scope, issue, observation);
+    return issue;
   }
   private async discover(
     bearer: string,
@@ -759,12 +907,15 @@ export class SharedReconciler {
         await github.verifyRepository(scope);
         fence();
         const firstPage = progress.nextPage ?? 1;
+        const observations = captureIssueMetadataBatch(this.store, this.tenantId, scope);
         const chunk =
           typeof github.scanEligibleIssues === 'function'
             ? await github.scanEligibleIssues(scope, scope.eligibleLabel, firstPage, fence)
             : await github.scanIssues(scope, firstPage, fence);
         fence();
         this.initialScans.add(scanIdentity);
+        for (const issue of chunk.issues)
+          observeIssueMetadata(this.store, this.clock, scope, issue, observations(issue.number));
         if (firstPage === 1) delete progress.configurationConflict;
         for (const issue of chunk.issues)
           if (
@@ -790,6 +941,7 @@ export class SharedReconciler {
       save();
     }
     // A signed positive hint can be independently revalidated even when a full scan is partial.
+    if (scanError instanceof GitHubFailure && scanError.code === 'RATE_LIMITED') throw scanError;
     for (const hint of hints) if (hint.issue) add(hint.issue.id, hint.issue.number);
     // Keep only the captured queued deliveries, including those retained for another scope.
     // Arrivals during this evaluation are still unseen and will wake the next pass.
@@ -799,8 +951,11 @@ export class SharedReconciler {
     let dependencyChunk: { issues: GitHubIssue[]; nextPage?: number } | undefined;
     const scanDependencies = async () => {
       if (!dependencyChunk) {
+        const observations = captureIssueMetadataBatch(this.store, this.tenantId, scope);
         dependencyChunk = await github.scanIssues(scope, progress.dependencyNextPage ?? 1, fence);
         fence();
+        for (const issue of dependencyChunk.issues)
+          observeIssueMetadata(this.store, this.clock, scope, issue, observations(issue.number));
         progress.dependencyNextPage = dependencyChunk.nextPage;
         const numbers = new Map(dependencyChunk.issues.map(({ id, number }) => [id, number]));
         // Staggered retry deadlines must not make a candidate miss every useful page.
@@ -827,7 +982,11 @@ export class SharedReconciler {
       }
       try {
         // An unavailable listed parent is scoped separately from global App/auth failures.
-        const parent = await github.getIssue(scope, candidate.input.parentIssueNumber);
+        const parent = await this.readObservedIssue(
+          scope,
+          candidate.input.parentIssueNumber,
+          fence,
+        );
         fence();
         if (!(await this.blockersSatisfied(scope, parent, candidate, scanDependencies, fence))) {
           candidate.retryAt = new Date(this.clock.now().getTime() + scanIntervalMs).toISOString();
@@ -1028,6 +1187,48 @@ export class SharedReconciler {
           : {}),
         ...(correlationId ? { correlationId } : {}),
       });
+      if (
+        issueId &&
+        typeof issueNumber === 'number' &&
+        Number.isSafeInteger(issueNumber) &&
+        issueNumber > 0
+      ) {
+        const now = this.clock.now().toISOString();
+        const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId) ?? {
+          tenantId: this.tenantId,
+          integrationId,
+          holder: newId(),
+          generation: 0,
+          expiresAt: now,
+          retries: 0,
+        };
+        let invalidated = false;
+        for (const scope of current) {
+          const key = { ...scope, tenantId: this.tenantId, issueNumber };
+          const identity = issueMetadataIdentity(key);
+          // Several scopes can refer to the same repository issue.
+          if (current.find((candidate) => candidate.repositoryId === scope.repositoryId) !== scope)
+            continue;
+          const metadata = this.store.getIssueMetadata(key);
+          const referenced = current.some(
+            (candidate) =>
+              candidate.repositoryId === scope.repositoryId &&
+              this.metadataReferences(candidate).some(
+                (reference) =>
+                  reference.issueNumber === issueNumber &&
+                  (!reference.issueId || reference.issueId === issueId),
+              ),
+          );
+          if (metadata?.issueId !== issueId && !referenced) continue;
+          // Hints only invalidate scheduling; their payload can predate an API read.
+          if (metadata?.issueId === issueId)
+            this.store.putIssueMetadata({ ...metadata, nextRefreshAt: now });
+          (lease.issueMetadataVersions ??= {})[identity] =
+            (lease.issueMetadataVersions[identity] ?? 0) + 1;
+          invalidated = true;
+        }
+        if (invalidated) this.store.putSharedReconcileLease(lease);
+      }
       if ((event === 'issues' && body.action === 'closed') || event === 'issue_dependencies') {
         const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId);
         if (lease) {

@@ -13,6 +13,7 @@ import type {
   SharedScopeRecord,
 } from '../../src/domain/shared';
 import { SharedReconciler } from '../../src/services/shared-reconcile';
+import { ISSUE_METADATA_TTL_MS } from '../../src/services/issue-metadata';
 import { SqliteStore } from '../../src/store/sqlite/sqlite-store';
 
 const sha256 = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
@@ -252,6 +253,22 @@ describe('SqliteStore prepared statement cache & SharedReconciler idle rate-limi
           },
         };
         store.putSharedRun(sharedRun);
+        // Settled runs with fresh display metadata remain idle between TTL deadlines.
+        store.putIssueMetadata({
+          tenantId,
+          integrationId: scope.integrationId,
+          installationId: scope.installationId,
+          repositoryId: scope.repositoryId,
+          issueNumber: i,
+          issueId: sharedRun.parentIssueId,
+          title: `Issue ${i}`,
+          state: 'closed',
+          htmlUrl: `https://github.com/owner/repo/issues/${i}`,
+          labels: ['crew'],
+          bodyExcerpt: 'Body',
+          fetchedAt: now,
+          nextRefreshAt: new Date(clock.now().getTime() + ISSUE_METADATA_TTL_MS).toISOString(),
+        });
       }
 
       let githubCalls = 0;
