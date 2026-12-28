@@ -463,14 +463,15 @@ describe('verification shared contracts (A2)', () => {
     }
   });
 
-  it('exposes the 29-tool shared catalog and defines all A2 schema symbols', () => {
-    // 21 original shared tools, blackboard, 4 verification tools, 2 pact tools, and bulletin completion.
-    expect(sharedCatalog).toHaveLength(29);
+  it('exposes the 30-tool shared catalog and defines all A2 schema symbols', () => {
+    // 21 original shared tools, blackboard, 4 verification tools, 2 pact tools, bulletin completion, and conflict reporting.
+    expect(sharedCatalog).toHaveLength(30);
     expect(sharedCatalog.map((tool) => tool.name)).toEqual(
       expect.arrayContaining([
         'postbox_shared_pact_propose',
         'postbox_shared_pact_respond',
         'postbox_shared_coordination_complete',
+        'postbox_shared_conflict_report',
       ]),
     );
     for (const name of [
@@ -900,7 +901,7 @@ describe('verification readiness shared contracts (B3a)', () => {
     expect(parseSharedInput('heartbeat', heartbeatBase({ readiness: [offer] }))).toMatchObject({
       readiness: [offer],
     });
-    expect(sharedCatalog).toHaveLength(29);
+    expect(sharedCatalog).toHaveLength(30);
   });
 
   it('rejects malformed readiness offers with BAD_REQUEST on HostRegisterInput and HeartbeatInput', () => {

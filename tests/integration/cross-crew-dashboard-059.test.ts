@@ -114,8 +114,8 @@ async function dashboardHarness(kind: 'memory' | 'sqlite') {
   const warnings = (values: unknown) =>
     h.store.putSharedRun({
       ...metadata(),
-      ...{ crossCrewConflictWarnings: values },
-    });
+      crossCrewConflictWarnings: values,
+    } as SharedRunRecord);
   const comments: GitHubComment[] = [];
   const calls: Array<{ method: 'POST' | 'PATCH'; body: string }> = [];
   const faults = { loseWrite: false };

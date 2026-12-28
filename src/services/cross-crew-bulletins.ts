@@ -161,7 +161,6 @@ export class CrossCrewBulletins {
           ...(input.declarations?.contracts ?? []),
         ]),
       };
-      const now = this.clock.now().toISOString();
       const published: CrossCrewBulletin[] = [];
       const connects = (first: string, second: string, target: string) =>
         (first === input.sourceRunId && second === target) ||
@@ -207,61 +206,110 @@ export class CrossCrewBulletins {
             continue;
         }
 
-        const bulletinId = `cross-crew-bulletin-${createHash('sha256')
-          .update(
-            JSON.stringify([
-              this.tenantId,
-              input.scopeId,
-              input.sourceRunId,
-              target.run.id,
-              input.kind,
-              input.milestoneId,
-            ]),
-          )
-          .digest('hex')}`;
-        // The bus ledger outlives the bounded aggregate, including after reload or ack.
-        if (this.store.getMessageByIdempotencyKey(this.tenantId, bulletinId)) continue;
-
-        let bulletin: CrossCrewBulletin = {
-          bulletinId,
-          scopeId: input.scopeId,
-          sourceRunId: input.sourceRunId,
-          targetRunId: target.run.id,
-          kind: input.kind,
-          summary: input.summary,
-          paths: unique(input.paths).sort(),
-          createdAt: now,
-        };
-        // Routing and identity use complete declarations above. Only the displayed
-        // automatic payload is bounded, using the actual recipient envelope size.
-        if (options.boundPayload) bulletin = boundPayload(bulletin);
-        const sender = source.metadata.coordination?.coordinatorActorId;
-        const recipient = target.metadata.coordination?.coordinatorActorId;
-        if (!sender || !recipient)
-          throw new PostboxError('CONFLICT', 'Cross-crew planner mailbox is unavailable');
-
-        this.store.putSharedRun({
-          ...target.metadata,
-          bulletins: append(target.metadata.bulletins, bulletin),
-          pendingBulletins: [
-            ...(target.metadata.pendingBulletins ?? target.metadata.bulletins?.entries ?? []),
-            bulletin,
-          ],
-        });
-        this.bus.send(
-          { tenantId: this.tenantId, actorId: sender },
-          {
-            destKind: 'actor',
-            dest: recipient,
-            body: bulletin,
-            type: 'event',
-            idempotencyKey: bulletinId,
-          },
-        );
-        published.push(bulletin);
+        const bulletin = this.publishTo(source, target, input, options.boundPayload);
+        if (bulletin) published.push(bulletin);
       }
       return published;
     });
+  }
+
+  /** A verified conflict addresses both participants even after a SHIP completes a run. */
+  publishConflict(input: {
+    scopeId: string;
+    firstRunId: string;
+    secondRunId: string;
+    milestoneId: string;
+    paths: string[];
+  }): CrossCrewBulletin[] {
+    return this.store.transaction(() => {
+      const first = this.participant(
+        input.scopeId,
+        this.store.getSharedRun(this.tenantId, input.firstRunId),
+      );
+      const second = this.participant(
+        input.scopeId,
+        this.store.getSharedRun(this.tenantId, input.secondRunId),
+      );
+      if (!first || !second || first.run.id === second.run.id)
+        throw new PostboxError('CONFLICT', 'Cross-crew conflict participants are unavailable');
+      const result: CrossCrewBulletin[] = [];
+      for (const [source, target] of [
+        [first, second],
+        [second, first],
+      ] as const) {
+        const bulletin = this.publishTo(
+          source,
+          target,
+          {
+            scopeId: input.scopeId,
+            sourceRunId: source.run.id,
+            milestoneId: input.milestoneId,
+            kind: 'merge_conflict_detected',
+            summary: 'Merge conflict detected with a peer run',
+            paths: input.paths,
+          },
+          true,
+        );
+        if (bulletin) result.push(bulletin);
+      }
+      return result;
+    });
+  }
+
+  private publishTo(
+    source: Participant,
+    target: Participant,
+    input: CrossCrewMilestone,
+    bounded = false,
+  ): CrossCrewBulletin | undefined {
+    const bulletinId = `cross-crew-bulletin-${createHash('sha256')
+      .update(
+        JSON.stringify([
+          this.tenantId,
+          input.scopeId,
+          input.sourceRunId,
+          target.run.id,
+          input.kind,
+          input.milestoneId,
+        ]),
+      )
+      .digest('hex')}`;
+    // The bus ledger outlives the bounded aggregate, including after reload or ack.
+    if (this.store.getMessageByIdempotencyKey(this.tenantId, bulletinId)) return undefined;
+    let bulletin: CrossCrewBulletin = {
+      bulletinId,
+      scopeId: input.scopeId,
+      sourceRunId: input.sourceRunId,
+      targetRunId: target.run.id,
+      kind: input.kind,
+      summary: input.summary,
+      paths: unique(input.paths).sort(),
+      createdAt: this.clock.now().toISOString(),
+    };
+    if (bounded) bulletin = boundPayload(bulletin);
+    const sender = source.metadata.coordination?.coordinatorActorId;
+    const recipient = target.metadata.coordination?.coordinatorActorId;
+    if (!sender || !recipient)
+      throw new PostboxError('CONFLICT', 'Cross-crew planner mailbox is unavailable');
+    this.store.putSharedRun({
+      ...target.metadata,
+      bulletins: append(target.metadata.bulletins, bulletin),
+      pendingBulletins: [
+        ...(target.metadata.pendingBulletins ?? target.metadata.bulletins?.entries ?? []),
+        bulletin,
+      ],
+    });
+    this.bus.send(
+      { tenantId: this.tenantId, actorId: sender },
+      {
+        destKind: 'actor',
+        dest: recipient,
+        body: bulletin,
+        type: 'event',
+        idempotencyKey: bulletinId,
+      },
+    );
+    return bulletin;
   }
 
   private participant(scopeId: string, metadata: BulletinRun | undefined): Participant | undefined {

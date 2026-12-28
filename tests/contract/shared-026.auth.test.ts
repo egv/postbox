@@ -61,6 +61,7 @@ describe.each(['memory', 'sqlite'] as const)('%s shared auth and contracts', (ki
         'pact_propose',
         'pact_respond',
         'coordination_complete',
+        'conflict_report',
         'claim',
         'lease_renew',
         'outcome',
@@ -193,7 +194,7 @@ it('executes real loopback MCP protocol with HTTP parity and current credential 
   expect((await h.request('scope_put', scopeInput())).body).toEqual(result.body);
   const catalog = await client.listTools();
   const expectedToolNames = sharedCatalog.map((tool) => tool.name).sort();
-  expect(catalog.tools).toHaveLength(29);
+  expect(catalog.tools).toHaveLength(30);
   expect(catalog.tools.map((tool) => tool.name).sort()).toEqual(expectedToolNames);
   expect(expectedToolNames).toEqual(
     expect.arrayContaining([
@@ -201,6 +202,7 @@ it('executes real loopback MCP protocol with HTTP parity and current credential 
       'postbox_shared_pact_propose',
       'postbox_shared_pact_respond',
       'postbox_shared_coordination_complete',
+      'postbox_shared_conflict_report',
       'postbox_shared_qa_submit',
       'postbox_shared_question_ask',
       'postbox_shared_question_sync',

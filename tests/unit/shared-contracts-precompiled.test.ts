@@ -136,6 +136,19 @@ const fixtures = {
     activity: 'working',
   },
   blackboard: { ...envelope, scopeId: 'scope' },
+  conflict_report: {
+    ...assignment,
+    authority: 'review',
+    scopeId: 'scope',
+    taskId: 'task',
+    attempt: 0,
+    sourceDigest: digest,
+    baseSha: sha,
+    reviewedSha: sha,
+    integratedSha: sha,
+    peerRunId: 'peer-run',
+    paths: ['src/shared.ts'],
+  },
   pact_propose: {
     ...assignment,
     expectedRevision: 0,
@@ -329,6 +342,24 @@ afterEach(() => vi.restoreAllMocks());
 describe('precompiled shared operation schemas', () => {
   it('covers exactly every shared operation', () => {
     expect(Object.keys(fixtures).sort()).toEqual([...sharedOperations].sort());
+  });
+  it('keeps publication recovery separate from completed-review assignment authority', () => {
+    const recovery: Record<string, unknown> = {
+      ...fixtures.conflict_report,
+      authority: 'publication_recovery',
+    };
+    for (const key of ['assignmentId', 'processInstanceId', 'token']) delete recovery[key];
+    expectParity('conflict_report', recovery, true);
+    expect(parseSharedInput('conflict_report', recovery)).toEqual(recovery);
+    for (const key of ['assignmentId', 'processInstanceId', 'token'] as const) {
+      const mixed = { ...recovery, [key]: fixtures.conflict_report[key] };
+      expectParity('conflict_report', mixed, false);
+      expectBadRequest('conflict_report', mixed);
+      const incomplete: Record<string, unknown> = { ...fixtures.conflict_report };
+      delete incomplete[key];
+      expectParity('conflict_report', incomplete, false);
+      expectBadRequest('conflict_report', incomplete);
+    }
   });
   describe.each(Object.entries(fixtures) as [SharedOperation, Record<string, unknown>][])(
     '%s',

@@ -77,7 +77,9 @@ function fixture() {
   });
   const read = (metadata: SharedRunRecord = run) =>
     renderCrossCrewCoordination(store, metadata, nowMs);
-  const warnings = (rows: unknown[]) => ({ ...run, crossCrewConflictWarnings: rows });
+  // Persistence can contain historical malformed rows even with a typed producer.
+  const warnings = (rows: unknown[]): SharedRunRecord =>
+    ({ ...run, crossCrewConflictWarnings: rows }) as SharedRunRecord;
   return { store, seed, run, pact, dependency, read, warnings };
 }
 

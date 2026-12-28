@@ -744,14 +744,14 @@ describe.each(['memory', 'sqlite'] as const)(
           ).status,
         ).toBe(200);
 
-        // HTTP/MCP parity: 29 tools (21 original, blackboard, 4 verification tools, 2 pact tools, and bulletin completion), including rejection and successful response parity.
+        // HTTP/MCP parity: 30 tools (21 original, blackboard, 4 verification tools, 2 pact tools, bulletin completion, and conflict reporting), including rejection and successful response parity.
         const mcpA = await h.mcp({
           tenantId: 'default',
           actorId: null,
           sharedBearer: tokens.contributor,
         });
         const listed = await mcpA.listTools();
-        expect(sharedCatalog).toHaveLength(29);
+        expect(sharedCatalog).toHaveLength(30);
         expect(listed.tools.map((t) => t.name).sort()).toEqual(
           sharedCatalog.map((t) => t.name).sort(),
         );

@@ -442,6 +442,7 @@ export interface SharedInputs {
   pact_propose: SharedPactProposeInput;
   pact_respond: SharedPactRespondInput;
   coordination_complete: SharedCoordinationCompleteInput;
+  conflict_report: SharedConflictReportInput;
   status: SharedStatusInput;
   claim: SharedClaimInput;
   lease_renew: SharedLeaseRenewInput;
@@ -535,6 +536,8 @@ export interface SharedRunRecord extends CrossCrewDeclarations {
   bulletins?: CrossCrewBulletinAggregate;
   /** Durable pending milestones, including those outside the bounded display aggregate. */
   pendingBulletins?: CrossCrewBulletin[];
+  /** Sanitized bilateral reports from an authorized published SHIP result. */
+  crossCrewConflictWarnings?: SharedCrossCrewConflictWarning[];
   /** Persisted failure observation, retained through recovery to identify later transitions. */
   failureMilestone?: { causes: string[]; revision: number };
   projectionState: 'pending' | 'confirmed' | 'uncertain' | 'blocked';
@@ -638,6 +641,43 @@ export interface SharedExecutionIdentity {
   sessionId: string;
   generation: number;
   processInstanceId: string;
+}
+
+export interface SharedCrossCrewConflictWarning {
+  peerRunId: string;
+  paths: string[];
+  reportedAt: string;
+}
+
+/** Publication recovery has no live assignment and is validated separately. */
+export type SharedConflictReportInput = SharedEnvelope &
+  Omit<SharedExecutionIdentity, 'processInstanceId'> & {
+    scopeId: string;
+    taskId: string;
+    attempt: number;
+    sourceDigest: string;
+    baseSha: string;
+    reviewedSha: string;
+    integratedSha: string;
+    peerRunId: string;
+    paths: string[];
+  } & (
+    | {
+        authority: 'review';
+        assignmentId: string;
+        processInstanceId: string;
+        token: string;
+      }
+    | {
+        authority: 'publication_recovery';
+        assignmentId?: never;
+        processInstanceId?: never;
+        token?: never;
+      }
+  );
+
+export interface SharedConflictReportResult extends SharedCrossCrewConflictWarning {
+  runId: string;
 }
 
 /** Planner-authored terms never supply coordinator-owned participant snapshots. */

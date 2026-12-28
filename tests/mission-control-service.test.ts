@@ -611,10 +611,9 @@ it('cross-crew revalidates tenant, scope, participation and peer membership on e
 it('cross-crew keeps validated warnings when private paths are withheld and ignores malformed metadata', () => {
   const { run, seed, now, read } = crossCrewFixture();
   seed('foreign-scope-peer', 'other-scope');
-  const withWarnings = (crossCrewConflictWarnings: unknown): SharedRunRecord => ({
-    ...run,
-    ...{ crossCrewConflictWarnings },
-  });
+  // Exercise persisted malformed data at the reader boundary despite the typed producer.
+  const withWarnings = (crossCrewConflictWarnings: unknown): SharedRunRecord =>
+    ({ ...run, crossCrewConflictWarnings }) as SharedRunRecord;
   const valid = {
     peerRunId: 'peer-run',
     paths: [
