@@ -799,6 +799,208 @@ it.each([
   30_000,
 );
 
+it.each(['ship', 'recovered publication'] as const)(
+  'post-publication peer delays preserve supervisor heartbeats after %s',
+  async (scenario) => {
+    const originalFetch = globalThis.fetch;
+    const f = await fixture(false, { inProcess: true });
+    const dispatch = globalThis.fetch;
+    let releasePeer!: () => void;
+    let peerStarted!: () => void;
+    let workerStarted!: () => void;
+    let releaseWorker!: () => void;
+    const workerGate = new Promise<void>((resolve) => {
+      releaseWorker = resolve;
+    });
+    let reportFinished!: () => void;
+    const peerGate = new Promise<void>((resolve) => {
+      releasePeer = resolve;
+    });
+    const peerEntered = new Promise<void>((resolve) => {
+      peerStarted = resolve;
+    });
+    const workerEntered = new Promise<void>((resolve) => {
+      workerStarted = resolve;
+    });
+    const reported = new Promise<void>((resolve) => {
+      reportFinished = resolve;
+    });
+    const presence: Array<{ body: Record<string, unknown>; status: number }> = [];
+    const withinTurn = async (turn: Promise<void>) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          turn,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error('supervisor waited for blocked peer fetch')),
+              2000,
+            );
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    try {
+      const metadata = f.h.store.getSharedRun(tenant, f.h.runId)!;
+      const run = f.h.store.getCrewRun(tenant, f.h.runId)!;
+      const peerRunId = 'slow-conflicting-peer';
+      const actorId = `planner-${peerRunId}`;
+      f.h.store.insertActor({
+        id: actorId,
+        tenantId: tenant,
+        displayName: actorId,
+        kind: 'agent',
+        createdAt: run.createdAt,
+      });
+      f.h.store.insertCrewRun({ ...run, id: peerRunId, state: 'executing' });
+      f.h.store.putSharedRun({
+        ...metadata,
+        runId: peerRunId,
+        parentIssueId: peerRunId,
+        taskLabels: {},
+        coordination: {
+          ...metadata.coordination!,
+          coordinatorActorId: actorId,
+          invitations: [],
+          assignments: [],
+          outcomes: [],
+          reviewBindings: [],
+        },
+      });
+      await writeFile(join(f.repository, 'tracked.txt'), 'peer same-line change\n');
+      await git(f.repository, 'add', '.');
+      await git(f.repository, 'commit', '-m', 'Peer change');
+      await git(f.repository, 'push', f.remoteUrl, `HEAD:refs/heads/postbox/run-${peerRunId}`);
+      const alice = await f.runner(
+        'alice',
+        fakeDriver('claude-code', async (turn) => {
+          await writeFile(join(turn.cwd, 'tracked.txt'), 'published same-line change\n');
+          await git(turn.cwd, 'add', '.');
+          await git(turn.cwd, 'commit', '-m', 'Source change');
+          return {
+            kind: 'completed',
+            sessionId: null,
+            outcome: { outcome: 'completed', checks: [{ name: 'test', status: 'pass' }] },
+          };
+        }),
+      );
+      await alice.step();
+      await alice.settle();
+      const driver = fakeDriver('codex', async (turn) => {
+        if (turn.role === 'reviewer')
+          return {
+            kind: 'completed',
+            sessionId: null,
+            outcome: { decision: 'SHIP', feedback: 'Accepted exact source' },
+          };
+        workerStarted();
+        await workerGate;
+        return {
+          kind: 'completed',
+          sessionId: null,
+          outcome: { outcome: 'failed', feedback: 'Stopped fixture worker' },
+        };
+      });
+      let publisher = await f.runner(
+        'bob',
+        driver,
+        {},
+        scenario === 'ship' ? ['reviewer', 'worker'] : ['reviewer'],
+      );
+      if (scenario === 'recovered publication') {
+        f.failNextConfirmation();
+        await publisher.step();
+        await publisher.settle();
+        await publisher.stop();
+        publisher = await f.runner(
+          'bob',
+          driver,
+          { postboxHome: join(f.h.root, 'recovery-host') },
+          ['reviewer', 'worker'],
+        );
+      }
+      globalThis.fetch = async (input, init) => {
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        const response = await dispatch(input, init);
+        if ('activity' in body || 'renewSequence' in body)
+          presence.push({ body, status: response.status });
+        if (new URL(String(input)).pathname === '/v1/shared/conflicts/report') {
+          expect(response.status, await response.clone().text()).toBe(200);
+          reportFinished();
+        }
+        return response;
+      };
+      const runGit = gitGuards.runGit;
+      vi.spyOn(gitGuards, 'runGit').mockImplementation(async (repository, args, options) => {
+        if (
+          args[0] === 'fetch' &&
+          args.some((arg) => arg.startsWith(`+refs/heads/postbox/run-${peerRunId}:`))
+        ) {
+          peerStarted();
+          await peerGate;
+        }
+        return runGit(repository, args, options);
+      });
+      const firstTurn = publisher.step();
+      await withinTurn(peerEntered).catch((error: unknown) => {
+        throw new Error(JSON.stringify(publisher.events), { cause: error });
+      });
+      expect(publisher.events).toContainEqual(
+        expect.objectContaining({ event: 'publication_confirmed' }),
+      );
+      await withinTurn(firstTurn);
+      await withinTurn(publisher.step());
+      await workerEntered;
+      const active = () =>
+        f.h.store
+          .getSharedRun(tenant, f.h.runId)!
+          .coordination!.assignments.find(
+            (entry) => entry.taskId === f.h.ids.b && entry.kind === 'work',
+          )!;
+      const assignmentId = active().assignmentId;
+      for (let turn = 0; turn < 4; turn++) {
+        f.h.clock.advanceMs(20_000);
+        await withinTurn(publisher.step());
+        expect(active()).toMatchObject({ assignmentId, state: 'active', renewSequence: turn + 1 });
+        expect(Date.parse(active().leaseExpiresAt)).toBeGreaterThan(f.h.clock.now().getTime());
+      }
+      expect(presence.filter(({ body }) => 'activity' in body)).toHaveLength(4);
+      expect(presence.filter(({ body }) => body.assignmentId === assignmentId)).toHaveLength(4);
+      expect(presence.every(({ status }) => status === 200)).toBe(true);
+      expect(publisher.events).not.toContainEqual(
+        expect.objectContaining({ event: 'reconnecting' }),
+      );
+      releasePeer();
+      await withinTurn(reported);
+      for (const [runId, otherRunId] of [
+        [f.h.runId, peerRunId],
+        [peerRunId, f.h.runId],
+      ])
+        expect(f.h.store.getSharedRun(tenant, runId!)!.crossCrewConflictWarnings).toMatchObject([
+          { peerRunId: otherRunId, paths: ['tracked.txt'] },
+        ]);
+      expect(publisher.events).not.toContainEqual(
+        expect.objectContaining({ event: 'peer_conflict_probe_failed' }),
+      );
+    } finally {
+      releasePeer();
+      releaseWorker();
+      // The in-process routes restore the original fetch when their dispatcher
+      // is installed at close time; leaving our observer here leaks the dispatcher.
+      globalThis.fetch = dispatch;
+      try {
+        await f.close();
+      } finally {
+        vi.restoreAllMocks();
+      }
+    }
+    expect(globalThis.fetch).toBe(originalFetch);
+  },
+  30_000,
+);
+
 function fakeDriver(
   id: ProviderDriver['id'],
   executeTurn: ProviderDriver['executeTurn'],

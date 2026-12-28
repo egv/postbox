@@ -1125,6 +1125,7 @@ export class SharedRunner {
   private heartbeatAt = 0;
   private slotWaitReason?: WaitReason;
   private jobs = new Map<string, Job>();
+  private readonly publicationAwareness = new Set<Promise<void>>();
   private verificationJobs = new Map<string, VerificationJobEntry>();
   private verificationClaimRequests = new Map<string, PendingVerificationClaimRequest>();
   private claimRequests = new Map<
@@ -2219,7 +2220,7 @@ export class SharedRunner {
           vJob.pendingReport = undefined;
           vJob.controller.abort();
         }
-        await this.settle();
+        await this.settleExecutions();
         if (this.stopped) return;
         // An authoritative stale session fences every old envelope. It is not proof that
         // remote workspace/capacity may be released; server-side explicit recovery still owns that.
@@ -2795,6 +2796,7 @@ export class SharedRunner {
         .length +
       this.activeVerificationClaimCount();
     const uncertain =
+      this.publicationAwareness.size > 0 ||
       [...this.claimRequests.values()].some((request) => request.unresolved) ||
       [...this.verificationClaimRequests.values()].some((request) => request.unresolved) ||
       [...this.verificationJobs.values()].some(
@@ -2809,7 +2811,14 @@ export class SharedRunner {
   /** Complete an idle drain for callers driving the supervisor one step at a time. */
   async finishOvernight(): Promise<boolean> {
     if (this.overnightDrained) return true;
-    if (!this.overnight || !this.overnightReady || this.stepping || this.stopped) return false;
+    if (
+      !this.overnight ||
+      !this.overnightReady ||
+      this.stepping ||
+      this.stopped ||
+      this.publicationAwareness.size > 0
+    )
+      return false;
     this.stepping = this.overnight
       .finish({ turnOutcomes: this.overnightOutcomes, failoverEvents: this.overnightFailovers }, [
         this.bearer,
@@ -5717,10 +5726,33 @@ export class SharedRunner {
     await this.reportPublication(target, integration);
     if (integration.kind !== 'integrated') return;
 
-    // Awareness runs after confirmation, outside the SHIP authorization callback.
-    // Its failures must never turn accepted, published work into a failed review.
+    // Scans can span many Git timeouts. Neither submission nor recovery may
+    // await them: supervisor turns must keep heartbeats and other leases alive.
+    const awareness = this.probePublicationPeers(
+      target,
+      integration.integrationSha,
+      repositoryPath,
+      review,
+    )
+      // The scan reports its own failures; contain observer callback errors too.
+      .catch(() => {})
+      .finally(() => this.publicationAwareness.delete(awareness));
+    this.publicationAwareness.add(awareness);
+  }
+  private async probePublicationPeers(
+    target: PublicationTarget,
+    integratedSha: string,
+    repositoryPath: string,
+    review?: Assignment,
+  ) {
+    const session = this.session;
+    const current = () => !this.stopped && this.session === session;
+    if (!session || !current()) return;
+    const poolSession = this.poolSession();
+    // Awareness runs after confirmation, outside SHIP authorization. It keeps
+    // its original session authority even if the supervisor reconnects.
     const failed = (stage: string, error: unknown, peerRunId?: string) => {
-      if (!this.stopped)
+      if (current())
         this.event('peer_conflict_probe_failed', {
           runId: target.runId,
           taskId: target.taskId,
@@ -5735,8 +5767,9 @@ export class SharedRunner {
       // session with scope authority but no membership in the original run.
       const blackboard = (await this.call('blackboard', {
         ...this.envelope('blackboard', randomUUID()),
-        ...this.poolSession(),
+        ...poolSession,
       })) as unknown as ProjectBlackboardSnapshot;
+      if (!current()) return;
       ensure(blackboard.scopeId === this.config.scopeId, 'peer blackboard scope mismatch');
       const peers = new Set(
         blackboard.entries
@@ -5747,13 +5780,14 @@ export class SharedRunner {
           .map(({ runId }) => runId),
       );
       for (const peerRunId of peers) {
-        if (this.stopped) return;
+        if (!current()) return;
         let stage = 'fetch';
         try {
           const branch = `postbox/run-${peerRunId}`;
           const source = `refs/heads/${branch}`;
           const tracking = `refs/remotes/origin/${branch}`;
           await runGit(repositoryPath, ['check-ref-format', source]);
+          if (!current()) return;
           await runGit(
             repositoryPath,
             [
@@ -5766,14 +5800,17 @@ export class SharedRunner {
             ],
             { authentication: this.options.turnkey?.gitAuthentication },
           );
+          if (!current()) return;
           // A failed fetch must not fall back to a stale tracking tip. Pin only
           // a successfully fetched ref, ignoring local branches and blackboard SHAs.
           const peerSha = await resolveGitCommit(repositoryPath, tracking);
+          if (!current()) return;
           stage = 'probe';
-          const conflicts = await probePeerConflicts(repositoryPath, integration.integrationSha, [
+          const conflicts = await probePeerConflicts(repositoryPath, integratedSha, [
             { runId: peerRunId, ref: peerSha },
           ]);
           for (const conflict of conflicts) {
+            if (!current()) return;
             stage = 'report';
             const paths = [...new Set(conflict.paths)]
               .sort()
@@ -5781,7 +5818,7 @@ export class SharedRunner {
               .slice(0, 256);
             if (!paths.length) continue;
             const report = {
-              ...this.poolSession(),
+              ...poolSession,
               ...(review
                 ? { authority: 'review' as const, ...this.identity(review) }
                 : { authority: 'publication_recovery' as const }),
@@ -5791,7 +5828,7 @@ export class SharedRunner {
               sourceDigest: target.sourceDigest,
               baseSha: target.baseSha,
               reviewedSha: target.reviewedSha,
-              integratedSha: integration.integrationSha,
+              integratedSha,
               peerRunId: conflict.peerRunId,
               paths,
             };
@@ -7234,11 +7271,17 @@ export class SharedRunner {
     }
   }
 
-  async settle(): Promise<void> {
+  private async settleExecutions(): Promise<void> {
     await Promise.all([
       ...[...this.jobs.values()].map((job) => job.execution),
       ...[...this.verificationJobs.values()].map((job) => job.execution),
     ]);
+  }
+  async settle(): Promise<void> {
+    await this.settleExecutions();
+    // Executions can launch awareness while settling; take this snapshot after
+    // their publication submissions have finished, not alongside them.
+    await Promise.all([...this.publicationAwareness]);
   }
   async stop(): Promise<void> {
     this.stopped = true;
