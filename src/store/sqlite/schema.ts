@@ -31,6 +31,23 @@ CREATE TABLE IF NOT EXISTS shared_reconcile_lease (
   PRIMARY KEY (tenant_id, integration_id)
 );
 
+CREATE TABLE IF NOT EXISTS issue_metadata (
+  tenant_id TEXT NOT NULL,
+  integration_id TEXT NOT NULL,
+  installation_id TEXT NOT NULL,
+  repository_id TEXT NOT NULL,
+  issue_number INTEGER NOT NULL CHECK (issue_number > 0),
+  issue_id TEXT NOT NULL,
+  next_refresh_at TEXT NOT NULL,
+  title TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('open','closed')),
+  html_url TEXT NOT NULL,
+  labels_json TEXT NOT NULL,
+  body_excerpt TEXT NOT NULL CHECK (length(body_excerpt) <= 4096),
+  fetched_at TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, integration_id, installation_id, repository_id, issue_number)
+);
+
 CREATE TABLE IF NOT EXISTS shared_scope (
   tenant_id TEXT NOT NULL, scope_id TEXT NOT NULL, payload TEXT NOT NULL,
   PRIMARY KEY (tenant_id, scope_id)
@@ -444,6 +461,8 @@ CREATE TABLE IF NOT EXISTS charter_snapshot (
 const CORE_INDEXES_SQL = `
 CREATE INDEX IF NOT EXISTS ix_ordinary_active ON ordinary_execution(active);
 CREATE INDEX IF NOT EXISTS ix_consultation_prepared ON consultation_preparation(tenant_id,actor_id,state);
+CREATE INDEX IF NOT EXISTS ix_issue_metadata_due
+  ON issue_metadata(tenant_id, integration_id, next_refresh_at, installation_id, repository_id, issue_number);
 CREATE INDEX IF NOT EXISTS ix_shared_pact_scope ON shared_cross_crew_pact(tenant_id, scope_id, state);
 CREATE INDEX IF NOT EXISTS ix_shared_pact_runs ON shared_cross_crew_pact(tenant_id, proposer_run_id, target_run_id);
 CREATE INDEX IF NOT EXISTS ix_shared_dep_scope ON shared_cross_crew_dep(tenant_id, scope_id, state);

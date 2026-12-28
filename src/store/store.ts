@@ -1,5 +1,6 @@
 import type { ConsultationRecord } from '../domain/consultation';
 import type { OrdinaryRecord } from '../domain/ordinary-consultation';
+import type { IssueMetadataKey, IssueMetadataRecord } from '../domain/issue-metadata';
 import type { InputFilter, InputKind, InputRecord, InputWrite } from '../domain/crew-input';
 import type {
   CrossCrewDependency,
@@ -100,6 +101,20 @@ export interface CrossCrewDependencyFilter {
 }
 
 export interface Store {
+  getIssueMetadata(key: IssueMetadataKey): IssueMetadataRecord | undefined;
+  /** Upsert a snapshot by its full scoped key, bounding bodyExcerpt before persistence. */
+  putIssueMetadata(record: IssueMetadataRecord): void;
+  /**
+   * Read-only refresh batch with nextRefreshAt <= dueBy, ordered by deadline then
+   * installation, repository, and issue number. Requires a nonnegative safe integer
+   * limit, capped at MAX_ISSUE_METADATA_DUE_LIMIT; zero returns an empty batch.
+   */
+  listDueIssueMetadata(
+    tenantId: string,
+    integrationId: string,
+    dueBy: string,
+    limit: number,
+  ): IssueMetadataRecord[];
   getConsultation(tenantId: string, actorId: string, id: string): ConsultationRecord | undefined;
   getOrdinary(id: string): OrdinaryRecord | undefined;
   activeOrdinary(): OrdinaryRecord[];
