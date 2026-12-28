@@ -1,5 +1,6 @@
 import { SharedProjection } from './shared/shared-projection';
 import { hasSharedScopeAuthority } from './shared-authorization';
+import { resolveFactoryOperator } from './factory-operator-context';
 import { SharedPlanning, declarationView, isCrossCrewDecision } from './shared/shared-planning';
 import { SharedCrossCrewRuntime } from './shared/shared-cross-crew-runtime';
 import { blockingCrossCrewDependencies } from './shared/shared-cross-crew-dependencies';
@@ -1034,25 +1035,10 @@ export class SharedService {
     return { principal, credential };
   }
 
-  /** Server-only callback seam; the registry still supplies current identity and permissions. */
+  /** Server-only callback seam for registry operators and authenticated portal contexts. */
   private authenticateOperator(authenticate: () => SharedCredential): SharedCredential {
-    const asserted = authenticate();
-    const current = this.config.credentials.find((entry) => entry.id === asserted.id);
-    if (
-      !current ||
-      current.audience !== 'shared-v1' ||
-      current.revokedAt !== null ||
-      !Number.isFinite(Date.parse(current.expiresAt)) ||
-      Date.parse(current.expiresAt) <= this.clock.now().getTime()
-    )
-      throw new PostboxError('UNAUTHENTICATED', 'current operator credential required');
-    reject(
-      current.userId === asserted.userId &&
-        current.poolId === asserted.poolId &&
-        current.poolId === null &&
-        current.permissions.includes('operator'),
-      'factory operator authority required',
-    );
+    const current = resolveFactoryOperator(authenticate, this.config, this.clock.now());
+    reject(current.poolId === null, 'factory operator authority required');
     return current;
   }
 

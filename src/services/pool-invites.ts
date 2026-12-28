@@ -53,6 +53,7 @@ import {
 import { parseSharedInput } from '../contracts/shared';
 import { systemClock, type Clock } from '../domain/clock';
 import { PostboxError } from '../domain/errors';
+import { resolveFactoryOperator } from './factory-operator-context';
 import { hasSharedScopeAuthority } from './shared-authorization';
 import {
   activeOrClearedRecheckForTask,
@@ -875,7 +876,26 @@ export class PoolInvitesService {
   }
 
   create(bearer: string | undefined, raw: unknown): PoolInviteCreated {
-    const operator = this.operator(bearer);
+    return this.createWithOperator(() => this.operator(bearer), raw);
+  }
+
+  /** Server-owned portal context; never accepted from an HTTP or MCP request body. */
+  createAuthenticatedOperator(
+    authenticate: () => SharedCredential,
+    raw: unknown,
+  ): PoolInviteCreated {
+    return this.createWithOperator(
+      () => resolveFactoryOperator(authenticate, this.options.shared, this.clock.now()),
+      raw,
+    );
+  }
+
+  private createWithOperator(
+    authenticate: () => SharedCredential,
+    raw: unknown,
+  ): PoolInviteCreated {
+    const asserted = authenticate();
+    const subject = { id: asserted.id, userId: asserted.userId, poolId: asserted.poolId };
     const input = parsePoolInviteInput(poolInviteContract.create.inputSchema, raw);
     if (input.allowedCapabilities?.includes('qa')) {
       throw new PostboxError(
@@ -884,6 +904,13 @@ export class PoolInvitesService {
       );
     }
     return this.options.store.transaction(() => {
+      const operator = authenticate();
+      if (
+        operator.id !== subject.id ||
+        operator.userId !== subject.userId ||
+        operator.poolId !== subject.poolId
+      )
+        throw new PostboxError('FORBIDDEN', 'operator identity changed during invite creation');
       const scope = this.scope(input.repoScope);
       if (!this.operatorOwns(operator, scope))
         throw new PostboxError('FORBIDDEN', 'operator lacks authority for this repository scope');

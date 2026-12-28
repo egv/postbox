@@ -13,8 +13,14 @@ import { getSharedPortalConfig, type SharedPortalConfiguration } from '../config
 import { systemClock, type Clock } from '../domain/clock';
 import { PostboxError } from '../domain/errors';
 import { newId } from '../domain/ids';
-import type { SharedConfiguration, SharedScopeRecord } from '../domain/shared';
+import type {
+  SharedConfiguration,
+  SharedCredential,
+  SharedRepositoryIdentity,
+  SharedScopeRecord,
+} from '../domain/shared';
 import type { Store } from '../store/store';
+import { createFactoryOperatorContext } from './factory-operator-context';
 
 export type PortalRole = 'operator' | 'contributor';
 /** Repository standing held by the signed-in GitHub user. `read` is granted only when the
@@ -902,23 +908,28 @@ export class PortalAuthService {
   }
 
   /** ===== Collaborator standing ===== */
+  private repositoryAllowedNow(identity: Pick<SharedRepositoryIdentity, 'owner' | 'repository'>) {
+    const { allowedOrgs, allowedRepos } = this.portal;
+    if (!allowedOrgs && !allowedRepos) return true;
+    const full = `${identity.owner}/${identity.repository}`.toLowerCase();
+    return (
+      allowedOrgs?.some((org) => org.toLowerCase() === identity.owner.toLowerCase()) === true ||
+      allowedRepos?.some((repo) => repo.toLowerCase() === full) === true
+    );
+  }
   /** Scopes of the shared tenant that the portal allow-lists admit, including disabled ones
    * whose repository standing may supply operator authority. */
   private candidateScopes(): SharedScopeRecord[] {
-    const { allowedOrgs, allowedRepos } = this.portal;
-    return this.store.listSharedScopes(this.tenantId).filter((scope) => {
-      if (!allowedOrgs && !allowedRepos) return true;
-      const full = `${scope.owner}/${scope.repository}`.toLowerCase();
-      return (
-        allowedOrgs?.some((org) => org.toLowerCase() === scope.owner.toLowerCase()) === true ||
-        allowedRepos?.some((repo) => repo.toLowerCase() === full) === true
-      );
-    });
+    return this.store
+      .listSharedScopes(this.tenantId)
+      .filter((scope) => this.repositoryAllowedNow(scope));
   }
   private scopeAllowedNow(scope: PortalAuthorizedScope, candidates: SharedScopeRecord[]) {
     return candidates.some(
       (record) =>
         record.scopeId === scope.scopeId &&
+        record.owner.toLowerCase() === scope.owner.toLowerCase() &&
+        record.repository.toLowerCase() === scope.repository.toLowerCase() &&
         (record.enabled || operatorPermission(scope.permission)),
     );
   }
@@ -1135,6 +1146,75 @@ export class PortalAuthService {
       verifiedAt: session.verifiedAt,
     };
   }
+
+  /**
+   * Server-only authority for factory operations after the request's asynchronous session
+   * guard has refreshed standing. Every callback checks the durable session again so logout,
+   * expiry and current portal policy also apply after repository I/O and at commit time.
+   */
+  factoryOperatorContext(cookieToken: string | undefined): () => SharedCredential {
+    const current = () => {
+      const cookie = this.verifySessionCookie(cookieToken);
+      const stored = this.storage.getSession(cookie.sessionId);
+      if (!stored) throw unauthenticated('portal session is invalid');
+      if (stored.revokedAt !== null) throw unauthenticated('portal session revoked');
+      const expiresAt = Date.parse(stored.expiresAt);
+      if (!Number.isFinite(expiresAt) || expiresAt <= this.clock.now().getTime())
+        throw unauthenticated('portal session expired');
+      const authenticated = this.present(stored, stored.scopes);
+      if (authenticated.session.role !== 'operator')
+        throw forbidden('factory operator authority required');
+      const configured = this.configuredOperator(stored.githubLogin);
+      const permitsScope = (record: SharedScopeRecord) =>
+        configured ||
+        authenticated.scopes.some(
+          (scope) =>
+            scope.scopeId === record.scopeId &&
+            scope.owner.toLowerCase() === record.owner.toLowerCase() &&
+            scope.repository.toLowerCase() === record.repository.toLowerCase() &&
+            operatorPermission(scope.permission),
+        );
+      return { stored, permitsScope };
+    };
+    return createFactoryOperatorContext(
+      () => {
+        const { stored, permitsScope } = current();
+        const scopes = this.candidateScopes().filter(permitsScope);
+        return {
+          id: `portal:${stored.githubUserId}`,
+          audience: 'shared-v1',
+          tokenHash: '',
+          userId: stored.githubUserId,
+          poolId: null,
+          scopeIds: scopes.map((scope) => scope.scopeId),
+          repositories: scopes.map(({ installationId, repositoryId }) => ({
+            installationId,
+            repositoryId,
+          })),
+          permissions: ['operator'],
+          roles: [],
+          capabilities: [],
+          workspaces: [],
+          maxConcurrent: 0,
+          expiresAt: stored.expiresAt,
+          revokedAt: null,
+        };
+      },
+      (identity) => {
+        const { permitsScope } = current();
+        if (!this.repositoryAllowedNow(identity)) return false;
+        const existing = this.store
+          .listSharedScopes(this.tenantId)
+          .filter(
+            (scope) =>
+              scope.owner.toLowerCase() === identity.owner.toLowerCase() &&
+              scope.repository.toLowerCase() === identity.repository.toLowerCase(),
+          );
+        return existing.length === 0 || existing.some(permitsScope);
+      },
+    );
+  }
+
   /**
    * Authenticates a signed cookie against the server-side session and re-verifies GitHub
    * standing once `standingVerifyTtlMs` has elapsed, dropping revoked scopes immediately.
@@ -1156,7 +1236,23 @@ export class PortalAuthService {
       this.revoke(stored, now.toISOString());
       throw forbidden('no enabled factory scope');
     }
-    const due = now.getTime() - Date.parse(stored.verifiedAt) >= this.standingVerifyTtlMs;
+    const newlyOnboarded = candidates.some(
+      (candidate) =>
+        !stored.scopes.some(
+          (scope) =>
+            scope.scopeId === candidate.scopeId &&
+            scope.owner.toLowerCase() === candidate.owner.toLowerCase() &&
+            scope.repository.toLowerCase() === candidate.repository.toLowerCase(),
+        ) &&
+        this.store.getSharedScopeAuthorization(
+          this.tenantId,
+          candidate.scopeId,
+          candidate.installationId,
+          candidate.repositoryId,
+        )?.operatorUserId === stored.githubUserId,
+    );
+    const due =
+      newlyOnboarded || now.getTime() - Date.parse(stored.verifiedAt) >= this.standingVerifyTtlMs;
     if (!due && (visible.length > 0 || currentRole === 'operator'))
       return this.present(stored, stored.scopes);
     let accessToken: string;
