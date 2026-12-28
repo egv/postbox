@@ -476,6 +476,25 @@ export interface SharedScopeRecord extends Omit<
   createdAt: string;
   updatedAt: string;
 }
+/**
+ * Internal operator authorization for one exact tenant/scope/repository binding.
+ * Credential and accepted-design IDs reference their authoritative records;
+ * this record contains neither bearer material nor copied credential permissions.
+ * Persisting it does not itself authenticate or authorize a runtime operation.
+ */
+export interface SharedScopeAuthorizationRecord extends SharedRepository {
+  tenantId: string;
+  scopeId: string;
+  /** Stable authenticated operator subject, not a display name or repository owner. */
+  operatorUserId: string;
+  automationCredentialId: string;
+  acceptedDesignReceiptId: string;
+  /** Audit provenance of the authorization write. */
+  requestId: string;
+  correlationId: string;
+  createdAt: string;
+  updatedAt: string;
+}
 export interface SharedGrantRecord extends Omit<
   SharedGrantInput,
   keyof SharedEnvelope | 'expectedRevision'

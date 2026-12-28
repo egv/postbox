@@ -35,6 +35,20 @@ CREATE TABLE IF NOT EXISTS shared_scope (
   tenant_id TEXT NOT NULL, scope_id TEXT NOT NULL, payload TEXT NOT NULL,
   PRIMARY KEY (tenant_id, scope_id)
 );
+CREATE TABLE IF NOT EXISTS shared_scope_authorization (
+  tenant_id TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  installation_id TEXT NOT NULL,
+  repository_id TEXT NOT NULL,
+  operator_user_id TEXT NOT NULL,
+  automation_credential_id TEXT NOT NULL,
+  accepted_design_receipt_id TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  correlation_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, scope_id, installation_id, repository_id)
+);
 CREATE TABLE IF NOT EXISTS shared_grant (
   tenant_id TEXT NOT NULL, scope_id TEXT NOT NULL, pool_id TEXT NOT NULL, payload TEXT NOT NULL,
   PRIMARY KEY (tenant_id, scope_id, pool_id)
