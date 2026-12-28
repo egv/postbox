@@ -120,7 +120,7 @@ function workerTestArgs() {
   return args.slice(args.indexOf(tree) + 1);
 }
 
-it('passes changed and task-requested tests to the worker entrypoint once, with its 420-second limit', async () => {
+it('passes changed and task-requested tests to the worker entrypoint once, with its 900-second limit', async () => {
   const changedTest = 'tests/unit/changed.test.ts';
   const pluginTest = 'bb-plugin-postbox/tests/changed.test.ts';
   const requestedTest = 'tests/unit/requested.test.ts';
@@ -154,14 +154,14 @@ it('passes changed and task-requested tests to the worker entrypoint once, with 
       '--cpus=2',
       '-e',
       'NODE_OPTIONS=--max-old-space-size=3072',
-      '--timeout=420',
+      '--timeout=900',
       image,
       tree,
       changedTest,
       pluginTest,
       requestedTest,
     ],
-    { signal, timeout: 450_000, stdio: ['pipe', 'ignore', 'ignore'] },
+    { signal, timeout: 930_000, stdio: ['pipe', 'ignore', 'ignore'] },
   );
 });
 
@@ -242,7 +242,7 @@ it('maps worker exit code 124 to a clear timeout with the worker limit', async (
   const verification = runWorker({ exitCode: 124 });
   await expect(verification).rejects.toBeInstanceOf(WorkerCheckError);
   await expect(verification).rejects.toThrow(
-    new WorkerCheckError('worker verification timed out (420-second limit)'),
+    new WorkerCheckError('worker verification timed out (900-second limit)'),
   );
 });
 
@@ -250,7 +250,7 @@ it.each(['SIGTERM', 'SIGKILL'] as const)(
   'maps a killed worker with %s termination metadata to the worker timeout',
   async (closeSignal) => {
     await expect(runWorker({ exitCode: null, closeSignal, killed: true })).rejects.toThrow(
-      new WorkerCheckError('worker verification timed out (420-second limit)'),
+      new WorkerCheckError('worker verification timed out (900-second limit)'),
     );
   },
 );
@@ -258,7 +258,7 @@ it.each(['SIGTERM', 'SIGKILL'] as const)(
 it('maps ETIMEDOUT spawn errors to the worker timeout', async () => {
   const error = Object.assign(new Error('spawn timed out'), { code: 'ETIMEDOUT' });
   await expect(runWorker({ error })).rejects.toThrow(
-    new WorkerCheckError('worker verification timed out (420-second limit)'),
+    new WorkerCheckError('worker verification timed out (900-second limit)'),
   );
 });
 
@@ -267,7 +267,7 @@ it.each(['SIGTERM', 'SIGKILL'] as const)(
   async (signal) => {
     const error = Object.assign(new Error('process terminated'), { killed: true, signal });
     await expect(runWorker({ error })).rejects.toThrow(
-      new WorkerCheckError('worker verification timed out (420-second limit)'),
+      new WorkerCheckError('worker verification timed out (900-second limit)'),
     );
   },
 );

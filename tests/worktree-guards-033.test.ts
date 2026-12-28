@@ -546,7 +546,7 @@ process.stdin.on("end", () => {
     }
   }
 
-  it('keeps ordinary verify() unchanged (420s, >240-char test path) and runs full-suite QA via fixed --entrypoint=/bin/sh -c with 45min timeout and ordered gates', async () => {
+  it('keeps ordinary verify() unchanged (900s, >240-char test path) and runs full-suite QA via fixed --entrypoint=/bin/sh -c with 45min timeout and ordered gates', async () => {
     await openRun();
     const slot = await pool.claimWork(assignment('qa-argv'));
     const image = 'b'.repeat(64);
@@ -560,7 +560,7 @@ process.stdin.on("end", () => {
       async (argvFile) => {
         await ordinary.verify(slot, slot.baseSha, longTest, new AbortController().signal);
         const ordinaryArgv = JSON.parse(await readFile(argvFile, 'utf8')) as string[];
-        expect(ordinaryArgv).toContain('--timeout=420');
+        expect(ordinaryArgv).toContain('--timeout=900');
         expect(ordinaryArgv).toContain('--pids-limit=512');
         expect(ordinaryArgv).toContain('--memory=5g');
         expect(ordinaryArgv).toContain('--cpus=2');
