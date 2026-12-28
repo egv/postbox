@@ -47,6 +47,19 @@ const addedScope = {
   coordinationMode: 'hybrid',
   revision: 1,
 };
+const expandedIdentity = {
+  ...operatorIdentity,
+  authorizedScopeIds: [...operatorIdentity.authorizedScopeIds, addedScope.scopeId],
+  scopes: [
+    ...operatorIdentity.scopes,
+    {
+      scopeId: addedScope.scopeId,
+      owner: addedScope.owner,
+      repository: addedScope.repository,
+      permission: 'admin',
+    },
+  ],
+};
 const repositories = [scope, addedScope].map((candidate) => ({
   installationId: candidate.installationId,
   repositoryId: candidate.repositoryId,
@@ -120,6 +133,292 @@ async function addRepository(client: Client) {
 }
 
 describe('Factory administration controller', () => {
+  it('preserves the saved selection, draft and minted command when onboarding expands operator access', async () => {
+    const client = fixture();
+    await addRepository(client);
+    await client.node('factory-btn-mint-invite').dispatch('click');
+    client.node('factory-required-checks').value = 'unsaved-check';
+    client.replies.set('/v1/portal/me', async () => response(200, expandedIdentity));
+    await client.controller.loadMe({ background: true });
+    expect(client.node('factory-configured-scopes').value).toBe(addedScope.scopeId);
+    expect(client.node('factory-repo-scope').value).toBe(addedScope.repoScope);
+    expect(client.node('factory-scope-revision').textContent).toBe('Revision 1');
+    expect(client.node('factory-required-checks').value).toBe('unsaved-check');
+    expect(client.node('factory-join-command').value).toBe(joinCommand);
+    expect(client.node('factory-panel-invite').hidden).toBe(false);
+  });
+
+  it('keeps a successful save and invite controls when automatic label inspection is denied', async () => {
+    const client = fixture();
+    client.replies.set(prefix + '/repositories/labels?scopeId=owner%2Fnew', async () =>
+      response(403, { code: 'FORBIDDEN', message: 'SECRET-GITHUB-PERMISSION' }),
+    );
+    await addRepository(client);
+    await flush();
+    expect(client.fetch.mock.calls.filter(([url]) => url === '/v1/portal/me')).toHaveLength(2);
+    expect(client.node('factory-panel-admin').hidden).toBe(false);
+    expect(client.node('factory-repo-scope').value).toBe(addedScope.repoScope);
+    expect(client.node('factory-scope-revision').textContent).toBe('Revision 1');
+    expect(client.node('factory-btn-mint-invite').disabled).toBe(false);
+    expect(client.node('factory-labels-status').textContent).toMatch(
+      /denied|permission|forbidden|cannot|unavailable/i,
+    );
+    expect(client.text()).not.toContain('SECRET-');
+  });
+
+  it.each(['response', 'json'] as const)(
+    'retains a pending mint %s when onboarding expands operator access',
+    async (stage) => {
+      const client = fixture();
+      await addRepository(client);
+      const pendingResponse = deferred<FactoryResponse>();
+      const pendingJson = deferred<unknown>();
+      client.replies.set(prefix + '/invites/create', async () =>
+        stage === 'response'
+          ? pendingResponse.promise
+          : { ...response(200), json: () => pendingJson.promise },
+      );
+      const minting = client.node('factory-btn-mint-invite').dispatch('click');
+      await flush();
+      client.replies.set('/v1/portal/me', async () => response(200, expandedIdentity));
+      await client.controller.loadMe({ background: true });
+      expect(client.node('factory-btn-mint-invite').disabled).toBe(true);
+      expect(client.node('factory-invite-status').textContent).toMatch(/minting/i);
+      pendingResponse.resolve(response(200, invite));
+      pendingJson.resolve(invite);
+      await minting;
+      expect(client.node('factory-repo-scope').value).toBe(addedScope.repoScope);
+      expect(client.node('factory-join-command').value).toBe(joinCommand);
+      expect(client.node('factory-btn-mint-invite').disabled).toBe(false);
+    },
+  );
+
+  it('retains the editor and invite when existing repository permission increases', async () => {
+    const client = fixture();
+    client.replies.set('/v1/portal/me', async () =>
+      response(200, {
+        ...operatorIdentity,
+        scopes: operatorIdentity.scopes.map((entry) => ({ ...entry, permission: 'push' })),
+      }),
+    );
+    await addRepository(client);
+    await client.node('factory-btn-mint-invite').dispatch('click');
+    client.replies.set('/v1/portal/me', async () => response(200, operatorIdentity));
+    await client.controller.loadMe({ background: true });
+    expect(client.node('factory-repo-scope').value).toBe(addedScope.repoScope);
+    expect(client.node('factory-join-command').value).toBe(joinCommand);
+  });
+
+  it.each([
+    { change: 'user ID', next: { ...expandedIdentity, githubUserId: 'other-user' } },
+    { change: 'login', next: { ...expandedIdentity, githubLogin: 'different-operator' } },
+    {
+      change: 'existing permission',
+      next: {
+        ...expandedIdentity,
+        scopes: expandedIdentity.scopes.map((entry) => ({ ...entry, permission: 'read' })),
+      },
+    },
+    {
+      change: 'existing repository identity',
+      next: {
+        ...expandedIdentity,
+        scopes: expandedIdentity.scopes.map((entry) => ({ ...entry, owner: 'different-owner' })),
+      },
+    },
+  ])('clears administration on changed $change even if scope IDs expand', async ({ next }) => {
+    const client = fixture();
+    await addRepository(client);
+    await client.node('factory-btn-mint-invite').dispatch('click');
+    client.replies.set('/v1/portal/me', async () => response(200, next));
+    await client.controller.loadMe({ background: true });
+    expect(client.node('factory-panel-invite').hidden).toBe(true);
+    expect(client.node('factory-join-command').value).toBe('');
+    expect(client.node('factory-repo-scope').value).toBe('');
+  });
+
+  it.each([
+    {
+      operation: 'onboard',
+      path: '/repositories/onboard',
+      action: 'scope-form',
+      event: 'submit',
+      status: 'admin-status',
+    },
+    {
+      operation: 'settings',
+      path: '/scopes/settings',
+      action: 'scope-form',
+      event: 'submit',
+      status: 'admin-status',
+    },
+    {
+      operation: 'discovery',
+      path: '/repositories',
+      action: 'btn-discover',
+      event: 'click',
+      status: 'discovery-status',
+    },
+    {
+      operation: 'labels',
+      path: '/repositories/labels?scopeId=owner%2Fnew',
+      action: 'btn-load-labels',
+      event: 'click',
+      status: 'labels-status',
+    },
+    {
+      operation: 'label creation',
+      path: '/repositories/labels/ensure',
+      action: 'btn-create-label',
+      event: 'click',
+      status: 'labels-status',
+    },
+    {
+      operation: 'mint',
+      path: '/invites/create',
+      action: 'btn-mint-invite',
+      event: 'click',
+      status: 'invite-status',
+    },
+  ])(
+    'preserves operator state and reports a $operation denial after a valid identity recheck',
+    async ({ operation, path, action, event, status }) => {
+      const client = fixture();
+      if (operation === 'onboard') {
+        await client.controller.loadMe();
+        client.node('factory-repo-scope').value = addedScope.repoScope;
+      } else {
+        await addRepository(client);
+        await client.node('factory-btn-mint-invite').dispatch('click');
+        client.replies.set(prefix + '/scopes', async () =>
+          response(200, { scopes: [scope, addedScope] }),
+        );
+      }
+      client.node('factory-required-checks').value = 'unsaved-check';
+      client.replies.set(prefix + path, async () =>
+        response(403, {
+          code:
+            operation === 'onboard' || operation === 'settings'
+              ? 'DESIGN_NOT_ACCEPTED'
+              : 'FORBIDDEN',
+          message: 'SECRET-UPSTREAM-DETAIL',
+        }),
+      );
+      await client.node('factory-' + action).dispatch(event);
+      await flush();
+      expect(client.fetch.mock.calls.filter(([url]) => url === '/v1/portal/me')).toHaveLength(2);
+      expect(client.node('factory-panel-admin').hidden).toBe(false);
+      expect(client.node('factory-badge-login').textContent).toBe(operatorIdentity.githubLogin);
+      expect(client.node('factory-repo-scope').value).toBe(addedScope.repoScope);
+      expect(client.node('factory-required-checks').value).toBe('unsaved-check');
+      expect(client.node('factory-' + status).textContent).toMatch(
+        /denied|permission|forbidden|cannot|unavailable|design/i,
+      );
+      if (['discovery', 'labels', 'label creation'].includes(operation))
+        expect(client.node('factory-join-command').value).toBe(joinCommand);
+      expect(client.text()).not.toContain('SECRET-');
+    },
+  );
+
+  it.each([401, 403, 'role-loss', 'scope-loss'] as const)(
+    'clears administration when a denial identity recheck confirms %s',
+    async (transition) => {
+      const client = fixture();
+      await addRepository(client);
+      await client.node('factory-btn-mint-invite').dispatch('click');
+      client.replies.set(prefix + '/repositories/labels?scopeId=owner%2Fnew', async () =>
+        response(403),
+      );
+      client.replies.set('/v1/portal/me', async () =>
+        response(typeof transition === 'number' ? transition : 200, {
+          ...operatorIdentity,
+          ...(transition === 'role-loss' ? { role: 'contributor' } : {}),
+          ...(transition === 'scope-loss' ? { scopes: [], authorizedScopeIds: [] } : {}),
+        }),
+      );
+      await client.node('factory-btn-load-labels').dispatch('click');
+      expect(client.fetch.mock.calls.filter(([url]) => url === '/v1/portal/me')).toHaveLength(2);
+      expect(client.node('factory-panel-invite').hidden).toBe(true);
+      expect(client.node('factory-join-command').value).toBe('');
+      expect(client.node('factory-repo-scope').value).toBe('');
+      if (transition !== 'scope-loss') expect(client.node('factory-panel-admin').hidden).toBe(true);
+    },
+  );
+
+  it.each([503, 'offline'] as const)(
+    'retains a denied-operation draft when the identity recheck is unavailable: %s',
+    async (failure) => {
+      const client = fixture();
+      await addRepository(client);
+      await client.node('factory-btn-mint-invite').dispatch('click');
+      client.node('factory-required-checks').value = 'unsaved-check';
+      client.replies.set(prefix + '/repositories/labels?scopeId=owner%2Fnew', async () =>
+        response(403),
+      );
+      client.replies.set('/v1/portal/me', async () => {
+        if (failure === 'offline') throw new Error('SECRET-IDENTITY-ERROR');
+        return response(failure);
+      });
+      await client.node('factory-btn-load-labels').dispatch('click');
+      expect(client.node('factory-repo-scope').value).toBe(addedScope.repoScope);
+      expect(client.node('factory-required-checks').value).toBe('unsaved-check');
+      expect(client.node('factory-join-command').value).toBe(joinCommand);
+      expect(client.node('factory-labels-status').textContent).toMatch(
+        /denied|permission|forbidden|cannot|unavailable/i,
+      );
+      expect(client.text()).not.toContain('SECRET-');
+    },
+  );
+
+  it.each(['logout', 'selection'] as const)(
+    'does not restore stale administration feedback after a denial recheck and %s',
+    async (transition) => {
+      const client = fixture();
+      await addRepository(client);
+      const identity = deferred<FactoryResponse>();
+      client.replies.set('/v1/portal/me', () => identity.promise);
+      client.replies.set(prefix + '/repositories/labels?scopeId=owner%2Fnew', async () =>
+        response(403),
+      );
+      const checking = client.node('factory-btn-load-labels').dispatch('click');
+      await flush();
+      expect(client.fetch.mock.calls.filter(([url]) => url === '/v1/portal/me')).toHaveLength(2);
+      if (transition === 'logout') await client.node('factory-logout-form').dispatch('submit');
+      else await client.node('factory-btn-new-scope').dispatch('click');
+      identity.resolve(response(200, expandedIdentity));
+      await checking;
+      await flush();
+      expect(client.node('factory-repo-scope').value).toBe('');
+      expect(client.node('factory-join-command').value).toBe('');
+      expect(client.node('factory-labels-status').textContent).toBe('');
+      if (transition === 'logout') expect(client.node('factory-panel-admin').hidden).toBe(true);
+    },
+  );
+
+  it('preserves a denied-operation draft when a coalesced background identity check fails', async () => {
+    const client = fixture();
+    await addRepository(client);
+    await client.node('factory-btn-mint-invite').dispatch('click');
+    client.node('factory-required-checks').value = 'unsaved-check';
+    const identity = deferred<FactoryResponse>();
+    client.replies.set('/v1/portal/me', () => identity.promise);
+    const background = client.controller.loadMe({ background: true });
+    client.replies.set(prefix + '/repositories/labels?scopeId=owner%2Fnew', async () =>
+      response(403),
+    );
+    const denied = client.node('factory-btn-load-labels').dispatch('click');
+    await flush();
+    expect(client.fetch.mock.calls.filter(([url]) => url === '/v1/portal/me')).toHaveLength(2);
+    identity.resolve(response(503));
+    await Promise.all([background, denied]);
+    expect(client.node('factory-repo-scope').value).toBe(addedScope.repoScope);
+    expect(client.node('factory-required-checks').value).toBe('unsaved-check');
+    expect(client.node('factory-join-command').value).toBe(joinCommand);
+    expect(client.node('factory-labels-status').textContent).toMatch(
+      /denied|permission|forbidden|cannot|unavailable/i,
+    );
+  });
+
   it('mounts operator administration controls', () => {
     expect(FACTORY_PORTAL_VIEWS_HTML).toContain('id="factory-panel-admin"');
   });
@@ -446,12 +745,13 @@ describe('Factory administration controller', () => {
   });
 
   it.each([401, 403])(
-    'clears administration and invites when a factory request returns %s',
+    'clears administration when a factory request returns %s and identity is revoked',
     async (status) => {
       const client = fixture();
       await addRepository(client);
       await client.node('factory-btn-mint-invite').dispatch('click');
       client.replies.set(prefix + '/scopes', async () => response(status));
+      client.replies.set('/v1/portal/me', async () => response(401));
       await client.node('factory-btn-load-scopes').dispatch('click');
       expect(client.node('factory-panel-admin').hidden).toBe(true);
       expect(client.node('factory-panel-invite').hidden).toBe(true);

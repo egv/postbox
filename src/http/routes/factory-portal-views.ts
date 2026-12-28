@@ -153,6 +153,7 @@ window.createFactoryPortalController = function (options) {
   // Identity checks coalesce; resource reads survive checks that retain authorization.
   var identityVersion = 0;
   var inFlightIdentity = null;
+  var inFlightIdentityOptions = null;
   var sessionVersion = 0;
   var authenticating = false;
   var signingOut = false;
@@ -335,19 +336,48 @@ ${FACTORY_ADMINISTRATION_SCRIPT}
     return JSON.stringify([me.githubUserId, me.githubLogin, me.role,
       (me.authorizedScopeIds || []).slice().sort(), scopes]);
   }
+  function retainsAdministration(me) {
+    var previous = state.session;
+    if (!previous || previous.role !== 'operator' || me.role !== 'operator' ||
+        previous.githubUserId !== me.githubUserId || previous.githubLogin !== me.githubLogin) return false;
+    // Onboarding expands standing. Keep the editor (and in-flight invite) only if every
+    // previous grant survives with the same repository identity and at least its permission.
+    var permissions = ['read', 'triage', 'push', 'maintain', 'admin'];
+    return (previous.authorizedScopeIds || []).every(function (id) {
+      return (me.authorizedScopeIds || []).indexOf(id) >= 0;
+    }) && (previous.scopes || []).every(function (scope) {
+      return (me.scopes || []).some(function (next) {
+        var permission = permissions.indexOf(scope.permission);
+        return scope.scopeId === next.scopeId && scope.owner === next.owner && scope.repository === next.repository &&
+          (scope.permission === next.permission || (permission >= 0 && permissions.indexOf(next.permission) >= permission));
+      });
+    });
+  }
   function loadMe(loadOptions) {
     if (signingOut) return Promise.resolve();
-    if (inFlightIdentity) return inFlightIdentity;
+    // A denied operation may share an ongoing identity read. An inconclusive recheck
+    // must not erase its draft; explicit authentication failures still clear everything.
+    var preserveOnUnavailable = Boolean(loadOptions && loadOptions.preserveOnUnavailable);
+    if (inFlightIdentity) {
+      if (preserveOnUnavailable) inFlightIdentityOptions.preserveOnUnavailable = true;
+      return inFlightIdentity;
+    }
+    var identityOptions = { preserveOnUnavailable: preserveOnUnavailable };
+    inFlightIdentityOptions = identityOptions;
     var background = Boolean(loadOptions && loadOptions.background);
     var version = ++identityVersion;
     var hadSession = Boolean(state.session);
     authenticating = !hadSession;
     render();
+    function unavailable(message) {
+      if (!identityOptions.preserveOnUnavailable || !state.session) clearSession();
+      note(message, true); render();
+    }
     var request = (async function () {
       try {
         var res = await fetch('/v1/portal/me', { cache: 'no-store', credentials: 'same-origin' });
         if (version !== identityVersion) return;
-        if (res.status === 422) { clearSession(); note('Factory Portal is not configured on this coordinator.', true); render(); return; }
+        if (res.status === 422) { unavailable('Factory Portal is not configured on this coordinator.'); return; }
         if (res.status === 401 || res.status === 403) {
           if (hadSession) { clearSession(); note('Not signed in.', false); }
           else {
@@ -356,17 +386,17 @@ ${FACTORY_ADMINISTRATION_SCRIPT}
           }
           render(); return;
         }
-        if (!res.ok) { clearSession(); note('Cannot read the session (HTTP ' + res.status + ').', true); render(); return; }
+        if (!res.ok) { unavailable('Cannot read the session (HTTP ' + res.status + ').'); return; }
         var me = await res.json();
         if (version !== identityVersion) return;
         if (!record(me) || typeof me.githubLogin !== 'string' || ['contributor', 'operator'].indexOf(me.role) < 0) {
-          clearSession(); note('Cannot read the session: unsupported response.', true); render(); return;
+          unavailable('Cannot read the session: unsupported response.'); return;
         }
         var changed = !state.session || authorization(state.session) !== authorization(me);
         if (changed) {
           sessionVersion++;
           resources = {};
-          clearAdministration();
+          if (!retainsAdministration(me)) clearAdministration();
           if (state.session) state.snapshot = null;
         }
         authenticating = false;
@@ -375,9 +405,7 @@ ${FACTORY_ADMINISTRATION_SCRIPT}
         render();
       } catch (e) {
         if (version !== identityVersion) return;
-        clearSession();
-        note('Cannot reach the coordinator.', true);
-        render();
+        unavailable('Cannot reach the coordinator.');
       }
     })().finally(function () {
       if (inFlightIdentity === request) inFlightIdentity = null;

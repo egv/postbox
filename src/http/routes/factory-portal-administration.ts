@@ -176,8 +176,10 @@ export const FACTORY_ADMINISTRATION_SCRIPT = String.raw`
   }
   // Both the session and selected editor must still be current after fetch, JSON and clipboard awaits.
   function adminCurrent(editor) {
-    var owner = administration, version = sessionVersion;
-    return function () { return operator() && owner === administration && version === sessionVersion && (!editor || editor === administration.editor); };
+    // Administration is replaced on logout, identity change or authority loss. Resource
+    // sessionVersion also changes on access expansion, which must retain this editor.
+    var owner = administration;
+    return function () { return operator() && owner === administration && (!editor || editor === administration.editor); };
   }
   async function adminRequest(path, body, current, status) {
     try {
@@ -185,8 +187,19 @@ export const FACTORY_ADMINISTRATION_SCRIPT = String.raw`
         : { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-csrf-token': state.session.csrfToken }, body: JSON.stringify(body) };
       var res = await fetch('/v1/portal/factory' + path, init);
       if (!current()) return null;
-      if (res.status === 401 || res.status === 403) {
+      if (res.status === 401) {
         clearSession(); note('Session expired or operator access was revoked. Sign in again.', true); render(); return null;
+      }
+      if (res.status === 403) {
+        var operation = status === 'labels-status' ? 'Repository label operation'
+          : status === 'invite-status' ? 'Runner invite creation'
+          : status === 'discovery-status' ? 'Repository discovery'
+          : status === 'scopes-status' ? 'Configured scope loading' : 'Repository save';
+        adminNote(status, operation + ' was denied. Check repository permissions and coordinator prerequisites, then try again.', true);
+        // GitHub permissions, accepted designs and trusted defaults can all deny an
+        // operation while the cookie session is still valid. Only /me decides that.
+        await loadMe({ background: true, preserveOnUnavailable: true });
+        return null;
       }
       if (!res.ok) {
         var message = res.status === 409 ? 'Conflict: the scope or coordinator defaults changed. Load configured scopes and select the repository, or reload the selected scope. Review your settings and save again.'
@@ -342,7 +355,7 @@ export const FACTORY_ADMINISTRATION_SCRIPT = String.raw`
     if (!operator()) return;
     var editor = administration.editor, current = adminCurrent(editor);
     if (!editor.scope || !editor.scope.enabled || editor.minting || editor.saving) return;
-    editor.minting = true; clearInvite();
+    editor.minting = true;
     adminNote('invite-status', 'Minting runner invite…'); renderAdministration();
     var result = await adminRequest('/invites/create', { scopeId: editor.scope.scopeId, allowedRoles: ['dev', 'reviewer', 'qa'], maxSlotsCeiling: 1, maxUses: 1 }, current, 'invite-status');
     if (!current()) return;

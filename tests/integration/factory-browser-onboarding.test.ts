@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { loadConfig } from '../../src/config/config';
 import { FakeClock } from '../../src/domain/clock';
+import { PostboxError } from '../../src/domain/errors';
 import type {
   SharedConfiguration,
   SharedCredential,
@@ -17,7 +18,7 @@ import { registerPoolJoinRoutes } from '../../src/http/routes/pool-join';
 import { buildServices } from '../../src/services/container';
 import { FactoryOperatorService } from '../../src/services/factory-operator';
 import { PoolInvitesService } from '../../src/services/pool-invites';
-import { PortalAuthService } from '../../src/services/portal-auth';
+import { PortalAuthService, type PortalMeResponse } from '../../src/services/portal-auth';
 import { MemoryStore } from '../../src/store/memory';
 import { browser, flush, response } from '../helpers/factory-browser';
 
@@ -244,6 +245,7 @@ async function fixture() {
   expect(page.statusCode).toBe(200);
   const client = browser({ html: page.body });
   const requests: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
+  const identities: PortalMeResponse[] = [];
   const pending = new Set<Promise<unknown>>();
   client.fetch.mockImplementation(async (url, init) => {
     const method = init?.method === 'POST' ? 'POST' : 'GET';
@@ -263,6 +265,7 @@ async function fixture() {
     try {
       const result = await injected;
       expect(result.headers['cache-control']).toContain('no-store');
+      if (url === '/v1/portal/me' && result.statusCode === 200) identities.push(result.json());
       return response(result.statusCode, result.body ? result.json() : {});
     } finally {
       pending.delete(injected);
@@ -274,7 +277,19 @@ async function fixture() {
       await flush();
     } while (pending.size);
   }
-  return { app, client, requests, settle, store, seed, github, shared, services, automationFile };
+  return {
+    app,
+    client,
+    requests,
+    identities,
+    settle,
+    store,
+    seed,
+    github,
+    shared,
+    services,
+    automationFile,
+  };
 }
 
 describe('Factory browser onboarding with injected HTTP', () => {
@@ -348,6 +363,13 @@ describe('Factory browser onboarding with injected HTTP', () => {
       enabled: true,
     });
     expect(client.node('factory-scope-revision').textContent).toContain('2');
+    // The shell polls /me after onboarding, which now includes the newly admitted scope.
+    await client.controller.loadMe({ background: true });
+    expect(h.identities[0]!.authorizedScopeIds).toEqual(['seed']);
+    expect(h.identities.at(-1)!.authorizedScopeIds).toContain('owner/new');
+    expect(client.node('factory-repo-scope').value).toBe('owner/new');
+    expect(client.node('factory-scope-revision').textContent).toContain('2');
+    expect(client.node('factory-btn-mint-invite').disabled).toBe(false);
     await client.node('factory-btn-mint-invite').dispatch('click');
     await h.settle();
     const command = client.node('factory-join-command').value;
@@ -420,5 +442,59 @@ describe('Factory browser onboarding with injected HTTP', () => {
     await client.node('factory-logout-form').dispatch('submit');
     expect(client.node('factory-panel-admin').hidden).toBe(true);
     expect(client.node('factory-join-command').value).toBe('');
+  });
+
+  it('retains a minted runner command when the next identity refresh gains the onboarded scope', async () => {
+    const h = await fixture();
+    const { client } = h;
+    await client.controller.loadMe();
+    client.node('factory-repo-scope').value = 'owner/new';
+    client.node('factory-coordination-mode').value = 'team_lead';
+    client.node('factory-required-checks').value = 'test';
+    await client.node('factory-scope-form').dispatch('submit');
+    await h.settle();
+    await client.node('factory-btn-mint-invite').dispatch('click');
+    const command = client.node('factory-join-command').value;
+    expect(command).toMatch(/^postbox join /);
+    await client.controller.loadMe({ background: true });
+    expect(h.identities[0]!.authorizedScopeIds).toEqual(['seed']);
+    expect(h.identities.at(-1)!.authorizedScopeIds).toContain('owner/new');
+    expect(client.node('factory-repo-scope').value).toBe('owner/new');
+    expect(client.node('factory-scope-revision').textContent).toContain('1');
+    expect(client.node('factory-join-command').value).toBe(command);
+    expect(client.node('factory-invite-result').hidden).toBe(false);
+  });
+
+  it('preserves a successful save and invite controls after automatic GitHub label inspection is denied', async () => {
+    const h = await fixture();
+    const { client } = h;
+    await client.controller.loadMe();
+    h.github.listRepositoryLabels.mockRejectedValueOnce(
+      new PostboxError('FORBIDDEN', 'SECRET-UPSTREAM-PERMISSION-DETAIL'),
+    );
+    client.node('factory-repo-scope').value = 'owner/new';
+    client.node('factory-coordination-mode').value = 'team_lead';
+    client.node('factory-required-checks').value = 'test';
+    await client.node('factory-scope-form').dispatch('submit');
+    await h.settle();
+    expect(h.github.listRepositoryLabels).toHaveBeenCalledOnce();
+    expect(h.store.getSharedScope(tenantId, 'owner/new')?.revision).toBe(1);
+    expect(h.identities).toHaveLength(2);
+    expect(h.identities.at(-1)!).toMatchObject({
+      role: 'operator',
+      authorizedScopeIds: expect.arrayContaining(['owner/new']),
+    });
+    expect(client.node('factory-panel-admin').hidden).toBe(false);
+    expect(client.node('factory-repo-scope').value).toBe('owner/new');
+    expect(client.node('factory-scope-revision').textContent).toContain('1');
+    expect(client.node('factory-labels-status').textContent).toMatch(
+      /denied|forbidden|permission/i,
+    );
+    expect(client.node('factory-btn-create-label').hidden).toBe(true);
+    expect(client.node('factory-panel-invite').hidden).toBe(false);
+    expect(client.node('factory-btn-mint-invite').disabled).toBe(false);
+    expect(client.text()).not.toContain('SECRET-');
+    await client.node('factory-btn-mint-invite').dispatch('click');
+    expect(client.node('factory-join-command').value).toMatch(/^postbox join /);
   });
 });
