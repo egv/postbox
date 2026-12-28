@@ -50,9 +50,10 @@ import {
   type VerificationBundleReadOutput,
   type VerificationBundleUploadOutput,
 } from '../contracts/runner-pool';
-import { parseSharedInput, sharedDefinition } from '../contracts/shared';
+import { parseSharedInput } from '../contracts/shared';
 import { systemClock, type Clock } from '../domain/clock';
 import { PostboxError } from '../domain/errors';
+import { hasSharedScopeAuthority } from './shared-authorization';
 import {
   activeOrClearedRecheckForTask,
   boundActiveRecheckForCandidate,
@@ -96,6 +97,7 @@ import {
 import { canonicalCrewPayload, type Store } from '../store/store';
 import type { BusService } from './bus';
 import { sharedServiceAccess } from './shared-access';
+import { resolveSharedDesignAuthorization } from './shared-design-authorization';
 import {
   pendingBulletinBatch,
   restoreBulletins,
@@ -2901,34 +2903,13 @@ export class PoolInvitesService {
     scope: SharedScopeRecord,
     runId: string,
   ): SharedDesignAuthorization | undefined {
-    const entry = this.options.shared.acceptedDesigns?.find(
-      (candidate) => candidate.receiptId === scope.acceptedDesignReceiptId,
-    );
-    if (
-      !entry ||
-      !Value.Check(sharedDefinition('AcceptedDesignEntry'), entry) ||
-      !entry.enabled ||
-      !entry.authorizedScopeIds.includes(scope.scopeId) ||
-      entry.receipt.id !== entry.receiptId ||
-      entry.receipt.decision !== 'SHIP' ||
-      entry.receipt.authorMemberId === entry.receipt.reviewerMemberId ||
-      !entry.receipt.validatedByOperatorId ||
-      !Number.isSafeInteger(entry.registryRevision) ||
-      entry.registryRevision < 0
-    )
-      return undefined;
-    return {
-      receiptId: entry.receiptId,
-      manifestDigest: entry.receipt.manifestDigest,
-      registryRevision: entry.registryRevision,
-      scopeId: scope.scopeId,
+    return resolveSharedDesignAuthorization(
+      this.options.store,
+      this.tenantId,
+      this.options.shared,
+      scope,
       runId,
-      designRunId: entry.receipt.runId,
-      designTaskId: entry.receipt.taskId,
-      designTaskAttempt: entry.receipt.attempt,
-      reviewerMemberId: entry.receipt.reviewerMemberId,
-      decision: 'SHIP',
-    };
+    );
   }
 
   private assertPlanningAuthority(
@@ -5619,15 +5600,9 @@ fi
 `;
   }
 
-  /** Scope membership plus current repository identity: the boundary `create` enforces. */
+  /** Resolve scope authority only after authenticating the current operator credential. */
   private operatorOwns(operator: SharedCredential, scope: SharedScopeRecord): boolean {
-    return (
-      operator.scopeIds.includes(scope.scopeId) &&
-      operator.repositories.some(
-        ({ installationId, repositoryId }) =>
-          installationId === scope.installationId && repositoryId === scope.repositoryId,
-      )
-    );
+    return hasSharedScopeAuthority(this.options.store, this.tenantId, operator, scope);
   }
 
   /** Authority over a scope, resolved once per scope for the lifetime of one call. */
