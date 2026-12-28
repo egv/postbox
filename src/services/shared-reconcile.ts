@@ -1056,7 +1056,6 @@ export class SharedReconciler {
       save();
     }
     // A signed positive hint can be independently revalidated even when a full scan is partial.
-    if (scanError instanceof GitHubFailure && scanError.code === 'RATE_LIMITED') throw scanError;
     for (const hint of hints) if (hint.issue) add(hint.issue.id, hint.issue.number);
     // Keep only the captured queued deliveries, including those retained for another scope.
     // Arrivals during this evaluation are still unseen and will wake the next pass.
