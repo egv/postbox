@@ -2,6 +2,7 @@ import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as gitGuards from '../../src/adapters/git-guards';
 import type { ProviderDriver } from '../../src/adapters/providers/types';
 import {
   SharedRunner,
@@ -31,6 +32,7 @@ interface RunnerInternals {
   reconcilePublications(): Promise<boolean>;
   startExecution: SharedRunner['startExecution'];
   turnkeyPrompt: SharedRunner['turnkeyPrompt'];
+  postPublication: SharedRunner['postPublication'];
 }
 
 async function fixture(overnight?: RunnerOptions['overnight']) {
@@ -211,6 +213,196 @@ afterEach(async () => {
   await Promise.all(runners.splice(0).map((runner) => runner.stop()));
   vi.restoreAllMocks();
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+async function delayedAwareness(f: Awaited<ReturnType<typeof fixture>>) {
+  const entered = deferred<void>();
+  const released = deferred<void>();
+  const target = {
+    runId: 'published-run',
+    taskId: 'published-task',
+    attempt: 0,
+    sourceDigest: 'c'.repeat(64),
+    baseSha,
+    reviewedSha,
+  };
+  const fallback = f.call.getMockImplementation()!;
+  f.call.mockImplementation(async (operation, body) => {
+    if (operation === 'pool_publication')
+      return { ...target, integratedSha: reviewedSha, state: 'published' };
+    if (operation === 'blackboard') {
+      entered.resolve();
+      await released.promise;
+      return { scopeId: 'scope-1', entries: [{ runId: 'peer', state: 'executing' }] };
+    }
+    return fallback(operation, body);
+  });
+  const git = vi.spyOn(gitGuards, 'runGit').mockRejectedValue(new Error('Git unavailable'));
+  const publishing = f.internal.postPublication(
+    target,
+    { kind: 'integrated', integrationSha: reviewedSha },
+    f.slot.repositoryPath,
+  );
+  await entered.promise;
+  return { publishing, release: () => released.resolve(), git };
+}
+
+describe('shared runner publication awareness lifecycle', () => {
+  it('keeps overnight supervision alive until awareness finishes, then starts idle grace', async () => {
+    const f = await fixture({ enabled: true, idleGraceMs: 100 });
+    const scan = await delayedAwareness(f);
+    try {
+      await f.runner.step();
+      f.advance(100);
+      await f.runner.step();
+      expect(await f.runner.finishOvernight()).toBe(false);
+      scan.release();
+      await scan.publishing;
+      await f.runner.settle();
+      await f.runner.step();
+      expect(await f.runner.finishOvernight()).toBe(false);
+      f.advance(100);
+      await f.runner.step();
+      expect(await f.runner.finishOvernight()).toBe(true);
+    } finally {
+      scan.release();
+      await scan.publishing;
+    }
+  });
+
+  it('drains awareness on stop without starting more Git work after shutdown', async () => {
+    const f = await fixture();
+    const scan = await delayedAwareness(f);
+    let stopped = false;
+    const stopping = f.runner.stop().then(() => {
+      stopped = true;
+    });
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(stopped).toBe(false);
+      scan.release();
+      await Promise.all([stopping, scan.publishing]);
+      expect(stopped).toBe(true);
+      expect(scan.git).not.toHaveBeenCalled();
+      expect(f.call.mock.calls.filter(([operation]) => operation === 'conflict_report')).toEqual(
+        [],
+      );
+    } finally {
+      scan.release();
+      await Promise.all([stopping, scan.publishing]);
+    }
+  });
+
+  it('does not rebind delayed awareness to a replacement session', async () => {
+    const f = await fixture();
+    const scan = await delayedAwareness(f);
+    try {
+      f.internal.session = { sessionId: 'replacement', generation: 2, roles: ['worker'] };
+      scan.release();
+      await scan.publishing;
+      await f.runner.settle();
+      expect(scan.git).not.toHaveBeenCalled();
+      expect(f.call.mock.calls.filter(([operation]) => operation === 'conflict_report')).toEqual(
+        [],
+      );
+    } finally {
+      scan.release();
+      await scan.publishing;
+    }
+  });
+
+  it('reconnects a stale session without waiting for its pending awareness', async () => {
+    const f = await fixture();
+    // Obtain the actual coordinator error through the runner's HTTP parser,
+    // while keeping the coordinator response entirely in process.
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          code: 'STALE_ASSIGNMENT',
+          message: 'Session superseded',
+          correlationId: 'stale-session',
+        }),
+        { status: 409 },
+      ),
+    );
+    const actualCall = (SharedRunner.prototype as unknown as Pick<RunnerInternals, 'call'>).call;
+    const stale = await actualCall.call(f.runner, 'heartbeat', {}).catch((error: unknown) => error);
+    fetch.mockRestore();
+    expect(stale).toMatchObject({ code: 'STALE_ASSIGNMENT' });
+    const scan = await delayedAwareness(f);
+    const fallback = f.call.getMockImplementation()!;
+    f.call.mockImplementation(async (operation, body) => {
+      if (operation === 'heartbeat') throw stale;
+      if (operation === 'host_register')
+        return {
+          sessionId: 'replacement',
+          generation: 2,
+          scopeId: f.runner.config.scopeId,
+          hostId: f.runner.config.hostId,
+          agentId: f.runner.config.agentId,
+          roles: ['worker'],
+        };
+      return fallback(operation, body);
+    });
+    f.advance(15_000);
+    let reconnected = false;
+    const stepping = f.runner.step().then(() => {
+      reconnected = true;
+    });
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(reconnected).toBe(true);
+      expect(f.internal.session.sessionId).toBe('replacement');
+      expect(f.runner.events).toContainEqual(
+        expect.objectContaining({ event: 'reconnecting', sessionId: 'session-1' }),
+      );
+      scan.release();
+      await scan.publishing;
+      await f.runner.settle();
+      expect(scan.git).not.toHaveBeenCalled();
+    } finally {
+      scan.release();
+      await Promise.all([stepping, scan.publishing]);
+    }
+  });
+
+  it('settles awareness that begins after an in-flight execution completes', async () => {
+    const f = await fixture();
+    const executionReady = deferred<void>();
+    const scanReady = deferred<Awaited<ReturnType<typeof delayedAwareness>>>();
+    f.job.execution = (async () => {
+      await executionReady.promise;
+      const scan = await delayedAwareness(f);
+      scanReady.resolve(scan);
+      await scan.publishing;
+    })();
+    f.internal.jobs.set(f.job.assignment.assignmentId, f.job);
+    let settled = false;
+    const settling = f.runner.settle().then(() => {
+      settled = true;
+    });
+    executionReady.resolve();
+    const scan = await scanReady.promise;
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(settled).toBe(false);
+      scan.release();
+      await settling;
+      expect(scan.git).toHaveBeenCalled();
+      expect(settled).toBe(true);
+    } finally {
+      scan.release();
+      await settling;
+    }
+  });
 });
 
 describe('shared runner inactive lease reconciliation', () => {

@@ -18,3 +18,12 @@ function resolve(value: unknown): unknown {
 export const PlannerPactResponseSchema = resolve(
   sharedSchemaDefinitions.PlannerPactResponse,
 ) as TSchema;
+
+/** Bulletin observation content only; the runner supplies the immutable batch binding. */
+export const PlannerBulletinResponseSchema = resolve(
+  sharedSchemaDefinitions.PlannerBulletinResponse,
+) as TSchema;
+
+export function plannerCoordinationResponseSchema(kind?: 'pact' | 'bulletin'): TSchema {
+  return kind === 'bulletin' ? PlannerBulletinResponseSchema : PlannerPactResponseSchema;
+}

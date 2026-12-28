@@ -25,6 +25,7 @@ import {
   preserveCandidateArtifact,
 } from '../src/adapters/candidate-preservation';
 import { WorktreeSlotPool } from '../src/adapters/worktree-slots';
+import * as gitGuards from '../src/adapters/git-guards';
 import {
   SharedRunner,
   collectSourceManifest,
@@ -38,6 +39,7 @@ import { sharedDefinition } from '../src/contracts/shared';
 import { buildApp } from '../src/http/app';
 import { registerPoolJoinRoutes } from '../src/http/routes/pool-join';
 import { PoolInvitesService } from '../src/services/pool-invites';
+import { buildCrossCrewSummary } from '../src/services/mission-control';
 import { canonicalCrewPayload } from '../src/store/store';
 import { coordinationHarness } from './helpers/shared-026.coordination';
 import { inProcessApp, inProcessFetch } from './helpers/in-process-fetch';
@@ -508,6 +510,605 @@ it('rescues a killed runner’s one-slot checkout before claiming work in anothe
     await f.close();
   }
 }, 30_000);
+
+it.each([
+  'ship',
+  'recovered publication',
+  'fetch failure',
+  'probe failure',
+  'report failure',
+  'blackboard failure',
+] as const)(
+  'post-publication peer awareness after %s',
+  async (scenario) => {
+    const f = await fixture(false, { inProcess: true });
+    const dispatch = globalThis.fetch;
+    const reports: Record<string, unknown>[] = [];
+    const probes: Array<{ sha: string; peerIds: string[] }> = [];
+    const fetched: string[] = [];
+    const trackingBefore = new Map<string, string>();
+    const hasLaterPeer = ['fetch failure', 'probe failure', 'report failure'].includes(scenario);
+    let loseResponse = true;
+    try {
+      const baseSha = await git(f.repository, 'rev-parse', 'HEAD');
+      const metadata = f.h.store.getSharedRun(tenant, f.h.runId)!;
+      const run = f.h.store.getCrewRun(tenant, f.h.runId)!;
+      const peerRunId = 'conflicting-peer';
+      for (const id of [
+        peerRunId,
+        'clean-peer',
+        'unpushed-peer',
+        'terminal-peer',
+        'other-scope-peer',
+        ...(hasLaterPeer ? ['later-peer'] : []),
+      ]) {
+        const actorId = `planner-${id}`;
+        f.h.store.insertActor({
+          id: actorId,
+          tenantId: tenant,
+          displayName: actorId,
+          kind: 'agent',
+          createdAt: run.createdAt,
+        });
+        f.h.store.insertCrewRun({
+          ...run,
+          id,
+          state: id === 'terminal-peer' ? 'done' : 'executing',
+        });
+        f.h.store.putSharedRun({
+          ...metadata,
+          runId: id,
+          scopeId: id === 'other-scope-peer' ? 'other-scope' : 'scope',
+          parentIssueId: id,
+          taskLabels: {},
+          coordination: {
+            ...metadata.coordination!,
+            coordinatorActorId: actorId,
+            invitations: [],
+            assignments: [],
+            outcomes: [],
+            reviewBindings: [],
+          },
+        });
+      }
+      await writeFile(join(f.repository, 'tracked.txt'), 'peer same-line change\n');
+      await writeFile(join(f.repository, 'integrated-only.txt'), 'peer addition\n');
+      await git(f.repository, 'add', '.');
+      await git(f.repository, 'commit', '-m', 'Peer change');
+      const peerSha = await git(f.repository, 'rev-parse', 'HEAD');
+      for (const id of [
+        peerRunId,
+        'terminal-peer',
+        'other-scope-peer',
+        ...(hasLaterPeer ? ['later-peer'] : []),
+      ])
+        await git(f.repository, 'push', f.remoteUrl, `HEAD:refs/heads/postbox/run-${id}`);
+      await git(f.repository, 'push', f.remoteUrl, `${baseSha}:refs/heads/postbox/run-clean-peer`);
+      const alice = await f.runner(
+        'alice',
+        fakeDriver('claude-code', async (turn) => {
+          await writeFile(join(turn.cwd, 'tracked.txt'), 'published same-line change\n');
+          await git(turn.cwd, 'add', '.');
+          await git(turn.cwd, 'commit', '-m', 'Source change');
+          return {
+            kind: 'completed',
+            sessionId: null,
+            outcome: { outcome: 'completed', checks: [{ name: 'test', status: 'pass' }] },
+          };
+        }),
+      );
+      const bob = await f.runner(
+        'bob',
+        fakeDriver('codex', async () => {
+          const repository = join(f.h.root, 'bob', 'repos', 'owner', 'repo');
+          for (const id of ['clean-peer', 'unpushed-peer'])
+            await git(repository, 'update-ref', `refs/remotes/origin/postbox/run-${id}`, peerSha);
+          await git(repository, 'update-ref', 'refs/heads/postbox/run-unpushed-peer', peerSha);
+          const dirtyPath = join(f.h.root, 'unrelated-dirty-worktree');
+          await git(repository, 'worktree', 'add', '--detach', dirtyPath, baseSha);
+          await writeFile(join(dirtyPath, 'tracked.txt'), 'staged\n');
+          await git(dirtyPath, 'add', '.');
+          await writeFile(join(dirtyPath, 'tracked.txt'), 'unstaged\n');
+          return {
+            kind: 'completed',
+            sessionId: null,
+            outcome: { decision: 'SHIP', feedback: 'Accepted exact source' },
+          };
+        }),
+      );
+      await alice.step();
+      await alice.settle();
+      await git(f.repository, 'checkout', '-B', 'source-sibling', baseSha);
+      await writeFile(join(f.repository, 'integrated-only.txt'), 'published addition\n');
+      await git(f.repository, 'add', '.');
+      await git(f.repository, 'commit', '-m', 'Concurrent source publication');
+      await git(f.repository, 'push', f.remoteUrl, `HEAD:refs/heads/postbox/run-${f.h.runId}`);
+      globalThis.fetch = async (input, init) => {
+        const path = new URL(String(input)).pathname;
+        if (scenario === 'blackboard failure' && path === '/v1/shared/blackboard')
+          throw new Error('injected blackboard outage');
+        if (path === '/v1/shared/conflicts/report') {
+          reports.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+          expect(f.h.store.listReviewsForTask(f.h.ids.a)).toMatchObject([{ decision: 'SHIP' }]);
+          expect(
+            f.h.store.getTaskAttemptGit(tenant, f.h.runId, f.h.ids.a, 0)?.integratedSha,
+          ).toBeTruthy();
+          if (scenario === 'report failure' && reports.at(-1)?.peerRunId === peerRunId)
+            throw new Error('injected reporting outage');
+        }
+        const response = await dispatch(input, init);
+        if (path === '/v1/shared/conflicts/report' && response.ok && loseResponse) {
+          loseResponse = false;
+          throw new Error('conflict report response lost after durable commit');
+        }
+        return response;
+      };
+      const probe = gitGuards.probePeerConflicts;
+      const runGit = gitGuards.runGit;
+      vi.spyOn(gitGuards, 'runGit').mockImplementation(async (repository, args, options) => {
+        if (args[0] === 'fetch') {
+          const peer = args.find((arg) => arg.startsWith('+refs/heads/postbox/run-'));
+          if (peer) {
+            if (!trackingBefore.has(repository)) {
+              await git(
+                repository,
+                'config',
+                'remote.origin.fetch',
+                '+refs/heads/*:refs/remotes/origin/*',
+              );
+              trackingBefore.set(
+                repository,
+                await git(repository, 'for-each-ref', 'refs/remotes/origin/'),
+              );
+            }
+            fetched.push(peer);
+          }
+        }
+        if (
+          scenario === 'fetch failure' &&
+          args[0] === 'fetch' &&
+          args.some((arg) => arg.includes('refs/heads/postbox/run-conflicting-peer:'))
+        )
+          throw new Error('injected peer fetch outage');
+        return runGit(repository, args, options);
+      });
+      vi.spyOn(gitGuards, 'probePeerConflicts').mockImplementation(
+        async (repository, sha, peers) => {
+          const dirtyPath = join(f.h.root, 'unrelated-dirty-worktree');
+          const snapshot = async () => ({
+            worktrees: await git(repository, 'worktree', 'list', '--porcelain'),
+            index: await readFile(await git(dirtyPath, 'rev-parse', '--git-path', 'index')),
+            status: await git(dirtyPath, 'status', '--porcelain'),
+            contents: await readFile(join(dirtyPath, 'tracked.txt'), 'utf8'),
+          });
+          expect(await git(repository, 'rev-parse', '--is-bare-repository')).toBe('true');
+          expect(f.h.store.listReviewsForTask(f.h.ids.a)).toMatchObject([{ decision: 'SHIP' }]);
+          expect(f.h.store.getTaskAttemptGit(tenant, f.h.runId, f.h.ids.a, 0)?.integratedSha).toBe(
+            sha,
+          );
+          const before = await snapshot();
+          probes.push({ sha, peerIds: peers.map((peer) => peer.runId) });
+          if (scenario === 'probe failure' && peers.some((peer) => peer.runId === peerRunId))
+            throw new Error('injected probe failure');
+          const result = await probe(repository, sha, peers);
+          expect(await snapshot()).toEqual(before);
+          return result;
+        },
+      );
+      if (scenario === 'recovered publication') f.failNextConfirmation();
+      await bob.step();
+      await bob.settle();
+      let publisher = bob;
+      if (scenario === 'recovered publication') {
+        await bob.stop();
+        publisher = await f.runner(
+          'bob',
+          fakeDriver('codex', async () => {
+            throw new Error('recovery must reuse accepted review');
+          }),
+          { postboxHome: join(f.h.root, 'recovery-host') },
+        );
+        await publisher.step();
+        await publisher.settle();
+      }
+      for (const [repository, before] of trackingBefore) {
+        expect(await git(repository, 'for-each-ref', 'refs/remotes/origin/')).toBe(before);
+        expect(await git(repository, 'for-each-ref', 'refs/postbox/peer-probes/')).toBe('');
+      }
+      expect(f.h.store.listReviewsForTask(f.h.ids.a)).toMatchObject([{ decision: 'SHIP' }]);
+      expect(publisher.events).toContainEqual(
+        expect.objectContaining({ event: 'publication_confirmed' }),
+      );
+      const publication = f.h.store.getTaskAttemptGit(tenant, f.h.runId, f.h.ids.a, 0)!;
+      expect(publication.integratedSha).not.toBe(publication.reviewedSha);
+      expect(await git(f.remoteUrl, 'rev-parse', `refs/heads/postbox/run-${f.h.runId}`)).toBe(
+        publication.integratedSha,
+      );
+      for (const excluded of [f.h.runId, 'terminal-peer', 'other-scope-peer'])
+        expect(fetched.some((ref) => ref.startsWith(`+refs/heads/postbox/run-${excluded}:`))).toBe(
+          false,
+        );
+      if (scenario.endsWith(' failure')) {
+        const stage = scenario.split(' ')[0];
+        expect(publisher.events).toContainEqual(
+          expect.objectContaining({ event: 'peer_conflict_probe_failed', stage }),
+        );
+        if (hasLaterPeer) {
+          expect(
+            f.h.store.getSharedRun(tenant, f.h.runId)?.crossCrewConflictWarnings,
+          ).toMatchObject([
+            { peerRunId: 'later-peer', paths: ['integrated-only.txt', 'tracked.txt'] },
+          ]);
+          expect(
+            f.h.store.getSharedRun(tenant, 'later-peer')?.crossCrewConflictWarnings,
+          ).toMatchObject([
+            { peerRunId: f.h.runId, paths: ['integrated-only.txt', 'tracked.txt'] },
+          ]);
+          expect(fetched.findIndex((ref) => ref.includes('run-conflicting-peer:'))).toBeLessThan(
+            fetched.findIndex((ref) => ref.includes('run-later-peer:')),
+          );
+        } else
+          expect(
+            f.h.store.getSharedRun(tenant, f.h.runId)?.crossCrewConflictWarnings,
+          ).toBeUndefined();
+        expect(
+          f.h.store.getSharedRun(tenant, peerRunId)?.crossCrewConflictWarnings,
+        ).toBeUndefined();
+        expect(publisher.events).not.toContainEqual(
+          expect.objectContaining({ event: 'publication_deferred' }),
+        );
+        const failedReports = reports.filter((report) => report.peerRunId === peerRunId);
+        if (scenario === 'report failure') {
+          expect(failedReports).toHaveLength(2);
+          expect(failedReports[1]).toEqual(failedReports[0]);
+        } else expect(failedReports).toEqual([]);
+        return;
+      }
+      expect(probes.length).toBeGreaterThan(0);
+      for (const { sha, peerIds } of probes) {
+        expect(sha).toBe(publication.integratedSha);
+        for (const excluded of [f.h.runId, 'terminal-peer', 'other-scope-peer', 'unpushed-peer'])
+          expect(peerIds).not.toContain(excluded);
+      }
+      expect(reports).toHaveLength(2);
+      expect(reports[1]).toEqual(reports[0]);
+      expect(reports[0]).toMatchObject({
+        authority: scenario === 'ship' ? 'review' : 'publication_recovery',
+        integratedSha: publication.integratedSha,
+        reviewedSha: publication.reviewedSha,
+        peerRunId,
+      });
+      const repeated = await dispatch(new URL('/v1/shared/conflicts/report', f.coordinatorUrl), {
+        method: 'POST',
+        headers: { authorization: `Bearer ${tokens.other}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ ...reports[0], requestId: 'duplicate-conflict-report' }),
+      });
+      expect(repeated.status, await repeated.text()).toBe(200);
+      for (const [runId, otherRunId] of [
+        [f.h.runId, peerRunId],
+        [peerRunId, f.h.runId],
+      ]) {
+        const current = f.h.store.getSharedRun(tenant, runId!)!;
+        expect(current.crossCrewConflictWarnings).toEqual([
+          {
+            peerRunId: otherRunId,
+            paths: ['integrated-only.txt', 'tracked.txt'],
+            reportedAt: f.h.clock.now().toISOString(),
+          },
+        ]);
+        const bulletins = current.pendingBulletins!.filter(
+          (row) => row.kind === 'merge_conflict_detected',
+        );
+        expect(bulletins).toHaveLength(1);
+        expect(
+          f.h.store.getMessageByIdempotencyKey(tenant, bulletins[0]!.bulletinId),
+        ).toBeDefined();
+        expect(
+          buildCrossCrewSummary(f.h.store, current, f.h.clock.now().getTime())?.conflictWarnings,
+        ).toEqual(current.crossCrewConflictWarnings);
+      }
+      for (const id of ['clean-peer', 'unpushed-peer', 'terminal-peer', 'other-scope-peer'])
+        expect(f.h.store.getSharedRun(tenant, id)?.crossCrewConflictWarnings).toBeUndefined();
+    } finally {
+      globalThis.fetch = dispatch;
+      vi.restoreAllMocks();
+      await f.close();
+    }
+  },
+  30_000,
+);
+
+it.each(
+  (['ship', 'recovered publication'] as const).flatMap((scenario) =>
+    (['before fetch', 'during fetch'] as const).map((delay) => ({ scenario, delay })),
+  ),
+)(
+  'post-publication peer delays preserve supervisor heartbeats after $scenario ($delay)',
+  async ({ scenario, delay }) => {
+    const originalFetch = globalThis.fetch;
+    const f = await fixture(false, { inProcess: true });
+    const dispatch = globalThis.fetch;
+    const fetchLocked = join(f.h.root, 'peer-fetch-locked');
+    const fetchRelease = join(f.h.root, 'peer-fetch-release');
+    let peerFetchStarted = false;
+    let peerFetchRunning = false;
+    let poolFetchFinished!: (error?: unknown) => void;
+    const poolFetched = new Promise<unknown>((resolve) => {
+      poolFetchFinished = resolve;
+    });
+    let releasePeer!: () => void;
+    let peerStarted!: () => void;
+    let workerStarted!: () => void;
+    let releaseWorker!: () => void;
+    const workerGate = new Promise<void>((resolve) => {
+      releaseWorker = resolve;
+    });
+    let reportFinished!: () => void;
+    const peerGate = new Promise<void>((resolve) => {
+      releasePeer = resolve;
+    });
+    const peerEntered = new Promise<void>((resolve) => {
+      peerStarted = resolve;
+    });
+    const workerEntered = new Promise<void>((resolve) => {
+      workerStarted = resolve;
+    });
+    const reported = new Promise<void>((resolve) => {
+      reportFinished = resolve;
+    });
+    const presence: Array<{ body: Record<string, unknown>; status: number }> = [];
+    const withinTurn = async (turn: Promise<void>) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          turn,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error('supervisor waited for blocked peer fetch')),
+              5000,
+            );
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    try {
+      const metadata = f.h.store.getSharedRun(tenant, f.h.runId)!;
+      const run = f.h.store.getCrewRun(tenant, f.h.runId)!;
+      const peerRunId = 'slow-conflicting-peer';
+      const actorId = `planner-${peerRunId}`;
+      f.h.store.insertActor({
+        id: actorId,
+        tenantId: tenant,
+        displayName: actorId,
+        kind: 'agent',
+        createdAt: run.createdAt,
+      });
+      f.h.store.insertCrewRun({ ...run, id: peerRunId, state: 'executing' });
+      f.h.store.putSharedRun({
+        ...metadata,
+        runId: peerRunId,
+        parentIssueId: peerRunId,
+        taskLabels: {},
+        coordination: {
+          ...metadata.coordination!,
+          coordinatorActorId: actorId,
+          invitations: [],
+          assignments: [],
+          outcomes: [],
+          reviewBindings: [],
+        },
+      });
+      await writeFile(join(f.repository, 'tracked.txt'), 'peer same-line change\n');
+      await git(f.repository, 'add', '.');
+      await git(f.repository, 'commit', '-m', 'Peer change');
+      await git(f.repository, 'push', f.remoteUrl, `HEAD:refs/heads/postbox/run-${peerRunId}`);
+      const alice = await f.runner(
+        'alice',
+        fakeDriver('claude-code', async (turn) => {
+          await writeFile(join(turn.cwd, 'tracked.txt'), 'published same-line change\n');
+          await git(turn.cwd, 'add', '.');
+          await git(turn.cwd, 'commit', '-m', 'Source change');
+          return {
+            kind: 'completed',
+            sessionId: null,
+            outcome: { outcome: 'completed', checks: [{ name: 'test', status: 'pass' }] },
+          };
+        }),
+      );
+      await alice.step();
+      await alice.settle();
+      const driver = fakeDriver('codex', async (turn) => {
+        if (turn.role === 'reviewer')
+          return {
+            kind: 'completed',
+            sessionId: null,
+            outcome: { decision: 'SHIP', feedback: 'Accepted exact source' },
+          };
+        workerStarted();
+        await workerGate;
+        return {
+          kind: 'completed',
+          sessionId: null,
+          outcome: { outcome: 'failed', feedback: 'Stopped fixture worker' },
+        };
+      });
+      let publisher = await f.runner(
+        'bob',
+        driver,
+        {},
+        scenario === 'ship' ? ['reviewer', 'worker'] : ['reviewer'],
+      );
+      if (scenario === 'recovered publication') {
+        f.failNextConfirmation();
+        await publisher.step();
+        await publisher.settle();
+        await publisher.stop();
+        publisher = await f.runner(
+          'bob',
+          driver,
+          { postboxHome: join(f.h.root, 'recovery-host') },
+          ['reviewer', 'worker'],
+        );
+      }
+      globalThis.fetch = async (input, init) => {
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        const response = await dispatch(input, init);
+        if ('activity' in body || 'renewSequence' in body)
+          presence.push({ body, status: response.status });
+        if (new URL(String(input)).pathname === '/v1/shared/conflicts/report') {
+          expect(response.status, await response.clone().text()).toBe(200);
+          reportFinished();
+        }
+        return response;
+      };
+      const runGit = gitGuards.runGit;
+      const hooks = join(f.h.root, 'peer-fetch-hooks');
+      if (delay === 'during fetch') {
+        await mkdir(hooks);
+        // Git invokes this only after taking its real ref lock. Hold that lock
+        // until the next assignment's wildcard fetch has actually finished.
+        await writeFile(
+          join(hooks, 'reference-transaction'),
+          `#!${process.execPath}
+const fs = require('node:fs');
+if (process.argv[2] !== 'prepared') process.exit(0);
+fs.writeFileSync(${JSON.stringify(fetchLocked)}, fs.readFileSync(0, 'utf8'));
+while (!fs.existsSync(${JSON.stringify(fetchRelease)}))
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+`,
+          { mode: 0o755 },
+        );
+      }
+      vi.spyOn(gitGuards, 'runGit').mockImplementation(async (repository, args, options) => {
+        if (
+          args[0] === 'fetch' &&
+          args.some((arg) => arg.startsWith(`+refs/heads/postbox/run-${peerRunId}:`))
+        ) {
+          if (delay === 'before fetch') {
+            peerStarted();
+            await peerGate;
+          } else {
+            peerFetchStarted = true;
+            // Both the scan and the pool must update a previously fetched tip.
+            // A configured refmap also catches opportunistic tracking updates.
+            await git(
+              repository,
+              'config',
+              'remote.origin.fetch',
+              '+refs/heads/*:refs/remotes/origin/*',
+            );
+            await writeFile(join(f.repository, 'tracked.txt'), 'advanced peer same-line change\n');
+            await git(f.repository, 'add', '.');
+            await git(f.repository, 'commit', '-m', 'Advance peer before overlapping fetches');
+            await git(
+              f.repository,
+              'push',
+              f.remoteUrl,
+              `HEAD:refs/heads/postbox/run-${peerRunId}`,
+            );
+            peerFetchRunning = true;
+            try {
+              return await runGit(repository, ['-c', `core.hooksPath=${hooks}`, ...args], options);
+            } finally {
+              peerFetchRunning = false;
+            }
+          }
+        }
+        if (delay === 'during fetch' && args[0] === 'fetch' && peerFetchStarted) {
+          expect(args).toContain('+refs/heads/*:refs/remotes/origin/*');
+          await vi.waitFor(() => expect(fsExistsSync(fetchLocked)).toBe(true), { timeout: 5000 });
+          expect(peerFetchRunning).toBe(true);
+          try {
+            const result = await runGit(repository, args, options);
+            poolFetchFinished();
+            return result;
+          } catch (error) {
+            poolFetchFinished(error);
+            throw error;
+          }
+        }
+        return runGit(repository, args, options);
+      });
+      const firstTurn = publisher.step();
+      const peerBlocked =
+        delay === 'before fetch'
+          ? peerEntered
+          : vi.waitFor(() => expect(fsExistsSync(fetchLocked)).toBe(true), { timeout: 5000 });
+      await withinTurn(peerBlocked).catch((error: unknown) => {
+        throw new Error(JSON.stringify(publisher.events), { cause: error });
+      });
+      expect(publisher.events).toContainEqual(
+        expect.objectContaining({ event: 'publication_confirmed' }),
+      );
+      await withinTurn(firstTurn);
+      await withinTurn(publisher.step());
+      if (delay === 'during fetch') {
+        await withinTurn(poolFetched.then((error) => expect(error).toBeUndefined()));
+        expect(peerFetchRunning).toBe(true);
+        expect(await readFile(fetchLocked, 'utf8')).toContain('refs/');
+      }
+      await withinTurn(workerEntered);
+      const active = () =>
+        f.h.store
+          .getSharedRun(tenant, f.h.runId)!
+          .coordination!.assignments.find(
+            (entry) => entry.taskId === f.h.ids.b && entry.kind === 'work',
+          )!;
+      const assignmentId = active().assignmentId;
+      for (let turn = 0; turn < 4; turn++) {
+        f.h.clock.advanceMs(20_000);
+        await withinTurn(publisher.step());
+        expect(active()).toMatchObject({ assignmentId, state: 'active', renewSequence: turn + 1 });
+        expect(Date.parse(active().leaseExpiresAt)).toBeGreaterThan(f.h.clock.now().getTime());
+      }
+      expect(presence.filter(({ body }) => 'activity' in body)).toHaveLength(4);
+      expect(presence.filter(({ body }) => body.assignmentId === assignmentId)).toHaveLength(4);
+      expect(presence.every(({ status }) => status === 200)).toBe(true);
+      expect(publisher.events).not.toContainEqual(
+        expect.objectContaining({ event: 'reconnecting' }),
+      );
+      releasePeer();
+      await writeFile(fetchRelease, 'release');
+      await withinTurn(reported);
+      for (const [runId, otherRunId] of [
+        [f.h.runId, peerRunId],
+        [peerRunId, f.h.runId],
+      ])
+        expect(f.h.store.getSharedRun(tenant, runId!)!.crossCrewConflictWarnings).toMatchObject([
+          { peerRunId: otherRunId, paths: ['tracked.txt'] },
+        ]);
+      expect(publisher.events).not.toContainEqual(
+        expect.objectContaining({ event: 'peer_conflict_probe_failed' }),
+      );
+      releaseWorker();
+      await publisher.stop();
+      const repository = join(
+        f.h.root,
+        scenario === 'ship' ? 'bob' : 'recovery-host',
+        'repos',
+        'owner',
+        'repo',
+      );
+      expect(await git(repository, 'for-each-ref', 'refs/postbox/peer-probes/')).toBe('');
+    } finally {
+      releasePeer();
+      releaseWorker();
+      await writeFile(fetchRelease, 'release');
+      // The in-process routes restore the original fetch when their dispatcher
+      // is installed at close time; leaving our observer here leaks the dispatcher.
+      globalThis.fetch = dispatch;
+      try {
+        await f.close();
+      } finally {
+        vi.restoreAllMocks();
+      }
+    }
+    expect(globalThis.fetch).toBe(originalFetch);
+  },
+  30_000,
+);
 
 function fakeDriver(
   id: ProviderDriver['id'],

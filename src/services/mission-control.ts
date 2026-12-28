@@ -1,3 +1,4 @@
+import { isPublicCrossCrewText, isPublicCrossCrewPath } from '../domain/cross-crew-display';
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { Value } from '@sinclair/typebox/value';
@@ -957,35 +958,19 @@ function isoTimestamp(value: string | null): string | null {
   return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : null;
 }
 
-/**
- * Local optional read contract only: SharedRunRecord currently has no warning
- * producer. A reader may receive crossCrewConflictWarnings with this shape;
- * absent/malformed data is empty. This does not add persistence or protocol fields.
- */
-type SharedRunWithCrossCrewWarnings = SharedRunRecord & {
-  crossCrewConflictWarnings?: Array<{
-    peerRunId: string;
-    paths: string[];
-    reportedAt: string;
-  }>;
-};
+/** Persisted warnings remain untrusted input at the projection boundary. */
 const crossCrewSchemas = CrossCrewSummarySchema.properties;
 // Internal lookup keys follow the shared Id contract, including owner/repository
 // scopes. They are never emitted and must not use display redaction rules.
 const crossCrewLookupKeySchema = sharedDefinition('Id');
-const CROSS_CREW_SENSITIVE_TEXT =
-  /(?:bearer|password|secret|credential|api[_-]?key|access[_-]?token|auth[_-]?token|tok_|gh[pousr]_|github_pat_|(?:^|[.:/_-])sk-|xox[baprs]-|(?:akia|asia)[a-z0-9]{16}|eyJ[a-z0-9_-]*\.[a-z0-9_-]+\.[a-z0-9_-]+)/i;
-const CROSS_CREW_PRIVATE_PATH =
-  /(?:^|\/)(?:\.env(?:\.[^/]*)?|\.git|\.ssh|\.aws|\.npmrc|\.netrc|id_rsa|id_ed25519)(?:\/|$)|\.(?:pem|p12|pfx|key)$/i;
 const crossCrewObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 const crossCrewId = (value: unknown): value is string =>
   Value.Check(crossCrewSchemas.pacts.items.properties.pactId, value) &&
-  !CROSS_CREW_SENSITIVE_TEXT.test(value);
+  isPublicCrossCrewText(value);
 const crossCrewPath = (value: unknown): value is string =>
   Value.Check(crossCrewSchemas.conflictWarnings.items.properties.paths.items, value) &&
-  !CROSS_CREW_SENSITIVE_TEXT.test(value) &&
-  !CROSS_CREW_PRIVATE_PATH.test(value);
+  isPublicCrossCrewPath(value);
 const crossCrewCompare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
 /** Full ISO timestamps only, including calendar validation before UTC normalization. */
@@ -1120,7 +1105,7 @@ export function buildCrossCrewSummary(
     if (Value.Check(crossCrewSchemas.dependencies.items, entry)) dependencies.push(entry);
   }
   const conflictWarnings: CrossCrewSummary['conflictWarnings'] = [];
-  const warnings: unknown = (run as SharedRunWithCrossCrewWarnings).crossCrewConflictWarnings;
+  const warnings: unknown = run.crossCrewConflictWarnings;
   if (Array.isArray(warnings)) {
     for (const warning of warnings) {
       if (!crossCrewObject(warning)) continue;

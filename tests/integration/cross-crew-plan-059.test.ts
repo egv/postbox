@@ -19,6 +19,7 @@ import type {
 } from '../../src/domain/shared';
 import { buildServices } from '../../src/services/container';
 import { HybridPeerArbiter } from '../../src/services/cross-crew';
+import { BULLETIN_MAX_BYTES } from '../../src/services/cross-crew-bulletins';
 import { MemoryStore } from '../../src/store/memory';
 import { SqliteStore } from '../../src/store/sqlite/sqlite-store';
 import type { Store } from '../../src/store/store';
@@ -426,6 +427,115 @@ describe.each(['memory', 'sqlite'] as const)('%s atomic cross-crew planning', (k
     return harness(store, arbiter);
   };
 
+  it('publishes the accepted planning milestone through every relevance route exactly once', async () => {
+    const h = await setup(adapter(() => ({ kind: 'allow' })));
+    h.input.territory = ['src/source'];
+    h.input.contracts = ['SourceApi'];
+    h.seedRun('territory-peer', { territory: ['src/source/api.ts'] });
+    h.seedRun('contract-peer', { territory: ['src/elsewhere'], contracts: ['SourceApi'] });
+    h.seedRun('pact-peer');
+    h.seedRun('dependency-peer');
+    h.seedRun('unrelated', { territory: ['src/unrelated'], contracts: ['OtherApi'] });
+    h.seedRun('foreign-scope', { scopeId: 'elsewhere', contracts: ['SourceApi'] });
+    h.seedRun('foreign-tenant', { tenantId: 'shared:other', contracts: ['SourceApi'] });
+    const now = h.clock.now().toISOString();
+    store.putCrossCrewPact({
+      pactId: 'milestone-pact',
+      tenantId,
+      scopeId: 'scope',
+      proposerRunId: 'local',
+      targetRunId: 'pact-peer',
+      kind: 'shared_contract',
+      terms: { reason: 'Existing shared agreement', contracts: ['ExistingApi'] },
+      state: 'accepted',
+      arbiterMode: 'team_lead',
+      round: 1,
+      expiresAt: '2026-12-20T11:00:00.000Z',
+      createdAt: now,
+      updatedAt: now,
+    });
+    store.putCrossCrewDependency(
+      dependency({ dependentRunId: 'dependency-peer', state: 'satisfied' }),
+    );
+    await h.submit();
+    const expected = ['territory-peer', 'contract-peer', 'pact-peer', 'dependency-peer'];
+    for (const peer of expected)
+      expect(store.getSharedRun(tenantId, peer)?.bulletins?.entries).toEqual([
+        expect.objectContaining({
+          sourceRunId: 'local',
+          targetRunId: peer,
+          kind: 'peer_planned',
+          paths: ['src/source'],
+        }),
+      ]);
+    const published = expected.map((peer) => store.getSharedRun(tenantId, peer)?.bulletins);
+    await h.submit();
+    expect(expected.map((peer) => store.getSharedRun(tenantId, peer)?.bulletins)).toEqual(
+      published,
+    );
+    for (const peer of ['local', 'peer', 'unrelated', 'foreign-scope'])
+      expect(store.getSharedRun(tenantId, peer)?.bulletins).toBeUndefined();
+    expect(store.getSharedRun('shared:other', 'foreign-tenant')?.bulletins).toBeUndefined();
+  });
+
+  it('does not publish a planning milestone for a rejected plan', async () => {
+    const h = await setup();
+    h.seedRun('territory-peer', { territory: ['src/source'] });
+    h.input.territory = ['src/source'];
+    h.input.expectedRevision += 1;
+    await expect(h.submit()).rejects.toMatchObject({ code: 'STALE_REVISION' });
+    expect(store.getSharedRun(tenantId, 'territory-peer')?.bulletins).toBeUndefined();
+  });
+
+  it('accepts a large plan with a bounded milestone while routing through omitted paths', async () => {
+    const h = await setup(adapter(() => ({ kind: 'allow' })));
+    const tasks = Array.from({ length: 25 }, (_, index) =>
+      task(`component-${index}`, {
+        territory: Array.from(
+          { length: 5 },
+          (_, file) =>
+            `src/components/billing/subscriptions/generated/interfaces/customer/account-${String(index).padStart(3, '0')}-field-${file}.ts`,
+        ),
+      }),
+    );
+    const paths = tasks.flatMap((entry) => entry.territory!);
+    h.input.tasks = [
+      ...tasks,
+      task('integration', {
+        integration: true,
+        dependsOn: tasks.map((entry) => entry.key),
+        territory: [],
+      }),
+    ];
+    h.seedRun('last-path-peer', { territory: [paths.at(-1)!] });
+    h.seedRun('unrelated', { territory: ['src/unrelated'] });
+
+    const response = await h.submit();
+    const metadata = store.getSharedRun(tenantId, 'local')!;
+    expect(store.getCrewRun(tenantId, 'local')?.state).toBe('executing');
+    expect(store.listTasks('local')).toHaveLength(26);
+    expect(
+      Object.values(metadata.taskLabels)
+        .flatMap((label) => label.territory ?? [])
+        .sort(),
+    ).toEqual([...paths].sort());
+    const aggregate = store.getSharedRun(tenantId, 'last-path-peer')!.bulletins!;
+    expect(aggregate.entries).toEqual([
+      expect.objectContaining({ kind: 'peer_planned', sourceRunId: 'local' }),
+    ]);
+    expect(Buffer.byteLength(JSON.stringify(aggregate), 'utf8')).toBeLessThanOrEqual(
+      BULLETIN_MAX_BYTES,
+    );
+    expect(aggregate.paths.length).toBeLessThan(paths.length);
+    expect(aggregate.paths).not.toContain(paths.at(-1));
+    expect(aggregate.paths.every((path) => paths.includes(path))).toBe(true);
+    expect(store.getSharedRun(tenantId, 'unrelated')!.bulletins).toBeUndefined();
+
+    expect(await h.submit()).toEqual(response);
+    expect(store.listTasks('local')).toHaveLength(26);
+    expect(store.getSharedRun(tenantId, 'last-path-peer')!.bulletins).toEqual(aggregate);
+  });
+
   it.each(['sequence', 'deduplicate'] as const)(
     'persists %s using native task IDs and leaves unrelated work ready',
     async (kind) => {
@@ -524,7 +634,13 @@ describe.each(['memory', 'sqlite'] as const)('%s atomic cross-crew planning', (k
     expect(store.listTaskDecisions(tenantId, 'local')).toContainEqual(
       expect.objectContaining({ taskId: null, decisionClass: 'B', decidedBy: 'cross-crew:hybrid' }),
     );
-    expect(store.getSharedRun(tenantId, 'peer')).toEqual(peerBefore);
+    expect(store.getSharedRun(tenantId, 'peer')).toEqual({
+      ...peerBefore,
+      bulletins: expect.objectContaining({
+        entries: [expect.objectContaining({ kind: 'peer_planned', sourceRunId: 'local' })],
+      }),
+      pendingBulletins: [expect.objectContaining({ kind: 'peer_planned', sourceRunId: 'local' })],
+    });
     expect(store.listTasks('peer')).toEqual(peerTasksBefore);
   });
 

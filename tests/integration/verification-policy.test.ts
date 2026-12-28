@@ -2597,11 +2597,11 @@ describe.each(['memory', 'sqlite'] as const)(
     it('keeps legacy payloads identical for non-opted-in scopes and preserves HTTP/MCP parity on scope_put, status, plan, and change_amend', async () => {
       const h = await e2eHarness(kind);
       try {
-        // 21 original shared tools, blackboard, 4 verification tools, and 2 pact tools.
-        expect(sharedCatalog).toHaveLength(28);
+        // 21 original shared tools, blackboard, 4 verification tools, 2 pact tools, bulletin completion, and conflict reporting.
+        expect(sharedCatalog).toHaveLength(30);
         const listed = await h.operator.listTools();
-        // Operator bridge also exposes the 2 pool bundle tools (28 + 2 = 30).
-        expect(listed.tools).toHaveLength(30);
+        // Operator bridge also exposes the 2 pool bundle tools (30 + 2 = 32).
+        expect(listed.tools).toHaveLength(32);
         expect(listed.tools.map((t) => t.name).sort()).toEqual(
           [
             ...sharedCatalog.map((t) => t.name),

@@ -45,8 +45,13 @@ type PlanningAssignment = {
 };
 type PlanningClaimInput = Extract<SharedClaimInput, { kind: 'planning' }>;
 
-export async function pactHarness(kind: 'memory' | 'sqlite' = 'memory') {
-  let store: Store = kind === 'memory' ? new MemoryStore() : new SqliteStore(':memory:');
+export async function pactHarness(kind: 'memory' | 'sqlite' | Store = 'memory') {
+  let store: Store =
+    typeof kind === 'string'
+      ? kind === 'memory'
+        ? new MemoryStore()
+        : new SqliteStore(':memory:')
+      : kind;
   const clock = new FakeClock(new Date('2026-12-20T12:00:00.000Z'));
   const workspaces = [workspace, { ...workspace, id: 'planner-2' }, { ...workspace, id: 'worker' }];
   const manifestDigest = hash('accepted design');
@@ -112,7 +117,7 @@ export async function pactHarness(kind: 'memory' | 'sqlite' = 'memory') {
     verifyRepository: async () => identity,
     github: github as SharedConfiguration['github'],
   };
-  const services = buildServices(
+  let services = buildServices(
     { ...loadConfig({ AUTH_MODE: 'local' }), listenerProfile: 'shared', shared: config },
     store,
     clock,
@@ -120,11 +125,12 @@ export async function pactHarness(kind: 'memory' | 'sqlite' = 'memory') {
   let service = services.shared!;
   const restart = (nextStore = store) => {
     store = nextStore;
-    service = buildServices(
+    services = buildServices(
       { ...loadConfig({ AUTH_MODE: 'local' }), listenerProfile: 'shared', shared: config },
       store,
       clock,
-    ).shared!;
+    );
+    service = services.shared!;
   };
   await service.execute('scope_put', tokens.operator, scopeInput());
   await service.execute('scope_put', tokens.operator, {
@@ -309,15 +315,21 @@ export async function pactHarness(kind: 'memory' | 'sqlite' = 'memory') {
     action: 'accept',
   });
   return {
-    store,
+    get store() {
+      return store;
+    },
     clock,
-    services,
+    get services() {
+      return services;
+    },
     taskId,
     proposeInput,
     claimResponse,
     respondInput,
     newerAssignment,
-    bus: services.bus,
+    get bus() {
+      return services.bus;
+    },
     config,
     get service() {
       return service;

@@ -97,6 +97,11 @@ import { canonicalCrewPayload, type Store } from '../store/store';
 import type { BusService } from './bus';
 import { sharedServiceAccess } from './shared-access';
 import {
+  pendingBulletinBatch,
+  restoreBulletins,
+  sameBulletinBatch,
+} from './shared/shared-coordination-queue';
+import {
   computeWaitingCandidateProofDigest,
   deriveStageChecksWithActualPaths,
   evaluateWaitingCandidateBaseAuthoritySync,
@@ -2400,7 +2405,9 @@ export class PoolInvitesService {
         );
       const work = assignment.kind === 'work' && task;
       const qa = assignment.kind === 'qa';
-      const pactCoordination = assignment.kind === 'coordination';
+      const coordinationAssignment = assignment.kind === 'coordination';
+      const bulletinCoordination =
+        coordinationAssignment && assignment.coordinationKind === 'bulletin';
       const taskState = work
         ? this.workCanResume(
             task,
@@ -2445,11 +2452,17 @@ export class PoolInvitesService {
       }
       if (work) store.updateTask({ ...work, state: taskState, claimedBy: null, updatedAt: at });
       if (assignment.kind === 'planning') metadata.planningState = planningState;
+      if (coordinationAssignment) restoreBulletins(metadata, assignment);
 
       const correlationId = input.correlationId ?? newCorrelationId();
       if (taskState !== 'blocked') {
-        const target = pactCoordination
-          ? { pactId: assignment.pactId, pactRound: assignment.pactRound }
+        const target = coordinationAssignment
+          ? bulletinCoordination
+            ? {
+                coordinationKind: 'bulletin' as const,
+                bulletinBatch: pendingBulletinBatch(metadata)!,
+              }
+            : { pactId: assignment.pactId, pactRound: assignment.pactRound }
           : qa
             ? {
                 attempt: assignment.attempt,
@@ -2468,7 +2481,7 @@ export class PoolInvitesService {
                 }
               : { planningAttempt: metadata.planningAttempt };
         const label = task && metadata.taskLabels[task.id]!;
-        const kind = pactCoordination
+        const kind = coordinationAssignment
           ? 'coordination_request'
           : qa
             ? 'qa_available'
@@ -2500,8 +2513,10 @@ export class PoolInvitesService {
                 kind,
                 summary: label
                   ? label.title
-                  : pactCoordination
-                    ? 'Respond to peer pact'
+                  : coordinationAssignment
+                    ? bulletinCoordination
+                      ? 'Review peer bulletins'
+                      : 'Respond to peer pact'
                     : qa
                       ? 'Verify integrated run'
                       : 'Scoped planning',
@@ -2560,8 +2575,13 @@ export class PoolInvitesService {
         assignmentId: assignment.assignmentId,
         retryCost: 0,
         quota,
-        ...(pactCoordination
-          ? { pactId: assignment.pactId!, pactRound: assignment.pactRound! }
+        ...(coordinationAssignment
+          ? bulletinCoordination
+            ? {
+                coordinationKind: 'bulletin' as const,
+                bulletinBatch: assignment.bulletinBatch!,
+              }
+            : { pactId: assignment.pactId!, pactRound: assignment.pactRound! }
           : input.taskId !== undefined && input.attempt !== undefined
             ? { taskId: input.taskId, attempt: input.attempt, taskState }
             : { planningAttempt: metadata.planningAttempt, planningState }),
@@ -2657,16 +2677,24 @@ export class PoolInvitesService {
   private currentAssignment(credential: SharedCredential, input: AssignmentAuthority, now: number) {
     const planning = input.planningAttempt !== undefined;
     const pactCoordination = input.pactId !== undefined || input.pactRound !== undefined;
+    const bulletinCoordination = input.coordinationKind === 'bulletin';
+    const coordinationTarget = pactCoordination || bulletinCoordination;
     if (
-      pactCoordination
-        ? !input.pactId ||
-          input.pactRound === undefined ||
+      bulletinCoordination
+        ? !input.bulletinBatch ||
+          pactCoordination ||
           planning ||
           input.taskId !== undefined ||
           input.attempt !== undefined
-        : planning
-          ? input.taskId !== undefined || input.attempt !== undefined
-          : input.taskId === undefined || input.attempt === undefined
+        : pactCoordination
+          ? !input.pactId ||
+            input.pactRound === undefined ||
+            planning ||
+            input.taskId !== undefined ||
+            input.attempt !== undefined
+          : planning
+            ? input.taskId !== undefined || input.attempt !== undefined
+            : input.taskId === undefined || input.attempt === undefined
     )
       throw new PostboxError('BAD_REQUEST', 'exactly one assignment target is required');
     const { store } = this.options;
@@ -2691,7 +2719,7 @@ export class PoolInvitesService {
       !coordination ||
       !assignment ||
       (assignment.kind === 'planning') !== planning ||
-      (assignment.kind === 'coordination') !== pactCoordination ||
+      (assignment.kind === 'coordination') !== coordinationTarget ||
       !leaseCurrent(assignment, now) ||
       assignment.runId !== input.runId ||
       assignment.scopeId !== scope.scopeId ||
@@ -2742,10 +2770,23 @@ export class PoolInvitesService {
       throw staleAssignment();
     }
     if (assignment.kind === 'coordination') {
+      if (!scope.plannerPoolIds.includes(poolId) || !credential.permissions.includes('plan'))
+        throw staleAssignment();
+      if (bulletinCoordination) {
+        // The winning claim captures arrivals since invitation publication. Its
+        // snapshot is authoritative; the invitation retains its retry identity.
+        if (
+          assignment.coordinationKind !== 'bulletin' ||
+          invitation.coordinationKind !== 'bulletin' ||
+          !sameBulletinBatch(input.bulletinBatch, assignment.bulletinBatch)
+        )
+          throw staleAssignment();
+        return { scope, session, metadata, coordination, assignment, member, invitation };
+      }
       const pact = store.getCrossCrewPact(this.tenantId, scope.scopeId, input.pactId!);
       if (
-        !scope.plannerPoolIds.includes(poolId) ||
-        !credential.permissions.includes('plan') ||
+        assignment.coordinationKind === 'bulletin' ||
+        invitation.coordinationKind === 'bulletin' ||
         input.pactId !== assignment.pactId ||
         input.pactId !== invitation.pactId ||
         input.pactRound !== assignment.pactRound ||

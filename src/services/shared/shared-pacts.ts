@@ -15,6 +15,7 @@ import type {
 } from './shared-context';
 import type { SharedCrossCrewRuntime } from './shared-cross-crew-runtime';
 import type { SharedLeases } from './shared-leases';
+import { coordinationIdentity } from './shared-coordination-queue';
 
 /** Facade-owned callbacks retain credential, assignment and replay boundaries. */
 export interface SharedPactsCollaborators {
@@ -68,7 +69,7 @@ export class SharedPacts {
     if (
       !assignment ||
       (operation === 'pact_respond'
-        ? assignment.kind !== 'coordination'
+        ? assignment.kind !== 'coordination' || assignment.coordinationKind === 'bulletin'
         : !['planning', 'coordination'].includes(assignment.kind))
     )
       throw new PostboxError('STALE_ASSIGNMENT', 'current Planner assignment required');
@@ -86,6 +87,7 @@ export class SharedPacts {
       credential,
       {
         ...input,
+        ...(assignment.kind === 'coordination' ? coordinationIdentity(assignment) : {}),
         planningAttempt: assignment.planningAttempt,
         pactId: response?.pactId ?? assignment.pactId,
         pactRound: response?.expectedRound ?? assignment.pactRound,

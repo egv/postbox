@@ -3,7 +3,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { constants } from 'node:fs';
 import { access, lstat, realpath, stat } from 'node:fs/promises';
 import { delimiter, extname, isAbsolute, join } from 'node:path';
-import { PlannerPactResponseSchema } from '../../contracts/pact-contracts';
+import { plannerCoordinationResponseSchema } from '../../contracts/pact-contracts';
 import { conforms } from '../../contracts/validation';
 import { accumulateTokenUsage, StepRingBuffer } from '../../domain/step-telemetry';
 import type { NativeStepInput, TokenUsageSample } from '../../domain/step-telemetry';
@@ -434,11 +434,16 @@ export function validatedOutcome(
   value: unknown,
   allowNoAction = false,
   mode?: ProviderTurnRequest['mode'],
+  coordinationKind?: ProviderTurnRequest['coordinationKind'],
 ) {
   value = parseOutcomeJson(value);
   const outcome = record(value);
   if (mode === 'coordination') {
-    if (role !== 'planner' || !outcome || !conforms(PlannerPactResponseSchema, outcome))
+    if (
+      role !== 'planner' ||
+      !outcome ||
+      !conforms(plannerCoordinationResponseSchema(coordinationKind), outcome)
+    )
       throw new InvalidProviderOutcome(`${provider} did not return a structured ${role} outcome`);
     return outcome;
   }
@@ -593,7 +598,14 @@ export class StreamingDriver implements ProviderDriver {
           sessionId: session,
           outcome: this.protocol.validateOutcome
             ? this.protocol.validateOutcome(turn, outcome)
-            : validatedOutcome(this.id, turn.role, outcome, turn.allowNoAction, turn.mode),
+            : validatedOutcome(
+                this.id,
+                turn.role,
+                outcome,
+                turn.allowNoAction,
+                turn.mode,
+                turn.coordinationKind,
+              ),
           ...(progress.tokenUsage ? { tokenUsage: progress.tokenUsage } : {}),
         };
       }

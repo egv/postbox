@@ -16,8 +16,10 @@ export interface ProviderTurnRequest {
   cwd: string;
   prompt: string;
   role: ProviderTurnRole;
-  // Planner coordination returns pact decisions instead of plans or child observations.
+  // Planner coordination returns a pact decision or a bulletin observation.
   mode?: 'coordination';
+  // Omission preserves existing pact coordination turns.
+  coordinationKind?: 'pact' | 'bulletin';
   // Internal opt-in allowing observation-only planner turns to return {"action":"no_action"}.
   allowNoAction?: boolean;
   // Supplied by the runner only for an eligible same-task rework.

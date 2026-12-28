@@ -142,7 +142,9 @@ it.each(['scope', 'owner/repository'])(
       });
       shared.dependency('dep-c', { state: 'upstream_failed' });
       shared.dependency('cancelled-dependency', { state: 'cancelled' });
-      const metadata: SharedRunRecord & { crossCrewConflictWarnings: unknown } = {
+      const metadata: Omit<SharedRunRecord, 'crossCrewConflictWarnings'> & {
+        crossCrewConflictWarnings: unknown;
+      } = {
         ...shared.run,
         crossCrewConflictWarnings: [
           {
@@ -163,7 +165,7 @@ it.each(['scope', 'owner/repository'])(
           { peerRunId: 'summary-peer', paths: ['src/bad-time.ts'], reportedAt: 'bad time' },
         ],
       };
-      shared.store.putSharedRun(metadata);
+      shared.store.putSharedRun(metadata as SharedRunRecord);
       const board = await shared.board();
       const snapshot = await shared.snapshot();
       expect(board.statusCode).toBe(200);
@@ -247,11 +249,13 @@ it.each(['memory', 'sqlite'] as const)(
         reportedAt: shared.now,
         message: 'PRIVATE_PEER_PROSE',
       };
-      const metadata: SharedRunRecord & { crossCrewConflictWarnings: unknown } = {
+      const metadata: Omit<SharedRunRecord, 'crossCrewConflictWarnings'> & {
+        crossCrewConflictWarnings: unknown;
+      } = {
         ...shared.run,
         crossCrewConflictWarnings: [rawWarning],
       };
-      shared.store.putSharedRun(metadata);
+      shared.store.putSharedRun(metadata as SharedRunRecord);
       expect(shared.store.getSharedRun(tenant, shared.run.runId)).toMatchObject({
         crossCrewConflictWarnings: [rawWarning],
       });
@@ -311,14 +315,16 @@ it.each(['scope', 'owner/repository'])(
         dependentRunId: 'summary-peer',
         upstreamRunId: 'uninvolved-peer',
       });
-      const metadata: SharedRunRecord & { crossCrewConflictWarnings: unknown } = {
+      const metadata: Omit<SharedRunRecord, 'crossCrewConflictWarnings'> & {
+        crossCrewConflictWarnings: unknown;
+      } = {
         ...shared.run,
         crossCrewConflictWarnings: [
           { peerRunId: 'private-scope-peer', paths: ['src/private.ts'], reportedAt: shared.now },
           { peerRunId: 'private-tenant-peer', paths: ['src/private.ts'], reportedAt: shared.now },
         ],
       };
-      shared.store.putSharedRun(metadata);
+      shared.store.putSharedRun(metadata as SharedRunRecord);
       expect((await shared.board()).json()).toEqual(before);
       const snapshot = await shared.snapshot();
       const own = snapshot
@@ -337,7 +343,7 @@ it.each(['scope', 'owner/repository'])(
       ).toBe(404);
       for (const malformed of [undefined, null, {}, 'private prose', [null, 7, {}]]) {
         metadata.crossCrewConflictWarnings = malformed;
-        shared.store.putSharedRun(metadata);
+        shared.store.putSharedRun(metadata as SharedRunRecord);
         expect((await shared.board()).json()).toEqual(before);
       }
     } finally {
@@ -358,7 +364,9 @@ it('cross-crew summary HTTP bounds arrays, paths and strings and publishes a str
       { length: 30 },
       (_, index) => `src/file-${String(index).padStart(3, '0')}.ts`,
     );
-    const metadata: SharedRunRecord & { crossCrewConflictWarnings: unknown } = {
+    const metadata: Omit<SharedRunRecord, 'crossCrewConflictWarnings'> & {
+      crossCrewConflictWarnings: unknown;
+    } = {
       ...shared.run,
       crossCrewConflictWarnings: Array.from({ length: 60 }, (_, index) => ({
         peerRunId: 'summary-peer',
@@ -366,7 +374,7 @@ it('cross-crew summary HTTP bounds arrays, paths and strings and publishes a str
         reportedAt: new Date(Date.parse(shared.now) - index * 1000).toISOString(),
       })),
     };
-    shared.store.putSharedRun(metadata);
+    shared.store.putSharedRun(metadata as SharedRunRecord);
     shared.pact('x'.repeat(129));
     shared.dependency('y'.repeat(129));
     const summary = (await shared.board()).json().crossCrew;

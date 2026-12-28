@@ -386,6 +386,7 @@ export class ClaudexorDriver implements ProviderDriver {
                 run.output,
                 turn.allowNoAction,
                 turn.mode,
+                turn.coordinationKind,
               ),
               ...(tokenUsage ? { tokenUsage } : {}),
             };

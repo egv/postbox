@@ -511,6 +511,8 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew blackboard acceptanc
       };
       expect(conforms(sharedDefinition('PlannerProposal'), proposal)).toBe(true);
       const peerBefore = h.store.getSharedRun(tenant, runA);
+      const peerRunBefore = h.store.getCrewRun(tenant, runA);
+      const peerTasksBefore = h.store.listTasks(runA);
       await h.runner['reportResult'](job, proposal);
       expect(h.runner.events).toContainEqual(
         expect.objectContaining({ event: 'reported', operation: 'plan' }),
@@ -560,7 +562,30 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew blackboard acceptanc
       expect(view.ownerNeeded).not.toBe(true);
       expect(view).not.toHaveProperty('questions');
       expect(h.store.listInput('question', { tenantId: tenant, runId: runB })).toEqual([]);
-      expect(h.store.getSharedRun(tenant, runA)).toEqual(peerBefore);
+      const peerAfter = h.store.getSharedRun(tenant, runA)!;
+      const bulletin = peerAfter.bulletins?.entries[0];
+      expect(bulletin).toEqual({
+        bulletinId: expect.any(String),
+        scopeId: 'scope',
+        sourceRunId: runB,
+        targetRunId: runA,
+        kind: 'peer_planned',
+        summary: 'Peer plan accepted',
+        paths: ['docs/consumer', 'src/billing/consumer.ts', 'tests/consumer'],
+        createdAt: h.clock.now().toISOString(),
+      });
+      expect(peerAfter).toEqual({
+        ...peerBefore,
+        bulletins: {
+          entries: [bulletin],
+          summary: bulletin!.summary,
+          paths: bulletin!.paths,
+          updatedAt: bulletin!.createdAt,
+        },
+        pendingBulletins: [bulletin],
+      });
+      expect(h.store.getCrewRun(tenant, runA)).toEqual(peerRunBefore);
+      expect(h.store.listTasks(runA)).toEqual(peerTasksBefore);
       expect(h.store.getSharedRun(tenant, runB)!.coordination!.invitations).toContainEqual(
         expect.objectContaining({ kind: 'work', taskId: unrelated, state: 'active' }),
       );
@@ -702,6 +727,8 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew blackboard acceptanc
       });
       const existing = h.store.getSharedRun(tenant, runB)!.taskLabels;
       const peerBefore = h.store.getSharedRun(tenant, runA);
+      const peerRunBefore = h.store.getCrewRun(tenant, runA);
+      const peerTasksBefore = h.store.listTasks(runA);
       const changeRequestId = await h.change(job);
       await h.runner['reportResult'](job, {
         territory: ['./src/billing/', 'src/consumer/'],
@@ -760,7 +787,35 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew blackboard acceptanc
       expect(view.ownerNeeded).not.toBe(true);
       expect(view).not.toHaveProperty('questions');
       expect(h.store.listInput('question', { tenantId: tenant, runId: runB })).toEqual([]);
-      expect(h.store.getSharedRun(tenant, runA)).toEqual(peerBefore);
+      const peerAfter = h.store.getSharedRun(tenant, runA)!;
+      const bulletin = peerAfter.bulletins?.entries[0];
+      expect(bulletin).toEqual({
+        bulletinId: expect.any(String),
+        scopeId: 'scope',
+        sourceRunId: runB,
+        targetRunId: runA,
+        kind: 'peer_contract_changed',
+        summary: 'Peer territory or contracts amended',
+        paths: [
+          'src/billing/adapter.ts',
+          'src/consumer/affected',
+          'src/consumer/integration',
+          'src/consumer/unrelated',
+        ],
+        createdAt: h.clock.now().toISOString(),
+      });
+      expect(peerAfter).toEqual({
+        ...peerBefore,
+        bulletins: {
+          entries: [bulletin],
+          summary: bulletin!.summary,
+          paths: bulletin!.paths,
+          updatedAt: bulletin!.createdAt,
+        },
+        pendingBulletins: [bulletin],
+      });
+      expect(h.store.getCrewRun(tenant, runA)).toEqual(peerRunBefore);
+      expect(h.store.listTasks(runA)).toEqual(peerTasksBefore);
       expect(h.store.listCrewRecords(tenant, runB)).toContainEqual(
         expect.objectContaining({
           kind: 'amendment',

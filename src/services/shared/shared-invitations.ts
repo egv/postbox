@@ -26,9 +26,20 @@ import {
   type WaitingCandidateBaseAuthorityParams,
 } from './shared-verification-proofs';
 import type { WakeupRegistry } from '../wakeup';
+import {
+  coordinationIdentity,
+  pendingBulletinBatch,
+  sameBulletinBatch,
+} from './shared-coordination-queue';
 
 /** Policy and authority stay on the facade; transaction callbacks remain synchronous. */
 export interface SharedInvitationsCollaborators {
+  questionBlocks(metadata: Coordination.SharedRunRecord): boolean;
+  scheduleCoordination?(
+    credential: SharedCredential,
+    metadata: Coordination.SharedRunRecord,
+    correlationId: string,
+  ): void;
   authenticate(bearer: string | undefined): SharedAuthenticationContext;
   authorized<T>(
     credential: SharedCredential,
@@ -121,6 +132,7 @@ export class SharedInvitations {
       | 'getMessage'
       | 'getTask'
       | 'getCrossCrewPact'
+      | 'listCrossCrewPacts'
       | 'listSharedRuns'
       | 'putSharedRun'
       | 'putSharedScope'
@@ -148,6 +160,7 @@ export class SharedInvitations {
         );
         reject(this.collaborators.hasRole(session, role));
         const scope = this.collaborators.scope(credential, input.scopeId);
+        const wakeActors = new Set([session.actorId]);
         const selected = new Map<string, string[]>();
         const add = (actorId: string, messageId: string) => {
           const ids = selected.get(actorId) ?? [];
@@ -158,7 +171,10 @@ export class SharedInvitations {
           .listSharedRuns(this.tenantId)
           .filter((run) => run.scopeId === input.scopeId)) {
           if (!metadata.coordination) continue;
+          if (role === 'planner') wakeActors.add(metadata.coordination.coordinatorActorId);
           this.collaborators.observeLeases(metadata);
+          if (role === 'planner')
+            this.collaborators.scheduleCoordination?.(credential, metadata, input.correlationId);
           for (const invitation of metadata.coordination.invitations) {
             if (invitation.state === 'retired' || this.collaborators.role(invitation.kind) !== role)
               continue;
@@ -328,7 +344,7 @@ export class SharedInvitations {
             this.bus.fetchSelected({ tenantId: this.tenantId, actorId }, messageIds),
           ),
         );
-        return { reads, actorId: session.actorId, pendingBaseChecks };
+        return { reads, actorId: session.actorId, wakeActors: [...wakeActors], pendingBaseChecks };
       });
       const items = (await Promise.all(pending.reads)).flat();
       const verifiedBaseByWcId = new Map<string, { runId: string; driftKey: string }>();
@@ -414,8 +430,7 @@ export class SharedInvitations {
               result.push({
                 ...common,
                 kind: 'coordination_request',
-                pactId: invitation.pactId,
-                pactRound: invitation.pactRound,
+                ...coordinationIdentity(invitation),
               });
             else if (invitation.kind === 'qa')
               result.push({
@@ -588,7 +603,7 @@ export class SharedInvitations {
               ...common,
               kind: body.kind,
               ...(assignment.kind === 'coordination'
-                ? { pactId: assignment.pactId, pactRound: assignment.pactRound }
+                ? coordinationIdentity(assignment)
                 : task
                   ? { taskId: task.id }
                   : { reviewedIntegrationSha: assignment.reviewedIntegrationSha }),
@@ -619,12 +634,16 @@ export class SharedInvitations {
         }
         return batch;
       });
-      return { deliveries, actorId: pending.actorId };
+      return { deliveries, actorId: pending.actorId, wakeActors: pending.wakeActors };
     };
     let result = await read();
     if (result.deliveries.length === 0 && input.waitMs > 0) {
       const controller = new AbortController();
-      const waiting = this.wakeup.wait(result.actorId, input.waitMs, controller.signal);
+      const waiting = Promise.race(
+        result.wakeActors.map((actorId) =>
+          this.wakeup.wait(actorId, input.waitMs, controller.signal),
+        ),
+      );
       try {
         result = await read();
         if (!result.deliveries.length) {
@@ -803,6 +822,7 @@ export class SharedInvitations {
           invitation.kind !== 'coordination' ||
           invitation.assignmentId !== assignment.assignmentId ||
           invitation.sessionId !== assignment.sessionId ||
+          invitation.coordinationKind !== assignment.coordinationKind ||
           invitation.pactId !== assignment.pactId ||
           invitation.pactRound !== assignment.pactRound ||
           (messageId !== invitation.messageId && messageId !== assignment.confirmationMessageId)
@@ -812,10 +832,11 @@ export class SharedInvitations {
           assignment.pactId &&
           this.store.getCrossCrewPact(this.tenantId, metadata.scopeId, assignment.pactId);
         if (
-          !pact ||
-          assignment.pactRound === undefined ||
-          pact.round < assignment.pactRound ||
-          (assignment.pactRound === 1 ? pact.targetRunId : pact.proposerRunId) !== metadata.runId
+          assignment.coordinationKind !== 'bulletin' &&
+          (!pact ||
+            assignment.pactRound === undefined ||
+            pact.round < assignment.pactRound ||
+            (assignment.pactRound === 1 ? pact.targetRunId : pact.proposerRunId) !== metadata.runId)
         )
           throw new PostboxError('STALE_ASSIGNMENT', 'coordination pact binding changed');
         if (assignment.state !== 'completed' || this.currentCoordination(metadata, assignment))
@@ -869,8 +890,18 @@ export class SharedInvitations {
   }
   private currentCoordination(
     metadata: Coordination.SharedRunRecord,
-    identity: { pactId?: string; pactRound?: number },
+    identity: Pick<
+      Coordination.SharedInvitationRecord,
+      'coordinationKind' | 'bulletinBatch' | 'pactId' | 'pactRound'
+    >,
   ): boolean {
+    if (identity.coordinationKind === 'bulletin')
+      return !!metadata.coordination?.assignments.some(
+        (assignment) =>
+          assignment.kind === 'coordination' &&
+          assignment.state === 'active' &&
+          sameBulletinBatch(assignment.bulletinBatch, identity.bulletinBatch),
+      );
     const pact =
       identity.pactId &&
       this.store.getCrossCrewPact(this.tenantId, metadata.scopeId, identity.pactId);
@@ -893,15 +924,45 @@ export class SharedInvitations {
         'STALE_ASSIGNMENT',
         'coordination pact or responding participant changed',
       );
-    return this.publishInvitation(
-      credential,
-      context,
-      'coordination',
-      correlationId,
-      operation,
-      undefined,
-      pact,
-    );
+    return this.scheduleCoordination(credential, context, correlationId, operation);
+  }
+  /** One invitation owns the run's coordination slot; ledgers retain the rest. */
+  scheduleCoordination(
+    credential: SharedCredential,
+    context: SharedRunContext,
+    correlationId: string,
+    operation: SharedOperation,
+  ) {
+    if (
+      context.metadata.reconciliation?.blocked ||
+      ['done', 'failed', 'stopped', 'paused'].includes(context.run.state) ||
+      this.collaborators.questionBlocks(context.metadata) ||
+      context.coordination.invitations.some(
+        (row) => row.kind === 'coordination' && row.state !== 'retired',
+      ) ||
+      context.coordination.assignments.some(
+        (row) => row.kind === 'coordination' && ['active', 'suspect'].includes(row.state),
+      )
+    )
+      return;
+    const pact = this.store
+      .listCrossCrewPacts(this.tenantId, context.scope.scopeId, { runId: context.run.id })
+      .filter((row) =>
+        this.currentCoordination(context.metadata, { pactId: row.pactId, pactRound: row.round }),
+      )
+      .sort(
+        (a, b) => a.createdAt.localeCompare(b.createdAt) || a.pactId.localeCompare(b.pactId),
+      )[0];
+    if (pact || pendingBulletinBatch(context.metadata))
+      this.publishInvitation(
+        credential,
+        context,
+        'coordination',
+        correlationId,
+        operation,
+        undefined,
+        pact,
+      );
   }
   publishInvitation(
     credential: SharedCredential,
@@ -912,15 +973,18 @@ export class SharedInvitations {
     task?: Task,
     pact?: CrossCrewPact,
   ) {
-    if (kind === 'coordination' && !pact)
-      throw new PostboxError('BAD_REQUEST', 'coordination invitation requires a current pact');
+    const bulletinBatch =
+      kind === 'coordination' && !pact ? pendingBulletinBatch(context.metadata) : undefined;
+    if (kind === 'coordination' && !pact && !bulletinBatch) return;
     const role = this.collaborators.role(kind);
     const outcome = task && this.collaborators.outcomeFor(context.metadata, task);
     const target =
       kind === 'planning'
         ? { planningAttempt: context.metadata.planningAttempt }
         : kind === 'coordination'
-          ? { pactId: pact!.pactId, pactRound: pact!.round }
+          ? pact
+            ? { pactId: pact.pactId, pactRound: pact.round }
+            : { coordinationKind: 'bulletin' as const, bulletinBatch: bulletinBatch! }
           : kind === 'qa'
             ? {
                 attempt: context.metadata.qaAttempt,
@@ -938,9 +1002,10 @@ export class SharedInvitations {
         (invitation) =>
           invitation.kind === kind &&
           invitation.state !== 'retired' &&
-          Object.entries(target).every(
-            ([key, value]) => invitation[key as keyof typeof target] === value,
-          ),
+          (kind === 'coordination' ||
+            Object.entries(target).every(
+              ([key, value]) => invitation[key as keyof typeof target] === value,
+            )),
       )
     )
       return;
@@ -975,7 +1040,9 @@ export class SharedInvitations {
       summary:
         label?.title ??
         (kind === 'coordination'
-          ? 'Respond to peer pact'
+          ? pact
+            ? 'Respond to peer pact'
+            : 'Review peer bulletins'
           : kind === 'qa'
             ? 'Verify integrated run'
             : 'Scoped planning'),

@@ -59,7 +59,10 @@ import type {
 import { PostboxError, httpStatusForCode } from '../../src/domain/errors';
 import type { OAuthLoginJob } from '../../src/domain/credential-plane';
 import type { PoolJoinConfig } from '../../src/contracts/runner-pool';
-import { PlannerPactResponseSchema } from '../../src/contracts/pact-contracts';
+import {
+  PlannerBulletinResponseSchema,
+  PlannerPactResponseSchema,
+} from '../../src/contracts/pact-contracts';
 import { conforms } from '../../src/contracts/validation';
 import type { SharedConfiguration } from '../../src/domain/shared';
 import { loadConfig } from '../../src/config/config';
@@ -848,7 +851,7 @@ describe.skipIf(process.platform === 'win32')(
       decidedBy: 'planner',
     };
 
-    async function adapter(provider: 'claudexor' | 'glm' | 'kimi') {
+    async function adapter(provider: 'claudexor' | 'glm' | 'kimi', quotaReset?: string) {
       const cwd = join(root, 'coordination-worktree');
       mkdirSync(cwd);
       let output: unknown;
@@ -865,7 +868,12 @@ describe.skipIf(process.platform === 'win32')(
               : path === '/v2/threads/thread-coordination/turns'
                 ? { runId: 'run-coordination' }
                 : path === '/v2/runs/run-coordination'
-                  ? { status: 'completed', structured_output: output }
+                  ? quotaReset
+                    ? {
+                        status: 'failed',
+                        error: { code: 'subscription_window_exhausted', resetsAt: quotaReset },
+                      }
+                    : { status: 'completed', structured_output: output }
                   : undefined;
           if (!response) throw new Error(`Unexpected daemon request: ${path}`);
           return new Response(JSON.stringify(response), {
@@ -884,6 +892,11 @@ describe.skipIf(process.platform === 'win32')(
           `const fs = require('node:fs');
 fs.readFileSync(0, 'utf8');
 fs.writeFileSync('args.json', JSON.stringify(process.argv.slice(2)));
+if (${JSON.stringify(quotaReset ?? null)}) {
+  emit({ type: 'result', session_id: 'gateway-coordination', is_error: true,
+    result: ${JSON.stringify(`API Error: 429 {"error":{"type":"rate_limit_error","message":"all keys cooling down"},"resetsAt":"${quotaReset}"}`)} });
+  process.exit(1);
+}
 emit({ type: 'result', subtype: 'success', session_id: 'gateway-coordination',
   structured_output: JSON.parse(fs.readFileSync('output.json', 'utf8')) });`,
         );
@@ -907,6 +920,77 @@ emit({ type: 'result', subtype: 'success', session_id: 'gateway-coordination',
       const readArgs = () => JSON.parse(readFileSync(join(cwd, 'args.json'), 'utf8')) as string[];
       return { execute, requests, readArgs };
     }
+
+    it.each(['glm', 'kimi'] as const)(
+      '%s explicitly selects the closed bulletin wire schema',
+      async (provider) => {
+        const { execute, readArgs } = await adapter(provider);
+        await expect(
+          execute({ action: 'no_action' }, { mode: 'coordination', coordinationKind: 'bulletin' }),
+        ).resolves.toMatchObject({ kind: 'completed', outcome: { action: 'no_action' } });
+        const args = readArgs();
+        const index = args.indexOf('--json-schema');
+        expect(index).toBeGreaterThan(-1);
+        const schema = JSON.parse(args[index + 1]!) as typeof PlannerBulletinResponseSchema;
+        expect(schema).toEqual(PlannerBulletinResponseSchema);
+        expect(conforms(schema, { action: 'no_action' })).toBe(true);
+        for (const decision of decisions) expect(conforms(schema, decision)).toBe(false);
+        for (const [field, value] of Object.entries(authority))
+          expect(conforms(schema, { action: 'no_action', [field]: value })).toBe(false);
+      },
+    );
+
+    it.each(['claudexor', 'glm', 'kimi'] as const)(
+      '%s validates bulletin observations without allowing pact decisions or runner identity',
+      async (provider) => {
+        const { execute } = await adapter(provider);
+        const turn = { mode: 'coordination', coordinationKind: 'bulletin' } as const;
+        const observation = { action: 'no_action' };
+        await expect(execute(observation, turn)).resolves.toMatchObject({
+          kind: 'completed',
+          outcome: observation,
+        });
+        for (const value of [
+          ...decisions,
+          plan,
+          { decision: observation },
+          { ...observation, proposal: null, escalation: null },
+          { ...observation, coordinationKind: 'bulletin' },
+          { ...observation, bulletinBatch: { batchId: 'forged', bulletinIds: ['bulletin'] } },
+          ...Object.entries(authority).map(([field, value]) => ({
+            ...observation,
+            [field]: value,
+          })),
+        ])
+          await expect(execute(value, turn)).rejects.toThrow(/structured planner outcome/);
+        for (const role of ['worker', 'reviewer', 'qa'] as const)
+          await expect(execute(observation, { ...turn, role })).rejects.toThrow();
+        await expect(
+          execute(observation, {
+            mode: 'coordination',
+            coordinationKind: 'pact',
+            allowNoAction: true,
+          }),
+        ).rejects.toThrow(/structured planner outcome/);
+        await expect(
+          execute({ action: 'accept' }, { mode: 'coordination', coordinationKind: 'pact' }),
+        ).resolves.toMatchObject({ kind: 'completed', outcome: { action: 'accept' } });
+      },
+    );
+
+    it.each(['claudexor', 'glm', 'kimi'] as const)(
+      '%s preserves hard quota handling during bulletin observation',
+      async (provider) => {
+        const resetsAt = '2099-12-24T01:00:00.000Z';
+        const { execute } = await adapter(provider, resetsAt);
+        await expect(
+          execute({ action: 'no_action' }, { mode: 'coordination', coordinationKind: 'bulletin' }),
+        ).resolves.toMatchObject({
+          kind: 'quota',
+          quota: { provider, state: 'paused_limit', resetsAt },
+        });
+      },
+    );
 
     it.each(['glm', 'kimi'] as const)(
       '%s selects the canonical pact wire schema only for coordination turns',

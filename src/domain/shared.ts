@@ -2,6 +2,8 @@ import type { VerifiedDiffEntry } from './verification-diff';
 import type { GitHubClient, GitHubIssue } from '../adapters/github';
 import type {
   CrossCrewArbiterMode,
+  CrossCrewBulletin,
+  CrossCrewBulletinAggregate,
   CrossCrewDeclarations,
   CrossCrewDeduplicateTerms,
   CrossCrewDependencyTerms,
@@ -440,6 +442,8 @@ export interface SharedInputs {
   blackboard: SharedBlackboardInput;
   pact_propose: SharedPactProposeInput;
   pact_respond: SharedPactRespondInput;
+  coordination_complete: SharedCoordinationCompleteInput;
+  conflict_report: SharedConflictReportInput;
   status: SharedStatusInput;
   claim: SharedClaimInput;
   lease_renew: SharedLeaseRenewInput;
@@ -513,7 +517,7 @@ export interface SharedRequestRecord {
   response: unknown;
 }
 /** Native crew rows stay authoritative; this contains projection/identity metadata only. */
-export interface SharedRunRecord {
+export interface SharedRunRecord extends CrossCrewDeclarations {
   reconciliation?: {
     blocked?: 'opted_out' | 'repository_revoked';
     parentHash?: string;
@@ -529,14 +533,23 @@ export interface SharedRunRecord {
   planningState: 'queued' | 'claimed' | 'planned' | 'suspect' | 'complete';
   pactHolds?: Record<string, string[]>;
   pactQuestions?: Record<string, string>;
+  /** Coalesced peer milestones; scheduling consumes these separately from publication. */
+  bulletins?: CrossCrewBulletinAggregate;
+  /** Durable pending milestones, including those outside the bounded display aggregate. */
+  pendingBulletins?: CrossCrewBulletin[];
+  /** Sanitized bilateral reports from an authorized published SHIP result. */
+  crossCrewConflictWarnings?: SharedCrossCrewConflictWarning[];
+  /** Persisted failure observation, retained through recovery to identify later transitions. */
+  failureMilestone?: { causes: string[]; revision: number };
   projectionState: 'pending' | 'confirmed' | 'uncertain' | 'blocked';
   dashboardCommentId?: string;
   taskLabels: Record<
     string,
-    SharedTaskDefinition & {
-      /** Redacted operator input for exactly one work attempt, including reissued invitations. */
-      retryGuidance?: { attempt: number; text: string };
-    }
+    SharedTaskDefinition &
+      CrossCrewDeclarations & {
+        /** Redacted operator input for exactly one work attempt, including reissued invitations. */
+        retryGuidance?: { attempt: number; text: string };
+      }
   >;
   requiredChecks?: string[];
   stage?: PipelineStage;
@@ -631,6 +644,43 @@ export interface SharedExecutionIdentity {
   processInstanceId: string;
 }
 
+export interface SharedCrossCrewConflictWarning {
+  peerRunId: string;
+  paths: string[];
+  reportedAt: string;
+}
+
+/** Publication recovery has no live assignment and is validated separately. */
+export type SharedConflictReportInput = SharedEnvelope &
+  Omit<SharedExecutionIdentity, 'processInstanceId'> & {
+    scopeId: string;
+    taskId: string;
+    attempt: number;
+    sourceDigest: string;
+    baseSha: string;
+    reviewedSha: string;
+    integratedSha: string;
+    peerRunId: string;
+    paths: string[];
+  } & (
+    | {
+        authority: 'review';
+        assignmentId: string;
+        processInstanceId: string;
+        token: string;
+      }
+    | {
+        authority: 'publication_recovery';
+        assignmentId?: never;
+        processInstanceId?: never;
+        token?: never;
+      }
+  );
+
+export interface SharedConflictReportResult extends SharedCrossCrewConflictWarning {
+  runId: string;
+}
+
 /** Planner-authored terms never supply coordinator-owned participant snapshots. */
 type SharedPactTerms<T> = Omit<T, 'participants'> & { participants?: never };
 type SharedPactDependencyTerms = CrossCrewDependencyTerms & { dependentTaskId: string };
@@ -647,6 +697,45 @@ export type SharedPactProposal =
     }
   | { kind: 'partition'; terms: SharedPactTerms<CrossCrewPartitionTerms> }
   | { kind: 'shared_contract'; terms: SharedPactTerms<CrossCrewSharedContractTerms> };
+
+/** Exact coordinator-owned membership captured at claim time; never append later bulletins. */
+export interface SharedBulletinBatchIdentity {
+  readonly batchId: string;
+  readonly bulletinIds: readonly string[];
+}
+
+/** An omitted discriminator preserves the existing pact wire identity. */
+export type SharedCoordinationIdentity =
+  | {
+      coordinationKind?: 'pact';
+      pactId: string;
+      pactRound: 1 | 2;
+      bulletinBatch?: never;
+    }
+  | {
+      coordinationKind: 'bulletin';
+      readonly bulletinBatch: SharedBulletinBatchIdentity;
+      pactId?: never;
+      pactRound?: never;
+    };
+
+/** Bulletin awareness can finish without proposing or responding to a pact. */
+export interface SharedPlannerBulletinResponse {
+  action: 'no_action';
+}
+
+export type SharedCoordinationCompleteInput = SharedPactAssignmentIdentity &
+  Extract<SharedCoordinationIdentity, { coordinationKind: 'bulletin' }> &
+  SharedPlannerBulletinResponse;
+
+/** Acknowledges exactly the claimed batch; later bulletins belong to another claim. */
+export type SharedCoordinationCompletionReceipt = SharedExecutionIdentity &
+  Extract<SharedCoordinationIdentity, { coordinationKind: 'bulletin' }> &
+  SharedPlannerBulletinResponse & {
+    assignmentId: string;
+    completedAt: string;
+    replayed: boolean;
+  };
 
 /** Reusable provider output: the runner supplies all identity and fencing fields. */
 export type SharedPlannerPactResponse =
@@ -686,8 +775,23 @@ export type SharedClaimInput = SharedEnvelope &
       }
     | {
         kind: 'coordination';
+        coordinationKind?: 'pact';
         pactId: string;
         expectedPactRound: 1 | 2;
+        bulletinBatch?: never;
+        taskId?: never;
+        expectedAttempt?: never;
+        expectedSourceDigest?: never;
+        expectedPlanningAttempt?: never;
+        designReviewReceiptId?: never;
+        expectedIntegrationSha?: never;
+      }
+    | {
+        kind: 'coordination';
+        coordinationKind: 'bulletin';
+        readonly bulletinBatch: SharedBulletinBatchIdentity;
+        pactId?: never;
+        expectedPactRound?: never;
         taskId?: never;
         expectedAttempt?: never;
         expectedSourceDigest?: never;
@@ -746,16 +850,14 @@ export type SharedLeaseRenewInput = SharedEnvelope &
         expectedIntegrationSha?: never;
         processState: 'running' | 'waiting';
       }
-    | {
+    | (SharedCoordinationIdentity & {
         kind: 'coordination';
-        pactId: string;
-        pactRound: 1 | 2;
         taskId?: never;
         attempt?: never;
         planningAttempt?: never;
         expectedIntegrationSha?: never;
         processState: 'running';
-      }
+      })
     | {
         kind: 'work' | 'review';
         taskId: string;
@@ -907,6 +1009,8 @@ export interface SharedInvitationRecord {
   taskId?: string;
   attempt?: number;
   planningAttempt?: number;
+  coordinationKind?: 'pact' | 'bulletin';
+  readonly bulletinBatch?: SharedBulletinBatchIdentity;
   pactId?: string;
   pactRound?: 1 | 2;
   sourceDigest?: string;
@@ -939,6 +1043,10 @@ export interface SharedAssignmentRecord {
   taskId?: string;
   attempt?: number;
   planningAttempt?: number;
+  coordinationKind?: 'pact' | 'bulletin';
+  readonly bulletinBatch?: SharedBulletinBatchIdentity;
+  /** Immutable content captured at claim; removed only on consumption or requeue. */
+  bulletins?: CrossCrewBulletinAggregate;
   pactId?: string;
   pactRound?: 1 | 2;
   credentialId: string;
