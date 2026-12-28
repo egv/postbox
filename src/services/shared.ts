@@ -1233,15 +1233,17 @@ export class SharedService {
     )
       throw new PostboxError('NOT_FOUND', 'conflict run not found in scope');
 
+    // Recovery has no assignment fence, so validate its task even for cached receipts.
+    const task = this.store.getTask(this.tenantId, input.taskId);
+    if (
+      !task ||
+      task.tenantId !== this.tenantId ||
+      task.crewRunId !== input.runId ||
+      task.attempt !== input.attempt
+    )
+      throw new PostboxError('STALE_ASSIGNMENT', 'published task attempt changed');
+
     return this.replay(credential, 'conflict_report', input, () => {
-      const task = this.store.getTask(this.tenantId, input.taskId);
-      if (
-        !task ||
-        task.tenantId !== this.tenantId ||
-        task.crewRunId !== input.runId ||
-        task.attempt !== input.attempt
-      )
-        throw new PostboxError('STALE_ASSIGNMENT', 'published task attempt changed');
       const outcome = this.outcomeFor(context.metadata, task);
       const recheck = boundRecheckForTaskReview({
         metadata: context.metadata,

@@ -125,6 +125,28 @@ describe.each(['memory', 'sqlite'] as const)('%s conflict-report transport parit
       expect(await pair({ ...input, ...patch }, 400)).toMatchObject({ code: 'BAD_REQUEST' });
   });
 
+  it.each(['http', 'mcp'] as const)(
+    'fences publication recovery replay after task attempt supersession through %s first',
+    async (first) => {
+      const input = h.recoveryInput();
+      const result = await pair(input, 200, tokens.contributor, first);
+      expect(await pair(input, 200, tokens.contributor, first)).toEqual(result);
+      const runs = [h.source, h.peer].map((runId) => h.store.getSharedRun(tenant, runId));
+      const receipt = h.store.getSharedRequest(tenant, 'contributor', operation, input.requestId);
+      const task = h.store.getTask(tenant, input.taskId)!;
+      h.store.updateTask({ ...task, attempt: task.attempt + 1 });
+
+      expect(await pair(input, 409, tokens.contributor, first)).toMatchObject({
+        code: 'STALE_ASSIGNMENT',
+        correlationId: input.correlationId,
+      });
+      expect([h.source, h.peer].map((runId) => h.store.getSharedRun(tenant, runId))).toEqual(runs);
+      expect(h.store.getSharedRequest(tenant, 'contributor', operation, input.requestId)).toEqual(
+        receipt,
+      );
+    },
+  );
+
   it('preserves strict envelopes, bounded input and malformed-input parity before mutation', async () => {
     const input = h.reportInput();
     for (const patch of [

@@ -59,6 +59,35 @@ describe.each(['memory', 'sqlite'] as const)('%s conflict reporting service', (k
     expect([metadata(), metadata(h.peer)]).toEqual(before);
   });
 
+  it.each(['review', 'publication_recovery'] as const)(
+    'rejects cached %s reports after task attempt supersession',
+    async (authority) => {
+      const input = authority === 'review' ? h.reportInput() : h.recoveryInput();
+      const execute = () => h.service.execute('conflict_report', tokens.contributor, input);
+      const result = await execute();
+      expect(await execute()).toEqual(result);
+      const before = [metadata(), metadata(h.peer)];
+      const receipt = h.store.getSharedRequest(
+        tenant,
+        'contributor',
+        'conflict_report',
+        input.requestId,
+      );
+      expect(receipt).toBeDefined();
+
+      const task = h.store.getTask(tenant, input.taskId)!;
+      h.store.updateTask({ ...task, attempt: task.attempt + 1 });
+      await expect(execute()).rejects.toMatchObject({ code: 'STALE_ASSIGNMENT' });
+      h.restart();
+      await expect(execute()).rejects.toMatchObject({ code: 'STALE_ASSIGNMENT' });
+
+      expect([metadata(), metadata(h.peer)]).toEqual(before);
+      expect(
+        h.store.getSharedRequest(tenant, 'contributor', 'conflict_report', input.requestId),
+      ).toEqual(receipt);
+    },
+  );
+
   it('coalesces repeated reports with new request IDs without duplicate bulletins', async () => {
     const first = await report();
     h.clock.advanceMs(1000);
