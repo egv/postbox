@@ -2,6 +2,11 @@
  * All Factory nodes/classes are namespaced so they can coexist with Mission Control. */
 
 import type { PortalViewFragment } from './portal-shell';
+import {
+  FACTORY_ADMINISTRATION_CSS,
+  FACTORY_ADMINISTRATION_HTML,
+  FACTORY_ADMINISTRATION_SCRIPT,
+} from './factory-portal-administration';
 
 export const FACTORY_PORTAL_CSS = `.factory-identity { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .factory-badge {
@@ -51,6 +56,7 @@ code.factory-mono { background: var(--console); border: 1px solid var(--border);
 .factory-body a:not(.factory-btn):hover { text-decoration: underline; }
 .factory-body button { cursor: pointer; }
 .factory-body :focus-visible, .factory-views :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+${FACTORY_ADMINISTRATION_CSS}
 `;
 
 export const FACTORY_PORTAL_IDENTITY_HTML = `<div class="factory-identity">
@@ -118,7 +124,7 @@ const FACTORY_HOSTS_HTML = `    <section id="factory-panel-hosts" class="factory
 `;
 
 export const FACTORY_PORTAL_VIEWS_HTML = `  <div id="factory-views" class="factory-body">
-${FACTORY_SESSION_HTML}${FACTORY_KEYS_HTML}${FACTORY_HOSTS_HTML}  </div>`;
+${FACTORY_SESSION_HTML}${FACTORY_ADMINISTRATION_HTML}${FACTORY_KEYS_HTML}${FACTORY_HOSTS_HTML}  </div>`;
 
 export interface FactoryPortalController {
   /** Unknown views hide the Factory panels, leaving other shell views in control. */
@@ -149,12 +155,14 @@ window.createFactoryPortalController = function (options) {
   var inFlightIdentity = null;
   var sessionVersion = 0;
   var authenticating = false;
+  var signingOut = false;
   var resources = {};
   function el(id) { return document.getElementById(id); }
   function record(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
   function text(value) { return typeof value === 'string' && value ? value : '—'; }
   function number(value) { return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? String(value) : '—'; }
   function words(value) { return Array.isArray(value) ? value.filter(function (entry) { return typeof entry === 'string'; }).join(', ') || '—' : '—'; }
+${FACTORY_ADMINISTRATION_SCRIPT}
   // Only these metadata fields cross into resource state/DOM. Never stringify API objects.
   function keyMetadata(key) {
     return [text(key.label), 'Provider: ' + text(key.provider), 'Owner: ' + text(key.ownerGithubLogin),
@@ -238,6 +246,7 @@ window.createFactoryPortalController = function (options) {
     if (current()) renderResources();
   }
   function render() {
+    renderAdministration();
     if (state.view === 'keys' && state.session && !authenticating) {
       if (!resources.keys) loadResource('keys', '/v1/portal/keys', 'API keys', keyMetadata);
       if (!resources.accounts) loadResource('accounts', '/v1/portal/oauth-accounts', 'subscription accounts', accountMetadata);
@@ -271,9 +280,11 @@ window.createFactoryPortalController = function (options) {
     inFlightIdentity = null;
     sessionVersion++;
     authenticating = false;
+    signingOut = false;
     resources = {};
     state.session = null;
     state.snapshot = null;
+    clearAdministration();
     ['factory-badge-login', 'factory-badge-role'].forEach(function (id) {
       el(id).textContent = '';
       el(id).hidden = true;
@@ -325,6 +336,7 @@ window.createFactoryPortalController = function (options) {
       (me.authorizedScopeIds || []).slice().sort(), scopes]);
   }
   function loadMe(loadOptions) {
+    if (signingOut) return Promise.resolve();
     if (inFlightIdentity) return inFlightIdentity;
     var background = Boolean(loadOptions && loadOptions.background);
     var version = ++identityVersion;
@@ -354,6 +366,7 @@ window.createFactoryPortalController = function (options) {
         if (changed) {
           sessionVersion++;
           resources = {};
+          clearAdministration();
           if (state.session) state.snapshot = null;
         }
         authenticating = false;
@@ -374,18 +387,26 @@ window.createFactoryPortalController = function (options) {
   }
   async function signOut(event) {
     event.preventDefault();
-    if (!state.session || !state.session.csrfToken) return;
+    if (!state.session || !state.session.csrfToken || signingOut) return;
+    var version = sessionVersion;
+    signingOut = true;
+    identityVersion++;
+    inFlightIdentity = null;
+    clearAdministration();
     try {
       var res = await fetch('/v1/portal/auth/logout', {
         method: 'POST',
         headers: { 'x-csrf-token': state.session.csrfToken },
         credentials: 'same-origin'
       });
+      if (version !== sessionVersion) return;
       if (res.ok) { clearSession(); render(); location.reload(); return; }
       if (res.status === 401) { clearSession(); note('Not signed in.', false); render(); return; }
       note('Sign out failed (HTTP ' + res.status + ').', true);
     } catch (e) {
-      note('Cannot reach the coordinator.', true);
+      if (version === sessionVersion) note('Cannot reach the coordinator.', true);
+    } finally {
+      if (version === sessionVersion) { signingOut = false; renderAdministration(); }
     }
   }
   async function deviceStart() {
@@ -456,6 +477,7 @@ window.createFactoryPortalController = function (options) {
   el('factory-logout-form').addEventListener('submit', signOut);
   el('factory-btn-device').addEventListener('click', deviceStart);
   el('factory-btn-copy-enroll').addEventListener('click', copyEnroll);
+  initializeAdministration();
   render();
   return { selectView: selectView, updateSnapshot: updateSnapshot, loadMe: loadMe };
 };
@@ -466,7 +488,7 @@ export function factoryPortalViewFragments(): PortalViewFragment[] {
   return [
     {
       id: 'factory',
-      html: `${FACTORY_PORTAL_NAVIGATION_HTML}<div id="factory-views" class="factory-body">${FACTORY_SESSION_HTML}</div>`,
+      html: `${FACTORY_PORTAL_NAVIGATION_HTML}<div id="factory-views" class="factory-body">${FACTORY_SESSION_HTML}${FACTORY_ADMINISTRATION_HTML}</div>`,
       css: FACTORY_PORTAL_CSS,
       script: `
 if (typeof window !== 'undefined') {
