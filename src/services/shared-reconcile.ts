@@ -68,6 +68,9 @@ interface MetadataAccess {
 interface MetadataIntegration {
   lease: LeaseIdentity;
   scopes: MetadataAccess[];
+  complete: boolean;
+  metadataPending?: boolean;
+  metadataSucceeded?: boolean;
 }
 
 type WatchProgress = NonNullable<SharedReconcileLease['watch']>[string];
@@ -476,7 +479,8 @@ export class SharedReconciler {
       string,
       MetadataAccess & { issueNumber: number; issueId?: string; dueAt: string }
     >();
-    for (const [integrationId, { scopes }] of integrations) {
+    for (const [integrationId, integration] of integrations) {
+      const { scopes } = integration;
       if (this.metadataRateLimited(integrationId)) continue;
       const retries = this.store.getSharedReconcileLease(
         this.tenantId,
@@ -489,7 +493,9 @@ export class SharedReconciler {
           const identity = issueMetadataIdentity(key);
           const record = this.store.getIssueMetadata(key);
           const dueAt = record?.nextRefreshAt ?? reference.createdAt;
+          if (retries?.[identity]) integration.metadataPending = true;
           if (dueAt > now || (retries?.[identity] && retries[identity]! > now)) continue;
+          integration.metadataPending = true;
           const candidateKey = `${integrationId}:${identity}`;
           if (!candidates.has(candidateKey))
             candidates.set(candidateKey, { ...access, ...reference, dueAt });
@@ -566,6 +572,7 @@ export class SharedReconciler {
             )
               throw new GitHubIssueUnavailable();
             observeIssueMetadata(this.store, this.clock, scope, issue, observation);
+            integration.metadataSucceeded = true;
           } catch (error) {
             // Never replace a display payload with an error. Missing references need a
             // persisted deadline too, and webhook hints must not bypass a retry wait.
@@ -595,6 +602,71 @@ export class SharedReconciler {
       }
     }
   }
+  private async completeIntegration(
+    credentialFile: string,
+    integrationId: string,
+    integration: MetadataIntegration,
+  ) {
+    // A budget skip or a per-issue retry wait is not evidence that metadata recovered.
+    // Failure paths remove the integration before this final success boundary.
+    if (
+      (integration.metadataPending && !integration.metadataSucceeded) ||
+      this.metadataRateLimited(integrationId)
+    )
+      return;
+    const current = this.store.getSharedReconcileLease(this.tenantId, integrationId);
+    if (
+      current?.holder !== integration.lease.holder ||
+      current.generation !== integration.lease.generation
+    )
+      return;
+    let acquired: LeaseIdentity | undefined;
+    try {
+      await this.withLease(integrationId, async (leader) => {
+        const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId)!;
+        acquired = { holder: lease.holder, generation: lease.generation };
+        if (lease.generation !== integration.lease.generation + 1)
+          throw new PostboxError('STALE_REVISION', 'reconciliation leader changed');
+        const { fence } = this.automationFence(
+          credentialFile,
+          integration.scopes[0]!.bearer,
+          leader,
+        );
+        this.store.transaction(() => {
+          fence();
+          for (const { scope, bearer, credentialId, permission } of integration.scopes) {
+            const current = this.delegated.authorize(bearer, scope.scopeId, permission);
+            if (current.credential.id !== credentialId || current.scope.revision !== scope.revision)
+              throw new PostboxError('FORBIDDEN', 'delegated authority changed');
+          }
+          const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId)!;
+          const rateLimited =
+            lease.lastError === 'RATE_LIMITED' &&
+            lease.nextAttemptAt &&
+            Date.parse(lease.nextAttemptAt) > this.clock.now().getTime();
+          if (!rateLimited) {
+            const changed = !integration.complete && lease.lastError !== 'CONFLICT';
+            lease.retries = 0;
+            lease.lastError = integration.complete ? undefined : 'CONFLICT';
+            lease.nextAttemptAt = new Date(this.clock.now().getTime() + 1000).toISOString();
+            if (changed)
+              logger.warn(
+                {
+                  correlationId: 'reconcile-' + integrationId,
+                  integrationId,
+                  code: lease.lastError,
+                  retryAt: lease.nextAttemptAt,
+                },
+                'shared automation pending configuration or incomplete discovery',
+              );
+          }
+          this.store.putSharedReconcileLease(lease);
+        });
+      });
+    } catch (error) {
+      this.deferIntegration(integrationId, acquired, error);
+    }
+  }
   async runOnce() {
     this.delegated.observe();
     const credentialFile = this.config.automationCredentialFile;
@@ -605,6 +677,7 @@ export class SharedReconciler {
     for (const integrationId of new Set(scopes.map((s) => s.integrationId))) {
       let acquired: LeaseIdentity | undefined;
       const metadataScopes: MetadataAccess[] = [];
+      let complete = true;
       const previous = this.store.getSharedReconcileLease(this.tenantId, integrationId);
       if (
         previous?.nextAttemptAt &&
@@ -625,7 +698,6 @@ export class SharedReconciler {
           const allowed = scopes.filter((s) => s.integrationId === integrationId);
           const queuedWebhooks = this.store.listSharedWebhooks(this.tenantId, integrationId);
           const consumedScopes = new Set<string>();
-          let complete = true;
           let authorized = false;
           for (const scope of allowed) {
             let watch: ReturnType<DelegatedOperations['authorize']> | undefined;
@@ -720,36 +792,20 @@ export class SharedReconciler {
                 this.store.putSharedWebhook(current);
               }
             }
-            const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId)!;
-            const rateLimited =
-              lease.lastError === 'RATE_LIMITED' &&
-              lease.nextAttemptAt &&
-              Date.parse(lease.nextAttemptAt) > this.clock.now().getTime();
-            if (!rateLimited) {
-              const changed = !complete && lease.lastError !== 'CONFLICT';
-              lease.retries = 0;
-              lease.lastError = complete ? undefined : 'CONFLICT';
-              lease.nextAttemptAt = new Date(this.clock.now().getTime() + 1000).toISOString();
-              if (changed)
-                logger.warn(
-                  {
-                    correlationId: 'reconcile-' + integrationId,
-                    integrationId,
-                    code: lease.lastError,
-                    retryAt: lease.nextAttemptAt,
-                  },
-                  'shared automation pending configuration or incomplete discovery',
-                );
-            }
-            this.store.putSharedReconcileLease(lease);
           });
         });
-        metadataIntegrations.set(integrationId, { lease: acquired!, scopes: metadataScopes });
+        metadataIntegrations.set(integrationId, {
+          lease: acquired!,
+          scopes: metadataScopes,
+          complete,
+        });
       } catch (error) {
         this.deferIntegration(integrationId, acquired, error);
       }
     }
     await this.refreshIssueMetadata(credentialFile, metadataIntegrations);
+    for (const [integrationId, integration] of metadataIntegrations)
+      await this.completeIntegration(credentialFile, integrationId, integration);
   }
   private async blockersSatisfied(
     scope: SharedScopeRecord,

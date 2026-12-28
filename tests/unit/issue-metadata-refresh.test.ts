@@ -533,6 +533,193 @@ describe('bounded issue metadata refresh', () => {
     expect(h.project).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])(
+    'preserves exponential backoff across consecutive metadata failures and restart (missing=%s)',
+    async (missing) => {
+      const h = harness;
+      h.run(1, [2, 3, 4]);
+      if (!missing)
+        for (let number = 1; number <= 4; number++)
+          h.seed(number, { nextRefreshAt: h.clock.now().toISOString() });
+      h.getIssue.mockRejectedValue(new GitHubFailure('EXTERNAL_UNAVAILABLE', false));
+
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const failedAt = h.clock.now().getTime();
+        const delay = 1000 * 2 ** attempt;
+        await h.reconciler.runOnce();
+        expect(h.getIssue.mock.calls.map(([, number]) => number)).toEqual(
+          Array.from({ length: attempt }, (_, index) => index + 1),
+        );
+        expect(
+          h.store.getSharedReconcileLease(h.scope.tenantId, h.scope.integrationId),
+        ).toMatchObject({
+          retries: attempt,
+          lastError: 'EXTERNAL_UNAVAILABLE',
+          nextAttemptAt: new Date(failedAt + delay).toISOString(),
+        });
+        if (attempt === 2) await h.restart();
+        h.clock.advanceMs(delay - 1);
+        await h.reconciler.runOnce();
+        expect(h.getIssue).toHaveBeenCalledTimes(attempt);
+        h.clock.advanceMs(1);
+      }
+      expect(h.project).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([false, true])(
+    'retains retry history through no-request passes until the single issue retry deadline (missing=%s)',
+    async (missing) => {
+      const h = harness;
+      h.run(1);
+      if (!missing) h.seed(1, { nextRefreshAt: h.clock.now().toISOString() });
+      const failedAt = h.clock.now().getTime();
+      h.getIssue.mockRejectedValue(new GitHubFailure('EXTERNAL_UNAVAILABLE', false));
+      await h.reconciler.runOnce();
+      h.clock.advanceMs(2000);
+      await h.reconciler.runOnce();
+      expect(h.getIssue).toHaveBeenCalledTimes(1);
+      expect(
+        h.store.getSharedReconcileLease(h.scope.tenantId, h.scope.integrationId),
+      ).toMatchObject({
+        retries: 1,
+        lastError: 'EXTERNAL_UNAVAILABLE',
+        nextAttemptAt: new Date(failedAt + 2000).toISOString(),
+      });
+      await h.restart();
+      h.clock.advanceMs(57_999);
+      await h.reconciler.runOnce();
+      expect(h.getIssue).toHaveBeenCalledTimes(1);
+      expect(
+        h.store.getSharedReconcileLease(h.scope.tenantId, h.scope.integrationId)?.retries,
+      ).toBe(1);
+      h.clock.advanceMs(1);
+      await h.reconciler.runOnce();
+      expect(h.getIssue.mock.calls.map(([, number]) => number)).toEqual([1, 1]);
+      expect(
+        h.store.getSharedReconcileLease(h.scope.tenantId, h.scope.integrationId),
+      ).toMatchObject({
+        retries: 2,
+        lastError: 'EXTERNAL_UNAVAILABLE',
+        nextAttemptAt: new Date(failedAt + 64_000).toISOString(),
+      });
+    },
+  );
+
+  it('clears retry history only after metadata succeeds and restarts the delay for a later failure', async () => {
+    const h = harness;
+    h.run(1, [2, 3, 4, 5, 6]);
+    for (let number = 1; number <= 6; number++)
+      h.seed(number, { nextRefreshAt: h.clock.now().toISOString() });
+    h.getIssue.mockRejectedValueOnce(new GitHubFailure('EXTERNAL_UNAVAILABLE', false));
+    await h.reconciler.runOnce();
+    h.clock.advanceMs(2000);
+    h.getIssue.mockRejectedValueOnce(new GitHubFailure('EXTERNAL_UNAVAILABLE', false));
+    await h.reconciler.runOnce();
+    h.clock.advanceMs(4000);
+
+    let complete!: (issue: GitHubIssue) => void;
+    h.getIssue.mockImplementationOnce(
+      () =>
+        new Promise<GitHubIssue>((resolve) => {
+          complete = resolve;
+        }),
+    );
+    const pending = h.reconciler.runOnce();
+    await untilReadStarted(() => h.getIssue.mock.calls.length === 3);
+    const retriesDuringRead = h.store.getSharedReconcileLease(
+      h.scope.tenantId,
+      h.scope.integrationId,
+    )?.retries;
+    complete(h.issue(3));
+    await pending;
+    expect(retriesDuringRead).toBe(2);
+    expect(h.store.getSharedReconcileLease(h.scope.tenantId, h.scope.integrationId)?.retries).toBe(
+      0,
+    );
+    expect(
+      h.store.getSharedReconcileLease(h.scope.tenantId, h.scope.integrationId)?.lastError,
+    ).toBeUndefined();
+
+    h.run(7);
+    h.seed(7, { nextRefreshAt: h.clock.now().toISOString() });
+    h.clock.advanceMs(1000);
+    const failedAt = h.clock.now().getTime();
+    h.getIssue.mockRejectedValueOnce(new GitHubFailure('EXTERNAL_UNAVAILABLE', false));
+    await h.reconciler.runOnce();
+    expect(h.getIssue.mock.calls.at(-1)?.[1]).toBe(7);
+    expect(h.store.getSharedReconcileLease(h.scope.tenantId, h.scope.integrationId)).toMatchObject({
+      retries: 1,
+      nextAttemptAt: new Date(failedAt + 2000).toISOString(),
+    });
+  });
+
+  it('retains prior retry history when a successful metadata read is followed by another failure in the pass', async () => {
+    const h = harness;
+    h.run(1, [2, 3, 4]);
+    const now = h.clock.now().toISOString();
+    for (let number = 1; number <= 4; number++) h.seed(number, { nextRefreshAt: now });
+    h.store.putSharedReconcileLease({
+      tenantId: h.scope.tenantId,
+      integrationId: h.scope.integrationId,
+      holder: 'previous-leader',
+      generation: 1,
+      expiresAt: now,
+      retries: 2,
+      lastError: 'EXTERNAL_UNAVAILABLE',
+      nextAttemptAt: now,
+    });
+    h.getIssue.mockResolvedValueOnce(h.issue(1));
+    h.getIssue.mockRejectedValueOnce(new GitHubFailure('EXTERNAL_UNAVAILABLE', false));
+    await h.reconciler.runOnce();
+    expect(h.getIssue.mock.calls.map(([, number]) => number)).toEqual([1, 2]);
+    expect(h.store.getSharedReconcileLease(h.scope.tenantId, h.scope.integrationId)).toMatchObject({
+      retries: 3,
+      lastError: 'EXTERNAL_UNAVAILABLE',
+      nextAttemptAt: new Date(h.clock.now().getTime() + 8000).toISOString(),
+    });
+  });
+
+  it('retains retry history when older integrations consume the entire metadata budget', async () => {
+    const h = harness;
+    const otherScope = {
+      ...h.scope,
+      scopeId: 'z-other-scope',
+      repositoryId: '21',
+      integrationId: 'other-integration',
+    };
+    h.store.putSharedScope(otherScope);
+    h.run(1, [2, 3, 4]);
+    h.run(5, [6, 7, 8], otherScope);
+    const now = h.clock.now().toISOString();
+    for (let number = 1; number <= 8; number++)
+      h.seed(
+        number,
+        {
+          nextRefreshAt: new Date(h.clock.now().getTime() - (number <= 4 ? 1000 : 0)).toISOString(),
+        },
+        number <= 4 ? h.scope : otherScope,
+      );
+    h.store.putSharedReconcileLease({
+      tenantId: h.scope.tenantId,
+      integrationId: otherScope.integrationId,
+      holder: 'previous-leader',
+      generation: 1,
+      expiresAt: now,
+      retries: 3,
+      lastError: 'EXTERNAL_UNAVAILABLE',
+      nextAttemptAt: now,
+    });
+    await h.reconciler.runOnce();
+    expect(h.getIssue.mock.calls.map(([, number]) => number)).toEqual([1, 2, 3, 4]);
+    expect(
+      h.store.getSharedReconcileLease(h.scope.tenantId, otherScope.integrationId),
+    ).toMatchObject({
+      retries: 3,
+      lastError: 'EXTERNAL_UNAVAILABLE',
+    });
+  });
+
   it('retains failed payloads and persists retry deadlines across restart', async () => {
     const h = harness;
     h.run(1);
@@ -752,6 +939,14 @@ describe('bounded issue metadata refresh', () => {
     h.clock.advanceMs(1);
     await h.reconciler.runOnce();
     expect(h.getIssue.mock.calls.length).toBeGreaterThan(1);
+    expect(h.store.getSharedReconcileLease(h.scope.tenantId, 'integration')?.retries).toBe(0);
+    expect(
+      h.store.getSharedReconcileLease(h.scope.tenantId, 'integration')?.lastError,
+    ).toBeUndefined();
+    expect(h.store.getIssueMetadata(h.key(1))?.fetchedAt).toBe(retryAt);
+    expect(h.store.getSharedReconcileLease(h.scope.tenantId, 'integration')?.nextAttemptAt).toBe(
+      new Date(h.clock.now().getTime() + 1000).toISOString(),
+    );
   });
 
   it('honors a rate-limit deadline persisted by projection earlier in the same pass', async () => {
