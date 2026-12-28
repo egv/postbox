@@ -1669,6 +1669,8 @@ export class SharedService {
     this.store.putSharedScope(record);
     if (!this.store.getTenant(this.tenantId))
       this.store.insertTenant({ id: this.tenantId, name: this.tenantId, createdAt: now });
+    if (record.enabled && !existing?.enabled)
+      this.store.afterCommit(() => this.webhooks.request(record.integrationId));
     return record;
   }
 

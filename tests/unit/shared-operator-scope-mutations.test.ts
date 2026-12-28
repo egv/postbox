@@ -201,6 +201,7 @@ describe.each(['memory', 'sqlite'] as const)(
       'rolls back scope, authorization and replay when %s fails',
       async (method) => {
         const h = fixture(kind);
+        const reconcile = vi.spyOn(h.service.webhooks, 'request').mockImplementation(() => {});
         const spy = vi.spyOn(h.store, method).mockImplementationOnce(() => {
           throw new Error('injected write failure');
         });
@@ -212,13 +213,138 @@ describe.each(['memory', 'sqlite'] as const)(
         expect(
           h.store.getSharedRequest(tenantId, 'operator', 'factory_repository_onboard', 'onboard'),
         ).toBeUndefined();
+        expect(reconcile).not.toHaveBeenCalled();
         spy.mockRestore();
         await expect(h.onboard()).resolves.toMatchObject({ revision: 1 });
+        expect(reconcile).toHaveBeenCalledTimes(1);
+        expect(reconcile).toHaveBeenCalledWith('integration');
       },
     );
 
+    it('requests reconciliation only after onboarding scope, authorization and replay commit', async () => {
+      const h = fixture(kind);
+      const committed: unknown[] = [];
+      const reconcile = vi.spyOn(h.service.webhooks, 'request').mockImplementation(() => {
+        committed.push({
+          scope: h.store.getSharedScope(tenantId, h.scope.scopeId),
+          authorization: h.store.getSharedScopeAuthorization(tenantId, h.scope.scopeId, '10', '20'),
+          replay: h.store.getSharedRequest(
+            tenantId,
+            'operator',
+            'factory_repository_onboard',
+            'onboard',
+          ),
+        });
+      });
+      const putRequest = h.store.putSharedRequest.bind(h.store);
+      vi.spyOn(h.store, 'putSharedRequest').mockImplementation((request) => {
+        expect(reconcile).not.toHaveBeenCalled();
+        return putRequest(request);
+      });
+
+      const scope = await h.onboard();
+
+      expect(reconcile).toHaveBeenCalledTimes(1);
+      expect(reconcile).toHaveBeenCalledWith('integration');
+      expect(committed).toEqual([
+        {
+          scope,
+          authorization: expect.objectContaining({ scopeId: scope.scopeId }),
+          replay: expect.objectContaining({ response: scope }),
+        },
+      ]);
+    });
+
+    it('discards onboarding reconciliation when an enclosing transaction rolls back', async () => {
+      const h = fixture(kind);
+      const reconcile = vi.spyOn(h.service.webhooks, 'request').mockImplementation(() => {});
+      const transaction = h.store.transaction.bind(h.store);
+      vi.spyOn(h.store, 'transaction').mockImplementationOnce((operation) =>
+        transaction(() => {
+          transaction(operation);
+          expect(h.store.getSharedScope(tenantId, h.scope.scopeId)).toMatchObject({ revision: 1 });
+          expect(reconcile).not.toHaveBeenCalled();
+          throw new Error('enclosing transaction failed');
+        }),
+      );
+
+      await expect(h.onboard()).rejects.toThrow('enclosing transaction failed');
+      expect(h.store.getSharedScope(tenantId, h.scope.scopeId)).toBeUndefined();
+      expect(
+        h.store.getSharedScopeAuthorization(tenantId, h.scope.scopeId, '10', '20'),
+      ).toBeUndefined();
+      expect(
+        h.store.getSharedRequest(tenantId, 'operator', 'factory_repository_onboard', 'onboard'),
+      ).toBeUndefined();
+      expect(reconcile).not.toHaveBeenCalled();
+
+      await h.onboard();
+      expect(reconcile).toHaveBeenCalledTimes(1);
+      expect(reconcile).toHaveBeenCalledWith('integration');
+    });
+
+    it('does not request reconciliation for disabled onboarding or an unchanged enabled setting', async () => {
+      const h = fixture(kind);
+      const reconcile = vi.spyOn(h.service.webhooks, 'request').mockImplementation(() => {});
+      h.scope.enabled = false;
+      await h.onboard();
+      expect(reconcile).not.toHaveBeenCalled();
+
+      const enabled = await h.service.updateOperatorScopeSettings(h.authenticate, {
+        ...h.settings,
+        settings: { enabled: true },
+      });
+      expect(reconcile).toHaveBeenCalledTimes(1);
+      expect(reconcile).toHaveBeenCalledWith('integration');
+      reconcile.mockClear();
+
+      await h.service.updateOperatorScopeSettings(h.authenticate, {
+        ...h.settings,
+        requestId: 'already-enabled',
+        expectedRevision: enabled.revision,
+        settings: { enabled: true },
+      });
+      expect(reconcile).not.toHaveBeenCalled();
+    });
+
+    it('schedules a committed re-enablement once and schedules nothing on failed settings writes', async () => {
+      const h = fixture(kind);
+      const reconcile = vi.spyOn(h.service.webhooks, 'request').mockImplementation(() => {});
+      await h.onboard();
+      reconcile.mockClear();
+      const disabled = await h.service.updateOperatorScopeSettings(h.authenticate, {
+        ...h.settings,
+        requestId: 'disable',
+        settings: { enabled: false },
+      });
+      expect(reconcile).not.toHaveBeenCalled();
+      const enable = {
+        ...h.settings,
+        requestId: 'enable',
+        expectedRevision: disabled.revision,
+        settings: { enabled: true },
+      };
+      const write = vi.spyOn(h.store, 'putSharedRequest').mockImplementationOnce(() => {
+        throw new Error('injected replay failure');
+      });
+      await expect(h.service.updateOperatorScopeSettings(h.authenticate, enable)).rejects.toThrow(
+        'injected replay failure',
+      );
+      expect(h.store.getSharedScope(tenantId, h.scope.scopeId)).toEqual(disabled);
+      expect(reconcile).not.toHaveBeenCalled();
+      write.mockRestore();
+
+      const enabled = await h.service.updateOperatorScopeSettings(h.authenticate, enable);
+      expect(reconcile).toHaveBeenCalledTimes(1);
+      expect(reconcile).toHaveBeenCalledWith('integration');
+      expect(enabled).toMatchObject({ enabled: true, revision: disabled.revision + 1 });
+      expect(await h.service.updateOperatorScopeSettings(h.authenticate, enable)).toEqual(enabled);
+      expect(reconcile).toHaveBeenCalledTimes(1);
+    });
+
     it('replays the exact onboarding record without rerunning discovery, verification or grants', async () => {
       const h = fixture(kind);
+      const reconcile = vi.spyOn(h.service.webhooks, 'request').mockImplementation(() => {});
       const original = await h.onboard();
       await h.service.updateOperatorScopeSettings(h.authenticate, h.settings);
       h.request.correlationId = 'new-correlation';
@@ -226,6 +352,8 @@ describe.each(['memory', 'sqlite'] as const)(
       expect(h.prepare).toHaveBeenCalledTimes(1);
       expect(h.verifyRepository).toHaveBeenCalledTimes(2);
       expect(h.store.getSharedScope(tenantId, h.scope.scopeId)!.revision).toBe(2);
+      expect(reconcile).toHaveBeenCalledTimes(1);
+      expect(reconcile).toHaveBeenCalledWith('integration');
       await expect(
         h.service.onboardOperatorScope(
           h.authenticate,
@@ -273,12 +401,15 @@ describe.each(['memory', 'sqlite'] as const)(
 
     it('serializes concurrent onboarding retries into one scope and one authorization', async () => {
       const h = fixture(kind);
+      const reconcile = vi.spyOn(h.service.webhooks, 'request').mockImplementation(() => {});
       const writeScope = vi.spyOn(h.store, 'putSharedScope');
       const writeAuthorization = vi.spyOn(h.store, 'putSharedScopeAuthorization');
       const [first, second] = await Promise.all([h.onboard(), h.onboard()]);
       expect(second).toEqual(first);
       expect(writeScope).toHaveBeenCalledTimes(1);
       expect(writeAuthorization).toHaveBeenCalledTimes(1);
+      expect(reconcile).toHaveBeenCalledTimes(1);
+      expect(reconcile).toHaveBeenCalledWith('integration');
     });
 
     it('checks settings revisions again after verification and retains a concurrent policy change', async () => {
