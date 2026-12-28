@@ -372,6 +372,167 @@ describe('bounded issue metadata refresh', () => {
     expect(h.project).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { name: 'the later integration is older', order: [8, 7, 6, 5, 4, 3, 2, 1] },
+    { name: 'integration deadlines interleave', order: [8, 4, 7, 3, 6, 2, 5, 1] },
+  ])('allocates the shared budget by oldest deadline when $name', async ({ order }) => {
+    const h = harness;
+    const otherScope = {
+      ...h.scope,
+      scopeId: 'z-other-scope',
+      repositoryId: '21',
+      integrationId: 'other-integration',
+    };
+    h.store.putSharedScope(otherScope);
+    h.run(1, [2, 3, 4]);
+    h.run(5, [6, 7, 8], otherScope);
+    const base = h.clock.now().getTime();
+    for (const [rank, number] of order.entries())
+      h.seed(
+        number,
+        { nextRefreshAt: new Date(base - (order.length - rank) * 1000).toISOString() },
+        number <= 4 ? h.scope : otherScope,
+      );
+    h.getIssue.mockImplementation(async (scope, number) => {
+      const lease = h.store.getSharedReconcileLease(scope.tenantId, scope.integrationId);
+      expect(lease).toBeDefined();
+      expect(Date.parse(lease!.expiresAt)).toBeGreaterThan(h.clock.now().getTime());
+      return h.issue(number);
+    });
+
+    await h.reconciler.runOnce();
+    expect(h.getIssue.mock.calls.map(([, number]) => number)).toEqual(
+      order.slice(0, requestBudget),
+    );
+    expect(h.project).not.toHaveBeenCalled();
+    h.clock.advanceMs(1000);
+    await h.reconciler.runOnce();
+    expect(h.getIssue.mock.calls.map(([, number]) => number)).toEqual(order);
+    expect(h.project).not.toHaveBeenCalled();
+  });
+
+  it('uses the remaining global budget for other integrations after the oldest refresh is rate limited', async () => {
+    const h = harness;
+    const otherScope = {
+      ...h.scope,
+      scopeId: 'z-other-scope',
+      repositoryId: '21',
+      integrationId: 'other-integration',
+    };
+    h.store.putSharedScope(otherScope);
+    h.run(1, [2, 3, 4]);
+    h.run(5, [6, 7, 8], otherScope);
+    const base = h.clock.now().getTime();
+    for (let number = 1; number <= 8; number++)
+      h.seed(
+        number,
+        { nextRefreshAt: new Date(base - number * 1000).toISOString() },
+        number <= 4 ? h.scope : otherScope,
+      );
+    const retryAt = new Date(base + 60_000).toISOString();
+    h.getIssue.mockImplementation(async (scope, number) => {
+      if (scope.integrationId === otherScope.integrationId)
+        throw new GitHubFailure('RATE_LIMITED', false, retryAt);
+      return h.issue(number);
+    });
+
+    await h.reconciler.runOnce();
+    expect(h.getIssue.mock.calls.map(([, number]) => number)).toEqual([8, 4, 3, 2]);
+    expect(
+      h.store.getSharedReconcileLease(h.scope.tenantId, otherScope.integrationId),
+    ).toMatchObject({
+      lastError: 'RATE_LIMITED',
+      nextAttemptAt: retryAt,
+    });
+    h.clock.advanceMs(1000);
+    await h.reconciler.runOnce();
+    expect(h.getIssue.mock.calls.map(([, number]) => number)).toEqual([8, 4, 3, 2, 1]);
+    expect(h.project).not.toHaveBeenCalled();
+  });
+
+  it.each(['disabled', 'revised'] as const)(
+    'rechecks an earlier scope that is %s during a later integration workflow',
+    async (change) => {
+      const h = harness;
+      const otherScope = {
+        ...h.scope,
+        scopeId: 'z-other-scope',
+        repositoryId: '21',
+        integrationId: 'other-integration',
+      };
+      h.store.putSharedScope(otherScope);
+      h.run(1, [2, 3, 4]);
+      h.run(5, [6, 7, 8], otherScope);
+      const base = h.clock.now().getTime();
+      for (let number = 1; number <= 8; number++)
+        h.seed(
+          number,
+          { nextRefreshAt: new Date(base - (9 - number) * 1000).toISOString() },
+          number <= 4 ? h.scope : otherScope,
+        );
+      h.scanEligibleIssues.mockResolvedValueOnce({ issues: [] });
+      h.scanEligibleIssues.mockImplementationOnce(async () => {
+        h.store.putSharedScope({
+          ...h.scope,
+          ...(change === 'disabled' ? { enabled: false } : { revision: h.scope.revision + 1 }),
+        });
+        return { issues: [] };
+      });
+
+      await h.reconciler.runOnce();
+      expect(h.getIssue.mock.calls.map(([, number]) => number)).toEqual([5, 6, 7, 8]);
+      expect(h.store.getIssueMetadata(h.key(1))?.title).toBe('Previous 1');
+      expect(h.project).not.toHaveBeenCalled();
+    },
+  );
+
+  it('skips an integration taken over while an earlier request waits without consuming its budget', async () => {
+    const h = harness;
+    const otherScope = {
+      ...h.scope,
+      scopeId: 'z-other-scope',
+      repositoryId: '21',
+      integrationId: 'other-integration',
+    };
+    h.store.putSharedScope(otherScope);
+    h.run(1, [2, 3, 4]);
+    h.run(5, [6, 7, 8], otherScope);
+    const base = h.clock.now().getTime();
+    const order = [1, 5, 6, 7, 8, 2, 3, 4];
+    for (const [rank, number] of order.entries())
+      h.seed(
+        number,
+        { nextRefreshAt: new Date(base - (order.length - rank) * 1000).toISOString() },
+        number <= 4 ? h.scope : otherScope,
+      );
+    let complete!: (issue: GitHubIssue) => void;
+    h.getIssue.mockImplementationOnce(
+      () =>
+        new Promise<GitHubIssue>((resolve) => {
+          complete = resolve;
+        }),
+    );
+    const pending = h.reconciler.runOnce();
+    await untilReadStarted(() => h.getIssue.mock.calls.length === 1);
+    const previous = h.store.getSharedReconcileLease(h.scope.tenantId, otherScope.integrationId)!;
+    const takeover = {
+      ...previous,
+      holder: 'another-leader',
+      generation: previous.generation + 1,
+      expiresAt: new Date(base + 30_000).toISOString(),
+    };
+    h.store.putSharedReconcileLease(takeover);
+    complete(h.issue(1));
+    await pending;
+
+    expect(h.getIssue.mock.calls.map(([, number]) => number)).toEqual([1, 2, 3, 4]);
+    expect(h.store.getIssueMetadata(h.key(5, otherScope))?.title).toBe('Previous 5');
+    expect(h.store.getSharedReconcileLease(h.scope.tenantId, otherScope.integrationId)).toEqual(
+      takeover,
+    );
+    expect(h.project).not.toHaveBeenCalled();
+  });
+
   it('retains failed payloads and persists retry deadlines across restart', async () => {
     const h = harness;
     h.run(1);
