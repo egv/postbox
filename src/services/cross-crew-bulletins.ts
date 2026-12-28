@@ -24,6 +24,8 @@ export interface CrossCrewMilestone {
   kind: CrossCrewBulletinKind;
   summary: string;
   paths: string[];
+  /** Additional effective declarations from before an amendment removed an intersection. */
+  declarations?: Pick<CrossCrewDeclarations, 'territory' | 'contracts'>;
 }
 
 type BulletinRun = SharedRunRecord & CrossCrewDeclarations;
@@ -111,7 +113,17 @@ export class CrossCrewBulletins {
 
       const pacts = this.store.listCrossCrewPacts(this.tenantId, input.scopeId);
       const dependencies = this.store.listCrossCrewDependencies(this.tenantId, input.scopeId);
-      const sourceDeclarations = this.declarations(source);
+      const currentDeclarations = this.declarations(source);
+      const sourceDeclarations = {
+        territory: unique([
+          ...currentDeclarations.territory,
+          ...(input.declarations?.territory ?? []),
+        ]),
+        contracts: unique([
+          ...currentDeclarations.contracts,
+          ...(input.declarations?.contracts ?? []),
+        ]),
+      };
       const now = this.clock.now().toISOString();
       const published: CrossCrewBulletin[] = [];
       const connects = (first: string, second: string, target: string) =>

@@ -426,6 +426,66 @@ describe.each(['memory', 'sqlite'] as const)('%s atomic cross-crew planning', (k
     return harness(store, arbiter);
   };
 
+  it('publishes the accepted planning milestone through every relevance route exactly once', async () => {
+    const h = await setup(adapter(() => ({ kind: 'allow' })));
+    h.input.territory = ['src/source'];
+    h.input.contracts = ['SourceApi'];
+    h.seedRun('territory-peer', { territory: ['src/source/api.ts'] });
+    h.seedRun('contract-peer', { territory: ['src/elsewhere'], contracts: ['SourceApi'] });
+    h.seedRun('pact-peer');
+    h.seedRun('dependency-peer');
+    h.seedRun('unrelated', { territory: ['src/unrelated'], contracts: ['OtherApi'] });
+    h.seedRun('foreign-scope', { scopeId: 'elsewhere', contracts: ['SourceApi'] });
+    h.seedRun('foreign-tenant', { tenantId: 'shared:other', contracts: ['SourceApi'] });
+    const now = h.clock.now().toISOString();
+    store.putCrossCrewPact({
+      pactId: 'milestone-pact',
+      tenantId,
+      scopeId: 'scope',
+      proposerRunId: 'local',
+      targetRunId: 'pact-peer',
+      kind: 'shared_contract',
+      terms: { reason: 'Existing shared agreement', contracts: ['ExistingApi'] },
+      state: 'accepted',
+      arbiterMode: 'team_lead',
+      round: 1,
+      expiresAt: '2026-12-20T11:00:00.000Z',
+      createdAt: now,
+      updatedAt: now,
+    });
+    store.putCrossCrewDependency(
+      dependency({ dependentRunId: 'dependency-peer', state: 'satisfied' }),
+    );
+    await h.submit();
+    const expected = ['territory-peer', 'contract-peer', 'pact-peer', 'dependency-peer'];
+    for (const peer of expected)
+      expect(store.getSharedRun(tenantId, peer)?.bulletins?.entries).toEqual([
+        expect.objectContaining({
+          sourceRunId: 'local',
+          targetRunId: peer,
+          kind: 'peer_planned',
+          paths: ['src/source'],
+        }),
+      ]);
+    const published = expected.map((peer) => store.getSharedRun(tenantId, peer)?.bulletins);
+    await h.submit();
+    expect(expected.map((peer) => store.getSharedRun(tenantId, peer)?.bulletins)).toEqual(
+      published,
+    );
+    for (const peer of ['local', 'peer', 'unrelated', 'foreign-scope'])
+      expect(store.getSharedRun(tenantId, peer)?.bulletins).toBeUndefined();
+    expect(store.getSharedRun('shared:other', 'foreign-tenant')?.bulletins).toBeUndefined();
+  });
+
+  it('does not publish a planning milestone for a rejected plan', async () => {
+    const h = await setup();
+    h.seedRun('territory-peer', { territory: ['src/source'] });
+    h.input.territory = ['src/source'];
+    h.input.expectedRevision += 1;
+    await expect(h.submit()).rejects.toMatchObject({ code: 'STALE_REVISION' });
+    expect(store.getSharedRun(tenantId, 'territory-peer')?.bulletins).toBeUndefined();
+  });
+
   it.each(['sequence', 'deduplicate'] as const)(
     'persists %s using native task IDs and leaves unrelated work ready',
     async (kind) => {
@@ -524,7 +584,13 @@ describe.each(['memory', 'sqlite'] as const)('%s atomic cross-crew planning', (k
     expect(store.listTaskDecisions(tenantId, 'local')).toContainEqual(
       expect.objectContaining({ taskId: null, decisionClass: 'B', decidedBy: 'cross-crew:hybrid' }),
     );
-    expect(store.getSharedRun(tenantId, 'peer')).toEqual(peerBefore);
+    expect(store.getSharedRun(tenantId, 'peer')).toEqual({
+      ...peerBefore,
+      bulletins: expect.objectContaining({
+        entries: [expect.objectContaining({ kind: 'peer_planned', sourceRunId: 'local' })],
+      }),
+      pendingBulletins: [expect.objectContaining({ kind: 'peer_planned', sourceRunId: 'local' })],
+    });
     expect(store.listTasks('peer')).toEqual(peerTasksBefore);
   });
 
