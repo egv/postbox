@@ -162,6 +162,8 @@ export const remoteId = (value: unknown): string => {
   return id;
 };
 const text = (value: unknown): string => (typeof value === 'string' ? value : '');
+const validRepositoryComponent = (value: unknown): value is string =>
+  typeof value === 'string' && /^[a-zA-Z0-9_.-]+$/.test(value) && value !== '.' && value !== '..';
 const isGitObjectSha = (value: string): boolean => /^[a-f0-9]{40}([a-f0-9]{24})?$/.test(value);
 const gitObjectSha = (value: unknown): string => {
   const sha = text(value);
@@ -362,12 +364,8 @@ export class GitHubClient {
       throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
     }
   }
-  protected repo(scope: SharedRepositoryIdentity): string {
-    if (
-      ![scope.owner, scope.repository].every(
-        (s) => /^[a-zA-Z0-9_.-]+$/.test(s) && s !== '.' && s !== '..',
-      )
-    )
+  protected repo(scope: Pick<SharedRepositoryIdentity, 'owner' | 'repository'>): string {
+    if (![scope.owner, scope.repository].every(validRepositoryComponent))
       throw new PostboxError('FORBIDDEN', 'invalid repository identity');
     return '/repos/' + encodeURIComponent(scope.owner) + '/' + encodeURIComponent(scope.repository);
   }
@@ -441,25 +439,31 @@ export class GitHubClient {
     this.tokenInFlight.set(key, pending);
     return pending;
   }
-  private async mintIssuesToken(
-    scope: SharedRepositoryIdentity,
-  ): Promise<{ token: string; expiresAtMs: number }> {
-    const jwt = this.jwt();
+  protected async installationPermissions(
+    installationId: string,
+    jwt: string,
+    path = '/app/installations/' + remoteId(installationId),
+  ): Promise<Record<string, unknown>> {
     const app = object((await this.request('/app', jwt)).value);
     if (remoteId(app.id) !== this.config.appId || app.slug !== this.config.appSlug)
       throw new GitHubFailure('FORBIDDEN', true);
-    const installation = object(
-      (await this.request('/app/installations/' + remoteId(scope.installationId), jwt)).value,
-    );
+    const installation = object((await this.request(path, jwt)).value);
     const permissions = object(installation.permissions);
     if (
-      remoteId(installation.id) !== scope.installationId ||
+      remoteId(installation.id) !== installationId ||
       remoteId(installation.app_id) !== this.config.appId ||
       installation.suspended_at !== null ||
       permissions.issues !== 'write' ||
       !['read', 'write'].includes(text(permissions.metadata))
     )
       throw new GitHubFailure('FORBIDDEN', true);
+    return permissions;
+  }
+  private async mintIssuesToken(
+    scope: SharedRepositoryIdentity,
+  ): Promise<{ token: string; expiresAtMs: number }> {
+    const jwt = this.jwt();
+    await this.installationPermissions(scope.installationId, jwt);
     const result = object(
       (
         await this.request(
@@ -534,6 +538,82 @@ export class GitHubClient {
       if (!reply.next) return result;
     }
     throw new GitHubFailure('UNCERTAIN', false);
+  }
+  private async discoveryToken(installationId: string, repositoryPath?: string): Promise<string> {
+    const jwt = this.jwt();
+    await this.installationPermissions(
+      installationId,
+      jwt,
+      repositoryPath === undefined ? undefined : repositoryPath + '/installation',
+    );
+    // Repository-restricted issues/pipeline tokens cannot enumerate an installation's inventory.
+    // Mint a fresh, read-only token so every discovery checks live installation standing.
+    const result = object(
+      (
+        await this.request(
+          '/app/installations/' + installationId + '/access_tokens',
+          jwt,
+          'POST',
+          '{"permissions":{"metadata":"read"}}',
+        )
+      ).value,
+    );
+    const token = text(result.token);
+    const granted = object(result.permissions);
+    const expiresAtMs = Date.parse(text(result.expires_at));
+    if (
+      !token ||
+      !Number.isFinite(expiresAtMs) ||
+      expiresAtMs <= this.clock.now().getTime() ||
+      !['read', 'write'].includes(text(granted.metadata))
+    )
+      throw new GitHubFailure('FORBIDDEN', true);
+    return token;
+  }
+  private repositoryIdentity(value: unknown, installationId: string): SharedRepositoryIdentity {
+    const repository = object(value);
+    const owner = object(repository.owner);
+    if (!validRepositoryComponent(owner.login) || !validRepositoryComponent(repository.name))
+      throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
+    return {
+      installationId,
+      repositoryId: remoteId(repository.id),
+      owner: owner.login,
+      repository: repository.name,
+    };
+  }
+  /**
+   * The installation ID must come from trusted coordinator credentials or persisted scope state,
+   * never a request's claimed authority. Returns the complete bounded inventory or fails closed.
+   */
+  async listInstallationRepositories(
+    trustedInstallationId: string,
+  ): Promise<SharedRepositoryIdentity[]> {
+    const installationId = remoteId(trustedInstallationId);
+    const token = await this.discoveryToken(installationId);
+    return (await this.pages('/installation/repositories', token, true)).map((value) =>
+      this.repositoryIdentity(value, installationId),
+    );
+  }
+  /** Resolve names through this App, constrained to an installation from trusted coordinator state. */
+  async resolveRepository(
+    trustedInstallationId: string,
+    owner: string,
+    repository: string,
+  ): Promise<SharedRepositoryIdentity> {
+    const installationId = remoteId(trustedInstallationId);
+    const path = this.repo({ owner, repository });
+    const token = await this.discoveryToken(installationId, path);
+    const identity = this.repositoryIdentity(
+      (await this.request(path, token)).value,
+      installationId,
+    );
+    if (
+      identity.owner.toLowerCase() !== owner.toLowerCase() ||
+      identity.repository.toLowerCase() !== repository.toLowerCase()
+    )
+      throw new GitHubFailure('FORBIDDEN', true);
+    return identity;
   }
   async verifyRepository(scope: SharedRepositoryIdentity): Promise<SharedRepositoryIdentity> {
     let token: string;
@@ -1104,21 +1184,10 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
     scope: SharedRepositoryIdentity,
   ): Promise<{ token: string; expiresAtMs: number }> {
     const jwt = this.jwt();
-    const app = object((await this.request('/app', jwt)).value);
-    if (remoteId(app.id) !== this.config.appId || app.slug !== this.config.appSlug)
-      throw new GitHubFailure('FORBIDDEN', true);
-    const installation = object(
-      (await this.request('/app/installations/' + remoteId(scope.installationId), jwt)).value,
-    );
-    const permissions = object(installation.permissions);
+    const permissions = await this.installationPermissions(scope.installationId, jwt);
     if (
-      remoteId(installation.id) !== scope.installationId ||
-      remoteId(installation.app_id) !== this.config.appId ||
-      installation.suspended_at !== null ||
-      permissions.issues !== 'write' ||
       permissions.pull_requests !== 'write' ||
-      !['read', 'write'].includes(text(permissions.contents)) ||
-      !['read', 'write'].includes(text(permissions.metadata))
+      !['read', 'write'].includes(text(permissions.contents))
     )
       throw new GitHubFailure('FORBIDDEN', true);
     const requestedPermissions: Record<string, string> = {
