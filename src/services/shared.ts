@@ -1,4 +1,5 @@
 import { SharedProjection } from './shared/shared-projection';
+import { hasSharedScopeAuthority } from './shared-authorization';
 import { SharedPlanning, declarationView, isCrossCrewDecision } from './shared/shared-planning';
 import { SharedCrossCrewRuntime } from './shared/shared-cross-crew-runtime';
 import { blockingCrossCrewDependencies } from './shared/shared-cross-crew-dependencies';
@@ -152,7 +153,6 @@ import type * as Coordination from '../domain/shared';
 import type { TaskDecisionRecord } from '../domain/wave1-types';
 import type { Review, Task } from '../domain/types';
 import type { BusService } from './bus';
-import { Value } from '@sinclair/typebox/value';
 import type { WakeupRegistry } from './wakeup';
 import { logger } from '../obs/logger';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
@@ -179,15 +179,12 @@ import type {
   SharedReadinessCheckHistory,
   SharedVerificationReadinessOffer,
 } from '../domain/shared';
-import {
-  parseSharedInput,
-  sharedDefinition,
-  validateSharedConfiguration,
-} from '../contracts/shared';
+import { parseSharedInput, validateSharedConfiguration } from '../contracts/shared';
 import { canonicalCrewPayload, type Store } from '../store/store';
 import type { ActorService } from './actors';
 import type { PresenceService } from './presence';
 import { sharedServiceAccess } from './shared-access';
+import { resolveSharedDesignAuthorization } from './shared-design-authorization';
 import { SharedMilestones } from './shared/shared-milestones';
 import type { PlacementRule } from '../domain/placement-rules';
 import { isAbsolute } from 'node:path';
@@ -969,7 +966,7 @@ export class SharedService {
       ),
     );
     const scopes = new Set<string>();
-    for (const scopeId of credential.scopeIds) {
+    for (const { scopeId } of this.store.listSharedScopes(this.tenantId)) {
       try {
         this.scope(credential, scopeId);
         scopes.add(scopeId);
@@ -1221,10 +1218,7 @@ export class SharedService {
   ): ResolvedCrossCrewCoordination {
     reject(
       credential.permissions.includes('operator') &&
-        credential.scopeIds.includes(input.scopeId) &&
-        credential.repositories.some(
-          (r) => r.installationId === input.installationId && r.repositoryId === input.repositoryId,
-        ),
+        hasSharedScopeAuthority(this.store, this.tenantId, credential, input),
     );
     reject(
       subset(input.plannerPoolIds, input.allowedPoolIds),
@@ -1246,22 +1240,29 @@ export class SharedService {
           : input.pactTimeoutSeconds,
     });
   }
+  /** Existence guard only; callers must still check full scope authority before access. */
+  private canLocateScope(credential: SharedCredential, scopeId: string): boolean {
+    if (credential.scopeIds.includes(scopeId)) return true;
+    const scope = this.store.getSharedScope(this.tenantId, scopeId);
+    return (
+      scope !== undefined && hasSharedScopeAuthority(this.store, this.tenantId, credential, scope)
+    );
+  }
+
   private scope(
     credential: SharedCredential,
     scopeId: string,
   ): SharedScopeRecord & SharedIssueGate {
-    reject(credential.scopeIds.includes(scopeId));
     const scope = this.store.getSharedScope(this.tenantId, scopeId);
-    if (!scope) throw new PostboxError('NOT_FOUND', 'scope not found');
-    reject(scope.enabled, 'scope is disabled');
+    if (!scope) {
+      reject(credential.scopeIds.includes(scopeId));
+      throw new PostboxError('NOT_FOUND', 'scope not found');
+    }
     reject(
-      credential.repositories.some(
-        (repository) =>
-          repository.installationId === scope.installationId &&
-          repository.repositoryId === scope.repositoryId,
-      ),
+      hasSharedScopeAuthority(this.store, this.tenantId, credential, scope),
       'current repository authority required',
     );
+    reject(scope.enabled, 'scope is disabled');
     const { coordinationMode, pactTimeoutSeconds } = this.resolveCrossCrewCoordination(scope);
     return { ...scope, coordinationMode, pactTimeoutSeconds };
   }
@@ -1979,7 +1980,7 @@ export class SharedService {
           current.principal.poolId === principal.poolId,
       );
       const metadata = this.store.getSharedRun(this.tenantId, input.runId);
-      if (!metadata || !current.credential.scopeIds.includes(metadata.scopeId)) return [];
+      if (!metadata || !this.canLocateScope(current.credential, metadata.scopeId)) return [];
       const scope = this.scope(current.credential, metadata.scopeId);
       const observer = current.credential.permissions.some(
         (p) => p === 'operator' || p === 'audit',
@@ -2045,7 +2046,7 @@ export class SharedService {
       const verifiedIds = new Set<string>();
       if (verified.size > 0) {
         const metadata = this.store.getSharedRun(this.tenantId, input.runId);
-        if (metadata && current.credential.scopeIds.includes(metadata.scopeId)) {
+        if (metadata && this.canLocateScope(current.credential, metadata.scopeId)) {
           const scope = this.scope(current.credential, metadata.scopeId);
           for (const [wcId, expectedDriftKey] of verified) {
             const wc = metadata.coordination?.waitingCandidates?.find(
@@ -2067,7 +2068,7 @@ export class SharedService {
     verifiedWaitingCandidateIds?: ReadonlySet<string>,
   ) {
     const metadata = this.store.getSharedRun(this.tenantId, input.runId);
-    if (!metadata || !credential.scopeIds.includes(metadata.scopeId))
+    if (!metadata || !this.canLocateScope(credential, metadata.scopeId))
       throw new PostboxError('NOT_FOUND', 'run not found');
     const scope = this.scope(credential, metadata.scopeId);
     const observer =
@@ -2405,13 +2406,17 @@ export class SharedService {
       const current = this.authenticate(bearer);
       reject(current.credential.permissions.includes('operator'), 'operator permission required');
       reject(
-        current.credential.scopeIds.includes(scopeId),
+        this.canLocateScope(current.credential, scopeId),
         'credential is not authorized for requested scope',
       );
       const scope = this.store.getSharedScope(this.tenantId, scopeId);
       if (!scope) {
         throw new PostboxError('NOT_FOUND', 'scope not found');
       }
+      reject(
+        hasSharedScopeAuthority(this.store, this.tenantId, current.credential, scope),
+        'current repository authority required',
+      );
       const nowDate = this.clock.now();
       const nowMs = nowDate.getTime();
       const nowIso = nowDate.toISOString();
@@ -2600,37 +2605,21 @@ export class SharedService {
     runId: string,
     selector: string,
   ): Coordination.SharedDesignAuthorization {
-    const entry = this.config.acceptedDesigns?.find((entry) => entry.receiptId === selector);
-    if (
-      !entry ||
-      !Value.Check(sharedDefinition('AcceptedDesignEntry'), entry) ||
-      !entry.enabled ||
-      selector !== scope.acceptedDesignReceiptId ||
-      !entry.authorizedScopeIds.includes(scope.scopeId) ||
-      entry.receipt.id !== selector ||
-      entry.receipt.decision !== 'SHIP' ||
-      entry.receipt.authorMemberId === entry.receipt.reviewerMemberId ||
-      !entry.receipt.validatedByOperatorId ||
-      !Number.isSafeInteger(entry.registryRevision) ||
-      entry.registryRevision < 0
-    ) {
+    const authorization = resolveSharedDesignAuthorization(
+      this.store,
+      this.tenantId,
+      this.config,
+      scope,
+      runId,
+      selector,
+    );
+    if (!authorization) {
       throw new PostboxError(
         'DESIGN_NOT_ACCEPTED',
         'current independent design authorization required',
       );
     }
-    return {
-      receiptId: selector,
-      manifestDigest: entry.receipt.manifestDigest,
-      registryRevision: entry.registryRevision,
-      scopeId: scope.scopeId,
-      runId,
-      designRunId: entry.receipt.runId,
-      designTaskId: entry.receipt.taskId,
-      designTaskAttempt: entry.receipt.attempt,
-      reviewerMemberId: entry.receipt.reviewerMemberId,
-      decision: 'SHIP',
-    };
+    return authorization;
   }
   private requiredChecks(
     metadata: Coordination.SharedRunRecord,

@@ -78,6 +78,7 @@ import type { Services } from './container';
 import type { PoolInvitesService } from './pool-invites';
 import { deriveRunTitle } from './crew';
 import { topologicalWaves } from './mission-control';
+import { hasSharedScopeAuthority } from './shared-authorization';
 
 /**
  * Factory Operator service (057, FR-002). One operator-authenticated entry point
@@ -404,17 +405,12 @@ export class FactoryOperatorService {
     return credential;
   }
 
-  /** Same boundary as SharedService.authorizeScope and PoolInvitesService.create: the scope must be granted and its repository covered. */
+  /** Scope authority is resolved after current operator credential authentication. */
   private coversScope(
     credential: SharedCredential,
     scope: { scopeId: string; installationId: string; repositoryId: string },
   ): boolean {
-    return (
-      credential.scopeIds.includes(scope.scopeId) &&
-      credential.repositories.some(
-        (r) => r.installationId === scope.installationId && r.repositoryId === scope.repositoryId,
-      )
-    );
+    return hasSharedScopeAuthority(this.store, this.tenantId, credential, scope);
   }
 
   /** Read a scope the operator holds authority over (disabled scopes stay visible). */
