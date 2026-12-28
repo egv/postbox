@@ -47,6 +47,7 @@ import type {
   SharedBlocker,
   SharedBulletinBatchIdentity,
   SharedCoordinationCompletionReceipt,
+  SharedConflictReportInput,
   SharedCheck,
   SharedDesignAuthorization,
   SharedPlannerProposal,
@@ -60,6 +61,8 @@ import type { ProviderDriverId, SlotProgressPulse, WaitReason } from '../domain/
 import { isDeterministicQuotaFailure, type RoleModelCandidate } from '../domain/model-failover';
 import {
   GitGuardError,
+  probePeerConflicts,
+  resolveGitCommit,
   runGit,
   validSha,
   verifyReviewerTree,
@@ -5705,6 +5708,107 @@ export class SharedRunner {
       code: error instanceof CoordinatorError ? error.code : 'UNKNOWN',
     });
   }
+  private async postPublication(
+    target: PublicationTarget,
+    integration: GitIntegrationResult,
+    repositoryPath: string,
+    review?: Assignment,
+  ) {
+    await this.reportPublication(target, integration);
+    if (integration.kind !== 'integrated') return;
+
+    // Awareness runs after confirmation, outside the SHIP authorization callback.
+    // Its failures must never turn accepted, published work into a failed review.
+    const failed = (stage: string, error: unknown, peerRunId?: string) => {
+      if (!this.stopped)
+        this.event('peer_conflict_probe_failed', {
+          runId: target.runId,
+          taskId: target.taskId,
+          attempt: target.attempt,
+          stage,
+          ...(peerRunId ? { peerRunId } : {}),
+          code: error instanceof CoordinatorError ? error.code : 'UNKNOWN',
+        });
+    };
+    try {
+      // Blackboard reads are replayed by request ID. Recovery may have a new
+      // session with scope authority but no membership in the original run.
+      const blackboard = (await this.call('blackboard', {
+        ...this.envelope('blackboard', randomUUID()),
+        ...this.poolSession(),
+      })) as unknown as ProjectBlackboardSnapshot;
+      ensure(blackboard.scopeId === this.config.scopeId, 'peer blackboard scope mismatch');
+      const peers = new Set(
+        blackboard.entries
+          .filter(
+            ({ runId, state }) =>
+              runId !== target.runId && !['done', 'stopped', 'failed'].includes(state),
+          )
+          .map(({ runId }) => runId),
+      );
+      for (const peerRunId of peers) {
+        if (this.stopped) return;
+        let stage = 'fetch';
+        try {
+          const branch = `postbox/run-${peerRunId}`;
+          const source = `refs/heads/${branch}`;
+          const tracking = `refs/remotes/origin/${branch}`;
+          await runGit(repositoryPath, ['check-ref-format', source]);
+          await runGit(
+            repositoryPath,
+            [
+              'fetch',
+              '--no-tags',
+              '--no-recurse-submodules',
+              '--no-write-fetch-head',
+              'origin',
+              `+${source}:${tracking}`,
+            ],
+            { authentication: this.options.turnkey?.gitAuthentication },
+          );
+          // A failed fetch must not fall back to a stale tracking tip. Pin only
+          // a successfully fetched ref, ignoring local branches and blackboard SHAs.
+          const peerSha = await resolveGitCommit(repositoryPath, tracking);
+          stage = 'probe';
+          const conflicts = await probePeerConflicts(repositoryPath, integration.integrationSha, [
+            { runId: peerRunId, ref: peerSha },
+          ]);
+          for (const conflict of conflicts) {
+            stage = 'report';
+            const paths = [...new Set(conflict.paths)]
+              .sort()
+              .filter((path) => path.length > 0 && path.length <= 1024)
+              .slice(0, 256);
+            if (!paths.length) continue;
+            const report = {
+              ...this.poolSession(),
+              ...(review
+                ? { authority: 'review' as const, ...this.identity(review) }
+                : { authority: 'publication_recovery' as const }),
+              runId: target.runId,
+              taskId: target.taskId,
+              attempt: target.attempt,
+              sourceDigest: target.sourceDigest,
+              baseSha: target.baseSha,
+              reviewedSha: target.reviewedSha,
+              integratedSha: integration.integrationSha,
+              peerRunId: conflict.peerRunId,
+              paths,
+            };
+            const input = {
+              ...this.envelope('conflict_report', digest(canonicalCrewPayload(report))),
+              ...report,
+            } satisfies SharedConflictReportInput;
+            await this.call('conflict_report', input);
+          }
+        } catch (error) {
+          failed(stage, error, peerRunId);
+        }
+      }
+    } catch (error) {
+      failed('blackboard', error);
+    }
+  }
   private async reconcilePublications() {
     let publications: PendingPublication[];
     try {
@@ -5756,9 +5860,10 @@ export class SharedRunner {
           );
           this.shutdown.signal.throwIfAborted();
         });
+        const repositoryPath = slot.repositoryPath;
         slot = undefined;
         ensure(integration, 'missing recovered integration result');
-        await this.reportPublication(target, integration);
+        await this.postPublication(target, integration, repositoryPath);
       } catch (error) {
         settled = false;
         this.publicationDeferred(target, error);
@@ -5839,8 +5944,8 @@ export class SharedRunner {
       return this.call('review', body);
     }
     ensure(accepted, 'review publication did not establish acceptance');
-    await this.reportPublication(target, integration).catch((error: unknown) =>
-      this.publicationDeferred(target, error),
+    await this.postPublication(target, integration, staged.slot.repositoryPath, assignment).catch(
+      (error: unknown) => this.publicationDeferred(target, error),
     );
     return accepted;
   }
