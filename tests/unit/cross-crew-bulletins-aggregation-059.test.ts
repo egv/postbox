@@ -92,7 +92,11 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew bulletin aggregation
       paths: ['src/common/api.ts'],
       updatedAt: now,
     });
-    expect(store.getSharedRun(tenantId, 'target')).toEqual({ ...before, bulletins: aggregate() });
+    expect(store.getSharedRun(tenantId, 'target')).toEqual({
+      ...before,
+      bulletins: aggregate(),
+      pendingBulletins: [bulletin],
+    });
     expect(store.getSharedRun(tenantId, 'source')!.bulletins).toBeUndefined();
     expect(signal).toHaveBeenCalledOnce();
   });

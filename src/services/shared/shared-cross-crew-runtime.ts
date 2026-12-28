@@ -22,9 +22,16 @@ import type { SharedRunContext } from './shared-context';
 import { blockingCrossCrewDependencies } from './shared-cross-crew-dependencies';
 import { stageVerificationGateBlocked } from './shared-verification-authority';
 import { activeWaitingCandidateForTask } from './shared-verification-proofs';
+import { consumeBulletins, restoreBulletins } from './shared-coordination-queue';
 
 /** Facade-owned callbacks connect dependency updates to scheduling and delivery. */
 export interface SharedCrossCrewRuntimeCollaborators {
+  scheduleCoordination?(
+    credential: SharedCredential,
+    context: SharedRunContext,
+    correlationId: string,
+    operation: SharedOperation,
+  ): void;
   boundRun(credential: SharedCredential, runId: string): SharedRunContext;
   notify(scopeId: string): void;
   questionBlocks(metadata: Coordination.SharedRunRecord, taskId?: string): boolean;
@@ -218,7 +225,21 @@ export class SharedCrossCrewRuntime {
     const previous = this.proposalExecution;
     this.proposalExecution = { credential, correlationId, operation: 'pact_respond' };
     try {
-      return this.pacts.respond(input);
+      return this.store.transaction(() => {
+        const metadata = this.store.getSharedRun(this.tenantId, input.runId)!;
+        for (const assignment of metadata.coordination?.assignments ?? [])
+          if (
+            assignment.kind === 'coordination' &&
+            assignment.state === 'active' &&
+            assignment.pactId === input.pactId &&
+            assignment.pactRound === input.expectedRound
+          )
+            consumeBulletins(assignment);
+        this.store.putSharedRun(metadata);
+        // A rejected transition rolls consumption back with the pact. Timeout
+        // fallback never enters this authenticated response path.
+        return this.pacts.respond(input);
+      });
     } finally {
       this.proposalExecution = previous;
     }
@@ -398,6 +419,7 @@ export class SharedCrossCrewRuntime {
       if (invitation.state === 'retired') continue;
       if (
         invitation.kind === 'coordination' &&
+        invitation.coordinationKind !== 'bulletin' &&
         !currentRound(invitation.pactId, invitation.pactRound)
       ) {
         this.collaborators.retireInvitation(
@@ -416,8 +438,10 @@ export class SharedCrossCrewRuntime {
     for (const assignment of coordination.assignments) {
       if (
         assignment.kind === 'coordination' &&
+        assignment.coordinationKind !== 'bulletin' &&
         !currentRound(assignment.pactId, assignment.pactRound)
       ) {
+        restoreBulletins(metadata, assignment);
         if (['active', 'suspect'].includes(assignment.state)) {
           assignment.state = 'completed';
           assignment.updatedAt = now;
@@ -555,6 +579,16 @@ export class SharedCrossCrewRuntime {
     return true;
   }
 
+  reconcileCoordination(
+    credential: SharedCredential,
+    context: SharedRunContext,
+    correlationId: string,
+    operation: SharedOperation,
+  ): void {
+    this.reconcilePactState(context);
+    this.collaborators.scheduleCoordination?.(credential, context, correlationId, operation);
+  }
+
   refreshReady(
     credential: SharedCredential,
     context: SharedRunContext,
@@ -562,7 +596,7 @@ export class SharedCrossCrewRuntime {
     operation: SharedOperation,
   ) {
     const { metadata, scope, run } = context;
-    this.reconcilePactState(context);
+    this.reconcileCoordination(credential, context, correlationId, operation);
     if (
       ['done', 'failed', 'stopped', 'paused'].includes(run.state) ||
       metadata.reconciliation?.blocked ||

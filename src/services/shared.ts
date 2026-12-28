@@ -3,6 +3,11 @@ import { SharedPlanning, declarationView, isCrossCrewDecision } from './shared/s
 import { SharedCrossCrewRuntime } from './shared/shared-cross-crew-runtime';
 import { blockingCrossCrewDependencies } from './shared/shared-cross-crew-dependencies';
 import { SharedPacts } from './shared/shared-pacts';
+import {
+  coordinationIdentity,
+  consumeBulletins,
+  restoreBulletins,
+} from './shared/shared-coordination-queue';
 import { SharedLeases } from './shared/shared-leases';
 import { SharedInvitations } from './shared/shared-invitations';
 import { SharedQuestions, waitingOnAuthor } from './shared/shared-questions';
@@ -382,6 +387,15 @@ export class SharedService {
       hasRole,
     });
     this.invitations = new SharedInvitations(store, clock, this.tenantId, actors, bus, wakeup, {
+      questionBlocks: (metadata) => this.questionBlocks(metadata),
+      scheduleCoordination: (credential, metadata, correlationId) => {
+        const context = this.boundRun(credential, metadata.runId);
+        // Keep the inbox's observed lease state and invitation references current.
+        context.metadata = metadata;
+        context.coordination = metadata.coordination!;
+        this.crossCrewRuntime.reconcileCoordination(credential, context, correlationId, 'inbox');
+        this.store.putSharedRun(metadata);
+      },
       authenticate: (bearer) => this.authenticate(bearer),
       authorized: (credential, scopeId, operation, action) =>
         this.authorized(credential, scopeId, operation, action),
@@ -563,6 +577,8 @@ export class SharedService {
       config,
       this.tenantId,
       {
+        scheduleCoordination: (credential, context, correlationId, operation) =>
+          this.invitations.scheduleCoordination(credential, context, correlationId, operation),
         publishCoordinationInvitation: (credential, context, pact, correlationId, operation) =>
           this.invitations.publishCoordinationInvitation(
             credential,
@@ -1108,6 +1124,11 @@ export class SharedService {
           return this.blackboard(current.credential, input as SharedBlackboardInput);
         case 'lease_renew':
           return this.renewLease(current.credential, input as Coordination.SharedLeaseRenewInput);
+        case 'coordination_complete':
+          return this.completeCoordination(
+            current.credential,
+            input as Coordination.SharedCoordinationCompleteInput,
+          );
         case 'outcome': {
           const outcomeInput = input as Coordination.SharedOutcomeInput;
           if (outcomeInput.outcome === 'deferred_verification') {
@@ -2138,7 +2159,7 @@ export class SharedService {
           ...(a.kind === 'planning'
             ? { planningAttempt: a.planningAttempt }
             : a.kind === 'coordination'
-              ? { pactId: a.pactId, pactRound: a.pactRound }
+              ? coordinationIdentity(a)
               : a.kind === 'qa'
                 ? { attempt: a.attempt, reviewedIntegrationSha: a.reviewedIntegrationSha }
                 : { taskId: a.taskId, attempt: a.attempt }),
@@ -3037,6 +3058,26 @@ export class SharedService {
       artifacts: this.assignmentArtifacts(context, assignment),
     };
     if (kind === 'coordination') {
+      const projectBlackboard = buildBlackboardSnapshot({
+        tenantId: this.tenantId,
+        scopeId: context.scope.scopeId,
+        runId,
+        now: this.clock.now().toISOString(),
+        runs: this.crossCrewRunSources(context.scope.scopeId),
+      });
+      const bulletins = assignment.bulletins
+        ? { bulletins: structuredClone(assignment.bulletins) }
+        : {};
+      if (assignment.coordinationKind === 'bulletin')
+        return {
+          ...common,
+          kind: 'coordination' as const,
+          scopeId: context.scope.scopeId,
+          ...coordinationIdentity(assignment),
+          ...bulletins,
+          context: 'Review the claimed peer bulletin snapshot, then complete coordination.',
+          projectBlackboard,
+        };
       const pact =
         assignment.pactId &&
         this.store.getCrossCrewPact(this.tenantId, context.scope.scopeId, assignment.pactId);
@@ -3054,15 +3095,10 @@ export class SharedService {
         pactId: pact.pactId,
         pactRound: pact.round,
         pact,
+        ...bulletins,
         context:
           'Respond to the current peer pact using the participant task scopes and project blackboard.',
-        projectBlackboard: buildBlackboardSnapshot({
-          tenantId: this.tenantId,
-          scopeId: context.scope.scopeId,
-          runId,
-          now: this.clock.now().toISOString(),
-          runs: this.crossCrewRunSources(context.scope.scopeId),
-        }),
+        projectBlackboard,
       };
     }
     if (kind === 'planning')
@@ -3339,6 +3375,8 @@ export class SharedService {
       planningAttempt?: number;
       pactId?: string;
       pactRound?: 1 | 2;
+      coordinationKind?: 'pact' | 'bulletin';
+      bulletinBatch?: Coordination.SharedBulletinBatchIdentity;
       expectedIntegrationSha?: string;
     },
     kind: Coordination.SharedAssignmentKind,
@@ -3348,6 +3386,63 @@ export class SharedService {
   }
   private renewLease(credential: SharedCredential, input: Coordination.SharedLeaseRenewInput) {
     return this.leases.renewLease(credential, input);
+  }
+  private completeCoordination(
+    credential: SharedCredential,
+    input: Coordination.SharedCoordinationCompleteInput,
+  ) {
+    reject(credential.permissions.includes('plan'), 'Planner permission required');
+    const previous = this.store.getSharedRequest(
+      this.tenantId,
+      credential.id,
+      'coordination_complete',
+      input.requestId,
+    );
+    const context = this.currentAssignment(
+      credential,
+      input,
+      'coordination',
+      previous ? 'completed' : undefined,
+    );
+    reject(!context.metadata.reconciliation?.blocked, 'repository execution is quarantined');
+    const receipt = this.replay(
+      credential,
+      'coordination_complete',
+      { ...input, scopeId: context.scope.scopeId },
+      (): Coordination.SharedCoordinationCompletionReceipt => {
+        const completedAt = this.clock.now().toISOString();
+        context.assignment.state = 'completed';
+        context.assignment.updatedAt = completedAt;
+        consumeBulletins(context.assignment);
+        for (const invitation of context.coordination.invitations)
+          if (
+            invitation.assignmentId === context.assignment.assignmentId &&
+            invitation.state !== 'retired'
+          )
+            this.retireInvitation(invitation, 'bulletin snapshot completed');
+        this.invitations.scheduleCoordination(
+          credential,
+          context,
+          input.correlationId,
+          'coordination_complete',
+        );
+        this.store.putSharedRun(context.metadata);
+        this.notify(context.scope.scopeId);
+        return {
+          runId: input.runId,
+          sessionId: input.sessionId,
+          generation: input.generation,
+          processInstanceId: input.processInstanceId,
+          assignmentId: input.assignmentId,
+          coordinationKind: 'bulletin',
+          bulletinBatch: context.assignment.bulletinBatch!,
+          action: 'no_action',
+          completedAt,
+          replayed: false,
+        };
+      },
+    );
+    return { ...receipt, replayed: !!previous };
   }
 
   private async inbox(bearer: string | undefined, input: Coordination.SharedInboxInput) {
@@ -6283,21 +6378,8 @@ export class SharedService {
           'coordinator generation explicitly recovered',
         );
       } else if (assignment.kind === 'coordination') {
-        const pact =
-          assignment.pactId &&
-          this.store.getCrossCrewPact(this.tenantId, context.scope.scopeId, assignment.pactId);
-        if (
-          pact &&
-          ['proposed', 'countered'].includes(pact.state) &&
-          (pact.round === 1 ? pact.targetRunId : pact.proposerRunId) === context.run.id
-        )
-          this.invitations.publishCoordinationInvitation(
-            credential,
-            context,
-            pact,
-            input.correlationId,
-            'recover',
-          );
+        restoreBulletins(context.metadata, assignment);
+        this.invitations.scheduleCoordination(credential, context, input.correlationId, 'recover');
       } else if (assignment.kind === 'qa') {
         if (
           context.metadata.qaState === 'in_qa' &&

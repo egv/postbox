@@ -372,7 +372,9 @@ function coordinationObject(properties: Record<string, TSchema>, pactSnapshot = 
   return {
     ...object(
       { ...properties, ...coordinationBinding() },
-      Object.keys(properties).filter((key) => !pactSnapshot || key !== 'pact'),
+      Object.keys(properties).filter(
+        (key) => key !== 'bulletins' && (!pactSnapshot || key !== 'pact'),
+      ),
     ),
     allOf: [coordinationBindingRule('pactRound', pactSnapshot)],
   };
@@ -733,6 +735,29 @@ const extendedDefinitions: Record<string, TSchema> = {
   }),
   PlannerPactResponse: pactResponse(),
   PlannerBulletinResponse: object({ action: Type.Literal('no_action') }),
+  CrossCrewBulletin: object({
+    bulletinId: ref('Id'),
+    scopeId: ref('Id'),
+    sourceRunId: ref('Id'),
+    targetRunId: ref('Id'),
+    kind: values(
+      'peer_planned',
+      'peer_shipped_task',
+      'peer_contract_changed',
+      'merge_conflict_detected',
+      'peer_pr_merged',
+      'peer_failed',
+    ),
+    summary: string(16_384),
+    paths: Type.Array(string(16_384)),
+    createdAt: ref('Time'),
+  }),
+  CrossCrewBulletinAggregate: object({
+    entries: Type.Array(ref('CrossCrewBulletin'), { minItems: 1, maxItems: 32 }),
+    summary: string(16_384),
+    paths: Type.Array(string(16_384)),
+    updatedAt: ref('Time'),
+  }),
   BulletinBatchIdentity: object({
     batchId: Type.Readonly(ref('Id')),
     bulletinIds: Type.Readonly(
@@ -1300,6 +1325,7 @@ const extendedDefinitions: Record<string, TSchema> = {
       scopeId: ref('Id'),
       runId: ref('Id'),
       pact: ref('CrossCrewPact'),
+      bulletins: Type.Optional(ref('CrossCrewBulletinAggregate')),
       projectBlackboard: ref('ProjectBlackboardSnapshot'),
       memberId: ref('Id'),
       sessionId: ref('Id'),

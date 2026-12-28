@@ -53,6 +53,7 @@ import { canonicalCrewPayload, type Store } from '../../store/store';
 import type { PlacementRulesResolver, SharedRunWithPlacement } from './shared-context';
 import { verificationGrantAllows } from './shared-verification-jobs';
 import { blockingCrossCrewDependencies } from './shared-cross-crew-dependencies';
+import { pendingBulletinBatch } from './shared-coordination-queue';
 import {
   pinnedStageChecks,
   sha256,
@@ -1259,11 +1260,25 @@ export class SharedPlacement {
       const pact =
         invitation.pactId &&
         this.store.getCrossCrewPact?.(this.tenantId, scope.scopeId, invitation.pactId);
+      const current =
+        invitation.coordinationKind === 'bulletin'
+          ? invitation.bulletinBatch &&
+            (invitation.state === 'claimed'
+              ? metadata.coordination?.assignments.some(
+                  (assignment) =>
+                    assignment.assignmentId === invitation.assignmentId &&
+                    assignment.kind === 'coordination' &&
+                    assignment.coordinationKind === 'bulletin' &&
+                    assignment.state === 'active' &&
+                    !this.collaborators.leaseExpired(assignment),
+                )
+              : pendingBulletinBatch(metadata))
+          : pact &&
+            ['proposed', 'countered'].includes(pact.state) &&
+            pact.round === invitation.pactRound &&
+            (pact.round === 1 ? pact.targetRunId : pact.proposerRunId) === metadata.runId;
       return Boolean(
-        pact &&
-        ['proposed', 'countered'].includes(pact.state) &&
-        pact.round === invitation.pactRound &&
-        (pact.round === 1 ? pact.targetRunId : pact.proposerRunId) === metadata.runId &&
+        current &&
         this.currentCandidateAuthority(scope, session, this.clock.now().getTime(), {
           requireNotDraining: true,
           role: 'planner',

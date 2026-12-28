@@ -191,6 +191,10 @@ export class CrossCrewBulletins {
         this.store.putSharedRun({
           ...target.metadata,
           bulletins: append(target.metadata.bulletins, bulletin),
+          pendingBulletins: [
+            ...(target.metadata.pendingBulletins ?? target.metadata.bulletins?.entries ?? []),
+            bulletin,
+          ],
         });
         this.bus.send(
           { tenantId: this.tenantId, actorId: sender },

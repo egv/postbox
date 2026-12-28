@@ -23,6 +23,11 @@ import type {
   SharedRunContext,
 } from './shared-context';
 import {
+  claimBulletins,
+  coordinationIdentity,
+  sameBulletinBatch,
+} from './shared-coordination-queue';
+import {
   activeWaitingCandidateForTask,
   evaluateWaitingCandidateBaseAuthoritySync,
   sha256,
@@ -599,13 +604,21 @@ export class SharedLeases<AssignmentView> {
     if (!invitation || invitation.kind !== input.kind || invitation.state === 'retired')
       throw new PostboxError('STALE_ASSIGNMENT', 'invitation is not current');
     if (input.kind === 'coordination') {
-      if (
-        input.coordinationKind === 'bulletin' ||
-        invitation.pactId !== input.pactId ||
-        invitation.pactRound !== input.expectedPactRound
-      )
-        throw new PostboxError('STALE_ASSIGNMENT', 'pact invitation changed');
-      this.currentPact(context, input.pactId, input.expectedPactRound);
+      if (input.coordinationKind === 'bulletin') {
+        if (
+          invitation.coordinationKind !== 'bulletin' ||
+          !sameBulletinBatch(input.bulletinBatch, invitation.bulletinBatch)
+        )
+          throw new PostboxError('STALE_ASSIGNMENT', 'bulletin invitation changed');
+      } else {
+        if (
+          invitation.coordinationKind === 'bulletin' ||
+          invitation.pactId !== input.pactId ||
+          invitation.pactRound !== input.expectedPactRound
+        )
+          throw new PostboxError('STALE_ASSIGNMENT', 'pact invitation changed');
+        this.currentPact(context, input.pactId, input.expectedPactRound);
+      }
     }
     reject(
       this.collaborators.eligible(
@@ -676,6 +689,13 @@ export class SharedLeases<AssignmentView> {
           throw new PostboxError('CONFLICT', 'invitation already claimed');
         if (['done', 'stopped', 'failed'].includes(context.run.state))
           throw new PostboxError('STALE_ASSIGNMENT', 'run is closed');
+        if (
+          input.kind === 'coordination' &&
+          context.coordination.assignments.some(
+            (assignment) => assignment.kind === 'coordination' && this.held(assignment),
+          )
+        )
+          throw new PostboxError('CONFLICT', 'run already has an outstanding coordination turn');
         let task: Task | undefined;
         const resumingWc =
           input.kind === 'work' && invitation.waitingCandidateId
@@ -876,6 +896,14 @@ export class SharedLeases<AssignmentView> {
         const outcome = task && this.collaborators.outcomeFor(context.metadata, task);
         const token = randomBytes(32).toString('base64url');
         context.metadata.requiredChecks ??= [...context.scope.requiredChecks];
+        const bulletinSnapshot =
+          input.kind === 'coordination' ? claimBulletins(context.metadata) : undefined;
+        if (
+          input.kind === 'coordination' &&
+          input.coordinationKind === 'bulletin' &&
+          !bulletinSnapshot
+        )
+          throw new PostboxError('STALE_ASSIGNMENT', 'bulletin work is no longer pending');
         const assignment: Coordination.SharedAssignmentRecord = {
           assignmentId: newId(),
           kind: input.kind,
@@ -884,7 +912,12 @@ export class SharedLeases<AssignmentView> {
           ...(input.kind === 'planning'
             ? { planningAttempt: input.expectedPlanningAttempt, designAuthorization: design }
             : input.kind === 'coordination'
-              ? { pactId: input.pactId, pactRound: input.expectedPactRound }
+              ? {
+                  ...(input.coordinationKind === 'bulletin'
+                    ? { coordinationKind: 'bulletin' as const }
+                    : { pactId: input.pactId, pactRound: input.expectedPactRound }),
+                  ...bulletinSnapshot,
+                }
               : input.kind === 'qa'
                 ? {
                     attempt: input.expectedAttempt,
@@ -972,7 +1005,7 @@ export class SharedLeases<AssignmentView> {
                             : 'review_assigned',
                     summary: 'Authoritative ' + input.kind + ' assignment',
                     ...(input.kind === 'coordination'
-                      ? { pactId: input.pactId, pactRound: input.expectedPactRound }
+                      ? coordinationIdentity(assignment)
                       : input.kind === 'qa'
                         ? {
                             attempt: input.expectedAttempt,
@@ -1028,6 +1061,8 @@ export class SharedLeases<AssignmentView> {
       expectedIntegrationSha?: string;
       pactId?: string;
       pactRound?: 1 | 2;
+      coordinationKind?: 'pact' | 'bulletin';
+      bulletinBatch?: Coordination.SharedBulletinBatchIdentity;
     },
     kind: Coordination.SharedAssignmentKind,
     terminal?: 'completed' | 'reviewed',
@@ -1084,12 +1119,35 @@ export class SharedLeases<AssignmentView> {
       if (canonicalCrewPayload(design) !== canonicalCrewPayload(assignment.designAuthorization))
         throw new PostboxError('DESIGN_NOT_ACCEPTED', 'design authorization changed');
     } else if (kind === 'coordination') {
-      if (input.pactId !== assignment.pactId || input.pactRound !== assignment.pactRound)
-        throw new PostboxError('STALE_ASSIGNMENT', 'pact assignment changed');
-      // Completed coordination assignments can authenticate an already committed
-      // response receipt, just as completed work authenticates outcome replay.
-      if (assignment.state !== 'completed')
-        this.currentPact(context, assignment.pactId!, assignment.pactRound!);
+      if (assignment.coordinationKind === 'bulletin') {
+        const invitation = context.coordination.invitations.find(
+          (entry) => entry.messageId === assignment.invitationMessageId,
+        );
+        if (
+          input.coordinationKind !== 'bulletin' ||
+          input.pactId !== undefined ||
+          input.pactRound !== undefined ||
+          !sameBulletinBatch(input.bulletinBatch, assignment.bulletinBatch) ||
+          invitation?.kind !== 'coordination' ||
+          invitation.coordinationKind !== 'bulletin' ||
+          invitation.assignmentId !== assignment.assignmentId ||
+          invitation.sessionId !== assignment.sessionId ||
+          (assignment.state === 'active' && invitation.state !== 'claimed')
+        )
+          throw new PostboxError('STALE_ASSIGNMENT', 'bulletin assignment changed');
+      } else {
+        if (
+          input.coordinationKind === 'bulletin' ||
+          input.bulletinBatch !== undefined ||
+          input.pactId !== assignment.pactId ||
+          input.pactRound !== assignment.pactRound
+        )
+          throw new PostboxError('STALE_ASSIGNMENT', 'pact assignment changed');
+        // Completed coordination assignments can authenticate an already committed
+        // response receipt, just as completed work authenticates outcome replay.
+        if (assignment.state !== 'completed')
+          this.currentPact(context, assignment.pactId!, assignment.pactRound!);
+      }
     } else if (kind === 'qa') {
       if (
         input.attempt !== assignment.attempt ||
