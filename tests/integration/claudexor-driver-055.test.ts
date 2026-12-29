@@ -677,6 +677,7 @@ async function fakeClaudexord(): Promise<FakeDaemon> {
   let sequence = 0;
   // How many thread probes each thread has answered, for the scripted replies.
   const probeSeen = new Map<string, number>();
+  const createdThreads = new Map<string, Record<string, unknown>>();
   const daemon: FakeDaemon = {
     url: '',
     requests,
@@ -703,18 +704,22 @@ async function fakeClaudexord(): Promise<FakeDaemon> {
         res.writeHead(status, { 'content-type': 'application/json' });
         res.end(JSON.stringify(value));
       };
-      if (req.method === 'GET' && url === '/v2/handshake')
-        return json(200, { version: '__VERSION__', buildSha: '__BUILD__' });
+      if ((req.method === 'POST' || req.method === 'GET') && url === '/v2/handshake')
+        return json(200, {
+          protocolMajor: 3,
+          compatible: true,
+          engine: { version: '__VERSION__', sha: '__BUILD__' },
+        });
       if (req.method === 'GET' && url === '/v2/account-pools') return json(200, daemon.pools);
       if (req.method === 'GET' && url === '/v2/quota') return json(200, daemon.quota);
       if (req.method === 'POST' && url === '/v2/threads') {
         if (daemon.gates?.threads) {
-          void daemon.gates.threads.then(() => json(201, { id: 'thr_gated' }));
+          void daemon.gates.threads.then(() => json(201, { thread: { id: 'thr_gated' } }));
           return;
         }
-        const id =
-          typeof body?.resumeThreadId === 'string' ? body.resumeThreadId : `thr_${++sequence}`;
-        return json(201, { id });
+        const id = `thr_${++sequence}`;
+        createdThreads.set(id, (body ?? {}) as Record<string, unknown>);
+        return json(201, { thread: { id, ...(body ?? {}) } });
       }
       const turn = /^\/v2\/threads\/([\w.-]+)\/turns$/.exec(url);
       if (req.method === 'POST' && turn) {
@@ -738,7 +743,6 @@ async function fakeClaudexord(): Promise<FakeDaemon> {
         if (daemon.threadProbes?.length) {
           const seen = probeSeen.get(thread[1] as string) ?? 0;
           probeSeen.set(thread[1] as string, seen + 1);
-          // The list is non-empty here, so the clamped index always names an entry.
           const probe = daemon.threadProbes[Math.min(seen, daemon.threadProbes.length - 1)]!;
           if (probe === 'disconnect') {
             req.socket.destroy();
@@ -752,15 +756,18 @@ async function fakeClaudexord(): Promise<FakeDaemon> {
           ([, state]) =>
             state.threadId === thread[1] && !state.cancelled && state.polls < state.script.length,
         );
-        return json(200, { id: thread[1], activeRunId: active ? active[0] : null });
+        const meta = createdThreads.get(thread[1] as string) ?? {};
+        return json(200, {
+          thread: { id: thread[1], ...meta, activeRunId: active ? active[0] : null },
+        });
       }
-      const cancel = /^\/v2\/runs\/([\w.-]+)\/cancel$/.exec(url);
+      const cancel = /^\/v2\/runs\/([\w.-]+)\/(?:control|cancel)$/.exec(url);
       if (req.method === 'POST' && cancel) {
         if (daemon.cancelStatus !== undefined)
           return json(daemon.cancelStatus, { error: 'cancel refused' });
         const state = live.get(cancel[1] as string);
         if (state && daemon.cancelMode !== 'ignore') state.cancelled = true;
-        return json(202, { accepted: true });
+        return json(200, { accepted: true, status: 'applied' });
       }
       const run = /^\/v2\/runs\/([\w.-]+)$/.exec(url);
       if (req.method === 'GET' && run) {
@@ -1039,9 +1046,15 @@ emit({ type: 'result', subtype: 'success', session_id: 'gateway-coordination',
         await expect(
           execute({ action: 'accept' }, { role: 'worker', mode: 'coordination' }),
         ).rejects.toThrow();
-        const plannerPosts = requests.filter((request) => request.body?.role === 'planner');
+        const plannerPosts = requests.filter(
+          (request) => request.body?.mode === 'agent' && request.body?.access === 'workspace_write',
+        );
         if (provider === 'claudexor') expect(plannerPosts.length).toBeGreaterThan(0);
-        expect(requests.every((request) => request.body?.role !== 'coordination')).toBe(true);
+        expect(
+          requests.every(
+            (request) => request.body?.mode !== 'coordination' && request.body?.role === undefined,
+          ),
+        ).toBe(true);
       },
     );
 
@@ -1190,16 +1203,19 @@ describe('ClaudexorDriver (loopback fake claudexord)', () => {
     expect(phases).toEqual(expect.arrayContaining(['reading', 'testing']));
     expect(pulses.at(-1)?.tokenUsage).toMatchObject({ outputTokens: 25 });
     expect(posts('/v2/threads')[0]?.body).toEqual({
+      scope: { kind: 'project', root: cwd },
+      mode: 'agent',
       workspace: 'delegated',
       workspaceRoot: cwd,
-      access: 'workspace-write',
-      harness: 'claude',
-      model: 'claude-sonnet-4-5',
-      role: 'worker',
+      primaryHarness: 'claude',
+      eligibleHarnesses: ['claude'],
+      access: 'workspace_write',
     });
     expect(posts('/v2/threads/thr_1/turns')[0]?.body).toEqual({
       prompt: 'Ship it',
-      role: 'worker',
+      mode: 'agent',
+      primaryHarness: 'claude',
+      model: 'claude-sonnet-4-5',
     });
     // The slot lease is held (`starting`: no local child, no stop proof) through
     // every poll, including the terminal one, and released exactly once after it.
@@ -1224,7 +1240,7 @@ describe('ClaudexorDriver (loopback fake claudexord)', () => {
         (await driver({ harness: 'agy' }).executeTurn({ cwd, prompt: 'Look', role })).kind,
       ).toBe('completed');
     const accesses = posts('/v2/threads').map((r) => (r.body as { access: string }).access);
-    expect(accesses).toEqual(['read-only', 'read-only', 'workspace-write']);
+    expect(accesses).toEqual(['readonly', 'readonly', 'workspace_write']);
     // A verdict where a worker outcome is required is rejected, never coerced.
     daemon.runs.push(done({ decision: 'SHIP' }));
     await expect(
@@ -1247,24 +1263,45 @@ describe('ClaudexorDriver (loopback fake claudexord)', () => {
     ).rejects.toThrow(/structured reviewer outcome/);
   });
 
-  it('preserves the sticky worker session on rework and ignores resume for other roles', async () => {
+  it('preserves the sticky worker session on rework without sending resumeThreadId, isolates incompatible threads, and ignores resume for other roles', async () => {
     const done = (output: unknown): RunSnapshot[] => [{ status: 'completed', output }];
-    daemon.runs.push(done(WORKTREE_OUTCOME), done({ decision: 'SHIP' }));
-    const rework = await driver({ harness: 'codex' }).executeTurn({
+    daemon.runs.push(
+      done(WORKTREE_OUTCOME),
+      done(WORKTREE_OUTCOME),
+      done(WORKTREE_OUTCOME),
+      done({ decision: 'SHIP' }),
+    );
+    const d = driver({ harness: 'codex' });
+    const initial = await d.executeTurn({ cwd, prompt: 'Initial', role: 'worker' });
+    expect(initial).toMatchObject({ kind: 'completed', sessionId: 'thr_1' });
+    // Compatible worker rework dispatches directly to POST /v2/threads/thr_1/turns without POST /v2/threads.
+    const rework = await d.executeTurn({
       cwd,
       prompt: 'Rework',
       role: 'worker',
-      resumeSessionId: 'thr_prev',
+      resumeSessionId: 'thr_1',
     });
-    expect(rework).toMatchObject({ kind: 'completed', sessionId: 'thr_prev' });
-    expect(posts('/v2/threads')[0]?.body).toMatchObject({ resumeThreadId: 'thr_prev' });
-    await driver({ harness: 'codex' }).executeTurn({
+    expect(rework).toMatchObject({ kind: 'completed', sessionId: 'thr_1' });
+    expect(posts('/v2/threads')).toHaveLength(1);
+    expect(posts('/v2/threads')[0]?.body).not.toHaveProperty('resumeThreadId');
+    expect(posts('/v2/threads/thr_1/turns')).toHaveLength(2);
+    // Switching harness on rework refuses reuse of thr_1 and creates a fresh thread.
+    const switchedHarness = await driver({ harness: 'agy' }).executeTurn({
+      cwd,
+      prompt: 'Rework on agy',
+      role: 'worker',
+      resumeSessionId: 'thr_1',
+    });
+    expect(switchedHarness).toMatchObject({ kind: 'completed', sessionId: 'thr_4' });
+    expect(posts('/v2/threads')).toHaveLength(2);
+    // Non-worker roles never reuse resumeSessionId.
+    await d.executeTurn({
       cwd,
       prompt: 'Review',
       role: 'reviewer',
-      resumeSessionId: 'thr_prev',
+      resumeSessionId: 'thr_1',
     });
-    expect(posts('/v2/threads')[1]?.body).not.toHaveProperty('resumeThreadId');
+    expect(posts('/v2/threads')).toHaveLength(3);
     await expect(
       driver({ harness: 'codex' }).executeTurn({
         cwd,
@@ -1295,9 +1332,10 @@ describe('ClaudexorDriver (loopback fake claudexord)', () => {
       { harness: 'claude', model: 'claude-opus-4' },
     ])
       await driver(options).executeTurn({ cwd, prompt: 'Work', role: 'worker' });
-    const targets = posts('/v2/threads').map((r) => {
-      const { harness, model } = r.body as { harness: string; model?: string };
-      return { harness, model };
+    const turnPosts = daemon.requests.filter((r) => r.method === 'POST' && /\/turns$/.test(r.url));
+    const targets = turnPosts.map((r) => {
+      const { primaryHarness, model } = r.body as { primaryHarness: string; model?: string };
+      return { harness: primaryHarness, model };
     });
     expect(targets).toEqual([
       { harness: 'agy', model: 'gemini-3-pro' },
@@ -2548,7 +2586,7 @@ describe('ClaudexorDriver review regressions', () => {
     ({ cwd, prompt: 'do it', role, ...extra }) as never;
   const pollCount = () =>
     daemon.requests.filter((r) => r.method === 'GET' && /^\/v2\/runs\/[^/]+$/.test(r.url)).length;
-  const cancels = () => daemon.requests.filter((r) => /\/cancel$/.test(r.url));
+  const cancels = () => daemon.requests.filter((r) => /\/control$/.test(r.url));
 
   it('does not dispatch a turn when the runner cancels while the thread is being created', async () => {
     let release!: () => void;
@@ -2920,15 +2958,21 @@ describe('ClaudexorDriver review regressions', () => {
     const threads = daemon.requests
       .filter((r) => r.url === '/v2/threads')
       .map((r) => r.body as Record<string, unknown>);
+    const turnBodies = daemon.requests
+      .filter((r) => r.method === 'POST' && /\/turns$/.test(r.url))
+      .map((r) => r.body as Record<string, unknown>);
     expect(threads[0]).toMatchObject({
-      harness: 'agy',
-      model: 'gemini-3-pro',
-      access: 'workspace-write',
+      primaryHarness: 'agy',
+      eligibleHarnesses: ['agy'],
+      access: 'workspace_write',
     });
-    expect(threads[1]).toMatchObject({ harness: 'claude', model: 'glm-4.6' });
-    expect(threads[2]).toMatchObject({ harness: 'claude', access: 'read-only' });
-    expect(threads[2]!.model).toBeUndefined();
-    expect(threads[3]).toMatchObject({ harness: 'codex', model: 'o3' });
+    expect(turnBodies[0]).toMatchObject({ primaryHarness: 'agy', model: 'gemini-3-pro' });
+    expect(threads[1]).toMatchObject({ primaryHarness: 'claude' });
+    expect(turnBodies[1]).toMatchObject({ primaryHarness: 'claude', model: 'glm-4.6' });
+    expect(threads[2]).toMatchObject({ primaryHarness: 'claude', access: 'readonly' });
+    expect(turnBodies[2]!.model).toBeUndefined();
+    expect(threads[3]).toMatchObject({ primaryHarness: 'codex' });
+    expect(turnBodies[3]).toMatchObject({ primaryHarness: 'codex', model: 'o3' });
   });
 
   it('fails a turn when the daemon keeps returning an invalid run envelope', async () => {
@@ -3043,7 +3087,7 @@ const RUNTIME_BUNDLE = `
 const http = require('node:http');
 const fs = require('node:fs');
 const join = require('node:path').join;
-const port = Number(process.argv[process.argv.indexOf('--port') + 1]);
+const port = Number(process.env.CLAUDEXOR_CONTROL_PORT || process.argv[process.argv.indexOf('--port') + 1]);
 let lastThread = {};
 let sequence = 0;
 const server = http.createServer((req, res) => {
@@ -3057,26 +3101,29 @@ const server = http.createServer((req, res) => {
     };
     fs.appendFileSync(join(__dirname, 'requests.log'), req.method + ' ' + req.url + ' ' + raw + '\\n');
     const url = req.url;
-    if (req.method === 'GET' && url === '/v2/handshake')
-      return json(200, { version: '__VERSION__', buildSha: '__BUILD__' });
+    if (req.method === 'POST' && url === '/v2/handshake')
+      return json(200, { protocolMajor: 3, compatible: true, engine: { version: '__VERSION__', sha: '__BUILD__' } });
     if (req.method === 'POST' && url === '/v2/threads') {
       const id = 'thr_' + ++sequence;
       lastThread = JSON.parse(raw);
-      return json(201, { id });
+      return json(201, { thread: { id, ...lastThread } });
     }
     const turn = /^\\/v2\\/threads\\/([\\w.-]+)\\/turns$/.exec(url);
     if (req.method === 'POST' && turn) return json(202, { runId: 'run_' + ++sequence });
     const thread = /^\\/v2\\/threads\\/([\\w.-]+)$/.exec(url);
-    if (req.method === 'GET' && thread) return json(200, { id: thread[1], activeRunId: null });
-    const cancel = /^\\/v2\\/runs\\/([\\w.-]+)\\/cancel$/.exec(url);
-    if (req.method === 'POST' && cancel) return json(202, { accepted: true });
+    if (req.method === 'GET' && thread) return json(200, { thread: { id: thread[1], activeRunId: null } });
+    const cancel = /^\\/v2\\/runs\\/([\\w.-]+)\\/control$/.exec(url);
+    if (req.method === 'POST' && cancel) return json(200, { accepted: true, status: 'applied' });
     const run = /^\\/v2\\/runs\\/([\\w.-]+)$/.exec(url);
     if (req.method === 'GET' && run) {
-      // Turns run one at a time, so a run belongs to the thread created last.
-      const output = lastThread.access === 'read-only'
+      const payload = lastThread.access === 'readonly'
         ? { decision: 'SHIP', feedback: 'ok' }
         : { outcome: 'completed', summary: 'all good' };
-      return json(200, { status: 'completed', output, events: [], usage: { inputTokens: 12, outputTokens: 3 } });
+      return json(200, {
+        summary: { runId: run[1], state: 'succeeded', inputTokens: 12, outputTokens: 3 },
+        primaryOutput: { format: 'markdown', text: '# Answer\\n\\n' + '\x60'.repeat(3) + 'json\\n' + JSON.stringify(payload) + '\\n' + '\x60'.repeat(3) + '\\n' },
+        timeline: [],
+      });
     }
     return json(404, { error: 'not found' });
   });
@@ -3228,7 +3275,7 @@ describe('postbox CLI: credential-plane drivers (055)', () => {
     // With a harness, or a harness/model, the daemon is probed before it is listed.
     await preflight({ POSTBOX_CLAUDEXOR_URL: daemon.url, POSTBOX_CLAUDEXOR_HARNESS: 'agy' });
     expect(printed()).toMatch(/Providers: claude-code, claudexor, glm, kimi\. Available RAM/);
-    expect(daemon.requests.map((r) => `${r.method} ${r.url}`)).toEqual(['GET /v2/handshake']);
+    expect(daemon.requests.map((r) => `${r.method} ${r.url}`)).toEqual(['POST /v2/handshake']);
     out = [];
     daemon.requests.length = 0;
     await preflight({ POSTBOX_CLAUDEXOR_URL: daemon.url, POSTBOX_CLAUDEXOR_MODEL: 'codex/gpt-5' });
@@ -3306,7 +3353,7 @@ describe('postbox CLI: credential-plane drivers (055)', () => {
     expect(running.env).toContain('CLAUDEXOR_CONFIG_DIR');
     expect(running.env).not.toContain('ANTHROPIC_API_KEY');
     // The handshake was the very first thing asked of it.
-    expect(runtimeRequests()[0]).toMatch(/^GET \/v2\/handshake /);
+    expect(runtimeRequests()[0]).toMatch(/^POST \/v2\/handshake /);
     // Shutdown: the daemon is gone once the command returns, port and all.
     await stopped(running.pid);
     await expect(fetch(`http://127.0.0.1:${port}/v2/handshake`)).rejects.toThrow();
@@ -3397,19 +3444,42 @@ describe('postbox CLI: credential-plane drivers (055)', () => {
         .map(
           (line) => JSON.parse(line.slice('POST /v2/threads '.length)) as Record<string, unknown>,
         );
+      const turnDispatches = runtimeRequests()
+        .filter((line) => /^POST \/v2\/threads\/[^/]+\/turns /.test(line))
+        .map(
+          (line) =>
+            JSON.parse(line.replace(/^POST \/v2\/threads\/[^/]+\/turns /, '')) as Record<
+              string,
+              unknown
+            >,
+        );
       expect(dispatches).toHaveLength(2);
       expect(dispatches[0]).toMatchObject({
+        scope: { kind: 'project', root: cwd },
+        mode: 'ask',
         workspace: 'delegated',
         workspaceRoot: cwd,
-        access: 'read-only',
-        harness: 'agy',
+        access: 'readonly',
+        primaryHarness: 'agy',
+        eligibleHarnesses: ['agy'],
+      });
+      expect(turnDispatches[0]).toMatchObject({
+        mode: 'ask',
+        primaryHarness: 'agy',
         model: 'gemini-3-pro',
       });
       expect(dispatches[1]).toMatchObject({
+        scope: { kind: 'project', root: cwd },
+        mode: 'agent',
         workspace: 'delegated',
         workspaceRoot: cwd,
-        access: 'workspace-write',
-        harness: 'codex',
+        access: 'workspace_write',
+        primaryHarness: 'codex',
+        eligibleHarnesses: ['codex'],
+      });
+      expect(turnDispatches[1]).toMatchObject({
+        mode: 'agent',
+        primaryHarness: 'codex',
       });
     } finally {
       await claudexor?.manager?.stopAll();
@@ -3432,5 +3502,136 @@ describe('postbox CLI: credential-plane drivers (055)', () => {
       ),
     ).rejects.toThrow();
     await stopped(runtimeDaemon().pid);
+  });
+
+  it('allows pre-055 enrolled config.json without claudexor in providers to run POSTBOX_PROVIDER=claudexor and routes per turn from <worktree>/.postbox/crew.yaml', async () => {
+    // Simulate an existing enrolled runner home whose config.json predates claudexor.
+    writeFileSync(
+      join(home, 'config.json'),
+      `${JSON.stringify({
+        ...JOIN_CONFIG,
+        providers: ['claude-code', 'codex', 'bb', 'glm', 'kimi'],
+        coordinatorUrl: daemon.url,
+      })}\n`,
+      { mode: 0o600 },
+    );
+    await preflight({
+      POSTBOX_CLAUDEXOR_URL: daemon.url,
+      POSTBOX_CLAUDEXOR_HARNESS: 'codex',
+      POSTBOX_PROVIDER: 'claudexor',
+    });
+    expect(printed()).toMatch(/Providers: claude-code, claudexor, glm, kimi\. Available RAM/);
+
+    // Build the CLI driver against the fake daemon and verify per-turn .postbox/crew.yaml routing + logging.
+    const stderrLines: string[] = [];
+    const context = {
+      home,
+      systemHome: homedir(),
+      io: {
+        stdin: Readable.from([]) as unknown as NodeJS.ReadStream,
+        stdout: stdout(),
+        stderr: new Writable({
+          write(chunk, _enc, cb) {
+            stderrLines.push(Buffer.from(chunk).toString('utf8'));
+            cb();
+          },
+        }),
+      },
+      env: {
+        ...process.env,
+        POSTBOX_HOME: home,
+        POSTBOX_CLAUDEXOR_URL: daemon.url,
+        POSTBOX_CLAUDEXOR_HARNESS: 'codex',
+      },
+    };
+    const claudexor = claudexorConfig(context);
+    const built = runnerDrivers(context, undefined, claudexor)('claudexor');
+    const worktree = join(root, 'repo-worktree');
+    mkdirSync(join(worktree, '.postbox'), { recursive: true });
+    writeFileSync(
+      join(worktree, '.postbox', 'crew.yaml'),
+      [
+        'roles:',
+        '  planner:',
+        '    provider: pi',
+        '    model: google-ai-ultra/gemini-3.1-pro-high',
+        '    reasoningLevel: high',
+        '  worker:',
+        '    provider: pi',
+        '    model: openai-codex/gpt-5.4',
+        '    reasoningLevel: xhigh',
+        '  reviewer:',
+        '    provider: acp-antigravity',
+        '    model: gemini-3.1-pro-high',
+        '    reasoningLevel: high',
+      ].join('\n'),
+    );
+    daemon.runs.push(
+      [{ status: 'completed', output: { tasks: [{ key: 't1' }] } }],
+      [{ status: 'completed', output: WORKTREE_OUTCOME }],
+      [{ status: 'completed', output: { decision: 'SHIP', feedback: 'ok' } }],
+      [{ status: 'completed', output: QA_OUTCOME }],
+      [{ status: 'completed', output: WORKTREE_OUTCOME }],
+    );
+    await built.executeTurn({ cwd: worktree, prompt: 'Plan', role: 'planner' });
+    await built.executeTurn({ cwd: worktree, prompt: 'Work', role: 'worker' });
+    await built.executeTurn({ cwd: worktree, prompt: 'Review', role: 'reviewer' });
+    // QA falls back to roles.reviewer when roles.qa is omitted
+    await built.executeTurn({ cwd: worktree, prompt: 'QA', role: 'qa' });
+    // Malformed .postbox/crew.yaml safely falls back to host FR-001 default (codex)
+    writeFileSync(join(worktree, '.postbox', 'crew.yaml'), 'roles: [broken');
+    await built.executeTurn({ cwd: worktree, prompt: 'Fallback work', role: 'worker' });
+
+    const turnPosts = daemon.requests
+      .filter((r) => r.method === 'POST' && /\/turns$/.test(r.url))
+      .map((r) => r.body as Record<string, unknown>);
+    expect(turnPosts).toEqual([
+      {
+        prompt: 'Plan',
+        mode: 'agent',
+        primaryHarness: 'agy',
+        model: 'gemini-3.1-pro-high',
+        effort: 'high',
+      },
+      {
+        prompt: 'Work',
+        mode: 'agent',
+        primaryHarness: 'codex',
+        model: 'gpt-5.4',
+        effort: 'xhigh',
+      },
+      {
+        prompt: 'Review',
+        mode: 'ask',
+        primaryHarness: 'agy',
+        model: 'gemini-3.1-pro-high',
+        effort: 'high',
+      },
+      {
+        prompt: 'QA',
+        mode: 'ask',
+        primaryHarness: 'agy',
+        model: 'gemini-3.1-pro-high',
+        effort: 'high',
+      },
+      {
+        prompt: 'Fallback work',
+        mode: 'agent',
+        primaryHarness: 'codex',
+      },
+    ]);
+    const logged = stderrLines.join('');
+    expect(logged).toContain(
+      'claudexor turn: role=planner target=agy/gemini-3.1-pro-high effort=high (crew_yaml)',
+    );
+    expect(logged).toContain(
+      'claudexor turn: role=worker target=codex/gpt-5.4 effort=xhigh (crew_yaml)',
+    );
+    expect(logged).toContain(
+      'claudexor turn: role=qa target=agy/gemini-3.1-pro-high effort=high (crew_yaml)',
+    );
+    expect(logged).toContain(
+      'claudexor turn: role=worker target=codex/default effort=default (driver_default)',
+    );
   });
 });

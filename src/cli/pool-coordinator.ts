@@ -399,6 +399,8 @@ export async function startPoolCoordinator(
     const credentialConfig = getSharedCredentialPlaneConfig(shared);
     const vaultKeyPath = resolveVaultKeyPath(env, credentialConfig?.vaultKeyFile);
     const claudexorDaemonUrl = env.POSTBOX_CLAUDEXOR_DAEMON_URL?.trim();
+    const claudexorTokenFile = env.POSTBOX_CLAUDEXOR_TOKEN_FILE?.trim();
+    const claudexorConfigDir = env.CLAUDEXOR_CONFIG_DIR?.trim();
     if (claudexorDaemonUrl) {
       claudexor = new ClaudexorManager({
         hosts: [
@@ -406,6 +408,8 @@ export async function startPoolCoordinator(
             hostId: env.POSTBOX_CLAUDEXOR_HOST_ID?.trim() || 'coordinator',
             mode: 'attach',
             baseUrl: claudexorDaemonUrl,
+            ...(claudexorTokenFile ? { tokenFile: resolve(claudexorTokenFile) } : {}),
+            ...(claudexorConfigDir ? { configDir: resolve(claudexorConfigDir) } : {}),
           },
         ],
         database,

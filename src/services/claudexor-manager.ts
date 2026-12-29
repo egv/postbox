@@ -20,6 +20,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import type Database from 'better-sqlite3';
 import { systemClock, type Clock } from '../domain/clock';
@@ -57,7 +58,10 @@ import { conforms } from '../contracts/validation';
 
 const windows = process.platform === 'win32';
 const DEFAULT_PORT = 47_321;
+export const CLAUDEXOR_PROTOCOL_MAJOR = 3;
 const MAX_RUNTIME_BYTES = 512 * 1024 * 1024;
+const MAX_TOKEN_FILE_BYTES = 8192;
+const MAX_CONTROL_API_BYTES = 16_384;
 const MAX_OUTPUT_TAIL = 4096;
 const MAX_AUTH_URL = 2048;
 const MAX_RETAINED_JOBS = 256;
@@ -238,6 +242,107 @@ function readPrivateBytes(path: string, maxBytes: number): Buffer {
   }
 }
 
+/** Read a symlink-free regular file up to `maxBytes`; returns null on any filesystem mismatch. */
+function tryReadRegularText(path: string, maxBytes: number): string | null {
+  if (!isAbsolute(path)) return null;
+  let fd: number | undefined;
+  try {
+    const entry = lstatSync(path);
+    if (!entry.isFile() || entry.size === 0 || entry.size > maxBytes) return null;
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.ino !== entry.ino || opened.size > maxBytes) return null;
+    const bytes = Buffer.alloc(opened.size);
+    let read = 0;
+    while (read < opened.size) {
+      const chunk = readSync(fd, bytes, read, opened.size - read, null);
+      if (chunk === 0) break;
+      read += chunk;
+    }
+    return bytes.subarray(0, read).toString('utf8');
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}
+
+function parseBearerTokenText(raw: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  return /^\S{1,4096}$/.test(trimmed) ? trimmed : null;
+}
+
+function readTokenFromConfigDir(configDir: string, matchPort?: number): string | null {
+  if (!isAbsolute(configDir)) return null;
+  const controlApiRaw = tryReadRegularText(
+    join(configDir, 'daemon', 'control-api.json'),
+    MAX_CONTROL_API_BYTES,
+  );
+  if (controlApiRaw) {
+    try {
+      const meta = record(JSON.parse(controlApiRaw));
+      if (matchPort !== undefined && typeof meta?.port === 'number' && meta.port !== matchPort)
+        return null;
+      if (typeof meta?.tokenPath === 'string' && isAbsolute(meta.tokenPath)) {
+        const fromMeta = parseBearerTokenText(
+          tryReadRegularText(meta.tokenPath, MAX_TOKEN_FILE_BYTES),
+        );
+        if (fromMeta) return fromMeta;
+      }
+    } catch {
+      if (matchPort !== undefined) return null;
+    }
+  } else if (matchPort !== undefined && matchPort !== DEFAULT_PORT) {
+    return null;
+  }
+  return parseBearerTokenText(
+    tryReadRegularText(join(configDir, 'daemon', 'token'), MAX_TOKEN_FILE_BYTES),
+  );
+}
+
+export interface ClaudexorTokenLookup {
+  tokenFile?: string;
+  configDir?: string;
+  baseUrl?: string | null;
+  /** Allow implicit `<homedir>/.claudexor/daemon/control-api.json` discovery when port matches. */
+  allowDefaultHome?: boolean;
+}
+
+/**
+ * Resolve the local `claudexord` control-API bearer token without ever logging
+ * or exposing its value. Explicit `tokenFile` wins, then explicit `configDir`,
+ * then `<homedir>/.claudexor/daemon/control-api.json` when `allowDefaultHome`
+ * is enabled and the daemon port matches `baseUrl`.
+ */
+export function resolveClaudexorBearerToken(options: ClaudexorTokenLookup): string | null {
+  if (options.tokenFile) {
+    return parseBearerTokenText(tryReadRegularText(options.tokenFile, MAX_TOKEN_FILE_BYTES));
+  }
+  if (options.configDir) {
+    return readTokenFromConfigDir(options.configDir);
+  }
+  if (options.allowDefaultHome && options.baseUrl) {
+    try {
+      const url = new URL(options.baseUrl);
+      const port = url.port ? Number(url.port) : DEFAULT_PORT;
+      const home = homedir();
+      if (isAbsolute(home) && Number.isInteger(port) && port > 0) {
+        return readTokenFromConfigDir(join(home, '.claudexor'), port);
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 /** SHA-256 of a private regular file, streamed through a verified descriptor. */
 export function sha256File(path: string, maxBytes = MAX_RUNTIME_BYTES): string {
   const { fd, size } = openPrivateFile(path, maxBytes);
@@ -298,11 +403,15 @@ function canonicalFile(path: string): string {
 export { loopbackBaseUrl, redact, redactSnippet } from '../domain/credential-plane';
 
 /** Allowlisted environment only: no provider keys, OAuth tokens, or GitHub credentials leak in. */
-export function scrubbedEnv(configDir: string | null): NodeJS.ProcessEnv {
+export function scrubbedEnv(
+  configDir: string | null,
+  extra?: Record<string, string>,
+): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? '' };
   for (const key of ['HOME', 'USER', 'LOGNAME', 'TMPDIR', 'LANG', 'LC_ALL'])
     if (process.env[key] !== undefined) env[key] = process.env[key];
   if (configDir !== null) env.CLAUDEXOR_CONFIG_DIR = configDir;
+  if (extra) Object.assign(env, extra);
   return env;
 }
 
@@ -736,7 +845,7 @@ export function createClaudexorAccountStore(database?: Database.Database): Claud
 }
 
 // ---------------------------------------------------------------------------
-// Daemon response parsing (tolerant: the pinned release's wire shape is fixed by tests)
+// Daemon response parsing (tolerant: supports real v6.12.0 and test wire shapes)
 // ---------------------------------------------------------------------------
 
 export interface ClaudexorAccountPoolEntry {
@@ -776,8 +885,8 @@ function isoTimestamp(value: unknown): string | null {
 
 function parseQuotaState(value: unknown): ManagedOAuthQuotaState {
   const text = typeof value === 'string' ? value.toLowerCase() : '';
-  if (/exhaust|paused|limit|blocked/.test(text)) return 'paused_limit';
-  if (/soft|throttl|warn/.test(text)) return 'soft_throttle';
+  if (/exhaust|paused|limit|blocked|cooldown|unavailable/.test(text)) return 'paused_limit';
+  if (/soft|throttl|warn|degrad/.test(text)) return 'soft_throttle';
   if (/^ok$|healthy|active|available|ready/.test(text)) return 'ok';
   return 'unknown';
 }
@@ -785,26 +894,54 @@ function parseQuotaState(value: unknown): ManagedOAuthQuotaState {
 /** Normalize account-pool / quota payloads; unknown harnesses and entries without a profile are dropped. */
 export function parseAccountPools(value: unknown): ClaudexorAccountPoolEntry[] {
   const root = record(value);
+  const byKey = new Map<string, { entry: ClaudexorAccountPoolEntry; fresh: boolean }>();
+  const put = (entry: ClaudexorAccountPoolEntry, fresh = true, preserveExisting = false) => {
+    const key = `${entry.harness}\u0000${entry.profileId}`;
+    const existing = byKey.get(key);
+    if (existing) {
+      if (preserveExisting) return;
+      if (existing.fresh && !fresh) return;
+    }
+    byKey.set(key, {
+      entry: {
+        ...entry,
+        enabled: entry.enabled ?? existing?.entry.enabled ?? null,
+      },
+      fresh: fresh || Boolean(existing?.fresh),
+    });
+  };
+
   const items = Array.isArray(value)
     ? value
     : root
       ? (first(root, ['accounts', 'pools', 'profiles', 'items', 'entries']) as unknown)
       : undefined;
-  if (!Array.isArray(items)) return [];
-  const entries: ClaudexorAccountPoolEntry[] = [];
-  for (const item of items) {
-    const entry = record(item);
-    if (!entry) continue;
-    const harness = first(entry, ['harness', 'provider', 'kind', 'type']);
-    const profile = first(entry, ['profileId', 'profile_id', 'profile', 'name', 'id']);
-    if (!isClaudexorHarness(harness) || typeof profile !== 'string' || profile === '') continue;
-    const enabledRaw = first(entry, ['enabled', 'active']);
-    const disabledRaw = first(entry, ['disabled']);
-    entries.push({
-      harness,
-      profileId: profile,
-      state: parseQuotaState(first(entry, ['state', 'quotaState', 'quota_state', 'status'])),
-      resetsAt: isoTimestamp(
+  if (Array.isArray(items)) {
+    for (const item of items) {
+      const entry = record(item);
+      if (!entry) continue;
+      const nestedProfile = record(entry.profile);
+      const nestedStatus = record(entry.status);
+      const harness =
+        first(entry, ['harness', 'harness_id', 'harnessId', 'provider', 'kind', 'type']) ??
+        (nestedProfile && first(nestedProfile, ['harness', 'harness_id', 'harnessId', 'provider']));
+      const rawProfile = first(entry, ['profileId', 'profile_id', 'profile', 'name', 'id']);
+      const profile =
+        typeof rawProfile === 'string'
+          ? rawProfile
+          : nestedProfile
+            ? first(nestedProfile, ['profileId', 'profile_id', 'name', 'id'])
+            : undefined;
+      if (!isClaudexorHarness(harness) || typeof profile !== 'string' || profile === '') continue;
+      const enabledRaw =
+        first(entry, ['enabled', 'active']) ??
+        (nestedProfile && first(nestedProfile, ['enabled', 'active']));
+      const disabledRaw =
+        first(entry, ['disabled']) ?? (nestedProfile && first(nestedProfile, ['disabled']));
+      const rawState = nestedStatus
+        ? first(nestedStatus, ['availability', 'state', 'quotaState', 'quota_state', 'status'])
+        : first(entry, ['state', 'quotaState', 'quota_state', 'status', 'availability']);
+      const rawResetsAt =
         first(entry, [
           'resetsAt',
           'resets_at',
@@ -812,17 +949,78 @@ export function parseAccountPools(value: unknown): ClaudexorAccountPoolEntry[] {
           'reset_at',
           'windowResetsAt',
           'window_resets_at',
-        ]),
-      ),
-      enabled:
-        typeof enabledRaw === 'boolean'
-          ? enabledRaw
-          : typeof disabledRaw === 'boolean'
-            ? !disabledRaw
-            : null,
-    });
+        ]) ??
+        (nestedStatus && first(nestedStatus, ['resetsAt', 'resets_at', 'resetAt', 'reset_at']));
+      put({
+        harness,
+        profileId: profile,
+        state: parseQuotaState(rawState),
+        resetsAt: isoTimestamp(rawResetsAt),
+        enabled:
+          typeof enabledRaw === 'boolean'
+            ? enabledRaw
+            : typeof disabledRaw === 'boolean'
+              ? !disabledRaw
+              : null,
+      });
+    }
   }
-  return entries;
+
+  // Real v6.12.0 `GET /v2/quota`: `{ snapshots: [{ subject, availability, freshness }] }`.
+  if (Array.isArray(root?.snapshots)) {
+    for (const item of root.snapshots) {
+      const snap = record(item);
+      if (!snap) continue;
+      const subject = record(snap.subject);
+      const harness = subject && first(subject, ['harness', 'harness_id', 'harnessId']);
+      const profile =
+        subject && first(subject, ['subject_id', 'subjectId', 'profile_id', 'profileId', 'id']);
+      if (!isClaudexorHarness(harness) || typeof profile !== 'string' || profile === '') continue;
+      const availability = record(snap.availability);
+      const state = parseQuotaState(availability && first(availability, ['state', 'status']));
+      const resetsAt = isoTimestamp(
+        availability &&
+          first(availability, ['resetsAt', 'resets_at', 'cooldownUntil', 'cooldown_until']),
+      );
+      const fresh = snap.freshness !== 'stale';
+      put(
+        {
+          harness,
+          profileId: profile,
+          state,
+          resetsAt: state === 'ok' ? null : resetsAt,
+          enabled: null,
+        },
+        fresh,
+      );
+    }
+  }
+
+  // Real v6.12.0 `GET /v2/account-pools`: `{ accountPools: [{ harness_id, next_up: { kind: 'profile', profileId } }] }`.
+  if (Array.isArray(root?.accountPools)) {
+    for (const item of root.accountPools) {
+      const pool = record(item);
+      if (!pool) continue;
+      const harness = first(pool, ['harness', 'harness_id', 'harnessId']);
+      const nextUp = record(pool.next_up ?? pool.nextUp);
+      const profile =
+        nextUp?.kind === 'profile' ? first(nextUp, ['profileId', 'profile_id', 'id']) : undefined;
+      if (!isClaudexorHarness(harness) || typeof profile !== 'string' || profile === '') continue;
+      put(
+        {
+          harness,
+          profileId: profile,
+          state: 'ok',
+          resetsAt: null,
+          enabled: true,
+        },
+        true,
+        true,
+      );
+    }
+  }
+
+  return [...byKey.values()].map(({ entry }) => entry);
 }
 
 // ---------------------------------------------------------------------------
@@ -846,12 +1044,14 @@ export interface ClaudexorHostConfig {
   mode: 'spawn' | 'attach';
   /** `attach`: explicit loopback origin such as `http://127.0.0.1:47321`. */
   baseUrl?: string;
-  /** `spawn`: private 0700 CLAUDEXOR_CONFIG_DIR (required). */
+  /** `spawn` (required) or `attach` (optional): private 0700 CLAUDEXOR_CONFIG_DIR. */
   configDir?: string;
-  /** `spawn`: loopback port the daemon binds (default 47321). */
+  /** Optional private control-API bearer token file (`POSTBOX_CLAUDEXOR_TOKEN_FILE`). */
+  tokenFile?: string;
+  /** `spawn`: loopback port the daemon binds via `CLAUDEXOR_CONTROL_PORT` (default 47321). */
   port?: number;
   runtime?: ClaudexorRuntimeOptions;
-  /** `spawn`: arguments after the bundle path. */
+  /** `spawn`: arguments after the bundle path (default `[]` for v6.12.0 daemon entrypoint). */
   daemonArgs?: string[];
   /** Node binary used for the bundle; defaults to the running interpreter. */
   nodeExecutable?: string;
@@ -962,9 +1162,9 @@ function describe(error: unknown): string {
   return error instanceof Error ? redactSnippet(error.message) : 'claudexor operation failed';
 }
 
-/** Default daemon arguments; override with `daemonArgs` when the pinned release differs. */
-function defaultDaemonArgs(port: number): string[] {
-  return ['serve', '--host', '127.0.0.1', '--port', String(port)];
+/** Default daemon arguments; `claudexord.bundle.cjs` enters daemon mode with 0 args and `CLAUDEXOR_CONTROL_PORT`. */
+function defaultDaemonArgs(): string[] {
+  return [];
 }
 
 // ---------------------------------------------------------------------------
@@ -977,6 +1177,7 @@ export class ClaudexorManager {
   private readonly store: ClaudexorAccountStore;
   private readonly clock: Clock;
   private readonly fetchImpl: typeof fetch;
+  private readonly customFetch: boolean;
   private readonly probeTimeoutMs: number;
   private readonly probeIntervalMs: number;
   private readonly killGraceMs: number;
@@ -1024,6 +1225,7 @@ export class ClaudexorManager {
     this.store = createClaudexorAccountStore(options.database);
     this.clock = options.clock ?? systemClock;
     this.fetchImpl = options.fetch ?? fetch;
+    this.customFetch = options.fetch !== undefined;
     this.probeTimeoutMs = options.probeTimeoutMs ?? 15_000;
     this.probeIntervalMs = options.probeIntervalMs ?? 200;
     this.killGraceMs = options.killGraceMs ?? 2_000;
@@ -1074,6 +1276,17 @@ export class ClaudexorManager {
       restarts: state.restarts,
       lastError: state.lastError,
     };
+  }
+
+  /** Resolve the control-API bearer token for `hostId` (never logged or serialized). */
+  bearerToken(hostId?: string): string | null {
+    const state = this.state(hostId);
+    return resolveClaudexorBearerToken({
+      tokenFile: state.host.tokenFile,
+      configDir: state.host.configDir,
+      baseUrl: state.baseUrl,
+      allowDefaultHome: !this.customFetch,
+    });
   }
 
   // ----- runtime verification & installation ----------------------------------
@@ -1301,10 +1514,10 @@ export class ClaudexorManager {
     state.stopping = false;
     const child = spawn(
       state.host.nodeExecutable ?? process.execPath,
-      [installed.bundlePath, ...(state.host.daemonArgs ?? defaultDaemonArgs(port))],
+      [installed.bundlePath, ...(state.host.daemonArgs ?? defaultDaemonArgs())],
       {
         cwd: dirname(installed.bundlePath),
-        env: scrubbedEnv(configDir),
+        env: scrubbedEnv(configDir, { CLAUDEXOR_CONTROL_PORT: String(port) }),
         shell: false,
         detached: !windows,
         stdio: ['ignore', 'ignore', 'ignore'],
@@ -1426,6 +1639,19 @@ export class ClaudexorManager {
 
   // ----- handshake & daemon HTTP -------------------------------------------------
 
+  private daemonHeaders(state: DaemonState, baseUrl: string): Record<string, string> {
+    const token = resolveClaudexorBearerToken({
+      tokenFile: state.host.tokenFile,
+      configDir: state.host.configDir,
+      baseUrl,
+      allowDefaultHome: !this.customFetch,
+    });
+    return {
+      'x-claudexor-protocol-major': String(CLAUDEXOR_PROTOCOL_MAJOR),
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+    };
+  }
+
   private async probe(state: DaemonState): Promise<void> {
     if (!state.baseUrl)
       throw new PostboxError('EXTERNAL_UNAVAILABLE', 'claudexord has no base url');
@@ -1458,6 +1684,12 @@ export class ClaudexorManager {
     let response: Response;
     try {
       response = await this.fetchImpl(`${baseUrl}/v2/handshake`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...this.daemonHeaders(state, baseUrl),
+        },
+        body: JSON.stringify({ protocolMajor: CLAUDEXOR_PROTOCOL_MAJOR, client: 'postbox' }),
         signal: AbortSignal.timeout(Math.max(this.probeIntervalMs * 10, 1_000)),
       });
     } catch {
@@ -1465,14 +1697,26 @@ export class ClaudexorManager {
     }
     if (!response.ok) throw new Error(`handshake returned ${response.status}`);
     const value = record(await response.json().catch(() => undefined));
+    if (value?.compatible === false)
+      throw new PostboxError('EXTERNAL_UNAVAILABLE', 'claudexord protocol version incompatible');
     const pin = state.host.runtime?.pin;
     if (!pin) return;
-    if (!value || typeof value.version !== 'string' || typeof value.buildSha !== 'string')
+    const engine = record(value?.engine);
+    const version = typeof engine?.version === 'string' ? engine.version : value?.version;
+    const buildSha =
+      typeof engine?.sha === 'string'
+        ? engine.sha
+        : typeof engine?.buildSha === 'string'
+          ? engine.buildSha
+          : typeof value?.buildSha === 'string'
+            ? value.buildSha
+            : value?.sha;
+    if (!value || typeof version !== 'string' || typeof buildSha !== 'string')
       throw new PostboxError(
         'EXTERNAL_UNAVAILABLE',
         'claudexord handshake did not identify the pinned runtime',
       );
-    if (value.version !== pin.version || value.buildSha !== pin.buildSha)
+    if (version !== pin.version || buildSha !== pin.buildSha)
       throw new PostboxError('EXTERNAL_UNAVAILABLE', 'claudexord version drift detected');
   }
 
@@ -1480,6 +1724,7 @@ export class ClaudexorManager {
     const baseUrl = await this.ensureRunning(state.host.hostId);
     try {
       const response = await this.fetchImpl(`${baseUrl}${path}`, {
+        headers: this.daemonHeaders(state, baseUrl),
         signal: AbortSignal.timeout(Math.max(this.probeIntervalMs * 10, 1_000)),
       });
       if (!response.ok) throw new Error(`${path} returned ${response.status}`);
