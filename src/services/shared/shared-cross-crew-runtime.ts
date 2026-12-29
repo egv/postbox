@@ -635,13 +635,17 @@ export class SharedCrossCrewRuntime {
       ) {
         // Persist this row before task prerequisites read it; the upstream may
         // have completed before this dependency was declared.
+        const upstreamPin = this.store.getRunGitState(this.tenantId, dep.upstreamRunId);
         this.store.putCrossCrewDependency({
           ...dep,
           state: 'satisfied',
           updatedAt: now,
-          satisfiedBranch: upstreamMetadata?.deliveryPr?.baseBranch,
+          satisfiedBranch:
+            upstreamMetadata?.deliveryPr?.baseBranch ?? upstreamPin?.integrationBranch,
           satisfiedSha:
-            upstreamMetadata?.deliveryPr?.mergeCommitSha ?? upstreamMetadata?.deliveryPr?.headSha,
+            upstreamMetadata?.deliveryPr?.mergeCommitSha ??
+            upstreamMetadata?.deliveryPr?.headSha ??
+            upstreamPin?.integrationSha,
         });
       }
     }
