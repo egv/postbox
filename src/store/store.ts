@@ -61,6 +61,24 @@ export interface InboxEntry {
 }
 
 export type StoredRunGitState = RunGitState & { charterSha256: string | null };
+export interface StoredAttemptSource {
+  assignmentId: string;
+  sourceDigest: string;
+  reviewedSha: string;
+}
+export interface StoredPublication {
+  scopeId: string;
+  runId: string;
+  taskId: string;
+  attempt: number;
+  assignmentId: string;
+  sourceDigest: string;
+  baseSha: string;
+  reviewedSha: string;
+  integratedSha: string | null;
+  state: 'intent' | 'published' | 'conflict' | 'retired';
+  updatedAt: string;
+}
 export type StoredSlotQuota = QuotaWindowState & {
   tenantId: string;
   nodeId: string;
@@ -323,6 +341,27 @@ export interface Store {
     attempt: number,
   ): TaskAttemptGitRecord | undefined;
   listTaskAttemptGit(tenantId: string, crewRunId: string): TaskAttemptGitRecord[];
+  getAttemptSource(
+    tenantId: string,
+    runId: string,
+    taskId: string,
+    attempt: number,
+  ): StoredAttemptSource | undefined;
+  putAttemptSource(
+    tenantId: string,
+    runId: string,
+    taskId: string,
+    attempt: number,
+    source: Pick<StoredAttemptSource, 'assignmentId' | 'sourceDigest'>,
+  ): void;
+  getPublication(
+    tenantId: string,
+    runId: string,
+    taskId: string,
+    attempt: number,
+  ): StoredPublication | undefined;
+  putPublication(tenantId: string, record: StoredPublication): void;
+  listPublications(tenantId: string): StoredPublication[];
   upsertSlotQuotaState(tenantId: string, nodeId: string, quota: QuotaWindowState): void;
   listSlotQuotaStates(tenantId: string, nodeId?: string): StoredSlotQuota[];
 

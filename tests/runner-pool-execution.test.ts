@@ -7358,10 +7358,11 @@ it('C2b rev4: revalidates base authority and QA in_qa on cached/new reads plus g
     const bareRepo = join(tmpRoot, 'bare.git');
     const prevRepoPaths = process.env[sharedSvc.SHARED_REPO_PATHS_ENV];
     process.env[sharedSvc.SHARED_REPO_PATHS_ENV] = `owner/repo=${bareRepo}`;
-    const h = await coordinationHarness(storeKind, false);
+    const h = await coordinationHarness(storeKind, false, { inProcess: true });
+    const coordinator = inProcessApp(h.app);
     const invites = new PoolInvitesService({
-      coordinatorUrl: h.baseUrl,
-      binaryBaseUrl: h.baseUrl,
+      coordinatorUrl: coordinator.origin,
+      binaryBaseUrl: coordinator.origin,
       clock: h.clock,
       store: h.store,
       bus: h.services.bus,
@@ -7550,7 +7551,7 @@ it('C2b rev4: revalidates base authority and QA in_qa on cached/new reads plus g
         procId: string,
         reqId: string,
       ) => {
-        const res = await fetch(h.baseUrl + '/v1/shared/verification/claim', {
+        const res = await fetch(coordinator.origin + '/v1/shared/verification/claim', {
           method: 'POST',
           headers: { authorization: `Bearer ${tokens.other}`, 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -7776,6 +7777,7 @@ it('C2b rev4: revalidates base authority and QA in_qa on cached/new reads plus g
         (a) => a.assignmentId === asgn.assignmentId,
       )!;
       doneAsgn0.state = 'completed';
+      doneAsgn0.sourceDigest = digestBC;
       mRev.coordination!.outcomes.push({
         taskId: h.ids.a,
         attempt: 0,
@@ -7785,7 +7787,20 @@ it('C2b rev4: revalidates base authority and QA in_qa on cached/new reads plus g
         evidenceDigest: 'e'.repeat(64),
         checks: [],
         checksDigest: 'd'.repeat(64),
-        artifacts: [],
+        artifacts: [
+          {
+            kind: 'source',
+            uri: `https://artifacts.example/rev4/${shaC}/source.json`,
+            digest: digestBC,
+            shareWithTaskIds: [h.ids.a],
+          },
+          {
+            kind: 'evidence',
+            uri: `https://artifacts.example/rev4/${shaC}/evidence.json`,
+            digest: 'e'.repeat(64),
+            shareWithTaskIds: [h.ids.a],
+          },
+        ],
         completedAt: h.clock.now().toISOString(),
       });
       h.store.putSharedRun(mRev);
@@ -7799,6 +7814,10 @@ it('C2b rev4: revalidates base authority and QA in_qa on cached/new reads plus g
         integratedSha: null,
         rescueRef: null,
         updatedAt: h.clock.now().toISOString(),
+      });
+      h.store.putAttemptSource(tenant, h.runId, h.ids.a, 0, {
+        assignmentId: doneAsgn0.assignmentId,
+        sourceDigest: digestBC,
       });
       const reviewReqDigest = hash(
         canonicalCrewPayload([
@@ -7875,6 +7894,7 @@ it('C2b rev4: revalidates base authority and QA in_qa on cached/new reads plus g
         assignmentId: reworkAsgnId,
         invitationMessageId: reworkInvId,
         attempt: 1,
+        sourceDigest: undefined,
         credentialId: credA.id,
         sessionId: sessA.sessionId,
         generation: sessA.generation,
@@ -7960,6 +7980,7 @@ it('C2b rev4: revalidates base authority and QA in_qa on cached/new reads plus g
       expect(okRework.treeSha).toBe(treeD);
       expect(okRework.files.map((f) => f.path).sort()).toEqual(['index.ts', 'keep.ts']);
     } finally {
+      coordinator.close();
       if (prevRepoPaths === undefined) delete process.env[sharedSvc.SHARED_REPO_PATHS_ENV];
       else process.env[sharedSvc.SHARED_REPO_PATHS_ENV] = prevRepoPaths;
       fsSync.rmSync(tmpRoot, { recursive: true, force: true });
@@ -7984,10 +8005,11 @@ it('C2b rev4: work bundle read unions supplemental run-base comparison against v
     const bareRepo = join(tmpRoot, 'bare.git');
     const prevRepoPaths = process.env[sharedSvc.SHARED_REPO_PATHS_ENV];
     process.env[sharedSvc.SHARED_REPO_PATHS_ENV] = `owner/repo=${bareRepo}`;
-    const h = await coordinationHarness(storeKind, false);
+    const h = await coordinationHarness(storeKind, false, { inProcess: true });
+    const coordinator = inProcessApp(h.app);
     const invites = new PoolInvitesService({
-      coordinatorUrl: h.baseUrl,
-      binaryBaseUrl: h.baseUrl,
+      coordinatorUrl: coordinator.origin,
+      binaryBaseUrl: coordinator.origin,
       clock: h.clock,
       store: h.store,
       bus: h.services.bus,
@@ -8294,7 +8316,7 @@ it('C2b rev4: work bundle read unions supplemental run-base comparison against v
         readinessBinding: { sessionId: sessB.sessionId, generation: sessB.generation },
         expiresAt: expIso,
       });
-      const claimResB = await fetch(h.baseUrl + '/v1/shared/verification/claim', {
+      const claimResB = await fetch(coordinator.origin + '/v1/shared/verification/claim', {
         method: 'POST',
         headers: { authorization: `Bearer ${tokens.other}`, 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -8346,6 +8368,7 @@ it('C2b rev4: work bundle read unions supplemental run-base comparison against v
         /requiredChecksDigest/i,
       );
     } finally {
+      coordinator.close();
       if (prevRepoPaths === undefined) delete process.env[sharedSvc.SHARED_REPO_PATHS_ENV];
       else process.env[sharedSvc.SHARED_REPO_PATHS_ENV] = prevRepoPaths;
       fsSync.rmSync(tmpRoot, { recursive: true, force: true });
@@ -8374,15 +8397,18 @@ it('C2b rev4: SharedRunner keeps overnightReady false and avoids forever renewal
       const coordBare = join(coordRepoRoot, 'coord-repo.git');
       const prevRepoPaths = process.env[sharedSvc.SHARED_REPO_PATHS_ENV];
       process.env[sharedSvc.SHARED_REPO_PATHS_ENV] = `owner/repo=${coordBare}`;
-      const h = await coordinationHarness(storeKind, false);
+      const h = await coordinationHarness(storeKind, false, { inProcess: true });
       const repoWork = join(h.root, 'work-repo');
       const scratchBase = fsSync.realpathSync(
         fsSync.mkdtempSync(join(os.tmpdir(), `postbox-c2b-rev4-sc-${mode}-`)),
       );
       const bundleDir = join(h.root, 'bundles');
+      const app = buildApp(h.services);
+      const coordinator = inProcessApp(app);
+      const coordUrl = coordinator.origin;
       const invites = new PoolInvitesService({
-        coordinatorUrl: h.baseUrl,
-        binaryBaseUrl: h.baseUrl,
+        coordinatorUrl: coordUrl,
+        binaryBaseUrl: coordUrl,
         clock: h.clock,
         store: h.store,
         bus: h.services.bus,
@@ -8392,9 +8418,7 @@ it('C2b rev4: SharedRunner keeps overnightReady false and avoids forever renewal
         verificationBundleRepoPath: () => coordBare,
         verifyGitHubIdentity: async () => null,
       });
-      const app = buildApp(h.services);
       poolJoin.registerPoolJoinRoutes(app, invites);
-      const coordUrl = await app.listen({ host: '127.0.0.1', port: 0 });
       const wsBId = h.shared.credentials.find((c) => c.tokenHash === hash(tokens.other))!
         .workspaces[0]!.id;
       const wsBRoot = join(h.root, 'ws-b-ov');
@@ -8804,6 +8828,7 @@ it('C2b rev4: SharedRunner keeps overnightReady false and avoids forever renewal
         else process.env[sharedSvc.SHARED_REPO_PATHS_ENV] = prevRepoPaths;
         await mcpClient.close();
         await bridge.close();
+        coordinator.close();
         await app.close();
         fsSync.rmSync(scratchBase, { recursive: true, force: true });
         fsSync.rmSync(coordRepoRoot, { recursive: true, force: true });
@@ -12159,23 +12184,20 @@ async function runC3SharedRunnerCase(
   await git(gitTempRoot, 'clone', '--bare', repository, remoteUrl);
   const prevRepoPaths = process.env.POSTBOX_SHARED_REPO_PATHS;
   process.env.POSTBOX_SHARED_REPO_PATHS = `owner/repo=${remoteUrl}`;
-  const h = await coordinationHarness(storeKind, false);
+  const h = await coordinationHarness(storeKind, false, { inProcess: true });
   const bundleDir = join(h.root, 'vbundles-c3');
   const scratchBase = join(h.root, 'scratch-c3');
   await mkdir(bundleDir, { recursive: true, mode: 0o700 });
   await mkdir(scratchBase, { recursive: true, mode: 0o700 });
 
   const artifacts = new Map<string, Buffer | string>();
-  const server = createServer((request, response) => {
-    const value = artifacts.get(decodeURI(request.url ?? ''));
-    response.statusCode = value === undefined ? 404 : 200;
-    response.end(value);
+  const artifactRoute = inProcessFetch(async (request) => {
+    const value = artifacts.get(decodeURI(new URL(request.url).pathname));
+    return new Response(value === undefined ? null : new Uint8Array(Buffer.from(value)), {
+      status: value === undefined ? 404 : 200,
+    });
   });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const address = server.address();
-  if (!address || typeof address === 'string') throw new Error('missing artifact listener');
-  const origin = `http://127.0.0.1:${address.port}`;
+  const origin = artifactRoute.origin;
   h.services.config.shared!.artifactOrigins!.push(origin);
   const publishArtifacts = vi.fn<NonNullable<TurnkeyRunnerOptions['publishArtifacts']>>(
     async (source) => {
@@ -12364,10 +12386,11 @@ async function runC3SharedRunnerCase(
     artifacts.set(`/work/${reworkPreviousSha}/evidence.json`, prevEvidenceJson);
     const prevSourceUri = `${origin}/work/${reworkPreviousSha}/manifest.json`;
     const prevEvidenceUri = `${origin}/work/${reworkPreviousSha}/evidence.json`;
+    const prevAssignmentId = `prev-asgn-a0-${h.runId}`;
     reworkOutcome0 = {
       taskId,
       attempt: 0,
-      assignmentId: `prev-asgn-a0-${h.runId}`,
+      assignmentId: prevAssignmentId,
       outcome: 'completed',
       sourceDigest: prevSourceDigest,
       evidenceDigest: prevEvidenceDigest,
@@ -12393,6 +12416,44 @@ async function runC3SharedRunnerCase(
       ],
       completedAt: h.clock.now().toISOString(),
     };
+    const prevCredential = h.shared.credentials.find(
+      (credential) => credential.tokenHash === hash(tokens.contributor),
+    )!;
+    const prevSession = h.store.getSharedSession(tenant, String(h.a.sessionId))!;
+    const prevCompletedAt = h.clock.now().toISOString();
+    runMeta.coordination!.assignments.push({
+      assignmentId: prevAssignmentId,
+      kind: 'work',
+      scopeId: 'scope',
+      runId: h.runId,
+      taskId,
+      attempt: 0,
+      credentialId: prevCredential.id,
+      userId: prevCredential.userId,
+      poolId: prevCredential.poolId!,
+      hostId: prevSession.hostId,
+      agentId: prevSession.agentId,
+      sessionId: prevSession.sessionId,
+      generation: prevSession.generation,
+      memberId: `prev-member-a0-${h.runId}`,
+      workspaceId: prevSession.workspaceIds[0]!,
+      tokenHash: hash(`prev-token-a0-${h.runId}`),
+      processInstanceId: `prev-process-a0-${h.runId}`,
+      leaseRevision: 0,
+      renewSequence: 0,
+      progressSequence: 0,
+      progressDigest: null,
+      leaseExpiresAt: prevCompletedAt,
+      renewBy: prevCompletedAt,
+      noProgressDeadlineAt: prevCompletedAt,
+      continuousDeadlineAt: prevCompletedAt,
+      state: 'completed',
+      requiredChecks: ['test'],
+      sourceDigest: prevSourceDigest,
+      createdAt: prevCompletedAt,
+      updatedAt: prevCompletedAt,
+      invitationMessageId: `prev-inv-a0-${h.runId}`,
+    });
     const task0 = h.store.getTask(tenant, taskId)!;
     h.store.updateTask({
       ...task0,
@@ -12419,6 +12480,10 @@ async function runC3SharedRunnerCase(
       integratedSha: null,
       rescueRef: null,
       updatedAt: h.clock.now().toISOString(),
+    });
+    h.store.putAttemptSource(tenant, h.runId, taskId, 0, {
+      assignmentId: prevAssignmentId,
+      sourceDigest: prevSourceDigest,
     });
   }
   h.store.putSharedRun({
@@ -12486,10 +12551,12 @@ async function runC3SharedRunnerCase(
   sharedCfg.verifierKeys = [...(sharedCfg.verifierKeys ?? []), hostBKeyReg];
 
   const app = buildApp(h.services);
+  const coordinatorRoute = inProcessApp(app);
+  const coordinatorUrl = coordinatorRoute.origin;
   registerPoolJoinRoutes(
     app,
     new PoolInvitesService({
-      coordinatorUrl: h.baseUrl,
+      coordinatorUrl,
       binaryBaseUrl: origin,
       clock: h.clock,
       store: h.store,
@@ -12502,7 +12569,6 @@ async function runC3SharedRunnerCase(
       verificationBundleRepoPath: () => remoteUrl,
     }),
   );
-  const coordinatorUrl = await app.listen({ host: '127.0.0.1', port: 0 });
 
   const probeScript = join(h.root, `probe-c3-${storeKind}-${verifierOutcome}.js`);
   const execScript = join(h.root, `exec-c3-${storeKind}-${verifierOutcome}.js`);
@@ -13266,7 +13332,10 @@ await server.connect(new StdioServerTransport());
     expect(Boolean(badBridgeUpload.isError)).toBe(true);
 
     const afterDefer = h.store.getSharedRun(tenant, h.runId)!;
-    const origAsgn = afterDefer.coordination!.assignments.find((a) => a.kind === 'work')!;
+    const expectedAttempt = caseOptions.reworkAttemptOne ? 1 : 0;
+    const origAsgn = afterDefer.coordination!.assignments.find(
+      (a) => a.kind === 'work' && a.taskId === taskId && a.attempt === expectedAttempt,
+    )!;
     expect(origAsgn.state).toBe('waiting_verification');
     const origAssignmentId = origAsgn.assignmentId;
     const origLeaseRevision = origAsgn.leaseRevision;
@@ -13282,7 +13351,6 @@ await server.connect(new StdioServerTransport());
         }>;
       }
     ).waitingCandidates![0]!;
-    const expectedAttempt = caseOptions.reworkAttemptOne ? 1 : 0;
     expect(wcDefer.resumeState).toBe('waiting_checks');
     expect(wcDefer.baseSha).toBe(expectedBaseSha);
     expect(wcDefer.commitSha).toMatch(/^[a-f0-9]{40}$/);
@@ -13894,8 +13962,8 @@ await server.connect(new StdioServerTransport());
     await mcpClientB.close().catch(() => {});
     await bridgeB.close().catch(() => {});
     await app.close();
-    server.closeAllConnections();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    coordinatorRoute.close();
+    artifactRoute.close();
     await h.close();
     if (prevRepoPaths === undefined) delete process.env.POSTBOX_SHARED_REPO_PATHS;
     else process.env.POSTBOX_SHARED_REPO_PATHS = prevRepoPaths;
