@@ -654,6 +654,16 @@ export class UnsettledWorktreeSlotError extends GitGuardError {
   }
 }
 
+/** A rejected review whose exact slot was successfully removed before the error escaped. */
+export class ReleasedWorktreeSlotError extends GitGuardError {
+  constructor(
+    readonly leaseId: string,
+    error: GitGuardError,
+  ) {
+    super(error.code, error.message);
+  }
+}
+
 export class WorktreeSlotPool {
   private readonly home: string;
   private readonly maxSlots: number;
@@ -1386,8 +1396,10 @@ export class WorktreeSlotPool {
       try {
         await verifyReviewerTree(slot.path, slot.reviewedSha);
       } catch (error) {
-        if (error instanceof GitGuardError && error.code === 'REVIEWER_MODIFIED_TREE')
+        if (error instanceof GitGuardError && error.code === 'REVIEWER_MODIFIED_TREE') {
           await this.remove(occupied, true);
+          throw new ReleasedWorktreeSlotError(slot.leaseId, error);
+        }
         throw error;
       }
       const { state } = this.requireRun(slot);

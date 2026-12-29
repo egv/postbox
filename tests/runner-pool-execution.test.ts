@@ -24,7 +24,7 @@ import {
   candidateReceiptPath,
   preserveCandidateArtifact,
 } from '../src/adapters/candidate-preservation';
-import { WorktreeSlotPool } from '../src/adapters/worktree-slots';
+import { ReleasedWorktreeSlotError, WorktreeSlotPool } from '../src/adapters/worktree-slots';
 import * as gitGuards from '../src/adapters/git-guards';
 import {
   SharedRunner,
@@ -108,6 +108,8 @@ async function fixture(planning = false, options: { inProcess?: boolean } = {}) 
   let unavailableQuotaResponses = 0;
   let rejectReview = false;
   let lostReviewResponses = 0;
+  let lostPublicationIntentResponses = 0;
+  const reviewWrites: Array<{ operation: string; body: Record<string, unknown> }> = [];
   let unavailableConfirmation = false;
   app.addHook('onRequest', async (request, reply) => {
     if (request.url === '/v1/shared/quota-release' && unavailableQuotaResponses > 0) {
@@ -126,6 +128,20 @@ async function fixture(planning = false, options: { inProcess?: boolean } = {}) 
   app.addHook('preHandler', async (request, reply) => {
     const body = request.body;
     if (
+      body &&
+      typeof body === 'object' &&
+      (request.url === '/v1/shared/reviews' ||
+        request.url === '/v1/shared/assignment-failure' ||
+        (request.url === '/v1/shared/pool-publication' &&
+          'action' in body &&
+          body.action === 'intent'))
+    ) {
+      reviewWrites.push({
+        operation: request.url,
+        body: structuredClone(body) as Record<string, unknown>,
+      });
+    }
+    if (
       request.url === '/v1/shared/pool-publication' &&
       unavailableConfirmation &&
       body &&
@@ -142,6 +158,19 @@ async function fixture(planning = false, options: { inProcess?: boolean } = {}) 
     }
   });
   app.addHook('onSend', async (request, reply, payload) => {
+    if (
+      request.url === '/v1/shared/pool-publication' &&
+      reply.statusCode === 200 &&
+      lostPublicationIntentResponses &&
+      request.body &&
+      typeof request.body === 'object' &&
+      'action' in request.body &&
+      request.body.action === 'intent'
+    ) {
+      lostPublicationIntentResponses--;
+      void reply.status(503);
+      return '{}';
+    }
     if (request.url === '/v1/shared/reviews' && reply.statusCode === 200 && lostReviewResponses) {
       lostReviewResponses--;
       void reply.status(503);
@@ -270,6 +299,10 @@ async function fixture(planning = false, options: { inProcess?: boolean } = {}) 
     loseReviewResponses(count: number) {
       lostReviewResponses = count;
     },
+    losePublicationIntentResponses(count: number) {
+      lostPublicationIntentResponses = count;
+    },
+    reviewWrites,
     failNextConfirmation() {
       unavailableConfirmation = true;
     },
@@ -2014,7 +2047,7 @@ it.each([
 ] as const)(
   'runs Claude work and pinned independent Codex review (%s)',
   async (scenario) => {
-    const f = await fixture();
+    const f = await fixture(false, { inProcess: true });
     try {
       const loseReview =
         scenario === 'lost response' || scenario === 'lost response across restart';
@@ -14979,3 +15012,301 @@ it('integrated QA full-suite precheck: output digest advances renew progressSequ
     await Promise.all([f.close(), errF.close()]);
   }
 }, 30_000);
+
+it.each(['qa', 'review'] as const)(
+  'supervisor assignment rejection replaces %s immediately and never leaves a suspect lease',
+  async (kind) => {
+    const f = await fixture(false, { inProcess: true });
+    try {
+      if (kind === 'qa') {
+        await seedQaTurnkeyFixture(f);
+      } else {
+        const worker = await f.runner(
+          'alice',
+          fakeDriver('codex', async ({ cwd }) => {
+            await writeFile(join(cwd, 'tracked.txt'), 'reviewable candidate\n');
+            return {
+              kind: 'completed',
+              sessionId: null,
+              outcome: { outcome: 'completed', delivery: 'runner' },
+            };
+          }),
+          { workerChecks: { prepare: async () => {}, verify: async () => {} } },
+        );
+        await worker.step();
+        await worker.settle();
+      }
+      let reject = true;
+      const provider = vi.fn<ProviderDriver['executeTurn']>(async () =>
+        kind === 'qa'
+          ? qaOutcome('QA_PASS')
+          : {
+              kind: 'completed',
+              sessionId: null,
+              outcome: { decision: 'SHIP', feedback: 'Verified the replacement review.' },
+            },
+      );
+      const verify = vi.fn(async () => {
+        if (kind === 'review' && reject) throw new Error('review verification precheck failed');
+      });
+      const runner = await f.runner(
+        'bob',
+        fakeDriver('codex', provider),
+        {
+          workerChecks: {
+            prepare: async () => {},
+            verify,
+            verifyQaFullSuite: async (_slot, sha) =>
+              reject
+                ? {
+                    status: 'test_failure',
+                    reviewedIntegrationSha: sha,
+                    failedStage: QA_FULL_COMMANDS[4],
+                    failingTests: ['tests/integration/shared-026.store.test.ts'],
+                  }
+                : qaPassResult(sha),
+          },
+        },
+        [kind === 'qa' ? 'qa' : 'reviewer'],
+        { maxSlots: 1, capabilities: kind === 'qa' ? ['typescript', 'qa'] : ['typescript'] },
+      );
+      await runner.step();
+      await runner.settle();
+      expect(runner.events, JSON.stringify(runner.events)).toContainEqual(
+        expect.objectContaining({ event: 'provider_result_rejected' }),
+      );
+      expect(provider).toHaveBeenCalledTimes(kind === 'qa' ? 1 : 0);
+      const rejected = f.h.store.getSharedRun(tenant, f.h.runId)!;
+      const original = rejected.coordination!.assignments.find((entry) => entry.kind === kind)!;
+      expect(original.state, JSON.stringify(runner.events)).toBe('fenced');
+      expect(original.failure).toMatchObject({ localCessationConfirmed: true });
+      const receipt = f.h.store.getSharedRequest(
+        tenant,
+        'other',
+        'assignment_failure',
+        original.failure!.requestId,
+      );
+      expect(receipt?.response).toMatchObject({
+        assignmentId: original.assignmentId,
+        requestId: original.failure!.requestId,
+        kind,
+        retryCost: 0,
+      });
+      const replacements = rejected.coordination!.invitations.filter(
+        (entry) => entry.kind === kind && entry.state === 'active',
+      );
+      expect(replacements).toHaveLength(1);
+      expect(replacements[0]).toMatchObject({
+        messageId: (receipt!.response as { replacementInvitationMessageId: string })
+          .replacementInvitationMessageId,
+        attempt: original.attempt,
+        ...(kind === 'qa'
+          ? { reviewedIntegrationSha: original.reviewedIntegrationSha }
+          : { taskId: original.taskId, sourceDigest: original.sourceDigest }),
+      });
+      expect(rejected.coordination!.quarantines).toEqual([]);
+
+      reject = false;
+      await runner.step();
+      await runner.settle();
+      const completed = f.h.store.getSharedRun(tenant, f.h.runId)!;
+      const replacementAssignments = completed.coordination!.assignments.filter(
+        (entry) => entry.kind === kind && entry.assignmentId !== original.assignmentId,
+      );
+      expect(replacementAssignments).toHaveLength(1);
+      expect(provider).toHaveBeenCalledTimes(kind === 'qa' ? 2 : 1);
+      if (kind === 'qa') {
+        expect(completed.qaReports?.at(-1)?.verdict).toBe('QA_PASS');
+      } else {
+        expect(f.h.store.listReviewsForTask(f.h.ids.a)).toMatchObject([{ decision: 'SHIP' }]);
+      }
+
+      f.h.clock.advanceMs(900_001);
+      const status = await f.h.request('status', {
+        contractVersion: '1.0',
+        correlationId: 'after-rejection',
+        runId: f.h.runId,
+      });
+      expect(status.status, JSON.stringify(status.body)).toBe(200);
+      const afterExpiry = f.h.store.getSharedRun(tenant, f.h.runId)!.coordination!;
+      expect(
+        afterExpiry.assignments.find((entry) => entry.assignmentId === original.assignmentId),
+      ).toMatchObject({ state: 'fenced', failure: original.failure });
+      expect(afterExpiry.assignments.some((entry) => entry.state === 'suspect')).toBe(false);
+      expect(afterExpiry.quarantines).toEqual([]);
+    } finally {
+      await f.close();
+    }
+  },
+  30_000,
+);
+
+it.each(['publication intent', 'review response'] as const)(
+  'reconciles an ambiguous %s after the real review pool removes a dirty staged slot',
+  async (uncertainWrite) => {
+    const f = await fixture(false, { inProcess: true });
+    try {
+      const worker = await f.runner(
+        'alice',
+        fakeDriver('codex', async ({ cwd }) => {
+          await writeFile(join(cwd, 'tracked.txt'), 'reviewable candidate\n');
+          return {
+            kind: 'completed',
+            sessionId: null,
+            outcome: { outcome: 'completed', delivery: 'runner' },
+          };
+        }),
+        { workerChecks: { prepare: async () => {}, verify: async () => {} } },
+      );
+      await worker.step();
+      await worker.settle();
+      const provider = vi.fn<ProviderDriver['executeTurn']>(async () => ({
+        kind: 'completed',
+        sessionId: null,
+        outcome: { decision: 'SHIP', feedback: 'Reviewed the exact immutable candidate.' },
+      }));
+      const reviewer = await f.runner('bob', fakeDriver('codex', provider), {}, ['reviewer'], {
+        maxSlots: 1,
+      });
+      type TestJob = Parameters<SharedRunner['startExecution']>[0];
+      const internal = reviewer as unknown as {
+        jobs: Map<string, TestJob>;
+        pool: WorktreeSlotPool;
+      };
+      const dropped =
+        uncertainWrite === 'publication intent'
+          ? f.losePublicationIntentResponses
+          : f.loseReviewResponses;
+      dropped(100);
+      await reviewer.step();
+      await reviewer.settle();
+      const job = [...internal.jobs.values()].find((entry) => entry.assignment.kind === 'review')!;
+      expect(job.pending?.operation).toBe('review');
+      expect(job.stagedReview).toMatchObject({ publicationStarted: true });
+      const pending = job.pending!;
+      const pendingBody = structuredClone(pending.body);
+      const slot = job.stagedReview!.slot;
+      const initialIntent = f.reviewWrites.find(
+        ({ operation }) => operation === '/v1/shared/pool-publication',
+      )!.body;
+      const completeReview = internal.pool.completeReview.bind(internal.pool);
+      const deletedLeases: string[] = [];
+      const completion = vi
+        .spyOn(internal.pool, 'completeReview')
+        .mockImplementation(async (...args) => {
+          try {
+            return await completeReview(...args);
+          } catch (error) {
+            if (error instanceof ReleasedWorktreeSlotError) {
+              expect(error.leaseId).toBe(args[0].leaseId);
+              expect(fsExistsSync(args[0].path)).toBe(false);
+              deletedLeases.push(error.leaseId);
+            }
+            throw error;
+          }
+        });
+      try {
+        await writeFile(join(slot.path, 'late-dirty.txt'), 'late workspace modification\n');
+        await reviewer.step();
+        await reviewer.settle();
+        expect(deletedLeases).toEqual([slot.leaseId]);
+        const pins = {
+          tenantId: slot.tenantId,
+          runId: slot.runId,
+          taskId: slot.taskId,
+          attempt: slot.attempt,
+          ...(slot.sourceAttempt !== undefined ? { sourceAttempt: slot.sourceAttempt } : {}),
+          baseSha: slot.baseSha,
+          reviewedSha: slot.reviewedSha!,
+        };
+        const retryPending = async (count: number) => {
+          for (let retry = 0; retry < count; retry++) {
+            await reviewer.step();
+            await reviewer.settle();
+            expect(job.pending).toBe(pending);
+            expect(job.pending!.body).toEqual(pendingBody);
+            expect(job.done).toBe(false);
+            expect(job.fenced).toBe(false);
+            expect(job.guardRetry).toBeUndefined();
+            expect(provider).toHaveBeenCalledOnce();
+            expect(
+              f.reviewWrites.filter(
+                ({ operation }) => operation === '/v1/shared/assignment-failure',
+              ),
+            ).toEqual([]);
+          }
+        };
+        // Another local owner can take the one available slot before recovery.
+        const occupied = await internal.pool.claimReview(pins);
+        try {
+          await retryPending(2);
+          expect(job.stagedReview!.slot.leaseId).toBe(slot.leaseId);
+          expect(job.stagedReview!.slotReleased).toBe(true);
+          await internal.pool.verifySlot(occupied);
+        } finally {
+          await internal.pool.release(occupied);
+        }
+        await retryPending(3);
+        const recoveredSlot = job.stagedReview!.slot;
+        expect(recoveredSlot).toMatchObject(pins);
+        expect(recoveredSlot.leaseId).not.toBe(slot.leaseId);
+        expect(recoveredSlot.leaseId).not.toBe(occupied.leaseId);
+        expect(recoveredSlot.sourceAttempt).toBe(slot.sourceAttempt);
+        expect(job.stagedReview!.slotReleased).toBe(false);
+        await writeFile(join(recoveredSlot.path, 'dirty-again.txt'), 'second late edit\n');
+        await reviewer.step();
+        await reviewer.settle();
+        expect(deletedLeases).toEqual([slot.leaseId, recoveredSlot.leaseId]);
+        await retryPending(3);
+        const recoveredAgain = job.stagedReview!.slot;
+        expect(recoveredAgain).toMatchObject(pins);
+        expect(recoveredAgain.leaseId).not.toBe(recoveredSlot.leaseId);
+        expect(recoveredAgain.leaseId).not.toBe(slot.leaseId);
+        expect(recoveredAgain.sourceAttempt).toBe(slot.sourceAttempt);
+        dropped(0);
+        for (let retry = 0; retry < 3 && !job.done; retry++) {
+          await reviewer.step();
+          await reviewer.settle();
+        }
+        expect(job.done, JSON.stringify(reviewer.events)).toBe(true);
+        expect(job.pending).toBeUndefined();
+        expect(job.stagedReview).toBeUndefined();
+        expect(provider).toHaveBeenCalledOnce();
+        const reviewWrites = f.reviewWrites.filter(
+          ({ operation }) => operation === '/v1/shared/reviews',
+        );
+        expect(reviewWrites.length).toBeGreaterThan(0);
+        for (const { body } of reviewWrites) expect(body).toEqual(pendingBody);
+        for (const { body } of f.reviewWrites.filter(
+          ({ operation }) => operation === '/v1/shared/pool-publication',
+        ))
+          expect(body).toEqual(initialIntent);
+        expect(
+          f.reviewWrites.some(({ operation }) => operation === '/v1/shared/assignment-failure'),
+        ).toBe(false);
+        expect(f.h.store.listReviewsForTask(f.h.ids.a)).toMatchObject([
+          { decision: 'SHIP', attempt: 0 },
+        ]);
+        expect(f.h.store.listReviewsForTask(f.h.ids.a)).toHaveLength(1);
+        expect(await git(f.remoteUrl, 'rev-parse', `refs/heads/postbox/run-${f.h.runId}`)).toBe(
+          slot.reviewedSha,
+        );
+        expect(reviewer.events).toContainEqual(
+          expect.objectContaining({
+            event: 'publication_confirmed',
+            taskId: f.h.ids.a,
+          }),
+        );
+        expect(f.h.store.getTask(tenant, f.h.ids.b)?.state).toBe('ready');
+        const coordination = f.h.store.getSharedRun(tenant, f.h.runId)!.coordination!;
+        expect(coordination.assignments.filter((entry) => entry.kind === 'review')).toHaveLength(1);
+        expect(coordination.quarantines).toEqual([]);
+      } finally {
+        completion.mockRestore();
+      }
+    } finally {
+      await f.close();
+    }
+  },
+  30_000,
+);

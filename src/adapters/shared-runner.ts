@@ -82,6 +82,7 @@ import {
 import { QuotaRamGuard, type QuotaRamGuardOptions } from './quota-ram-guard';
 import { SessionPolicy, verifyCharterPin, type SessionPolicyOptions } from './session-policy';
 import {
+  ReleasedWorktreeSlotError,
   UnsettledWorktreeSlotError,
   WorktreeSlotPool,
   validateWorktreeRemote,
@@ -740,6 +741,7 @@ interface Invitation {
   coordinationKind?: 'pact' | 'bulletin';
   bulletinBatch?: SharedBulletinBatchIdentity;
   sourceDigest?: string;
+  checksDigest?: string;
   reviewedIntegrationSha?: string;
   changeRequestId?: string;
   blocker?: SharedBlocker;
@@ -873,7 +875,14 @@ interface Job {
   progressDigest?: string;
   pending?: { operation: string; body: Record<string, unknown> };
   coordinationResponseSubmitted?: boolean;
-  stagedReview?: { slot: WorktreeSlot; recorded: boolean; submitted: boolean };
+  stagedReview?: {
+    slot: WorktreeSlot;
+    recorded: boolean;
+    submitted: boolean;
+    publicationStarted?: boolean;
+    slotReleased?: boolean;
+  };
+  slotCleanupConfirmed?: boolean;
   submitting?: Promise<void>;
   execution?: Promise<void>;
   cancellation?: Promise<void>;
@@ -2243,6 +2252,20 @@ export class SharedRunner {
       this.stepping = undefined;
     }
   }
+  private async handleHeartbeatFailure(error: unknown): Promise<void> {
+    const authoritative =
+      error instanceof CoordinatorError &&
+      ['STALE_ASSIGNMENT', 'FORBIDDEN', 'UNAUTHENTICATED'].includes(error.code);
+    await Promise.all(
+      [...this.jobs.values()].map(async (job) => {
+        // This provider and slot have already settled. Heartbeat uncertainty
+        // cannot revoke the pending request's ability to replay its receipt.
+        if (job.pending?.operation === 'assignment_failure' && !authoritative) return;
+        job.fenced = true;
+        await this.cancel(job);
+      }),
+    );
+  }
   private async turn(): Promise<void> {
     if (this.stopped) return;
     this.slotWaitReason = undefined;
@@ -2322,12 +2345,7 @@ export class SharedRunner {
               readiness: [],
             });
           } catch (fallbackError) {
-            await Promise.all(
-              [...this.jobs.values()].map(async (job) => {
-                job.fenced = true;
-                await this.cancel(job);
-              }),
-            );
+            await this.handleHeartbeatFailure(fallbackError);
             throw fallbackError;
           }
           const fallbackNowMs = this.readinessNow().getTime();
@@ -2362,12 +2380,7 @@ export class SharedRunner {
           });
           this.event('heartbeat');
         } else {
-          await Promise.all(
-            [...this.jobs.values()].map(async (job) => {
-              job.fenced = true;
-              await this.cancel(job);
-            }),
-          );
+          await this.handleHeartbeatFailure(error);
           throw error;
         }
       }
@@ -3242,7 +3255,7 @@ export class SharedRunner {
   private startExecution(job: Job) {
     job.starting = true;
     job.execution = this.execute(job)
-      .catch((error) => {
+      .catch(async (error) => {
         if (job.change) {
           this.event('provider_change_rejected', { changeRequestId: job.change.requestId });
           return;
@@ -3294,10 +3307,59 @@ export class SharedRunner {
           ...(error instanceof GitGuardError ? { code: error.code } : {}),
           ...(reason ? { reason } : {}),
         });
+        await this.reportAssignmentFailure(job);
       })
       .finally(() => {
         job.starting = false;
       });
+  }
+  private async reportAssignmentFailure(job: Job): Promise<void> {
+    const { assignment } = job;
+    if (
+      !this.options.turnkey ||
+      !['review', 'qa'].includes(assignment.kind) ||
+      job.done ||
+      job.pending ||
+      job.guardRetry ||
+      job.admissionDeferred ||
+      !this.executionOpen(job)
+    )
+      return;
+    // A locally invalid SHIP result can fail validation before any write. Once
+    // publication has been attempted, its outcome belongs to reconciliation.
+    if (job.stagedReview) {
+      const staged = job.stagedReview;
+      if (staged.publicationStarted || staged.recorded || staged.submitted) return;
+      job.slotCleanupConfirmed = await this.releaseInterruptedSlot(job, staged.slot);
+      if (!job.slotCleanupConfirmed) return;
+      job.stagedReview = undefined;
+    }
+    // Pool release proves provider/BB termination as well as removal of the
+    // checkout and its lease. A caught cleanup error is never cessation proof.
+    if (!job.slotCleanupConfirmed) return;
+    const body = {
+      ...this.envelope('assignment_failure', assignment.assignmentId, job.invitation.correlationId),
+      scopeId: this.config.scopeId,
+      ...this.identity(assignment),
+      localCessationConfirmed: true,
+      failureClass: 'execution_rejected',
+      ...(assignment.kind === 'review'
+        ? {
+            kind: 'review',
+            taskId: assignment.taskId,
+            attempt: assignment.attempt,
+            sourceDigest: assignment.sourceDigest,
+            checksDigest: job.invitation.checksDigest,
+          }
+        : {
+            kind: 'qa',
+            qaAttempt: assignment.attempt,
+            reviewedIntegrationSha: assignment.reviewedIntegrationSha,
+          }),
+    };
+    if (!Value.Check(poolInviteContract.assignmentFailure.inputSchema, body)) return;
+    job.pending = { operation: 'assignment_failure', body };
+    await this.submitPending(job);
   }
   private async readAssignmentStatus(job: Job) {
     const { assignment, invitation } = job;
@@ -3489,6 +3551,7 @@ export class SharedRunner {
     const correction = job.guardRetry;
     job.guardRetry = undefined;
     job.admissionDeferred = false;
+    job.slotCleanupConfirmed = false;
     let slot = correction?.slot;
     let reviewId: string | undefined;
     job.live = true;
@@ -3858,8 +3921,10 @@ export class SharedRunner {
           job.stagedReview = { slot, recorded: false, submitted: false };
         } else if (decision === 'BLOCKED_VERIFICATION') {
           await pool.release(slot);
+          job.slotCleanupConfirmed = true;
         } else {
           await pool.completeReview(slot, decision);
+          job.slotCleanupConfirmed = true;
         }
         slot = undefined;
         const verdict = {
@@ -3932,6 +3997,7 @@ export class SharedRunner {
           }
         }
         await pool.release(slot);
+        job.slotCleanupConfirmed = true;
         slot = undefined;
         outcome = {
           verdict,
@@ -3975,6 +4041,8 @@ export class SharedRunner {
         await this.reportResult(job, outcome, assignment.kind === 'work');
       if (reviewId && job.done) sessions.finishReview(reviewId, target);
     } catch (error) {
+      if (error instanceof ReleasedWorktreeSlotError && error.leaseId === slot?.leaseId)
+        job.slotCleanupConfirmed = true;
       if (
         slot &&
         assignment.kind === 'planning' &&
@@ -4030,7 +4098,13 @@ export class SharedRunner {
     } finally {
       job.live = false;
       if (reviewId) sessions.releaseReview(reviewId);
-      if (slot) await this.releaseInterruptedSlot(job, slot);
+      if (slot && !job.slotCleanupConfirmed) {
+        job.slotCleanupConfirmed = await this.releaseInterruptedSlot(job, slot);
+        if (!job.slotCleanupConfirmed) {
+          job.guardRetry = undefined;
+          job.admissionDeferred = false;
+        }
+      }
     }
   }
   private correctInitialPlan(job: Job) {
@@ -4127,12 +4201,13 @@ export class SharedRunner {
       throw new ChildObservationSlotError('SLOT_RELEASE_CANCELLED', 'slot_release', guard);
     }
   }
-  private async releaseInterruptedSlot(job: Job, slot: WorktreeSlot) {
+  private async releaseInterruptedSlot(job: Job, slot: WorktreeSlot): Promise<boolean> {
     try {
       await this.pool!.release(slot, { interrupted: true });
-    } catch (error) {
-      if (!(error instanceof GitGuardError && error.code === 'STALE_WORKTREE_SLOT'))
-        this.event('worktree_quarantined', { assignmentId: job.assignment.assignmentId });
+      return true;
+    } catch {
+      this.event('worktree_quarantined', { assignmentId: job.assignment.assignmentId });
+      return false;
     }
   }
   private turnkeyPrompt(
@@ -5934,10 +6009,38 @@ export class SharedRunner {
       baseSha: staged.slot.baseSha,
       reviewedSha: staged.slot.reviewedSha,
     };
+    if (staged.slotReleased) {
+      // Recreate only the checkout after confirmed removal. The review and
+      // publication requests still belong to the original assignment and pins,
+      // whose lease may already have completed during an ambiguous write.
+      const { tenantId, runId, taskId, attempt, sourceAttempt } = staged.slot;
+      ensure(
+        this.executionOpen(job) && job.stagedReview === staged,
+        'review publication cancelled',
+      );
+      const slot = await this.pool!.claimReview({
+        tenantId,
+        runId,
+        taskId,
+        attempt,
+        ...(sourceAttempt !== undefined ? { sourceAttempt } : {}),
+        baseSha: target.baseSha,
+        reviewedSha: target.reviewedSha,
+      });
+      staged.slot = slot;
+      staged.slotReleased = false;
+      job.slotCleanupConfirmed = false;
+      if (!this.executionOpen(job) || job.stagedReview !== staged) {
+        await this.releaseInterruptedSlot(job, slot);
+        throw new Error('review publication cancelled');
+      }
+      job.workspace = { ...job.workspace, root: slot.path };
+    }
     let accepted: Record<string, unknown> | undefined;
     const { integration } = await this.pool!.completeReview(staged.slot, 'SHIP', async () => {
       ensure(this.executionOpen(job), 'review publication cancelled');
       if (!staged.recorded) {
+        staged.publicationStarted = true;
         const intent = await this.publication({
           ...this.envelope(
             'publication-intent',
@@ -6053,6 +6156,38 @@ export class SharedRunner {
           ? await this.publishAcceptedReview(job, pending.body)
           : await this.call(pending.operation, pending.body);
       if (!this.executionOpen(job)) return;
+      if (pending.operation === 'assignment_failure') {
+        const { body } = pending;
+        ensure(
+          Value.Check(poolInviteContract.assignmentFailure.outputSchema, result) &&
+            result.assignmentId === body.assignmentId &&
+            result.requestId === body.requestId &&
+            result.kind === body.kind &&
+            result.failureClass === body.failureClass &&
+            (result.kind === 'review'
+              ? result.taskId === body.taskId &&
+                result.attempt === body.attempt &&
+                result.sourceDigest === body.sourceDigest &&
+                result.checksDigest === body.checksDigest
+              : result.qaAttempt === body.qaAttempt &&
+                result.reviewedIntegrationSha === body.reviewedIntegrationSha),
+          'assignment failure receipt identity mismatch',
+        );
+        job.pending = undefined;
+        job.done = true;
+        job.waiting = false;
+        // The coordinator retires and ages out the original invitation.
+        job.acknowledged = true;
+        this.recordOvernightOutcome(job, 'failed');
+        this.event('assignment_failed', {
+          assignmentId: body.assignmentId,
+          requestId: body.requestId,
+          replacementInvitationMessageId: result.replacementInvitationMessageId,
+          failureClass: result.failureClass,
+          retryCost: result.retryCost,
+        });
+        return;
+      }
       if (pending.operation === 'quota_release') {
         const { assignment } = job;
         ensure(
@@ -6211,16 +6346,27 @@ export class SharedRunner {
         job.stagedReview &&
         this.executionOpen(job)
       ) {
-        const { slot, submitted } = job.stagedReview;
+        const staged = job.stagedReview;
+        const { slot, submitted, recorded, publicationStarted } = staged;
+        const released =
+          error instanceof ReleasedWorktreeSlotError && error.leaseId === slot.leaseId;
+        // A lost publication/review response cannot be replaced with a failure
+        // report or a fresh provider turn, even if a later tree check fails.
+        if (submitted || recorded || publicationStarted) {
+          if (released) {
+            staged.slotReleased = true;
+            job.slotCleanupConfirmed = true;
+          }
+          return;
+        }
         job.pending = undefined;
         job.stagedReview = undefined;
-        if (!submitted) job.guardRetry = { code: error.code };
-        else job.fenced = true;
         this.event('provider_result_rejected', {
           assignmentId: job.assignment.assignmentId,
           code: error.code,
         });
-        await this.releaseInterruptedSlot(job, slot);
+        job.slotCleanupConfirmed = released || (await this.releaseInterruptedSlot(job, slot));
+        if (job.slotCleanupConfirmed) job.guardRetry = { code: error.code };
         return;
       }
       this.event('report_unknown_or_rejected', {
@@ -6228,6 +6374,11 @@ export class SharedRunner {
         code: error instanceof CoordinatorError ? error.code : 'UNKNOWN',
       });
       if (error instanceof CoordinatorError) {
+        if (
+          pending.operation === 'assignment_failure' &&
+          !['STALE_ASSIGNMENT', 'FORBIDDEN', 'UNAUTHENTICATED'].includes(error.code)
+        )
+          return;
         if (
           pending.operation === 'change_request' &&
           pending.body.childResult &&
@@ -6298,6 +6449,7 @@ export class SharedRunner {
     if (
       this.stopped ||
       job.fenced ||
+      job.pending?.operation === 'assignment_failure' ||
       (job.assignment.kind === 'coordination' && (job.coordinationResponseSubmitted || job.done)) ||
       (!job.live && !job.waiting && !job.guardRetry && !job.admissionDeferred)
     )
@@ -6338,6 +6490,7 @@ export class SharedRunner {
     };
     try {
       const lease = await this.call('lease_renew', body);
+      if (job.pending?.operation === 'assignment_failure' || job.done) return;
       if (assignment.kind === 'coordination' && (job.coordinationResponseSubmitted || job.done))
         return;
       checked('LeaseView', lease);
@@ -6366,6 +6519,7 @@ export class SharedRunner {
       });
     } catch {
       // The response can close the lease while this renewal is in flight.
+      if (job.pending?.operation === 'assignment_failure' || job.done) return;
       if (assignment.kind === 'coordination' && (job.coordinationResponseSubmitted || job.done))
         return;
       job.fenced = true;
@@ -6495,9 +6649,9 @@ export class SharedRunner {
       const slot = job.guardRetry?.slot;
       job.guardRetry = undefined;
       if (slot) await this.releaseInterruptedSlot(job, slot);
-      const staged = job.stagedReview?.slot;
+      const staged = job.stagedReview;
       job.stagedReview = undefined;
-      if (staged) await this.releaseInterruptedSlot(job, staged);
+      if (staged && !staged.slotReleased) await this.releaseInterruptedSlot(job, staged.slot);
     }
     const child = job.child;
     if (!child || child.exitCode !== null || child.signalCode !== null) {
