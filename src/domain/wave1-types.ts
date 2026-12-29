@@ -150,6 +150,16 @@ export type ProviderDriverId = 'claude-code' | 'codex' | 'bb' | 'claudexor' | 'g
 
 export type SessionReusePolicy = 'sticky_rework' | 'fresh_per_attempt';
 
+export interface PeerGitPreparation {
+  depId: string;
+  satisfiedSha: string;
+  expectedIntegrationSha: string;
+  state: 'prepared' | 'confirmed' | 'conflict';
+  integratedSha?: string;
+  conflictingPaths?: string[];
+  updatedAt: string;
+}
+
 export interface RunGitState {
   crewRunId: string;
   tenantId: string;
@@ -157,6 +167,7 @@ export interface RunGitState {
   baseSha: string;
   integrationBranch: string;
   integrationSha: string;
+  peerPreparations?: PeerGitPreparation[];
   updatedAt: string;
 }
 

@@ -1739,30 +1739,46 @@ export class SqliteStore implements Store {
     this.stmt(
       `INSERT INTO run_git_state (
           tenant_id, crew_run_id, base_branch, base_sha, integration_branch,
-          integration_sha, charter_sha256, updated_at
+          integration_sha, charter_sha256, peer_preparations, updated_at
         ) VALUES (
           @tenantId, @crewRunId, @baseBranch, @baseSha, @integrationBranch,
-          @integrationSha, @charterSha256, @updatedAt
+          @integrationSha, @charterSha256, @peerPreparations, @updatedAt
         ) ON CONFLICT(tenant_id, crew_run_id) DO UPDATE SET
           base_branch = excluded.base_branch, base_sha = excluded.base_sha,
           integration_branch = excluded.integration_branch, integration_sha = excluded.integration_sha,
           charter_sha256 = CASE WHEN @writeCharter THEN excluded.charter_sha256
             ELSE run_git_state.charter_sha256 END,
+          peer_preparations = CASE WHEN @writePeerPreparations THEN excluded.peer_preparations
+            ELSE run_git_state.peer_preparations END,
           updated_at = excluded.updated_at`,
     ).run({
       ...state,
       charterSha256: state.charterSha256 ?? null,
       writeCharter: state.charterSha256 === undefined ? 0 : 1,
+      peerPreparations:
+        state.peerPreparations === undefined ? null : JSON.stringify(state.peerPreparations),
+      writePeerPreparations: state.peerPreparations === undefined ? 0 : 1,
     });
   }
 
   getRunGitState(tenantId: string, crewRunId: string): StoredRunGitState | undefined {
-    return this.stmt(
+    const row = this.stmt(
       `SELECT tenant_id AS tenantId, crew_run_id AS crewRunId, base_branch AS baseBranch,
           base_sha AS baseSha, integration_branch AS integrationBranch,
-          integration_sha AS integrationSha, charter_sha256 AS charterSha256, updated_at AS updatedAt
+          integration_sha AS integrationSha, charter_sha256 AS charterSha256,
+          peer_preparations AS peerPreparations, updated_at AS updatedAt
         FROM run_git_state WHERE tenant_id = ? AND crew_run_id = ?`,
-    ).get(tenantId, crewRunId) as StoredRunGitState | undefined;
+    ).get(tenantId, crewRunId) as
+      | (Omit<StoredRunGitState, 'peerPreparations'> & { peerPreparations: string | null })
+      | undefined;
+    if (!row) return undefined;
+    const { peerPreparations, ...state } = row;
+    return {
+      ...state,
+      ...(peerPreparations === null
+        ? {}
+        : { peerPreparations: JSON.parse(peerPreparations) as RunGitState['peerPreparations'] }),
+    };
   }
 
   upsertTaskAttemptGit(record: TaskAttemptGitRecord): void {
