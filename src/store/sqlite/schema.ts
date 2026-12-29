@@ -52,6 +52,20 @@ CREATE TABLE IF NOT EXISTS shared_scope (
   tenant_id TEXT NOT NULL, scope_id TEXT NOT NULL, payload TEXT NOT NULL,
   PRIMARY KEY (tenant_id, scope_id)
 );
+CREATE TABLE IF NOT EXISTS shared_scope_authorization (
+  tenant_id TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  installation_id TEXT NOT NULL,
+  repository_id TEXT NOT NULL,
+  operator_user_id TEXT NOT NULL,
+  automation_credential_id TEXT NOT NULL,
+  accepted_design_receipt_id TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  correlation_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, scope_id, installation_id, repository_id)
+);
 CREATE TABLE IF NOT EXISTS shared_grant (
   tenant_id TEXT NOT NULL, scope_id TEXT NOT NULL, pool_id TEXT NOT NULL, payload TEXT NOT NULL,
   PRIMARY KEY (tenant_id, scope_id, pool_id)
@@ -419,6 +433,7 @@ CREATE TABLE IF NOT EXISTS portal_session (
   github_login TEXT NOT NULL,
   role TEXT NOT NULL CHECK (role IN ('operator', 'contributor')),
   scopes TEXT NOT NULL,
+  checked_scopes TEXT NOT NULL DEFAULT '[]',
   token_ciphertext TEXT NOT NULL,
   created_at TEXT NOT NULL,
   expires_at TEXT NOT NULL,
@@ -601,6 +616,7 @@ export function initializeSqliteSchema(
       db.exec(CHARTER_TABLE_SQL);
       migrateColumns(db);
       migratePoolInviteColumns(db);
+      migratePortalAuthColumns(db);
       migrateCharterColumns(db);
       const sharedJsonColumns = migrateSharedProjections(db);
       db.exec(CORE_INDEXES_SQL);
@@ -630,6 +646,7 @@ export function initializePoolInviteSchema(db: Database): void {
 export function initializePortalAuthSchema(db: Database): void {
   db.transaction(() => {
     db.exec(PORTAL_TABLES_SQL);
+    migratePortalAuthColumns(db);
     db.exec(PORTAL_INDEXES_SQL);
   }).immediate();
 }
@@ -646,6 +663,12 @@ function migratePoolInviteColumns(db: Database): void {
   const columns = db.prepare<[], { name: string }>('PRAGMA table_info(pool_invite_scope)').all();
   if (!columns.some(({ name }) => name === 'allowed_capabilities'))
     db.exec('ALTER TABLE pool_invite_scope ADD COLUMN allowed_capabilities TEXT');
+}
+
+function migratePortalAuthColumns(db: Database): void {
+  const columns = db.prepare<[], { name: string }>('PRAGMA table_info(portal_session)').all();
+  if (!columns.some(({ name }) => name === 'checked_scopes'))
+    db.exec("ALTER TABLE portal_session ADD COLUMN checked_scopes TEXT NOT NULL DEFAULT '[]'");
 }
 
 function migrateCharterColumns(db: Database): void {

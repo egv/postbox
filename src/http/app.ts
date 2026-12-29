@@ -43,6 +43,7 @@ import { createPortalSessionGuard, registerFactoryPortalRoutes } from './routes/
 import { getSharedPortalConfig } from '../config/shared-file';
 import { PortalAuthService } from '../services/portal-auth';
 import { registerFactoryOperatorRoutes } from './routes/factory-operator';
+import { registerPortalFactoryRoutes } from './routes/portal-factory';
 import {
   FactoryOperatorService,
   type FactoryOperatorServiceOptions,
@@ -334,7 +335,11 @@ export function buildApp(services: Services, options: BuildAppOptions = {}): Fas
                 factoryCredentialPoolAdapter({ keyVault, claudexor }),
             }
           : factoryOperator;
-    registerFactoryOperatorRoutes(app, services, effectiveFactoryOperator);
+    const factoryService =
+      effectiveFactoryOperator instanceof FactoryOperatorService
+        ? effectiveFactoryOperator
+        : new FactoryOperatorService(services, effectiveFactoryOperator);
+    registerFactoryOperatorRoutes(app, services, factoryService);
     registerMissionControlRoutes(app, services, '/v1');
     // Factory Web Portal (Spec 054 FR-004/FR-005): shared profile only, never under `legacy`.
     const portal = services.config.shared
@@ -355,6 +360,7 @@ export function buildApp(services: Services, options: BuildAppOptions = {}): Fas
           })
         : undefined);
     registerFactoryPortalRoutes(app, { portalAuth, coordinatorUrl: origin });
+    registerPortalFactoryRoutes(app, services, factoryService, portalAuth);
     registerMissionControlWebRoutes(
       app,
       services,

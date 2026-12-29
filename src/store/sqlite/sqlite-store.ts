@@ -20,6 +20,7 @@ import type {
   SharedWebhookRecord,
   SharedReconcileLease,
   SharedScopeRecord,
+  SharedScopeAuthorizationRecord,
   SharedGrantRecord,
   SharedSessionRecord,
   SharedRequestRecord,
@@ -913,6 +914,55 @@ export class SqliteStore implements Store {
     this.stmt(
       'INSERT INTO shared_scope (tenant_id, scope_id, payload) VALUES (?, ?, ?) ON CONFLICT (tenant_id, scope_id) DO UPDATE SET payload = excluded.payload',
     ).run(record.tenantId, record.scopeId, JSON.stringify(record));
+  }
+  getSharedScopeAuthorization(
+    tenantId: string,
+    scopeId: string,
+    installationId: string,
+    repositoryId: string,
+  ): SharedScopeAuthorizationRecord | undefined {
+    return this.stmt(
+      `SELECT tenant_id AS tenantId, scope_id AS scopeId,
+         installation_id AS installationId, repository_id AS repositoryId,
+         operator_user_id AS operatorUserId, automation_credential_id AS automationCredentialId,
+         accepted_design_receipt_id AS acceptedDesignReceiptId,
+         request_id AS requestId, correlation_id AS correlationId,
+         created_at AS createdAt, updated_at AS updatedAt
+       FROM shared_scope_authorization
+       WHERE tenant_id = ? AND scope_id = ? AND installation_id = ? AND repository_id = ?`,
+    ).get(tenantId, scopeId, installationId, repositoryId) as
+      SharedScopeAuthorizationRecord | undefined;
+  }
+  putSharedScopeAuthorization(record: SharedScopeAuthorizationRecord): void {
+    assertCrewMutationAllowed();
+    // Bind only declared metadata: callers may carry extra credential properties at runtime.
+    this.stmt(
+      `INSERT INTO shared_scope_authorization (
+         tenant_id, scope_id, installation_id, repository_id, operator_user_id,
+         automation_credential_id, accepted_design_receipt_id,
+         request_id, correlation_id, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (tenant_id, scope_id, installation_id, repository_id) DO UPDATE SET
+         operator_user_id = excluded.operator_user_id,
+         automation_credential_id = excluded.automation_credential_id,
+         accepted_design_receipt_id = excluded.accepted_design_receipt_id,
+         request_id = excluded.request_id,
+         correlation_id = excluded.correlation_id,
+         created_at = excluded.created_at,
+         updated_at = excluded.updated_at`,
+    ).run(
+      record.tenantId,
+      record.scopeId,
+      record.installationId,
+      record.repositoryId,
+      record.operatorUserId,
+      record.automationCredentialId,
+      record.acceptedDesignReceiptId,
+      record.requestId,
+      record.correlationId,
+      record.createdAt,
+      record.updatedAt,
+    );
   }
   getSharedGrant(tenantId: string, scopeId: string, poolId: string): SharedGrantRecord | undefined {
     const row = this.stmt(

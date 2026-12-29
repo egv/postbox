@@ -78,13 +78,31 @@ import type { Services } from './container';
 import type { PoolInvitesService } from './pool-invites';
 import { deriveRunTitle } from './crew';
 import { topologicalWaves } from './mission-control';
+import { hasSharedScopeAuthority } from './shared-authorization';
+import {
+  FactoryRepositoriesService,
+  factoryRepositoryScopeId,
+  type AuthenticateFactoryOperator,
+} from './factory-repositories';
+import { resolveFactoryOperator } from './factory-operator-context';
+
+const authenticatedRepositoryTools = [
+  'factory_scopes_list',
+  'factory_repositories_list',
+  'factory_repository_onboard',
+  'factory_scope_settings_update',
+  'factory_repository_labels_list',
+  'factory_repository_label_ensure',
+  'factory_invite_create',
+] as const;
+export type FactoryAuthenticatedOperatorTool = (typeof authenticatedRepositoryTools)[number];
 
 /**
  * Factory Operator service (057, FR-002). One operator-authenticated entry point
  * drives the `/v1/factory/*` routes and the `factory_*` MCP tools.
  *
  * Authority is never re-invented here. Scope writes go through
- * `SharedService.execute('scope_put')` (repository identity verification, scope
+ * SharedService's scope mutation machinery (repository identity verification,
  * authority, durable replay, revision); invites are minted by `PoolInvitesService`,
  * the storage `pool-mcp join` redeems from; run lifecycle edits write the same
  * coordination records SharedService writes. 054's reconciler and 055's vault are
@@ -163,12 +181,20 @@ export interface FactoryInviteAdapter {
     bearer: string,
     input: Static<typeof createPoolInviteSchema>,
   ): MaybePromise<PoolInviteCreated>;
+  createAuthenticatedOperator?(
+    authenticate: AuthenticateFactoryOperator,
+    input: Static<typeof createPoolInviteSchema>,
+  ): MaybePromise<PoolInviteCreated>;
   list(bearer: string, filter: FactoryInviteFilter): MaybePromise<FactoryInvite[]>;
   revoke(bearer: string, inviteId: string): MaybePromise<FactoryInvite>;
 }
 /** What 057 needs from `PoolInvitesService`; `list`/`revoke` are optional so an authority that lacks them fails explicitly instead of shadowing state. */
 export interface PoolInviteAuthority {
   create(bearer: string | undefined, raw: unknown): PoolInviteCreated;
+  createAuthenticatedOperator?(
+    authenticate: AuthenticateFactoryOperator,
+    raw: unknown,
+  ): PoolInviteCreated;
   list?(bearer: string, filter: FactoryInviteFilter): MaybePromise<FactoryInvite[]>;
   revoke?(bearer: string, inviteId: string): MaybePromise<FactoryInvite>;
 }
@@ -193,6 +219,14 @@ export function poolInviteAdapter(authority: PoolInviteAuthority): FactoryInvite
     );
   return {
     create: async (bearer, input) => authority.create(bearer, input),
+    ...(authority.createAuthenticatedOperator
+      ? {
+          createAuthenticatedOperator: (
+            authenticate: AuthenticateFactoryOperator,
+            input: Static<typeof createPoolInviteSchema>,
+          ) => authority.createAuthenticatedOperator!(authenticate, input),
+        }
+      : {}),
     list: (bearer, filter) => {
       if (!authority.list) throw unsupported('listing');
       return authority.list(bearer, filter);
@@ -320,6 +354,7 @@ const WAIT_REASONS: ReadonlySet<string> = new Set([
 ]);
 
 export class FactoryOperatorService {
+  private readonly repositories: FactoryRepositoriesService;
   private readonly tenantId: string;
   private readonly store: Store;
   private readonly clock: Clock;
@@ -345,6 +380,7 @@ export class FactoryOperatorService {
     this.tenantId = services.shared.tenantId;
     this.store = services.store;
     this.clock = services.clock;
+    this.repositories = new FactoryRepositoriesService(services);
     this.version = options.version ?? 'unknown';
     this.startedAtMs = options.startedAtMs ?? this.clock.now().getTime();
     const pool = options.poolInvites;
@@ -404,17 +440,12 @@ export class FactoryOperatorService {
     return credential;
   }
 
-  /** Same boundary as SharedService.authorizeScope and PoolInvitesService.create: the scope must be granted and its repository covered. */
+  /** Scope authority is resolved after current operator credential authentication. */
   private coversScope(
     credential: SharedCredential,
     scope: { scopeId: string; installationId: string; repositoryId: string },
   ): boolean {
-    return (
-      credential.scopeIds.includes(scope.scopeId) &&
-      credential.repositories.some(
-        (r) => r.installationId === scope.installationId && r.repositoryId === scope.repositoryId,
-      )
-    );
+    return hasSharedScopeAuthority(this.store, this.tenantId, credential, scope);
   }
 
   /** Read a scope the operator holds authority over (disabled scopes stay visible). */
@@ -458,20 +489,78 @@ export class FactoryOperatorService {
     rawInput: unknown,
     correlationId: string,
   ): Promise<FactoryOperatorOutputs[K]> {
+    return this.executeWithOperator(
+      toolName,
+      () => this.authenticate(bearer),
+      typeof bearer === 'string' ? bearer.trim() : '',
+      rawInput,
+      correlationId,
+    );
+  }
+
+  /**
+   * Server-only onboarding seam for an authenticated portal adapter.
+   * The adapter supplies a resolver that revalidates its session and returns the
+   * associated current operator credential. Neither this resolver nor a claimed
+   * principal can be supplied through the HTTP/MCP catalog.
+   */
+  executeAuthenticatedOperator<K extends FactoryAuthenticatedOperatorTool>(
+    toolName: K,
+    authenticate: AuthenticateFactoryOperator,
+    rawInput: unknown,
+    correlationId: string,
+  ): Promise<FactoryOperatorOutputs[K]> {
+    if (!(authenticatedRepositoryTools as readonly string[]).includes(toolName))
+      throw new PostboxError('FORBIDDEN', 'authenticated repository operation required');
+    return this.executeWithOperator(toolName, authenticate, '', rawInput, correlationId);
+  }
+
+  private async executeWithOperator<K extends FactoryOperatorToolName>(
+    toolName: K,
+    authenticate: AuthenticateFactoryOperator,
+    token: string,
+    rawInput: unknown,
+    correlationId: string,
+  ): Promise<FactoryOperatorOutputs[K]> {
     const tool = factoryOperatorCatalog.find((entry) => entry.name === toolName);
     if (!tool) throw new PostboxError('NOT_FOUND', 'unknown factory operator tool');
     // Authority precedes input validation so non-operators learn nothing about shapes.
-    const credential = this.authenticate(bearer);
-    const token = (bearer as string).trim();
+    let subject: { id: string; userId: string; poolId: string | null } | undefined;
+    const currentOperator = () => {
+      if (this.services.config.listenerProfile !== 'shared')
+        throw new PostboxError('UNAUTHENTICATED', 'current operator credential required');
+      const current = resolveFactoryOperator(
+        authenticate,
+        this.services.config.shared!,
+        this.clock.now(),
+      );
+      if (
+        subject &&
+        (current.id !== subject.id ||
+          current.userId !== subject.userId ||
+          current.poolId !== subject.poolId)
+      )
+        throw new PostboxError('FORBIDDEN', 'current operator authority required');
+      subject ??= { id: current.id, userId: current.userId, poolId: current.poolId };
+      return current;
+    };
+    const credential = currentOperator();
     // Secret-shaped correlation ids and inputs are refused before anything is dispatched,
     // audited or logged, so a denied request cannot contaminate the trail (SC-003).
     if (containsSecretValue(correlationId))
       throw new PostboxError('BAD_REQUEST', 'correlation id must not carry credential material');
     const correlation = sharedCorrelationId(correlationId) ?? newCorrelationId();
-    const input = parseFactoryOperatorInput(toolName, rawInput);
+    const input = structuredClone(parseFactoryOperatorInput(toolName, rawInput));
     if (containsSecretField(input) || containsSecretValue(input))
       throw new PostboxError('BAD_REQUEST', 'request must not carry credential material');
-    const result = await this.dispatch(toolName, credential, token, input, correlation);
+    const result = await this.dispatch(
+      toolName,
+      credential,
+      token,
+      input,
+      correlation,
+      currentOperator,
+    );
     this.validateOutput(tool, result);
     return result as FactoryOperatorOutputs[K];
   }
@@ -482,6 +571,7 @@ export class FactoryOperatorService {
     token: string,
     input: FactoryOperatorInputs[K],
     correlation: string,
+    authenticate: AuthenticateFactoryOperator,
   ): unknown {
     const context: FactoryAdapterContext = { correlationId: correlation };
     switch (toolName) {
@@ -489,6 +579,66 @@ export class FactoryOperatorService {
         return this.overview(credential);
       case 'factory_scopes_list':
         return { scopes: this.authorizedScopes(credential).map((scope) => this.scopeView(scope)) };
+      case 'factory_repositories_list':
+        return this.repositories.list(authenticate).then((repositories) => ({
+          repositories: repositories.map((repository) => ({
+            ...repository,
+            scopes: repository.scopes.map((scope) => this.scopeView(scope)),
+          })),
+        }));
+      case 'factory_repository_onboard': {
+        const body = input as FactoryOperatorInputs['factory_repository_onboard'];
+        return this.mutate(
+          credential,
+          correlation,
+          {
+            action: 'repository_onboard',
+            targetType: 'scope',
+            targetId: factoryRepositoryScopeId(body.repoScope),
+            detail: { scopeId: factoryRepositoryScopeId(body.repoScope) },
+          },
+          async () =>
+            this.scopeView(await this.repositories.onboard(authenticate, body, correlation)),
+        );
+      }
+      case 'factory_scope_settings_update': {
+        const body = input as FactoryOperatorInputs['factory_scope_settings_update'];
+        return this.mutate(
+          credential,
+          correlation,
+          {
+            action: 'scope_settings_update',
+            targetType: 'scope',
+            targetId: body.scopeId,
+            detail: { scopeId: body.scopeId },
+          },
+          async () =>
+            this.scopeView(await this.repositories.updateSettings(authenticate, body, correlation)),
+        );
+      }
+      case 'factory_repository_labels_list': {
+        const body = input as FactoryOperatorInputs['factory_repository_labels_list'];
+        return this.repositories.labels(authenticate, body.scopeId);
+      }
+      case 'factory_repository_label_ensure': {
+        const body = input as FactoryOperatorInputs['factory_repository_label_ensure'];
+        return this.mutate(
+          credential,
+          correlation,
+          {
+            action: 'repository_label_ensure',
+            targetType: 'scope',
+            targetId: body.scopeId,
+            detail: { scopeId: body.scopeId },
+          },
+          () =>
+            this.repositories.labels(authenticate, body.scopeId, {
+              name: body.name,
+              ...(body.color === undefined ? {} : { color: body.color }),
+              ...(body.description === undefined ? {} : { description: body.description }),
+            }),
+        );
+      }
       case 'factory_scope_upsert': {
         const body = input as FactoryOperatorInputs['factory_scope_upsert'];
         return this.mutate(
@@ -537,7 +687,7 @@ export class FactoryOperatorService {
           credential,
           correlation,
           { action: 'invite_create', targetType: 'scope', targetId: null, detail },
-          () => this.inviteCreate(credential, token, correlation, body, detail),
+          () => this.inviteCreate(credential, token, correlation, body, detail, authenticate),
         );
       }
       case 'factory_invite_revoke': {
@@ -966,7 +1116,7 @@ export class FactoryOperatorService {
       requestId: input.requestId ?? newId(),
       expectedRevision: input.expectedRevision,
     };
-    await this.services.shared!.execute('scope_put', token, scopeInput);
+    await this.services.shared!.upsertOperatorScope(token, scopeInput);
     return this.scopeView(this.store.getSharedScope(this.tenantId, input.scopeId)!);
   }
 
@@ -977,10 +1127,10 @@ export class FactoryOperatorService {
     input: FactoryOperatorInputs['factory_scope_disable'],
   ): Promise<FactoryScope> {
     const scope = this.authorizeRead(credential, input.scopeId);
-    // Idempotent: an already-disabled scope is returned untouched.
-    if (!scope.enabled) return this.scopeView(scope);
     if (input.expectedRevision !== undefined && input.expectedRevision !== scope.revision)
       throw new PostboxError('STALE_REVISION', 'scope revision changed');
+    // Idempotent at the caller's expected revision.
+    if (!scope.enabled) return this.scopeView(scope);
     const scopeInput: ScopeGate = {
       ...this.scopeFields(scope),
       contractVersion: '1.0',
@@ -1218,6 +1368,7 @@ export class FactoryOperatorService {
     correlation: string,
     input: FactoryOperatorInputs['factory_invite_create'],
     detail: AuditDetail,
+    authenticate: AuthenticateFactoryOperator,
   ): Promise<FactoryOperatorOutputs['factory_invite_create']> {
     // Same rule as pool-invites.ts: QA is granted through allowedRoles, never as a tag.
     if (input.allowedCapabilities?.includes('qa'))
@@ -1227,7 +1378,7 @@ export class FactoryOperatorService {
       );
     const scope = this.inviteScope(credential, input);
     detail.scopeId = scope.scopeId;
-    const created = await this.requireInvites().create(token, {
+    const request = {
       correlationId: correlation,
       repoScope: repoScopeOf(scope),
       allowedRoles: [...input.allowedRoles],
@@ -1237,17 +1388,31 @@ export class FactoryOperatorService {
       ...(input.maxSlotsCeiling === undefined ? {} : { maxSlotsCeiling: input.maxSlotsCeiling }),
       ...(input.ttlSeconds === undefined ? {} : { expiresInSeconds: input.ttlSeconds }),
       ...(input.maxUses === undefined ? {} : { maxUses: input.maxUses }),
-    });
+    };
+    const authority = this.requireInvites();
+    if (!token && !authority.createAuthenticatedOperator)
+      throw new PostboxError(
+        'UNSUPPORTED_CAPABILITY',
+        'authenticated invite minting is unavailable',
+      );
+    const created = token
+      ? await authority.create(token, request)
+      : await authority.createAuthenticatedOperator!(authenticate, request);
     // The redemption authority owns the code; only its hash lives in pool storage.
     const invite: FactoryInvite = {
       ...without(created.invite, 'tenantId', 'codeHash'),
       scopeId: scope.scopeId,
       status: 'active',
     };
+    // Both arguments come from the redemption authority; request data and the
+    // informational coordinator URL cannot redirect a runner's join command.
+    const shellQuote = (value: string) => `'${value.replaceAll("'", "'\"'\"'")}'`;
+    const coordinatorOrigin = new URL(created.inviteUrl).origin;
     return {
       inviteCode: created.inviteCode,
       inviteUrl: created.inviteUrl,
       installCommand: created.installCommand,
+      joinCommand: `postbox join ${shellQuote(coordinatorOrigin)} --invite ${shellQuote(created.inviteCode)}`,
       invite,
     };
   }

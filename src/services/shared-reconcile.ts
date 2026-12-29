@@ -69,6 +69,7 @@ interface MetadataIntegration {
   lease: LeaseIdentity;
   scopes: MetadataAccess[];
   complete: boolean;
+  seenWebhookIds: Set<string>;
   metadataPending?: boolean;
   metadataSucceeded?: boolean;
 }
@@ -235,8 +236,12 @@ function questionWebhookHints(
 export class SharedReconciler {
   readonly tenantId: string;
   private timer?: ReturnType<typeof setTimeout>;
+  private timerAt?: number;
   private active = false;
+  private lifecycle = 0;
+  private polling = false;
   private pending?: Promise<void>;
+  private readonly requests = new Map<string, symbol>();
   private readonly initialScans = new Set<string>();
   constructor(
     private readonly store: Store,
@@ -292,24 +297,64 @@ export class SharedReconciler {
     }
   }
   start() {
-    if (this.active) return;
-    this.initialScans.clear();
+    if (this.polling) return;
+    if (!this.active) this.initialScans.clear();
+    this.polling = true;
     this.active = true;
-    const tick = () => {
-      this.pending = this.runOnce().finally(() => {
-        this.pending = undefined;
-        if (this.active) {
-          this.timer = setTimeout(tick, 1000);
-          this.timer.unref();
-        }
-      });
-    };
-    this.timer = setTimeout(tick, 0);
+    if (!this.pending) this.schedule(0);
+  }
+  /** Request one leased pass after commit, retaining work deferred by a lease or backoff. */
+  request(integrationId: string) {
+    if (!this.config.automationCredentialFile) return;
+    this.requests.set(integrationId, Symbol());
+    this.active = true;
+    this.scheduleNext();
+  }
+  private schedule(delay: number) {
+    // Timer ordering uses wall time; persisted deadlines are evaluated with the domain clock.
+    const timerAt = Date.now() + delay;
+    if (this.timer && this.timerAt !== undefined && this.timerAt <= timerAt) return;
+    clearTimeout(this.timer);
+    this.timerAt = timerAt;
+    this.timer = setTimeout(
+      () => {
+        this.timer = undefined;
+        this.timerAt = undefined;
+        void this.runOnce().catch((error: unknown) => {
+          logger.warn(
+            { code: error instanceof PostboxError ? error.code : 'EXTERNAL_UNAVAILABLE' },
+            'shared automation sweep failed',
+          );
+        });
+      },
+      Math.min(delay, 2 ** 31 - 1),
+    );
     this.timer.unref();
+  }
+  private scheduleNext(minDelay = 0) {
+    if (!this.active || this.pending) return;
+    let delay = this.polling ? 1000 : Infinity;
+    const now = this.clock.now().getTime();
+    for (const integrationId of this.requests.keys()) {
+      const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId);
+      const due = Math.max(
+        now,
+        Date.parse(lease?.nextAttemptAt ?? '') || 0,
+        Date.parse(lease?.expiresAt ?? '') || 0,
+      );
+      delay = Math.min(delay, due - now);
+    }
+    if (Number.isFinite(delay)) this.schedule(Math.max(minDelay, delay));
+    else this.active = false;
   }
   async stop() {
     this.active = false;
+    this.lifecycle++;
+    this.polling = false;
+    this.requests.clear();
     clearTimeout(this.timer);
+    this.timer = undefined;
+    this.timerAt = undefined;
     await this.pending;
   }
   /** Runs a fresh bounded verification recovery sweep (delegated to SharedService). */
@@ -372,7 +417,12 @@ export class SharedReconciler {
       return false;
     return true;
   }
-  private automationFence(credentialFile: string, bearer: string, leader: () => void) {
+  private automationFence(
+    credentialFile: string,
+    bearer: string,
+    leader: () => void,
+    lifecycle = this.lifecycle,
+  ) {
     let credentialVerifiedThisTurn = false;
     let credentialResetQueued = true;
     queueMicrotask(() => {
@@ -396,7 +446,8 @@ export class SharedReconciler {
       }
     };
     const fence = () => {
-      if (!this.active) throw new PostboxError('STALE_REVISION', 'reconciler stopped');
+      if (!this.active || this.lifecycle !== lifecycle)
+        throw new PostboxError('STALE_REVISION', 'reconciler stopped');
       verifyCredential();
       leader();
     };
@@ -645,10 +696,22 @@ export class SharedReconciler {
             lease.nextAttemptAt &&
             Date.parse(lease.nextAttemptAt) > this.clock.now().getTime();
           if (!rateLimited) {
+            const hasUnseenWebhooks = this.store
+              .listSharedWebhooks(this.tenantId, integrationId)
+              .some(
+                (delivery) =>
+                  delivery.state === 'queued' &&
+                  !integration.seenWebhookIds.has(delivery.deliveryId),
+              );
             const changed = !integration.complete && lease.lastError !== 'CONFLICT';
             lease.retries = 0;
             lease.lastError = integration.complete ? undefined : 'CONFLICT';
-            lease.nextAttemptAt = new Date(this.clock.now().getTime() + 1000).toISOString();
+            if (hasUnseenWebhooks) {
+              delete lease.nextAttemptAt;
+              this.requests.set(integrationId, Symbol());
+            } else {
+              lease.nextAttemptAt = new Date(this.clock.now().getTime() + 1000).toISOString();
+            }
             if (changed)
               logger.warn(
                 {
@@ -667,17 +730,46 @@ export class SharedReconciler {
       this.deferIntegration(integrationId, acquired, error);
     }
   }
-  async runOnce() {
+  runOnce(): Promise<void> {
+    if (this.pending) return this.pending;
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    this.timerAt = undefined;
+    let minDelay = 0;
+    this.pending = this.runPass()
+      .catch((error: unknown) => {
+        // Failures before acquiring a lease have no durable retry deadline yet.
+        minDelay = 1000;
+        throw error;
+      })
+      .finally(() => {
+        this.pending = undefined;
+        this.scheduleNext(minDelay);
+      });
+    return this.pending;
+  }
+  private async runPass() {
+    const lifecycle = this.lifecycle;
     this.delegated.observe();
     const credentialFile = this.config.automationCredentialFile;
-    if (!credentialFile) return;
+    if (!credentialFile) {
+      this.requests.clear();
+      return;
+    }
     const scopes = this.store.listSharedScopes(this.tenantId).filter((s) => s.enabled);
+    const integrations = new Set(scopes.map((s) => s.integrationId));
+    const requested = new Map(this.requests);
+    for (const integrationId of requested.keys()) {
+      if (!integrations.has(integrationId)) this.requests.delete(integrationId);
+    }
     let budget = 16;
     const metadataIntegrations = new Map<string, MetadataIntegration>();
-    for (const integrationId of new Set(scopes.map((s) => s.integrationId))) {
+    for (const integrationId of integrations) {
+      if (!this.polling && requested.size > 0 && !requested.has(integrationId)) continue;
       let acquired: LeaseIdentity | undefined;
       const metadataScopes: MetadataAccess[] = [];
       let complete = true;
+      let seenWebhookIds = new Set<string>();
       const previous = this.store.getSharedReconcileLease(this.tenantId, integrationId);
       if (
         previous?.nextAttemptAt &&
@@ -686,6 +778,10 @@ export class SharedReconciler {
         continue;
       try {
         await this.withLease(integrationId, async (leader) => {
+          // A skipped pass must not consume the request. Arrivals after this snapshot
+          // also need a subsequent pass, since its scope list is already captured.
+          if (this.requests.get(integrationId) === requested.get(integrationId))
+            this.requests.delete(integrationId);
           const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId)!;
           acquired = { holder: lease.holder, generation: lease.generation };
           let bearer: string;
@@ -694,9 +790,15 @@ export class SharedReconciler {
           } catch {
             throw new PostboxError('UNAUTHENTICATED', 'automation credential unavailable');
           }
-          const { fence, verifyCredential } = this.automationFence(credentialFile, bearer, leader);
+          const { fence, verifyCredential } = this.automationFence(
+            credentialFile,
+            bearer,
+            leader,
+            lifecycle,
+          );
           const allowed = scopes.filter((s) => s.integrationId === integrationId);
           const queuedWebhooks = this.store.listSharedWebhooks(this.tenantId, integrationId);
+          seenWebhookIds = new Set(queuedWebhooks.map((delivery) => delivery.deliveryId));
           const consumedScopes = new Set<string>();
           let authorized = false;
           for (const scope of allowed) {
@@ -798,6 +900,7 @@ export class SharedReconciler {
           lease: acquired!,
           scopes: metadataScopes,
           complete,
+          seenWebhookIds,
         });
       } catch (error) {
         this.deferIntegration(integrationId, acquired, error);
@@ -1356,10 +1459,22 @@ export class SharedReconciler {
           this.store.putSharedReconcileLease(lease);
         }
       }
+      const existingLease = this.store.getSharedReconcileLease(this.tenantId, integrationId);
+      if (
+        existingLease &&
+        existingLease.retries === 0 &&
+        existingLease.lastError !== 'RATE_LIMITED' &&
+        existingLease.nextAttemptAt
+      ) {
+        delete existingLease.nextAttemptAt;
+        this.store.putSharedReconcileLease(existingLease);
+      }
       return { deliveryId: deliveryId as string, state: 'queued' };
     });
     if (result.state === 'conflict') throw new PostboxError('CONFLICT', 'webhook delivery changed');
+    if (result.state === 'queued') this.requests.set(integrationId, Symbol());
     this.start();
+    if (!this.pending) this.schedule(0);
     return result;
   }
 }

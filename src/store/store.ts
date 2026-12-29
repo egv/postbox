@@ -18,6 +18,7 @@ import type {
   SharedWebhookRecord,
   SharedReconcileLease,
   SharedScopeRecord,
+  SharedScopeAuthorizationRecord,
   SharedGrantRecord,
   SharedSessionRecord,
   SharedRequestRecord,
@@ -169,6 +170,15 @@ export interface Store {
   isSharedResourceId(id: string): boolean;
   getSharedScope(tenantId: string, scopeId: string): SharedScopeRecord | undefined;
   putSharedScope(record: SharedScopeRecord): void;
+  /** Exact binding lookup; no tenant, scope, installation, or repository fallback. */
+  getSharedScopeAuthorization(
+    tenantId: string,
+    scopeId: string,
+    installationId: string,
+    repositoryId: string,
+  ): SharedScopeAuthorizationRecord | undefined;
+  /** Upsert only this binding, participating in the current Store transaction. */
+  putSharedScopeAuthorization(record: SharedScopeAuthorizationRecord): void;
   getSharedGrant(tenantId: string, scopeId: string, poolId: string): SharedGrantRecord | undefined;
   putSharedGrant(record: SharedGrantRecord): void;
   getSharedSession(tenantId: string, sessionId: string): SharedSessionRecord | undefined;

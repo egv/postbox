@@ -470,6 +470,9 @@ export interface SharedInputs {
   verification_report: SharedVerificationReportInput;
 }
 export type SharedOperation = keyof SharedInputs;
+/** Durable internal mutations share replay storage without becoming public shared operations. */
+export type SharedMutationOperation =
+  SharedOperation | 'factory_repository_onboard' | 'factory_scope_settings_update';
 export interface SharedScopeRecord extends Omit<
   SharedScopeInput,
   keyof SharedEnvelope | 'expectedRevision'
@@ -479,6 +482,25 @@ export interface SharedScopeRecord extends Omit<
   /** Operator-authenticated monotonic repairEpoch proofs per stable environmentId (§3.8). */
   environmentRepairs?: SharedEnvironmentRepairProof[];
   revision: number;
+  createdAt: string;
+  updatedAt: string;
+}
+/**
+ * Internal operator authorization for one exact tenant/scope/repository binding.
+ * Credential and accepted-design IDs reference their authoritative records;
+ * this record contains neither bearer material nor copied credential permissions.
+ * Persisting it does not itself authenticate or authorize a runtime operation.
+ */
+export interface SharedScopeAuthorizationRecord extends SharedRepository {
+  tenantId: string;
+  scopeId: string;
+  /** Stable authenticated operator subject, not a display name or repository owner. */
+  operatorUserId: string;
+  automationCredentialId: string;
+  acceptedDesignReceiptId: string;
+  /** Audit provenance of the authorization write. */
+  requestId: string;
+  correlationId: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -512,7 +534,7 @@ export interface SharedSessionRecord extends Omit<SharedRegisterInput, keyof Sha
 export interface SharedRequestRecord {
   tenantId: string;
   credentialId: string;
-  operation: SharedOperation;
+  operation: SharedMutationOperation;
   requestId: string;
   scopeId: string;
   correlationId: string;
