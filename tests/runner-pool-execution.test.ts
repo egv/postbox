@@ -2407,6 +2407,94 @@ it.each([
   30_000,
 );
 
+it('honors coordinator no-source after an orphan local completion and an empty retry', async () => {
+  const f = await fixture(false, { inProcess: true });
+  const dispatch = globalThis.fetch;
+  try {
+    const postboxHome = join(f.h.root, 'alice');
+    const pool = new WorktreeSlotPool({ postboxHome });
+    const run = {
+      tenantId: 'scope',
+      runId: f.h.runId,
+      repoScope: 'owner/repo',
+      remoteUrl: f.remoteUrl,
+      baseBranch: 'main',
+    };
+    const state = await pool.prepareRun(run);
+    const first = await pool.claimWork({ ...run, taskId: f.h.ids.a, attempt: 0 });
+    await writeFile(join(first.path, 'tracked.txt'), 'orphan implementation\n');
+    await git(first.path, 'add', 'tracked.txt');
+    await git(first.path, 'commit', '-m', 'Interrupted before submitting completed outcome');
+    const orphan = await pool.completeWork(first);
+    const coordinatorPin = { ...orphan, tenantId: tenant };
+    f.h.store.upsertTaskAttemptGit(coordinatorPin);
+    const empty = await pool.claimWork({ ...run, taskId: f.h.ids.a, attempt: 1 });
+    await pool.release(empty);
+
+    f.h.store.updateTask({ ...f.h.store.getTask(tenant, f.h.ids.a)!, attempt: 2 });
+    const metadata = f.h.store.getSharedRun(tenant, f.h.runId)!;
+    expect(metadata.coordination!.outcomes).toEqual([]);
+    for (const invitation of metadata.coordination!.invitations) {
+      if (
+        invitation.kind === 'work' &&
+        invitation.taskId === f.h.ids.a &&
+        invitation.state === 'active'
+      )
+        invitation.attempt = 2;
+    }
+    f.h.store.putSharedRun(metadata);
+    const reworkResponses: unknown[] = [];
+    globalThis.fetch = async (input, init) => {
+      const response = await dispatch(input, init);
+      if (
+        new URL(String(input)).pathname === '/v1/shared/git-state' &&
+        JSON.parse(String(init?.body)).action === 'get_rework' &&
+        response.ok
+      )
+        reworkResponses.push(await response.clone().json());
+      return response;
+    };
+
+    const startingHeads: string[] = [];
+    const worker = await f.runner(
+      'alice',
+      fakeDriver('codex', async ({ cwd }) => {
+        startingHeads.push(await git(cwd, 'rev-parse', 'HEAD'));
+        expect(await readFile(join(cwd, 'tracked.txt'), 'utf8')).toBe('original\n');
+        await writeFile(join(cwd, 'tracked.txt'), 'fresh implementation\n');
+        await git(cwd, 'add', 'tracked.txt');
+        await git(cwd, 'commit', '-m', 'Complete retry from authorized integration base');
+        return {
+          kind: 'completed',
+          sessionId: null,
+          outcome: { outcome: 'completed', checks: [{ name: 'test', status: 'pass' }] },
+        };
+      }),
+      { postboxHome },
+    );
+    await worker.step();
+    await worker.settle();
+    expect(reworkResponses).toMatchObject([
+      { previousAttempt: null, previousReviewedSha: null, previousEvidence: null },
+    ]);
+    expect(startingHeads).toEqual([state.integrationSha]);
+    expect(f.h.store.getTask(tenant, f.h.ids.a)).toMatchObject({
+      state: 'completed',
+      attempt: 2,
+    });
+    expect(f.h.store.getTaskAttemptGit(tenant, f.h.runId, f.h.ids.a, 2)).toMatchObject({
+      baseSha: state.integrationSha,
+    });
+    expect(f.h.store.getTaskAttemptGit(tenant, f.h.runId, f.h.ids.a, 0)).toEqual(coordinatorPin);
+    expect(await git(first.repositoryPath, 'rev-parse', `refs/heads/${first.branch}`)).toBe(
+      orphan.reviewedSha,
+    );
+  } finally {
+    globalThis.fetch = dispatch;
+    await f.close();
+  }
+}, 30_000);
+
 it.each(['restarted', 'fresh'])(
   'starts the dependent at the shipped commit on a %s runner after main advances',
   async (host) => {

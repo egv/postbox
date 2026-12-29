@@ -476,6 +476,61 @@ describe('033: an isolated worktree pool', () => {
     20_000,
   );
 
+  it.each(['ordinary', 'preserved'] as const)(
+    'honors authoritative no-source metadata for %s retries over an orphan local pin',
+    async (delivery) => {
+      const store = new MemoryWorktreeStateStore();
+      pool = new WorktreeSlotPool({ postboxHome, store });
+      await openRun();
+      const first = await pool.claimWork(assignment('orphan'));
+      const orphanSha = await commit(first, 'orphan.txt', 'never submitted\n');
+      const orphan = await pool.completeWork(first);
+      // completeWork can persist this pin before the coordinator receives a completed outcome.
+      const empty = await pool.claimWork({
+        ...assignment('orphan', 1),
+        previousReviewedSha: null,
+      });
+      await pool.release(empty);
+
+      const claim = { ...assignment('orphan', 2), previousReviewedSha: null };
+      let retry = await pool.claimWork(claim);
+      expect(retry.baseSha).toBe(baseSha);
+      expect(await git(retry.path, 'rev-parse', 'HEAD')).toBe(baseSha);
+      expect(await git(retry.path, 'ls-files', 'orphan.txt')).toBe('');
+      const reviewedSha = await commit(retry, 'retry.txt', 'independent retry\n');
+      const receipt =
+        delivery === 'preserved'
+          ? await pool.preserveCandidate(retry, {
+              expectedCommitSha: reviewedSha,
+              repositoryId: 'org/project',
+              originalProducerMemberId: 'worker',
+              originalProducerUserId: 'worker-user',
+            })
+          : undefined;
+      if (receipt) {
+        await pool.release(retry);
+        retry = await pool.claimPreservedWork({
+          ...claim,
+          expectedBaseSha: receipt.candidate.baseSha,
+          expectedCommitSha: receipt.candidate.commitSha,
+          expectedTreeSha: receipt.candidate.treeSha,
+          expectedRef: receipt.ref,
+        });
+        await git(retry.path, 'reset', '--hard', receipt.candidate.commitSha);
+      }
+      await expect(pool.completeWork(retry)).resolves.toMatchObject({
+        attempt: 2,
+        baseSha,
+        reviewedSha,
+      });
+      expect(store.getAttempt(first)).toEqual(orphan);
+      expect(await git(first.repositoryPath, 'rev-parse', `refs/heads/${first.branch}`)).toBe(
+        orphanSha,
+      );
+      if (receipt) expect(await pool.readPreservedCandidate(receipt.candidate)).toEqual(receipt);
+    },
+  );
+
   it.each([-1, 0.5, 3, 4, Number.MAX_SAFE_INTEGER + 1])(
     'rejects invalid reviewed source attempt %s before allocating a retry',
     async (previousAttempt) => {

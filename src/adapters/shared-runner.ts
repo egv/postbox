@@ -3857,7 +3857,7 @@ export class SharedRunner {
             result.outcome,
             options,
             runPin.baseSha,
-            previousReviewedSha,
+            previousReviewedSha ?? undefined,
           );
           slot = undefined;
           if (!completed) return;
@@ -4313,7 +4313,7 @@ export class SharedRunner {
   private async turnkeyReworkBase(
     job: Job,
     target: { runId: string; taskId: string; attempt: number },
-  ): Promise<{ previousAttempt?: number; previousReviewedSha?: string }> {
+  ): Promise<{ previousAttempt?: number; previousReviewedSha?: string | null }> {
     const state = await this.gitState({
       ...this.envelope(
         'git-state-rework',
@@ -4326,8 +4326,9 @@ export class SharedRunner {
       attempt: target.attempt,
       action: 'get_rework',
     });
-    let previousReviewedSha = state.previousReviewedSha ?? undefined;
-    if (!previousReviewedSha && !state.previousEvidence) return {};
+    let previousReviewedSha = state.previousReviewedSha;
+    // Preserve an explicit no-source response so local pins cannot override the coordinator.
+    if (!previousReviewedSha && !state.previousEvidence) return { previousReviewedSha };
     // Older coordinators only selected the adjacent attempt and omitted this coordinate.
     const previousAttempt =
       state.previousAttempt === undefined ? target.attempt - 1 : state.previousAttempt;

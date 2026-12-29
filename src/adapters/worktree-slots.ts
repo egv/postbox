@@ -60,7 +60,8 @@ interface AttemptIdentity extends RunIdentity {
 
 interface WorkerClaim extends AttemptIdentity {
   previousAttempt?: number;
-  previousReviewedSha?: string;
+  // Null is authoritative absence; omitted metadata permits the local fallback.
+  previousReviewedSha?: string | null;
 }
 
 interface ReviewClaim extends AttemptIdentity {
@@ -903,9 +904,10 @@ export class WorktreeSlotPool {
       (!Number.isSafeInteger(input.previousAttempt) ||
         input.previousAttempt < 0 ||
         input.previousAttempt >= input.attempt ||
-        input.previousReviewedSha === undefined)
+        input.previousReviewedSha == null)
     )
       throw new Error('Invalid previously reviewed source attempt');
+    if (input.previousReviewedSha === null) return null;
     if (input.previousReviewedSha !== undefined) {
       if (!input.attempt || !validSha(input.previousReviewedSha))
         throw new Error('Invalid previously reviewed SHA');
