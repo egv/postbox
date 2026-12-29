@@ -417,7 +417,12 @@ export class SharedPlacement {
   constructor(
     private readonly store: Pick<
       Store,
-      'getCrewRun' | 'listSharedSessions' | 'listTasks' | 'getTask' | 'listCrossCrewDependencies'
+      | 'getCrewRun'
+      | 'listSharedSessions'
+      | 'listTasks'
+      | 'getTask'
+      | 'listCrossCrewDependencies'
+      | 'getRunGitState'
     > &
       Partial<Pick<Store, 'getCrossCrewPact'>>,
     private readonly clock: Clock,
@@ -1339,6 +1344,9 @@ export class SharedPlacement {
         checkReadiness()
       );
     if (invitation.kind === 'qa') {
+      // Confirmation can advance the pin before reconciliation replaces old QA invitations.
+      const runPin = this.store.getRunGitState(this.tenantId, metadata.runId);
+      if (runPin && invitation.reviewedIntegrationSha !== runPin.integrationSha) return false;
       if (
         // A later fallback blocks new QA admission, while the current owner can
         // still replay its committed claim and receive an unacknowledged invitation.

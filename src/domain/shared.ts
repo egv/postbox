@@ -569,6 +569,8 @@ export interface SharedRunRecord extends CrossCrewDeclarations {
   pausedByQuestionId?: string;
   qaReports?: QaVerificationReport[];
   deliveryPr?: DeliveryPullRequest;
+  /** Confirmed peer preparation changed an open PR; delivery must revalidate this revision. */
+  deliveryRevalidationSha?: string;
   /** Retained identities require readback before another create can be attempted. */
   deliveryWriteClaims?: string[];
   /** PR-only recovery state; verified entries fence delayed empty readbacks after cleanup. */
