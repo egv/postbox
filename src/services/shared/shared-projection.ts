@@ -29,6 +29,7 @@ import { buildVerificationWaitDisplay } from '../../domain/verification-wait';
 import type { PipelineStage } from '../../domain/wave1-types';
 import { canonicalCrewPayload, type Store } from '../../store/store';
 import { topologicalWaves } from '../mission-control';
+import { captureIssueMetadataObservation, observeIssueMetadata } from '../issue-metadata';
 import {
   SharedGitHubProjector,
   createCapabilityMissingNoticeIntent,
@@ -384,10 +385,18 @@ export class SharedProjection {
         verified.repository !== scope.repository
       )
         return block('repository_revoked');
+      const observation = captureIssueMetadataObservation(
+        this.store,
+        this.tenantId,
+        scope,
+        initial.projection!.parentIssueNumber,
+      );
       parent = await this.collaborators
         .github()
         .getIssue(scope, initial.projection!.parentIssueNumber);
       authorize();
+      if (parent.id === initial.parentIssueId)
+        observeIssueMetadata(this.store, this.clock, scope, parent, observation);
     } catch (error) {
       if (error instanceof PostboxError && ['FORBIDDEN', 'NOT_FOUND'].includes(error.code))
         return block('repository_revoked');

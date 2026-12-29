@@ -42,9 +42,24 @@ describe.each(['memory', 'sqlite'] as const)('%s conflict reporting service', (k
         targetRunId: runId,
         paths: ['src/a.ts', 'src/z.ts'],
       });
+      const peerIssue = metadata(peerRunId).projection?.parentIssueNumber;
       expect(
         buildCrossCrewSummary(h.store, metadata(runId), h.clock.now().getTime())?.conflictWarnings,
-      ).toEqual(metadata(runId).crossCrewConflictWarnings);
+      ).toEqual(
+        metadata(runId).crossCrewConflictWarnings?.map((warning) => ({
+          ...warning,
+          ...(peerIssue
+            ? {
+                peerDisplay: {
+                  runId: peerRunId,
+                  repo: 'owner/repo',
+                  issueNumber: peerIssue,
+                  issueUrl: `https://github.com/owner/repo/issues/${peerIssue}`,
+                },
+              }
+            : {}),
+        })),
+      );
     }
   });
 

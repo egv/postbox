@@ -5,7 +5,10 @@ import { Value } from '@sinclair/typebox/value';
 import type { Config } from '../config/config';
 import {
   CROSS_CREW_SUMMARY_LIMITS,
+  ISSUE_METADATA_LIMITS,
+  CrossCrewPeerDisplaySchema,
   CrossCrewSummarySchema,
+  IssueMetadataSchema,
   pipelineStages,
   SanitizedStepEventSchema,
   TurnTokenUsageSchema,
@@ -14,7 +17,10 @@ import {
   type CrewHistoryResponse,
   type CrewStatsQuery,
   type CrewStatsResponse,
+  type CrossCrewDependencyGroup,
   type CrossCrewSummary,
+  type CrossCrewPeerDisplay,
+  type IssueMetadataPreview,
   type HistoryRunSummary,
   type MissionControlQuery,
   type MissionControlResponse,
@@ -826,6 +832,39 @@ function lifecycle(run: CrewRun, state: RunState, cutoff: number): RunLifecycleB
   return 'active';
 }
 
+/**
+ * A display-only overlay: an explicit non-cancellation reason wins over old activity.
+ * Legacy stopped records have no dedicated stop timestamp. Use the latest valid
+ * cancellation activity when applicable, otherwise updatedAt is the documented
+ * last-known-time fallback (it may include later bookkeeping).
+ */
+function terminalDisplay(
+  run: CrewRun,
+  events: readonly CrewActivityEvent[],
+): CrewBoardResponse['terminal'] {
+  if (run.state !== 'stopped') return undefined;
+  const reason = typeof run.summary?.reason === 'string' ? run.summary.reason.trim() : '';
+  const cancellations = events.filter(({ kind }) => kind === 'run_cancelled');
+  const kind =
+    reason === 'cancelled' || (!reason && cancellations.length) ? 'cancelled' : 'stopped';
+  const at =
+    kind === 'cancelled'
+      ? cancellations
+          .flatMap(({ createdAt }) => {
+            const timestamp = isoTimestamp(createdAt);
+            return timestamp ? [timestamp] : [];
+          })
+          .sort()
+          .at(-1)
+      : undefined;
+  return {
+    kind,
+    reason: reason ? displayText(reason, 240) : kind === 'cancelled' ? 'cancelled' : null,
+    at: at ?? run.updatedAt,
+    timestampSource: at ? 'cancellation_activity' : 'run_updated_at',
+  };
+}
+
 export function topologicalWaves(tasks: readonly Task[]): Map<string, number> {
   const byId = new Map(tasks.map((task) => [task.id, task]));
   const waves = new Map<string, number>();
@@ -998,8 +1037,70 @@ function crossCrewTimestamp(value: unknown): string | undefined {
     : undefined;
 }
 
-/** Sort before limiting; duplicate query results never consume the display budget. */
-function boundedCrossCrewEntries<T>(entries: T[], key: (entry: T) => string): T[] {
+const validIssueNumber = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+
+/** A cache miss or expired entry never schedules work on the dashboard read path. */
+function cachedIssueMetadata(
+  store: Pick<Store, 'getIssueMetadata'>,
+  run: SharedRunRecord,
+  scope: SharedScopeRecord,
+): IssueMetadataPreview | undefined {
+  const issueNumber = run.projection?.parentIssueNumber;
+  if (
+    scope.tenantId !== run.tenantId ||
+    scope.scopeId !== run.scopeId ||
+    !validIssueNumber(issueNumber)
+  )
+    return undefined;
+  const key = {
+    tenantId: run.tenantId,
+    integrationId: scope.integrationId,
+    installationId: scope.installationId,
+    repositoryId: scope.repositoryId,
+    issueNumber,
+  };
+  const record = store.getIssueMetadata(key);
+  if (
+    !record ||
+    record.tenantId !== key.tenantId ||
+    record.integrationId !== key.integrationId ||
+    record.installationId !== key.installationId ||
+    record.repositoryId !== key.repositoryId ||
+    record.issueNumber !== key.issueNumber ||
+    record.issueId !== run.parentIssueId ||
+    typeof record.title !== 'string' ||
+    typeof record.bodyExcerpt !== 'string' ||
+    !Array.isArray(record.labels)
+  )
+    return undefined;
+  const repo = `${scope.owner}/${scope.repository}`;
+  if (
+    !Value.Check(CrossCrewPeerDisplaySchema.properties.repo, repo) ||
+    record.htmlUrl !== `https://github.com/${repo}/issues/${issueNumber}`
+  )
+    return undefined;
+  const preview = {
+    issueNumber,
+    title: displayText(record.title, ISSUE_METADATA_LIMITS.titleLength),
+    state: record.state,
+    htmlUrl: record.htmlUrl,
+    labels: [
+      ...new Set(
+        record.labels
+          .filter((label): label is string => typeof label === 'string')
+          .map((label) => displayText(label, ISSUE_METADATA_LIMITS.labelLength).trim())
+          .filter(Boolean),
+      ),
+    ].slice(0, ISSUE_METADATA_LIMITS.labels),
+    bodyExcerpt: displayText(record.bodyExcerpt, ISSUE_METADATA_LIMITS.bodyExcerptLength),
+    fetchedAt: crossCrewTimestamp(record.fetchedAt),
+  };
+  return Value.Check(IssueMetadataSchema, preview) ? preview : undefined;
+}
+
+/** Deduplicate validated projections deterministically, without consuming a display budget. */
+function distinctCrossCrewEntries<T>(entries: T[], key: (entry: T) => string): T[] {
   const seen = new Set<string>();
   return entries
     .sort(
@@ -1011,8 +1112,12 @@ function boundedCrossCrewEntries<T>(entries: T[], key: (entry: T) => string): T[
       if (seen.has(id)) return false;
       seen.add(id);
       return true;
-    })
-    .slice(0, CROSS_CREW_SUMMARY_LIMITS.entries);
+    });
+}
+
+/** Sort before limiting; duplicate query results never consume the display budget. */
+function boundedCrossCrewEntries<T>(entries: T[], key: (entry: T) => string): T[] {
+  return distinctCrossCrewEntries(entries, key).slice(0, CROSS_CREW_SUMMARY_LIMITS.entries);
 }
 
 /**
@@ -1025,7 +1130,8 @@ export function buildCrossCrewSummary(
   store: Pick<
     Store,
     'getSharedRun' | 'getCrewRun' | 'listCrossCrewPacts' | 'listCrossCrewDependencies'
-  >,
+  > &
+    Partial<Pick<Store, 'getSharedScope' | 'getIssueMetadata'>>,
   run: SharedRunRecord,
   nowMs: number,
 ): CrossCrewSummary | undefined {
@@ -1038,6 +1144,7 @@ export function buildCrossCrewSummary(
   )
     return undefined;
   const membership = new Map<string, boolean>();
+  const members = new Map<string, SharedRunRecord>();
   const isMember = (id: unknown): id is string => {
     if (!crossCrewId(id)) return false;
     let member = membership.get(id);
@@ -1051,10 +1158,46 @@ export function buildCrossCrewSummary(
         native?.tenantId === tenantId &&
         native.id === id;
       membership.set(id, member);
+      if (member && shared) members.set(id, shared);
     }
     return member;
   };
   if (!isMember(runId)) return undefined;
+  const displays = new Map<string, CrossCrewPeerDisplay | undefined>();
+  const peerDisplay = (id: string): { peerDisplay?: CrossCrewPeerDisplay } => {
+    if (!store.getSharedScope || !store.getIssueMetadata) return {};
+    if (!displays.has(id)) {
+      const peer = members.get(id);
+      const scope = store.getSharedScope(tenantId, scopeId);
+      const issueNumber = peer?.projection?.parentIssueNumber;
+      if (
+        peer &&
+        scope?.tenantId === tenantId &&
+        scope.scopeId === scopeId &&
+        scope.enabled &&
+        validIssueNumber(issueNumber)
+      ) {
+        const repo = `${scope.owner}/${scope.repository}`;
+        const issueMetadata = cachedIssueMetadata(
+          { getIssueMetadata: (key) => store.getIssueMetadata!(key) },
+          peer,
+          scope,
+        );
+        const display = {
+          runId: id,
+          repo,
+          issueNumber,
+          issueUrl: `https://github.com/${repo}/issues/${issueNumber}`,
+          ...(issueMetadata && { issueMetadata }),
+        };
+        displays.set(id, Value.Check(CrossCrewPeerDisplaySchema, display) ? display : undefined);
+      } else {
+        displays.set(id, undefined);
+      }
+    }
+    const display = displays.get(id);
+    return display ? { peerDisplay: display } : {};
+  };
   const peerFor = (first: unknown, second: unknown) => {
     const peer = first === runId ? second : second === runId ? first : undefined;
     return peer !== runId && isMember(peer) ? peer : undefined;
@@ -1083,9 +1226,12 @@ export function buildCrossCrewSummary(
       (updatedMs < nowMs - 24 * HOUR_MS || updatedMs > nowMs)
     )
       continue;
-    pacts.push(entry);
+    pacts.push({ ...entry, ...peerDisplay(peerRunId) });
   }
-  const dependencies: CrossCrewSummary['dependencies'] = [];
+  const dependencies: {
+    entry: CrossCrewSummary['dependencies'][number];
+    dependentTaskId: string | null | undefined;
+  }[] = [];
   const rows = [
     ...store.listCrossCrewDependencies(tenantId, scopeId, { dependentRunId: runId }),
     ...store.listCrossCrewDependencies(tenantId, scopeId, { upstreamRunId: runId }),
@@ -1102,7 +1248,53 @@ export function buildCrossCrewSummary(
       gitMode: row.gitMode,
       state: row.state,
     };
-    if (Value.Check(crossCrewSchemas.dependencies.items, entry)) dependencies.push(entry);
+    if (Value.Check(crossCrewSchemas.dependencies.items, entry))
+      dependencies.push({
+        entry: { ...entry, ...peerDisplay(peerRunId) },
+        // Task references stay internal. Malformed references must not become run-wide counts.
+        dependentTaskId:
+          row.dependentTaskId === undefined
+            ? undefined
+            : typeof row.dependentTaskId === 'string' &&
+                Value.Check(crossCrewLookupKeySchema, row.dependentTaskId)
+              ? row.dependentTaskId
+              : null,
+      });
+  }
+  // Both ledger reads may contain the same depId. Deduplicate before counting or limiting.
+  const distinctDependencies = distinctCrossCrewEntries(dependencies, ({ entry }) => entry.depId);
+  const groupKey = ({
+    peerRunId,
+    direction,
+    gitMode,
+    state,
+  }: Omit<CrossCrewDependencyGroup, 'dependentTaskCount' | 'runWideDependencyCount'>) =>
+    JSON.stringify([peerRunId, direction, gitMode, state]);
+  const groups = new Map<string, { group: CrossCrewDependencyGroup; taskIds: Set<string> }>();
+  for (const { entry, dependentTaskId } of distinctDependencies) {
+    if (dependentTaskId === null) continue;
+    const key = groupKey(entry);
+    let aggregate = groups.get(key);
+    if (!aggregate) {
+      aggregate = {
+        group: {
+          peerRunId: entry.peerRunId,
+          direction: entry.direction,
+          gitMode: entry.gitMode,
+          state: entry.state,
+          dependentTaskCount: 0,
+          runWideDependencyCount: 0,
+          ...(entry.peerDisplay && { peerDisplay: entry.peerDisplay }),
+        },
+        taskIds: new Set<string>(),
+      };
+      groups.set(key, aggregate);
+    }
+    if (dependentTaskId === undefined) aggregate.group.runWideDependencyCount += 1;
+    else {
+      aggregate.taskIds.add(dependentTaskId);
+      aggregate.group.dependentTaskCount = aggregate.taskIds.size;
+    }
   }
   const conflictWarnings: CrossCrewSummary['conflictWarnings'] = [];
   const warnings: unknown = run.crossCrewConflictWarnings;
@@ -1117,12 +1309,18 @@ export function buildCrossCrewSummary(
         .sort(crossCrewCompare)
         .slice(0, CROSS_CREW_SUMMARY_LIMITS.paths);
       // The warning is meaningful even when no path can be disclosed.
-      conflictWarnings.push({ peerRunId, paths, reportedAt });
+      conflictWarnings.push({ peerRunId, paths, reportedAt, ...peerDisplay(peerRunId) });
     }
   }
   const summary: CrossCrewSummary = {
     pacts: boundedCrossCrewEntries(pacts, ({ pactId }) => pactId),
-    dependencies: boundedCrossCrewEntries(dependencies, ({ depId }) => depId),
+    dependencies: distinctDependencies
+      .slice(0, CROSS_CREW_SUMMARY_LIMITS.entries)
+      .map(({ entry }) => entry),
+    dependencyGroups: boundedCrossCrewEntries(
+      [...groups.values()].map(({ group }) => group),
+      groupKey,
+    ),
     conflictWarnings: boundedCrossCrewEntries(
       conflictWarnings,
       ({ peerRunId, reportedAt, paths }) => JSON.stringify([peerRunId, reportedAt, paths]),
@@ -1568,6 +1766,7 @@ export class MissionControlService {
       })[0]?.value.failure;
     if (stalled) bucket = 'needs_attention';
     const data = this.data(entry);
+    const terminal = terminalDisplay(run, data.events);
     const recovery = shared && bucket === 'active' && requiresLeaseRecovery(shared);
     if (
       recovery ||
@@ -1624,7 +1823,7 @@ export class MissionControlService {
       now,
     );
     const eligible = this.capabilityHosts(entry, now, sessions);
-    const readiness = this.readiness(entry, data, records, now);
+    const readiness = terminal ? nothingReady : this.readiness(entry, data, records, now);
     const qaWait = qaVerificationWaitForRun(entry, now);
     const verificationWaits: { jobId: string; display: VerificationWaitDisplay }[] = qaWait
       ? [{ jobId: 'qa', display: qaWait }]
@@ -1689,6 +1888,7 @@ export class MissionControlService {
         description: displayText(task.description, 360),
         stage,
         state: task.state,
+        ...(terminal && stage !== 'delivered' ? { displayState: terminal.kind } : {}),
         waveIndex: waves.get(task.id) ?? 1,
         dependsOn: task.dependsOn,
         role: task.role ?? 'worker',
@@ -1742,7 +1942,9 @@ export class MissionControlService {
       : state === 'done'
         ? 'delivered'
         : 'clarifying';
-    const horizon = this.horizon(remaining, telemetry, stage);
+    const horizon = terminal
+      ? { calibrating: false, estimatedRemainingSeconds: null, stageTelemetry: telemetry }
+      : this.horizon(remaining, telemetry, stage);
     const boardVerificationWait = pickHigherPriorityWait(verificationWaits);
     if (boardVerificationWait?.needsTriage && bucket === 'active') {
       bucket = 'needs_attention';
@@ -1820,7 +2022,10 @@ export class MissionControlService {
           ? withStarvation(verificationWaitResult(boardVerificationWait), starvation)
           : verificationWaitResult(boardVerificationWait)
         : withVerificationWait(preWait, boardVerificationWait);
-    const issueNumber = shared?.projection?.parentIssueNumber ?? null;
+    const projectedIssueNumber = shared?.projection?.parentIssueNumber;
+    const issueNumber = validIssueNumber(projectedIssueNumber) ? projectedIssueNumber : null;
+    const issueMetadata =
+      shared && scope ? cachedIssueMetadata(this.store, shared, scope) : undefined;
     const activePulses = shared
       ? [...sharedPulses.values()]
       : local.flatMap(({ activeAssignments }) => activeAssignments.map(({ pulse }) => pulse));
@@ -1841,6 +2046,7 @@ export class MissionControlService {
       title: displayText(deriveRunTitle(run.brief, run.id), 160),
       brief: displayText(run.brief, 500),
       state,
+      ...(terminal && { terminal }),
       bucket,
       stage,
       ownerNeeded,
@@ -1852,27 +2058,33 @@ export class MissionControlService {
       counts: {
         totalTasks: cards.length,
         shippedTasks: data.shipped.size,
-        activeTasks: cards.filter(
-          ({ stage }) => stage === 'in_dev' || stage === 'in_review' || stage === 'in_qa',
-        ).length,
-        blockedTasks: cards.filter(({ state }) => state === 'blocked' || state === 'needs_human')
-          .length,
+        activeTasks: terminal
+          ? 0
+          : cards.filter(
+              ({ stage }) => stage === 'in_dev' || stage === 'in_review' || stage === 'in_qa',
+            ).length,
+        blockedTasks: terminal
+          ? 0
+          : cards.filter(({ state }) => state === 'blocked' || state === 'needs_human').length,
         needsAuthorTasks: countAttention(cards, 'needsAuthor'),
         needsSupervisorTasks: countAttention(cards, 'needsSupervisor'),
         deferredTasks: countAttention(cards, 'deferred'),
         overdueTasks: countAttention(cards, 'overdue'),
-        needsTriageTasks: cards.filter(
-          ({ attention, state, waitDiagnostic }) =>
-            !attention?.length &&
-            (state === 'needs_human' ||
-              state === 'failed' ||
-              waitDiagnostic?.verificationWait?.needsTriage === true),
-        ).length,
+        needsTriageTasks: terminal
+          ? 0
+          : cards.filter(
+              ({ attention, state, waitDiagnostic }) =>
+                !attention?.length &&
+                (state === 'needs_human' ||
+                  state === 'failed' ||
+                  waitDiagnostic?.verificationWait?.needsTriage === true),
+            ).length,
       },
       github: scope
         ? {
             repo: entry.project,
             issueNumber,
+            ...(issueMetadata && { issueMetadata }),
             issueUrl: issueNumber
               ? `https://github.com/${encodeURIComponent(scope.owner)}/${encodeURIComponent(scope.repository)}/issues/${issueNumber}`
               : null,
@@ -1991,7 +2203,7 @@ export class MissionControlService {
     verificationWait: VerificationWaitDisplay | null = null,
   ): Wait {
     const { run, shared } = entry;
-    if (stage === 'delivered' || isWorking(task)) return noWait;
+    if (state === 'stopped' || stage === 'delivered' || isWorking(task)) return noWait;
     if (task.state === 'failed' || task.state === 'needs_human' || state === 'paused') {
       const base = diagnostic(
         'waiting_on_operator_triage',

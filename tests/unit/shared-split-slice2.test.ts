@@ -2834,6 +2834,31 @@ describe('SharedPlanning admission', () => {
   }
 
   describe('SharedPlanning admission without the facade', () => {
+    it('observes admitted metadata while continuing to read eligibility on every admission', async () => {
+      const f = fixture();
+      f.parent.htmlUrl = 'https://github.com/Owner/Repo/issues/7';
+      await f.planning.admit('bearer', f.admit, f.principal);
+      const key = {
+        tenantId,
+        integrationId: f.scope.integrationId,
+        installationId: f.scope.installationId,
+        repositoryId: f.scope.repositoryId,
+        issueNumber: f.parent.number,
+      };
+      expect(f.store.getIssueMetadata(key)).toMatchObject({
+        title: f.parent.title,
+        htmlUrl: f.parent.htmlUrl,
+        labels: ['crew'],
+        fetchedAt: f.clock.now().toISOString(),
+      });
+      f.parent.labels = [];
+      await expect(f.planning.admit('bearer', f.admit, f.principal)).rejects.toMatchObject({
+        code: 'FORBIDDEN',
+      });
+      expect(f.github.getIssue).toHaveBeenCalledTimes(2);
+      expect(f.store.getIssueMetadata(key)?.labels).toEqual([]);
+    });
+
     it('pins placement and deduplicates admission by repository and parent, including replay', async () => {
       const f = fixture();
       const first = await f.planning.admit('bearer', f.admit, f.principal);
@@ -2874,6 +2899,15 @@ describe('SharedPlanning admission', () => {
     it('revalidates permission after GitHub even when the response was already saved', async () => {
       const f = fixture();
       const first = await f.planning.admit('bearer', f.admit, f.principal);
+      const key = {
+        tenantId,
+        integrationId: f.scope.integrationId,
+        installationId: f.scope.installationId,
+        repositoryId: f.scope.repositoryId,
+        issueNumber: f.parent.number,
+      };
+      const observed = f.store.getIssueMetadata(key);
+      f.clock.advanceMs(1000);
       f.github.getIssue.mockImplementationOnce(async () => {
         f.credential.permissions = ['plan'];
         return f.parent;
@@ -2882,6 +2916,7 @@ describe('SharedPlanning admission', () => {
         code: 'FORBIDDEN',
       });
       expect(f.store.listSharedRuns(tenantId)).toHaveLength(1);
+      expect(f.store.getIssueMetadata(key)).toEqual(observed);
       expect(f.collaborators.publishInvitation).toHaveBeenCalledOnce();
       f.credential.permissions = ['watch'];
       expect(await f.planning.admit('bearer', f.admit, f.principal)).toEqual(first);
@@ -2912,7 +2947,7 @@ describe('SharedPlanning admission', () => {
         'correlation',
         expect.any(Function),
       );
-      expect(f.collaborators.asyncCredential).toHaveBeenCalledTimes(3);
+      expect(f.collaborators.asyncCredential).toHaveBeenCalledTimes(4);
     });
 
     it('leaves automatic preflight projection to the watcher', async () => {
@@ -2927,7 +2962,7 @@ describe('SharedPlanning admission', () => {
       expect(result.ownerNeeded).toBe(true);
       expect(f.collaborators.openQuestion).toHaveBeenCalledOnce();
       expect(f.collaborators.projectQuestion).not.toHaveBeenCalled();
-      expect(fence).toHaveBeenCalledTimes(4);
+      expect(fence).toHaveBeenCalledTimes(5);
     });
 
     it('preserves automatic error class identity and deduplicates before ambiguous ownership', async () => {
@@ -4991,6 +5026,20 @@ describe('SharedProjection presentation and remote state', () => {
       const authorize = vi.fn();
       expect(await f.projection.observeRemote('run', authorize)).toBe(false);
       expect(await f.projection.observeRemote('run', authorize)).toBe(false);
+      expect(
+        f.store.getIssueMetadata({
+          tenantId,
+          integrationId: f.scope.integrationId,
+          installationId: f.scope.installationId,
+          repositoryId: f.scope.repositoryId,
+          issueNumber: f.parent.number,
+        }),
+      ).toMatchObject({
+        title: f.parent.title,
+        labels: [],
+        fetchedAt: f.clock.now().toISOString(),
+      });
+      expect(f.github.getIssue).toHaveBeenCalledTimes(2);
       const metadata = f.context().metadata;
       expect(metadata.projectionState).toBe('blocked');
       expect(metadata.reconciliation?.blocked).toBe('opted_out');
