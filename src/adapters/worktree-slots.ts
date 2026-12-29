@@ -59,6 +59,7 @@ interface AttemptIdentity extends RunIdentity {
 }
 
 interface WorkerClaim extends AttemptIdentity {
+  previousAttempt?: number;
   previousReviewedSha?: string;
 }
 
@@ -896,39 +897,67 @@ export class WorktreeSlotPool {
     );
   }
 
+  private previousReviewedSource(input: WorkerClaim): { attempt: number; sha: string } | null {
+    if (
+      input.previousAttempt !== undefined &&
+      (!Number.isSafeInteger(input.previousAttempt) ||
+        input.previousAttempt < 0 ||
+        input.previousAttempt >= input.attempt ||
+        input.previousReviewedSha === undefined)
+    )
+      throw new Error('Invalid previously reviewed source attempt');
+    if (input.previousReviewedSha !== undefined) {
+      if (!input.attempt || !validSha(input.previousReviewedSha))
+        throw new Error('Invalid previously reviewed SHA');
+      if (input.previousAttempt !== undefined)
+        return { attempt: input.previousAttempt, sha: input.previousReviewedSha };
+    }
+    for (let attempt = input.attempt - 1; attempt >= 0; attempt--) {
+      const previous = this.store.getAttempt({ ...input, attempt });
+      if (
+        previous?.tenantId === input.tenantId &&
+        previous.crewRunId === input.runId &&
+        previous.taskId === input.taskId &&
+        previous.attempt === attempt &&
+        previous.reviewedSha &&
+        validSha(previous.reviewedSha) &&
+        (input.previousReviewedSha === undefined ||
+          previous.reviewedSha === input.previousReviewedSha)
+      )
+        return { attempt, sha: previous.reviewedSha };
+    }
+    // Older callers supplied only the SHA for the immediately preceding attempt.
+    return input.previousReviewedSha
+      ? { attempt: input.attempt - 1, sha: input.previousReviewedSha }
+      : null;
+  }
+
+  private async fetchPreviousReviewedSource(repo: BoundRun, input: WorkerClaim) {
+    const previous = this.previousReviewedSource(input);
+    if (previous && !(await optionalGitRef(repo.repositoryPath, previous.sha))) {
+      const previousBranch = taskBranch({ ...input, attempt: previous.attempt });
+      await runGit(
+        repo.repositoryPath,
+        ['fetch', '--no-tags', '--no-recurse-submodules', 'origin', `refs/heads/${previousBranch}`],
+        { timeoutMs: 120_000, authentication: this.authentication },
+      );
+      if (!(await optionalGitRef(repo.repositoryPath, previous.sha)))
+        throw new Error('Previously reviewed commit is unavailable');
+    }
+    return previous?.sha ?? null;
+  }
+
   claimWork(input: WorkerClaim): Promise<WorktreeSlot> {
     return this.serial(async () => {
       const branch = taskBranch(input);
       const { repo, state } = this.requireRun(input);
       const existing = this.store.getAttempt(input);
       if (existing?.reviewedSha) throw new Error('Task attempt already has a reviewed SHA');
-      const previous =
-        input.attempt > 0
-          ? (input.previousReviewedSha ??
-            this.store.getAttempt({ ...input, attempt: input.attempt - 1 })?.reviewedSha ??
-            null)
-          : null;
+      const previous = await this.fetchPreviousReviewedSource(repo, input);
       const treeTip = await resolveGitCommit(
         repo.repositoryPath,
         `refs/heads/${state.integrationBranch}`,
       );
-      if (previous && !validSha(previous)) throw new Error('Invalid previously reviewed SHA');
-      if (previous && !(await optionalGitRef(repo.repositoryPath, previous))) {
-        const previousBranch = taskBranch({ ...input, attempt: input.attempt - 1 });
-        await runGit(
-          repo.repositoryPath,
-          [
-            'fetch',
-            '--no-tags',
-            '--no-recurse-submodules',
-            'origin',
-            `refs/heads/${previousBranch}`,
-          ],
-          { timeoutMs: 120_000, authentication: this.authentication },
-        );
-        if (!(await optionalGitRef(repo.repositoryPath, previous)))
-          throw new Error('Previously reviewed commit is unavailable');
-      }
       const reusable =
         previous &&
         (
@@ -1024,14 +1053,8 @@ export class WorktreeSlotPool {
       if (baseAnc.code !== 0) {
         throw new Error('Preserved candidate does not descend from authorized baseSha');
       }
-      const previous =
-        input.attempt > 0
-          ? (input.previousReviewedSha ??
-            this.store.getAttempt({ ...input, attempt: input.attempt - 1 })?.reviewedSha ??
-            null)
-          : null;
+      const previous = await this.fetchPreviousReviewedSource(repo, input);
       if (previous !== null) {
-        if (!validSha(previous)) throw new Error('Invalid previously reviewed SHA');
         const prevAnc = await runGit(
           repo.repositoryPath,
           ['merge-base', '--is-ancestor', previous, expectedCommitSha],

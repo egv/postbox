@@ -49,6 +49,7 @@ interface RunnerInternals {
   executeTurnkey: SharedRunner['executeTurnkey'];
   startExecution: SharedRunner['startExecution'];
   turnkeyReviewEvidence: SharedRunner['turnkeyReviewEvidence'];
+  turnkeyReworkBase: SharedRunner['turnkeyReworkBase'];
   submitPending: SharedRunner['submitPending'];
   verifyArtifacts: SharedRunner['verifyArtifacts'];
   currentReadinessOffers: SharedRunner['currentReadinessOffers'];
@@ -431,6 +432,51 @@ afterEach(async () => {
   await Promise.all(runners.splice(0).map((runner) => runner.stop()));
   vi.restoreAllMocks();
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+describe('shared runner rework source coordinates', () => {
+  it.each([null, -1, 0.5, 3, 4, Number.MAX_SAFE_INTEGER + 1])(
+    'rejects invalid source coordinate %s before retrieving evidence or claiming work',
+    async (previousAttempt) => {
+      const f = await fixture();
+      const coordinator = f.call.getMockImplementation()!;
+      f.call.mockImplementation(async (operation, body, signal) => {
+        if (operation === 'git_state')
+          return {
+            previousAttempt,
+            previousReviewedSha: null,
+            previousEvidence: { sourceDigest: 'a'.repeat(64), artifacts: [] },
+          };
+        return coordinator(operation, body, signal);
+      });
+      await expect(
+        f.internal.turnkeyReworkBase(f.job, {
+          runId: f.job.assignment.runId,
+          taskId: f.job.assignment.taskId!,
+          attempt: 3,
+        }),
+      ).rejects.toThrow('invalid rework source attempt');
+      expect(f.internal.turnkeyReviewEvidence).not.toHaveBeenCalled();
+      expect(f.claimWork).not.toHaveBeenCalled();
+      expect(f.executeTurn).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps adjacent compatibility for a coordinator that omits the source coordinate', async () => {
+    const f = await fixture();
+    const coordinator = f.call.getMockImplementation()!;
+    f.call.mockImplementation(async (operation, body, signal) => {
+      if (operation === 'git_state') return { previousReviewedSha: f.baseSha };
+      return coordinator(operation, body, signal);
+    });
+    await expect(
+      f.internal.turnkeyReworkBase(f.job, {
+        runId: f.job.assignment.runId,
+        taskId: f.job.assignment.taskId!,
+        attempt: 1,
+      }),
+    ).resolves.toEqual({ previousAttempt: 0, previousReviewedSha: f.baseSha });
+  });
 });
 
 describe('shared runner managed check repairs', () => {

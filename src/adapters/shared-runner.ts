@@ -3590,26 +3590,10 @@ export class SharedRunner {
           }
         }
       }
-      let previousReviewedSha: string | undefined;
-      if (assignment.kind === 'work' && target.attempt > 0 && !slot) {
-        const state = await this.gitState({
-          ...this.envelope('git-state-rework', assignment.assignmentId, invitation.correlationId),
-          scopeId: this.config.scopeId,
-          ...this.identity(assignment),
-          taskId: target.taskId,
-          attempt: target.attempt,
-          action: 'get_rework',
-        });
-        previousReviewedSha = state.previousReviewedSha ?? undefined;
-        if (!previousReviewedSha && state.previousEvidence) {
-          const pin = await this.turnkeyReviewEvidence(
-            { ...target, attempt: target.attempt - 1, ...state.previousEvidence },
-            job.workspace.repositoryId,
-            job.controller.signal,
-          );
-          previousReviewedSha = pin.reviewedSha;
-        }
-      }
+      const { previousAttempt, previousReviewedSha } =
+        assignment.kind === 'work' && target.attempt > 0 && !slot
+          ? await this.turnkeyReworkBase(job, target)
+          : {};
       const review =
         assignment.kind === 'review'
           ? await this.turnkeyReviewEvidence(
@@ -3633,7 +3617,7 @@ export class SharedRunner {
               baseSha: runPin.baseSha,
               reviewedSha: assignment.reviewedIntegrationSha!,
             })
-          : await pool.claimWork({ ...attempt, previousReviewedSha });
+          : await pool.claimWork({ ...attempt, previousAttempt, previousReviewedSha });
       await canonicalRoot(slot.path);
       await pool.verifySlot(slot);
       job.workspace = { ...job.workspace, root: slot.path };
@@ -4326,6 +4310,44 @@ export class SharedRunner {
       `<project_blackboard_untrusted_data>\n${serializeBlackboardData(job.assignment.projectBlackboard!)}\n</project_blackboard_untrusted_data>`,
     ].join('\n\n');
   }
+  private async turnkeyReworkBase(
+    job: Job,
+    target: { runId: string; taskId: string; attempt: number },
+  ): Promise<{ previousAttempt?: number; previousReviewedSha?: string }> {
+    const state = await this.gitState({
+      ...this.envelope(
+        'git-state-rework',
+        job.assignment.assignmentId,
+        job.invitation.correlationId,
+      ),
+      scopeId: this.config.scopeId,
+      ...this.identity(job.assignment),
+      taskId: target.taskId,
+      attempt: target.attempt,
+      action: 'get_rework',
+    });
+    let previousReviewedSha = state.previousReviewedSha ?? undefined;
+    if (!previousReviewedSha && !state.previousEvidence) return {};
+    // Older coordinators only selected the adjacent attempt and omitted this coordinate.
+    const previousAttempt =
+      state.previousAttempt === undefined ? target.attempt - 1 : state.previousAttempt;
+    ensure(
+      previousAttempt !== null &&
+        Number.isSafeInteger(previousAttempt) &&
+        previousAttempt >= 0 &&
+        previousAttempt < target.attempt,
+      'invalid rework source attempt',
+    );
+    if (!previousReviewedSha && state.previousEvidence) {
+      const pin = await this.turnkeyReviewEvidence(
+        { ...target, ...state.previousEvidence, attempt: previousAttempt },
+        job.workspace.repositoryId,
+        job.controller.signal,
+      );
+      previousReviewedSha = pin.reviewedSha;
+    }
+    return { previousAttempt, previousReviewedSha };
+  }
   private async turnkeyReviewEvidence(
     target: Pick<
       Assignment,
@@ -4834,33 +4856,10 @@ export class SharedRunner {
     }
     let slot: WorktreeSlot | undefined;
     try {
-      let previousReviewedSha: string | undefined;
-      if (target.attempt > 0) {
-        const state = await this.gitState({
-          ...this.envelope(
-            'git-state-rework',
-            assignment.assignmentId,
-            job.invitation.correlationId,
-          ),
-          scopeId: this.config.scopeId,
-          ...this.identity(assignment),
-          taskId: target.taskId,
-          attempt: target.attempt,
-          action: 'get_rework',
-        });
-        previousReviewedSha = state.previousReviewedSha ?? undefined;
-        if (!previousReviewedSha && state.previousEvidence) {
-          const pin = await this.turnkeyReviewEvidence(
-            { ...target, attempt: target.attempt - 1, ...state.previousEvidence },
-            job.workspace.repositoryId,
-            job.controller.signal,
-          );
-          previousReviewedSha = pin.reviewedSha;
-        }
-      }
+      const rework = target.attempt > 0 ? await this.turnkeyReworkBase(job, target) : {};
       slot = await pool.claimPreservedWork({
         ...attempt,
-        ...(previousReviewedSha ? { previousReviewedSha } : {}),
+        ...rework,
         expectedBaseSha: c3Resume.baseSha,
         expectedCommitSha: c3Resume.commitSha,
         expectedTreeSha: c3Resume.treeSha,
