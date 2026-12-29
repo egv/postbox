@@ -20,6 +20,15 @@ import { readAutomationCredential } from '../config/shared-file';
 import { canonicalCrewPayload } from '../store/store';
 import { logger } from '../obs/logger';
 import { isGitHubLogin } from './shared-github';
+import {
+  captureIssueMetadataBatch,
+  captureIssueMetadataObservation,
+  issueMetadataIdentity,
+  observeIssueMetadata,
+} from './issue-metadata';
+
+/** Additional getIssue requests per pass; existing authority/eligibility reads stay live. */
+export const ISSUE_METADATA_REFRESH_BUDGET = 4;
 
 /** Private automatic admission outcomes; ordinary manual admission keeps its public errors. */
 export class AutomaticAdmissionConflict extends PostboxError {
@@ -47,6 +56,22 @@ interface DelegatedOperations {
     fence: () => void,
   ): Promise<unknown>;
   project(bearer: string, runId: string, fence: () => void): Promise<void>;
+}
+
+type LeaseIdentity = Pick<SharedReconcileLease, 'holder' | 'generation'>;
+interface MetadataAccess {
+  scope: SharedScopeRecord;
+  bearer: string;
+  credentialId: string;
+  permission: 'watch' | 'reconcile';
+}
+interface MetadataIntegration {
+  lease: LeaseIdentity;
+  scopes: MetadataAccess[];
+  complete: boolean;
+  seenWebhookIds: Set<string>;
+  metadataPending?: boolean;
+  metadataSucceeded?: boolean;
 }
 
 type WatchProgress = NonNullable<SharedReconcileLease['watch']>[string];
@@ -392,6 +417,319 @@ export class SharedReconciler {
       return false;
     return true;
   }
+  private automationFence(
+    credentialFile: string,
+    bearer: string,
+    leader: () => void,
+    lifecycle = this.lifecycle,
+  ) {
+    let credentialVerifiedThisTurn = false;
+    let credentialResetQueued = true;
+    queueMicrotask(() => {
+      credentialVerifiedThisTurn = false;
+      credentialResetQueued = false;
+    });
+    const verifyCredential = () => {
+      if (credentialVerifiedThisTurn) return;
+      try {
+        if (readAutomationCredential(credentialFile) !== bearer) throw new Error();
+      } catch {
+        throw new PostboxError('UNAUTHENTICATED', 'automation credential changed');
+      }
+      credentialVerifiedThisTurn = true;
+      if (!credentialResetQueued) {
+        credentialResetQueued = true;
+        queueMicrotask(() => {
+          credentialVerifiedThisTurn = false;
+          credentialResetQueued = false;
+        });
+      }
+    };
+    const fence = () => {
+      if (!this.active || this.lifecycle !== lifecycle)
+        throw new PostboxError('STALE_REVISION', 'reconciler stopped');
+      verifyCredential();
+      leader();
+    };
+    return { fence, verifyCredential };
+  }
+  private deferIntegration(
+    integrationId: string,
+    acquired: LeaseIdentity | undefined,
+    error: unknown,
+  ) {
+    if (error instanceof PostboxError && ['CONFLICT', 'STALE_REVISION'].includes(error.code))
+      return;
+    this.store.transaction(() => {
+      const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId);
+      if (
+        !lease ||
+        !acquired ||
+        lease.holder !== acquired.holder ||
+        lease.generation !== acquired.generation ||
+        Date.parse(lease.expiresAt) > this.clock.now().getTime()
+      )
+        return;
+      lease.retries = Math.min(16, lease.retries + 1);
+      lease.lastError = error instanceof PostboxError ? error.code : 'EXTERNAL_UNAVAILABLE';
+      lease.nextAttemptAt =
+        error instanceof GitHubFailure && error.retryAt
+          ? error.retryAt
+          : new Date(
+              this.clock.now().getTime() + Math.min(60000, 1000 * 2 ** Math.min(lease.retries, 6)),
+            ).toISOString();
+      this.store.putSharedReconcileLease(lease);
+      logger.warn(
+        {
+          correlationId: 'reconcile-' + integrationId,
+          integrationId,
+          code: lease.lastError,
+          retryAt: lease.nextAttemptAt,
+          generation: lease.generation,
+        },
+        'shared automation deferred',
+      );
+    });
+  }
+  private metadataReferences(scope: SharedScopeRecord) {
+    const references = new Map<
+      number,
+      { issueNumber: number; issueId?: string; createdAt: string }
+    >();
+    for (const run of this.store.listSharedRuns(this.tenantId)) {
+      if (run.scopeId !== scope.scopeId || !run.projection) continue;
+      const createdAt =
+        this.store.getCrewRun(this.tenantId, run.runId)?.createdAt ?? scope.createdAt;
+      const add = (issueNumber: number | undefined, issueId?: string) => {
+        if (!issueNumber || !Number.isSafeInteger(issueNumber) || issueNumber < 1) return;
+        const old = references.get(issueNumber);
+        if (!old || createdAt < old.createdAt)
+          references.set(issueNumber, { issueNumber, issueId, createdAt });
+      };
+      add(run.projection.parentIssueNumber, run.parentIssueId);
+      for (const task of Object.values(run.projection.tasks)) add(task.issueNumber, task.issueId);
+    }
+    return [...references.values()];
+  }
+  private metadataRateLimited(integrationId: string): boolean {
+    const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId);
+    return Boolean(
+      lease?.lastError === 'RATE_LIMITED' &&
+      lease.nextAttemptAt &&
+      Date.parse(lease.nextAttemptAt) > this.clock.now().getTime(),
+    );
+  }
+  private async refreshIssueMetadata(
+    credentialFile: string,
+    integrations: Map<string, MetadataIntegration>,
+  ) {
+    const github = this.config.github;
+    if (!github) return;
+    const now = this.clock.now().toISOString();
+    const candidates = new Map<
+      string,
+      MetadataAccess & { issueNumber: number; issueId?: string; dueAt: string }
+    >();
+    for (const [integrationId, integration] of integrations) {
+      const { scopes } = integration;
+      if (this.metadataRateLimited(integrationId)) continue;
+      const retries = this.store.getSharedReconcileLease(
+        this.tenantId,
+        integrationId,
+      )?.issueMetadataRetryAt;
+      for (const access of scopes) {
+        const { scope } = access;
+        for (const reference of this.metadataReferences(scope)) {
+          const key = { ...scope, tenantId: this.tenantId, issueNumber: reference.issueNumber };
+          const identity = issueMetadataIdentity(key);
+          const record = this.store.getIssueMetadata(key);
+          const dueAt = record?.nextRefreshAt ?? reference.createdAt;
+          if (retries?.[identity]) integration.metadataPending = true;
+          if (dueAt > now || (retries?.[identity] && retries[identity]! > now)) continue;
+          integration.metadataPending = true;
+          const candidateKey = `${integrationId}:${identity}`;
+          if (!candidates.has(candidateKey))
+            candidates.set(candidateKey, { ...access, ...reference, dueAt });
+        }
+      }
+    }
+    // Allocate the shared budget only after comparing deadlines across all integrations.
+    const ordered = [...candidates.values()].sort(
+      (a, b) =>
+        a.dueAt.localeCompare(b.dueAt) ||
+        a.scope.integrationId.localeCompare(b.scope.integrationId) ||
+        a.scope.installationId.localeCompare(b.scope.installationId) ||
+        a.scope.repositoryId.localeCompare(b.scope.repositoryId) ||
+        a.issueNumber - b.issueNumber,
+    );
+    let remaining = ISSUE_METADATA_REFRESH_BUDGET;
+    for (const { scope, bearer, credentialId, permission, issueNumber, issueId } of ordered) {
+      if (remaining <= 0) break;
+      const integrationId = scope.integrationId;
+      const integration = integrations.get(integrationId);
+      if (!integration || this.metadataRateLimited(integrationId)) continue;
+      const current = this.store.getSharedReconcileLease(this.tenantId, integrationId);
+      // Do not continue a pass after another leader has acquired this integration.
+      if (
+        current?.holder !== integration.lease.holder ||
+        current.generation !== integration.lease.generation
+      ) {
+        integrations.delete(integrationId);
+        continue;
+      }
+      let acquired: LeaseIdentity | undefined;
+      try {
+        // Reacquire only the selected integration. No idle leases are held while
+        // earlier deadlines from other integrations are being serviced.
+        await this.withLease(integrationId, async (leader) => {
+          const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId)!;
+          acquired = { holder: lease.holder, generation: lease.generation };
+          if (lease.generation !== integration.lease.generation + 1)
+            throw new PostboxError('STALE_REVISION', 'reconciliation leader changed');
+          const { fence } = this.automationFence(credentialFile, bearer, leader);
+          const authorize = () => {
+            fence();
+            const current = this.delegated.authorize(bearer, scope.scopeId, permission);
+            if (current.credential.id !== credentialId || current.scope.revision !== scope.revision)
+              throw new PostboxError('FORBIDDEN', 'delegated authority changed');
+          };
+          authorize();
+          const observation = captureIssueMetadataObservation(
+            this.store,
+            this.tenantId,
+            scope,
+            issueNumber,
+          );
+          const identity = issueMetadataIdentity(observation.key);
+          const currentTime = this.clock.now().toISOString();
+          const retryAt = this.store.getSharedReconcileLease(this.tenantId, integrationId)
+            ?.issueMetadataRetryAt?.[identity];
+          // Another authorized read can refresh a later candidate while this pass awaits I/O.
+          if (
+            (observation.snapshot && observation.snapshot.nextRefreshAt > currentTime) ||
+            (retryAt && retryAt > currentTime) ||
+            this.metadataRateLimited(integrationId)
+          )
+            return;
+          remaining--;
+          try {
+            const issue = await github.getIssue(scope, issueNumber);
+            authorize();
+            if (
+              issue.number !== issueNumber ||
+              (issueId && issue.id !== issueId) ||
+              issue.pullRequest ||
+              (issue.state !== 'open' && issue.state !== 'closed')
+            )
+              throw new GitHubIssueUnavailable();
+            observeIssueMetadata(this.store, this.clock, scope, issue, observation);
+            integration.metadataSucceeded = true;
+          } catch (error) {
+            // Never replace a display payload with an error. Missing references need a
+            // persisted deadline too, and webhook hints must not bypass a retry wait.
+            authorize();
+            this.store.transaction(() => {
+              authorize();
+              const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId)!;
+              if ((lease.issueMetadataObservedVersions?.[identity] ?? 0) > observation.version)
+                return;
+              const retryAt =
+                error instanceof GitHubFailure && error.retryAt
+                  ? error.retryAt
+                  : new Date(this.clock.now().getTime() + 60_000).toISOString();
+              (lease.issueMetadataRetryAt ??= {})[identity] = retryAt;
+              const current = this.store.getIssueMetadata(observation.key);
+              if (current && (lease.issueMetadataVersions?.[identity] ?? 0) === observation.version)
+                this.store.putIssueMetadata({ ...current, nextRefreshAt: retryAt });
+              this.store.putSharedReconcileLease(lease);
+            });
+            if (!(error instanceof GitHubIssueUnavailable)) throw error;
+          }
+        });
+        integration.lease = acquired!;
+      } catch (error) {
+        this.deferIntegration(integrationId, acquired, error);
+        integrations.delete(integrationId);
+      }
+    }
+  }
+  private async completeIntegration(
+    credentialFile: string,
+    integrationId: string,
+    integration: MetadataIntegration,
+  ) {
+    // A budget skip or a per-issue retry wait is not evidence that metadata recovered.
+    // Failure paths remove the integration before this final success boundary.
+    if (
+      (integration.metadataPending && !integration.metadataSucceeded) ||
+      this.metadataRateLimited(integrationId)
+    )
+      return;
+    const current = this.store.getSharedReconcileLease(this.tenantId, integrationId);
+    if (
+      current?.holder !== integration.lease.holder ||
+      current.generation !== integration.lease.generation
+    )
+      return;
+    let acquired: LeaseIdentity | undefined;
+    try {
+      await this.withLease(integrationId, async (leader) => {
+        const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId)!;
+        acquired = { holder: lease.holder, generation: lease.generation };
+        if (lease.generation !== integration.lease.generation + 1)
+          throw new PostboxError('STALE_REVISION', 'reconciliation leader changed');
+        const { fence } = this.automationFence(
+          credentialFile,
+          integration.scopes[0]!.bearer,
+          leader,
+        );
+        this.store.transaction(() => {
+          fence();
+          for (const { scope, bearer, credentialId, permission } of integration.scopes) {
+            const current = this.delegated.authorize(bearer, scope.scopeId, permission);
+            if (current.credential.id !== credentialId || current.scope.revision !== scope.revision)
+              throw new PostboxError('FORBIDDEN', 'delegated authority changed');
+          }
+          const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId)!;
+          const rateLimited =
+            lease.lastError === 'RATE_LIMITED' &&
+            lease.nextAttemptAt &&
+            Date.parse(lease.nextAttemptAt) > this.clock.now().getTime();
+          if (!rateLimited) {
+            const hasUnseenWebhooks = this.store
+              .listSharedWebhooks(this.tenantId, integrationId)
+              .some(
+                (delivery) =>
+                  delivery.state === 'queued' &&
+                  !integration.seenWebhookIds.has(delivery.deliveryId),
+              );
+            const changed = !integration.complete && lease.lastError !== 'CONFLICT';
+            lease.retries = 0;
+            lease.lastError = integration.complete ? undefined : 'CONFLICT';
+            if (hasUnseenWebhooks) {
+              delete lease.nextAttemptAt;
+              this.requests.set(integrationId, Symbol());
+            } else {
+              lease.nextAttemptAt = new Date(this.clock.now().getTime() + 1000).toISOString();
+            }
+            if (changed)
+              logger.warn(
+                {
+                  correlationId: 'reconcile-' + integrationId,
+                  integrationId,
+                  code: lease.lastError,
+                  retryAt: lease.nextAttemptAt,
+                },
+                'shared automation pending configuration or incomplete discovery',
+              );
+          }
+          this.store.putSharedReconcileLease(lease);
+        });
+      });
+    } catch (error) {
+      this.deferIntegration(integrationId, acquired, error);
+    }
+  }
   runOnce(): Promise<void> {
     if (this.pending) return this.pending;
     clearTimeout(this.timer);
@@ -425,9 +763,13 @@ export class SharedReconciler {
       if (!integrations.has(integrationId)) this.requests.delete(integrationId);
     }
     let budget = 16;
+    const metadataIntegrations = new Map<string, MetadataIntegration>();
     for (const integrationId of integrations) {
-      if (!this.polling && !requested.has(integrationId)) continue;
-      let acquired: { holder: string; generation: number } | undefined;
+      if (!this.polling && requested.size > 0 && !requested.has(integrationId)) continue;
+      let acquired: LeaseIdentity | undefined;
+      const metadataScopes: MetadataAccess[] = [];
+      let complete = true;
+      let seenWebhookIds = new Set<string>();
       const previous = this.store.getSharedReconcileLease(this.tenantId, integrationId);
       if (
         previous?.nextAttemptAt &&
@@ -448,38 +790,16 @@ export class SharedReconciler {
           } catch {
             throw new PostboxError('UNAUTHENTICATED', 'automation credential unavailable');
           }
-          let credentialVerifiedThisTurn = true;
-          let credentialResetQueued = true;
-          queueMicrotask(() => {
-            credentialVerifiedThisTurn = false;
-            credentialResetQueued = false;
-          });
-          const verifyCredential = () => {
-            if (credentialVerifiedThisTurn) return;
-            try {
-              if (readAutomationCredential(credentialFile) !== bearer) throw new Error();
-            } catch {
-              throw new PostboxError('UNAUTHENTICATED', 'automation credential changed');
-            }
-            credentialVerifiedThisTurn = true;
-            if (!credentialResetQueued) {
-              credentialResetQueued = true;
-              queueMicrotask(() => {
-                credentialVerifiedThisTurn = false;
-                credentialResetQueued = false;
-              });
-            }
-          };
-          const fence = () => {
-            if (!this.active || this.lifecycle !== lifecycle)
-              throw new PostboxError('STALE_REVISION', 'reconciler stopped');
-            verifyCredential();
-            leader();
-          };
+          const { fence, verifyCredential } = this.automationFence(
+            credentialFile,
+            bearer,
+            leader,
+            lifecycle,
+          );
           const allowed = scopes.filter((s) => s.integrationId === integrationId);
           const queuedWebhooks = this.store.listSharedWebhooks(this.tenantId, integrationId);
+          seenWebhookIds = new Set(queuedWebhooks.map((delivery) => delivery.deliveryId));
           const consumedScopes = new Set<string>();
-          let complete = true;
           let authorized = false;
           for (const scope of allowed) {
             let watch: ReturnType<DelegatedOperations['authorize']> | undefined;
@@ -507,6 +827,12 @@ export class SharedReconciler {
               )
                 throw new PostboxError('FORBIDDEN', 'delegated authority changed');
             };
+            metadataScopes.push({
+              scope,
+              bearer,
+              credentialId: (project ?? watch!).credential.id,
+              permission: project ? 'reconcile' : 'watch',
+            });
             if (watch) {
               const authorize = guard('watch', watch.credential);
               const result = await this.discover(
@@ -568,66 +894,21 @@ export class SharedReconciler {
                 this.store.putSharedWebhook(current);
               }
             }
-            const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId)!;
-            const rateLimited =
-              lease.lastError === 'RATE_LIMITED' &&
-              lease.nextAttemptAt &&
-              Date.parse(lease.nextAttemptAt) > this.clock.now().getTime();
-            if (!rateLimited) {
-              const changed = !complete && lease.lastError !== 'CONFLICT';
-              lease.retries = 0;
-              lease.lastError = complete ? undefined : 'CONFLICT';
-              lease.nextAttemptAt = new Date(this.clock.now().getTime() + 1000).toISOString();
-              if (changed)
-                logger.warn(
-                  {
-                    correlationId: 'reconcile-' + integrationId,
-                    integrationId,
-                    code: lease.lastError,
-                    retryAt: lease.nextAttemptAt,
-                  },
-                  'shared automation pending configuration or incomplete discovery',
-                );
-            }
-            this.store.putSharedReconcileLease(lease);
           });
         });
-      } catch (error) {
-        if (error instanceof PostboxError && ['CONFLICT', 'STALE_REVISION'].includes(error.code))
-          continue;
-        this.store.transaction(() => {
-          const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId);
-          if (
-            !lease ||
-            !acquired ||
-            lease.holder !== acquired.holder ||
-            lease.generation !== acquired.generation ||
-            Date.parse(lease.expiresAt) > this.clock.now().getTime()
-          )
-            return;
-          lease.retries = Math.min(16, lease.retries + 1);
-          lease.lastError = error instanceof PostboxError ? error.code : 'EXTERNAL_UNAVAILABLE';
-          lease.nextAttemptAt =
-            error instanceof GitHubFailure && error.retryAt
-              ? error.retryAt
-              : new Date(
-                  this.clock.now().getTime() +
-                    Math.min(60000, 1000 * 2 ** Math.min(lease.retries, 6)),
-                ).toISOString();
-          this.store.putSharedReconcileLease(lease);
-          logger.warn(
-            {
-              correlationId: 'reconcile-' + integrationId,
-              integrationId,
-              code: lease.lastError,
-              retryAt: lease.nextAttemptAt,
-              generation: lease.generation,
-            },
-            'shared automation deferred',
-          );
+        metadataIntegrations.set(integrationId, {
+          lease: acquired!,
+          scopes: metadataScopes,
+          complete,
+          seenWebhookIds,
         });
+      } catch (error) {
+        this.deferIntegration(integrationId, acquired, error);
       }
     }
+    await this.refreshIssueMetadata(credentialFile, metadataIntegrations);
+    for (const [integrationId, integration] of metadataIntegrations)
+      await this.completeIntegration(credentialFile, integrationId, integration);
   }
   private async blockersSatisfied(
     scope: SharedScopeRecord,
@@ -660,14 +941,14 @@ export class SharedReconciler {
     }));
     try {
       for (const number of numbers) {
-        const issue = await github.getIssue(scope, number);
+        const issue = await this.readObservedIssue(scope, number, fence);
         fence();
         blockers.set(issue.id, issue);
       }
       // Persist only ID/number mappings; state must be observed again on every retry.
       for (const reference of candidate.dependencyIssues) {
         if (reference.number === undefined || blockers.has(reference.id)) continue;
-        const issue = await github.getIssue(scope, reference.number);
+        const issue = await this.readObservedIssue(scope, reference.number, fence);
         fence();
         if (issue.id === reference.id) blockers.set(issue.id, issue);
         else delete reference.number;
@@ -710,6 +991,14 @@ export class SharedReconciler {
         return false;
     }
     return true;
+  }
+  private async readObservedIssue(scope: SharedScopeRecord, number: number, fence: () => void) {
+    fence();
+    const observation = captureIssueMetadataObservation(this.store, this.tenantId, scope, number);
+    const issue = await this.config.github!.getIssue(scope, number);
+    fence();
+    observeIssueMetadata(this.store, this.clock, scope, issue, observation);
+    return issue;
   }
   private async discover(
     bearer: string,
@@ -836,12 +1125,15 @@ export class SharedReconciler {
         await github.verifyRepository(scope);
         fence();
         const firstPage = progress.nextPage ?? 1;
+        const observations = captureIssueMetadataBatch(this.store, this.tenantId, scope);
         const chunk =
           typeof github.scanEligibleIssues === 'function'
             ? await github.scanEligibleIssues(scope, scope.eligibleLabel, firstPage, fence)
             : await github.scanIssues(scope, firstPage, fence);
         fence();
         this.initialScans.add(scanIdentity);
+        for (const issue of chunk.issues)
+          observeIssueMetadata(this.store, this.clock, scope, issue, observations(issue.number));
         if (firstPage === 1) delete progress.configurationConflict;
         for (const issue of chunk.issues)
           if (
@@ -876,8 +1168,11 @@ export class SharedReconciler {
     let dependencyChunk: { issues: GitHubIssue[]; nextPage?: number } | undefined;
     const scanDependencies = async () => {
       if (!dependencyChunk) {
+        const observations = captureIssueMetadataBatch(this.store, this.tenantId, scope);
         dependencyChunk = await github.scanIssues(scope, progress.dependencyNextPage ?? 1, fence);
         fence();
+        for (const issue of dependencyChunk.issues)
+          observeIssueMetadata(this.store, this.clock, scope, issue, observations(issue.number));
         progress.dependencyNextPage = dependencyChunk.nextPage;
         const numbers = new Map(dependencyChunk.issues.map(({ id, number }) => [id, number]));
         // Staggered retry deadlines must not make a candidate miss every useful page.
@@ -904,7 +1199,11 @@ export class SharedReconciler {
       }
       try {
         // An unavailable listed parent is scoped separately from global App/auth failures.
-        const parent = await github.getIssue(scope, candidate.input.parentIssueNumber);
+        const parent = await this.readObservedIssue(
+          scope,
+          candidate.input.parentIssueNumber,
+          fence,
+        );
         fence();
         if (!(await this.blockersSatisfied(scope, parent, candidate, scanDependencies, fence))) {
           candidate.retryAt = new Date(this.clock.now().getTime() + scanIntervalMs).toISOString();
@@ -1105,6 +1404,48 @@ export class SharedReconciler {
           : {}),
         ...(correlationId ? { correlationId } : {}),
       });
+      if (
+        issueId &&
+        typeof issueNumber === 'number' &&
+        Number.isSafeInteger(issueNumber) &&
+        issueNumber > 0
+      ) {
+        const now = this.clock.now().toISOString();
+        const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId) ?? {
+          tenantId: this.tenantId,
+          integrationId,
+          holder: newId(),
+          generation: 0,
+          expiresAt: now,
+          retries: 0,
+        };
+        let invalidated = false;
+        for (const scope of current) {
+          const key = { ...scope, tenantId: this.tenantId, issueNumber };
+          const identity = issueMetadataIdentity(key);
+          // Several scopes can refer to the same repository issue.
+          if (current.find((candidate) => candidate.repositoryId === scope.repositoryId) !== scope)
+            continue;
+          const metadata = this.store.getIssueMetadata(key);
+          const referenced = current.some(
+            (candidate) =>
+              candidate.repositoryId === scope.repositoryId &&
+              this.metadataReferences(candidate).some(
+                (reference) =>
+                  reference.issueNumber === issueNumber &&
+                  (!reference.issueId || reference.issueId === issueId),
+              ),
+          );
+          if (metadata?.issueId !== issueId && !referenced) continue;
+          // Hints only invalidate scheduling; their payload can predate an API read.
+          if (metadata?.issueId === issueId)
+            this.store.putIssueMetadata({ ...metadata, nextRefreshAt: now });
+          (lease.issueMetadataVersions ??= {})[identity] =
+            (lease.issueMetadataVersions[identity] ?? 0) + 1;
+          invalidated = true;
+        }
+        if (invalidated) this.store.putSharedReconcileLease(lease);
+      }
       if ((event === 'issues' && body.action === 'closed') || event === 'issue_dependencies') {
         const lease = this.store.getSharedReconcileLease(this.tenantId, integrationId);
         if (lease) {
@@ -1118,10 +1459,22 @@ export class SharedReconciler {
           this.store.putSharedReconcileLease(lease);
         }
       }
+      const existingLease = this.store.getSharedReconcileLease(this.tenantId, integrationId);
+      if (
+        existingLease &&
+        existingLease.retries === 0 &&
+        existingLease.lastError !== 'RATE_LIMITED' &&
+        existingLease.nextAttemptAt
+      ) {
+        delete existingLease.nextAttemptAt;
+        this.store.putSharedReconcileLease(existingLease);
+      }
       return { deliveryId: deliveryId as string, state: 'queued' };
     });
     if (result.state === 'conflict') throw new PostboxError('CONFLICT', 'webhook delivery changed');
+    if (result.state === 'queued') this.requests.set(integrationId, Symbol());
     this.start();
+    if (!this.pending) this.schedule(0);
     return result;
   }
 }

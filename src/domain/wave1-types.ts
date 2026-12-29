@@ -285,6 +285,8 @@ export interface BoardTaskCardView {
   description: string;
   stage: PipelineStage;
   state: string;
+  /** Terminal display overlay for unfinished work; never a persisted task state. */
+  displayState?: 'stopped' | 'cancelled';
   waveIndex: number;
   dependsOn: string[];
   role: string | null;
@@ -316,6 +318,16 @@ export interface RunBoardProjection {
   title: string;
   brief: string;
   state: CrewRunState | 'paused_limit';
+  /**
+   * Derived from the summary and cancellation activity, never written back to the run.
+   * Older records without cancellation activity use updatedAt as a last-known time.
+   */
+  terminal?: {
+    kind: 'stopped' | 'cancelled';
+    reason: string | null;
+    at: string;
+    timestampSource: 'cancellation_activity' | 'run_updated_at';
+  };
   bucket: RunLifecycleBucket;
   stage: PipelineStage;
   ownerNeeded: boolean;

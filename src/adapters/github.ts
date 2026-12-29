@@ -27,6 +27,8 @@ export interface GitHubIssue {
   id: string;
   number: number;
   title: string;
+  /** Validated browser URL supplied by GitHub; absent when unavailable or invalid. */
+  htmlUrl?: string;
   body: string;
   labels: string[];
   state: string;
@@ -813,6 +815,33 @@ export class GitHubClient {
     const bot = await this.resolveTrustedBotIdentity(token, authorize);
     return authorId === bot.id && user.login === bot.login && user.type === bot.type;
   }
+  private issueHtmlUrl(
+    value: unknown,
+    scope: SharedRepositoryIdentity,
+    number: number,
+    pullRequest: boolean,
+  ): string | undefined {
+    if (typeof value !== 'string' || value.length > 2048) return undefined;
+    try {
+      const url = new URL(value);
+      const hostname = this.base.hostname === 'api.github.com' ? 'github.com' : this.base.hostname;
+      if (
+        url.protocol !== this.base.protocol ||
+        url.hostname !== hostname ||
+        url.port !== this.base.port ||
+        url.username ||
+        url.password ||
+        url.search ||
+        url.hash ||
+        url.pathname.toLowerCase() !==
+          `/${scope.owner}/${scope.repository}/${pullRequest ? 'pull' : 'issues'}/${number}`.toLowerCase()
+      )
+        return undefined;
+      return url.href;
+    } catch {
+      return undefined;
+    }
+  }
   protected async issue(
     value: unknown,
     scope: SharedRepositoryIdentity,
@@ -832,6 +861,7 @@ export class GitHubClient {
       ? v.labels.map((l) => (typeof l === 'string' ? l : text(object(l).name)))
       : [];
     const pullRequest = Boolean(v.pull_request);
+    const htmlUrl = this.issueHtmlUrl(v.html_url, scope, number, pullRequest);
     const appCreator = pullRequest
       ? this.appCreator(v)
       : await this.issueAppCreator(v, token, authorize);
@@ -839,6 +869,7 @@ export class GitHubClient {
       id,
       number,
       title: text(v.title),
+      ...(htmlUrl ? { htmlUrl } : {}),
       body: text(v.body),
       state: text(v.state),
       labels,

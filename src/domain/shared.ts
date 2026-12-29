@@ -296,6 +296,12 @@ export interface SharedWebhookRecord {
   lastError?: string;
 }
 export interface SharedReconcileLease {
+  /** Per-issue observation/invalidation generations, keyed by installation:repository:number. */
+  issueMetadataVersions?: Record<string, number>;
+  /** Last successful observation generation; distinguishes fresh reads from invalidations. */
+  issueMetadataObservedVersions?: Record<string, number>;
+  /** Persisted retry deadlines, including references with no successful metadata yet. */
+  issueMetadataRetryAt?: Record<string, string>;
   watch?: Record<
     string,
     {
