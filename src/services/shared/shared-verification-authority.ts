@@ -8,6 +8,7 @@ import {
 } from '../../adapters/candidate-preservation';
 import { runGit } from '../../adapters/git-guards';
 import { PostboxError } from '../../domain/errors';
+import { isReviewedReworkBase } from '../rework-base-authority';
 import type { VerificationStage } from '../../domain/placement-rules';
 import type * as Coordination from '../../domain/shared';
 import type { SharedScopeRecord } from '../../domain/shared';
@@ -170,12 +171,8 @@ export async function resolveTrustedStageChecks(
     }
     const prev = input.previousTaskAttemptGit;
     if (
-      currentAttempt > 0 &&
       prev &&
-      prev.tenantId === metadata.tenantId &&
-      prev.crewRunId === metadata.runId &&
-      prev.taskId === targetTaskId &&
-      prev.attempt === currentAttempt - 1 &&
+      isReviewedReworkBase(metadata, prev, targetTaskId, currentAttempt) &&
       prev.reviewedSha !== null &&
       gitSha.test(prev.reviewedSha) &&
       candidateBaseSha === prev.reviewedSha

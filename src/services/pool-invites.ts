@@ -1,3 +1,4 @@
+import { selectReworkBase } from './rework-base-authority';
 import { spawn } from 'node:child_process';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
@@ -1626,10 +1627,14 @@ export class PoolInvitesService {
           'existing task attempt Git pins conflict with preserved waiting candidate',
         );
       }
-      const previousTaskAttemptGit =
-        wc.workAttempt > 0
-          ? store.getTaskAttemptGit(this.tenantId, input.runId, wc.taskId, wc.workAttempt - 1)
-          : undefined;
+      const previousReworkBase = selectReworkBase(
+        store,
+        this.tenantId,
+        input.runId,
+        wc.taskId,
+        wc.workAttempt,
+      );
+      const previousTaskAttemptGit = previousReworkBase?.git;
       const baseAuthParams: WaitingCandidateBaseAuthorityParams = {
         tenantId: this.tenantId,
         scope: structuredClone(scope),
@@ -1693,13 +1698,7 @@ export class PoolInvitesService {
                 integratedSha: existingTaskGit.integratedSha,
               }
             : null,
-          previousTaskAttemptGit: previousTaskAttemptGit
-            ? {
-                baseSha: previousTaskAttemptGit.baseSha,
-                reviewedSha: previousTaskAttemptGit.reviewedSha,
-                integratedSha: previousTaskAttemptGit.integratedSha,
-              }
-            : null,
+          previousReworkBase: previousReworkBase ?? null,
           existingAttemptGit: existingAttemptGit
             ? {
                 assignmentId: existingAttemptGit.assignmentId,
@@ -1861,24 +1860,54 @@ export class PoolInvitesService {
           now.getTime(),
         );
         if (assignment.kind !== 'work' || !task) throw staleAssignment();
-        const target = { ...input, attempt: input.attempt - 1 };
-        const outcome = currentOutcome(coordination, { ...task, attempt: target.attempt });
-        if (outcome?.sourceDigest) {
+        result.previousAttempt = null;
+        const selected = selectReworkBase(
+          store,
+          this.tenantId,
+          input.runId,
+          task.id,
+          input.attempt,
+        );
+        if (selected) {
+          const { git, outcome } = selected;
+          const target = { ...input, attempt: git.attempt };
           const recorded = this.getAttemptSource(target);
           const publication = this.getPublication(target);
-          if (
-            recorded?.assignmentId === outcome.assignmentId &&
-            recorded.sourceDigest === outcome.sourceDigest
-          )
-            result.previousReviewedSha = recorded.reviewedSha;
-          else if (publication?.sourceDigest === outcome.sourceDigest)
-            result.previousReviewedSha = publication.reviewedSha;
-          result.previousEvidence = {
-            sourceDigest: outcome.sourceDigest,
-            artifacts: outcome.artifacts.filter(({ shareWithTaskIds }) =>
-              shareWithTaskIds.includes(task.id),
-            ),
-          };
+          const matches = (source: AttemptSource | undefined) =>
+            source?.assignmentId === outcome.assignmentId &&
+            source?.sourceDigest === outcome.sourceDigest &&
+            source?.reviewedSha === git.reviewedSha;
+          // Publications bind the reviewer; attempt sources bind the work producer.
+          const reviewer =
+            publication &&
+            coordination.assignments.find(
+              (entry) => entry.assignmentId === publication.assignmentId,
+            );
+          const matchesPublication =
+            publication?.scopeId === input.scopeId &&
+            publication.runId === input.runId &&
+            publication.taskId === task.id &&
+            publication.attempt === git.attempt &&
+            publication.sourceDigest === outcome.sourceDigest &&
+            publication.baseSha === git.baseSha &&
+            publication.reviewedSha === git.reviewedSha &&
+            reviewer?.kind === 'review' &&
+            reviewer.scopeId === publication.scopeId &&
+            reviewer.runId === publication.runId &&
+            reviewer.taskId === publication.taskId &&
+            reviewer.attempt === publication.attempt &&
+            reviewer.sourceDigest === outcome.sourceDigest &&
+            reviewer.checksDigest === outcome.checksDigest;
+          if (matches(recorded) || (!recorded && matchesPublication)) {
+            result.previousAttempt = git.attempt;
+            result.previousReviewedSha = git.reviewedSha;
+            result.previousEvidence = {
+              sourceDigest: outcome.sourceDigest!,
+              artifacts: outcome.artifacts.filter(({ shareWithTaskIds }) =>
+                shareWithTaskIds.includes(task.id),
+              ),
+            };
+          }
         }
       }
       return result;
@@ -3633,15 +3662,14 @@ export class PoolInvitesService {
         target.taskId,
         target.workAttempt,
       );
-      const previousAttemptGit =
-        target.workAttempt > 0
-          ? this.options.store.getTaskAttemptGit(
-              this.tenantId,
-              params.runId,
-              target.taskId,
-              target.workAttempt - 1,
-            )
-          : undefined;
+      const previousReworkBase = selectReworkBase(
+        this.options.store,
+        this.tenantId,
+        params.runId,
+        target.taskId,
+        target.workAttempt,
+      );
+      const previousAttemptGit = previousReworkBase?.git;
       if (taskAttemptGit) {
         if (taskAttemptGit.baseSha !== target.baseSha) {
           throw new PostboxError('CONFLICT', 'work target baseSha disagrees with taskAttemptGit');
@@ -3722,7 +3750,7 @@ export class PoolInvitesService {
         waitingCandidateResumeState: waitingCandidate?.resumeState ?? null,
         taskAttemptBaseSha: taskAttemptGit?.baseSha ?? null,
         taskAttemptReviewedSha: taskAttemptGit?.reviewedSha ?? null,
-        prevReviewedSha: previousAttemptGit?.reviewedSha ?? null,
+        previousReworkBase: previousReworkBase ?? null,
       });
       return {
         scope,
@@ -3890,15 +3918,14 @@ export class PoolInvitesService {
           'review target commitSha disagrees with pinned reviewedSha',
         );
       }
-      const previousAttemptGit =
-        target.workAttempt > 0
-          ? this.options.store.getTaskAttemptGit(
-              this.tenantId,
-              params.runId,
-              target.taskId,
-              target.workAttempt - 1,
-            )
-          : undefined;
+      const previousReworkBase = selectReworkBase(
+        this.options.store,
+        this.tenantId,
+        params.runId,
+        target.taskId,
+        target.workAttempt,
+      );
+      const previousAttemptGit = previousReworkBase?.git;
       const snapshot = canonicalCrewPayload({
         stage: 'review',
         target,
@@ -3917,7 +3944,7 @@ export class PoolInvitesService {
         workAssignmentUserId: workAssignment.userId,
         taskAttemptBaseSha: taskAttemptGit.baseSha,
         taskAttemptReviewedSha: taskAttemptGit.reviewedSha,
-        prevReviewedSha: previousAttemptGit?.reviewedSha ?? null,
+        previousReworkBase: previousReworkBase ?? null,
         legacyRecheckMatched: recheckMatched,
         legacyRecheckId: recheckMatched ? (persistedRecheck?.recheckId ?? null) : null,
         legacyRecheckState: recheckMatched ? (persistedRecheck?.state ?? null) : null,
@@ -4988,15 +5015,13 @@ export class PoolInvitesService {
           input.taskId,
           input.attempt,
         );
-        const previousAttemptGit =
-          input.attempt > 0
-            ? this.options.store.getTaskAttemptGit(
-                this.tenantId,
-                input.runId,
-                input.taskId,
-                input.attempt - 1,
-              )
-            : undefined;
+        const previousAttemptGit = selectReworkBase(
+          this.options.store,
+          this.tenantId,
+          input.runId,
+          input.taskId,
+          input.attempt,
+        )?.git;
         if (taskAttemptGit && taskAttemptGit.baseSha !== input.baseSha) {
           throw new PostboxError(
             'CONFLICT',
@@ -5164,15 +5189,13 @@ export class PoolInvitesService {
         params.target.taskId,
         params.target.workAttempt,
       );
-      const previousAttemptGit =
-        params.target.workAttempt > 0
-          ? this.options.store.getTaskAttemptGit(
-              this.tenantId,
-              params.runId,
-              params.target.taskId,
-              params.target.workAttempt - 1,
-            )
-          : undefined;
+      const previousAttemptGit = selectReworkBase(
+        this.options.store,
+        this.tenantId,
+        params.runId,
+        params.target.taskId,
+        params.target.workAttempt,
+      )?.git;
       if (taskAttemptGit) {
         if (taskAttemptGit.baseSha !== params.target.baseSha) {
           throw new PostboxError('CONFLICT', 'review target baseSha disagrees with taskAttemptGit');

@@ -316,6 +316,7 @@ const sharedArtifact = Type.Object(
 const gitStateOutput = Type.Object(
   {
     run: Type.Union([Type.Object(gitRunPin, closed), Type.Null()]),
+    previousAttempt: Type.Optional(Type.Union([counter, Type.Null()])),
     previousReviewedSha: Type.Union([gitSha, Type.Null()]),
     previousEvidence: Type.Union([
       Type.Object({ sourceDigest: digest, artifacts: Type.Array(sharedArtifact) }, closed),

@@ -91,7 +91,7 @@ export interface ResolveTrustedStageChecksInput {
   readonly runGitState?: RunGitState;
   /** Authoritative task-attempt Git record from store (`store.getTaskAttemptGit`). Required for `review`. */
   readonly taskAttemptGit?: TaskAttemptGitRecord;
-  /** Previous task-attempt Git record from store (`store.getTaskAttemptGit` for `attempt - 1`) authorizing rework base. */
+  /** Latest earlier task-attempt Git record with matching immutable source/outcome evidence. */
   readonly previousTaskAttemptGit?: TaskAttemptGitRecord;
   /** Current coordinator task attempt from store (`task.attempt`). Required for `work` and `review`. */
   readonly expectedTaskAttempt?: number;
@@ -154,6 +154,7 @@ export interface AuthoritativeStageSnapshot {
   taskAttemptBaseSha?: string;
   taskAttemptReviewedSha?: string | null;
   previousTaskAttemptReviewedSha?: string | null;
+  previousReworkBaseKey?: string;
   waitingCandidateId?: string;
   waitingCandidateBaseSha?: string;
   workAssignmentSourceDigest?: string;
