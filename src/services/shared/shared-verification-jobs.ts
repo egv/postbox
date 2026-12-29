@@ -29,6 +29,7 @@ import type {
   AuthoritativeStageSnapshot,
 } from './shared-context';
 import { activeRecheckForTask } from '../../domain/factory-legacy-recovery';
+import { selectReworkBase } from '../rework-base-authority';
 import { VERIFICATION_JOBS_PROTOCOL_V1 } from '../../domain/shared';
 import { sameTargetIdentity } from '../../domain/verification-diff';
 import type * as Coordination from '../../domain/shared';
@@ -154,6 +155,9 @@ type VerificationJobsStore = Pick<
   | 'getTask'
   | 'getRunGitState'
   | 'getTaskAttemptGit'
+  | 'listTaskAttemptGit'
+  | 'getAttemptSource'
+  | 'getPublication'
   | 'transaction'
   | 'putSharedRun'
   | 'getSharedRequest'
@@ -328,15 +332,11 @@ export class SharedVerificationJobs<RecoveryResult> {
       taskId && effectiveTaskAttempt !== undefined
         ? this.store.getTaskAttemptGit(this.tenantId, metadata.runId, taskId, effectiveTaskAttempt)
         : undefined;
-    const previousTaskAttemptGit =
+    const previousReworkBase =
       taskId && effectiveTaskAttempt !== undefined && effectiveTaskAttempt > 0
-        ? this.store.getTaskAttemptGit(
-            this.tenantId,
-            metadata.runId,
-            taskId,
-            effectiveTaskAttempt - 1,
-          )
+        ? selectReworkBase(this.store, this.tenantId, metadata.runId, taskId, effectiveTaskAttempt)
         : undefined;
+    const previousTaskAttemptGit = previousReworkBase?.git;
     const repositoryPath = this.collaborators.getSharedRepoPath(scope);
     if (
       typeof repositoryPath !== 'string' ||
@@ -399,6 +399,7 @@ export class SharedVerificationJobs<RecoveryResult> {
       ...(runGitState !== undefined ? { runGitState } : {}),
       ...(taskAttemptGit !== undefined ? { taskAttemptGit } : {}),
       ...(previousTaskAttemptGit !== undefined ? { previousTaskAttemptGit } : {}),
+      previousReworkBinding: previousReworkBase?.binding,
       ...(effectiveTaskAttempt !== undefined ? { expectedTaskAttempt: effectiveTaskAttempt } : {}),
       ...(effectiveRecheckProducerAssignmentId !== undefined
         ? { allowLegacyRecheckProducerAssignmentId: effectiveRecheckProducerAssignmentId }
@@ -461,6 +462,9 @@ export class SharedVerificationJobs<RecoveryResult> {
             taskAttemptReviewedSha: taskAttemptGit ? taskAttemptGit.reviewedSha : undefined,
             previousTaskAttemptReviewedSha: previousTaskAttemptGit
               ? previousTaskAttemptGit.reviewedSha
+              : undefined,
+            previousReworkBaseKey: previousReworkBase
+              ? canonicalCrewPayload(previousReworkBase)
               : undefined,
             ...(params.stage === 'work' && waitingCandidate !== undefined
               ? {
@@ -821,15 +825,17 @@ export class SharedVerificationJobs<RecoveryResult> {
         target.taskId,
         attemptGitNumber,
       );
-      const prevAttemptGit =
+      const previousReworkBase =
         attemptGitNumber > 0
-          ? this.store.getTaskAttemptGit(
+          ? selectReworkBase(
+              this.store,
               this.tenantId,
               metadata.runId,
               target.taskId,
-              attemptGitNumber - 1,
+              attemptGitNumber,
             )
           : undefined;
+      const prevAttemptGit = previousReworkBase?.git;
       const wcMatchesPinnedBase = Boolean(
         stage === 'work' &&
         waitingCandidateForBase !== undefined &&
@@ -876,7 +882,9 @@ export class SharedVerificationJobs<RecoveryResult> {
       if (
         (attemptGit ? attemptGit.reviewedSha : undefined) !== snapshot.taskAttemptReviewedSha ||
         (prevAttemptGit ? prevAttemptGit.reviewedSha : undefined) !==
-          snapshot.previousTaskAttemptReviewedSha
+          snapshot.previousTaskAttemptReviewedSha ||
+        (previousReworkBase ? canonicalCrewPayload(previousReworkBase) : undefined) !==
+          snapshot.previousReworkBaseKey
       ) {
         throw new VerificationSnapshotDriftError(
           'task attempt Git reviewedSha drifted since verification snapshot was resolved',

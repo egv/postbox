@@ -1,3 +1,4 @@
+import { selectReworkBase } from './rework-base-authority';
 import { SharedProjection } from './shared/shared-projection';
 import { SharedPlanning, declarationView, isCrossCrewDecision } from './shared/shared-planning';
 import { SharedCrossCrewRuntime } from './shared/shared-cross-crew-runtime';
@@ -1930,6 +1931,9 @@ export class SharedService {
   private blackboard(credential: SharedCredential, input: SharedBlackboardInput) {
     return this.planning.blackboard(credential, input);
   }
+  private reworkBase(runId: string, taskId: string, attempt: number) {
+    return selectReworkBase(this.store, this.tenantId, runId, taskId, attempt);
+  }
   private waitingCandidateBaseContext(
     scope: SharedScopeRecord,
     metadata: Coordination.SharedRunRecord,
@@ -1942,10 +1946,8 @@ export class SharedService {
       wc.taskId,
       wc.workAttempt,
     );
-    const previousTaskAttemptGit =
-      wc.workAttempt > 0
-        ? this.store.getTaskAttemptGit(this.tenantId, metadata.runId, wc.taskId, wc.workAttempt - 1)
-        : undefined;
+    const previousReworkBase = this.reworkBase(metadata.runId, wc.taskId, wc.workAttempt);
+    const previousTaskAttemptGit = previousReworkBase?.git;
     const repositoryPath = this.getSharedRepoPath(scope);
     return {
       params: {
@@ -1956,6 +1958,7 @@ export class SharedService {
         runGitState,
         taskAttemptGit,
         previousTaskAttemptGit,
+        previousReworkBinding: previousReworkBase?.binding,
         repositoryPath,
       },
       driftKey: waitingCandidateBaseAuthorityDriftKey({
@@ -1963,6 +1966,7 @@ export class SharedService {
         runGitState,
         taskAttemptGit,
         previousTaskAttemptGit,
+        previousReworkBase,
         wc,
       }),
     };
@@ -3805,15 +3809,8 @@ export class SharedService {
               'trusted verification check receipt authority is unavailable (deferred to Phase C); cannot advance work stage when pinned checks or path-based check rules apply',
             );
           }
-          const previousTaskAttemptGit =
-            task.attempt > 0
-              ? this.store.getTaskAttemptGit(
-                  this.tenantId,
-                  context.run.id,
-                  task.id,
-                  task.attempt - 1,
-                )
-              : undefined;
+          const previousReworkBase = this.reworkBase(context.run.id, task.id, task.attempt);
+          const previousTaskAttemptGit = previousReworkBase?.git;
           const canonicalList = (values: readonly string[]) =>
             [...new Set(values)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
           const driftSnapshot = sha256(
@@ -3843,6 +3840,7 @@ export class SharedService {
               assignmentUserId: context.assignment.userId,
               assignmentSourceDigest: context.assignment.sourceDigest ?? null,
               taskAttempt: task.attempt,
+              reworkBase: this.reworkBase(context.run.id, task.id, task.attempt),
               sourceDigest: input.sourceDigest,
             }),
           );
@@ -3860,6 +3858,7 @@ export class SharedService {
             previousTaskAttemptGit: previousTaskAttemptGit
               ? structuredClone(previousTaskAttemptGit)
               : undefined,
+            previousReworkBinding: structuredClone(previousReworkBase?.binding),
             policyDigest: policy.policyDigest,
             sourceDigest: input.sourceDigest,
             hasPullRequestAdapter: Boolean(this.config.github?.upsertPullRequest),
@@ -3932,10 +3931,8 @@ export class SharedService {
           'recorded task attempt Git coordinates do not match preserved waiting candidate',
         );
       }
-      const previousTaskAttemptGit =
-        task.attempt > 0
-          ? this.store.getTaskAttemptGit(this.tenantId, context.run.id, task.id, task.attempt - 1)
-          : undefined;
+      const previousReworkBase = this.reworkBase(context.run.id, task.id, task.attempt);
+      const previousTaskAttemptGit = previousReworkBase?.git;
       const baseAuthParams: WaitingCandidateBaseAuthorityParams = {
         tenantId: this.tenantId,
         scope: structuredClone(context.scope),
@@ -3946,6 +3943,7 @@ export class SharedService {
         previousTaskAttemptGit: previousTaskAttemptGit
           ? structuredClone(previousTaskAttemptGit)
           : undefined,
+        previousReworkBinding: structuredClone(previousReworkBase?.binding),
       };
       if (evaluateWaitingCandidateBaseAuthoritySync(baseAuthParams) === 'unauthorized') {
         throw new PostboxError(
@@ -4007,13 +4005,7 @@ export class SharedService {
             integratedSha: taskAttemptGit.integratedSha,
             rescueRef: taskAttemptGit.rescueRef,
           },
-          previousTaskAttemptGit: previousTaskAttemptGit
-            ? {
-                baseSha: previousTaskAttemptGit.baseSha,
-                reviewedSha: previousTaskAttemptGit.reviewedSha,
-                integratedSha: previousTaskAttemptGit.integratedSha,
-              }
-            : null,
+          previousReworkBase: this.reworkBase(context.run.id, task.id, task.attempt),
           proofDigest: computeWaitingCandidateProofDigest(context.metadata, wc),
         }),
       );
@@ -4057,9 +4049,8 @@ export class SharedService {
           repositoryPath: pre.repositoryPath,
           runGitState: pre.runGitState,
           taskAttemptGit: pre.taskAttemptGit,
-          ...(pre.previousTaskAttemptGit
-            ? { previousTaskAttemptGit: pre.previousTaskAttemptGit }
-            : {}),
+          previousTaskAttemptGit: pre.previousTaskAttemptGit,
+          previousReworkBinding: pre.previousReworkBinding,
           expectedTaskAttempt: pre.taskAttempt,
           hasPullRequestAdapter: pre.hasPullRequestAdapter,
           target: expectedTarget,
@@ -4139,6 +4130,7 @@ export class SharedService {
             assignmentUserId: context.assignment.userId,
             assignmentSourceDigest: context.assignment.sourceDigest ?? null,
             taskAttempt: task.attempt,
+            reworkBase: this.reworkBase(context.run.id, task.id, task.attempt),
             sourceDigest: input.sourceDigest,
           }),
         );
@@ -4221,10 +4213,6 @@ export class SharedService {
         task.id,
         task.attempt,
       );
-      const previousTaskAttemptGit =
-        task.attempt > 0
-          ? this.store.getTaskAttemptGit(this.tenantId, context.run.id, task.id, task.attempt - 1)
-          : undefined;
       const policy = context.metadata.effectiveVerificationPolicy;
       if (!wc || !runGitState || !taskAttemptGit || !policy) {
         throw new PostboxError('CONFLICT', 'waiting candidate state drifted during completion');
@@ -4258,13 +4246,7 @@ export class SharedService {
             integratedSha: taskAttemptGit.integratedSha,
             rescueRef: taskAttemptGit.rescueRef,
           },
-          previousTaskAttemptGit: previousTaskAttemptGit
-            ? {
-                baseSha: previousTaskAttemptGit.baseSha,
-                reviewedSha: previousTaskAttemptGit.reviewedSha,
-                integratedSha: previousTaskAttemptGit.integratedSha,
-              }
-            : null,
+          previousReworkBase: this.reworkBase(context.run.id, task.id, task.attempt),
           proofDigest: computeWaitingCandidateProofDigest(context.metadata, wc),
         }),
       );

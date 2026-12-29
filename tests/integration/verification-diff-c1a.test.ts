@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { deriveEffectiveVerificationPolicy } from '../../src/domain/placement-rules';
+import { FakeClock } from '../../src/domain/clock';
 import type {
   SharedAssignmentRecord,
   SharedOutcomeRecord,
@@ -27,7 +28,12 @@ import * as SharedServiceModule from '../../src/services/shared';
 import * as VerificationDiffModule from '../../src/domain/verification-diff';
 import { MemoryStore } from '../../src/store/memory';
 import { SqliteStore } from '../../src/store/sqlite/sqlite-store';
-import type { Store } from '../../src/store/store';
+import { canonicalCrewPayload, type Store } from '../../src/store/store';
+import { selectReworkBase } from '../../src/services/rework-base-authority';
+import {
+  SharedVerificationJobs,
+  type SharedVerificationJobsCollaborators,
+} from '../../src/services/shared/shared-verification-jobs';
 
 const tempDirs: string[] = [];
 
@@ -44,6 +50,7 @@ function git(cwd: string, args: string[]): string {
   return execFileSync('git', args, {
     cwd,
     encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
     env: {
       ...process.env,
       GIT_AUTHOR_NAME: 'Synthetic Test',
@@ -1060,14 +1067,36 @@ describe('C1a trusted complete actual diff & monotonic stage check policy', () =
         // Full policy coverage from run pin A still applies!
         expect(advResolved.requiredChecks).toContain('synthetic.guarded-work');
 
-        // 2. Rework pin: run base A, integration still A, attempt 0 reviewedSha = B, attempt 1 base = B, candidate = B -> C
+        // 2. Rework pin: attempts 1 and 2 produced no source; attempt 3 resumes reviewed attempt 0.
         store.upsertRunGitState(makeRunGitState(baseSha, baseSha));
         store.upsertTaskAttemptGit(
           makeTaskAttemptGit(baseSha, { attempt: 0, reviewedSha: commitB }),
         );
         store.upsertTaskAttemptGit(
-          makeTaskAttemptGit(commitB, { attempt: 1, reviewedSha: commitC }),
+          makeTaskAttemptGit(commitB, { attempt: 3, reviewedSha: commitC }),
         );
+        const sourceDigestAB = await CandidatePreservationModule.computeCommittedSourceDigest(
+          repo,
+          'owner/repo',
+          baseSha,
+          commitB,
+        );
+        const priorOutcome = makeCompletedOutcome(sourceDigestAB, {
+          artifacts: [
+            {
+              kind: 'source',
+              uri: `https://artifacts.example/source/${sourceDigestAB}`,
+              digest: sourceDigestAB,
+              shareWithTaskIds: ['task-c1a'],
+            },
+            {
+              kind: 'evidence',
+              uri: `https://artifacts.example/evidence/${sha256('evidence-0')}`,
+              digest: sha256('evidence-0'),
+              shareWithTaskIds: ['task-c1a'],
+            },
+          ],
+        });
         const reworkMeta = makeRunMetadata({
           coordination: makeCoordination(
             [
@@ -1075,46 +1104,210 @@ describe('C1a trusted complete actual diff & monotonic stage check policy', () =
                 assignmentId: 'assign-work-0',
                 state: 'completed',
                 attempt: 0,
+                sourceDigest: sourceDigestAB,
               }),
               makeWorkAssignment({
-                assignmentId: 'assign-work-1',
+                assignmentId: 'assign-work-3',
                 state: 'completed',
-                attempt: 1,
+                attempt: 3,
                 sourceDigest: sourceDigestBC,
               }),
             ],
             [
+              priorOutcome,
               makeCompletedOutcome(sourceDigestBC, {
-                assignmentId: 'assign-work-1',
-                attempt: 1,
+                assignmentId: 'assign-work-3',
+                attempt: 3,
               }),
             ],
           ),
         });
         store.putSharedRun(reworkMeta);
+        store.putAttemptSource('default', 'run-c1a', 'task-c1a', 0, {
+          assignmentId: priorOutcome.assignmentId,
+          sourceDigest: sourceDigestAB,
+        });
+        const selectedReworkBase = selectReworkBase(store, 'default', 'run-c1a', 'task-c1a', 3)!;
 
-        const reworkResolved = await getResolveStageChecks()(
-          store.getSharedRun('default', 'run-c1a')!,
-          scope,
-          {
-            stage: 'review',
-            taskId: 'task-c1a',
-            repositoryPath: repo,
-            runGitState: store.getRunGitState('default', 'run-c1a')!,
-            taskAttemptGit: store.getTaskAttemptGit('default', 'run-c1a', 'task-c1a', 1)!,
-            previousTaskAttemptGit: store.getTaskAttemptGit('default', 'run-c1a', 'task-c1a', 0)!,
-            expectedTaskAttempt: 1,
-            target: makeCandidateIdentity(commitB, commitC, treeC, sourceDigestBC, {
-              workAttempt: 1,
-            }),
-            policyDigest,
-          },
-        );
+        const reworkInput = {
+          stage: 'review',
+          taskId: 'task-c1a',
+          repositoryPath: repo,
+          runGitState: store.getRunGitState('default', 'run-c1a')!,
+          taskAttemptGit: store.getTaskAttemptGit('default', 'run-c1a', 'task-c1a', 3)!,
+          previousTaskAttemptGit: selectedReworkBase.git,
+          previousReworkBinding: selectedReworkBase.binding,
+          expectedTaskAttempt: 3,
+          target: makeCandidateIdentity(commitB, commitC, treeC, sourceDigestBC, {
+            workAttempt: 3,
+          }),
+          policyDigest,
+        };
+        const reworkResolved = await getResolveStageChecks()(reworkMeta, scope, reworkInput);
         expect(reworkResolved.baseSha).toBe(commitB);
         expect(reworkResolved.sourceDigest).toBe(sourceDigestBC);
         expect(reworkResolved.actualPaths).toEqual(['docs/step2.md']);
         // Full policy coverage from run pin A still applies!
         expect(reworkResolved.requiredChecks).toContain('synthetic.guarded-review');
+        await expect(
+          getResolveStageChecks()(reworkMeta, scope, {
+            ...reworkInput,
+            target: { ...reworkInput.target, workAttempt: 0 },
+          }),
+        ).rejects.toThrow(/attempt|identity/i);
+        const missingEvidence = structuredClone(reworkMeta);
+        missingEvidence.coordination!.outcomes[0]!.artifacts = [];
+        await expect(getResolveStageChecks()(missingEvidence, scope, reworkInput)).rejects.toThrow(
+          /base/i,
+        );
+
+        const now = '2026-12-21T00:10:00.000Z';
+        store.insertCrewRun({
+          id: 'run-c1a',
+          tenantId: 'default',
+          brief: 'Nonadjacent rework verification',
+          workingContext: { repoPath: repo, isolation: 'shared' },
+          config: { mode: 'autonomous', workerConcurrency: 1, reviewIterationCap: 4, models: {} },
+          state: 'executing',
+          summary: null,
+          createdAt: now,
+          updatedAt: now,
+        });
+        store.insertTask({
+          id: 'task-c1a',
+          tenantId: 'default',
+          crewRunId: 'run-c1a',
+          description: 'Reviewed source survives empty attempts',
+          dependsOn: [],
+          state: 'completed',
+          claimedBy: null,
+          attempt: 3,
+          createdAt: now,
+          updatedAt: now,
+        });
+        const jobs = new SharedVerificationJobs(store, new FakeClock(), {}, 'default', {
+          getSharedRepoPath: () => repo,
+          hasPullRequestAdapter: () => false,
+        } as unknown as SharedVerificationJobsCollaborators<never>);
+        const snapshot = await jobs.resolveAuthoritativeStageSnapshot({
+          scopeId: scope.scopeId,
+          runId: reworkMeta.runId,
+          stage: 'review',
+          target: reworkInput.target,
+          policyDigest,
+        });
+        const checkId = snapshot.resolved.requiredChecks[0]!;
+        const checkPin = reworkMeta.effectiveVerificationPolicy!.checks[checkId]!;
+        const requiredChecks = [...snapshot.resolved.requiredChecks].sort().map((id) => ({
+          checkId: id,
+          stage: 'review',
+          profileVersion: reworkMeta.effectiveVerificationPolicy!.checks[id]!.profileVersion,
+          profileDigest: reworkMeta.effectiveVerificationPolicy!.checks[id]!.profileDigest,
+        }));
+        const derived = SharedServiceModule.deriveVerificationJobIdentity({
+          scopeId: scope.scopeId,
+          runId: reworkMeta.runId,
+          stage: 'review',
+          target: reworkInput.target,
+          checkId,
+          profileVersion: checkPin.profileVersion,
+          profileDigest: checkPin.profileDigest,
+          inputsDigest: checkPin.inputsDigest!,
+          policyDigest,
+          requiredChecksDigest: sha256(canonicalCrewPayload(requiredChecks)),
+        });
+        expect(
+          jobs.upsertPendingVerificationJobInTx(reworkMeta, scope, derived, snapshot, now).created,
+        ).toBe(true);
+
+        // Attempt 1 is empty; attempt 2 retained metadata but no valid source binding.
+        // Its Git/outcome rows must not supersede the fully bound attempt 0.
+        const unboundNewerSource = structuredClone(reworkMeta);
+        unboundNewerSource.coordination!.assignments.push(
+          makeWorkAssignment({
+            assignmentId: 'assign-work-2',
+            state: 'completed',
+            attempt: 2,
+            sourceDigest: sourceDigestAB,
+          }),
+        );
+        unboundNewerSource.coordination!.outcomes.push({
+          ...priorOutcome,
+          assignmentId: 'assign-work-2',
+          attempt: 2,
+        });
+        const unboundNewerGit = makeTaskAttemptGit(baseSha, {
+          attempt: 2,
+          reviewedSha: commitB,
+        });
+        store.upsertTaskAttemptGit(unboundNewerGit);
+        store.putSharedRun(unboundNewerSource);
+        for (const binding of [
+          undefined,
+          { assignmentId: 'different-producer', sourceDigest: sourceDigestAB },
+          { assignmentId: 'assign-work-2', sourceDigest: sha256('different-source') },
+        ]) {
+          if (binding) store.putAttemptSource('default', 'run-c1a', 'task-c1a', 2, binding);
+          expect(selectReworkBase(store, 'default', 'run-c1a', 'task-c1a', 3)?.git.attempt).toBe(0);
+          const fallbackSnapshot = await jobs.resolveAuthoritativeStageSnapshot({
+            scopeId: scope.scopeId,
+            runId: reworkMeta.runId,
+            stage: 'review',
+            target: reworkInput.target,
+            policyDigest,
+          });
+          expect(fallbackSnapshot.previousReworkBaseKey).toBe(snapshot.previousReworkBaseKey);
+          expect(
+            jobs.upsertPendingVerificationJobInTx(unboundNewerSource, scope, derived, snapshot, now)
+              .created,
+          ).toBe(false);
+          await expect(
+            getResolveStageChecks()(unboundNewerSource, scope, {
+              ...reworkInput,
+              previousTaskAttemptGit: unboundNewerGit,
+              previousReworkBinding: {
+                source: store.getAttemptSource('default', 'run-c1a', 'task-c1a', 2),
+              },
+            }),
+          ).rejects.toThrow(/base/i);
+        }
+
+        const changedEvidence = structuredClone(reworkMeta);
+        const changedPrior = changedEvidence.coordination!.outcomes[0]!;
+        changedPrior.evidenceDigest = sha256('replacement-evidence');
+        changedPrior.artifacts.find((artifact) => artifact.kind === 'evidence')!.digest =
+          changedPrior.evidenceDigest;
+        store.putSharedRun(changedEvidence);
+        expect(() =>
+          jobs.upsertPendingVerificationJobInTx(changedEvidence, scope, derived, snapshot, now),
+        ).toThrow(/drifted/i);
+
+        const newerSource = structuredClone(reworkMeta);
+        const sourceAssignment = newerSource.coordination!.assignments[0]!;
+        newerSource.coordination!.assignments.push({
+          ...sourceAssignment,
+          assignmentId: 'assign-work-1',
+          attempt: 1,
+        });
+        newerSource.coordination!.outcomes.push({
+          ...priorOutcome,
+          assignmentId: 'assign-work-1',
+          attempt: 1,
+        });
+        store.upsertTaskAttemptGit(
+          makeTaskAttemptGit(baseSha, {
+            attempt: 1,
+            reviewedSha: commitB,
+          }),
+        );
+        store.putAttemptSource('default', 'run-c1a', 'task-c1a', 1, {
+          assignmentId: 'assign-work-1',
+          sourceDigest: sourceDigestAB,
+        });
+        store.putSharedRun(newerSource);
+        expect(() =>
+          jobs.upsertPendingVerificationJobInTx(newerSource, scope, derived, snapshot, now),
+        ).toThrow(/drifted/i);
       } finally {
         close();
       }

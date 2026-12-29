@@ -64,6 +64,8 @@ import {
   type InboxEntry,
   type RunTaskCounts,
   type Store,
+  type StoredAttemptSource,
+  type StoredPublication,
   type StoredRunGitState,
   type StoredSlotQuota,
 } from '../store';
@@ -1796,6 +1798,76 @@ export class SqliteStore implements Store {
       `SELECT ${TASK_ATTEMPT_GIT_COLUMNS} FROM task_attempt_git
         WHERE tenant_id = ? AND crew_run_id = ? ORDER BY task_id, attempt`,
     ).all(tenantId, crewRunId) as TaskAttemptGitRecord[];
+  }
+
+  getAttemptSource(
+    tenantId: string,
+    runId: string,
+    taskId: string,
+    attempt: number,
+  ): StoredAttemptSource | undefined {
+    return this.stmt(
+      `SELECT s.assignment_id AS assignmentId, s.source_digest AS sourceDigest,
+          g.reviewed_sha AS reviewedSha
+        FROM pool_attempt_source s
+        JOIN task_attempt_git g USING (tenant_id, crew_run_id, task_id, attempt)
+        WHERE s.tenant_id = ? AND s.crew_run_id = ? AND s.task_id = ? AND s.attempt = ?`,
+    ).get(tenantId, runId, taskId, attempt) as StoredAttemptSource | undefined;
+  }
+
+  putAttemptSource(
+    tenantId: string,
+    runId: string,
+    taskId: string,
+    attempt: number,
+    source: Pick<StoredAttemptSource, 'assignmentId' | 'sourceDigest'>,
+  ): void {
+    assertCrewMutationAllowed();
+    this.stmt(
+      `INSERT INTO pool_attempt_source
+        (tenant_id, crew_run_id, task_id, attempt, assignment_id, source_digest)
+        VALUES (@tenantId, @runId, @taskId, @attempt, @assignmentId, @sourceDigest)
+        ON CONFLICT(tenant_id, crew_run_id, task_id, attempt) DO UPDATE SET
+          assignment_id = excluded.assignment_id, source_digest = excluded.source_digest`,
+    ).run({ ...source, tenantId, runId, taskId, attempt });
+  }
+
+  getPublication(
+    tenantId: string,
+    runId: string,
+    taskId: string,
+    attempt: number,
+  ): StoredPublication | undefined {
+    return this.stmt(
+      `SELECT scope_id AS scopeId, crew_run_id AS runId, task_id AS taskId, attempt,
+          assignment_id AS assignmentId, source_digest AS sourceDigest, base_sha AS baseSha,
+          reviewed_sha AS reviewedSha, integrated_sha AS integratedSha, state, updated_at AS updatedAt
+        FROM pool_publication_intent
+        WHERE tenant_id = ? AND crew_run_id = ? AND task_id = ? AND attempt = ?`,
+    ).get(tenantId, runId, taskId, attempt) as StoredPublication | undefined;
+  }
+
+  putPublication(tenantId: string, record: StoredPublication): void {
+    assertCrewMutationAllowed();
+    this.stmt(
+      `INSERT INTO pool_publication_intent
+        (tenant_id, scope_id, crew_run_id, task_id, attempt, assignment_id, source_digest,
+          base_sha, reviewed_sha, integrated_sha, state, updated_at)
+        VALUES (@tenantId, @scopeId, @runId, @taskId, @attempt, @assignmentId, @sourceDigest,
+          @baseSha, @reviewedSha, @integratedSha, @state, @updatedAt)
+        ON CONFLICT(tenant_id, crew_run_id, task_id, attempt) DO UPDATE SET
+          assignment_id = excluded.assignment_id, integrated_sha = excluded.integrated_sha,
+          state = excluded.state, updated_at = excluded.updated_at`,
+    ).run({ ...record, tenantId });
+  }
+
+  listPublications(tenantId: string): StoredPublication[] {
+    return this.stmt(
+      `SELECT scope_id AS scopeId, crew_run_id AS runId, task_id AS taskId, attempt,
+          assignment_id AS assignmentId, source_digest AS sourceDigest, base_sha AS baseSha,
+          reviewed_sha AS reviewedSha, integrated_sha AS integratedSha, state, updated_at AS updatedAt
+        FROM pool_publication_intent WHERE tenant_id = ? ORDER BY crew_run_id, task_id, attempt`,
+    ).all(tenantId) as StoredPublication[];
   }
 
   upsertSlotQuotaState(tenantId: string, nodeId: string, quota: QuotaWindowState): void {
