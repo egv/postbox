@@ -27,6 +27,7 @@ import {
   coordinationIdentity,
   sameBulletinBatch,
 } from './shared-coordination-queue';
+import { pendingPeerPreparations } from './shared-cross-crew-dependencies';
 import {
   activeWaitingCandidateForTask,
   evaluateWaitingCandidateBaseAuthoritySync,
@@ -145,6 +146,8 @@ type LeasesStore = Pick<
   | 'listSharedRuns'
   | 'transaction'
   | 'getCrossCrewPact'
+  | 'listCrossCrewDependencies'
+  | 'getRunGitState'
   | 'getTask'
   | 'updateTask'
   | 'listTasks'
@@ -707,6 +710,11 @@ export class SharedLeases<AssignmentView> {
           task = this.store.getTask(this.tenantId, input.taskId);
           if (!task || task.attempt !== input.expectedAttempt)
             throw new PostboxError('STALE_ASSIGNMENT', 'task attempt changed');
+          if (
+            input.kind === 'work' &&
+            pendingPeerPreparations(this.store, context.metadata, context.scope, task).length
+          )
+            throw new PostboxError('DEPENDENCY_BLOCKED', 'confirmed peer Git preparation required');
           if (resumingWc) {
             if (
               (resumingWc.resumeState !== 'checks_passed' &&

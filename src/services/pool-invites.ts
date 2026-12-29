@@ -40,6 +40,7 @@ import {
   type PoolAssignmentFailureResult,
   type PoolGitStateInput,
   type PoolGitStateResult,
+  type PoolPeerPreparationRequirement,
   type PoolInviteCreated,
   type PoolJoinConfig,
   type PoolJoinResult,
@@ -81,10 +82,12 @@ import {
   type VerificationTargetIdentity,
 } from '../domain/shared';
 import type { Task } from '../domain/types';
+import type { CrossCrewDependency } from '../domain/cross-crew';
 import type {
   ContributorPoolNodeView,
   PoolInvite,
   ProviderDriverId,
+  PeerGitPreparation,
   QuotaWindowState,
 } from '../domain/wave1-types';
 import { hashToken } from '../http/auth';
@@ -115,6 +118,7 @@ import {
   type WaitingCandidateBaseAuthorityParams,
 } from './shared';
 import type { WakeupRegistry } from './wakeup';
+import { affectedCrossCrewDependencies } from './shared/shared-cross-crew-dependencies';
 
 type VerifiedIdentity = { githubUserId: string; githubLogin: string };
 
@@ -390,9 +394,31 @@ async function verifyPublicationTip(
   previousTips: string[],
   config?: string,
 ): Promise<string> {
-  if (!/^[A-Za-z0-9_-]+$/.test(intent.runId))
+  const ancestry: Array<[string, string]> = [
+    [intent.baseSha, intent.reviewedSha],
+    [intent.reviewedSha, input.integratedSha],
+  ];
+  if (intent.integratedSha) ancestry.push([intent.integratedSha, input.integratedSha]);
+  return verifyRemoteRunTip(
+    remote,
+    intent.runId,
+    ancestry,
+    [input.integratedSha, ...previousTips],
+    config,
+  );
+}
+
+/** Verify receipts against the fetched remote, never a contributor's local repository. */
+async function verifyRemoteRunTip(
+  remote: string,
+  runId: string,
+  ancestry: Array<[string, string]>,
+  requiredTips: string[],
+  config?: string,
+): Promise<string> {
+  if (!/^[A-Za-z0-9_-]+$/.test(runId))
     throw new PostboxError('BAD_REQUEST', 'invalid Git run branch identifier');
-  const ref = `refs/heads/postbox/run-${intent.runId}`;
+  const ref = `refs/heads/postbox/run-${runId}`;
   const scratch = await mkdtemp(join(tmpdir(), 'postbox-confirm-'));
   try {
     let observed: string;
@@ -418,14 +444,10 @@ async function verifyPublicationTip(
     } catch {
       throw new PostboxError('EXTERNAL_UNAVAILABLE', 'could not verify the remote run branch');
     }
-    const ancestry: Array<[string, string]> = [
-      [intent.baseSha, intent.reviewedSha],
-      [intent.reviewedSha, input.integratedSha],
-      [input.integratedSha, observed],
-      ...previousTips.map((sha): [string, string] => [sha, observed]),
-    ];
-    if (intent.integratedSha) ancestry.push([intent.integratedSha, input.integratedSha]);
-    for (const [ancestor, descendant] of ancestry) {
+    for (const [ancestor, descendant] of [
+      ...ancestry,
+      ...requiredTips.map((sha): [string, string] => [sha, observed]),
+    ]) {
       if (!(await gitIsAncestor(scratch, ancestor, descendant).catch(() => false)))
         throw new PostboxError('CONFLICT', 'Git ancestry does not verify the publication receipt');
     }
@@ -1447,6 +1469,12 @@ export class PoolInvitesService {
   async gitState(bearer: string | undefined, raw: unknown): Promise<PoolGitStateResult> {
     let credential = this.credential(bearer);
     const input = parsePoolInviteInput(poolInviteContract.gitState.inputSchema, raw);
+    if (
+      input.action === 'prepare_peer' ||
+      input.action === 'confirm_peer' ||
+      input.action === 'conflict_peer'
+    )
+      return this.peerPreparation(bearer, input);
     const { database, store } = this.options;
     const runScope = (now: number) => {
       const { scope, allows } = this.contributorSession(credential, input, now);
@@ -1813,9 +1841,21 @@ export class PoolInvitesService {
       }
 
       const result: PoolGitStateResult = {
-        run: pin ? { baseBranch: pin.baseBranch, baseSha: pin.baseSha } : null,
+        run: pin
+          ? {
+              baseBranch: pin.baseBranch,
+              baseSha: pin.baseSha,
+              integrationBranch: pin.integrationBranch,
+              integrationSha: pin.integrationSha,
+            }
+          : null,
         previousReviewedSha: null,
         previousEvidence: null,
+        preparationRequirements: this.peerPreparationRequirements(
+          scope,
+          input.runId,
+          'taskId' in input ? input.taskId : undefined,
+        ),
       };
       if (input.action === 'record_attempt') {
         const { assignment } = this.currentAssignment(credential, input, now.getTime());
@@ -1879,6 +1919,246 @@ export class PoolInvitesService {
 
   private getRunPin(runId: string) {
     return this.options.store.getRunGitState(this.tenantId, runId);
+  }
+
+  private peerPreparationRequirements(
+    scope: SharedScopeRecord,
+    runId: string,
+    taskId?: string,
+  ): PoolPeerPreparationRequirement[] {
+    const { store } = this.options;
+    const metadata = store.getSharedRun(this.tenantId, runId)!;
+    const task = taskId === undefined ? undefined : store.getTask(this.tenantId, taskId);
+    if (taskId !== undefined && (!task || task.crewRunId !== runId))
+      throw new PostboxError('NOT_FOUND', 'task not found in the scoped run');
+    const pin = this.getRunPin(runId);
+    return affectedCrossCrewDependencies(store, metadata, scope, task)
+      .filter((dep) => dep.state === 'satisfied' && dep.gitMode === 'rebase_onto_peer')
+      .map((dep) => {
+        const receipt = pin?.peerPreparations?.find(
+          (entry) =>
+            entry.depId === dep.depId &&
+            entry.satisfiedSha === dep.satisfiedSha &&
+            (entry.state === 'confirmed' || entry.expectedIntegrationSha === pin.integrationSha),
+        );
+        return {
+          depId: dep.depId,
+          upstreamRunId: dep.upstreamRunId,
+          ...(dep.dependentTaskId === undefined ? {} : { dependentTaskId: dep.dependentTaskId }),
+          ...(dep.satisfiedSha === undefined ? {} : { satisfiedSha: dep.satisfiedSha }),
+          ...(dep.satisfiedBranch === undefined ? {} : { satisfiedBranch: dep.satisfiedBranch }),
+          ...(pin
+            ? { expectedIntegrationSha: receipt?.expectedIntegrationSha ?? pin.integrationSha }
+            : {}),
+          state: receipt?.state ?? 'required',
+          ...(receipt?.integratedSha ? { integratedSha: receipt.integratedSha } : {}),
+          ...(receipt?.conflictingPaths ? { conflictingPaths: receipt.conflictingPaths } : {}),
+        };
+      });
+  }
+
+  private peerPreparationResult(scope: SharedScopeRecord, runId: string): PoolGitStateResult {
+    const pin = this.getRunPin(runId)!;
+    return {
+      run: {
+        baseBranch: pin.baseBranch,
+        baseSha: pin.baseSha,
+        integrationBranch: pin.integrationBranch,
+        integrationSha: pin.integrationSha,
+      },
+      previousReviewedSha: null,
+      previousEvidence: null,
+      preparationRequirements: this.peerPreparationRequirements(scope, runId),
+    };
+  }
+
+  private wakePeerPreparation(scopeId: string, metadata: SharedRunRecord): void {
+    const { store, wakeup } = this.options;
+    store.afterCommit(() => {
+      if (metadata.coordination) wakeup?.signal(metadata.coordination.coordinatorActorId);
+      for (const session of store.listSharedSessions(this.tenantId, scopeId))
+        wakeup?.signal(session.actorId);
+    });
+  }
+
+  private recordPeerPreparationConflict(
+    scope: SharedScopeRecord,
+    metadata: SharedRunRecord,
+    dependency: CrossCrewDependency,
+    preparation: PeerGitPreparation,
+  ): void {
+    const summary =
+      `Git preparation conflict for dependency ${dependency.depId}: ${preparation.conflictingPaths!.join(', ')}`.slice(
+        0,
+        4096,
+      );
+    metadata.reconciliation ??= { decisions: {} };
+    metadata.reconciliation.decisions[`git-preparation:${dependency.depId}`] = summary;
+    // Queue durable coordination input so waking planners leads to replanning.
+    // The full path list stays in the receipt; the bulletin is bounded.
+    const bulletin = {
+      bulletinId: newId(),
+      scopeId: scope.scopeId,
+      sourceRunId: dependency.upstreamRunId,
+      targetRunId: metadata.runId,
+      kind: 'merge_conflict_detected' as const,
+      summary: summary.slice(0, 1024),
+      paths: preparation.conflictingPaths!.filter((path) => path.length <= 128).slice(0, 8),
+      createdAt: preparation.updatedAt,
+    };
+    metadata.pendingBulletins = [
+      ...(metadata.pendingBulletins ?? metadata.bulletins?.entries ?? []),
+      bulletin,
+    ];
+    this.options.store.putSharedRun(metadata);
+    this.wakePeerPreparation(scope.scopeId, metadata);
+  }
+
+  private async peerPreparation(
+    bearer: string | undefined,
+    input: Extract<
+      PoolGitStateInput,
+      { action: 'prepare_peer' | 'confirm_peer' | 'conflict_peer' }
+    >,
+  ): Promise<PoolGitStateResult> {
+    const { store } = this.options;
+    const read = () => {
+      const { scope, allows } = this.contributorSession(
+        this.credential(bearer),
+        input,
+        this.clock.now().getTime(),
+      );
+      if (!allows('planner') && !allows('worker') && !allows('reviewer'))
+        throw new PostboxError('FORBIDDEN', 'planning, work, or review authority required');
+      const metadata = store.getSharedRun(this.tenantId, input.runId);
+      const run = store.getCrewRun(this.tenantId, input.runId);
+      if (metadata?.scopeId !== scope.scopeId || !run)
+        throw new PostboxError('NOT_FOUND', 'run not found in the scoped pool');
+      // Completed runs may acquire a late peer dependency while their delivery PR is open.
+      if (metadata.reconciliation?.blocked || ['failed', 'stopped'].includes(run.state))
+        throw new PostboxError('CONFLICT', 'run is unavailable for Git preparation');
+      const dependency = store.getCrossCrewDependency(this.tenantId, scope.scopeId, input.depId);
+      if (
+        !dependency ||
+        dependency.dependentRunId !== input.runId ||
+        dependency.gitMode !== 'rebase_onto_peer' ||
+        dependency.state !== 'satisfied' ||
+        dependency.satisfiedSha !== input.satisfiedSha
+      )
+        throw new PostboxError('CONFLICT', 'matching satisfied peer dependency required');
+      const pin = this.getRunPin(input.runId);
+      if (!pin) throw new PostboxError('CONFLICT', 'pinned run required for Git preparation');
+      const existing = pin.peerPreparations?.find((entry) => entry.depId === input.depId);
+      if (
+        existing?.state === 'confirmed' &&
+        existing.satisfiedSha === input.satisfiedSha &&
+        existing.expectedIntegrationSha !== input.expectedIntegrationSha
+      )
+        throw new PostboxError('CONFLICT', 'peer preparation is already confirmed for another tip');
+      const receipt =
+        existing?.satisfiedSha === input.satisfiedSha &&
+        existing.expectedIntegrationSha === input.expectedIntegrationSha
+          ? existing
+          : undefined;
+      if (input.action !== 'prepare_peer' && !receipt)
+        throw new PostboxError('CONFLICT', 'matching peer preparation required');
+      if (receipt?.state !== 'confirmed' && pin.integrationSha !== input.expectedIntegrationSha)
+        throw new PostboxError('CONFLICT', 'downstream integration tip changed before preparation');
+      return {
+        scope,
+        metadata,
+        dependency,
+        pin,
+        receipt,
+        tips: this.publicationHistory(input.runId),
+      };
+    };
+    if (input.action !== 'confirm_peer')
+      return store.transaction(() => {
+        const { scope, metadata, dependency, pin, receipt } = read();
+        if (input.action === 'prepare_peer' && receipt)
+          return this.peerPreparationResult(scope, input.runId);
+        if (receipt?.state === 'confirmed')
+          throw new PostboxError('CONFLICT', 'peer preparation already confirmed');
+        const conflictingPaths =
+          input.action === 'conflict_peer' ? [...input.conflictingPaths].sort() : undefined;
+        if (
+          receipt?.state === 'conflict' &&
+          canonicalCrewPayload(receipt.conflictingPaths) === canonicalCrewPayload(conflictingPaths)
+        )
+          return this.peerPreparationResult(scope, input.runId);
+        const preparation: PeerGitPreparation = {
+          depId: input.depId,
+          satisfiedSha: input.satisfiedSha,
+          expectedIntegrationSha: input.expectedIntegrationSha,
+          state: input.action === 'prepare_peer' ? 'prepared' : 'conflict',
+          ...(conflictingPaths ? { conflictingPaths } : {}),
+          updatedAt: this.clock.now().toISOString(),
+        };
+        store.upsertRunGitState({
+          ...pin,
+          peerPreparations: [
+            ...(pin.peerPreparations ?? []).filter((entry) => entry.depId !== input.depId),
+            preparation,
+          ],
+          updatedAt: preparation.updatedAt,
+        });
+        if (preparation.state === 'conflict')
+          this.recordPeerPreparationConflict(scope, metadata, dependency, preparation);
+        return this.peerPreparationResult(scope, input.runId);
+      });
+
+    const before = store.transaction(read);
+    if (
+      before.receipt?.state === 'confirmed' &&
+      before.receipt.integratedSha !== input.integratedSha
+    )
+      throw new PostboxError('CONFLICT', 'peer confirmation does not match the recorded revision');
+    const observed = await verifyRemoteRunTip(
+      await this.verifiedPublicationRemote(before.scope),
+      input.runId,
+      [
+        [input.satisfiedSha, input.integratedSha],
+        [input.expectedIntegrationSha, input.integratedSha],
+      ],
+      [input.integratedSha, ...before.tips],
+      this.options.publicationGitConfig,
+    );
+    return store.transaction(() => {
+      const current = read();
+      // Recheck authority and history after asynchronous remote verification.
+      if (
+        current.scope.revision !== before.scope.revision ||
+        canonicalCrewPayload(current.dependency) !== canonicalCrewPayload(before.dependency) ||
+        canonicalCrewPayload(current.pin) !== canonicalCrewPayload(before.pin) ||
+        canonicalCrewPayload(current.tips) !== canonicalCrewPayload(before.tips)
+      )
+        throw new PostboxError('CONFLICT', 'Git preparation authority changed during verification');
+      const { scope, metadata, pin, receipt } = current;
+      if (receipt!.state === 'confirmed' && pin.integrationSha === observed)
+        return this.peerPreparationResult(scope, input.runId);
+      const at = this.clock.now().toISOString();
+      const preparation: PeerGitPreparation =
+        receipt!.state === 'confirmed'
+          ? receipt!
+          : { ...receipt!, state: 'confirmed', integratedSha: input.integratedSha, updatedAt: at };
+      delete preparation.conflictingPaths;
+      store.upsertRunGitState({
+        ...pin,
+        integrationSha: observed,
+        peerPreparations: [
+          ...(pin.peerPreparations ?? []).filter((entry) => entry.depId !== input.depId),
+          preparation,
+        ],
+        updatedAt: at,
+      });
+      if (metadata.reconciliation?.decisions[`git-preparation:${input.depId}`]) {
+        delete metadata.reconciliation.decisions[`git-preparation:${input.depId}`];
+        store.putSharedRun(metadata);
+      }
+      this.wakePeerPreparation(scope.scopeId, metadata);
+      return this.peerPreparationResult(scope, input.runId);
+    });
   }
 
   private getAttemptSource(target: PublicationTarget): AttemptSource | undefined {

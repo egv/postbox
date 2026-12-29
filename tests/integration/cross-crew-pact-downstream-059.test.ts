@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CrossCrewDependency, CrossCrewPact } from '../../src/domain/cross-crew';
 import type { SharedCredential, SharedInvitationRecord } from '../../src/domain/shared';
+import type { SharedRunContext } from '../../src/services/shared/shared-context';
 import type { SharedDelivery } from '../../src/services/shared/shared-delivery';
 import type { SharedInvitations } from '../../src/services/shared/shared-invitations';
 import type { SharedPlacement } from '../../src/services/shared/shared-placement';
@@ -28,6 +29,19 @@ describe.each(['memory', 'sqlite'] as const)('%s downstream pact sequencing', (k
   let request = 0;
   beforeEach(async () => {
     h = await pactHarness(kind);
+    for (const [runId, integrationSha] of [
+      [h.older, 'b'.repeat(40)],
+      [h.newer, 'a'.repeat(40)],
+    ] as const)
+      h.store.upsertRunGitState({
+        tenantId: tenant,
+        crewRunId: runId,
+        baseBranch: 'main',
+        baseSha: 'a'.repeat(40),
+        integrationBranch: `postbox/run-${runId}`,
+        integrationSha,
+        updatedAt: h.clock.now().toISOString(),
+      });
     h.config.artifactOrigins = ['https://artifacts.invalid'];
     reviewer = {
       ...h.config.credentials.find((credential) => credential.id === 'contributor')!,
@@ -64,6 +78,44 @@ describe.each(['memory', 'sqlite'] as const)('%s downstream pact sequencing', (k
   afterEach(async () => h?.close());
 
   const metadata = (runId: string) => h.store.getSharedRun(tenant, runId)!;
+  function confirmPeerPreparation() {
+    const dependency = h.store
+      .listCrossCrewDependencies(tenant, 'scope')
+      .find((row) => row.dependentRunId === h.newer && row.state === 'satisfied')!;
+    expect(dependency.satisfiedSha).toBe('b'.repeat(40));
+    const pin = h.store.getRunGitState(tenant, h.newer)!;
+    h.store.upsertRunGitState({
+      ...pin,
+      integrationSha: 'c'.repeat(40),
+      peerPreparations: [
+        {
+          depId: dependency.depId,
+          satisfiedSha: dependency.satisfiedSha!,
+          expectedIntegrationSha: pin.integrationSha,
+          state: 'confirmed',
+          integratedSha: 'c'.repeat(40),
+          updatedAt: h.clock.now().toISOString(),
+        },
+      ],
+    });
+  }
+  function refresh(runId: string) {
+    const internal = h.service as unknown as {
+      boundRun(credential: SharedCredential, runId: string): SharedRunContext;
+      refreshReady(
+        credential: SharedCredential,
+        context: SharedRunContext,
+        correlationId: string,
+        operation: 'reconcile',
+      ): void;
+    };
+    const credential = h.config.credentials.find((entry) => entry.id === 'operator')!;
+    h.store.transaction(() => {
+      const context = internal.boundRun(credential, runId);
+      internal.refreshReady(credential, context, 'prepared-peer', 'reconcile');
+      h.store.putSharedRun(context.metadata);
+    });
+  }
   const invite = (runId: string, key: string, kind: 'work' | 'review' = 'work') =>
     metadata(runId).coordination!.invitations.find(
       (row) => row.kind === kind && row.taskId === h.taskId(runId, key) && row.state === 'active',
@@ -210,6 +262,14 @@ describe.each(['memory', 'sqlite'] as const)('%s downstream pact sequencing', (k
       expect(h.store.listCrossCrewDependencies(tenant, 'scope')[0]!.state).toBe('satisfied');
       if (!integrationWorker) {
         expect(invite(h.newer, 'integration')).toBeDefined();
+        await expect(claim(h.newer, 'integration')).rejects.toMatchObject({
+          code: 'DEPENDENCY_BLOCKED',
+        });
+      }
+      expect(h.store.getCrewRun(tenant, h.newer)!.state).not.toBe('done');
+      confirmPeerPreparation();
+      refresh(h.newer);
+      if (!integrationWorker) {
         await finish(h.newer, 'integration');
       }
       expect(h.store.getCrewRun(tenant, h.newer)!.state).toBe('done');
@@ -219,48 +279,57 @@ describe.each(['memory', 'sqlite'] as const)('%s downstream pact sequencing', (k
     },
   );
 
-  it('gates QA only on live cross-crew waits while ordinary work prerequisites remain unfinished', () => {
-    const record = metadata(h.newer);
-    record.qaState = 'in_qa';
-    record.qaAttempt = 0;
-    record.reviewedIntegrationSha = 'a'.repeat(40);
-    const invitation: SharedInvitationRecord = {
-      messageId: 'qa-invitation',
-      mailboxActorId: 'qa-mailbox',
-      kind: 'qa',
-      state: 'active',
-      eligibilityGeneration: 0,
-      attempt: 0,
-      reviewedIntegrationSha: record.reviewedIntegrationSha,
-    };
-    const placement = (h.service as unknown as { placement: SharedPlacement }).placement;
-    const eligible = () =>
-      placement.eligible(
-        reviewer,
-        h.store.getSharedSession(tenant, reviewSession.sessionId)!,
-        h.store.getSharedScope(tenant, 'scope')!,
-        record,
-        invitation,
-      );
-    expect(h.store.listTasks(h.newer).some((task) => task.state !== 'completed')).toBe(true);
-    expect(eligible()).toBe(true);
-    const dependency: CrossCrewDependency = {
-      tenantId: tenant,
-      scopeId: 'scope',
-      depId: 'qa-sequence',
-      dependentRunId: h.newer,
-      dependentTaskId: h.taskId(h.newer),
-      upstreamRunId: h.older,
-      gitMode: 'rebase_onto_peer',
-      state: 'waiting',
-      createdAt: h.clock.now().toISOString(),
-      updatedAt: h.clock.now().toISOString(),
-    };
-    for (const state of ['waiting', 'upstream_failed', 'satisfied', 'cancelled'] as const) {
-      h.store.putCrossCrewDependency({ ...dependency, state });
-      expect(eligible(), state).toBe(state === 'satisfied' || state === 'cancelled');
-    }
-  });
+  it.each(['wait_only', 'rebase_onto_peer'] as const)(
+    'gates QA on %s readiness while ordinary work remains unfinished',
+    (gitMode) => {
+      const record = metadata(h.newer);
+      record.qaState = 'in_qa';
+      record.qaAttempt = 0;
+      record.reviewedIntegrationSha = 'a'.repeat(40);
+      const invitation: SharedInvitationRecord = {
+        messageId: 'qa-invitation',
+        mailboxActorId: 'qa-mailbox',
+        kind: 'qa',
+        state: 'active',
+        eligibilityGeneration: 0,
+        attempt: 0,
+        reviewedIntegrationSha: record.reviewedIntegrationSha,
+      };
+      const placement = (h.service as unknown as { placement: SharedPlacement }).placement;
+      const eligible = () =>
+        placement.eligible(
+          reviewer,
+          h.store.getSharedSession(tenant, reviewSession.sessionId)!,
+          h.store.getSharedScope(tenant, 'scope')!,
+          record,
+          invitation,
+        );
+      expect(h.store.listTasks(h.newer).some((task) => task.state !== 'completed')).toBe(true);
+      expect(eligible()).toBe(true);
+      const dependency: CrossCrewDependency = {
+        tenantId: tenant,
+        scopeId: 'scope',
+        depId: 'qa-sequence',
+        dependentRunId: h.newer,
+        dependentTaskId: h.taskId(h.newer),
+        upstreamRunId: h.older,
+        gitMode,
+        state: 'waiting',
+        satisfiedSha: 'b'.repeat(40),
+        createdAt: h.clock.now().toISOString(),
+        updatedAt: h.clock.now().toISOString(),
+      };
+      for (const state of ['waiting', 'upstream_failed', 'satisfied', 'cancelled'] as const) {
+        h.store.putCrossCrewDependency({ ...dependency, state });
+        expect(eligible(), state).toBe(
+          state === 'cancelled' || (state === 'satisfied' && gitMode === 'wait_only'),
+        );
+      }
+      h.store.putCrossCrewDependency({ ...dependency, state: 'satisfied' });
+      if (gitMode === 'rebase_onto_peer') confirmPeerPreparation();
+      expect(eligible()).toBe(true);
+    },
+  );
 
   it.each(['before merge', 'during merge authorization'] as const)(
     'defers an existing delivery PR when fallback attaches a dependency %s',
@@ -331,6 +400,9 @@ describe.each(['memory', 'sqlite'] as const)('%s downstream pact sequencing', (k
       await finish(h.older, 'independent');
       await finish(h.older, 'integration');
       expect(h.store.listCrossCrewDependencies(tenant, 'scope')[0]!.state).toBe('satisfied');
+      await reconcile();
+      expect(mergeWrite).not.toHaveBeenCalled();
+      confirmPeerPreparation();
       await reconcile();
       expect(mergeWrite).toHaveBeenCalledOnce();
       expect(metadata(h.newer).deliveryPr!.mergedAt).toBe(h.clock.now().toISOString());

@@ -347,7 +347,7 @@ export class SharedService {
       leaseExpired: (assignment) => this.leases.leaseExpired(assignment),
       questionBlocks: (metadata, taskId) => this.questionBlocks(metadata, taskId),
       prerequisites: (metadata, scope, task, tasks) =>
-        this.prerequisites(metadata, scope, task, tasks),
+        this.prerequisites(metadata, scope, task, tasks, true),
       accepted: (metadata, scope, task) => this.accepted(metadata, scope, task),
       outcomeFor: (metadata, task) => this.outcomeFor(metadata, task),
       workspaceKey: (kind, taskId) => this.leases.workspaceKey(kind, taskId),
@@ -628,7 +628,9 @@ export class SharedService {
             correlationId,
             operation,
           ),
-        prerequisites: (metadata, scope, task) => this.prerequisites(metadata, scope, task),
+        // Invitations also prompt runners to prepare peer Git history before claiming work.
+        prerequisites: (metadata, scope, task) =>
+          this.prerequisites(metadata, scope, task, undefined, true),
         publishInvitation: (credential, context, kind, correlationId, operation, task) =>
           this.publishInvitation(credential, context, kind, correlationId, operation, task),
         outcomeFor: (metadata, task) => this.outcomeFor(metadata, task),
@@ -2767,10 +2769,14 @@ export class SharedService {
     scope: SharedScopeRecord,
     task: Task,
     tasks: Task[] = this.store.listTasks(task.crewRunId),
+    allowUnpreparedPeers = false,
   ): boolean {
     if (this.questionBlocks(metadata, task.id)) return false;
     if (this.crossCrewRuntime.taskHeldByPact(metadata, scope, task.id)) return false;
-    if (blockingCrossCrewDependencies(this.store, metadata, scope, task, tasks).length)
+    if (
+      blockingCrossCrewDependencies(this.store, metadata, scope, task, tasks, allowUnpreparedPeers)
+        .length
+    )
       return false;
     if (
       this.planning
