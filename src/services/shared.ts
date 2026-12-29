@@ -347,7 +347,7 @@ export class SharedService {
       leaseExpired: (assignment) => this.leases.leaseExpired(assignment),
       questionBlocks: (metadata, taskId) => this.questionBlocks(metadata, taskId),
       prerequisites: (metadata, scope, task, tasks) =>
-        this.prerequisites(metadata, scope, task, tasks),
+        this.prerequisites(metadata, scope, task, tasks, true),
       accepted: (metadata, scope, task) => this.accepted(metadata, scope, task),
       outcomeFor: (metadata, task) => this.outcomeFor(metadata, task),
       workspaceKey: (kind, taskId) => this.leases.workspaceKey(kind, taskId),
@@ -571,6 +571,8 @@ export class SharedService {
       github: () => this.github(),
       accepted: (metadata, scope, task) => this.accepted(metadata, scope, task),
       held: (assignment) => this.held(assignment),
+      fenceAssignment: (context, assignment, reason, at, workspace) =>
+        this.fenceAssignment(context, assignment, reason, at, workspace),
       outcomeFor: (metadata, task) => this.outcomeFor(metadata, task),
       decisionsDigest: (metadata) => this.decisionsDigest(metadata),
       effectiveQaStage: (metadata, scope, taskCount) =>
@@ -628,7 +630,9 @@ export class SharedService {
             correlationId,
             operation,
           ),
-        prerequisites: (metadata, scope, task) => this.prerequisites(metadata, scope, task),
+        // Invitations also prompt runners to prepare peer Git history before claiming work.
+        prerequisites: (metadata, scope, task) =>
+          this.prerequisites(metadata, scope, task, undefined, true),
         publishInvitation: (credential, context, kind, correlationId, operation, task) =>
           this.publishInvitation(credential, context, kind, correlationId, operation, task),
         outcomeFor: (metadata, task) => this.outcomeFor(metadata, task),
@@ -2767,10 +2771,14 @@ export class SharedService {
     scope: SharedScopeRecord,
     task: Task,
     tasks: Task[] = this.store.listTasks(task.crewRunId),
+    allowUnpreparedPeers = false,
   ): boolean {
     if (this.questionBlocks(metadata, task.id)) return false;
     if (this.crossCrewRuntime.taskHeldByPact(metadata, scope, task.id)) return false;
-    if (blockingCrossCrewDependencies(this.store, metadata, scope, task, tasks).length)
+    if (
+      blockingCrossCrewDependencies(this.store, metadata, scope, task, tasks, allowUnpreparedPeers)
+        .length
+    )
       return false;
     if (
       this.planning
@@ -6024,6 +6032,12 @@ export class SharedService {
       throw new PostboxError('NOT_FOUND', 'assignment not found');
     }
     return this.replay(credential, 'recover', { ...input, scopeId: context.scope.scopeId }, () => {
+      if (this.leases.releaseIsolatedQaQuarantine(context, assignment, credential, input))
+        return this.status(credential, {
+          contractVersion: '1.0',
+          correlationId: input.correlationId,
+          runId: input.runId,
+        });
       const detachedReason =
         assignment.state === 'fenced' && !assignment.recoveredByRequestId
           ? context.coordination.quarantines.find(
@@ -6031,7 +6045,9 @@ export class SharedService {
             )?.reason
           : undefined;
       const questionQuarantine = detachedReason === waitingOnAuthor;
-      const qaQuarantine = assignment.kind === 'qa' && detachedReason === 'REVIEWER_MODIFIED_TREE';
+      const qaQuarantine =
+        assignment.kind === 'qa' &&
+        (detachedReason === 'REVIEWER_MODIFIED_TREE' || detachedReason === 'integration_changed');
       if (!this.held(assignment) && !qaQuarantine && !questionQuarantine)
         throw new PostboxError('STALE_ASSIGNMENT', 'only unresolved assignments may recover');
       if (
