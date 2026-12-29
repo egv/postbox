@@ -227,7 +227,11 @@ describe.each(['memory', 'sqlite'] as const)('%s pool coordinator gates', (kind)
       action: 'pin_run',
     });
     expect(pin.statusCode, pin.body).toBe(200);
-    expect(pin.json().run).toEqual(remoteBase);
+    expect(pin.json().run).toEqual({
+      ...remoteBase,
+      integrationBranch: git.branch,
+      integrationSha: remoteBase.baseSha,
+    });
 
     const advancedSha = git.advanceMain();
     if (kind === 'sqlite') {
@@ -243,7 +247,11 @@ describe.each(['memory', 'sqlite'] as const)('%s pool coordinator gates', (kind)
       action: 'pin_run',
     });
     expect(repin.statusCode, repin.body).toBe(200);
-    expect(repin.json().run).toEqual(remoteBase);
+    expect(repin.json().run).toEqual({
+      ...remoteBase,
+      integrationBranch: git.branch,
+      integrationSha: remoteBase.baseSha,
+    });
   });
 
   it('requires the coordinator-configured branch for a new pin when it differs from HEAD', async () => {
@@ -268,7 +276,11 @@ describe.each(['memory', 'sqlite'] as const)('%s pool coordinator gates', (kind)
     const remoteBase = { baseBranch: 'release', baseSha: git.sibling };
     const accepted = await pool.posting(tokens.contributor, endpoint, { ...pin, ...remoteBase });
     expect(accepted.statusCode, accepted.body).toBe(200);
-    expect(accepted.json().run).toEqual(remoteBase);
+    expect(accepted.json().run).toEqual({
+      ...remoteBase,
+      integrationBranch: git.branch,
+      integrationSha: remoteBase.baseSha,
+    });
   });
 
   it('returns previous-attempt Git evidence only to the holder of the matching rework lease', async () => {
@@ -300,7 +312,11 @@ describe.each(['memory', 'sqlite'] as const)('%s pool coordinator gates', (kind)
       action: 'pin_run',
     });
     expect(pin.statusCode, pin.body).toBe(200);
-    expect(pin.json().run).toEqual(remoteBase);
+    expect(pin.json().run).toEqual({
+      ...remoteBase,
+      integrationBranch: git.branch,
+      integrationSha: remoteBase.baseSha,
+    });
     const outcome = await f.h.outcomeInput(work, 'git-state-outcome');
     const record = await pool.posting(tokens.contributor, endpoint, {
       ...session,
@@ -337,7 +353,8 @@ describe.each(['memory', 'sqlite'] as const)('%s pool coordinator gates', (kind)
     const runState = await pool.posting(tokens.other, endpoint, runOnly);
     expect(runState.statusCode, runState.body).toBe(200);
     expect(runState.json()).toEqual({
-      run: remoteBase,
+      run: { ...remoteBase, integrationBranch: git.branch, integrationSha: remoteBase.baseSha },
+      preparationRequirements: [],
       previousReviewedSha: null,
       previousEvidence: null,
     });
@@ -398,7 +415,8 @@ describe.each(['memory', 'sqlite'] as const)('%s pool coordinator gates', (kind)
     const previous = await pool.posting(tokens.other, endpoint, get);
     expect(previous.statusCode, previous.body).toBe(200);
     expect(previous.json()).toEqual({
-      run: remoteBase,
+      run: { ...remoteBase, integrationBranch: git.branch, integrationSha: remoteBase.baseSha },
+      preparationRequirements: [],
       previousAttempt: 0,
       previousReviewedSha: reviewedSha,
       previousEvidence: { sourceDigest: outcome.sourceDigest, artifacts: outcome.artifacts },

@@ -417,7 +417,12 @@ export class SharedPlacement {
   constructor(
     private readonly store: Pick<
       Store,
-      'getCrewRun' | 'listSharedSessions' | 'listTasks' | 'getTask' | 'listCrossCrewDependencies'
+      | 'getCrewRun'
+      | 'listSharedSessions'
+      | 'listTasks'
+      | 'getTask'
+      | 'listCrossCrewDependencies'
+      | 'getRunGitState'
     > &
       Partial<Pick<Store, 'getCrossCrewPact'>>,
     private readonly clock: Clock,
