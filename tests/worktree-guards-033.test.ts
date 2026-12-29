@@ -17,7 +17,11 @@ import { promisify } from 'node:util';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { sanitizeSubtaskMessage, verifyWorkerTree } from '../src/adapters/git-guards';
-import { SqliteWorktreeStateStore, WorktreeSlotPool } from '../src/adapters/worktree-slots';
+import {
+  ReleasedWorktreeSlotError,
+  SqliteWorktreeStateStore,
+  WorktreeSlotPool,
+} from '../src/adapters/worktree-slots';
 import type { WorktreeSlot } from '../src/adapters/worktree-slots';
 import { WorkerCheckError, postboxChecks } from '../src/adapters/worker-checks';
 import { SCHEMA_SQL } from '../src/store/sqlite/schema';
@@ -219,10 +223,12 @@ describe('033: an isolated worktree pool', () => {
       const review = await pool.claimReview(assignment('task'));
       if (change === 'moving HEAD') await git(review.path, 'reset', '--hard', baseSha);
       else await writeFile(join(review.path, 'untracked'), 'unsafe reviewer edit');
-      await expect(pool.completeReview(review, 'SHIP')).rejects.toHaveProperty(
-        'code',
-        'REVIEWER_MODIFIED_TREE',
-      );
+      const rejection = await pool.completeReview(review, 'SHIP').catch((error: unknown) => error);
+      expect(rejection).toBeInstanceOf(ReleasedWorktreeSlotError);
+      expect(rejection).toMatchObject({
+        code: 'REVIEWER_MODIFIED_TREE',
+        leaseId: review.leaseId,
+      });
       expect(await git(work.repositoryPath, 'rev-parse', state.integrationBranch)).toBe(baseSha);
       await expect(readFile(join(review.path, 'untracked'))).rejects.toHaveProperty(
         'code',
@@ -245,15 +251,36 @@ describe('033: an isolated worktree pool', () => {
     const review = await pool.claimReview(assignment('task'));
     await rm(join(review.path, '.git'));
     await symlink(join(remote, '.git'), join(review.path, '.git'));
-    await expect(pool.completeReview(review, 'SHIP')).rejects.toHaveProperty(
-      'code',
-      'REVIEWER_MODIFIED_TREE',
-    );
+    const rejection = await pool.completeReview(review, 'SHIP').catch((error: unknown) => error);
+    expect(rejection).toMatchObject({ code: 'REVIEWER_MODIFIED_TREE' });
+    expect(rejection).not.toBeInstanceOf(ReleasedWorktreeSlotError);
+    expect(rejection).not.toHaveProperty('leaseId');
     const retry = await pool.claimReview(assignment('task'));
     expect(retry.path).not.toBe(review.path);
     expect(await git(retry.path, 'rev-parse', 'HEAD')).toBe(reviewedSha);
     expect(await git(remote, 'rev-parse', 'HEAD')).toBe(baseSha);
     await pool.release(retry);
+  }, 15_000);
+
+  it('withholds release proof when removing a modified reviewer checkout fails', async () => {
+    await openRun();
+    const worker = await pool.claimWork(assignment('task'));
+    await commit(worker, 'changed.txt', 'worker change\n');
+    await pool.completeWork(worker);
+    const review = await pool.claimReview(assignment('task'));
+    await writeFile(join(review.path, 'untracked'), 'unsafe reviewer edit');
+    await git(review.repositoryPath, 'worktree', 'lock', review.path);
+    try {
+      const rejection = await pool.completeReview(review, 'SHIP').catch((error: unknown) => error);
+      expect(rejection).toBeInstanceOf(Error);
+      expect(rejection).not.toBeInstanceOf(ReleasedWorktreeSlotError);
+      expect(rejection).not.toHaveProperty('leaseId');
+      expect(await readFile(join(review.path, 'untracked'), 'utf8')).toBe('unsafe reviewer edit');
+      await expect(pool.verifySlot(review)).resolves.toBeUndefined();
+    } finally {
+      await git(review.repositoryPath, 'worktree', 'unlock', review.path);
+      await pool.release(review, { interrupted: true });
+    }
   }, 15_000);
 
   it('merges disjoint sibling commits and reports a conflict without advancing the run ref', async () => {

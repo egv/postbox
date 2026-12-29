@@ -2014,7 +2014,7 @@ it.each([
 ] as const)(
   'runs Claude work and pinned independent Codex review (%s)',
   async (scenario) => {
-    const f = await fixture();
+    const f = await fixture(false, { inProcess: true });
     try {
       const loseReview =
         scenario === 'lost response' || scenario === 'lost response across restart';
@@ -14979,3 +14979,131 @@ it('integrated QA full-suite precheck: output digest advances renew progressSequ
     await Promise.all([f.close(), errF.close()]);
   }
 }, 30_000);
+
+it.each(['qa', 'review'] as const)(
+  'supervisor assignment rejection replaces %s immediately and never leaves a suspect lease',
+  async (kind) => {
+    const f = await fixture(false, { inProcess: true });
+    try {
+      if (kind === 'qa') {
+        await seedQaTurnkeyFixture(f);
+      } else {
+        const worker = await f.runner(
+          'alice',
+          fakeDriver('codex', async ({ cwd }) => {
+            await writeFile(join(cwd, 'tracked.txt'), 'reviewable candidate\n');
+            return {
+              kind: 'completed',
+              sessionId: null,
+              outcome: { outcome: 'completed', delivery: 'runner' },
+            };
+          }),
+          { workerChecks: { prepare: async () => {}, verify: async () => {} } },
+        );
+        await worker.step();
+        await worker.settle();
+      }
+      let reject = true;
+      const provider = vi.fn<ProviderDriver['executeTurn']>(async () =>
+        kind === 'qa'
+          ? qaOutcome('QA_PASS')
+          : {
+              kind: 'completed',
+              sessionId: null,
+              outcome: { decision: 'SHIP', feedback: 'Verified the replacement review.' },
+            },
+      );
+      const verify = vi.fn(async () => {
+        if (kind === 'review' && reject) throw new Error('review verification precheck failed');
+      });
+      const runner = await f.runner(
+        'bob',
+        fakeDriver('codex', provider),
+        {
+          workerChecks: {
+            prepare: async () => {},
+            verify,
+            verifyQaFullSuite: async (_slot, sha) =>
+              reject
+                ? {
+                    status: 'test_failure',
+                    reviewedIntegrationSha: sha,
+                    failedStage: QA_FULL_COMMANDS[4],
+                    failingTests: ['tests/integration/shared-026.store.test.ts'],
+                  }
+                : qaPassResult(sha),
+          },
+        },
+        [kind === 'qa' ? 'qa' : 'reviewer'],
+        { maxSlots: 1, capabilities: kind === 'qa' ? ['typescript', 'qa'] : ['typescript'] },
+      );
+      await runner.step();
+      await runner.settle();
+      expect(runner.events, JSON.stringify(runner.events)).toContainEqual(
+        expect.objectContaining({ event: 'provider_result_rejected' }),
+      );
+      expect(provider).toHaveBeenCalledTimes(kind === 'qa' ? 1 : 0);
+      const rejected = f.h.store.getSharedRun(tenant, f.h.runId)!;
+      const original = rejected.coordination!.assignments.find((entry) => entry.kind === kind)!;
+      expect(original.state, JSON.stringify(runner.events)).toBe('fenced');
+      expect(original.failure).toMatchObject({ localCessationConfirmed: true });
+      const receipt = f.h.store.getSharedRequest(
+        tenant,
+        'other',
+        'assignment_failure',
+        original.failure!.requestId,
+      );
+      expect(receipt?.response).toMatchObject({
+        assignmentId: original.assignmentId,
+        requestId: original.failure!.requestId,
+        kind,
+        retryCost: 0,
+      });
+      const replacements = rejected.coordination!.invitations.filter(
+        (entry) => entry.kind === kind && entry.state === 'active',
+      );
+      expect(replacements).toHaveLength(1);
+      expect(replacements[0]).toMatchObject({
+        messageId: (receipt!.response as { replacementInvitationMessageId: string })
+          .replacementInvitationMessageId,
+        attempt: original.attempt,
+        ...(kind === 'qa'
+          ? { reviewedIntegrationSha: original.reviewedIntegrationSha }
+          : { taskId: original.taskId, sourceDigest: original.sourceDigest }),
+      });
+      expect(rejected.coordination!.quarantines).toEqual([]);
+
+      reject = false;
+      await runner.step();
+      await runner.settle();
+      const completed = f.h.store.getSharedRun(tenant, f.h.runId)!;
+      const replacementAssignments = completed.coordination!.assignments.filter(
+        (entry) => entry.kind === kind && entry.assignmentId !== original.assignmentId,
+      );
+      expect(replacementAssignments).toHaveLength(1);
+      expect(provider).toHaveBeenCalledTimes(kind === 'qa' ? 2 : 1);
+      if (kind === 'qa') {
+        expect(completed.qaReports?.at(-1)?.verdict).toBe('QA_PASS');
+      } else {
+        expect(f.h.store.listReviewsForTask(f.h.ids.a)).toMatchObject([{ decision: 'SHIP' }]);
+      }
+
+      f.h.clock.advanceMs(900_001);
+      const status = await f.h.request('status', {
+        contractVersion: '1.0',
+        correlationId: 'after-rejection',
+        runId: f.h.runId,
+      });
+      expect(status.status, JSON.stringify(status.body)).toBe(200);
+      const afterExpiry = f.h.store.getSharedRun(tenant, f.h.runId)!.coordination!;
+      expect(
+        afterExpiry.assignments.find((entry) => entry.assignmentId === original.assignmentId),
+      ).toMatchObject({ state: 'fenced', failure: original.failure });
+      expect(afterExpiry.assignments.some((entry) => entry.state === 'suspect')).toBe(false);
+      expect(afterExpiry.quarantines).toEqual([]);
+    } finally {
+      await f.close();
+    }
+  },
+  30_000,
+);
