@@ -621,6 +621,16 @@ describe.each(['memory', 'sqlite'] as const)('%s downstream pact sequencing', (k
             const oldInvitation = metadata(h.newer).coordination!.invitations.findLast(
               (entry) => entry.kind === 'qa' && entry.state === 'active',
             )!;
+            const oldQa = (await h.service.execute('claim', tokens.other, {
+              ...envelope('prior-revalidation-qa-claim'),
+              ...reviewSession,
+              runId: h.newer,
+              kind: 'qa',
+              expectedAttempt: oldAttempt,
+              expectedIntegrationSha: remotePr.headSha,
+              invitationMessageId: oldInvitation.messageId,
+              processInstanceId: 'prior-revalidation-qa-process',
+            })) as Assignment;
             await writeFile(join(directory, 'concurrent.txt'), 'later accepted publication');
             git('add', 'concurrent.txt');
             git('commit', '-m', 'concurrent publication');
@@ -646,6 +656,60 @@ describe.each(['memory', 'sqlite'] as const)('%s downstream pact sequencing', (k
                 (entry) => entry.messageId === oldInvitation.messageId,
               )!.state,
             ).toBe('retired');
+            const fenced = metadata(h.newer).coordination!.assignments.find(
+              (entry) => entry.assignmentId === oldQa.assignmentId,
+            )!;
+            expect(fenced.state).toBe('fenced');
+            expect(metadata(h.newer).coordination!.quarantines).toContainEqual({
+              assignmentId: fenced.assignmentId,
+              scopeId: fenced.scopeId,
+              poolId: fenced.poolId,
+              hostId: fenced.hostId,
+              workspaceId: fenced.workspaceId,
+              reason: 'integration_changed',
+            });
+            const executing = h.store.getCrewRun(tenant, h.newer)!;
+            for (const state of ['done', 'stopped'] as const) {
+              h.store.updateCrewRun({ ...executing, state });
+              const observeLeases = (
+                h.service as unknown as {
+                  leases: { observeLeases(record: ReturnType<typeof metadata>): void };
+                }
+              ).leases;
+              observeLeases.observeLeases(metadata(h.newer));
+              expect(metadata(h.newer).coordination!.quarantines).toContainEqual(
+                expect.objectContaining({ assignmentId: fenced.assignmentId }),
+              );
+            }
+            h.store.updateCrewRun(executing);
+            const nextInvitation = metadata(h.newer).coordination!.invitations.findLast(
+              (entry) => entry.kind === 'qa' && entry.state === 'active',
+            )!;
+            await expect(
+              h.service.execute('claim', tokens.other, {
+                ...envelope('unsafe-replacement-qa-claim'),
+                ...reviewSession,
+                runId: h.newer,
+                kind: 'qa',
+                expectedAttempt: metadata(h.newer).qaAttempt,
+                expectedIntegrationSha: remotePr.headSha,
+                invitationMessageId: nextInvitation.messageId,
+                processInstanceId: 'unsafe-replacement-qa-process',
+              }),
+            ).rejects.toMatchObject({ code: 'CAPACITY_EXCEEDED' });
+            await h.service.execute('recover', tokens.operator, {
+              ...envelope('verified-prior-qa-stop'),
+              runId: h.newer,
+              assignmentId: fenced.assignmentId,
+              expectedRevision: h.store.getCrewRevision(tenant, h.newer),
+              expectedLeaseRevision: fenced.leaseRevision,
+              proofKind: 'verified_stop',
+              proofEvidenceDigest: hash('operator verified prior QA process terminated'),
+              note: 'Verified exact superseded QA process termination before workspace reuse',
+            });
+            expect(metadata(h.newer).coordination!.quarantines).not.toContainEqual(
+              expect.objectContaining({ assignmentId: fenced.assignmentId }),
+            );
           }
           await delivery.reconcileDeliveryPullRequest(authorize, 'await-new-qa');
           expect(mergeWrite).not.toHaveBeenCalled();

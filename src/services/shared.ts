@@ -571,6 +571,8 @@ export class SharedService {
       github: () => this.github(),
       accepted: (metadata, scope, task) => this.accepted(metadata, scope, task),
       held: (assignment) => this.held(assignment),
+      fenceAssignment: (context, assignment, reason, at, workspace) =>
+        this.fenceAssignment(context, assignment, reason, at, workspace),
       outcomeFor: (metadata, task) => this.outcomeFor(metadata, task),
       decisionsDigest: (metadata) => this.decisionsDigest(metadata),
       effectiveQaStage: (metadata, scope, taskCount) =>
@@ -6037,7 +6039,9 @@ export class SharedService {
             )?.reason
           : undefined;
       const questionQuarantine = detachedReason === waitingOnAuthor;
-      const qaQuarantine = assignment.kind === 'qa' && detachedReason === 'REVIEWER_MODIFIED_TREE';
+      const qaQuarantine =
+        assignment.kind === 'qa' &&
+        (detachedReason === 'REVIEWER_MODIFIED_TREE' || detachedReason === 'integration_changed');
       if (!this.held(assignment) && !qaQuarantine && !questionQuarantine)
         throw new PostboxError('STALE_ASSIGNMENT', 'only unresolved assignments may recover');
       if (

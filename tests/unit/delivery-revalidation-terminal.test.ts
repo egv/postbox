@@ -1,0 +1,257 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { PostboxError } from '../../src/domain/errors';
+import type {
+  SharedAssignmentRecord,
+  SharedCredential,
+  SharedGitHubAdapter,
+  SharedGitHubExtendedApi,
+} from '../../src/domain/shared';
+import type { SharedRunContext } from '../../src/services/shared/shared-context';
+import type { SharedDelivery } from '../../src/services/shared/shared-delivery';
+import type { SharedLeases } from '../../src/services/shared/shared-leases';
+import { pactHarness } from '../helpers/cross-crew-pact-059';
+import { tenant } from '../helpers/shared-026';
+
+interface DeliveryFacade {
+  delivery: SharedDelivery;
+  leases: SharedLeases<unknown>;
+  boundRun(credential: SharedCredential, runId: string): SharedRunContext;
+}
+
+describe.each(['memory', 'sqlite'] as const)(
+  '%s delivery revalidation terminal recovery',
+  (kind) => {
+    let h: Awaited<ReturnType<typeof pactHarness>>;
+    afterEach(async () => {
+      vi.restoreAllMocks();
+      await h?.close();
+    });
+
+    async function setup(terminal: 'merged' | 'closed', recorded: boolean) {
+      h = await pactHarness(kind);
+      const now = h.clock.now().toISOString();
+      const headSha = 'b'.repeat(40);
+      const metadata = h.store.getSharedRun(tenant, h.older)!;
+      const planning = metadata.coordination!.assignments.find(
+        (entry) => entry.kind === 'planning',
+      )!;
+      planning.state = 'completed';
+      const qa: SharedAssignmentRecord = {
+        ...planning,
+        assignmentId: 'revalidation-qa',
+        kind: 'qa',
+        attempt: 1,
+        state: 'active',
+        processInstanceId: 'still-running-qa-process',
+        invitationMessageId: 'revalidation-qa-invitation',
+        reviewedIntegrationSha: headSha,
+      };
+      delete qa.planningAttempt;
+      delete qa.designAuthorization;
+      metadata.coordination!.assignments.push(qa);
+      metadata.coordination!.invitations.push({
+        messageId: qa.invitationMessageId,
+        mailboxActorId: 'qa-mailbox',
+        kind: 'qa',
+        state: 'claimed',
+        eligibilityGeneration: 1,
+        attempt: qa.attempt,
+        reviewedIntegrationSha: headSha,
+        assignmentId: qa.assignmentId,
+        sessionId: qa.sessionId,
+      });
+      Object.assign(metadata, {
+        stage: 'in_qa',
+        planningState: 'complete',
+        qaStage: 'required',
+        qaState: 'in_qa',
+        qaAttempt: 1,
+        reviewedIntegrationSha: headSha,
+        reviewedIntegrationTreeSha: 'c'.repeat(40),
+        deliveryRevalidationSha: headSha,
+      });
+      metadata.qaReports = [
+        {
+          runId: h.older,
+          attempt: 0,
+          reviewedIntegrationSha: 'a'.repeat(40),
+          verdict: 'QA_PASS',
+          criteriaChecks: [{ criterion: 'prior revision', passed: true }],
+          commandEvidence: [{ command: 'test', exitCode: 0, evidence: 'old revision only' }],
+          findings: [],
+        },
+      ];
+      metadata.deliveryPr = {
+        runId: h.older,
+        prNumber: 42,
+        prUrl: 'https://github.com/owner/repo/pull/42',
+        headBranch: 'postbox/run-' + h.older,
+        headSha,
+        baseBranch: 'main',
+        updatedAt: now,
+        ...(recorded
+          ? terminal === 'merged'
+            ? { mergedAt: now, mergeCommitSha: 'd'.repeat(40) }
+            : { closedAt: now }
+          : {}),
+      };
+      metadata.projection ??= { parentIssueNumber: 30, tasks: {}, intents: [] };
+      metadata.projection.tasks[h.taskId(h.older)] = {
+        issueNumber: 99,
+        substantial: true,
+        marker: 'terminal-revalidation-child',
+      };
+      h.store.putSharedRun(metadata);
+      h.store.updateCrewRun({ ...h.store.getCrewRun(tenant, h.older)!, state: 'executing' });
+      for (const task of h.store.listTasks(h.older))
+        h.store.updateTask({ ...task, state: 'completed' });
+      for (const gitMode of ['wait_only', 'rebase_onto_peer'] as const)
+        h.store.putCrossCrewDependency({
+          tenantId: tenant,
+          scopeId: 'scope',
+          depId: 'terminal-' + gitMode,
+          dependentRunId: h.newer,
+          upstreamRunId: h.older,
+          gitMode,
+          state: 'waiting',
+          createdAt: now,
+          updatedAt: now,
+        });
+      const getPullRequestStatus = vi.fn<
+        NonNullable<SharedGitHubExtendedApi['getPullRequestStatus']>
+      >(async () => ({
+        number: 42,
+        url: metadata.deliveryPr!.prUrl,
+        headBranch: metadata.deliveryPr!.headBranch,
+        headSha,
+        baseBranch: 'main',
+        state: 'closed',
+        merged: terminal === 'merged',
+        ...(terminal === 'merged' ? { mergeCommitSha: 'd'.repeat(40) } : {}),
+      }));
+      const mergePullRequestIfReady =
+        vi.fn<NonNullable<SharedGitHubExtendedApi['mergePullRequestIfReady']>>();
+      const updateIssue = vi.fn<NonNullable<SharedGitHubAdapter['updateIssue']>>();
+      const getIntegrationRevision = vi.fn(async () => {
+        throw new PostboxError('NOT_FOUND', 'integration branch deleted after PR terminal event');
+      });
+      Object.assign(h.config.github!, {
+        getIntegrationRevision,
+        getPullRequestStatus,
+        mergePullRequestIfReady,
+        updateIssue,
+      });
+      h.config.autoMergePullRequests = true;
+      h.restart();
+      const internal = h.service as unknown as DeliveryFacade;
+      const credential = h.config.credentials.find((entry) => entry.id === 'operator')!;
+      const authorize = () => ({ ...internal.boundRun(credential, h.older), credential });
+      const reconcile = () =>
+        internal.delivery.reconcileDeliveryPullRequest(authorize, 'terminal-revalidation');
+      const read = () => h.store.getSharedRun(tenant, h.older)!;
+      return {
+        qa,
+        getIntegrationRevision,
+        metadata,
+        read,
+        reconcile,
+        internal,
+        authorize,
+        getPullRequestStatus,
+        mergePullRequestIfReady,
+        updateIssue,
+      };
+    }
+
+    it.each(
+      (['merged', 'closed'] as const).flatMap((terminal) =>
+        [false, true].flatMap((recorded) =>
+          (['reconcile', 'advance'] as const).map((entrypoint) => ({
+            terminal,
+            recorded,
+            entrypoint,
+          })),
+        ),
+      ),
+    )(
+      'stops reopened execution without accepting unfinished QA on $terminal via $entrypoint (recorded: $recorded)',
+      async ({ terminal, recorded, entrypoint }) => {
+        const f = await setup(terminal, recorded);
+        const tasks = h.store.listTasks(h.older);
+        const reports = f.read().qaReports;
+        h.clock.advanceMs(1000);
+        if (recorded) h.store.transaction(() => f.internal.leases.observeLeases(f.read()));
+        if (entrypoint === 'advance')
+          await f.internal.delivery.advanceDelivery(
+            f.authorize,
+            'terminal-before-branch-read',
+            'reconcile',
+          );
+        else await f.reconcile();
+        const current = f.read();
+        expect(h.store.getCrewRun(tenant, h.older)!.state).toBe('stopped');
+        expect(current).toMatchObject({
+          ownerNeeded: true,
+          waitReason: 'waiting_on_operator_triage',
+          qaStage: 'required',
+          qaState: 'idle',
+          qaAttempt: 2,
+        });
+        expect(current.deliveryRevalidationSha).toBeUndefined();
+        expect(current.reviewedIntegrationSha).toBeUndefined();
+        expect(current.reviewedIntegrationTreeSha).toBeUndefined();
+        expect(current.qaReports).toEqual(reports);
+        expect(current.reconciliation?.decisions['delivery-revalidation']).toEqual(
+          expect.any(String),
+        );
+        expect(current.deliveryPr?.[terminal === 'merged' ? 'mergedAt' : 'closedAt']).toBeTruthy();
+        expect(
+          current.coordination!.assignments.find(
+            (entry) => entry.assignmentId === f.qa.assignmentId,
+          ),
+        ).toMatchObject({ state: 'fenced' });
+        expect(current.coordination!.quarantines).toContainEqual(
+          expect.objectContaining({
+            assignmentId: f.qa.assignmentId,
+            workspaceId: f.qa.workspaceId,
+            poolId: f.qa.poolId,
+            hostId: f.qa.hostId,
+          }),
+        );
+        expect(
+          current.coordination!.invitations.find(
+            (entry) => entry.messageId === f.qa.invitationMessageId,
+          ),
+        ).toMatchObject({ state: 'retired' });
+        expect(h.store.listTasks(h.older)).toEqual(tasks);
+        expect(f.mergePullRequestIfReady).not.toHaveBeenCalled();
+        expect(f.updateIssue).not.toHaveBeenCalled();
+        expect(f.getIntegrationRevision).not.toHaveBeenCalled();
+        for (const gitMode of ['wait_only', 'rebase_onto_peer'] as const) {
+          const dep = h.store.getCrossCrewDependency(tenant, 'scope', 'terminal-' + gitMode)!;
+          expect(dep.state).toBe(
+            terminal === 'closed' && gitMode === 'wait_only' ? 'cancelled' : 'upstream_failed',
+          );
+          expect(dep.satisfiedSha).toBeUndefined();
+        }
+        const run = h.store.getCrewRun(tenant, h.older);
+        const dependencies = h.store.listCrossCrewDependencies(tenant, 'scope');
+        h.clock.advanceMs(60_000);
+        await f.reconcile();
+        await f.internal.delivery.advanceDelivery(f.authorize, 'terminal-replay', 'reconcile');
+        expect(f.read()).toEqual(current);
+        expect(h.store.getCrewRun(tenant, h.older)).toEqual(run);
+        expect(h.store.listCrossCrewDependencies(tenant, 'scope')).toEqual(dependencies);
+        expect(f.getPullRequestStatus).toHaveBeenCalledTimes(recorded ? 0 : 1);
+        h.store.transaction(() => f.internal.leases.observeLeases(f.read()));
+        expect(f.read().coordination!.quarantines).toContainEqual(
+          expect.objectContaining({
+            assignmentId: f.qa.assignmentId,
+            workspaceId: f.qa.workspaceId,
+            reason: 'integration_changed',
+          }),
+        );
+      },
+    );
+  },
+);

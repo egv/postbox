@@ -198,6 +198,17 @@ export class SharedLeases<AssignmentView> {
       }
       for (const assignment of metadata.coordination.assignments) {
         if (!this.held(assignment)) continue;
+        if (assignment.kind === 'qa' && metadata.deliveryRevalidationSha) {
+          this.fenceAssignment(
+            { coordination: metadata.coordination },
+            assignment,
+            'integration_changed',
+            now,
+            'unconfirmed',
+          );
+          changed = true;
+          continue;
+        }
         assignment.state = delivered && assignment.kind === 'planning' ? 'completed' : 'fenced';
         assignment.updatedAt = now;
         const member = this.store.getCrewMember(this.tenantId, assignment.memberId);
@@ -228,8 +239,15 @@ export class SharedLeases<AssignmentView> {
         }
       }
       if (metadata.coordination.quarantines.length) {
-        metadata.coordination.quarantines = [];
-        changed = true;
+        // A terminal run does not prove a superseded QA process has stopped.
+        // Keep its workspace fenced until explicit stop/isolation recovery.
+        const retained = metadata.coordination.quarantines.filter(
+          (quarantine) => quarantine.reason === 'integration_changed',
+        );
+        if (retained.length !== metadata.coordination.quarantines.length) {
+          metadata.coordination.quarantines = retained;
+          changed = true;
+        }
       }
       if (changed) this.store.putSharedRun(metadata);
       return;
@@ -1289,7 +1307,7 @@ export class SharedLeases<AssignmentView> {
   }
 
   fenceAssignment(
-    context: SharedRunContext,
+    context: Pick<SharedRunContext, 'coordination'>,
     assignment: Coordination.SharedAssignmentRecord,
     reason: string,
     at: string,
