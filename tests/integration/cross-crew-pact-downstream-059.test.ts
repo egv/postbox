@@ -1,3 +1,8 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PoolInvitesService } from '../../src/services/pool-invites';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CrossCrewDependency, CrossCrewPact } from '../../src/domain/cross-crew';
 import type { SharedCredential, SharedInvitationRecord } from '../../src/domain/shared';
@@ -406,6 +411,286 @@ describe.each(['memory', 'sqlite'] as const)('%s downstream pact sequencing', (k
       await reconcile();
       expect(mergeWrite).toHaveBeenCalledOnce();
       expect(metadata(h.newer).deliveryPr!.mergedAt).toBe(h.clock.now().toISOString());
+    },
+  );
+
+  it.each([
+    { qaStage: 'off', concurrentPublication: false },
+    { qaStage: 'required', concurrentPublication: false },
+    { qaStage: 'required', concurrentPublication: true },
+  ] as const)(
+    'revalidates an existing PR at the confirmed late peer head with QA $qaStage (concurrent publication: $concurrentPublication)',
+    async ({ qaStage, concurrentPublication }) => {
+      await finish(h.newer, 'schema');
+      await finish(h.newer, 'independent');
+      await finish(h.newer, 'integration');
+      expect(h.store.getCrewRun(tenant, h.newer)!.state).toBe('done');
+      const directory = await mkdtemp(join(tmpdir(), 'postbox-late-delivery-'));
+      try {
+        const remote = join(directory, 'remote.git');
+        const git = (...args: string[]) =>
+          execFileSync(
+            'git',
+            [
+              '-c',
+              'user.name=Postbox test',
+              '-c',
+              'user.email=test@example.test',
+              '-c',
+              'commit.gpgSign=false',
+              ...args,
+            ],
+            { cwd: directory, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+          ).trim();
+        git('init', '--bare', '-b', 'main', remote);
+        git('init', '-b', 'main');
+        git('commit', '--allow-empty', '-m', 'base');
+        const base = git('rev-parse', 'HEAD');
+        await writeFile(join(directory, 'downstream.txt'), 'accepted downstream work');
+        git('add', 'downstream.txt');
+        git('commit', '-m', 'downstream');
+        const previous = git('rev-parse', 'HEAD');
+        const previousTree = git('rev-parse', 'HEAD^{tree}');
+        git('checkout', '--detach', base);
+        await writeFile(join(directory, 'peer.txt'), 'late peer work');
+        git('add', 'peer.txt');
+        git('commit', '-m', 'peer');
+        const peer = git('rev-parse', 'HEAD');
+        git('merge', '--no-ff', '--no-edit', previous);
+        const confirmed = git('rev-parse', 'HEAD');
+        let tree = git('rev-parse', 'HEAD^{tree}');
+        const branch = `postbox/run-${h.newer}`;
+        git('push', remote, `${confirmed}:refs/heads/${branch}`);
+        h.store.upsertRunGitState({
+          tenantId: tenant,
+          crewRunId: h.newer,
+          baseBranch: 'main',
+          baseSha: base,
+          integrationBranch: branch,
+          integrationSha: previous,
+          updatedAt: h.clock.now().toISOString(),
+        });
+        for (const task of h.store.listTasks(h.newer))
+          h.store.upsertTaskAttemptGit({
+            tenantId: tenant,
+            crewRunId: h.newer,
+            taskId: task.id,
+            attempt: task.attempt,
+            baseSha: base,
+            reviewedSha: previous,
+            integratedSha: previous,
+            rescueRef: null,
+            updatedAt: h.clock.now().toISOString(),
+          });
+        const record = metadata(h.newer);
+        const remotePr = {
+          number: 42,
+          url: 'https://github.com/owner/repo/pull/42',
+          headBranch: branch,
+          headSha: confirmed,
+          baseBranch: 'main',
+        };
+        record.deliveryPr = {
+          runId: h.newer,
+          prNumber: remotePr.number,
+          prUrl: remotePr.url,
+          headBranch: branch,
+          headSha: previous,
+          baseBranch: 'main',
+          updatedAt: h.clock.now().toISOString(),
+        };
+        record.qaStage = qaStage;
+        record.qaState = 'passed';
+        record.qaAttempt = 0;
+        record.reviewedIntegrationSha = previous;
+        record.reviewedIntegrationTreeSha = previousTree;
+        record.qaReports = [
+          {
+            runId: h.newer,
+            attempt: 0,
+            reviewedIntegrationSha: previous,
+            verdict: 'QA_PASS',
+            criteriaChecks: [{ criterion: 'prior revision works', passed: true }],
+            commandEvidence: [{ command: 'test', exitCode: 0, evidence: 'old revision passed' }],
+            findings: [],
+          },
+        ];
+        record.projection ??= {
+          parentIssueNumber: Number(record.parentIssueId),
+          tasks: {},
+          intents: [],
+        };
+        h.store.putSharedRun(record);
+        const dependency: CrossCrewDependency = {
+          depId: 'late-delivery-peer',
+          tenantId: tenant,
+          scopeId: 'scope',
+          dependentRunId: h.newer,
+          upstreamRunId: h.older,
+          gitMode: 'rebase_onto_peer',
+          state: 'satisfied',
+          satisfiedSha: peer,
+          createdAt: h.clock.now().toISOString(),
+          updatedAt: h.clock.now().toISOString(),
+        };
+        h.store.putCrossCrewDependency(dependency);
+        let merged = false;
+        const mergeWrite = vi.fn();
+        const merge = vi.fn<
+          NonNullable<NonNullable<typeof h.config.github>['mergePullRequestIfReady']>
+        >(async (_scope, input, authorize) => {
+          authorize?.();
+          // Match the GitHub adapter: stale expected heads are never mergeable.
+          if (input.expectedHeadSha !== remotePr.headSha)
+            return { merged: false, reason: 'not_mergeable' };
+          mergeWrite(input.expectedHeadSha);
+          merged = true;
+          return { merged: true, sha: remotePr.headSha };
+        });
+        h.config.autoMergePullRequests = true;
+        h.config.github!.mergePullRequestIfReady = merge;
+        h.config.github!.getPullRequestStatus = async () => ({
+          ...remotePr,
+          state: 'open',
+          merged,
+        });
+        h.config.github!.getIntegrationRevision = async () => ({
+          headSha: remotePr.headSha,
+          treeSha: tree,
+        });
+        h.config.github!.listPullRequests = async () => [remotePr];
+        h.config.github!.upsertPullRequest = async (_scope, input, authorize) => {
+          authorize?.();
+          expect(input.number).toBe(42);
+          expect(input.headSha).toBe(remotePr.headSha);
+          return remotePr;
+        };
+        h.restart();
+        const delivery = (h.service as unknown as { delivery: SharedDelivery }).delivery;
+        const authorize = () => {
+          const current = metadata(h.newer);
+          return {
+            metadata: current,
+            coordination: current.coordination!,
+            scope: h.store.getSharedScope(tenant, 'scope')!,
+            run: h.store.getCrewRun(tenant, h.newer)!,
+            credential: h.config.credentials.find((entry) => entry.id === 'operator')!,
+          };
+        };
+        await delivery.reconcileDeliveryPullRequest(authorize, 'unconfirmed-head');
+        expect(metadata(h.newer).deliveryPr!.headSha).toBe(previous);
+        expect(mergeWrite).not.toHaveBeenCalled();
+        const pool = new PoolInvitesService({
+          coordinatorUrl: 'https://coordinator.example',
+          binaryBaseUrl: 'https://artifacts.example',
+          shared: h.config,
+          store: h.store,
+          clock: h.clock,
+          bus: h.bus,
+          wakeup: h.services.wakeup,
+          verifyGitHubIdentity: async () => null,
+          publicationRemote: () => remote,
+        });
+        const identity = {
+          scopeId: 'scope',
+          runId: h.newer,
+          ...h.session,
+          depId: dependency.depId,
+          satisfiedSha: peer,
+          expectedIntegrationSha: previous,
+        };
+        await pool.gitState(tokens.contributor, { ...identity, action: 'prepare_peer' });
+        await pool.gitState(tokens.contributor, {
+          ...identity,
+          action: 'confirm_peer',
+          integratedSha: confirmed,
+        });
+        expect(metadata(h.newer).deliveryPr!.headSha).toBe(confirmed);
+        await delivery.reconcileDeliveryPullRequest(authorize, 'await-revalidation');
+        expect(mergeWrite).not.toHaveBeenCalled();
+        await delivery.advanceDelivery(authorize, 'late-peer-delivery', 'reconcile');
+        if (qaStage === 'required') {
+          expect(metadata(h.newer)).toMatchObject({
+            qaState: 'in_qa',
+            reviewedIntegrationSha: confirmed,
+            reviewedIntegrationTreeSha: tree,
+          });
+          expect(metadata(h.newer).qaAttempt).toBeGreaterThan(0);
+          if (concurrentPublication) {
+            const oldAttempt = metadata(h.newer).qaAttempt!;
+            const oldInvitation = metadata(h.newer).coordination!.invitations.findLast(
+              (entry) => entry.kind === 'qa' && entry.state === 'active',
+            )!;
+            await writeFile(join(directory, 'concurrent.txt'), 'later accepted publication');
+            git('add', 'concurrent.txt');
+            git('commit', '-m', 'concurrent publication');
+            remotePr.headSha = git('rev-parse', 'HEAD');
+            tree = git('rev-parse', 'HEAD^{tree}');
+            git('push', remote, `${remotePr.headSha}:refs/heads/${branch}`);
+            // Only a coordinator-verified publication advances this durable authority.
+            h.store.upsertRunGitState({
+              ...h.store.getRunGitState(tenant, h.newer)!,
+              integrationSha: remotePr.headSha,
+            });
+            await delivery.advanceDelivery(authorize, 'concurrent-publication', 'reconcile');
+            expect(metadata(h.newer)).toMatchObject({
+              deliveryPr: { headSha: remotePr.headSha },
+              deliveryRevalidationSha: remotePr.headSha,
+              qaState: 'in_qa',
+              reviewedIntegrationSha: remotePr.headSha,
+              reviewedIntegrationTreeSha: tree,
+            });
+            expect(metadata(h.newer).qaAttempt).toBeGreaterThan(oldAttempt);
+            expect(
+              metadata(h.newer).coordination!.invitations.find(
+                (entry) => entry.messageId === oldInvitation.messageId,
+              )!.state,
+            ).toBe('retired');
+          }
+          await delivery.reconcileDeliveryPullRequest(authorize, 'await-new-qa');
+          expect(mergeWrite).not.toHaveBeenCalled();
+          const invitation = metadata(h.newer).coordination!.invitations.findLast(
+            (entry) => entry.kind === 'qa' && entry.state === 'active',
+          )!;
+          expect(invitation).toBeDefined();
+          const assignment = (await h.service.execute('claim', tokens.other, {
+            ...envelope('late-peer-qa-claim'),
+            ...reviewSession,
+            runId: h.newer,
+            kind: 'qa',
+            expectedAttempt: metadata(h.newer).qaAttempt,
+            expectedIntegrationSha: remotePr.headSha,
+            invitationMessageId: invitation.messageId,
+            processInstanceId: 'late-peer-qa-process',
+          })) as Assignment;
+          await h.service.execute('qa_submit', tokens.other, {
+            ...envelope('late-peer-qa-pass'),
+            ...reviewSession,
+            runId: h.newer,
+            assignmentId: assignment.assignmentId,
+            token: assignment.token,
+            processInstanceId: assignment.processInstanceId,
+            attempt: metadata(h.newer).qaAttempt,
+            reviewedIntegrationSha: remotePr.headSha,
+            headSha: remotePr.headSha,
+            observedTreeSha: tree,
+            worktreeDirty: false,
+            verdict: 'QA_PASS',
+            criteriaChecks: [{ criterion: 'peer and downstream work together', passed: true }],
+            commandEvidence: [{ command: 'test', exitCode: 0, evidence: 'new revision passed' }],
+            findings: [],
+          });
+          await delivery.advanceDelivery(authorize, 'late-peer-qa-delivery', 'reconcile');
+        }
+        await delivery.reconcileDeliveryPullRequest(authorize, 'prepared-head-merge');
+        expect(mergeWrite).toHaveBeenCalledWith(remotePr.headSha);
+        expect(metadata(h.newer).deliveryPr).toMatchObject({
+          headSha: remotePr.headSha,
+          mergedAt: h.clock.now().toISOString(),
+        });
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
     },
   );
 

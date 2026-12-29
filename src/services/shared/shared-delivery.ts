@@ -211,12 +211,79 @@ export class SharedDelivery {
     correlationId: string,
     operation: SharedOperation,
   ) {
+    this.store.transaction(() => {
+      const current = authorize();
+      const { metadata, run } = current;
+      const pendingRevision = metadata.deliveryRevalidationSha;
+      const pin = this.store.getRunGitState(this.tenantId, run.id);
+      if (
+        !pendingRevision ||
+        !this.deliveryEnabled(metadata, current.scope) ||
+        !metadata.projection ||
+        metadata.ownerNeeded ||
+        ['uncertain', 'blocked'].includes(metadata.projectionState) ||
+        metadata.deliveryPr?.headSha !== pendingRevision ||
+        metadata.deliveryPr.headBranch !== pin?.integrationBranch ||
+        metadata.deliveryPr.mergedAt ||
+        metadata.deliveryPr.closedAt ||
+        metadata.reconciliation?.blocked ||
+        ['failed', 'stopped', 'paused'].includes(run.state) ||
+        !pin ||
+        !gitSha.test(pin.integrationSha)
+      )
+        return;
+      const now = this.clock.now().toISOString();
+      const revision = pin.integrationSha;
+      let changed = false;
+      if (pendingRevision !== revision) {
+        // A later verified publication may advance the pin while QA is pending.
+        // Only coordinator-confirmed history can replace the revalidation target.
+        metadata.deliveryRevalidationSha = revision;
+        metadata.deliveryPr = { ...metadata.deliveryPr, headSha: revision, updatedAt: now };
+        delete metadata.deliveryPr.ciRerunHeadSha;
+        changed = true;
+      }
+      if (
+        ['passed', 'in_qa', 'failed'].includes(metadata.qaState ?? '') &&
+        metadata.reviewedIntegrationSha !== revision
+      ) {
+        metadata.qaState = 'idle';
+        metadata.qaAttempt = (metadata.qaAttempt ?? 0) + 1;
+        delete metadata.reviewedIntegrationSha;
+        delete metadata.reviewedIntegrationTreeSha;
+        this.collaborators.supersedePriorQaVerificationJobsInTx(metadata, now);
+        for (const assignment of current.coordination.assignments) {
+          if (assignment.kind === 'qa' && ['active', 'suspect'].includes(assignment.state)) {
+            assignment.state = 'fenced';
+            assignment.updatedAt = now;
+          }
+        }
+        changed = true;
+      }
+      if (run.state === 'done') {
+        this.store.updateCrewRun({ ...run, state: 'executing', updatedAt: now });
+        metadata.stage = 'in_review';
+        metadata.waitReason = 'none';
+        changed = true;
+      }
+      if (changed) {
+        this.store.putSharedRun(metadata);
+        this.collaborators.notifyTelemetryInvalidated();
+        this.collaborators.notify(current.scope.scopeId);
+      }
+    });
     const context = authorize();
     const { metadata, scope, run } = context;
+    const revalidationSha = metadata.deliveryRevalidationSha;
+    const existingPr = metadata.deliveryPr;
     if (
       !this.deliveryEnabled(metadata, scope) ||
       !metadata.projection ||
-      metadata.deliveryPr ||
+      (existingPr &&
+        (!revalidationSha ||
+          existingPr.mergedAt ||
+          existingPr.closedAt ||
+          existingPr.headSha !== revalidationSha)) ||
       metadata.reconciliation?.blocked ||
       metadata.ownerNeeded ||
       ['uncertain', 'blocked'].includes(metadata.projectionState) ||
@@ -238,7 +305,13 @@ export class SharedDelivery {
         current.scope.revision !== scope.revision ||
         current.metadata.reconciliation?.blocked ||
         current.metadata.ownerNeeded ||
-        current.metadata.deliveryPr ||
+        current.metadata.deliveryRevalidationSha !== revalidationSha ||
+        (existingPr
+          ? current.metadata.deliveryPr?.prNumber !== existingPr.prNumber ||
+            current.metadata.deliveryPr.headSha !== existingPr.headSha ||
+            current.metadata.deliveryPr.mergedAt ||
+            current.metadata.deliveryPr.closedAt
+          : current.metadata.deliveryPr) ||
         ['uncertain', 'blocked'].includes(current.metadata.projectionState) ||
         ['done', 'failed', 'stopped'].includes(current.run.state) ||
         this.publishedRun(current)?.integrationSha !== pin.integrationSha
@@ -438,6 +511,7 @@ export class SharedDelivery {
     this.store.transaction(() => {
       const current = assertDelivery();
       Object.assign(current.metadata, result);
+      delete current.metadata.deliveryRevalidationSha;
       current.metadata.waitReason = 'none';
       this.completeRun(current, verifiedQaChecksDigest);
       this.store.putSharedRun(current.metadata);
@@ -579,6 +653,7 @@ export class SharedDelivery {
       if (
         shouldAutoMerge &&
         github.mergePullRequestIfReady &&
+        !metadata.deliveryRevalidationSha &&
         !blockingCrossCrewDependencies(this.store, metadata, scope).length
       ) {
         const mergeResult = await github.mergePullRequestIfReady(
@@ -590,6 +665,11 @@ export class SharedDelivery {
           },
           () => {
             const current = authorize();
+            if (
+              current.metadata.deliveryRevalidationSha ||
+              current.metadata.deliveryPr?.headSha !== pr.headSha
+            )
+              throw new PostboxError('STALE_REVISION', 'delivery revision requires revalidation');
             if (blockingCrossCrewDependencies(this.store, current.metadata, current.scope).length)
               throw new PostboxError(
                 'DEPENDENCY_BLOCKED',

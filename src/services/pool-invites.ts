@@ -2010,6 +2010,24 @@ export class PoolInvitesService {
       ...(metadata.pendingBulletins ?? metadata.bulletins?.entries ?? []),
       bulletin,
     ];
+    const run = this.options.store.getCrewRun(this.tenantId, metadata.runId);
+    if (
+      run?.state === 'done' &&
+      metadata.deliveryPr &&
+      !metadata.deliveryPr.mergedAt &&
+      !metadata.deliveryPr.closedAt
+    ) {
+      // Reopen coordination for the undelivered branch, keeping accepted task work
+      // and the former planning lease closed. The ordinary bulletin scheduler can
+      // now assign a fresh planner turn to resolve the preparation conflict.
+      this.options.store.updateCrewRun({
+        ...run,
+        state: 'executing',
+        updatedAt: preparation.updatedAt,
+      });
+      metadata.stage = 'in_dev';
+      metadata.waitReason = 'waiting_on_peer_run';
+    }
     this.options.store.putSharedRun(metadata);
     this.wakePeerPreparation(scope.scopeId, metadata);
   }
@@ -2037,6 +2055,12 @@ export class PoolInvitesService {
       // Completed runs may acquire a late peer dependency while their delivery PR is open.
       if (metadata.reconciliation?.blocked || ['failed', 'stopped'].includes(run.state))
         throw new PostboxError('CONFLICT', 'run is unavailable for Git preparation');
+      if (
+        input.action === 'conflict_peer' &&
+        run.state === 'done' &&
+        (!metadata.deliveryPr || metadata.deliveryPr.mergedAt || metadata.deliveryPr.closedAt)
+      )
+        throw new PostboxError('CONFLICT', 'completed run has no open delivery to recover');
       const dependency = store.getCrossCrewDependency(this.tenantId, scope.scopeId, input.depId);
       if (
         !dependency ||
@@ -2135,7 +2159,14 @@ export class PoolInvitesService {
       )
         throw new PostboxError('CONFLICT', 'Git preparation authority changed during verification');
       const { scope, metadata, pin, receipt } = current;
-      if (receipt!.state === 'confirmed' && pin.integrationSha === observed)
+      const pr = metadata.deliveryPr;
+      const revalidateDelivery =
+        pr &&
+        !pr.mergedAt &&
+        !pr.closedAt &&
+        pr.headBranch === pin.integrationBranch &&
+        pr.headSha !== observed;
+      if (receipt!.state === 'confirmed' && pin.integrationSha === observed && !revalidateDelivery)
         return this.peerPreparationResult(scope, input.runId);
       const at = this.clock.now().toISOString();
       const preparation: PeerGitPreparation =
@@ -2154,8 +2185,14 @@ export class PoolInvitesService {
       });
       if (metadata.reconciliation?.decisions[`git-preparation:${input.depId}`]) {
         delete metadata.reconciliation.decisions[`git-preparation:${input.depId}`];
-        store.putSharedRun(metadata);
       }
+      if (revalidateDelivery) {
+        metadata.deliveryPr = { ...pr, headSha: observed, updatedAt: at };
+        delete metadata.deliveryPr.ciRerunHeadSha;
+        // Keep the existing PR, but never merge a revision using its predecessor's QA.
+        metadata.deliveryRevalidationSha = observed;
+      }
+      store.putSharedRun(metadata);
       this.wakePeerPreparation(scope.scopeId, metadata);
       return this.peerPreparationResult(scope, input.runId);
     });
