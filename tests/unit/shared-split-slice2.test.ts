@@ -157,6 +157,7 @@ const createPlacement = (collaborators: ConfigurationCollaborators) => {
       listTasks: unused,
       getTask: unused,
       listCrossCrewDependencies: unused,
+      getRunGitState: unused,
     },
     { now: unused },
     {
@@ -1470,9 +1471,15 @@ describe('SharedPlacement live eligibility', () => {
       listTasks: vi.fn(() => [task]),
       getTask: vi.fn(() => task),
       listCrossCrewDependencies: vi.fn(() => []),
+      getRunGitState: vi.fn(() => undefined),
     } satisfies Pick<
       Store,
-      'getCrewRun' | 'listSharedSessions' | 'listTasks' | 'getTask' | 'listCrossCrewDependencies'
+      | 'getCrewRun'
+      | 'listSharedSessions'
+      | 'listTasks'
+      | 'getTask'
+      | 'listCrossCrewDependencies'
+      | 'getRunGitState'
     >;
     const collaborators = {
       repositoryPaths: () => new Map<string, string>(),
@@ -1876,6 +1883,7 @@ describe('SharedPlacement readiness history', () => {
         listTasks: vi.fn(() => []),
         getTask: vi.fn(() => undefined),
         listCrossCrewDependencies: unused,
+        getRunGitState: unused,
       },
       new FakeClock(new Date(nowMs)),
       config,
@@ -2396,6 +2404,7 @@ describe('SharedPlacement split eligibility', () => {
         listTasks: () => [],
         listSharedSessions: () => sessions,
         listCrossCrewDependencies: () => [],
+        getRunGitState: () => undefined,
       },
       clock,
       config,

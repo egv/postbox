@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Clock } from '../../domain/clock';
 import type {
   ArbiterDirective,
@@ -19,7 +20,10 @@ import { logger } from '../../obs/logger';
 import { canonicalCrewPayload, type Store } from '../../store/store';
 import { CrossCrewPacts, type CrossCrewPactRun } from '../cross-crew-pacts';
 import type { SharedRunContext } from './shared-context';
-import { blockingCrossCrewDependencies } from './shared-cross-crew-dependencies';
+import {
+  blockingCrossCrewDependencies,
+  pendingPeerPreparations,
+} from './shared-cross-crew-dependencies';
 import { stageVerificationGateBlocked } from './shared-verification-authority';
 import { activeWaitingCandidateForTask } from './shared-verification-proofs';
 import { consumeBulletins, restoreBulletins } from './shared-coordination-queue';
@@ -568,7 +572,7 @@ export class SharedCrossCrewRuntime {
       options.credential ?? (scope ? this.scopeCoordinatorCredential(scope) : undefined);
     for (const dependentRunId of affectedDependentRunIds) {
       const depRun = this.store.getCrewRun(this.tenantId, dependentRunId);
-      if (!depRun || ['done', 'failed', 'stopped'].includes(depRun.state)) continue;
+      if (!depRun || ['failed', 'stopped'].includes(depRun.state)) continue;
       if (credential) {
         const depContext = this.collaborators.boundRun(credential, dependentRunId);
         this.refreshReady(credential, depContext, options.correlationId, options.operation);
@@ -579,6 +583,67 @@ export class SharedCrossCrewRuntime {
     return true;
   }
 
+  private canPrepareDelivery(context: SharedRunContext): boolean {
+    const { metadata, scope, run } = context;
+    return Boolean(
+      scope.enabled &&
+      ['done', 'executing', 'reviewing'].includes(run.state) &&
+      // Active runs need a preparation trigger before their first PR can exist.
+      (run.state !== 'done' || metadata.deliveryPr) &&
+      !metadata.deliveryPr?.mergedAt &&
+      !metadata.deliveryPr?.closedAt &&
+      !metadata.reconciliation?.blocked &&
+      !this.collaborators.questionBlocks(metadata),
+    );
+  }
+
+  private retainDeliveryPreparationTrigger(context: SharedRunContext): void {
+    if (!this.canPrepareDelivery(context)) return;
+    const { metadata, scope, coordination } = context;
+    const dependencies = pendingPeerPreparations(this.store, metadata, scope);
+    if (!dependencies.length) return;
+    const now = this.clock.now().toISOString();
+    const pending = metadata.pendingBulletins ?? metadata.bulletins?.entries ?? [];
+    const held = coordination.assignments
+      .filter((assignment) => ['active', 'suspect'].includes(assignment.state))
+      .flatMap((assignment) => assignment.bulletins?.entries ?? []);
+    for (const dependency of dependencies) {
+      const bulletinId = `peer-preparation:${createHash('sha256')
+        .update(canonicalCrewPayload([dependency.depId, dependency.satisfiedSha ?? null]))
+        .digest('hex')}`;
+      if (
+        [...pending, ...held].some(
+          (entry) =>
+            entry.bulletinId === bulletinId ||
+            (metadata.reconciliation?.decisions[`git-preparation:${dependency.depId}`] &&
+              entry.kind === 'merge_conflict_detected' &&
+              entry.sourceRunId === dependency.upstreamRunId),
+        )
+      )
+        continue;
+      // Unlike peer milestones, this durable input also reaches completed runs.
+      // Retain it until confirmation, including after a no-action planner turn.
+      pending.push({
+        bulletinId,
+        scopeId: scope.scopeId,
+        sourceRunId: dependency.upstreamRunId,
+        targetRunId: metadata.runId,
+        kind: 'peer_shipped_task',
+        summary: `Prepare peer Git history for dependency ${dependency.depId} at ${dependency.satisfiedSha ?? 'an unavailable revision'} using git_state before delivery.`,
+        paths: [],
+        createdAt: now,
+      });
+    }
+    metadata.pendingBulletins = pending;
+    if (context.run.state === 'done') {
+      // Reopen only coordination; accepted tasks and the former planner lease stay closed.
+      context.run = { ...context.run, state: 'executing', updatedAt: now };
+      this.store.updateCrewRun(context.run);
+      metadata.stage = 'in_dev';
+      if (!metadata.ownerNeeded) metadata.waitReason = 'waiting_on_peer_run';
+    }
+  }
+
   reconcileCoordination(
     credential: SharedCredential,
     context: SharedRunContext,
@@ -586,6 +651,7 @@ export class SharedCrossCrewRuntime {
     operation: SharedOperation,
   ): void {
     this.reconcilePactState(context);
+    this.retainDeliveryPreparationTrigger(context);
     this.collaborators.scheduleCoordination?.(credential, context, correlationId, operation);
   }
 
@@ -596,7 +662,6 @@ export class SharedCrossCrewRuntime {
     operation: SharedOperation,
   ) {
     const { metadata, scope, run } = context;
-    this.reconcileCoordination(credential, context, correlationId, operation);
     const executionBlocked =
       ['done', 'failed', 'stopped', 'paused'].includes(run.state) ||
       Boolean(metadata.reconciliation?.blocked) ||
@@ -611,9 +676,14 @@ export class SharedCrossCrewRuntime {
       const upstreamPrClosed = Boolean(
         upstreamMetadata?.deliveryPr?.closedAt && !upstreamMetadata.deliveryPr.mergedAt,
       );
-      // Timeout fallback can add dependencies after execution stops. Resolve
-      // closed upstreams before returning without changing other guarded work.
-      if (executionBlocked && !upstreamPrClosed) continue;
+      // Timeout fallback can add dependencies after execution stops. Open delivery
+      // still needs peer history; other guarded runs only observe closed upstreams.
+      if (
+        executionBlocked &&
+        !upstreamPrClosed &&
+        !(this.canPrepareDelivery(context) && dep.gitMode === 'rebase_onto_peer')
+      )
+        continue;
       if (
         (upstreamRun && ['failed', 'stopped'].includes(upstreamRun.state)) ||
         upstreamMetadata?.reconciliation?.blocked
@@ -635,16 +705,21 @@ export class SharedCrossCrewRuntime {
       ) {
         // Persist this row before task prerequisites read it; the upstream may
         // have completed before this dependency was declared.
+        const upstreamPin = this.store.getRunGitState(this.tenantId, dep.upstreamRunId);
         this.store.putCrossCrewDependency({
           ...dep,
           state: 'satisfied',
           updatedAt: now,
-          satisfiedBranch: upstreamMetadata?.deliveryPr?.baseBranch,
+          satisfiedBranch:
+            upstreamMetadata?.deliveryPr?.baseBranch ?? upstreamPin?.integrationBranch,
           satisfiedSha:
-            upstreamMetadata?.deliveryPr?.mergeCommitSha ?? upstreamMetadata?.deliveryPr?.headSha,
+            upstreamMetadata?.deliveryPr?.mergeCommitSha ??
+            upstreamMetadata?.deliveryPr?.headSha ??
+            upstreamPin?.integrationSha,
         });
       }
     }
+    this.reconcileCoordination(credential, context, correlationId, operation);
     if (executionBlocked) return;
     for (const task of this.store.listTasks(context.run.id)) {
       for (const invitation of context.coordination.invitations.filter(

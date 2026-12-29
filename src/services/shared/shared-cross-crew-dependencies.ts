@@ -3,18 +3,16 @@ import type { Task } from '../../domain/types';
 import type { Store } from '../../store/store';
 
 /** Sequence obligations survive accepted work and apply to its downstream consumers. */
-export function blockingCrossCrewDependencies(
+export function affectedCrossCrewDependencies(
   store: Pick<Store, 'listCrossCrewDependencies' | 'listTasks'>,
   metadata: SharedRunRecord,
   scope: SharedScopeRecord,
   task?: Task,
   tasks?: Task[],
 ) {
-  const dependencies = store
-    .listCrossCrewDependencies(metadata.tenantId, scope.scopeId, {
-      dependentRunId: metadata.runId,
-    })
-    .filter((dependency) => ['waiting', 'upstream_failed'].includes(dependency.state));
+  const dependencies = store.listCrossCrewDependencies(metadata.tenantId, scope.scopeId, {
+    dependentRunId: metadata.runId,
+  });
   // QA and delivery consume the whole run, independently of work-stage acceptance.
   if (!task || !dependencies.length) return dependencies;
 
@@ -38,4 +36,44 @@ export function blockingCrossCrewDependencies(
     (dependency) =>
       dependency.dependentTaskId === undefined || ancestors.has(dependency.dependentTaskId),
   );
+}
+
+/** A satisfied peer is usable only after its exact revision has been verified remotely. */
+export function pendingPeerPreparations(
+  store: Pick<Store, 'listCrossCrewDependencies' | 'listTasks' | 'getRunGitState'>,
+  metadata: SharedRunRecord,
+  scope: SharedScopeRecord,
+  task?: Task,
+  tasks?: Task[],
+) {
+  const preparations = store.getRunGitState(metadata.tenantId, metadata.runId)?.peerPreparations;
+  return affectedCrossCrewDependencies(store, metadata, scope, task, tasks).filter(
+    (dependency) =>
+      dependency.state === 'satisfied' &&
+      dependency.gitMode === 'rebase_onto_peer' &&
+      (!dependency.satisfiedSha ||
+        !preparations?.some(
+          (preparation) =>
+            preparation.depId === dependency.depId &&
+            preparation.satisfiedSha === dependency.satisfiedSha &&
+            preparation.state === 'confirmed' &&
+            Boolean(preparation.integratedSha),
+        )),
+  );
+}
+
+export function blockingCrossCrewDependencies(
+  store: Pick<Store, 'listCrossCrewDependencies' | 'listTasks' | 'getRunGitState'>,
+  metadata: SharedRunRecord,
+  scope: SharedScopeRecord,
+  task?: Task,
+  tasks?: Task[],
+  allowUnpreparedPeers = false,
+) {
+  const blocking = affectedCrossCrewDependencies(store, metadata, scope, task, tasks).filter(
+    (dependency) => ['waiting', 'upstream_failed'].includes(dependency.state),
+  );
+  return allowUnpreparedPeers
+    ? blocking
+    : [...blocking, ...pendingPeerPreparations(store, metadata, scope, task, tasks)];
 }

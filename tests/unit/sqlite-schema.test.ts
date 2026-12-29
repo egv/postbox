@@ -66,6 +66,7 @@ function expectServiceSchema(db: Database.Database) {
   expect(columns(db, 'pool_invite_scope')).toContain('allowed_capabilities');
   expect(columns(db, 'crew_run')).toContain('charter_sha256');
   expect(columns(db, 'run_git_state')).toContain('charter_sha256');
+  expect(columns(db, 'run_git_state')).toContain('peer_preparations');
   for (const [table, index, expectedColumns] of [
     ['pool_invite', 'ix_pool_invite_tenant', ['tenant_id', 'repo_scope']],
     ['pool_publication_intent', 'ix_pool_publication_pending', ['tenant_id', 'scope_id', 'state']],
@@ -309,6 +310,7 @@ describe('SQLite schema initialization', () => {
       expect(db.prepare('SELECT * FROM run_git_state').get()).toEqual({
         ...originalGit,
         charter_sha256: reopen === 0 ? null : 'charter-a',
+        peer_preparations: null,
       });
       expect(store.getRunGitState(TENANT, 'run-a')).toMatchObject({
         baseSha: 'base-sha',
@@ -334,6 +336,74 @@ describe('SQLite schema initialization', () => {
       }
       store.close();
     }
+  });
+
+  it('preserves confirmed preparation through publication updates and restart', () => {
+    const path = databasePath();
+    const { store } = openStore(path);
+    const pin = {
+      tenantId: TENANT,
+      crewRunId: 'run-a',
+      baseBranch: 'main',
+      baseSha: 'a'.repeat(40),
+      integrationBranch: 'postbox/run-run-a',
+      integrationSha: 'b'.repeat(40),
+      updatedAt: NOW,
+    };
+    const preparation = {
+      depId: 'peer-dependency',
+      satisfiedSha: 'c'.repeat(40),
+      expectedIntegrationSha: pin.integrationSha,
+      state: 'confirmed' as const,
+      integratedSha: 'd'.repeat(40),
+      updatedAt: NOW,
+    };
+    store.upsertRunGitState({ ...pin, peerPreparations: [preparation] });
+    store.upsertRunGitState({ ...pin, integrationSha: 'e'.repeat(40) });
+    store.upsertRunGitState({ ...pin, tenantId: 'another-tenant', peerPreparations: [] });
+    store.upsertRunGitState({ ...pin, crewRunId: 'another-run', peerPreparations: [] });
+    store.close();
+
+    const restarted = openStore(path).store;
+    expect(restarted.getRunGitState(TENANT, pin.crewRunId)).toMatchObject({
+      integrationSha: 'e'.repeat(40),
+      peerPreparations: [preparation],
+    });
+    expect(restarted.getRunGitState('another-tenant', pin.crewRunId)?.peerPreparations).toEqual([]);
+    expect(restarted.getRunGitState(TENANT, 'another-run')?.peerPreparations).toEqual([]);
+  });
+
+  it('persists conflict details and rolls back a failed preparation transition', () => {
+    const path = databasePath();
+    const { store } = openStore(path);
+    const pin = {
+      tenantId: TENANT,
+      crewRunId: 'run-a',
+      baseBranch: 'main',
+      baseSha: 'a'.repeat(40),
+      integrationBranch: 'postbox/run-run-a',
+      integrationSha: 'b'.repeat(40),
+      updatedAt: NOW,
+    };
+    const conflict = {
+      depId: 'peer-dependency',
+      satisfiedSha: 'c'.repeat(40),
+      expectedIntegrationSha: pin.integrationSha,
+      state: 'conflict' as const,
+      conflictingPaths: ['src/change.ts'],
+      updatedAt: NOW,
+    };
+    store.upsertRunGitState({ ...pin, peerPreparations: [conflict] });
+    expect(() =>
+      store.transaction(() => {
+        store.upsertRunGitState({ ...pin, peerPreparations: [] });
+        throw new Error('transition failed');
+      }),
+    ).toThrow('transition failed');
+    store.close();
+    expect(openStore(path).store.getRunGitState(TENANT, pin.crewRunId)?.peerPreparations).toEqual([
+      conflict,
+    ]);
   });
 
   it('keeps the initialized schema when services use the injected store connection', () => {

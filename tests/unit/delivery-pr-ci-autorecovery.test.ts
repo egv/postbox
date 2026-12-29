@@ -786,6 +786,7 @@ function deliveryFixture() {
     github: () => github,
     accepted: (_metadata, _scope, candidate) => candidate.state === 'completed',
     held: (candidate) => candidate.state === 'active' || candidate.state === 'suspect',
+    fenceAssignment: vi.fn(),
     outcomeFor: (current, candidate) =>
       current.coordination?.outcomes.find(
         (outcome) => outcome.taskId === candidate.id && outcome.attempt === candidate.attempt,
