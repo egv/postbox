@@ -410,13 +410,25 @@ export function trackProgress(
 // quota, cancellation or transport failure. Never include the raw response.
 export class InvalidProviderOutcome extends Error {}
 
+function extractTrailingJsonObject(text: string): Record<string, unknown> | undefined {
+  const end = text.lastIndexOf('}');
+  if (end <= 0) return undefined;
+  let start = text.indexOf('{');
+  while (start !== -1 && start < end) {
+    const candidate = record(parseJson(text.slice(start, end + 1)));
+    if (candidate) return candidate;
+    start = text.indexOf('{', start + 1);
+  }
+  return undefined;
+}
+
 export function parseOutcomeJson(value: unknown): unknown {
   if (typeof value !== 'string') return value;
   const text = value.trim();
-  const fenced = /^```(?:json)?\s*\n([\s\S]+)\n```$/i.exec(text);
+  const fenced = /^```(?:json)?[^\r\n]*\r?\n([\s\S]+?)\r?\n```$/i.exec(text);
   let parsed = parseJson(fenced?.[1] ?? text);
   if (parsed === undefined) {
-    const blocks = [...text.matchAll(/```(?:json)?\s*\n([\s\S]*?)\n```/gi)];
+    const blocks = [...text.matchAll(/```(?:json)?[^\r\n]*\r?\n([\s\S]*?)\r?\n```/gi)];
     for (let i = blocks.length - 1; i >= 0; i--) {
       const candidate = parseJson(blocks[i]![1]!.trim());
       if (candidate !== undefined) {
@@ -424,6 +436,15 @@ export function parseOutcomeJson(value: unknown): unknown {
         break;
       }
     }
+  }
+  if (parsed === undefined) {
+    // Claudexor `primaryOutput.text` wraps answers under a `# Answer` heading.
+    const stripped = text.replace(/^(?:#{1,6}\s+[^\r\n]*\r?\n\s*)+/, '').trim();
+    if (stripped !== text) {
+      const innerFenced = /^```(?:json)?[^\r\n]*\r?\n([\s\S]+?)\r?\n```$/i.exec(stripped);
+      parsed = parseJson(innerFenced?.[1] ?? stripped);
+    }
+    if (parsed === undefined) parsed = extractTrailingJsonObject(stripped);
   }
   return parsed;
 }

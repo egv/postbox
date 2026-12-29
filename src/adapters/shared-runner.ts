@@ -70,6 +70,7 @@ import {
   type GitAuthentication,
   type GitIntegrationResult,
 } from './git-guards';
+import { readWorktreeCrewRoleTarget } from './providers/claudexor';
 import { InvalidProviderOutcome } from './providers/runtime';
 import type { ProviderDriver, ProviderTurnRequest, ProviderTurnResult } from './providers/types';
 import {
@@ -3637,9 +3638,18 @@ export class SharedRunner {
         this.event('provider_failover', { assignmentId: assignment.assignmentId, ...event });
         if (this.overnight) this.overnightFailovers.push(event);
       }
+      const crewTarget =
+        driver.id === 'claudexor' && candidate.model == null
+          ? await readWorktreeCrewRoleTarget(slot.path, job.profile.role)
+          : null;
+      const effectiveModel = candidate.model ?? crewTarget?.target ?? undefined;
+      const effectiveReasoningLevel = candidate.reasoningLevel ?? crewTarget?.effort ?? undefined;
       this.event('provider_started', {
         assignmentId: assignment.assignmentId,
         provider: driver.id,
+        role: job.profile.role,
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+        ...(effectiveReasoningLevel ? { reasoningLevel: effectiveReasoningLevel } : {}),
         cwd: slot.path,
       });
       let qaFullSuiteEvidence: QaFullSuiteResult | undefined;

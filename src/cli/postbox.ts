@@ -225,6 +225,10 @@ export interface ClaudexorRuntime {
   daemonUrl?: string;
   /** Managed mode: the daemon this command owns, stopped through `stopAll()`. */
   manager?: ClaudexorManager;
+  /** Optional explicit bearer token file (`POSTBOX_CLAUDEXOR_TOKEN_FILE`). */
+  tokenFile?: string;
+  /** Optional `CLAUDEXOR_CONFIG_DIR` for daemon token discovery in attach mode. */
+  configDir?: string;
   harness?: ClaudexorHarness;
   model?: string;
   targets?: Partial<Record<ProviderTurnRole, string>>;
@@ -336,12 +340,26 @@ export function claudexorConfig(context: BaseContext): ClaudexorRuntime | undefi
       'claudexor needs POSTBOX_CLAUDEXOR_HARNESS (claude, codex, or agy) or a harness/model POSTBOX_CLAUDEXOR_MODEL',
     );
   parseTarget(model, harness);
+  const tokenFileRaw = env.POSTBOX_CLAUDEXOR_TOKEN_FILE;
+  const tokenFile = tokenFileRaw?.trim();
+  if (tokenFileRaw !== undefined && (!tokenFile || !isAbsolute(tokenFile)))
+    throw new Error('POSTBOX_CLAUDEXOR_TOKEN_FILE must be an absolute path');
+  const configDirRaw = daemonUrl !== undefined ? env.CLAUDEXOR_CONFIG_DIR : undefined;
+  const configDir = configDirRaw?.trim();
+  if (configDirRaw !== undefined && (!configDir || !isAbsolute(configDir)))
+    throw new Error('CLAUDEXOR_CONFIG_DIR must be an absolute path');
   const targeting = {
     ...(harness === undefined ? {} : { harness }),
     ...(model === undefined ? {} : { model }),
     ...(targets === undefined ? {} : { targets }),
   };
-  if (daemonUrl !== undefined) return { daemonUrl, ...targeting };
+  if (daemonUrl !== undefined)
+    return {
+      daemonUrl,
+      ...(tokenFile === undefined ? {} : { tokenFile }),
+      ...(configDir === undefined ? {} : { configDir }),
+      ...targeting,
+    };
   if (pinText === undefined || runtimePath === undefined) return undefined;
   return { manager: managedManager(context, pinText, runtimePath), ...targeting };
 }
@@ -377,6 +395,7 @@ export function runnerDrivers(
   claudexor?: ClaudexorRuntime,
 ): DriverBuild {
   const gatewayBaseUrl = context.env.POSTBOX_GATEWAY_URL ?? gateway?.coordinator.origin;
+  const stderr = (context as Partial<Context>).io?.stderr ?? process.stderr;
   return (id, executable) => {
     switch (id) {
       case 'glm':
@@ -395,9 +414,17 @@ export function runnerDrivers(
             : claudexor.daemonUrl === undefined
               ? {}
               : { daemonUrl: claudexor.daemonUrl }),
+          ...(claudexor.tokenFile === undefined ? {} : { tokenFile: claudexor.tokenFile }),
+          ...(claudexor.configDir === undefined ? {} : { configDir: claudexor.configDir }),
           ...(claudexor.harness === undefined ? {} : { harness: claudexor.harness }),
           ...(claudexor.model === undefined ? {} : { model: claudexor.model }),
           ...(claudexor.targets === undefined ? {} : { targets: claudexor.targets }),
+          readCrewYaml: true,
+          onTurnTarget: ({ role, harness, model, effort, source }) => {
+            stderr.write(
+              `claudexor turn: role=${role} target=${harness}/${model ?? 'default'} effort=${effort ?? 'default'} (${source})\n`,
+            );
+          },
         });
       default:
         return factories[id](executable);
@@ -672,7 +699,7 @@ async function assembleRunner(
   const providers = await detectProviders(build, claudexor);
   const selected = providers.find(
     ({ id }) =>
-      settings.providers.includes(id) &&
+      (settings.providers.includes(id) || (id === 'claudexor' && claudexor !== undefined)) &&
       (!context.env.POSTBOX_PROVIDER || context.env.POSTBOX_PROVIDER === id),
   );
   if (!selected) throw new Error('No enrolled provider is available');

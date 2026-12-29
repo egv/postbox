@@ -16,6 +16,9 @@ export interface ProviderTurnRequest {
   cwd: string;
   prompt: string;
   role: ProviderTurnRole;
+  // Optional per-turn model (`harness/model` or bare model) and reasoning effort hint.
+  model?: string | null;
+  reasoningLevel?: string;
   // Planner coordination returns a pact decision or a bulletin observation.
   mode?: 'coordination';
   // Omission preserves existing pact coordination turns.
