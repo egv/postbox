@@ -2317,11 +2317,34 @@ export class FactoryOperatorService {
           this.accepted(metadata, scope, dependency, reviews.get(id) ?? [])
         );
       });
+      // A negative shared review already reserves N+1, even when the cap parks it.
+      // Reuse that reservation only until some work or review has consumed it.
+      const coordination = metadata.coordination;
+      const reservedAttempt =
+        coordination !== undefined &&
+        (reviews.get(task.id) ?? []).some(
+          (review) =>
+            review.attempt === task.attempt - 1 &&
+            (review.decision === 'NEEDS_WORK' || review.decision === 'MAJOR_RETHINK') &&
+            coordination.reviewBindings.some(
+              (binding) =>
+                binding.reviewId === review.id &&
+                binding.taskId === task.id &&
+                binding.attempt === review.attempt,
+            ),
+        ) &&
+        !coordination.assignments.some(
+          (assignment) => assignment.taskId === task.id && assignment.attempt === task.attempt,
+        ) &&
+        !coordination.outcomes.some(
+          (outcome) => outcome.taskId === task.id && outcome.attempt === task.attempt,
+        ) &&
+        !this.store.getTaskAttemptGit(this.tenantId, run.id, task.id, task.attempt);
       const updated: Task = {
         ...task,
         state: ready ? 'ready' : 'blocked',
         claimedBy: null,
-        attempt: task.attempt + 1,
+        attempt: reservedAttempt ? task.attempt : task.attempt + 1,
         updatedAt: now,
       };
       this.store.updateTask(updated);
