@@ -1,5 +1,15 @@
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  computeCommittedSourceManifest,
+  resolveCommittedTreeSha,
+} from '../../src/adapters/candidate-preservation';
+import { runGit } from '../../src/adapters/git-guards';
+import { activeRecheckForTask } from '../../src/domain/factory-legacy-recovery';
 import { FactoryOperatorService } from '../../src/services/factory-operator';
+import { PoolInvitesService } from '../../src/services/pool-invites';
+import { canonicalCrewPayload } from '../../src/store/store';
 import { envelope, hash, tenant, tokens } from '../helpers/shared-026';
 import {
   coordinationHarness,
@@ -31,13 +41,18 @@ describe.each(['memory', 'sqlite'] as const)('%s factory operator task retry', (
   const control = (action: 'pause' | 'resume') =>
     operator.execute('factory_run_control', tokens.operator, { runId: h.runId, action }, action);
 
-  async function cappedReview(decision: 'NEEDS_WORK' | 'MAJOR_RETHINK' = 'NEEDS_WORK') {
+  async function cappedReview(
+    decision: 'NEEDS_WORK' | 'MAJOR_RETHINK' = 'NEEDS_WORK',
+    prepareOutcome?: (
+      input: Awaited<ReturnType<CoordinationHarness['outcomeInput']>>,
+    ) => Promise<void>,
+  ) {
     const claimed = await h.claim('a', (await h.inbox('a', 'worker'))[0]!, 'work-0');
     expect(claimed.status).toBe(200);
     const work = claimed.body as unknown as Assignment;
-    expect(
-      (await h.request('outcome', await h.outcomeInput(work), tokens.contributor)).status,
-    ).toBe(200);
+    const outcomeInput = await h.outcomeInput(work);
+    await prepareOutcome?.(outcomeInput);
+    expect((await h.request('outcome', outcomeInput, tokens.contributor)).status).toBe(200);
     const reviewClaim = await h.claim('b', (await h.inbox('b', 'reviewer'))[0]!, 'review-0');
     expect(reviewClaim.status).toBe(200);
     const review = reviewClaim.body as unknown as Assignment;
@@ -92,6 +107,176 @@ describe.each(['memory', 'sqlite'] as const)('%s factory operator task retry', (
     expect(h.store.listReviewsForTask(h.ids.a)).toEqual(reviews);
     expect(h.store.getCrewRun(tenant, h.runId)!.config.reviewIterationCap).toBe(1);
   });
+
+  it.each(['checking', 'review_ready'] as const)(
+    'allocates a fresh retry after capped NEEDS_WORK while a legacy recheck is %s',
+    async (recheckState) => {
+      const repoPath = join(h.root, (h.ids.a + '-attempt-0').replaceAll(':', '-'));
+      let baseSha = '';
+      let commitSha = '';
+      await cappedReview('NEEDS_WORK', async (input) => {
+        // Give the real outcome/review flow a source manifest backed by coordinator Git.
+        await runGit(repoPath, ['init', '-b', 'main']);
+        await runGit(repoPath, ['config', 'user.email', 'retry-test@example.com']);
+        await runGit(repoPath, ['config', 'user.name', 'Retry Test']);
+        await writeFile(join(repoPath, 'README.md'), 'base\n');
+        await runGit(repoPath, ['add', 'README.md']);
+        await runGit(repoPath, ['commit', '-m', 'base']);
+        baseSha = (await runGit(repoPath, ['rev-parse', 'HEAD'])).stdout.trim();
+        await runGit(repoPath, ['add', 'src/change.ts']);
+        await runGit(repoPath, ['commit', '-m', 'candidate']);
+        commitSha = (await runGit(repoPath, ['rev-parse', 'HEAD'])).stdout.trim();
+        const manifest = canonicalCrewPayload(
+          await computeCommittedSourceManifest(repoPath, '20', baseSha, commitSha),
+        );
+        const evidence = canonicalCrewPayload({
+          ...JSON.parse(await readFile(join(repoPath, 'evidence.json'), 'utf8')),
+          sourceDigest: hash(manifest),
+        });
+        await writeFile(join(repoPath, 'manifest.json'), manifest);
+        await writeFile(join(repoPath, 'evidence.json'), evidence);
+        input.sourceDigest = hash(manifest);
+        input.evidenceDigest = hash(evidence);
+        input.checks[0]!.evidenceDigest = input.evidenceDigest;
+        input.artifacts[0]!.digest = input.sourceDigest;
+        input.artifacts[1]!.digest = input.evidenceDigest;
+      });
+
+      const record = metadata();
+      const coordination = record.coordination!;
+      const producer = coordination.assignments.find((assignment) => assignment.kind === 'work')!;
+      const outcome = coordination.outcomes[0]!;
+      const priorReview = h.store.listReviewsForTask(h.ids.a)[0]!;
+      const now = h.clock.now().toISOString();
+      h.store.upsertRunGitState({
+        tenantId: tenant,
+        crewRunId: h.runId,
+        baseBranch: 'main',
+        baseSha,
+        integrationBranch: 'integration/retry',
+        integrationSha: baseSha,
+        updatedAt: now,
+      });
+      h.store.upsertTaskAttemptGit({
+        tenantId: tenant,
+        crewRunId: h.runId,
+        taskId: h.ids.a,
+        attempt: 0,
+        baseSha,
+        reviewedSha: commitSha,
+        integratedSha: null,
+        rescueRef: null,
+        updatedAt: now,
+      });
+      record.effectiveVerificationPolicy = {
+        policyVersion: '1',
+        policyDigest: hash('retry-policy'),
+        rules: [],
+        checks: {
+          test: {
+            profileVersion: 'v1',
+            profileDigest: hash('retry-profile'),
+            inputsDigest: hash('retry-inputs'),
+            requiredCapabilities: ['typescript'],
+          },
+        },
+        stageChecks: { work: [], review: ['test'], qa: [] },
+      };
+      h.store.putSharedRun(record);
+      const shared = h.services.shared as unknown as {
+        sharedRepoPaths: ReadonlyMap<string, string>;
+      };
+      shared.sharedRepoPaths = new Map([['owner/repo', repoPath]]);
+      const bundleDirectory = join(h.root, 'verification-bundles');
+      const artifactDirectory = join(h.root, 'verification-artifacts');
+      await mkdir(bundleDirectory, { mode: 0o700 });
+      await mkdir(artifactDirectory, { mode: 0o700 });
+      operator = new FactoryOperatorService(h.services, {
+        poolInvites: new PoolInvitesService({
+          coordinatorUrl: 'http://127.0.0.1:0',
+          binaryBaseUrl: 'http://127.0.0.1:0',
+          clock: h.clock,
+          store: h.store,
+          bus: h.services.bus,
+          wakeup: h.services.wakeup,
+          shared: h.services.config.shared!,
+          artifactDirectory,
+          verificationBundleDirectory: bundleDirectory,
+          verificationBundleRepoPath: () => repoPath,
+          verifyGitHubIdentity: async () => null,
+        }),
+      });
+      expect(
+        await operator.execute(
+          'factory_verification_recheck',
+          tokens.operator,
+          {
+            requestId: 'legacy-recheck',
+            dryRun: false,
+            confirmVerificationOnly: true,
+            scopeId: record.scopeId,
+            runId: h.runId,
+            taskId: h.ids.a,
+            expectedRevision: h.store.getCrewRevision(tenant, h.runId),
+            expectedTaskAttempt: 1,
+            sourceAttempt: 0,
+            priorReviewId: priorReview.id,
+            originalProducerMemberId: producer.memberId,
+            originalProducerUserId: producer.userId,
+            baseSha,
+            commitSha,
+            treeSha: await resolveCommittedTreeSha(repoPath, commitSha),
+            sourceDigest: outcome.sourceDigest,
+            checksDigest: outcome.checksDigest,
+            policyDigest: record.effectiveVerificationPolicy.policyDigest,
+          },
+          'legacy-recheck',
+        ),
+      ).toMatchObject({ outcome: 'scheduled' });
+      const scheduled = metadata();
+      const recheck = scheduled.coordination!.legacyVerificationRechecks![0]!;
+      expect(recheck).toMatchObject({ state: 'checking', sourceAttempt: 0, currentTaskAttempt: 1 });
+      // Both active phases own N+1, including before any reviewer has claimed it.
+      recheck.state = recheckState;
+      h.store.putSharedRun(scheduled);
+      expect(activeRecheckForTask(metadata(), task())).toEqual(recheck);
+      expect(task()).toMatchObject({ state: 'needs_human', attempt: 1 });
+      expect(scheduled.coordination!.assignments.some((entry) => entry.attempt === 1)).toBe(false);
+      expect(scheduled.coordination!.outcomes.some((entry) => entry.attempt === 1)).toBe(false);
+      expect(h.store.getTaskAttemptGit(tenant, h.runId, h.ids.a, 1)).toBeUndefined();
+
+      const guidance = 'Implement the changed-source correction';
+      expect(
+        await Promise.allSettled([retry(guidance), retry(guidance, 'retry-race')]),
+      ).toMatchObject([
+        { status: 'fulfilled', value: { state: 'ready', attempt: 2, guidance } },
+        { status: 'rejected', reason: { code: 'CONFLICT' } },
+      ]);
+      expect(activeRecheckForTask(metadata(), task())).toBeUndefined();
+      expect(metadata().coordination!.legacyVerificationRechecks).toEqual([recheck]);
+      expect(metadata().taskLabels[h.ids.a]!.retryGuidance).toEqual({ attempt: 2, text: guidance });
+      const offers = await h.inbox('a', 'worker');
+      expect(offers).toHaveLength(1);
+      expect(offers[0]).toMatchObject({ taskId: h.ids.a, attempt: 2 });
+      await control('pause');
+      await control('resume');
+      const replacements = await h.inbox('a', 'worker');
+      expect(replacements).toHaveLength(1);
+      expect(replacements[0]).toMatchObject({ taskId: h.ids.a, attempt: 2 });
+      expect(replacements[0]!.messageId).not.toBe(offers[0]!.messageId);
+      const claimInput = h.claimInput('a', replacements[0]!, 'work-2');
+      const claimed = await h.request('claim', claimInput, tokens.contributor);
+      expect(claimed.status).toBe(200);
+      expect(claimed.body.context).toContain(guidance);
+      expect(await h.request('claim', claimInput, tokens.contributor)).toEqual(claimed);
+      expect(
+        metadata().coordination!.assignments.filter((entry) => entry.attempt === 2),
+      ).toHaveLength(1);
+      await expect(retry(guidance, 'retry-again')).rejects.toMatchObject({ code: 'CONFLICT' });
+      expect(h.store.listReviewsForTask(h.ids.a)).toEqual([priorReview]);
+      expect(h.store.getCrewRun(tenant, h.runId)!.config.reviewIterationCap).toBe(1);
+    },
+  );
 
   it('increments again after the reused attempt actually fails', async () => {
     await cappedReview();

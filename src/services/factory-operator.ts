@@ -57,6 +57,7 @@ import {
   type VerificationRequiredCheck,
 } from '../domain/shared';
 import {
+  activeRecheckForTask,
   canonicalLegacyRecheckFingerprint,
   evaluateLegacyVerificationRecheckEligibility,
   formatLegacyRecheckNextAction,
@@ -2319,9 +2320,11 @@ export class FactoryOperatorService {
       });
       // A negative shared review already reserves N+1, even when the cap parks it.
       // Reuse that reservation only until some work or review has consumed it.
+      // An active legacy recheck owns N+1, so a retry must advance beyond its pinned attempt.
       const coordination = metadata.coordination;
       const reservedAttempt =
         coordination !== undefined &&
+        !activeRecheckForTask(metadata, task) &&
         (reviews.get(task.id) ?? []).some(
           (review) =>
             review.attempt === task.attempt - 1 &&
