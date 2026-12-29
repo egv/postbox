@@ -71,6 +71,15 @@ export function registerPoolJoinRoutes(app: FastifyInstance, service: PoolInvite
       return service.releaseQuota(readBearer(request), request.body);
     },
   );
+  const assignmentFailure = poolInviteContract.assignmentFailure;
+  app.post(
+    assignmentFailure.path,
+    { ...privateResponse, schema: { response: { 200: assignmentFailure.outputSchema } } },
+    async (request) => {
+      readCorrelation(request);
+      return service.reportAssignmentFailure(readBearer(request), request.body);
+    },
+  );
   const planningAuthority = poolInviteContract.planningAuthority;
   app.post(
     planningAuthority.path,
@@ -167,6 +176,7 @@ export function createPoolJoinTools(service: PoolInvitesService): ToolDef[] {
     create,
     join,
     quotaRelease,
+    assignmentFailure,
     planningAuthority,
     gitState,
     runCharter,
@@ -193,6 +203,12 @@ export function createPoolJoinTools(service: PoolInvitesService): ToolDef[] {
       description: quotaRelease.description,
       inputSchema: quotaRelease.inputSchema,
       handler: (_services, ctx, args) => service.releaseQuota(ctx.sharedBearer, args),
+    },
+    {
+      name: assignmentFailure.tool,
+      description: assignmentFailure.description,
+      inputSchema: assignmentFailure.inputSchema,
+      handler: (_services, ctx, args) => service.reportAssignmentFailure(ctx.sharedBearer, args),
     },
     {
       name: planningAuthority.tool,

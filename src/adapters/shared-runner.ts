@@ -312,6 +312,7 @@ const routes: Record<string, string> = Object.fromEntries(
 );
 function poolOperation(operation: string) {
   if (operation === 'quota_release') return poolInviteContract.quotaRelease;
+  if (operation === 'assignment_failure') return poolInviteContract.assignmentFailure;
   if (operation === 'planning_authority') return poolInviteContract.planningAuthority;
   if (operation === 'git_state') return poolInviteContract.gitState;
   if (operation === 'run_charter') return poolInviteContract.runCharter;

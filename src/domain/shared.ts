@@ -506,7 +506,7 @@ export interface SharedSessionRecord extends Omit<SharedRegisterInput, keyof Sha
 export interface SharedRequestRecord {
   tenantId: string;
   credentialId: string;
-  operation: SharedOperation;
+  operation: SharedOperation | 'assignment_failure';
   requestId: string;
   scopeId: string;
   correlationId: string;
@@ -1082,6 +1082,13 @@ export interface SharedAssignmentRecord {
   invitationMessageId: string;
   confirmationMessageId?: string;
   recoveredByRequestId?: string;
+  /** Contributor-confirmed local cessation, separate from operator recovery proof. */
+  failure?: {
+    requestId: string;
+    failureClass: 'execution_rejected' | 'invalid_result' | 'workspace_unavailable';
+    localCessationConfirmed: true;
+    at: string;
+  };
 }
 export interface SharedOutcomeRecord {
   taskId: string;

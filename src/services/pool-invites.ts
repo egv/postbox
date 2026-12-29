@@ -36,6 +36,7 @@ import {
   maxRunCharterBytes,
   parsePoolInviteInput,
   poolInviteContract,
+  type PoolAssignmentFailureResult,
   type PoolGitStateInput,
   type PoolGitStateResult,
   type PoolInviteCreated,
@@ -2386,8 +2387,135 @@ export class PoolInvitesService {
       .run(row);
   }
 
+  reportAssignmentFailure(bearer: string | undefined, raw: unknown): PoolAssignmentFailureResult {
+    const { store, wakeup } = this.options;
+    return store.transaction(() => {
+      const credential = this.credential(bearer);
+      const input = parsePoolInviteInput(poolInviteContract.assignmentFailure.inputSchema, raw);
+      const now = this.clock.now();
+      const at = now.toISOString();
+      const authority = this.contributorSession(credential, input, now.getTime());
+      const fingerprint = createHash('sha256')
+        .update(
+          canonicalCrewPayload({
+            userId: credential.userId,
+            poolId: credential.poolId,
+            input: { ...input, contractVersion: '1.0', correlationId: undefined },
+          }),
+        )
+        .digest('hex');
+      const previous = store.getSharedRequest(
+        this.tenantId,
+        credential.id,
+        'assignment_failure',
+        input.requestId,
+      );
+      if (previous) {
+        if (previous.fingerprint !== fingerprint)
+          throw new PostboxError('CONFLICT', 'request ID reused with changed payload');
+        // A receipt survives subsequent target progress, but never revoked session,
+        // role, or workspace authority. The fingerprint binds the old lease token.
+        const assignment = store
+          .getSharedRun(this.tenantId, input.runId)
+          ?.coordination?.assignments.find((entry) => entry.assignmentId === input.assignmentId);
+        if (
+          !assignment ||
+          assignment.kind !== input.kind ||
+          assignment.sessionId !== authority.session.sessionId ||
+          assignment.generation !== authority.session.generation ||
+          assignment.hostId !== authority.session.hostId ||
+          assignment.agentId !== authority.session.agentId
+        )
+          throw staleAssignment();
+        if (
+          !authority.allows(assignmentRoles[input.kind]) ||
+          !authority.session.workspaceIds.includes(assignment.workspaceId) ||
+          ![credential.workspaces, authority.grant.workspaces].every((workspaces) =>
+            workspaces.some(
+              (workspace) =>
+                workspace.id === assignment.workspaceId &&
+                workspace.repositoryId === authority.scope.repositoryId,
+            ),
+          )
+        )
+          throw new PostboxError('FORBIDDEN', 'assignment role or workspace is no longer granted');
+        return structuredClone(previous.response) as PoolAssignmentFailureResult;
+      }
+      const context = this.currentAssignment(
+        credential,
+        input.kind === 'qa' ? { ...input, taskId: input.runId, attempt: input.qaAttempt } : input,
+        now.getTime(),
+      );
+      const { assignment, coordination, metadata, scope } = context;
+      if (
+        assignment.kind !== input.kind ||
+        (input.kind === 'review'
+          ? assignment.sourceDigest !== input.sourceDigest ||
+            assignment.checksDigest !== input.checksDigest
+          : assignment.reviewedIntegrationSha !== input.reviewedIntegrationSha) ||
+        coordination.quarantines.some((entry) => entry.assignmentId === assignment.assignmentId)
+      )
+        throw staleAssignment();
+      const correlationId = input.correlationId ?? newCorrelationId();
+      const { replacementInvitationMessageId } = this.releaseAssignment(
+        credential,
+        context,
+        correlationId,
+        at,
+        'local assignment failure',
+      );
+      if (!replacementInvitationMessageId)
+        throw new PostboxError('INTERNAL', 'assignment failure replacement missing');
+      assignment.failure = {
+        requestId: input.requestId,
+        failureClass: input.failureClass,
+        localCessationConfirmed: input.localCessationConfirmed,
+        at,
+      };
+      const response: PoolAssignmentFailureResult = {
+        assignmentId: assignment.assignmentId,
+        requestId: input.requestId,
+        failureClass: input.failureClass,
+        retryCost: 0,
+        replacementInvitationMessageId,
+        ...(input.kind === 'review'
+          ? {
+              kind: input.kind,
+              taskId: input.taskId,
+              attempt: input.attempt,
+              sourceDigest: input.sourceDigest,
+              checksDigest: input.checksDigest,
+            }
+          : {
+              kind: input.kind,
+              qaAttempt: input.qaAttempt,
+              reviewedIntegrationSha: input.reviewedIntegrationSha,
+            }),
+      };
+      store.putSharedRun(metadata);
+      store.putSharedRequest({
+        tenantId: this.tenantId,
+        credentialId: credential.id,
+        operation: 'assignment_failure',
+        requestId: input.requestId,
+        scopeId: scope.scopeId,
+        correlationId,
+        userId: credential.userId,
+        poolId: credential.poolId,
+        createdAt: at,
+        fingerprint,
+        response,
+      });
+      store.afterCommit(() => {
+        for (const candidate of store.listSharedSessions(this.tenantId, scope.scopeId))
+          wakeup?.signal(candidate.actorId);
+      });
+      return response;
+    });
+  }
+
   releaseQuota(bearer: string | undefined, raw: unknown): PoolQuotaReleaseResult {
-    const { store, bus, wakeup } = this.options;
+    const { store, wakeup } = this.options;
     return store.transaction(() => {
       const credential = this.credential(bearer);
       const input = parsePoolInviteInput(poolInviteContract.quotaRelease.inputSchema, raw);
@@ -2396,150 +2524,19 @@ export class PoolInvitesService {
         throw new PostboxError('BAD_REQUEST', 'invalid quota reset time');
       const now = this.clock.now();
       const at = now.toISOString();
-      const { scope, session, metadata, coordination, assignment, task, member, invitation } =
-        this.currentAssignment(credential, input, now.getTime());
-      if (!bus)
-        throw new PostboxError(
-          'UNSUPPORTED_CAPABILITY',
-          'coordinator quota release is unavailable',
-        );
-      const work = assignment.kind === 'work' && task;
-      const qa = assignment.kind === 'qa';
+      const context = this.currentAssignment(credential, input, now.getTime());
+      const { scope, session, metadata, assignment } = context;
+      const correlationId = input.correlationId ?? newCorrelationId();
+      const { taskState, planningState } = this.releaseAssignment(
+        credential,
+        context,
+        correlationId,
+        at,
+        'provider quota release',
+      );
       const coordinationAssignment = assignment.kind === 'coordination';
       const bulletinCoordination =
         coordinationAssignment && assignment.coordinationKind === 'bulletin';
-      const taskState = work
-        ? this.workCanResume(
-            task,
-            metadata.taskLabels[task.id]!.integration,
-            coordination,
-            metadata.requiredChecks ?? scope.requiredChecks,
-            scope.reviewIndependence,
-          )
-          ? 'ready'
-          : 'blocked'
-        : ('completed' as const);
-      const planningState = metadata.planningState === 'planned' ? 'planned' : 'queued';
-      const role = assignmentRoles[assignment.kind];
-      const mailbox =
-        role === 'planner' ? coordination.coordinatorActorId : scope.mailboxes?.[role];
-      if (!mailbox || mailbox !== invitation.mailboxActorId) throw staleAssignment();
-
-      assignment.state = 'fenced';
-      assignment.updatedAt = at;
-      invitation.state = 'retired';
-      invitation.retirementReason = 'provider quota release';
-      for (const [messageId, actorId] of [
-        [invitation.messageId, mailbox],
-        [assignment.confirmationMessageId, member.id],
-      ] as const) {
-        if (!messageId) continue;
-        const delivery = store.getDeliveryForMessageAndRecipient(this.tenantId, messageId, actorId);
-        if (delivery?.state === 'pending') store.setDeliveryState(delivery.id, 'aged_out', null);
-      }
-      if (
-        !coordination.assignments.some(
-          (other) =>
-            other.memberId === member.id && (other.state === 'active' || other.state === 'suspect'),
-        )
-      ) {
-        store.releaseHeldReservationsByHolder(member.id, at);
-        store.updateCrewMember({
-          ...member,
-          state: 'finished',
-          currentActivity: 'provider quota release',
-        });
-      }
-      if (work) store.updateTask({ ...work, state: taskState, claimedBy: null, updatedAt: at });
-      if (assignment.kind === 'planning') metadata.planningState = planningState;
-      if (coordinationAssignment) restoreBulletins(metadata, assignment);
-
-      const correlationId = input.correlationId ?? newCorrelationId();
-      if (taskState !== 'blocked') {
-        const target = coordinationAssignment
-          ? bulletinCoordination
-            ? {
-                coordinationKind: 'bulletin' as const,
-                bulletinBatch: pendingBulletinBatch(metadata)!,
-              }
-            : { pactId: assignment.pactId, pactRound: assignment.pactRound }
-          : qa
-            ? {
-                attempt: assignment.attempt,
-                reviewedIntegrationSha: assignment.reviewedIntegrationSha,
-              }
-            : task
-              ? {
-                  taskId: task.id,
-                  attempt: task.attempt,
-                  ...(work
-                    ? {}
-                    : {
-                        sourceDigest: invitation.sourceDigest,
-                        checksDigest: invitation.checksDigest,
-                      }),
-                }
-              : { planningAttempt: metadata.planningAttempt };
-        const label = task && metadata.taskLabels[task.id]!;
-        const kind = coordinationAssignment
-          ? 'coordination_request'
-          : qa
-            ? 'qa_available'
-            : !task
-              ? 'planning_request'
-              : work
-                ? 'work_available'
-                : 'review_available';
-        const sent = sharedServiceAccess(
-          {
-            credentialId: credential.id,
-            userId: credential.userId,
-            poolId: credential.poolId,
-            tenantId: this.tenantId,
-          },
-          scope.scopeId,
-          'claim',
-        )(() =>
-          bus.send(
-            { tenantId: this.tenantId, actorId: coordination.coordinatorActorId },
-            {
-              destKind: 'actor',
-              dest: mailbox,
-              type: 'event',
-              correlationId,
-              body: {
-                scopeId: scope.scopeId,
-                runId: metadata.runId,
-                kind,
-                summary: label
-                  ? label.title
-                  : coordinationAssignment
-                    ? bulletinCoordination
-                      ? 'Review peer bulletins'
-                      : 'Respond to peer pact'
-                    : qa
-                      ? 'Verify integrated run'
-                      : 'Scoped planning',
-                createdAt: at,
-                ...(qa
-                  ? { capabilities: [] }
-                  : label
-                    ? { capabilities: work ? label.capabilities : label.reviewCapabilities }
-                    : {}),
-                ...target,
-              },
-            },
-          ),
-        );
-        coordination.invitations.push({
-          messageId: sent.messageId,
-          mailboxActorId: mailbox,
-          kind: assignment.kind,
-          state: 'active',
-          eligibilityGeneration: ++coordination.invitationGeneration,
-          ...target,
-        });
-      }
       const prior = this.quotaState(session.poolId, input.provider);
       const quota = {
         provider: input.provider,
@@ -2587,6 +2584,176 @@ export class PoolInvitesService {
             : { planningAttempt: metadata.planningAttempt, planningState }),
       };
     });
+  }
+
+  private releaseAssignment(
+    credential: SharedCredential,
+    context: ReturnType<PoolInvitesService['currentAssignment']>,
+    correlationId: string,
+    at: string,
+    reason: string,
+  ) {
+    const { store, bus } = this.options;
+    const { scope, metadata, coordination, assignment, task, member, invitation } = context;
+    if (!bus)
+      throw new PostboxError(
+        'UNSUPPORTED_CAPABILITY',
+        'coordinator assignment release is unavailable',
+      );
+    const work = assignment.kind === 'work' && task;
+    const qa = assignment.kind === 'qa';
+    const coordinationAssignment = assignment.kind === 'coordination';
+    const bulletinCoordination =
+      coordinationAssignment && assignment.coordinationKind === 'bulletin';
+    const taskState: 'ready' | 'blocked' | 'completed' = work
+      ? this.workCanResume(
+          task,
+          metadata.taskLabels[task.id]!.integration,
+          coordination,
+          metadata.requiredChecks ?? scope.requiredChecks,
+          scope.reviewIndependence,
+        )
+        ? 'ready'
+        : 'blocked'
+      : ('completed' as const);
+    const planningState: 'planned' | 'queued' =
+      metadata.planningState === 'planned' ? 'planned' : 'queued';
+    const role = assignmentRoles[assignment.kind];
+    const mailbox = role === 'planner' ? coordination.coordinatorActorId : scope.mailboxes?.[role];
+    if (!mailbox || mailbox !== invitation.mailboxActorId) throw staleAssignment();
+
+    assignment.state = 'fenced';
+    assignment.updatedAt = at;
+    const retired = coordination.invitations.filter(
+      (entry) =>
+        entry.messageId === assignment.invitationMessageId ||
+        entry.assignmentId === assignment.assignmentId,
+    );
+    for (const entry of retired) {
+      entry.state = 'retired';
+      entry.retirementReason = reason;
+    }
+    for (const [messageId, actorId] of [
+      ...retired.map((entry) => [entry.messageId, entry.mailboxActorId] as const),
+      [assignment.confirmationMessageId, member.id],
+    ] as const) {
+      if (!messageId) continue;
+      const delivery = store.getDeliveryForMessageAndRecipient(this.tenantId, messageId, actorId);
+      if (delivery?.state === 'pending') store.setDeliveryState(delivery.id, 'aged_out', null);
+    }
+    if (
+      !coordination.assignments.some(
+        (other) =>
+          other.memberId === member.id && (other.state === 'active' || other.state === 'suspect'),
+      )
+    ) {
+      store.releaseHeldReservationsByHolder(member.id, at);
+      store.updateCrewMember({
+        ...member,
+        state: 'finished',
+        currentActivity: reason,
+      });
+    }
+    if (work) store.updateTask({ ...work, state: taskState, claimedBy: null, updatedAt: at });
+    if (assignment.kind === 'planning') metadata.planningState = planningState;
+    if (coordinationAssignment) restoreBulletins(metadata, assignment);
+
+    let replacementInvitationMessageId: string | undefined;
+    if (taskState !== 'blocked') {
+      const target = coordinationAssignment
+        ? bulletinCoordination
+          ? {
+              coordinationKind: 'bulletin' as const,
+              bulletinBatch: pendingBulletinBatch(metadata)!,
+            }
+          : { pactId: assignment.pactId, pactRound: assignment.pactRound }
+        : qa
+          ? {
+              attempt: assignment.attempt,
+              reviewedIntegrationSha: assignment.reviewedIntegrationSha,
+            }
+          : task
+            ? {
+                taskId: task.id,
+                attempt: task.attempt,
+                ...(work
+                  ? {}
+                  : {
+                      sourceDigest: invitation.sourceDigest,
+                      checksDigest: invitation.checksDigest,
+                    }),
+              }
+            : { planningAttempt: metadata.planningAttempt };
+      const label = task && metadata.taskLabels[task.id]!;
+      const kind = coordinationAssignment
+        ? 'coordination_request'
+        : qa
+          ? 'qa_available'
+          : !task
+            ? 'planning_request'
+            : work
+              ? 'work_available'
+              : 'review_available';
+      const sent = sharedServiceAccess(
+        {
+          credentialId: credential.id,
+          userId: credential.userId,
+          poolId: credential.poolId,
+          tenantId: this.tenantId,
+        },
+        scope.scopeId,
+        'claim',
+      )(() =>
+        bus.send(
+          { tenantId: this.tenantId, actorId: coordination.coordinatorActorId },
+          {
+            destKind: 'actor',
+            dest: mailbox,
+            type: 'event',
+            correlationId,
+            body: {
+              scopeId: scope.scopeId,
+              runId: metadata.runId,
+              kind,
+              summary: label
+                ? label.title
+                : coordinationAssignment
+                  ? bulletinCoordination
+                    ? 'Review peer bulletins'
+                    : 'Respond to peer pact'
+                  : qa
+                    ? 'Verify integrated run'
+                    : 'Scoped planning',
+              createdAt: at,
+              ...(qa
+                ? { capabilities: [] }
+                : label
+                  ? { capabilities: work ? label.capabilities : label.reviewCapabilities }
+                  : {}),
+              ...target,
+            },
+          },
+        ),
+      );
+      replacementInvitationMessageId = sent.messageId;
+      // Recovered reviews and QA retain producer, tree, and verification-job bindings.
+      const replacement = {
+        ...(assignment.kind === 'review' || assignment.kind === 'qa' ? invitation : {}),
+      };
+      delete replacement.assignmentId;
+      delete replacement.sessionId;
+      delete replacement.retirementReason;
+      coordination.invitations.push({
+        ...replacement,
+        messageId: sent.messageId,
+        mailboxActorId: mailbox,
+        kind: assignment.kind,
+        state: 'active',
+        eligibilityGeneration: ++coordination.invitationGeneration,
+        ...target,
+      });
+    }
+    return { taskState, planningState, replacementInvitationMessageId };
   }
 
   quotaState(nodeId: string, provider: ProviderDriverId): QuotaWindowState | undefined {

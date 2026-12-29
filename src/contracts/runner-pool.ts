@@ -187,6 +187,52 @@ const contributorSession = {
   sessionId: id,
   generation: counter,
 };
+const assignmentFailureClass = Type.Union([
+  Type.Literal('execution_rejected'),
+  Type.Literal('invalid_result'),
+  Type.Literal('workspace_unavailable'),
+]);
+const reviewFailureTarget = {
+  kind: Type.Literal('review'),
+  taskId: id,
+  attempt: counter,
+  sourceDigest: digest,
+  checksDigest: digest,
+};
+const qaFailureTarget = {
+  kind: Type.Literal('qa'),
+  qaAttempt: counter,
+  reviewedIntegrationSha: gitSha,
+};
+const assignmentFailureAuthority = {
+  ...contributorSession,
+  ...assignmentLease,
+  requestId: id,
+  runId: id,
+  localCessationConfirmed: Type.Literal(true),
+  failureClass: assignmentFailureClass,
+};
+const assignmentFailureSchema = Type.Union(
+  [
+    Type.Object({ ...assignmentFailureAuthority, ...reviewFailureTarget }, closed),
+    Type.Object({ ...assignmentFailureAuthority, ...qaFailureTarget }, closed),
+  ],
+  { type: 'object' },
+);
+const assignmentFailureResult = {
+  assignmentId: id,
+  requestId: id,
+  replacementInvitationMessageId: id,
+  retryCost: Type.Literal(0),
+  failureClass: assignmentFailureClass,
+};
+const assignmentFailureResultSchema = Type.Union([
+  Type.Object({ ...assignmentFailureResult, ...reviewFailureTarget }, closed),
+  Type.Object({ ...assignmentFailureResult, ...qaFailureTarget }, closed),
+]);
+export type PoolAssignmentFailureInput = Static<typeof assignmentFailureSchema>;
+export type PoolAssignmentFailureResult = Static<typeof assignmentFailureResultSchema>;
+
 const planningAuthorityInput = Type.Object({ ...contributorSession, runId: id }, closed);
 const planningAuthorityOutput = Type.Object(
   { scopeId: id, runId: id, acceptedDesignReceiptId: Type.Union([id, Type.Null()]) },
@@ -635,6 +681,15 @@ export const poolInviteContract = {
     description: 'Release an active assignment after its provider stops on a quota limit.',
     inputSchema: quotaReleaseSchema,
     outputSchema: quotaReleaseResultSchema,
+  },
+  assignmentFailure: {
+    method: 'POST',
+    path: '/v1/shared/assignment-failure',
+    tool: 'postbox_pool_assignment_failure',
+    description:
+      'Release a locally rejected review or QA assignment after its execution has stopped.',
+    inputSchema: assignmentFailureSchema,
+    outputSchema: assignmentFailureResultSchema,
   },
   planningAuthority: {
     method: 'POST',
