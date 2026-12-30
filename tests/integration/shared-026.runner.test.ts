@@ -143,7 +143,7 @@ describe('sandbox planner proposal forwarding', () => {
     ],
   };
   const declarations = {
-    territory: ['src/api/**', 'tests/api/**'],
+    territory: ['src/api', 'tests/api'],
     contracts: ['api-v1'],
     peerRelations: [
       {
@@ -168,7 +168,7 @@ describe('sandbox planner proposal forwarding', () => {
             : {
                 tasks: legacy.tasks.map((task) => ({
                   ...task,
-                  territory: [task.key === 'build' ? 'src/api/**' : 'tests/api/**'],
+                  territory: [task.key === 'build' ? 'src/api' : 'tests/api'],
                 })),
                 ...(fields === 'empty'
                   ? { territory: [], contracts: [], peerRelations: [] }
