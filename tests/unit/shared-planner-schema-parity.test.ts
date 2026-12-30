@@ -73,9 +73,7 @@ function coordinatorInput(operation: 'plan' | 'change_amend', proposal: Proposal
   };
 }
 
-function expectProposalParity(proposal: Proposal, valid: boolean) {
-  const original = structuredClone(proposal);
-  expectSchema('PlannerProposal', proposal, valid);
+function expectCoordinator(proposal: Proposal, valid: boolean) {
   for (const operation of ['plan', 'change_amend'] as const) {
     const input = coordinatorInput(operation, proposal);
     expectSchema(operation === 'plan' ? 'PlanInput' : 'ChangeAmendInput', input, valid);
@@ -85,6 +83,12 @@ function expectProposalParity(proposal: Proposal, valid: boolean) {
         expect.objectContaining({ code: 'BAD_REQUEST' }),
       );
   }
+}
+
+function expectProposalParity(proposal: Proposal, valid: boolean) {
+  const original = structuredClone(proposal);
+  expectSchema('PlannerProposal', proposal, valid);
+  expectCoordinator(proposal, valid);
   expect(proposal).toStrictEqual(original);
 }
 
@@ -169,23 +173,45 @@ describe.each(levels)('planner %s declaration parity', (level) => {
     expect(proposal).toStrictEqual(original);
   });
 
-  it.each(['territory', 'contracts'])('bounds %s declarations at 32 entries', (field) => {
+  it('bounds PlannerProposal territory at 32 entries while preserving coordinator wire capacity', () => {
     for (const count of [0, 1, 32, 33]) {
       const entries = Array.from({ length: count }, (_, index) => `entry-${index}`);
-      expectProposalParity(withDeclarations(level, { [field]: entries }), count <= 32);
+      const proposal = withDeclarations(level, { territory: entries });
+      expectSchema('PlannerProposal', proposal, count <= 32);
+      expectCoordinator(proposal, true);
     }
-    expectProposalParity(withDeclarations(level, { [field]: Array(33).fill('same') }), false);
+    expectSchema(
+      'PlannerProposal',
+      withDeclarations(level, { territory: Array(33).fill('same') }),
+      false,
+    );
   });
 
-  it.each(['a', '😀', '\ud800', '\udc00'])('counts territory code points for %j', (unit) => {
-    for (const count of [1, 1024, 1025]) {
-      expectProposalParity(
-        withDeclarations(level, { territory: [unit.repeat(count)] }),
-        count <= 1024,
-      );
+  it('bounds contracts declarations at 32 entries locally and at the coordinator', () => {
+    for (const count of [0, 1, 32, 33]) {
+      const entries = Array.from({ length: count }, (_, index) => `entry-${index}`);
+      expectProposalParity(withDeclarations(level, { contracts: entries }), count <= 32);
     }
-    expectProposalParity(withDeclarations(level, { territory: [`./${unit.repeat(1024)}`] }), false);
+    expectProposalParity(withDeclarations(level, { contracts: Array(33).fill('same') }), false);
   });
+
+  it.each(['a', '😀', '\ud800', '\udc00'])(
+    'counts PlannerProposal territory code points for %j',
+    (unit) => {
+      for (const count of [1, 1024, 1025]) {
+        expectSchema(
+          'PlannerProposal',
+          withDeclarations(level, { territory: [unit.repeat(count)] }),
+          count <= 1024,
+        );
+      }
+      expectSchema(
+        'PlannerProposal',
+        withDeclarations(level, { territory: [`./${unit.repeat(1024)}`] }),
+        false,
+      );
+    },
+  );
 
   it.each(['a', '😀', '\ud800', '\udc00'])(
     'retains stricter contract code point limits for %j',
@@ -213,10 +239,17 @@ describe.each(levels)('planner %s declaration parity', (level) => {
 });
 
 describe('planner proposal and task boundaries', () => {
-  it.each([1, 20, 21])('bounds proposals at 20 tasks: %i tasks', (count) => {
-    const tasks = Array.from({ length: count }, (_, index) => ({ ...task, key: `task-${index}` }));
-    expectProposalParity({ tasks }, count <= 20);
-  });
+  it.each([1, 20, 21, 100, 101])(
+    'bounds PlannerProposal at 20 tasks and coordinator wire inputs at 100 tasks: %i tasks',
+    (count) => {
+      const tasks = Array.from({ length: count }, (_, index) => ({
+        ...task,
+        key: `task-${index}`,
+      }));
+      expectSchema('PlannerProposal', { tasks }, count <= 20);
+      expectCoordinator({ tasks }, count <= 100);
+    },
+  );
 
   it('preserves task uniqueness and the existing empty amendment allowance', () => {
     expectProposalParity({ tasks: [task, task] }, false);
@@ -231,30 +264,38 @@ describe('planner proposal and task boundaries', () => {
     expect(parseSharedInput('change_amend', amendment)).toStrictEqual(amendment);
   });
 
-  it.each(['a', '😀', '\ud800', '\udc00'])('bounds description code points for %j', (unit) => {
-    for (const count of [0, 1, 768, 769]) {
-      const value = { ...task, description: unit.repeat(count) };
-      const valid = count > 0 && count <= 768;
-      expectSchema('TaskInput', value, valid);
-      expectProposalParity({ tasks: [value] }, valid);
-    }
+  it.each(['a', '😀', '\ud800', '\udc00'])(
+    'bounds PlannerProposal task description code points at 768 for %j while preserving coordinator wire descriptions',
+    (unit) => {
+      for (const count of [0, 1, 768, 769]) {
+        const value = { ...task, description: unit.repeat(count) };
+        expectSchema('PlannerProposal', { tasks: [value] }, count > 0 && count <= 768);
+      }
+      expectCoordinator({ tasks: [{ ...task, description: '🧾'.repeat(1500) }] }, true);
+    },
+  );
+
+  it('preserves whitespace descriptions and counts embedded newlines on PlannerProposal', () => {
+    expectSchema('PlannerProposal', { tasks: [{ ...task, description: ' \n\t' }] }, true);
+    expectSchema(
+      'PlannerProposal',
+      { tasks: [{ ...task, description: `${'😀'.repeat(767)}\n` }] },
+      true,
+    );
+    expectSchema(
+      'PlannerProposal',
+      { tasks: [{ ...task, description: `${'😀'.repeat(768)}\n` }] },
+      false,
+    );
   });
 
-  it('preserves whitespace descriptions and counts embedded newlines', () => {
-    expectProposalParity({ tasks: [{ ...task, description: ' \n\t' }] }, true);
-    expectProposalParity({ tasks: [{ ...task, description: `${'😀'.repeat(767)}\n` }] }, true);
-    expectProposalParity({ tasks: [{ ...task, description: `${'😀'.repeat(768)}\n` }] }, false);
-  });
-
-  it('applies prefix rules and exact bounds to standalone task and relation schemas', () => {
+  it('applies prefix rules to standalone TaskInput and PeerRelationDeclaration schemas', () => {
     for (const [name, base] of [
       ['TaskInput', task],
       ['PeerRelationDeclaration', relation],
     ] as const) {
       expectSchema(name, { ...base, territory: ['./src//feature/'] }, true);
       expectSchema(name, { ...base, territory: ['src/**'] }, false);
-      expectSchema(name, { ...base, territory: ['😀'.repeat(1024)] }, true);
-      expectSchema(name, { ...base, territory: ['😀'.repeat(1025)] }, false);
       expectSchema(name, { ...base, contracts: ['😀'.repeat(256)] }, true);
       expectSchema(name, { ...base, contracts: ['😀'.repeat(257)] }, false);
     }

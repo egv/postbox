@@ -104,7 +104,13 @@ const crossCrewDeclarations = {
   contracts,
   peerRelations: Type.Array(peerRelationDeclaration(territory)),
 };
-// Apply bounds to authored prefixes before normalization or deduplication.
+// Coordinator wire inputs reject invalid territory prefixes while preserving wire capacities.
+const writeDeclarations = {
+  ...crossCrewDeclarations,
+  territory: pactTerritory,
+  peerRelations: Type.Array(ref('PeerRelationDeclaration')),
+};
+// Runner-local planner proposals enforce blackboard projection bounds before HTTP submission.
 const plannerTerritory = list(
   Type.String({
     ...pactTerritory.items,
@@ -115,8 +121,31 @@ const plannerTerritory = list(
 const plannerDeclarations = {
   ...crossCrewDeclarations,
   territory: plannerTerritory,
-  peerRelations: Type.Array(ref('PeerRelationDeclaration')),
+  peerRelations: Type.Array(peerRelationDeclaration(plannerTerritory)),
 };
+function taskInputSchema(declarations: Record<string, TSchema>, description?: TSchema) {
+  return Type.Unsafe({
+    ...legacy.TaskInput,
+    properties: {
+      ...legacy.TaskInput.properties,
+      ...(description ? { description } : {}),
+      role: values('worker', 'dev'),
+      ...declarations,
+      deliveryMode: ref('TaskDeliveryMode'),
+      evidenceOnlyDeclaration: ref('EvidenceOnlyDeclaration'),
+    },
+    allOf: [
+      {
+        if: {
+          properties: { deliveryMode: { const: 'evidence_only' } },
+          required: ['deliveryMode'],
+        },
+        then: { required: ['evidenceOnlyDeclaration'] },
+        else: forbid('evidenceOnlyDeclaration'),
+      },
+    ],
+  });
+}
 const roles = Type.Unsafe({ ...legacy.GrantPutInput.properties.roles, minItems: 0, maxItems: 4 });
 const qaOnlyRoles = [
   {
@@ -967,29 +996,25 @@ const extendedDefinitions: Record<string, TSchema> = {
     generatedAt: ref('Time'),
     entries: Type.Array(ref('BlackboardRunEntry')),
   }),
-  PeerRelationDeclaration: peerRelationDeclaration(plannerTerritory),
+  PeerRelationDeclaration: peerRelationDeclaration(pactTerritory),
   PlanInput: Type.Unsafe({
     ...legacy.PlanInput,
-    properties: {
-      ...legacy.PlanInput.properties,
-      ...plannerDeclarations,
-      tasks: { ...legacy.PlanInput.properties.tasks, maxItems: 20 },
-    },
+    properties: { ...legacy.PlanInput.properties, ...writeDeclarations },
   }),
   ChangeAmendInput: Type.Unsafe({
     ...legacy.ChangeAmendInput,
-    properties: {
-      ...legacy.ChangeAmendInput.properties,
-      ...plannerDeclarations,
-      newTasks: { ...legacy.ChangeAmendInput.properties.newTasks, maxItems: 20 },
-    },
+    properties: { ...legacy.ChangeAmendInput.properties, ...writeDeclarations },
   }),
   PlannerProposal: Type.Unsafe({
     ...legacy.PlannerProposal,
     properties: {
       ...legacy.PlannerProposal.properties,
       ...plannerDeclarations,
-      tasks: { ...legacy.PlannerProposal.properties.tasks, maxItems: 20 },
+      tasks: {
+        ...legacy.PlannerProposal.properties.tasks,
+        items: taskInputSchema(plannerDeclarations, codePointString(768, false)),
+        maxItems: 20,
+      },
     },
   }),
   EvidenceOnlyCategory: values(...EVIDENCE_ONLY_CATEGORIES),
@@ -1147,27 +1172,7 @@ const extendedDefinitions: Record<string, TSchema> = {
       },
     },
   }),
-  TaskInput: Type.Unsafe({
-    ...legacy.TaskInput,
-    properties: {
-      ...legacy.TaskInput.properties,
-      description: codePointString(768, false),
-      role: values('worker', 'dev'),
-      ...plannerDeclarations,
-      deliveryMode: ref('TaskDeliveryMode'),
-      evidenceOnlyDeclaration: ref('EvidenceOnlyDeclaration'),
-    },
-    allOf: [
-      {
-        if: {
-          properties: { deliveryMode: { const: 'evidence_only' } },
-          required: ['deliveryMode'],
-        },
-        then: { required: ['evidenceOnlyDeclaration'] },
-        else: forbid('evidenceOnlyDeclaration'),
-      },
-    ],
-  }),
+  TaskInput: taskInputSchema(writeDeclarations),
   ScopePutInput: Type.Unsafe({
     ...legacy.ScopePutInput,
     properties: { ...legacy.ScopePutInput.properties, ...scopeOptions },
