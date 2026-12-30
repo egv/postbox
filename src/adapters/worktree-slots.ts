@@ -62,6 +62,8 @@ interface WorkerClaim extends AttemptIdentity {
   previousAttempt?: number;
   // Null is authoritative absence; omitted metadata permits the local fallback.
   previousReviewedSha?: string | null;
+  // Exact peer commits required by this task, including on a rework or C3 resume.
+  requiredPeerShas?: readonly string[];
 }
 
 interface ReviewClaim extends AttemptIdentity {
@@ -666,6 +668,14 @@ export class ReleasedWorktreeSlotError extends GitGuardError {
   }
 }
 
+export class WorktreeIntegrationConflictError extends GitGuardError {
+  constructor(
+    readonly integration: Extract<GitIntegrationResult, { kind: 'integration_conflict' }>,
+  ) {
+    super('INTEGRATION_CONFLICT', 'Required peer history conflicts with previously reviewed work');
+  }
+}
+
 export class WorktreeSlotPool {
   private readonly home: string;
   private readonly maxSlots: number;
@@ -820,6 +830,71 @@ export class WorktreeSlotPool {
     });
   }
 
+  /** Integrate an exact peer pin without rewriting accepted history or touching worktrees. */
+  preparePeerIntegration(
+    input: RunIdentity & { satisfiedSha: string; expectedIntegrationSha: string },
+  ): Promise<GitIntegrationResult> {
+    return this.serial(async () => {
+      const { satisfiedSha, expectedIntegrationSha } = input;
+      if (!validSha(satisfiedSha) || !validSha(expectedIntegrationSha))
+        throw new Error('Invalid peer preparation pins');
+      const { repo, state } = this.requireRun(input);
+      const { repositoryPath } = repo;
+      if (!(await optionalGitRef(repositoryPath, satisfiedSha))) {
+        // Never substitute a mutable peer branch for the coordinator's exact pin.
+        await runGit(
+          repositoryPath,
+          [
+            'fetch',
+            '--no-tags',
+            '--no-recurse-submodules',
+            '--no-write-fetch-head',
+            'origin',
+            satisfiedSha,
+          ],
+          { timeoutMs: 120_000, authentication: this.authentication },
+        );
+      }
+      if ((await optionalGitRef(repositoryPath, satisfiedSha)) !== satisfiedSha)
+        throw new Error('Satisfied peer pin is not an available exact commit');
+      if ((await optionalGitRef(repositoryPath, expectedIntegrationSha)) !== expectedIntegrationSha)
+        throw new Error('Expected integration pin is not an available exact commit');
+      const ref = `refs/heads/${state.integrationBranch}`;
+      const tip = await resolveGitCommit(repositoryPath, ref);
+      if (
+        !(await gitIsAncestor(repositoryPath, state.baseSha, tip)) ||
+        !(await gitIsAncestor(repositoryPath, state.integrationSha, tip))
+      )
+        throw new Error('Integration ref no longer preserves the run history');
+      const applied = await gitIsAncestor(repositoryPath, satisfiedSha, tip);
+      if (
+        tip !== expectedIntegrationSha &&
+        (!applied || !(await gitIsAncestor(repositoryPath, expectedIntegrationSha, tip)))
+      )
+        throw new Error('Run integration tip changed before peer preparation');
+      const integration: GitIntegrationResult = applied
+        ? { kind: 'integrated', integrationSha: tip }
+        : await planReviewedIntegration(repositoryPath, tip, satisfiedSha);
+      if (integration.kind === 'integration_conflict') {
+        // Do not report a conflict planned against a tip that has since moved.
+        await runGit(repositoryPath, ['update-ref', '--stdin'], {
+          input: `verify ${ref} ${tip}\n`,
+        });
+        return integration;
+      }
+      // Check the old tip even on replay, fencing writers outside this pool's queue.
+      await runGit(repositoryPath, ['update-ref', ref, integration.integrationSha, tip]);
+      if (state.integrationSha !== integration.integrationSha) {
+        this.store.saveRun({
+          ...state,
+          integrationSha: integration.integrationSha,
+          updatedAt: now(),
+        });
+      }
+      return integration;
+    });
+  }
+
   private requireRun(input: RunIdentity) {
     const repo = this.runs.get(runKey(input));
     const state = this.store.getRun(input);
@@ -949,6 +1024,19 @@ export class WorktreeSlotPool {
     return previous?.sha ?? null;
   }
 
+  private async requirePeerHistory(
+    repositoryPath: string,
+    requiredPeerShas: readonly string[] | undefined,
+    tip: string,
+  ): Promise<void> {
+    for (const sha of requiredPeerShas ?? []) {
+      if (!validSha(sha) || (await optionalGitRef(repositoryPath, sha)) !== sha)
+        throw new Error('Required peer pin is not an available exact commit');
+      if (!(await gitIsAncestor(repositoryPath, sha, tip)))
+        throw new Error('Required peer commit is missing from the selected history');
+    }
+  }
+
   claimWork(input: WorkerClaim): Promise<WorktreeSlot> {
     return this.serial(async () => {
       const branch = taskBranch(input);
@@ -960,16 +1048,35 @@ export class WorktreeSlotPool {
         repo.repositoryPath,
         `refs/heads/${state.integrationBranch}`,
       );
-      const reusable =
-        previous &&
-        (
-          await runGit(
+      await this.requirePeerHistory(repo.repositoryPath, input.requiredPeerShas, treeTip);
+      let baseSha = treeTip;
+      if (previous) {
+        if (input.requiredPeerShas?.length) {
+          const containsPeers = await Promise.all(
+            input.requiredPeerShas.map((sha) => gitIsAncestor(repo.repositoryPath, sha, previous)),
+          );
+          if (containsPeers.every(Boolean)) {
+            baseSha = previous;
+          } else {
+            const integration = await planReviewedIntegration(
+              repo.repositoryPath,
+              treeTip,
+              previous,
+            );
+            if (integration.kind === 'integration_conflict')
+              throw new WorktreeIntegrationConflictError(integration);
+            // Only the new attempt uses this merge; historical refs remain immutable.
+            baseSha = integration.integrationSha;
+          }
+        } else {
+          const reusable = await runGit(
             repo.repositoryPath,
             ['merge-tree', '--write-tree', '--quiet', treeTip, previous],
             { allow: [1] },
-          )
-        ).code === 0;
-      const baseSha = reusable ? previous : treeTip;
+          );
+          if (reusable.code === 0) baseSha = previous;
+        }
+      }
       const slot = await this.allocate(
         {
           ...input,
@@ -1055,6 +1162,7 @@ export class WorktreeSlotPool {
       if (baseAnc.code !== 0) {
         throw new Error('Preserved candidate does not descend from authorized baseSha');
       }
+      await this.requirePeerHistory(repo.repositoryPath, input.requiredPeerShas, expectedCommitSha);
       const previous = await this.fetchPreviousReviewedSource(repo, input);
       if (previous !== null) {
         const prevAnc = await runGit(
