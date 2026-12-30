@@ -14,6 +14,8 @@ import {
   QA_FULL_SUITE_COMMANDS,
   QA_FULL_SUITE_FAILED_STAGE,
 } from '../../src/adapters/worker-checks';
+import { tenant } from '../helpers/shared-026';
+import { coordinationHarness } from '../helpers/shared-026.coordination';
 
 const baseSha = 'a'.repeat(40);
 const reviewedSha = 'b'.repeat(40);
@@ -593,5 +595,82 @@ describe('shared runner planning and read-only QA prompts', () => {
     );
     expect(prompt).toContain('Preserve real failures including nonzero command results');
     expect(prompt).not.toContain('Independent runner verification passed');
+  });
+
+  it('instructs QA to emit file-level blocking findings on QA_FAIL and run targeted brief verification commands', async () => {
+    const f = await fixture();
+    f.job.assignment.kind = 'qa';
+    const prompt = f.internal.turnkeyPrompt(f.job, f.slot);
+    expect(prompt).toContain(
+      'When returning QA_FAIL, also include a blocking finding (severity "P1", or "P2" with inDiff: true; each finding requires id, severity, filePath, line, inDiff, title, detail) in findings for each failed criterion naming the exact filePath (or null) and concrete actionable detail so rework workers receive file-level guidance.',
+    );
+    expect(prompt).toContain(
+      'When running verification commands directly, run the targeted verification commands specified by the issue/task brief and touched packages rather than launching an entire unrelated monorepo test suite (such as an unscoped monorepo make test) when explicit verification commands are defined in the brief.',
+    );
+  });
+
+  it('forwards trimmed failed criteriaChecks evidence and finding filePath in QA_FAIL integration rework guidance', async () => {
+    const h = await coordinationHarness('memory', false, { inProcess: true });
+    try {
+      const targetRunId = 'run-qa-rework';
+      const taskId = h.publishFixtureWork('integrate', ['typescript'], targetRunId);
+      const metadata = h.store.getSharedRun(tenant, targetRunId)!;
+      metadata.taskLabels[taskId]!.integration = true;
+      metadata.qaReports = [
+        {
+          runId: targetRunId,
+          attempt: 0,
+          reviewedIntegrationSha: reviewedSha,
+          verdict: 'QA_FAIL',
+          criteriaChecks: [
+            {
+              criterion: 'Restrict changes to explicitly owned paths',
+              passed: false,
+              evidence:
+                '  The integrated diff adds PR_SUMMARY.md at the repository root, outside the strict owned-file list.  ',
+            },
+            {
+              criterion: 'No stray artifacts without evidence',
+              passed: false,
+              evidence: '   ',
+            },
+            {
+              criterion: 'Passing criterion excluded from rework guidance',
+              passed: true,
+              evidence: 'Verified clean',
+            },
+          ],
+          commandEvidence: [],
+          findings: [
+            {
+              id: 'unowned-file',
+              severity: 'P1',
+              filePath: 'PR_SUMMARY.md',
+              line: 1,
+              inDiff: true,
+              title: 'Unowned root file committed',
+              detail: 'Remove PR_SUMMARY.md from the integrated diff.',
+            },
+          ],
+        },
+      ];
+      h.store.putSharedRun(metadata);
+
+      const invite = (await h.inbox('a', 'worker')).find((entry) => entry.runId === targetRunId)!;
+      const claimed = await h.claim('a', invite, 'claim-qa-rework');
+      expect(claimed.status).toBe(200);
+      const context = String(claimed.body.context ?? '');
+      expect(context).toContain(
+        [
+          'Resolve the failed QA checks on the integrated revision.',
+          'Restrict changes to explicitly owned paths: The integrated diff adds PR_SUMMARY.md at the repository root, outside the strict owned-file list.',
+          'No stray artifacts without evidence',
+          'P1: PR_SUMMARY.md: 1: Unowned root file committed: Remove PR_SUMMARY.md from the integrated diff.',
+        ].join('\n'),
+      );
+      expect(context).not.toContain('Passing criterion excluded from rework guidance');
+    } finally {
+      await h.close();
+    }
   });
 });
