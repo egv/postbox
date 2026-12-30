@@ -612,6 +612,7 @@ async function diffChangedPaths(root: string, baseRevision: string): Promise<str
     .split('\0')
     .filter(Boolean);
 }
+export const MAX_SOURCE_FILE_BYTES = 8 * 1024 * 1024;
 async function buildSourceManifestFiles(
   root: string,
   repositoryId: string,
@@ -628,7 +629,7 @@ async function buildSourceManifestFiles(
         info.isFile() && (await realpath(full)) === full,
         'source symlink/special file rejected',
       );
-      ensure(info.size <= MAX_BYTES, 'source file too large');
+      ensure(info.size <= MAX_SOURCE_FILE_BYTES, 'source file too large');
       files.push({
         path,
         digest: digest(await readFile(full)),
