@@ -13,6 +13,7 @@ interface Internals {
   call: SharedRunner['call'];
   claim: SharedRunner['claim'];
   prepareTurnkeyRun: SharedRunner['prepareTurnkeyRun'];
+  peerClaimPreparations: Map<string, { settled: boolean; ready: boolean }>;
 }
 const roots: string[] = [];
 const runners: SharedRunner[] = [];
@@ -141,6 +142,15 @@ async function fixture() {
     publish,
     state,
     transportCall,
+    claim: async (...args: Parameters<SharedRunner['claim']>) => {
+      const previous = internal.peerClaimPreparations.get(args[0].messageId);
+      let result = await internal.claim(...args);
+      if (previous?.settled && !previous.ready) result = await internal.claim(...args);
+      await runner.settle();
+      return internal.peerClaimPreparations.get(args[0].messageId)?.ready
+        ? internal.claim(...args)
+        : result;
+    },
   };
 }
 
@@ -152,7 +162,7 @@ afterEach(async () => {
 
 it('discovers and prepares peer history, publishes and confirms it before calling claim', async () => {
   const f = await fixture();
-  await expect(f.internal.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
+  await expect(f.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
   expect(f.events).toEqual([
     'get',
     'prepare_run',
@@ -177,6 +187,7 @@ it('discovers and prepares peer history, publishes and confirms it before callin
     runId: 'downstream',
     satisfiedSha: peerSha,
     expectedIntegrationSha: baseSha,
+    stageOnly: true,
   });
 });
 
@@ -193,9 +204,9 @@ it.each(['prepare_peer', 'confirm_peer'] as const)(
       }
       return call(operation, input);
     });
-    await expect(f.internal.claim(f.invitation, f.profile)).resolves.toBe('pending');
+    await expect(f.claim(f.invitation, f.profile)).resolves.toBe('pending');
     expect(f.events).not.toContain('claim');
-    await expect(f.internal.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
+    await expect(f.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
     const requests = f.call.mock.calls.filter(
       ([operation, input]) => operation === 'git_state' && input.action === action,
     );
@@ -220,9 +231,9 @@ it.each(['prepare_peer', 'confirm_peer'] as const)(
       }
       return result;
     });
-    await expect(f.internal.claim(f.invitation, f.profile)).resolves.toBe('pending');
+    await expect(f.claim(f.invitation, f.profile)).resolves.toBe('pending');
     expect(f.events).not.toContain('claim');
-    await expect(f.internal.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
+    await expect(f.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
     expect(f.prepare).toHaveBeenCalledTimes(1);
     expect(f.publish).toHaveBeenCalledTimes(1);
     expect(f.requirement.state).toBe('confirmed');
@@ -232,10 +243,10 @@ it.each(['prepare_peer', 'confirm_peer'] as const)(
 it('retries publication with the same integration and waits for confirmation before claiming', async () => {
   const f = await fixture();
   f.publish.mockRejectedValueOnce(new Error('push acknowledgment lost'));
-  await expect(f.internal.claim(f.invitation, f.profile)).resolves.toBe('pending');
+  await expect(f.claim(f.invitation, f.profile)).resolves.toBe('pending');
   expect(f.events).not.toContain('claim');
   expect(f.events).not.toContain('confirm_peer');
-  await expect(f.internal.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
+  await expect(f.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
   expect(f.prepare).toHaveBeenCalledTimes(2);
   expect(f.prepare.mock.calls[0]).toEqual(f.prepare.mock.calls[1]);
   expect(f.publish).toHaveBeenCalledTimes(2);
@@ -248,9 +259,9 @@ it('reobserves an advanced local integration when publication failed before conf
   f.publish.mockRejectedValueOnce(new Error('local branch advanced'));
   f.prepare.mockResolvedValueOnce({ kind: 'integrated', integrationSha: mergedSha });
   f.prepare.mockResolvedValueOnce({ kind: 'integrated', integrationSha: advancedSha });
-  await expect(f.internal.claim(f.invitation, f.profile)).resolves.toBe('pending');
+  await expect(f.claim(f.invitation, f.profile)).resolves.toBe('pending');
   expect(f.events).not.toContain('confirm_peer');
-  await expect(f.internal.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
+  await expect(f.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
   expect(f.publish.mock.calls[1]![0].integratedSha).toBe(advancedSha);
   expect(f.call).toHaveBeenCalledWith(
     'git_state',
@@ -281,8 +292,8 @@ it.each([false, true])(
       }
       return call(operation, input);
     });
-    await expect(f.internal.claim(f.invitation, f.profile)).resolves.toBe('pending');
-    await expect(f.internal.claim(f.invitation, f.profile)).resolves.toBe('pending');
+    await expect(f.claim(f.invitation, f.profile)).resolves.toBe('pending');
+    await expect(f.claim(f.invitation, f.profile)).resolves.toBe('pending');
     expect(f.requirement.state).toBe('conflict');
     expect(f.events).not.toContain('claim');
     expect(f.publish).not.toHaveBeenCalled();
@@ -311,9 +322,7 @@ it('blocks claiming while confirmation is still in flight', async () => {
     }
     return call(operation, input);
   });
-  const claimed = expect(f.internal.claim(f.invitation, f.profile)).rejects.toThrow(
-    'claim boundary',
-  );
+  const claimed = expect(f.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
   await waiting;
   expect(f.events).not.toContain('claim');
   release();
@@ -326,7 +335,7 @@ it('rejects changed preparation authority before publishing or claiming', async 
     f.requirement.satisfiedSha = 'd'.repeat(40);
     return { kind: 'integrated', integrationSha: mergedSha };
   });
-  await expect(f.internal.claim(f.invitation, f.profile)).resolves.toBe('pending');
+  await expect(f.claim(f.invitation, f.profile)).resolves.toBe('pending');
   expect(f.events).not.toContain('confirm_peer');
   expect(f.events).not.toContain('claim');
 });
@@ -352,7 +361,7 @@ it('uses fresh task-scoped discovery after transitions return unrelated run requ
     }
     return result;
   });
-  await expect(f.internal.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
+  await expect(f.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
   expect(f.prepare).toHaveBeenCalledTimes(1);
   expect(f.call.mock.calls.filter(([, input]) => input.depId === 'unrelated')).toEqual([]);
 });
@@ -390,7 +399,7 @@ it('rebinds each peer to the integration confirmed for the preceding dependency'
       preparationRequirements: structuredClone(requirements),
     };
   });
-  await expect(f.internal.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
+  await expect(f.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
   expect(f.prepare.mock.calls).toEqual([
     [
       {
@@ -398,6 +407,7 @@ it('rebinds each peer to the integration confirmed for the preceding dependency'
         runId: 'downstream',
         satisfiedSha: peerSha,
         expectedIntegrationSha: baseSha,
+        stageOnly: true,
       },
     ],
     [
@@ -406,6 +416,7 @@ it('rebinds each peer to the integration confirmed for the preceding dependency'
         runId: 'downstream',
         satisfiedSha: secondSha,
         expectedIntegrationSha: mergedSha,
+        stageOnly: true,
       },
     ],
   ]);
@@ -416,10 +427,10 @@ it('replays an uncertain claim identity before enforcing changed requirements at
   const f = await fixture();
   f.requirement.state = 'confirmed';
   f.requirement.integratedSha = mergedSha;
-  await expect(f.internal.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
+  await expect(f.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
   f.requirement.state = 'required';
   f.requirement.satisfiedSha = 'd'.repeat(40);
-  await expect(f.internal.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
+  await expect(f.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
   const requests = f.call.mock.calls.filter(([operation]) => operation === 'claim');
   expect(requests).toHaveLength(2);
   expect(requests[0]).toEqual(requests[1]);
@@ -430,7 +441,7 @@ it('resumes preparation after an uncertain claim is authoritatively dependency-b
   const f = await fixture();
   f.requirement.state = 'confirmed';
   f.requirement.integratedSha = mergedSha;
-  await expect(f.internal.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
+  await expect(f.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
   f.requirement.state = 'required';
   vi.spyOn(globalThis, 'fetch').mockResolvedValue(
     new Response(
@@ -446,10 +457,10 @@ it('resumes preparation after an uncertain claim is authoritatively dependency-b
   f.call.mockImplementation(async (operation, input) =>
     operation === 'claim' ? f.transportCall(operation, input, 1) : call(operation, input),
   );
-  await expect(f.internal.claim(f.invitation, f.profile)).resolves.toBe('pending');
+  await expect(f.claim(f.invitation, f.profile)).resolves.toBe('pending');
   expect(f.prepare).not.toHaveBeenCalled();
   f.call.mockImplementation(call);
-  await expect(f.internal.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
+  await expect(f.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
   expect(f.prepare).toHaveBeenCalledOnce();
   expect(f.requirement.state).toBe('confirmed');
   const requests = f.call.mock.calls.filter(([operation]) => operation === 'claim');
@@ -462,7 +473,7 @@ it('allows coordinator replanning for a recorded conflict while the dependent wo
   const f = await fixture();
   f.requirement.state = 'conflict';
   f.requirement.conflictingPaths = ['shared.txt'];
-  await expect(f.internal.claim(f.invitation, f.profile)).resolves.toBe('pending');
+  await expect(f.claim(f.invitation, f.profile)).resolves.toBe('pending');
   expect(f.events).not.toContain('claim');
   const coordination = {
     messageId: 'coordination',
@@ -475,7 +486,7 @@ it('allows coordinator replanning for a recorded conflict while the dependent wo
     pactId: 'pact-1',
     pactRound: 1 as const,
   };
-  await expect(f.internal.claim(coordination, { ...f.profile, role: 'planner' })).rejects.toThrow(
+  await expect(f.claim(coordination, { ...f.profile, role: 'planner' })).rejects.toThrow(
     'claim boundary',
   );
   expect(f.prepare).not.toHaveBeenCalled();

@@ -33,6 +33,7 @@ type RunnerInternals = {
   pool: WorktreeSlotPool;
   prepareTurnkeyRun: SharedRunner['prepareTurnkeyRun'];
   jobs: Map<string, Parameters<SharedRunner['startExecution']>[0]>;
+  peerClaimPreparations: Map<string, { settled: boolean; ready: boolean }>;
   renew: SharedRunner['renew'];
 };
 
@@ -320,6 +321,13 @@ fs.writeSync(1, JSON.stringify({type:'result', subtype:'success', session_id:'fi
     const target = oneSlotPerHost && pact()?.round === 2 ? runners[1]! : selectedRunner;
     await target.step();
     await target.settle();
+    const internal = target as unknown as RunnerInternals;
+    if (
+      [...internal.peerClaimPreparations.values()].some((entry) => entry.settled && entry.ready)
+    ) {
+      await target.step();
+      await target.settle();
+    }
   };
   const logs = async () =>
     (await readFile(logPath, 'utf8'))

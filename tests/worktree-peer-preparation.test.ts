@@ -102,6 +102,152 @@ afterEach(async () => {
 });
 
 describe('peer history preparation in existing downstream worktrees', () => {
+  it('recovers the losing host after two distinct speculative merges race to a bare remote', async () => {
+    const accepted = await accept('accepted');
+    const satisfiedSha = await peer();
+    const bare = await barePublicationRemote();
+    await git(repositoryPath, 'push', 'origin', `${accepted.sha}:${integrationRef}`);
+    const secondHome = join(root, 'second-host');
+    const secondRepository = join(secondHome, 'repos', 'org', 'project');
+    const secondStore = new MemoryWorktreeStateStore();
+    let second = new WorktreeSlotPool({ postboxHome: secondHome, store: secondStore });
+    const configuration = {
+      ...run,
+      repoScope: 'org/project',
+      remoteUrl: bare,
+      baseBranch: 'main',
+      baseSha,
+    };
+    await second.prepareRun(configuration);
+    const plan = guards.planReviewedIntegration;
+    vi.spyOn(guards, 'planReviewedIntegration').mockImplementation(async (cwd, tip, sha) => {
+      const result = await plan(cwd, tip, sha);
+      if (result.kind !== 'integrated') return result;
+      const tree = await git(cwd, 'rev-parse', `${result.integrationSha}^{tree}`);
+      const timestamp = cwd === repositoryPath ? '2026-01-01T00:00:00Z' : '2026-01-01T00:00:01Z';
+      const { stdout } = await execute(
+        'git',
+        [
+          '-c',
+          'user.name=Peer preparation fixture',
+          '-c',
+          'user.email=peer@example.test',
+          '-c',
+          'commit.gpgSign=false',
+          'commit-tree',
+          tree,
+          '-p',
+          tip,
+          '-p',
+          sha,
+          '-m',
+          'Concurrent peer merge',
+        ],
+        { cwd, env: { ...process.env, GIT_AUTHOR_DATE: timestamp, GIT_COMMITTER_DATE: timestamp } },
+      );
+      return { kind: 'integrated', integrationSha: stdout.trim() };
+    });
+    const input = { ...run, satisfiedSha, expectedIntegrationSha: accepted.sha, stageOnly: true };
+    const winner = await pool.preparePeerIntegration(input);
+    const loser = await second.preparePeerIntegration(input);
+    expect(winner.integrationSha).not.toBe(loser.integrationSha);
+    expect(await git(repositoryPath, 'rev-parse', integrationRef)).toBe(accepted.sha);
+    expect(await git(secondRepository, 'rev-parse', integrationRef)).toBe(accepted.sha);
+    expect(store.getRun(run)?.integrationSha).toBe(accepted.sha);
+    expect(secondStore.getRun(run)?.integrationSha).toBe(accepted.sha);
+    second = new WorktreeSlotPool({ postboxHome: secondHome, store: secondStore });
+    await second.prepareRun(configuration);
+    expect(await second.preparePeerIntegration(input)).toEqual(loser);
+    await pool.publishPeerIntegration(
+      { ...run, integratedSha: winner.integrationSha },
+      async () => {},
+    );
+    await expect(
+      second.publishPeerIntegration(
+        { ...run, integratedSha: loser.integrationSha },
+        async () => {},
+      ),
+    ).rejects.toThrow();
+
+    await expect(second.prepareRun(configuration)).resolves.toMatchObject({
+      integrationSha: winner.integrationSha,
+    });
+    expect(await git(secondRepository, 'rev-parse', integrationRef)).toBe(winner.integrationSha);
+    expect(secondStore.getRun(run)?.integrationSha).toBe(winner.integrationSha);
+    expect(store.getAttempt(assignment('accepted'))).toEqual(accepted.record);
+    const dependent = await second.claimWork({
+      ...assignment('dependent'),
+      requiredPeerShas: [satisfiedSha],
+    });
+    expect(await readFile(join(dependent.path, 'accepted.txt'), 'utf8')).toBe('accepted work\n');
+    expect(await readFile(join(dependent.path, 'peer.txt'), 'utf8')).toBe('required peer change\n');
+    await second.release(dependent);
+  });
+
+  it('adopts staged history after a lost push acknowledgment and replays its exact prepared commit', async () => {
+    const accepted = await accept('accepted');
+    const satisfiedSha = await peer();
+    const bare = await barePublicationRemote();
+    await git(repositoryPath, 'push', 'origin', `${accepted.sha}:${integrationRef}`);
+    const input = { ...run, satisfiedSha, expectedIntegrationSha: accepted.sha, stageOnly: true };
+    const prepared = await pool.preparePeerIntegration(input);
+    expect(store.getRun(run)?.integrationSha).toBe(accepted.sha);
+    const runGit = guards.runGit;
+    let lost = false;
+    vi.spyOn(guards, 'runGit').mockImplementation(async (cwd, args, options) => {
+      const result = await runGit(cwd, args, options);
+      if (args[0] === 'push' && !lost) {
+        lost = true;
+        throw new Error('push acknowledgement lost');
+      }
+      return result;
+    });
+
+    await pool.publishPeerIntegration(
+      { ...run, integratedSha: prepared.integrationSha },
+      async () => {},
+    );
+
+    expect(await git(bare, 'rev-parse', integrationRef)).toBe(prepared.integrationSha);
+    expect(await git(repositoryPath, 'rev-parse', integrationRef)).toBe(prepared.integrationSha);
+    expect(store.getRun(run)?.integrationSha).toBe(prepared.integrationSha);
+    expect(await pool.preparePeerIntegration(input)).toEqual(prepared);
+    expect(store.getAttempt(assignment('accepted'))).toEqual(accepted.record);
+  });
+
+  it('keeps rejecting genuine accepted-history divergence after a staged publication loses', async () => {
+    const accepted = await accept('accepted');
+    const satisfiedSha = await peer();
+    const bare = await barePublicationRemote();
+    await git(repositoryPath, 'push', 'origin', `${accepted.sha}:${integrationRef}`);
+    const prepared = await pool.preparePeerIntegration({
+      ...run,
+      satisfiedSha,
+      expectedIntegrationSha: accepted.sha,
+      stageOnly: true,
+    });
+    const extra = await accept('later-accepted', 'later.txt', 'accepted after staging\n');
+    await git(repositoryPath, 'push', 'origin', `${prepared.integrationSha}:${integrationRef}`);
+
+    await expect(
+      pool.publishPeerIntegration(
+        { ...run, integratedSha: prepared.integrationSha },
+        async () => {},
+      ),
+    ).rejects.toThrow();
+    await expect(
+      new WorktreeSlotPool({ postboxHome: join(root, '.postbox'), store }).prepareRun({
+        ...run,
+        repoScope: 'org/project',
+        remoteUrl: bare,
+        baseBranch: 'main',
+      }),
+    ).rejects.toThrow('diverged');
+    expect(store.getRun(run)?.integrationSha).toBe(extra.sha);
+    expect(await git(repositoryPath, 'rev-parse', integrationRef)).toBe(extra.sha);
+    expect(store.getAttempt(assignment('later-accepted'))).toEqual(extra.record);
+  });
+
   it('publishes the exact prepared tip to a bare remote and replays without changing attempts', async () => {
     const accepted = await accept('accepted');
     const satisfiedSha = await peer();

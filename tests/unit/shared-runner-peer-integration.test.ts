@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as guards from '../../src/adapters/git-guards';
 import type { ProviderDriver } from '../../src/adapters/providers/types';
 import { SharedRunner, type RunnerConfiguration } from '../../src/adapters/shared-runner';
 import type { WorktreeSlotPool } from '../../src/adapters/worktree-slots';
@@ -13,7 +14,7 @@ import type { SharedOperation } from '../../src/domain/shared';
 import { PoolInvitesService } from '../../src/services/pool-invites';
 import type { SharedDelivery } from '../../src/services/shared/shared-delivery';
 import { pactHarness } from '../helpers/cross-crew-pact-059';
-import { envelope, hash, tenant, tokens } from '../helpers/shared-026';
+import { envelope, hash, registerInput, tenant, tokens } from '../helpers/shared-026';
 
 const execute = promisify(execFile);
 async function git(cwd: string, ...args: string[]) {
@@ -49,6 +50,7 @@ interface Internals {
   turnkeyDrivers: Map<string, ProviderDriver>;
   call: SharedRunner['call'];
   startExecution: SharedRunner['startExecution'];
+  peerClaimPreparations: Map<string, { ready: boolean }>;
   claim(invitation: Job['invitation'], profile: Job['profile']): Promise<string>;
 }
 
@@ -253,6 +255,8 @@ async function fixture(kind: 'memory' | 'sqlite', conflicting: boolean) {
   }
   return {
     h,
+    root,
+    config,
     work,
     remote,
     branch,
@@ -272,10 +276,186 @@ async function fixture(kind: 'memory' | 'sqlite', conflicting: boolean) {
     invitation,
     profile: config.profiles[0]!,
     observed: () => observed,
+    claim: async (...args: Parameters<SharedRunner['claim']>) => {
+      const result = await internal.claim(...args);
+      await runner.settle();
+      return internal.peerClaimPreparations.get(args[0].messageId)?.ready
+        ? internal.claim(...args)
+        : result;
+    },
   };
 }
 
 describe.each(['memory', 'sqlite'] as const)('%s two-run peer integration', (kind) => {
+  it('lets a losing preparation host claim against the other host’s confirmed merge without losing downstream work', async () => {
+    const f = await fixture(kind, false);
+    await f.merge();
+    const session = (await f.h.service.execute('host_register', tokens.contributor, {
+      ...registerInput('second-peer-host'),
+      hostId: 'host-b',
+      agentId: 'agent-b',
+      bootId: 'boot-b',
+      roles: ['worker'],
+      workspaceIds: f.config.workspaces.map(({ id }) => id),
+      maxConcurrent: 3,
+    })) as Internals['session'];
+    const postboxHome = join(f.root, '.postbox-host-b');
+    const configuration = {
+      ...f.config,
+      hostId: 'host-b',
+      agentId: 'agent-b',
+      workspaces: f.config.workspaces.map((workspace) => ({
+        ...workspace,
+        root: join(f.root, 'host-b', workspace.id),
+      })),
+    };
+    let checkout: { peer: string; downstream: string; headSha: string } | undefined;
+    const executeTurn = vi.fn<ProviderDriver['executeTurn']>(async ({ cwd }) => {
+      checkout = {
+        peer: await readFile(join(cwd, 'peer.txt'), 'utf8'),
+        downstream: await readFile(join(cwd, 'downstream.txt'), 'utf8'),
+        headSha: await git(cwd, 'rev-parse', 'HEAD'),
+      };
+      for (const job of second.jobs.values()) job.controller.abort();
+      return { kind: 'completed', outcome: {}, sessionId: null };
+    });
+    const driver: ProviderDriver = {
+      id: 'codex',
+      detect: async () => process.execPath,
+      executeTurn,
+      classifyQuotaError: () => null,
+    };
+    const events: Array<Record<string, unknown>> = [];
+    const runner = new SharedRunner(configuration, {
+      now: () => f.h.clock.now().getTime(),
+      onEvent: (event) => events.push(event),
+      turnkey: {
+        driver,
+        postboxHome,
+        repoScope: 'owner/repo',
+        remoteUrl: f.remote,
+        quota: { memoryProbe: () => 8192, clock: f.h.clock },
+        publishArtifacts: async () => {
+          throw new Error('Checkout inspection must not publish worker artifacts');
+        },
+      },
+    });
+    cleanup.push(() => runner.stop());
+    const second = runner as unknown as Internals;
+    second.session = { ...session, roles: ['worker'] };
+    second.turnkeyDrivers.set(driver.id, driver);
+    const calls = vi.spyOn(second, 'call').mockImplementation(f.calls.getMockImplementation()!);
+    const firstRepository = join(f.root, '.postbox', 'repos', 'owner', 'repo');
+    const plan = guards.planReviewedIntegration;
+    vi.spyOn(guards, 'planReviewedIntegration').mockImplementation(async (cwd, tip, peer) => {
+      const result = await plan(cwd, tip, peer);
+      if (result.kind !== 'integrated') return result;
+      const tree = await git(cwd, 'rev-parse', `${result.integrationSha}^{tree}`);
+      const timestamp = cwd === firstRepository ? '2026-01-01T00:00:00Z' : '2026-01-01T00:00:01Z';
+      const { stdout } = await execute(
+        'git',
+        [
+          '-c',
+          'user.name=Peer integration fixture',
+          '-c',
+          'user.email=peer@example.test',
+          '-c',
+          'commit.gpgSign=false',
+          'commit-tree',
+          tree,
+          '-p',
+          tip,
+          '-p',
+          peer,
+          '-m',
+          'Concurrent peer merge',
+        ],
+        { cwd, env: { ...process.env, GIT_AUTHOR_DATE: timestamp, GIT_COMMITTER_DATE: timestamp } },
+      );
+      return { kind: 'integrated', integrationSha: stdout.trim() };
+    });
+    let authorized!: () => void;
+    const loserAuthorized = new Promise<void>((resolve) => {
+      authorized = resolve;
+    });
+    let release!: () => void;
+    const releaseLoser = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    cleanup.push(() => {
+      authorized();
+      release();
+    });
+    let winnerSha: string | undefined;
+    let loserSha: string | undefined;
+    const publishWinner = f.internal.pool.publishPeerIntegration.bind(f.internal.pool);
+    vi.spyOn(f.internal.pool, 'publishPeerIntegration').mockImplementation(
+      async (input, authorize) => {
+        winnerSha = input.integratedSha;
+        await loserAuthorized;
+        await publishWinner(input, authorize);
+      },
+    );
+    const publishLoser = second.pool.publishPeerIntegration.bind(second.pool);
+    vi.spyOn(second.pool, 'publishPeerIntegration').mockImplementation(async (input, authorize) => {
+      loserSha = input.integratedSha;
+      await publishLoser(input, async () => {
+        await authorize();
+        authorized();
+        await releaseLoser;
+      });
+    });
+    const invitation = await f.invitation();
+    const before = f.h.store.getSharedRun(tenant, f.h.newer)!.coordination!.outcomes;
+
+    await f.internal.claim(invitation, f.profile);
+    await second.claim(invitation, f.profile);
+    await loserAuthorized;
+    await f.runner.settle();
+    expect(winnerSha).toBeDefined();
+    expect(loserSha).toBeDefined();
+    expect(winnerSha).not.toBe(loserSha);
+    expect(f.h.store.getRunGitState(tenant, f.h.newer)).toMatchObject({
+      integrationSha: winnerSha,
+      peerPreparations: [{ state: 'confirmed', integratedSha: winnerSha }],
+    });
+    release();
+    await runner.settle();
+    expect(second.jobs.size).toBe(0);
+    expect(events).toEqual(
+      expect.arrayContaining([expect.objectContaining({ event: 'peer_preparation_deferred' })]),
+    );
+    // Consume the rejected preparation, retry discovery, then claim on a later turn.
+    for (let turn = 0; turn < 3 && second.jobs.size === 0; turn++) {
+      await second.claim(invitation, f.profile);
+      await runner.settle();
+    }
+
+    expect(executeTurn, JSON.stringify(events)).toHaveBeenCalledOnce();
+    expect(checkout).toEqual({
+      peer: 'required upstream change\n',
+      downstream: 'accepted downstream work\n',
+      headSha: winnerSha,
+    });
+    expect(
+      await git(join(postboxHome, 'repos', 'owner', 'repo'), 'rev-parse', `refs/heads/${f.branch}`),
+    ).toBe(winnerSha);
+    const operations = [...f.calls.mock.calls, ...calls.mock.calls];
+    expect(
+      operations.filter(
+        ([operation, input]) => operation === 'git_state' && input.action === 'confirm_peer',
+      ),
+    ).toHaveLength(1);
+    expect(calls.mock.calls.filter(([operation]) => operation === 'claim')).toHaveLength(1);
+    expect(f.calls.mock.calls.filter(([operation]) => operation === 'claim')).toHaveLength(0);
+    expect(
+      operations.some(([operation]) => ['outcome', 'assignment_failure'].includes(operation)),
+    ).toBe(false);
+    expect(f.h.store.getSharedRun(tenant, f.h.newer)!.coordination!.outcomes).toEqual(before);
+    await git(f.remote, 'merge-base', '--is-ancestor', f.downstreamSha, winnerSha!);
+    await git(f.remote, 'merge-base', '--is-ancestor', f.mergedSha, winnerSha!);
+  });
+
   it('prepares the upstream merge before claiming and preserves prior downstream commits in the worker checkout', async () => {
     const f = await fixture(kind, false);
     const before = f.h.store.getSharedRun(tenant, f.h.newer)!.coordination!.outcomes;
@@ -301,7 +481,7 @@ describe.each(['memory', 'sqlite'] as const)('%s two-run peer integration', (kin
       mergeCommitSha: f.mergedSha,
       mergedAt: f.h.clock.now().toISOString(),
     });
-    await f.internal.claim(await f.invitation(), f.profile);
+    await f.claim(await f.invitation(), f.profile);
     await f.runner.settle();
 
     expect(f.executeTurn, JSON.stringify(f.events)).toHaveBeenCalledOnce();
@@ -337,7 +517,7 @@ describe.each(['memory', 'sqlite'] as const)('%s two-run peer integration', (kin
     await f.merge();
     const signal = vi.spyOn(f.h.services.wakeup, 'signal');
 
-    await f.internal.claim(await f.invitation(), f.profile);
+    await f.claim(await f.invitation(), f.profile);
     await f.runner.settle();
 
     expect(f.calls.mock.calls.some(([operation]) => operation === 'claim')).toBe(false);
@@ -384,7 +564,7 @@ describe.each(['memory', 'sqlite'] as const)('%s two-run peer integration', (kin
     const allocate = vi.spyOn(f.internal.pool, 'claimWork');
     const before = f.h.store.getSharedRun(tenant, f.h.newer)!.coordination!.outcomes;
 
-    await f.internal.claim(await f.invitation(), f.profile);
+    await f.claim(await f.invitation(), f.profile);
     await f.runner.settle();
 
     expect(f.executeTurn, JSON.stringify(f.events)).toHaveBeenCalledOnce();
@@ -427,7 +607,7 @@ describe.each(['memory', 'sqlite'] as const)('%s two-run peer integration', (kin
     const before = f.h.store.getSharedRun(tenant, f.h.newer)!.coordination!.outcomes;
     const invitation = await f.invitation();
 
-    await f.internal.claim(invitation, f.profile);
+    await f.claim(invitation, f.profile);
     await f.runner.settle();
 
     expect(f.calls.mock.calls.filter(([operation]) => operation === 'claim')).toHaveLength(1);
@@ -521,7 +701,7 @@ describe.each(['memory', 'sqlite'] as const)('%s two-run peer integration', (kin
       });
       const allocate = vi.spyOn(f.internal.pool, 'claimWork');
 
-      await f.internal.claim(await f.invitation(), f.profile);
+      await f.claim(await f.invitation(), f.profile);
       await f.runner.settle();
 
       expect(confirmedSha).toBeDefined();
@@ -549,7 +729,7 @@ describe.each(['memory', 'sqlite'] as const)('%s two-run peer integration', (kin
     f.internal.session.protocolCapabilities = ['verification-jobs-v1'];
     const start = vi.spyOn(f.internal, 'startExecution').mockImplementation(() => {});
     const invitation = await f.invitation();
-    await f.internal.claim(invitation, f.profile);
+    await f.claim(invitation, f.profile);
     const job = f.internal.jobs.get(invitation.messageId)!;
     expect(job).toBeDefined();
     start.mockRestore();

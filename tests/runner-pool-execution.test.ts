@@ -46,6 +46,20 @@ import { inProcessApp, inProcessFetch } from './helpers/in-process-fetch';
 import { envelope, hash, tenant, tokens } from './helpers/shared-026';
 
 const execute = promisify(execFile);
+async function stepPreparedClaims(runner: SharedRunner) {
+  await runner.step();
+  const internal = runner as unknown as {
+    peerClaimPreparations: Map<
+      string,
+      { execution: Promise<void>; settled: boolean; ready: boolean }
+    >;
+  };
+  const preparations = [...internal.peerClaimPreparations.values()];
+  await Promise.all(preparations.map((preparation) => preparation.execution));
+  if (preparations.some((preparation) => preparation.settled && preparation.ready))
+    await runner.step();
+}
+
 async function git(cwd: string, ...args: string[]) {
   return (
     await execute(
@@ -337,7 +351,7 @@ it.each(['pass', 'fail'] as const)(
         }),
         { workerChecks: { prepare, verify } },
       );
-      await worker.step();
+      await stepPreparedClaims(worker);
       await worker.settle();
       expect(verify, JSON.stringify(worker.events)).toHaveBeenCalledOnce();
       const record = f.h.store.getSharedRun(tenant, f.h.runId)!.coordination!.outcomes.at(-1)!;
@@ -390,7 +404,7 @@ it('corrects empty runner delivery once without publishing or claiming a new att
     }));
     const alice = await f.runner('alice', fakeDriver('codex', driver));
     for (let i = 0; i < 3; i++) {
-      await alice.step();
+      await stepPreparedClaims(alice);
       await alice.settle();
     }
     expect(driver).toHaveBeenCalledTimes(2);
@@ -417,7 +431,7 @@ it('keeps actionable worker failure categories without publishing provider text'
         },
       })),
     );
-    await worker.step();
+    await stepPreparedClaims(worker);
     await worker.settle();
     const record = f.h.store.getSharedRun(tenant, f.h.runId)!.coordination!.outcomes.at(-1)!;
     expect(record.note).toContain('Git index');
@@ -485,6 +499,9 @@ it('rescues a killed runner’s one-slot checkout before claiming work in anothe
        },
      });
      await runner.step();
+     const preparations = [...runner.peerClaimPreparations.values()];
+     await Promise.all(preparations.map((entry) => entry.execution));
+     if (preparations.some((entry) => entry.settled && entry.ready)) await runner.step();
      await runner.settle();`,
     ],
     { cwd: process.cwd(), stdio: ['pipe', 'pipe', 'inherit'], shell: false },
@@ -526,7 +543,7 @@ it('rescues a killed runner’s one-slot checkout before claiming work in anothe
     });
     expect(recovery.status, JSON.stringify(recovery.body)).toBe(200);
 
-    await replacement.step();
+    await stepPreparedClaims(replacement);
     await replacement.settle();
     expect(replacementTurn.mock.calls, JSON.stringify(replacement.events)).toHaveLength(1);
     expect(f.h.store.getTask(tenant, unrelated)).toMatchObject({ attempt: 0, state: 'completed' });
@@ -649,7 +666,7 @@ it.each([
           };
         }),
       );
-      await alice.step();
+      await stepPreparedClaims(alice);
       await alice.settle();
       await git(f.repository, 'checkout', '-B', 'source-sibling', baseSha);
       await writeFile(join(f.repository, 'integrated-only.txt'), 'published addition\n');
@@ -950,7 +967,7 @@ it.each(
           };
         }),
       );
-      await alice.step();
+      await stepPreparedClaims(alice);
       await alice.settle();
       const driver = fakeDriver('codex', async (turn) => {
         if (turn.role === 'reviewer')
@@ -1076,7 +1093,7 @@ while (!fs.existsSync(${JSON.stringify(fetchRelease)}))
         expect.objectContaining({ event: 'publication_confirmed' }),
       );
       await withinTurn(firstTurn);
-      await withinTurn(publisher.step());
+      await withinTurn(stepPreparedClaims(publisher));
       if (delay === 'during fetch') {
         await withinTurn(poolFetched.then((error) => expect(error).toBeUndefined()));
         expect(peerFetchRunning).toBe(true);
@@ -1460,7 +1477,7 @@ const timer = setInterval(() => {
         ['worker'],
         { maxSlots: 1 },
       );
-      await original.step();
+      await stepPreparedClaims(original);
       const providerPid = await vi.waitFor(
         async () => {
           const pid = Number(await readFile(started, 'utf8'));
@@ -1504,7 +1521,7 @@ const timer = setInterval(() => {
         ['worker'],
         { maxSlots: 1, capabilities: ['independent'] },
       );
-      await replacement.step();
+      await stepPreparedClaims(replacement);
       await replacement.settle();
       expect(replacement.events).toContainEqual(
         expect.objectContaining({ event: 'slot_waiting', code: 'NO_FREE_WORKTREE_SLOT' }),
@@ -1522,7 +1539,7 @@ const timer = setInterval(() => {
       await exited;
       expect(() => process.kill(-providerPid, 0)).toThrow(/ESRCH/);
       expect(await readFile(join(slot, 'orphan.txt'), 'utf8')).toBe('final orphan edit\n');
-      await replacement.step();
+      await stepPreparedClaims(replacement);
       await replacement.settle();
       expect(replacementTurn.mock.calls, JSON.stringify(replacement.events)).toHaveLength(1);
       expect(f.h.store.getTask(tenant, unrelated)).toMatchObject({
@@ -1659,6 +1676,9 @@ else process.exit(2);
              },
            });
            await runner.step();
+           const preparations = [...runner.peerClaimPreparations.values()];
+           await Promise.all(preparations.map((entry) => entry.execution));
+           if (preparations.some((entry) => entry.settled && entry.ready)) await runner.step();
            await runner.settle();`,
         ],
         { cwd: process.cwd(), stdio: 'inherit', shell: false },
@@ -1691,7 +1711,7 @@ else process.exit(2);
       vi.stubEnv('PATH', `${f.h.root}${delimiter}${process.env.PATH ?? ''}`);
 
       const expectQuarantine = async () => {
-        await replacement.step();
+        await stepPreparedClaims(replacement);
         await replacement.settle();
         expect(replacement.events).toContainEqual(
           expect.objectContaining({ event: 'slot_waiting', code: 'NO_FREE_WORKTREE_SLOT' }),
@@ -1719,7 +1739,7 @@ else process.exit(2);
       await writeFile(join(slot, 'tracked.txt'), 'final BB edit\n');
       await writeFile(join(slot, 'orphan.txt'), 'final BB file\n');
       await writeState('idle');
-      await replacement.step();
+      await stepPreparedClaims(replacement);
       await replacement.settle();
       expect(replacementTurn.mock.calls, JSON.stringify(replacement.events)).toHaveLength(1);
       expect(f.h.store.getTask(tenant, unrelated)).toMatchObject({
@@ -1845,7 +1865,7 @@ it.each([true, false])(
         },
       }));
       const alice = await f.runner('alice', fakeDriver('claude-code', driver));
-      await alice.step();
+      await stepPreparedClaims(alice);
       await alice.settle();
       const run = f.h.store.getSharedRun(tenant, f.h.runId)!;
       if (enabled) {
@@ -2133,7 +2153,7 @@ it.each([
         {},
         scenario === 'rework' ? ['reviewer', 'worker'] : ['reviewer'],
       );
-      await alice.step();
+      await stepPreparedClaims(alice);
       await alice.settle();
       if (scenario === 'dirty worker') {
         expect(alice.events).toContainEqual(
@@ -2144,7 +2164,7 @@ it.each([
           attempt: 0,
         });
         f.h.clock.advanceMs(19_000);
-        await alice.step();
+        await stepPreparedClaims(alice);
         await alice.settle();
         expect(workTurns).toBe(2);
       }
@@ -2162,7 +2182,7 @@ it.each([
             throw new Error('replacement may not publish a rejected review');
           }),
         );
-        await replacement.step();
+        await stepPreparedClaims(replacement);
         await replacement.settle();
         await expect(
           git(f.remoteUrl, 'rev-parse', '--verify', `refs/heads/postbox/run-${f.h.runId}`),
@@ -2204,7 +2224,7 @@ it.each([
           const replacement = await f.runner('bob', fakeDriver('codex', provider), {
             postboxHome: join(f.h.root, 'replacement-host'),
           });
-          await replacement.step();
+          await stepPreparedClaims(replacement);
           await replacement.settle();
           expect(provider).not.toHaveBeenCalled();
           expect(replacement.events).toContainEqual(
@@ -2238,13 +2258,13 @@ it.each([
       }
       if (scenario === 'rework') {
         expect(f.h.store.getTask(tenant, f.h.ids.a)).toMatchObject({ state: 'ready', attempt: 1 });
-        await bob.step();
+        await stepPreparedClaims(bob);
         await bob.settle();
         expect(bob.events).toContainEqual(
           expect.objectContaining({ event: 'claim_rejected', code: 'FORBIDDEN' }),
         );
         expect(f.h.store.getTask(tenant, f.h.ids.a)).toMatchObject({ state: 'ready', attempt: 1 });
-        await alice.step();
+        await stepPreparedClaims(alice);
         await alice.settle();
         expect(workTurns).toBe(2);
         expect(f.h.store.getTask(tenant, f.h.ids.a)).toMatchObject({
@@ -2313,7 +2333,7 @@ it.each([
           };
         }),
       );
-      await original.step();
+      await stepPreparedClaims(original);
       await original.settle();
       await reviewer.step();
       await reviewer.settle();
@@ -2377,14 +2397,14 @@ it.each([
         ['worker'],
         { hostId: 'replacement-worker' },
       );
-      await replacement.step();
+      await stepPreparedClaims(replacement);
       await replacement.settle();
       expect(replacement.events).toContainEqual(
         expect.objectContaining({ event: 'provider_result_rejected', code: 'NO_REWORK_COMMIT' }),
       );
       expect(startingHeads).toEqual([firstSha]);
       expect(f.h.store.getTask(tenant, f.h.ids.a)).toMatchObject({ state: 'claimed', attempt });
-      await replacement.step();
+      await stepPreparedClaims(replacement);
       await replacement.settle();
       expect(startingHeads).toEqual([firstSha, firstSha]);
       expect(f.h.store.getTask(tenant, f.h.ids.a)).toMatchObject({ state: 'completed', attempt });
@@ -2472,7 +2492,7 @@ it('honors coordinator no-source after an orphan local completion and an empty r
       }),
       { postboxHome },
     );
-    await worker.step();
+    await stepPreparedClaims(worker);
     await worker.settle();
     expect(reworkResponses).toMatchObject([
       { previousAttempt: null, previousReviewedSha: null, previousEvidence: null },
@@ -2524,7 +2544,7 @@ it.each(['restarted', 'fresh'])(
           outcome: { decision: 'SHIP', feedback: 'Reviewed upstream work.' },
         })),
       );
-      await original.step();
+      await stepPreparedClaims(original);
       await original.settle();
       await reviewer.step();
       await reviewer.settle();
@@ -2551,7 +2571,7 @@ it.each(['restarted', 'fresh'])(
         ['worker'],
         { hostId: host === 'fresh' ? 'fresh-worker' : 'alice' },
       );
-      await replacement.step();
+      await stepPreparedClaims(replacement);
       await replacement.settle();
       expect(head).toHaveBeenCalledOnce();
       expect(f.h.store.getTask(tenant, f.h.ids.b)?.state).toBe('completed');
@@ -2603,7 +2623,7 @@ it.each(['memory recovers', 'sibling finishes'])(
       const alice = await f.runner('alice', driver, {
         quota: { memoryProbe, minFreeMemoryMb: 2048 },
       });
-      await alice.step();
+      await stepPreparedClaims(alice);
       const assignment = f.h.store
         .getSharedRun(tenant, f.h.runId)!
         .coordination!.assignments.find((entry) => entry.taskId === f.h.ids.a)!;
@@ -2623,7 +2643,7 @@ it.each(['memory recovers', 'sibling finishes'])(
       freeMb = 800;
       memoryProbe.mockClear();
       f.h.clock.advanceMs(19_000);
-      await alice.step();
+      await stepPreparedClaims(alice);
       expect(alice.events).toContainEqual(
         expect.objectContaining({
           event: 'slot_waiting',
@@ -2653,7 +2673,7 @@ it.each(['memory recovers', 'sibling finishes'])(
           { timeout: 10_000 },
         );
       }
-      await alice.step();
+      await stepPreparedClaims(alice);
       await vi.waitFor(
         () => expect(f.h.store.getTask(tenant, f.h.ids.a)?.state).toBe('completed'),
         {
@@ -2706,13 +2726,13 @@ it('rescues a quota-limited turn and withholds additional low-RAM claims before 
     const alice = await f.runner('alice', fakeDriver('claude-code', driver), {
       quota: { memoryProbe: () => 900 },
     });
-    await alice.step();
+    await stepPreparedClaims(alice);
     await vi.waitFor(() => expect(driver).toHaveBeenCalledTimes(1));
     expect(alice.events).toContainEqual(
       expect.objectContaining({ event: 'slot_waiting', waitReason: 'memory_pressure' }),
     );
     f.h.clock.advanceMs(19_000);
-    await alice.step();
+    await stepPreparedClaims(alice);
     const [assignment] = f.h.store.getSharedRun(tenant, f.h.runId)!.coordination!.assignments;
     expect(assignment?.progressSequence).toBe(1);
     expect(f.h.store.getSharedSession(tenant, assignment!.sessionId)?.activity).toContain(
@@ -2722,17 +2742,17 @@ it('rescues a quota-limited turn and withholds additional low-RAM claims before 
     release();
     await alice.settle();
     expect(f.h.store.getTask(tenant, f.h.ids.a)).toMatchObject({ attempt: 0, state: 'claimed' });
-    await alice.step();
+    await stepPreparedClaims(alice);
     expect(alice.events).toContainEqual(
       expect.objectContaining({ event: 'quota_released', attempt: 0, retryCost: 0 }),
     );
-    await alice.step();
+    await stepPreparedClaims(alice);
     expect(driver).toHaveBeenCalledTimes(1);
     const replacement = (await f.h.inbox('b', 'worker')).find((i) => i.taskId === f.h.ids.a);
     expect(replacement).toMatchObject({ attempt: 0 });
     expect((await f.h.claim('b', replacement!, 'quota-replacement')).status).toBe(200);
     f.h.clock.advanceMs(60_001);
-    await alice.step();
+    await stepPreparedClaims(alice);
     expect(alice.events).toContainEqual(
       expect.objectContaining({ event: 'quota_resumed', provider: 'claude-code' }),
     );
@@ -2809,7 +2829,7 @@ it('preserves exact committed candidate before checks so interruption leaves exa
       ['worker'],
       { maxSlots: 1 },
     );
-    await worker.step();
+    await stepPreparedClaims(worker);
     await verifyStarted;
     expect(verifyError).toBeUndefined();
     await worker.stop();
@@ -2878,7 +2898,7 @@ it('preserves exact committed candidate before checks so interruption leaves exa
       ['worker'],
       { maxSlots: 1, capabilities: ['independent'] },
     );
-    await replacement.step();
+    await stepPreparedClaims(replacement);
     await replacement.settle();
     expect(f.h.store.getTask(tenant, unrelated)).toMatchObject({ state: 'completed' });
     await expect(
@@ -3133,7 +3153,7 @@ it('rejects wrong expectedCommitSha, wrong supplied sourceDigest, and gitattribu
       ['worker'],
       { maxSlots: 1 },
     );
-    await normWorker.step();
+    await stepPreparedClaims(normWorker);
     await normWorker.settle();
     expect(verify).not.toHaveBeenCalled();
     expect(publishArtifacts).not.toHaveBeenCalled();
@@ -3307,7 +3327,7 @@ it('binds successful runner receipt sourceDigest to canonical committed Git sour
       ['worker'],
       { maxSlots: 1 },
     );
-    await worker.step();
+    await stepPreparedClaims(worker);
     await worker.settle();
     expect(f.h.store.getTask(tenant, f.h.ids.a)?.state).toBe('completed');
     const outcome = f.h.store.getSharedRun(tenant, f.h.runId)!.coordination!.outcomes.at(-1)!;
@@ -3378,7 +3398,7 @@ it.each(['fs.rename', 'git mv'] as const)(
         ['worker'],
         { maxSlots: 1 },
       );
-      await worker.step();
+      await stepPreparedClaims(worker);
       await worker.settle();
       expect(verify, JSON.stringify(worker.events)).toHaveBeenCalledOnce();
       expect(f.h.store.getTask(tenant, f.h.ids.a)?.state).toBe('completed');
@@ -3592,7 +3612,7 @@ it('verifies already-published legacy rename manifest on review and reconciliati
       ['reviewer'],
       { maxSlots: 1 },
     );
-    await replacement.step();
+    await stepPreparedClaims(replacement);
     await replacement.settle();
     expect(replacement.events).toContainEqual(
       expect.objectContaining({ event: 'publication_confirmed', taskId: f.h.ids.a }),
@@ -13327,10 +13347,10 @@ await server.connect(new StdioServerTransport());
 
     // 1. Host A runs provider once, preserves candidate, genuinely detects missing facility (no injected error), defers.
     if (caseOptions.expectClaimHeaderError) {
-      await expect(runnerA.step()).rejects.toThrow(/INTERNAL/);
+      await expect(stepPreparedClaims(runnerA)).rejects.toThrow(/INTERNAL/);
       await runnerA.settle();
     } else {
-      await runnerA.step();
+      await stepPreparedClaims(runnerA);
       await runnerA.settle();
     }
     if (caseOptions.expectBlockedBeforeClaim) {
@@ -14003,7 +14023,7 @@ await server.connect(new StdioServerTransport());
     }
 
     // 3. Host A resumes SAME assignmentId with zero new provider calls/edits/commits.
-    await runnerA.step();
+    await stepPreparedClaims(runnerA);
     await runnerA.settle();
 
     if (caseOptions.injectResumeClaimHeader) {
@@ -14025,7 +14045,7 @@ await server.connect(new StdioServerTransport());
       return;
     }
     if (caseOptions.ordinaryCheckFailsOnResume) {
-      await runnerA.step();
+      await stepPreparedClaims(runnerA);
       await runnerA.settle();
     }
     expect(providerCalls).toBe(1);
@@ -15016,7 +15036,7 @@ it('integrated QA full-suite precheck: pass evidence replaces prompt, keeps role
       }),
       { workerChecks: { prepare, verify, verifyQaFullSuite } },
     );
-    await worker.step();
+    await stepPreparedClaims(worker);
     await worker.settle();
     const reviewer = await f.runner(
       'bob',
@@ -15099,7 +15119,7 @@ it('integrated QA full-suite precheck: pass evidence replaces prompt, keeps role
       ['qa'],
       { maxSlots: 1, capabilities: ['typescript', 'qa'] },
     );
-    await offRunner.step();
+    await stepPreparedClaims(offRunner);
     await offRunner.settle();
     expect(verify).toHaveBeenCalledTimes(3);
     expect(verify.mock.calls[2]![1]).toBe(off.qaSha);
@@ -15309,7 +15329,7 @@ it.each(['qa', 'review'] as const)(
           }),
           { workerChecks: { prepare: async () => {}, verify: async () => {} } },
         );
-        await worker.step();
+        await stepPreparedClaims(worker);
         await worker.settle();
       }
       let reject = true;
@@ -15434,7 +15454,7 @@ it.each(['publication intent', 'review response'] as const)(
         }),
         { workerChecks: { prepare: async () => {}, verify: async () => {} } },
       );
-      await worker.step();
+      await stepPreparedClaims(worker);
       await worker.settle();
       const provider = vi.fn<ProviderDriver['executeTurn']>(async () => ({
         kind: 'completed',

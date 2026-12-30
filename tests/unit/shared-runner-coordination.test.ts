@@ -23,6 +23,10 @@ interface Internals {
     protocolCapabilities: string[];
   };
   jobs: Map<string, Job>;
+  peerClaimPreparations: Map<
+    string,
+    { execution: Promise<void>; settled: boolean; ready: boolean }
+  >;
   seen: Set<string>;
   pool: WorktreeSlotPool;
   quota: QuotaRamGuard;
@@ -304,6 +308,13 @@ async function fixture() {
       };
     throw new Error(`unexpected coordinator operation: ${operation}`);
   });
+  const poll = async () => {
+    await runner.step();
+    const preparations = [...internal.peerClaimPreparations.values()];
+    await Promise.all(preparations.map((preparation) => preparation.execution));
+    if (preparations.some((preparation) => preparation.settled && preparation.ready))
+      await runner.step();
+  };
   return {
     runner,
     internal,
@@ -319,6 +330,7 @@ async function fixture() {
     setNow: (value: number) => {
       now = value;
     },
+    poll,
     start: async () => {
       internal.jobs.set(assignment.assignmentId, job);
       internal.seen.add(invitation.messageId);
@@ -331,7 +343,7 @@ async function fixture() {
       internal.startExecution(job);
     },
     step: async () => {
-      await runner.step();
+      await poll();
       await runner.settle();
     },
   };
@@ -735,7 +747,7 @@ describe('shared runner coordination', () => {
       f.state.tasks = [{ taskId: 'task-1', attempt: 0 }];
       f.state.deliveries.push(wake);
       const held = holdProvider(f);
-      await f.runner.step();
+      await f.poll();
       await held.started;
       expect(f.operations('claim')).toHaveLength(1);
       expect(parked.waiting).toBe(true);
