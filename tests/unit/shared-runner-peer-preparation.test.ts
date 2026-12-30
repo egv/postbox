@@ -133,6 +133,7 @@ async function fixture() {
   });
   return {
     config,
+    runner,
     internal,
     profile,
     invitation,
@@ -163,7 +164,11 @@ afterEach(async () => {
 
 it('discovers and prepares peer history, publishes and confirms it before calling claim', async () => {
   const f = await fixture();
-  await expect(f.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
+  await expect(f.internal.claim(f.invitation, f.profile)).resolves.toBe('pending');
+  await f.runner.settle();
+  expect(f.requirement.state).toBe('confirmed');
+  expect(f.call.mock.calls.some(([operation]) => operation === 'claim')).toBe(false);
+  await expect(f.internal.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
   expect(f.events).toEqual([
     'get',
     'prepare_run',

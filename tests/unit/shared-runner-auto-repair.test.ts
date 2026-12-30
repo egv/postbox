@@ -49,6 +49,7 @@ interface RunnerInternals {
   executeTurnkey: SharedRunner['executeTurnkey'];
   startExecution: SharedRunner['startExecution'];
   turnkeyReviewEvidence: SharedRunner['turnkeyReviewEvidence'];
+  artifactBytes: SharedRunner['artifactBytes'];
   turnkeyReworkBase: SharedRunner['turnkeyReworkBase'];
   submitPending: SharedRunner['submitPending'];
   verifyArtifacts: SharedRunner['verifyArtifacts'];
@@ -908,6 +909,66 @@ describe('shared runner QA precheck retry', () => {
 });
 
 describe('shared runner supervisor rejection settlement', () => {
+  it.each(['malformed JSON', 'mismatched pin'] as const)(
+    'reports %s in review evidence before allocating a slot or provider',
+    async (rejection) => {
+      const f = await fixture('review');
+      vi.mocked(f.internal.turnkeyReviewEvidence).mockRestore();
+      f.job.assignment.artifacts = [
+        {
+          kind: 'evidence',
+          uri: 'https://artifacts.invalid/evidence.json',
+          digest: 'c'.repeat(64),
+          shareWithTaskIds: ['task-1'],
+        },
+      ];
+      vi.spyOn(f.internal, 'artifactBytes').mockResolvedValue(
+        Buffer.from(
+          rejection === 'malformed JSON'
+            ? '{'
+            : JSON.stringify({
+                kind: 'postbox-worktree',
+                runId: 'another-run',
+                taskId: f.job.assignment.taskId,
+                attempt: f.job.assignment.attempt,
+                repositoryId: f.job.workspace.repositoryId,
+                sourceDigest: f.job.assignment.sourceDigest,
+                baseSha: f.baseSha,
+                reviewedSha: f.baseSha,
+              }),
+        ),
+      );
+      await f.runSupervisor();
+      expect(f.claimReview).not.toHaveBeenCalled();
+      expect(f.executeTurn).not.toHaveBeenCalled();
+      expect(f.release).not.toHaveBeenCalled();
+      expect(f.submissions).toMatchObject([
+        {
+          operation: 'assignment_failure',
+          body: {
+            kind: 'review',
+            taskId: 'task-1',
+            sourceDigest: 'a'.repeat(64),
+            checksDigest: 'b'.repeat(64),
+            localCessationConfirmed: true,
+          },
+        },
+      ]);
+      expect(f.job.done).toBe(true);
+    },
+  );
+
+  it('does not treat an interrupted allocation as confirmed non-allocation', async () => {
+    const f = await fixture('review');
+    f.claimReview.mockRejectedValue(new Error('allocation outcome unknown'));
+    await f.runSupervisor();
+    expect(f.claimReview).toHaveBeenCalledOnce();
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.executeTurn).not.toHaveBeenCalled();
+    expect(f.submissions).toEqual([]);
+    expect(f.job.done).toBe(false);
+  });
+
   it('submits rejected QA evidence through the supervisor after slot settlement', async () => {
     const f = await fixture('qa');
     f.verifyQaFullSuite.mockResolvedValue({
