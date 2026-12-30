@@ -483,6 +483,27 @@ describe.each(['memory', 'sqlite'] as const)('%s two-run peer integration', (kin
       mergeCommitSha: f.mergedSha,
       mergedAt: f.h.clock.now().toISOString(),
     });
+    const call = f.calls.getMockImplementation()!;
+    f.calls.mockImplementation(async (operation, ...args) => {
+      if (operation === 'claim') {
+        const prepared = f.h.store.getRunGitState(tenant, f.h.newer)!;
+        expect(prepared.peerPreparations).toMatchObject([
+          { state: 'confirmed', satisfiedSha: f.mergedSha },
+        ]);
+        expect(await git(f.remote, 'rev-parse', `refs/heads/${f.branch}`)).toBe(
+          prepared.integrationSha,
+        );
+        await git(
+          f.remote,
+          'merge-base',
+          '--is-ancestor',
+          f.downstreamSha,
+          prepared.integrationSha,
+        );
+        await git(f.remote, 'merge-base', '--is-ancestor', f.mergedSha, prepared.integrationSha);
+      }
+      return call(operation, ...args);
+    });
     await f.claim(await f.invitation(), f.profile);
     await f.runner.settle();
 

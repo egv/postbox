@@ -888,6 +888,10 @@ interface Job {
     slotReleased?: boolean;
   };
   slotCleanupConfirmed?: boolean;
+  localAllocationNotStarted?: boolean;
+  providerCessationConfirmed?: boolean;
+  executionRejected?: boolean;
+  assignmentFailureUnsupported?: boolean;
   submitting?: Promise<void>;
   execution?: Promise<void>;
   cancellation?: Promise<void>;
@@ -3337,6 +3341,7 @@ export class SharedRunner {
   }
   private startExecution(job: Job) {
     job.starting = true;
+    job.executionRejected = false;
     job.execution = this.execute(job)
       .catch(async (error) => {
         if (job.change) {
@@ -3390,6 +3395,7 @@ export class SharedRunner {
           ...(error instanceof GitGuardError ? { code: error.code } : {}),
           ...(reason ? { reason } : {}),
         });
+        job.executionRejected = true;
         await this.reportAssignmentFailure(job);
       })
       .finally(() => {
@@ -3399,8 +3405,8 @@ export class SharedRunner {
   private async reportAssignmentFailure(job: Job): Promise<void> {
     const { assignment } = job;
     if (
-      !this.options.turnkey ||
       !['review', 'qa'].includes(assignment.kind) ||
+      job.assignmentFailureUnsupported ||
       job.done ||
       job.pending ||
       job.guardRetry ||
@@ -3417,9 +3423,14 @@ export class SharedRunner {
       if (!job.slotCleanupConfirmed) return;
       job.stagedReview = undefined;
     }
-    // Pool release proves provider/BB termination as well as removal of the
-    // checkout and its lease. A caught cleanup error is never cessation proof.
-    if (!job.slotCleanupConfirmed) return;
+    // Prechecks can reject before any resource exists. After allocation starts,
+    // require pool release (including provider/BB termination) or an observed
+    // configured-provider close. A caught cleanup error is never cessation proof.
+    if (
+      !job.localAllocationNotStarted &&
+      !(this.options.turnkey ? job.slotCleanupConfirmed : job.providerCessationConfirmed)
+    )
+      return;
     const body = {
       ...this.envelope('assignment_failure', assignment.assignmentId, job.invitation.correlationId),
       scopeId: this.config.scopeId,
@@ -3483,6 +3494,10 @@ export class SharedRunner {
       (job.child && job.child.exitCode === null && job.child.signalCode === null)
     )
       return;
+    if (job.executionRejected) {
+      await this.reportAssignmentFailure(job);
+      if (job.done || job.pending) return;
+    }
     try {
       const { lease } = await this.readAssignmentStatus(job);
       if (
@@ -3936,6 +3951,7 @@ export class SharedRunner {
     job.admissionDeferred = false;
     job.slotCleanupConfirmed = false;
     let slot = correction?.slot;
+    job.localAllocationNotStarted = !slot && !job.stagedReview;
     let rework: Awaited<ReturnType<SharedRunner['turnkeyReworkBase']>> = {};
     let reviewId: string | undefined;
     job.live = true;
@@ -4051,6 +4067,7 @@ export class SharedRunner {
           });
         }
       }
+      job.localAllocationNotStarted = false;
       slot ??= review
         ? await pool.claimReview({
             ...attempt,
@@ -5776,6 +5793,8 @@ export class SharedRunner {
       await this.executeTurnkey(job, this.options.turnkey);
       return;
     }
+    job.localAllocationNotStarted = !job.child;
+    job.providerCessationConfirmed = false;
     // Tokens/credential/local configuration never enter provider context, including MCP arguments.
     const context = {
       role: job.profile.role,
@@ -5828,6 +5847,7 @@ export class SharedRunner {
     await verifyWorkspace(job.workspace);
     if (!(await this.canStart(job)) || !this.executionOpen(job)) return;
     // No await between the final local cancellation check and child ownership.
+    job.localAllocationNotStarted = false;
     const child = spawn(job.profile.executable, job.profile.args, {
       cwd: job.workspace.root,
       env: environment,
@@ -5852,6 +5872,7 @@ export class SharedRunner {
       (resolve) => {
         child.once('close', (code, signal) => {
           job.live = false;
+          job.providerCessationConfirmed = true;
           job.stopped?.();
           this.event('provider_exit', {
             assignmentId: assignment.assignmentId,
@@ -5918,8 +5939,11 @@ export class SharedRunner {
         );
         value = JSON.parse(content[0].text);
       } finally {
-        await client.close();
-        await this.cancel(job, false);
+        try {
+          await client.close();
+        } finally {
+          await this.cancel(job, false);
+        }
       }
     } else {
       child.stdin.end(JSON.stringify(context));
@@ -5948,6 +5972,8 @@ export class SharedRunner {
             },
           };
           await this.submitPending(job);
+        } else if (assignment.kind === 'review' || assignment.kind === 'qa') {
+          throw new Error('Configured provider process failed');
         }
         return;
       }
@@ -6859,6 +6885,16 @@ export class SharedRunner {
         code: error instanceof CoordinatorError ? error.code : 'UNKNOWN',
       });
       if (error instanceof CoordinatorError) {
+        if (
+          pending.operation === 'assignment_failure' &&
+          ['NOT_FOUND', 'UNSUPPORTED_CAPABILITY'].includes(error.code)
+        ) {
+          // Standard shared listeners do not expose this pool operation. Stop
+          // retrying it so inactive-lease reconciliation can close the local job.
+          job.assignmentFailureUnsupported = true;
+          job.pending = undefined;
+          return;
+        }
         if (
           pending.operation === 'assignment_failure' &&
           !['STALE_ASSIGNMENT', 'FORBIDDEN', 'UNAUTHENTICATED'].includes(error.code)

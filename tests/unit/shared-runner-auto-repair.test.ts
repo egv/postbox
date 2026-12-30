@@ -49,6 +49,7 @@ interface RunnerInternals {
   executeTurnkey: SharedRunner['executeTurnkey'];
   startExecution: SharedRunner['startExecution'];
   turnkeyReviewEvidence: SharedRunner['turnkeyReviewEvidence'];
+  artifactBytes: SharedRunner['artifactBytes'];
   turnkeyReworkBase: SharedRunner['turnkeyReworkBase'];
   submitPending: SharedRunner['submitPending'];
   verifyArtifacts: SharedRunner['verifyArtifacts'];
@@ -908,6 +909,66 @@ describe('shared runner QA precheck retry', () => {
 });
 
 describe('shared runner supervisor rejection settlement', () => {
+  it.each(['malformed JSON', 'mismatched pin'] as const)(
+    'reports %s in review evidence before allocating a slot or provider',
+    async (rejection) => {
+      const f = await fixture('review');
+      vi.mocked(f.internal.turnkeyReviewEvidence).mockRestore();
+      f.job.assignment.artifacts = [
+        {
+          kind: 'evidence',
+          uri: 'https://artifacts.invalid/evidence.json',
+          digest: 'c'.repeat(64),
+          shareWithTaskIds: ['task-1'],
+        },
+      ];
+      vi.spyOn(f.internal, 'artifactBytes').mockResolvedValue(
+        Buffer.from(
+          rejection === 'malformed JSON'
+            ? '{'
+            : JSON.stringify({
+                kind: 'postbox-worktree',
+                runId: 'another-run',
+                taskId: f.job.assignment.taskId,
+                attempt: f.job.assignment.attempt,
+                repositoryId: f.job.workspace.repositoryId,
+                sourceDigest: f.job.assignment.sourceDigest,
+                baseSha: f.baseSha,
+                reviewedSha: f.baseSha,
+              }),
+        ),
+      );
+      await f.runSupervisor();
+      expect(f.claimReview).not.toHaveBeenCalled();
+      expect(f.executeTurn).not.toHaveBeenCalled();
+      expect(f.release).not.toHaveBeenCalled();
+      expect(f.submissions).toMatchObject([
+        {
+          operation: 'assignment_failure',
+          body: {
+            kind: 'review',
+            taskId: 'task-1',
+            sourceDigest: 'a'.repeat(64),
+            checksDigest: 'b'.repeat(64),
+            localCessationConfirmed: true,
+          },
+        },
+      ]);
+      expect(f.job.done).toBe(true);
+    },
+  );
+
+  it('does not treat an interrupted allocation as confirmed non-allocation', async () => {
+    const f = await fixture('review');
+    f.claimReview.mockRejectedValue(new Error('allocation outcome unknown'));
+    await f.runSupervisor();
+    expect(f.claimReview).toHaveBeenCalledOnce();
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.executeTurn).not.toHaveBeenCalled();
+    expect(f.submissions).toEqual([]);
+    expect(f.job.done).toBe(false);
+  });
+
   it('submits rejected QA evidence through the supervisor after slot settlement', async () => {
     const f = await fixture('qa');
     f.verifyQaFullSuite.mockResolvedValue({
@@ -1160,7 +1221,6 @@ describe('shared runner rejected assignment ownership', () => {
   it.each([
     ['BAD_REQUEST', false],
     ['CONFLICT', false],
-    ['NOT_FOUND', false],
     ['INTERNAL', false],
     ['UNCERTAIN', false],
     ['STALE_ASSIGNMENT', true],
@@ -1205,6 +1265,51 @@ describe('shared runner rejected assignment ownership', () => {
         f.call.mock.calls.filter(([operation]) => operation === 'assignment_failure'),
       ).toHaveLength(fenced ? 1 : 2);
       expect(f.claimReview).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([
+    ['qa', 'NOT_FOUND'],
+    ['review', 'NOT_FOUND'],
+    ['qa', 'UNSUPPORTED_CAPABILITY'],
+    ['review', 'UNSUPPORTED_CAPABILITY'],
+  ] as const)(
+    'reconciles an inactive %s lease after assignment failure reporting returns %s',
+    async (kind, code) => {
+      const f = await fixture(kind);
+      const rejection = await coordinatorRejection(f, code);
+      f.submitPending.mockRestore();
+      if (kind === 'qa')
+        f.verifyQaFullSuite.mockRejectedValue(new WorkerCheckError('verification unavailable'));
+      else f.verify.mockRejectedValue(new WorkerCheckError('verification unavailable'));
+      const coordinator = f.call.getMockImplementation()!;
+      f.call.mockImplementation(async (operation, body, signal) => {
+        if (operation === 'assignment_failure') throw rejection;
+        return coordinator(operation, body, signal);
+      });
+      await f.runSupervisor();
+      expect(f.job.pending).toBeUndefined();
+      expect(f.job.done).toBe(false);
+      expect(f.job.fenced).toBe(false);
+      expect(f.job.controller.signal.aborted).toBe(false);
+      await f.retryTurn();
+      await f.retryTurn();
+      expect(f.job.pending).toBeUndefined();
+      expect(f.job.fenced).toBe(false);
+      expect(
+        f.call.mock.calls.filter(([operation]) => operation === 'assignment_failure'),
+      ).toHaveLength(1);
+      f.setLeaseState('suspect');
+      await f.retryTurn();
+      expect(f.job.fenced).toBe(true);
+      expect(f.job.controller.signal.aborted).toBe(true);
+      expect(f.job.done).toBe(false);
+      expect(f.job.pending).toBeUndefined();
+      expect(
+        f.call.mock.calls.filter(([operation]) => operation === 'assignment_failure'),
+      ).toHaveLength(1);
+      expect(f.claimReview).toHaveBeenCalledOnce();
+      expect(f.release).toHaveBeenCalledOnce();
     },
   );
 
