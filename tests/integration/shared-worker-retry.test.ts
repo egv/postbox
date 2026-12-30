@@ -3,6 +3,7 @@ import { CHILD_RESULTS_PROTOCOL_V1 } from '../../src/domain/shared';
 import { buildApp } from '../../src/http/app';
 import { buildServices } from '../../src/services/container';
 import { SqliteStore } from '../../src/store/sqlite/sqlite-store';
+import { canonicalCrewPayload } from '../../src/store/store';
 import { envelope, hash, scopeInput, tenant, tokens } from '../helpers/shared-026';
 import {
   coordinationHarness,
@@ -57,6 +58,74 @@ async function status() {
   });
   expect(result.status).toBe(200);
   return result.body;
+}
+
+async function reopenedStatus() {
+  const reopened = new SqliteStore(h.dbPath);
+  const services = buildServices(h.services.config, reopened, h.clock, h.spawner);
+  const app = buildApp(services);
+  await app.ready();
+  try {
+    const response = await app.inject({
+      method: 'POST',
+      url: '/v1/shared/status',
+      headers: { authorization: 'Bearer ' + tokens.operator },
+      payload: { contractVersion: '1.0', correlationId: 'structured-reopen', runId: h.runId },
+    });
+    expect(response.statusCode).toBe(200);
+    return response.json() as Record<string, unknown>;
+  } finally {
+    await app.close();
+    reopened.close();
+  }
+}
+
+function projectStructuredStatus() {
+  const saved = metadata();
+  saved.projection = { parentIssueNumber: 1, tasks: {}, intents: [] };
+  saved.qaStage = 'off';
+  saved.reconciliation = {
+    ...saved.reconciliation,
+    parentHash: hash(canonicalCrewPayload({ title: 'Structured worker recovery', body: '' })),
+    decisions: saved.reconciliation?.decisions ?? {},
+  };
+  h.store.putSharedRun(saved);
+  let comment = { id: 'structured-dashboard', appCreator: true, body: '' };
+  Object.assign(h.shared, {
+    github: {
+      getIssue: async () => ({
+        id: '30',
+        number: 1,
+        title: 'Structured worker recovery',
+        body: '',
+        labels: ['crew'],
+        state: 'open',
+        pullRequest: false,
+        appCreator: false,
+      }),
+      comments: async () => (comment.body ? [comment] : []),
+      getComment: async () => comment,
+      writeComment: async (
+        _scope: unknown,
+        _number: number,
+        body: string,
+        _id: unknown,
+        authorize: () => void,
+      ) => {
+        authorize();
+        comment = { ...comment, body };
+        return comment;
+      },
+    },
+  });
+  return async () => {
+    const response = await h.request('reconcile', {
+      ...envelope('structured-reconcile'),
+      runId: h.runId,
+    });
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    return comment.body;
+  };
 }
 
 describe.each(['memory', 'sqlite'] as const)('%s shared worker retry', (kind) => {
@@ -316,6 +385,210 @@ describe.each(['memory', 'sqlite'] as const)('%s shared worker retry', (kind) =>
       expect(h.store.getTask(tenant, h.ids.a)?.state).toBe(
         classification === 'in_scope_prerequisite' ? 'blocked' : 'needs_human',
       );
+    },
+  );
+
+  it.each(['none', 'other_failure', 'preexisting', 'new_owner_triage'] as const)(
+    'clears resolved prerequisite failure triage while preserving %s outstanding triage',
+    async (otherTriage) => {
+      h = await coordinationHarness(kind, true, { inProcess: true });
+      const claimed = await h.claim('a', (await h.inbox('a', 'planner'))[0]!, 'amending-planner');
+      expect(claimed.status).toBe(200);
+      const planner = claimed.body as unknown as Assignment;
+      const run = h.store.getCrewRun(tenant, h.runId)!;
+      h.store.updateCrewRun({ ...run, state: 'executing' });
+      const saved = metadata();
+      saved.planningState = 'planned';
+      if (otherTriage === 'preexisting') saved.waitReason = 'waiting_on_operator_triage';
+      h.store.putSharedRun(saved);
+      const reconcile = projectStructuredStatus();
+      let otherFailure: { taskId: string; input: ReturnType<typeof failure> } | undefined;
+      if (otherTriage === 'other_failure') {
+        const otherTaskId = h.publishFixtureWork('unresolved');
+        const other = await h.claim(
+          'b',
+          (await h.inbox('b', 'worker')).find((i) => i.taskId === otherTaskId)!,
+          'unresolved-worker',
+        );
+        expect(other.status).toBe(200);
+        const otherInput = failure(
+          other.body as unknown as Assignment,
+          'sandbox restricted the command',
+          'unresolved-failure',
+        );
+        expect((await h.request('outcome', otherInput, tokens.other)).status).toBe(200);
+        otherFailure = { taskId: otherTaskId, input: otherInput };
+      }
+      const taskId = h.publishFixtureWork('structured-child');
+      const workerClaim = await h.claim(
+        'b',
+        (await h.inbox('b', 'worker')).find((i) => i.taskId === taskId)!,
+        'structured-worker',
+      );
+      expect(workerClaim.status).toBe(200);
+      const worker = workerClaim.body as unknown as Assignment;
+      const input = failure(worker);
+      const blocker = {
+        classification: 'in_scope_prerequisite',
+        reason: 'Add the missing bounded prerequisite',
+        affectedTaskIds: [taskId],
+        evidenceDigest: input.evidenceDigest,
+      };
+      expect((await h.request('outcome', { ...input, blocker }, tokens.other)).status).toBe(200);
+      expect(metadata().waitReason).toBe('waiting_on_operator_triage');
+      if (otherTriage === 'new_owner_triage') {
+        const attention = metadata();
+        attention.ownerNeeded = true;
+        attention.reconciliation = {
+          ...attention.reconciliation,
+          decisions: { 'operator-action': 'New repository access conflict' },
+        };
+        h.store.putSharedRun(attention);
+      }
+      const outcomes = metadata().coordination!.outcomes;
+      const requested = await h.request(
+        'change_request',
+        {
+          ...envelope('request-prerequisite'),
+          runId: h.runId,
+          blocker,
+        },
+        tokens.other,
+      );
+      expect(requested.status).toBe(200);
+      const amendmentInput = {
+        ...envelope('resolve-prerequisite'),
+        runId: h.runId,
+        sessionId: planner.sessionId,
+        generation: planner.generation,
+        planningAttempt: planner.planningAttempt,
+        assignmentId: planner.assignmentId,
+        processInstanceId: planner.processInstanceId,
+        token: planner.token,
+        designReviewReceiptId: planner.designAuthorization!.receiptId,
+        designManifestDigest: planner.designAuthorization!.manifestDigest,
+        expectedDesignRegistryRevision: planner.designAuthorization!.registryRevision,
+        expectedRevision: h.store.getCrewRevision(tenant, h.runId),
+        changeRequestId: requested.body.requestId,
+        newTasks: [
+          {
+            key: 'prerequisite',
+            title: 'Prerequisite',
+            description: 'Resolve bounded prerequisite',
+            dependsOn: [],
+            substantial: false,
+            integration: false,
+            role: 'worker',
+            capabilities: ['typescript'],
+            reviewCapabilities: ['typescript'],
+          },
+        ],
+        addDependencies: [{ taskId, dependsOn: ['prerequisite'] }],
+      };
+      const amended = await h.request('change_amend', amendmentInput, tokens.contributor);
+      expect(amended.status, JSON.stringify(amended.body)).toBe(200);
+      const expectedWait = otherTriage === 'none' ? 'none' : 'waiting_on_operator_triage';
+      expect(amended.body.waitReason).toBe(expectedWait);
+      expect(h.store.getTask(tenant, taskId)).toMatchObject({ attempt: 1, state: 'blocked' });
+      const ready = (await h.inbox('b', 'worker')).filter((i) => i.kind === 'work_available');
+      expect(ready).toHaveLength(1);
+      const dashboard = await reconcile();
+      expect((await status()).waitReason).toBe(expectedWait);
+      expect(metadata().coordination!.outcomes).toEqual(outcomes);
+      if (otherTriage === 'none') {
+        expect(dashboard).not.toContain(
+          'Delivery is waiting on GitHub integration verification or PR support',
+        );
+      }
+      if (kind === 'sqlite') expect((await reopenedStatus()).waitReason).toBe(expectedWait);
+      if (otherFailure) {
+        const requestedOther = await h.request(
+          'change_request',
+          {
+            ...envelope('request-other-prerequisite'),
+            runId: h.runId,
+            blocker: {
+              ...blocker,
+              affectedTaskIds: [otherFailure.taskId],
+              evidenceDigest: otherFailure.input.evidenceDigest,
+            },
+          },
+          tokens.other,
+        );
+        expect(requestedOther.status).toBe(200);
+        const amendedOther = await h.request(
+          'change_amend',
+          {
+            ...amendmentInput,
+            ...envelope('resolve-other-prerequisite'),
+            expectedRevision: h.store.getCrewRevision(tenant, h.runId),
+            changeRequestId: requestedOther.body.requestId,
+            newTasks: [{ ...amendmentInput.newTasks[0], key: 'other-prerequisite' }],
+            addDependencies: [{ taskId: otherFailure.taskId, dependsOn: ['other-prerequisite'] }],
+          },
+          tokens.contributor,
+        );
+        expect(amendedOther.status, JSON.stringify(amendedOther.body)).toBe(200);
+        expect(amendedOther.body.waitReason).toBe('none');
+        await reconcile();
+        expect((await status()).waitReason).toBe('none');
+        if (kind === 'sqlite') expect((await reopenedStatus()).waitReason).toBe('none');
+      }
+    },
+  );
+
+  it.each(['tests failed', 'sandbox restricted the command'])(
+    'keeps the declined structured blocker ahead of the persisted %s failure reason',
+    async (note) => {
+      h = await coordinationHarness(kind, false, { inProcess: true });
+      const run = h.store.getCrewRun(tenant, h.runId)!;
+      h.store.updateCrewRun({ ...run, config: { ...run.config, reviewIterationCap: 1 } });
+      const reconcile = projectStructuredStatus();
+      const assignment = await claimInitial();
+      const input = failure(assignment, note);
+      const failed = await h.request('outcome', input, tokens.contributor);
+      expect(failed.status).toBe(200);
+      expect(failed.body.blocker).toMatchObject({ classification: 'execution_failure' });
+      const originalOutcome = metadata().coordination!.outcomes;
+      const blocker = {
+        classification: 'authority_decision',
+        reason: 'Owner must authorize the changed repository boundary',
+        affectedTaskIds: [h.ids.a],
+        evidenceDigest: input.evidenceDigest,
+      };
+      const requested = await h.request(
+        'change_request',
+        {
+          ...envelope('request-authority'),
+          runId: h.runId,
+          blocker,
+        },
+        tokens.contributor,
+      );
+      expect(requested.status).toBe(200);
+      expect((await status()).tasks).toContainEqual(
+        expect.objectContaining({ taskId: h.ids.a, blocker }),
+      );
+      const declined = await h.request('change_decide', {
+        ...envelope('decline-authority'),
+        runId: h.runId,
+        changeRequestId: requested.body.requestId,
+        expectedRevision: h.store.getCrewRevision(tenant, h.runId),
+        decision: 'declined',
+        reason: 'Boundary expansion is not authorized',
+      });
+      expect(declined.status).toBe(200);
+      const expected = expect.objectContaining({
+        taskId: h.ids.a,
+        state: 'needs_decision',
+        blocker,
+      });
+      expect((await status()).tasks).toContainEqual(expected);
+      await reconcile();
+      expect((await status()).tasks).toContainEqual(expected);
+      expect(h.store.getTask(tenant, h.ids.a)?.state).toBe('needs_human');
+      expect(metadata().coordination!.outcomes).toEqual(originalOutcome);
+      if (kind === 'sqlite') expect((await reopenedStatus()).tasks).toContainEqual(expected);
     },
   );
 

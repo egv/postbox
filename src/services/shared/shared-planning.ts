@@ -55,6 +55,7 @@ import type {
 } from './shared-context';
 import type { SharedPlacement } from './shared-placement';
 import { sha256 } from './shared-verification-proofs';
+import { clearAmendedWorkerTriage } from './shared-worker-attention';
 
 export interface SharedPlanningStatus {
   runId: string;
@@ -1658,6 +1659,11 @@ export class SharedPlanning<StatusResult extends SharedPlanningStatus = SharedPl
             result: { changeRequestId: change.record.key, state: 'applied' },
           });
           context.metadata.projectionState = 'pending';
+          clearAmendedWorkerTriage(
+            this.store,
+            context,
+            tasks.filter((task) => affected.includes(task.id)),
+          );
           this.collaborators.refreshReady(
             context.credential,
             context,

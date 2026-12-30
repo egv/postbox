@@ -147,6 +147,7 @@ import {
 } from '../domain/shared';
 import { workerFailure } from '../domain/worker-failure';
 import { sharedWorkerFailureTransition } from '../domain/shared-worker-retry';
+import { workerFailureOwnsTriage } from './shared/shared-worker-attention';
 import { sameTargetIdentity } from '../domain/verification-diff';
 import {
   resolveCommittedTreeSha,
@@ -2872,10 +2873,10 @@ export class SharedService {
     const blocker =
       changes.find((change) => change.view.state === 'pending' || change.view.state === 'approved')
         ?.blocker ??
-      workerAttentionBlocker ??
       (task.state === 'needs_human'
         ? changes.filter((change) => change.view.state === 'declined').at(-1)?.blocker
         : undefined) ??
+      workerAttentionBlocker ??
       (outcome?.outcome === 'failed' ? outcome.blocker : undefined);
     const state = this.accepted(metadata, scope, task)
       ? 'accepted'
@@ -4855,6 +4856,7 @@ export class SharedService {
               attempt: task.attempt,
               assignmentId: context.assignment.assignmentId,
               reason: failureTransition.reason,
+              ownsOperatorTriage: workerFailureOwnsTriage(this.store, context),
             },
             result: { state: 'needs_human' },
           });
