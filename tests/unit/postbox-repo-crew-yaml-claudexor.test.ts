@@ -1,4 +1,5 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -9,6 +10,9 @@ import {
   readWorktreeCrewRoleTarget,
   type ClaudexorResolvedTurnTarget,
 } from '../../src/adapters/providers/claudexor';
+import type { ProviderDriver } from '../../src/adapters/providers/types';
+import { SharedRunner, type RunnerConfiguration } from '../../src/adapters/shared-runner';
+import type { WorktreeSlot } from '../../src/adapters/worktree-slots';
 import { validateCrewFileConfig } from '../../src/services/project-config';
 
 describe('egv/postbox & egv/fleetos .postbox/crew.yaml claudexor role resolution', () => {
@@ -133,7 +137,7 @@ describe('egv/postbox & egv/fleetos .postbox/crew.yaml claudexor role resolution
     });
   });
 
-  it('never routes qa to agy even when roles.qa targets agy, falling back to reviewer, worker, or codex/claude default', async () => {
+  it('never routes qa to agy, dispatches qa with workspace_write/agent (reviewer readonly/ask), and isolates threads across roles', async () => {
     const fallbackToReviewerDir = writeCrewYaml(
       [
         'roles:',
@@ -218,7 +222,9 @@ describe('egv/postbox & egv/fleetos .postbox/crew.yaml claudexor role resolution
     expect(parseTarget('codex', 'agy')).toEqual({ harness: 'codex', model: null });
 
     const seen: ClaudexorResolvedTurnTarget[] = [];
+    const seenThreads: Array<Record<string, unknown>> = [];
     const seenTurns: Array<Record<string, unknown>> = [];
+    let threadSeq = 0;
     const driver = new ClaudexorDriver({
       daemonUrl: 'http://127.0.0.1:47321',
       harness: 'agy',
@@ -229,13 +235,17 @@ describe('egv/postbox & egv/fleetos .postbox/crew.yaml claudexor role resolution
       fetch: async (input, init) => {
         const url = new URL(String(input));
         if (url.pathname === '/v2/threads') {
-          return Response.json({ thread: { id: 'thr_qa_1' } });
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          seenThreads.push(body);
+          threadSeq += 1;
+          return Response.json({ thread: { id: `thr_${threadSeq}` } });
         }
-        if (url.pathname === '/v2/threads/thr_qa_1/turns') {
+        const turnMatch = /^\/v2\/threads\/(thr_\d+)\/turns$/.exec(url.pathname);
+        if (turnMatch) {
           seenTurns.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
-          return Response.json({ runId: 'run_qa_1' });
+          return Response.json({ runId: `run_${turnMatch[1]}` });
         }
-        if (url.pathname === '/v2/runs/run_qa_1') {
+        if (url.pathname === '/v2/runs/run_thr_1') {
           return Response.json({
             status: 'completed',
             output: {
@@ -246,15 +256,47 @@ describe('egv/postbox & egv/fleetos .postbox/crew.yaml claudexor role resolution
             },
           });
         }
+        if (url.pathname === '/v2/runs/run_thr_2') {
+          return Response.json({
+            status: 'completed',
+            output: { decision: 'SHIP', feedback: 'looks good', findings: [] },
+          });
+        }
+        if (url.pathname === '/v2/runs/run_thr_3') {
+          return Response.json({
+            status: 'completed',
+            output: { outcome: 'completed', summary: 'done' },
+          });
+        }
         throw new Error(`Unexpected URL ${url.pathname}`);
       },
     });
-    const result = await driver.executeTurn({
+    const qaResult = await driver.executeTurn({
       cwd: allAgyDir,
       prompt: 'Run QA checks',
       role: 'qa',
     });
-    expect(result.kind).toBe('completed');
+    expect(qaResult.kind).toBe('completed');
+    expect(qaResult.sessionId).toBe('thr_1');
+
+    const reviewerResult = await driver.executeTurn({
+      cwd: allAgyDir,
+      prompt: 'Review task diff',
+      role: 'reviewer',
+    });
+    expect(reviewerResult.kind).toBe('completed');
+
+    // A worker turn on codex with resumeSessionId pointing to the QA thread must NOT reuse thr_1.
+    const workerResult = await driver.executeTurn({
+      cwd: allAgyDir,
+      prompt: 'Implement fix',
+      role: 'worker',
+      model: 'codex',
+      resumeSessionId: 'thr_1',
+    });
+    expect(workerResult.kind).toBe('completed');
+    expect(workerResult.sessionId).toBe('thr_3');
+
     expect(seen).toEqual([
       {
         role: 'qa',
@@ -263,14 +305,137 @@ describe('egv/postbox & egv/fleetos .postbox/crew.yaml claudexor role resolution
         effort: 'high',
         source: 'crew_yaml',
       },
+      {
+        role: 'reviewer',
+        harness: 'agy',
+        model: 'gemini-4-carbon',
+        effort: 'high',
+        source: 'crew_yaml',
+      },
+      {
+        role: 'worker',
+        harness: 'codex',
+        model: null,
+        effort: null,
+        source: 'turn',
+      },
+    ]);
+    expect(seenThreads).toMatchObject([
+      {
+        mode: 'agent',
+        access: 'workspace_write',
+        primaryHarness: 'codex',
+        eligibleHarnesses: ['codex'],
+      },
+      {
+        mode: 'ask',
+        access: 'readonly',
+        primaryHarness: 'agy',
+        eligibleHarnesses: ['agy'],
+      },
+      {
+        mode: 'agent',
+        access: 'workspace_write',
+        primaryHarness: 'codex',
+        eligibleHarnesses: ['codex'],
+      },
     ]);
     expect(seenTurns).toEqual([
       {
         prompt: 'Run QA checks',
-        mode: 'ask',
+        mode: 'agent',
         primaryHarness: 'codex',
         effort: 'high',
       },
+      {
+        prompt: 'Review task diff',
+        mode: 'ask',
+        primaryHarness: 'agy',
+        model: 'gemini-4-carbon',
+        effort: 'high',
+      },
+      {
+        prompt: 'Implement fix',
+        mode: 'agent',
+        primaryHarness: 'codex',
+      },
     ]);
+  });
+
+  it('includes pre-delivery PR-summary/PR-creation guidance in SharedRunner QA prompt', async () => {
+    const root = await realpath(writeCrewYaml('roles: {}\n'));
+    const config: RunnerConfiguration = {
+      coordinatorUrl: 'https://coordinator.invalid',
+      credentialFile: join(root, 'credential'),
+      scopeId: 'scope-1',
+      hostId: 'host-1',
+      agentId: 'agent-1',
+      maxConcurrent: 1,
+      capabilities: [],
+      artifactOrigins: [],
+      workspaces: [{ id: 'workspace-1', root, repositoryId: '20', isolation: 'isolated' }],
+      profiles: [
+        {
+          role: 'worker',
+          provider: 'codex',
+          transport: 'cli',
+          executable: process.execPath,
+          args: [],
+          allowedEnvKeys: [],
+        },
+      ],
+    };
+    const stubDriver: ProviderDriver = {
+      id: 'codex',
+      detect: async () => process.execPath,
+      executeTurn: async () => {
+        throw new Error('not executed');
+      },
+      classifyQuotaError: () => null,
+    };
+    const runner = new SharedRunner(config, {
+      turnkey: {
+        driver: stubDriver,
+        postboxHome: join(root, 'pool'),
+        repoScope: 'egv/fleetos',
+        remoteUrl: join(root, 'remote.git'),
+        loadCharter: async () => null,
+        publishArtifacts: async () => {
+          throw new Error('not published');
+        },
+      },
+    });
+    const internal = runner as unknown as {
+      turnkeyPrompt: (job: Record<string, unknown>, slot: WorktreeSlot) => string;
+    };
+    const slot: WorktreeSlot = {
+      tenantId: 'scope-1',
+      runId: 'run-1',
+      taskId: 'qa',
+      attempt: 0,
+      leaseId: 'slot-1',
+      path: root,
+      repositoryPath: root,
+      role: 'reviewer',
+      branch: 'fixture',
+      baseSha: 'a'.repeat(40),
+      reviewedSha: 'b'.repeat(40),
+    };
+    const prompt = internal.turnkeyPrompt(
+      {
+        assignment: {
+          assignmentId: 'asgn-qa',
+          kind: 'qa',
+          runId: 'run-1',
+          context: 'Fix bug and record MCP impact statement in the PR summary.',
+          requiredChecks: ['test'],
+          artifacts: [],
+        },
+      },
+      slot,
+    );
+    expect(prompt).toContain(
+      'Postbox runs QA on the integrated commit before opening the delivery pull request; PR-creation or PR-summary/PR-body metadata notes in the issue brief are handled automatically by the delivery stage after QA_PASS and must not fail QA because no GitHub pull request exists yet (do not create or edit commits or pull requests during QA, and do not leave untracked non-ignored files in the worktree).',
+    );
   });
 });
