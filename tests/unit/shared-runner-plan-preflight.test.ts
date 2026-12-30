@@ -45,6 +45,18 @@ function proposal(): SharedPlannerProposal {
   };
 }
 
+function proposalWithTaskCount(count: number): SharedPlannerProposal {
+  const task = proposal().tasks[0]!;
+  return {
+    tasks: Array.from({ length: count }, (_, index) => ({
+      ...task,
+      key: `task-${index}`,
+      dependsOn: index === 0 ? [] : [`task-${index - 1}`],
+      integration: index === count - 1,
+    })),
+  };
+}
+
 function withRelation(kind: PeerRelationKind, level: DeclarationLevel): SharedPlannerProposal {
   const value = proposal();
   const declaration = level === 'proposal' ? value : value.tasks[1]!;
@@ -252,7 +264,7 @@ describe('shared runner initial-plan peer relation preflight', () => {
       const f = await fixture();
       const value = withRelation(kind, level);
       const declaration = level === 'proposal' ? value : value.tasks[1]!;
-      declaration.territory = ['src/shared/**'];
+      declaration.territory = ['src/shared'];
       declaration.contracts = ['shared-interface'];
       const assignment = structuredClone(f.job.assignment);
       f.executeTurn.mockResolvedValueOnce(completed(value));
@@ -274,6 +286,37 @@ describe('shared runner initial-plan peer relation preflight', () => {
       expect(f.job).toMatchObject({ waiting: true, fenced: false, done: false });
     },
   );
+
+  it('preserves exact task and declaration limits with astral text without correction', async () => {
+    const f = await fixture();
+    const value = proposalWithTaskCount(20);
+    const territory = Array.from(
+      { length: 32 },
+      (_, index) => '😀'.repeat(1023) + String.fromCodePoint(0x4e00 + index),
+    );
+    const contracts = Array.from(
+      { length: 32 },
+      (_, index) => '🧩'.repeat(255) + String.fromCodePoint(0x4e00 + index),
+    );
+    for (const task of value.tasks) task.description = '📝'.repeat(8192);
+    for (const declaration of [value, value.tasks[19]!]) {
+      declaration.territory = territory;
+      declaration.contracts = contracts;
+      declaration.peerRelations = [
+        { kind: 'partition', targetRunId: 'peer-run', territory, contracts },
+      ];
+    }
+    f.executeTurn.mockResolvedValueOnce(completed(value));
+
+    await f.start();
+
+    expect(f.executeTurn).toHaveBeenCalledOnce();
+    expect(f.reportResult).toHaveBeenCalledOnce();
+    expect(f.plans()).toHaveLength(1);
+    expect(f.plans()[0]![1]).toMatchObject(value);
+    expect(f.job.planCorrectionUsed).toBeUndefined();
+    expect(f.job.guardRetry).toBeUndefined();
+  });
 
   const invalidCases: Array<{
     name: string;
@@ -321,7 +364,49 @@ describe('shared runner initial-plan peer relation preflight', () => {
         value.tasks[1]!.capabilities = [''];
       },
     },
+    {
+      name: 'more than 20 tasks',
+      invalidate: (value) => {
+        value.tasks = proposalWithTaskCount(21).tasks;
+      },
+    },
+    {
+      name: 'task description above 8192 code points',
+      invalidate: (value) => {
+        value.tasks[1]!.description = '📝'.repeat(8193);
+      },
+    },
     ...(['proposal', 'task'] as const).flatMap((level) => [
+      {
+        name: `glob in ${level} territory`,
+        invalidate: (value: SharedPlannerProposal) => {
+          const declaration = level === 'proposal' ? value : value.tasks[1]!;
+          declaration.territory = ['src/shared/**'];
+        },
+      },
+      {
+        name: `glob in ${level} relation territory`,
+        invalidate: (value: SharedPlannerProposal) => {
+          const declaration = level === 'proposal' ? value : value.tasks[1]!;
+          declaration.peerRelations = [
+            { kind: 'partition', targetRunId: 'peer-run', territory: ['src/shared/**'] },
+          ];
+        },
+      },
+      {
+        name: `more than 32 ${level} territory entries`,
+        invalidate: (value: SharedPlannerProposal) => {
+          const declaration = level === 'proposal' ? value : value.tasks[1]!;
+          declaration.territory = Array.from({ length: 33 }, (_, index) => `src/${index}`);
+        },
+      },
+      {
+        name: `${level} territory above 1024 code points`,
+        invalidate: (value: SharedPlannerProposal) => {
+          const declaration = level === 'proposal' ? value : value.tasks[1]!;
+          declaration.territory = ['😀'.repeat(1025)];
+        },
+      },
       {
         name: `invalid ${level} relation kind`,
         invalidate: (value: SharedPlannerProposal) => {

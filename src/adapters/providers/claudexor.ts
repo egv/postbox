@@ -1,3 +1,8 @@
+import { randomUUID } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
+import { lstat, open } from 'node:fs/promises';
+import { join } from 'node:path';
+import { parse as parseYaml } from 'yaml';
 import {
   isClaudexorHarness,
   loopbackBaseUrl,
@@ -5,11 +10,14 @@ import {
   type ClaudexorHarness,
 } from '../../domain/credential-plane';
 import type { QuotaWindowState } from '../../domain/wave1-types';
-import type { ClaudexorManager } from '../../services/claudexor-manager';
+import {
+  CLAUDEXOR_PROTOCOL_MAJOR,
+  resolveClaudexorBearerToken,
+  type ClaudexorManager,
+} from '../../services/claudexor-manager';
 import { classifyProviderQuota } from './quota';
 import {
   checkedCwd,
-  isReview,
   readTokenUsage,
   record,
   sessionId,
@@ -31,14 +39,14 @@ import type {
  * `claudexord` /v2 API with `workspace: 'delegated'`, so Postbox keeps full
  * ownership of the git worktree, review gates, and PR delivery while Claudexor
  * rotates OAuth subscription accounts for the `claude`, `codex`, and `agy`
- * harnesses. Review and QA turns are dispatched read-only; worker rework
- * resumes the sticky thread. A `subscription_window_exhausted` diagnostic — on
- * dispatch or on any poll — maps to `kind: 'quota'` (`paused_limit` with the
- * vendor's `resetsAt`). The slot lease stays `starting` for the whole turn and
- * is released only once the daemon provably cannot write into the worktree
- * anymore; cancelling cancels the delegated run and confirms it is terminal,
- * and anything less than proof (a lost dispatch, 5xx, malformed bodies) leaves
- * the lease `starting` so the pool keeps the worktree quarantined.
+ * harnesses. Review turns are dispatched read-only (`mode: 'ask'`,
+ * `access: 'readonly'`); planner, worker, and QA turns run with
+ * `mode: 'agent'`, `access: 'workspace_write'` (so QA builds/tests can write
+ * temp/cache/git-ignored artifacts while `SharedRunner` enforces clean git
+ * state afterward); worker rework reuses the sticky thread only when `cwd`,
+ * `harness`, `access`, and `role` still match. A `subscription_window_exhausted`
+ * diagnostic — on dispatch or on any poll — maps to `kind: 'quota'`
+ * (`paused_limit` with the vendor's `resetsAt`).
  */
 
 export interface ClaudexorTarget {
@@ -46,9 +54,12 @@ export interface ClaudexorTarget {
   model: string | null;
 }
 
-/** `'agy/gemini-3-pro'` targets a harness and model; a bare model uses `harness`. */
-export function parseTarget(model?: string, harness?: ClaudexorHarness): ClaudexorTarget {
+/** `'agy/gemini-3-pro'` targets a harness and model; a bare harness targets its default model; any other bare model uses `harness`. */
+export function parseTarget(model?: string | null, harness?: ClaudexorHarness): ClaudexorTarget {
   if (model) {
+    if (isClaudexorHarness(model)) {
+      return { harness: model, model: null };
+    }
     const slash = model.indexOf('/');
     if (slash > 0) {
       const prefix = model.slice(0, slash);
@@ -61,16 +72,26 @@ export function parseTarget(model?: string, harness?: ClaudexorHarness): Claudex
   return { harness, model: model || null };
 }
 
-/** A turn may carry its own `harness/model` target; it wins over role and driver defaults. */
+/** A turn may carry its own `harness/model` target and reasoning effort; it wins over role and driver defaults. */
 export interface ClaudexorTurnTargeting {
-  model?: string;
+  model?: string | null;
+  reasoningLevel?: string;
 }
 
-/** A crew role as `.postbox/crew.yaml` defines it; only these three fields target a harness. */
+/** A crew role as `.postbox/crew.yaml` defines it; only these fields target a harness/effort. */
 export interface ClaudexorRoleDefinition {
   key: string;
   provider?: string | null;
   model?: string | null;
+  reasoningLevel?: string | null;
+}
+
+export interface ClaudexorResolvedTurnTarget {
+  role: ProviderTurnRole;
+  harness: ClaudexorHarness;
+  model: string | null;
+  effort: string | null;
+  source: 'turn' | 'crew_yaml' | 'role_target' | 'driver_default';
 }
 
 const TURN_ROLES: ReadonlySet<string> = new Set([
@@ -79,6 +100,236 @@ const TURN_ROLES: ReadonlySet<string> = new Set([
   'reviewer',
   'qa',
 ] as const satisfies readonly ProviderTurnRole[]);
+
+const EFFORT_SLUG = /^[a-z0-9]+(?:[-_][a-z0-9]+)*$/;
+const MAX_CREW_YAML_BYTES = 64 * 1024;
+
+/** Normalize a reasoning level into a valid Claudexor `EffortHint` slug (`low`, `medium`, `high`, `xhigh`, `max`). */
+export function normalizeClaudexorEffort(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const normalized = value.trim().toLowerCase();
+  if (normalized.length === 0 || normalized.length > 32 || !EFFORT_SLUG.test(normalized))
+    return null;
+  return normalized;
+}
+
+function stripVendorPrefix(model: string, prefixes: readonly string[]): string {
+  for (const prefix of prefixes) {
+    if (model.toLowerCase().startsWith(`${prefix}/`)) {
+      return model.slice(prefix.length + 1).trim();
+    }
+  }
+  return model;
+}
+
+/**
+ * Map a `.postbox/crew.yaml` role definition into a `ClaudexorDriver`
+ * `harness/model` target + optional `effort`, supporting both explicit
+ * `provider: claudexor` and existing `.postbox/crew.yaml` provider conventions
+ * (`acp-antigravity` / `acp-antigravity-cli` -> `agy/<model>`,
+ * `pi` `openai/<model>` / `codex` -> `codex/<model>`,
+ * `pi` `google-ai-ultra/<model>` / `google/<model>` -> `agy/<model>`,
+ * `pi` `anthropic/<model>` / `claude-code` -> `claude/<model>`).
+ * Returns `null` when the role defines neither a mappable target nor an effort.
+ */
+export function mapCrewRoleToClaudexorTarget(
+  role: {
+    provider?: string | null;
+    model?: string | null;
+    reasoningLevel?: string | null;
+  },
+  fallbackHarness?: ClaudexorHarness,
+): { target: string | null; effort: string | null } | null {
+  const provider = typeof role.provider === 'string' ? role.provider.trim().toLowerCase() : '';
+  const rawModel = typeof role.model === 'string' ? role.model.trim() : '';
+  const effort = normalizeClaudexorEffort(role.reasoningLevel);
+
+  let target: string | null = null;
+  if (provider === 'claudexor') {
+    if (rawModel) {
+      try {
+        const parsed = parseTarget(rawModel, fallbackHarness);
+        target = `${parsed.harness}/${parsed.model ?? ''}`;
+      } catch {
+        target = null;
+      }
+    } else if (isClaudexorHarness(fallbackHarness)) {
+      target = `${fallbackHarness}/`;
+    }
+  } else if (
+    provider === 'acp-antigravity' ||
+    provider === 'acp-antigravity-cli' ||
+    provider === 'agy' ||
+    provider === 'antigravity'
+  ) {
+    const clean = rawModel
+      ? stripVendorPrefix(rawModel, [
+          'agy',
+          'google-ai-ultra',
+          'google-antigravity',
+          'antigravity',
+          'google',
+        ])
+      : '';
+    target = `agy/${clean}`;
+  } else if (provider === 'codex') {
+    const clean = rawModel ? stripVendorPrefix(rawModel, ['codex', 'openai-codex', 'openai']) : '';
+    target = `codex/${clean}`;
+  } else if (provider === 'claude-code' || provider === 'claude') {
+    const clean = rawModel ? stripVendorPrefix(rawModel, ['claude', 'anthropic']) : '';
+    target = `claude/${clean}`;
+  } else if (provider === 'pi' || provider === '') {
+    if (rawModel.includes('/')) {
+      const slash = rawModel.indexOf('/');
+      const vendor = rawModel.slice(0, slash).toLowerCase();
+      const modelName = rawModel.slice(slash + 1).trim();
+      if (vendor === 'openai' || vendor === 'openai-codex' || vendor === 'codex') {
+        target = `codex/${modelName}`;
+      } else if (
+        vendor === 'google-ai-ultra' ||
+        vendor === 'google' ||
+        vendor === 'google-antigravity' ||
+        vendor === 'antigravity' ||
+        vendor === 'agy'
+      ) {
+        target = `agy/${modelName}`;
+      } else if (vendor === 'anthropic' || vendor === 'claude') {
+        target = `claude/${modelName}`;
+      }
+    } else if (rawModel && provider === '') {
+      if (/^gemini(?:$|[-_0-9a-z.])/i.test(rawModel)) {
+        target = `agy/${rawModel}`;
+      } else if (/^(?:gpt|o[134])(?:$|[-_0-9a-z.])/i.test(rawModel)) {
+        target = `codex/${rawModel}`;
+      } else if (/^claude(?:$|[-_0-9a-z.])/i.test(rawModel)) {
+        target = `claude/${rawModel}`;
+      } else if (isClaudexorHarness(fallbackHarness)) {
+        target = `${fallbackHarness}/${rawModel}`;
+      }
+    }
+  }
+
+  if (target === null && effort === null) return null;
+  return { target, effort };
+}
+
+function isShellCapableQaHarness(harness: ClaudexorHarness): harness is 'codex' | 'claude' {
+  return harness === 'codex' || harness === 'claude';
+}
+
+function defaultQaHarness(fallbackHarness?: ClaudexorHarness): 'codex' | 'claude' {
+  return fallbackHarness === 'claude' ? 'claude' : 'codex';
+}
+
+function isShellCapableQaTarget(
+  target: string | null | undefined,
+  fallbackHarness?: ClaudexorHarness,
+): target is string {
+  if (!target) return false;
+  try {
+    return isShellCapableQaHarness(parseTarget(target, fallbackHarness).harness);
+  } catch {
+    return false;
+  }
+}
+
+function mapCrewRoleRecord(
+  rolePatch: Record<string, unknown> | undefined,
+  fallbackHarness?: ClaudexorHarness,
+): { target: string | null; effort: string | null } | null {
+  if (!rolePatch) return null;
+  return mapCrewRoleToClaudexorTarget(
+    {
+      provider: typeof rolePatch.provider === 'string' ? rolePatch.provider : null,
+      model: typeof rolePatch.model === 'string' ? rolePatch.model : null,
+      reasoningLevel:
+        typeof rolePatch.reasoningLevel === 'string' ? rolePatch.reasoningLevel : null,
+    },
+    fallbackHarness,
+  );
+}
+
+/**
+ * Safely read `<worktree>/.postbox/crew.yaml` without following symlinks and
+ * resolve the target/effort for `role`. For `qa`, never routes to `agy`
+ * (whose `readonly` `permission_deny` confinement blocks `run_command` shell
+ * invocations needed by QA `commandEvidence`); prefers `roles.qa`, then
+ * `roles.reviewer`, then `roles.worker` when mapped to `codex` or `claude`,
+ * falling back to `codex` (or `claude` when `fallbackHarness === 'claude'`).
+ * Never throws when `.postbox/crew.yaml` is absent, symlinked, or malformed so
+ * FR-001 fallback to runner/driver defaults always succeeds.
+ */
+export async function readWorktreeCrewRoleTarget(
+  worktreePath: string,
+  role: ProviderTurnRole,
+  fallbackHarness?: ClaudexorHarness,
+): Promise<{ target: string | null; effort: string | null } | null> {
+  const postboxDir = join(worktreePath, '.postbox');
+  try {
+    const dirStat = await lstat(postboxDir);
+    if (!dirStat.isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  const crewFile = join(postboxDir, 'crew.yaml');
+  let rawText: string;
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    const fileStat = await lstat(crewFile);
+    if (!fileStat.isFile() || fileStat.size === 0 || fileStat.size > MAX_CREW_YAML_BYTES)
+      return null;
+    handle = await open(crewFile, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    const openedStat = await handle.stat();
+    if (
+      !openedStat.isFile() ||
+      openedStat.ino !== fileStat.ino ||
+      openedStat.size === 0 ||
+      openedStat.size > MAX_CREW_YAML_BYTES
+    )
+      return null;
+    rawText = await handle.readFile({ encoding: 'utf8' });
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = parseYaml(rawText);
+  } catch {
+    return null;
+  }
+  const root = record(parsed);
+  const roles = record(root?.roles);
+  if (!roles) return null;
+  if (role !== 'qa') {
+    return mapCrewRoleRecord(record(roles[role]), fallbackHarness);
+  }
+
+  const qaMapped = mapCrewRoleRecord(record(roles.qa), fallbackHarness);
+  if (isShellCapableQaTarget(qaMapped?.target, fallbackHarness)) {
+    return qaMapped;
+  }
+  const qaEffortOverride = qaMapped?.target === null ? qaMapped.effort : null;
+  const reviewerMapped = mapCrewRoleRecord(record(roles.reviewer), fallbackHarness);
+  if (isShellCapableQaTarget(reviewerMapped?.target, fallbackHarness)) {
+    return {
+      target: reviewerMapped.target,
+      effort: qaEffortOverride ?? reviewerMapped.effort,
+    };
+  }
+  const workerMapped = mapCrewRoleRecord(record(roles.worker), fallbackHarness);
+  if (isShellCapableQaTarget(workerMapped?.target, fallbackHarness)) {
+    return {
+      target: workerMapped.target,
+      effort: qaEffortOverride ?? workerMapped.effort,
+    };
+  }
+  if (!qaMapped && !reviewerMapped && !workerMapped) return null;
+  const effort = qaMapped?.effort ?? reviewerMapped?.effort ?? workerMapped?.effort ?? null;
+  return { target: defaultQaHarness(fallbackHarness), effort };
+}
 
 /**
  * Per-role `targets` for one driver from crew role definitions (spec 055
@@ -108,6 +359,14 @@ export interface ClaudexorDriverOptions extends ProviderDriverOptions {
   daemonUrl?: string;
   /** Host inside the manager this driver drives; defaults to the manager's default host. */
   targetHostId?: string;
+  /** Optional explicit bearer token file (`POSTBOX_CLAUDEXOR_TOKEN_FILE`). */
+  tokenFile?: string;
+  /** Optional `CLAUDEXOR_CONFIG_DIR` for daemon token discovery in attach mode. */
+  configDir?: string;
+  /** Read `<cwd>/.postbox/crew.yaml` per turn before falling back to driver defaults. */
+  readCrewYaml?: boolean;
+  /** Observer invoked once per turn with the active `harness/model` + `effort` (secret-free). */
+  onTurnTarget?: (resolved: ClaudexorResolvedTurnTarget) => void;
   /** Default harness when `model` carries no `harness/` prefix. */
   harness?: ClaudexorHarness;
   /** Default model; `harness/model` overrides the harness per driver. */
@@ -198,8 +457,32 @@ interface RunView {
   quotaDiagnostic?: Record<string, unknown>;
 }
 
-const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'canceled', 'error', 'interrupted']);
-const SUBSCRIPTION_EXHAUSTED = /\bsubscription_window_exhausted\b/;
+type ThreadAccess = 'readonly' | 'workspace_write';
+
+function isReadonly(turn: ProviderTurnRequest): boolean {
+  return turn.role === 'reviewer';
+}
+
+interface TrackedThread {
+  cwd: string;
+  harness: ClaudexorHarness;
+  access: ThreadAccess;
+  role: ProviderTurnRole;
+  busy: boolean;
+  lastRunId: string | null;
+}
+
+const TERMINAL_SUCCESS = new Set(['completed', 'succeeded']);
+const TERMINAL = new Set([
+  'completed',
+  'succeeded',
+  'failed',
+  'cancelled',
+  'canceled',
+  'error',
+  'interrupted',
+]);
+const SUBSCRIPTION_EXHAUSTED = /\b(?:subscription_window_exhausted|credential_pool_exhausted)\b/;
 const EVENT_BATCH = 512;
 const MAX_EVENTS_PER_SNAPSHOT = 100_000;
 const MAX_ERROR_BODY_BYTES = 8192;
@@ -226,11 +509,34 @@ function sleep(ms: number): Promise<void> {
 const exhaustedCode = (value: unknown): boolean =>
   typeof value === 'string' && SUBSCRIPTION_EXHAUSTED.test(value);
 
+function normalizeThreadAccess(value: unknown): ThreadAccess | null {
+  if (value === 'readonly' || value === 'read-only') return 'readonly';
+  if (value === 'workspace_write' || value === 'workspace-write') return 'workspace_write';
+  return null;
+}
+
+function summaryUsage(
+  summary: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!summary) return undefined;
+  const inputTokens = finite(summary.inputTokens ?? summary.input_tokens);
+  const outputTokens = finite(summary.outputTokens ?? summary.output_tokens);
+  const cachedInputTokens = finite(summary.cachedInputTokens ?? summary.cached_input_tokens);
+  if (inputTokens === undefined && outputTokens === undefined && cachedInputTokens === undefined)
+    return undefined;
+  return {
+    ...(inputTokens === undefined ? {} : { inputTokens }),
+    ...(outputTokens === undefined ? {} : { outputTokens }),
+    ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
+  };
+}
+
 /**
- * Normalize the one quota shape Claudexor reports natively, wherever it
- * appears: a top-level `code`, a nested `error.code`, an HTTP 429 body, or a
- * failed run snapshot. The supplied reset is preserved — a nested code with a
- * sibling `resetsAt` is one diagnostic, never a guessed cooldown.
+ * Normalize the quota shape Claudexor reports natively, wherever it appears:
+ * a top-level `code`, a nested `error.code` / `failure.code` / `summary.failure.code`,
+ * an HTTP 429 body, or a failed `ControlRunDetail` snapshot. The supplied reset
+ * is preserved — a nested code with a sibling `resetsAt` is one diagnostic,
+ * never a guessed cooldown.
  */
 export function subscriptionDiagnostic(value: unknown): Record<string, unknown> | null {
   const entry = record(value);
@@ -242,15 +548,30 @@ export function subscriptionDiagnostic(value: unknown): Record<string, unknown> 
           message: 'Claudexor subscription window exhausted',
         }
       : null;
-  const nested = record(entry.error);
+  const nestedError = record(entry.error);
+  const nestedFailure = record(entry.failure);
+  const summary = record(entry.summary);
+  const summaryFailure = record(summary?.failure) ?? record(summary?.error);
   const code =
     [entry.code, entry.error_code, entry.type].find(exhaustedCode) ??
-    (nested && [nested.code, nested.error_code, nested.type].find(exhaustedCode));
-  if (!code && !(typeof entry.error === 'string' && SUBSCRIPTION_EXHAUSTED.test(entry.error)))
-    return null;
+    (nestedError &&
+      [nestedError.code, nestedError.error_code, nestedError.type].find(exhaustedCode)) ??
+    (nestedFailure &&
+      [nestedFailure.code, nestedFailure.error_code, nestedFailure.type].find(exhaustedCode)) ??
+    (summaryFailure &&
+      [summaryFailure.code, summaryFailure.error_code, summaryFailure.type].find(exhaustedCode));
+  const stringFailure =
+    (typeof entry.error === 'string' && SUBSCRIPTION_EXHAUSTED.test(entry.error)) ||
+    (typeof entry.failure === 'string' && SUBSCRIPTION_EXHAUSTED.test(entry.failure));
+  if (!code && !stringFailure) return null;
   const resetAt = (source: Record<string, unknown> | undefined) =>
     source?.resetsAt ?? source?.resets_at ?? source?.reset_at ?? source?.resetAt;
-  const resetsAt = resetAt(nested) ?? resetAt(entry);
+  const resetsAt =
+    resetAt(nestedError) ??
+    resetAt(nestedFailure) ??
+    resetAt(summaryFailure) ??
+    resetAt(summary) ??
+    resetAt(entry);
   return {
     status: 429,
     code: 'subscription_window_exhausted',
@@ -263,6 +584,8 @@ export class ClaudexorDriver implements ProviderDriver {
   readonly id = 'claudexor' as const;
   private readonly options: ClaudexorDriverOptions;
   private readonly fetchImpl: typeof fetch;
+  private readonly customFetch: boolean;
+  private readonly threads = new Map<string, TrackedThread>();
 
   constructor(options: ClaudexorDriverOptions = {}) {
     if (options.manager && options.daemonUrl)
@@ -271,6 +594,7 @@ export class ClaudexorDriver implements ProviderDriver {
       throw new Error('claudexor daemon url must be a loopback origin');
     this.options = options;
     this.fetchImpl = options.fetch ?? fetch;
+    this.customFetch = options.fetch !== undefined;
   }
 
   /** The daemon origin, or null when unconfigured or unreachable. */
@@ -290,27 +614,137 @@ export class ClaudexorDriver implements ProviderDriver {
     );
   }
 
-  /** Per-turn `model` wins, then the role target, then the driver defaults. */
-  private targetFor(turn: ProviderTurnRequest): ClaudexorTarget {
-    const perTurn = (turn as ClaudexorTurnTargeting).model;
-    if (typeof perTurn === 'string' && perTurn !== '')
-      return parseTarget(perTurn, this.options.harness);
-    const roleTarget = this.options.targets?.[turn.role];
-    if (roleTarget) return parseTarget(roleTarget, this.options.harness);
-    return parseTarget(this.options.model, this.options.harness);
+  /**
+   * Per-turn `model` wins, then `<cwd>/.postbox/crew.yaml` (when `readCrewYaml`
+   * is enabled), then per-role `targets`, then the driver defaults (FR-001).
+   */
+  private async resolveTurnTarget(
+    turn: ProviderTurnRequest,
+    cwd: string,
+  ): Promise<ClaudexorResolvedTurnTarget> {
+    const turnTargeting = turn as ClaudexorTurnTargeting;
+    const perTurnModel =
+      typeof turnTargeting.model === 'string' && turnTargeting.model.trim() !== ''
+        ? turnTargeting.model.trim()
+        : null;
+    const perTurnEffort = normalizeClaudexorEffort(turnTargeting.reasoningLevel);
+    if (perTurnModel) {
+      const target = parseTarget(perTurnModel, this.options.harness);
+      if (turn.role !== 'qa' || isShellCapableQaHarness(target.harness)) {
+        return {
+          role: turn.role,
+          harness: target.harness,
+          model: target.model,
+          effort: perTurnEffort,
+          source: 'turn',
+        };
+      }
+    }
+
+    let crewEffort: string | null = null;
+    if (this.options.readCrewYaml ?? !this.customFetch) {
+      const crew = await readWorktreeCrewRoleTarget(cwd, turn.role, this.options.harness);
+      if (crew) {
+        crewEffort = crew.effort;
+        if (crew.target) {
+          const target = parseTarget(crew.target, this.options.harness);
+          if (turn.role !== 'qa' || isShellCapableQaHarness(target.harness)) {
+            return {
+              role: turn.role,
+              harness: target.harness,
+              model: target.model,
+              effort: perTurnEffort ?? crewEffort,
+              source: 'crew_yaml',
+            };
+          }
+        }
+      }
+    }
+
+    if (turn.role === 'qa') {
+      for (const candidate of [
+        this.options.targets?.qa,
+        this.options.targets?.reviewer,
+        this.options.targets?.worker,
+      ]) {
+        if (!candidate) continue;
+        const target = parseTarget(candidate, this.options.harness);
+        if (isShellCapableQaHarness(target.harness)) {
+          return {
+            role: turn.role,
+            harness: target.harness,
+            model: target.model,
+            effort: perTurnEffort ?? crewEffort,
+            source: 'role_target',
+          };
+        }
+      }
+    } else {
+      const roleTarget = this.options.targets?.[turn.role];
+      if (roleTarget) {
+        const target = parseTarget(roleTarget, this.options.harness);
+        return {
+          role: turn.role,
+          harness: target.harness,
+          model: target.model,
+          effort: perTurnEffort ?? crewEffort,
+          source: 'role_target',
+        };
+      }
+    }
+
+    if (!perTurnModel || this.options.model !== undefined || this.options.harness !== undefined) {
+      const target = parseTarget(this.options.model, this.options.harness);
+      if (turn.role === 'qa' && !isShellCapableQaHarness(target.harness)) {
+        return {
+          role: turn.role,
+          harness: defaultQaHarness(this.options.harness),
+          model: null,
+          effort: perTurnEffort ?? crewEffort,
+          source: 'driver_default',
+        };
+      }
+      return {
+        role: turn.role,
+        harness: target.harness,
+        model: target.model,
+        effort: perTurnEffort ?? crewEffort,
+        source: 'driver_default',
+      };
+    }
+
+    return {
+      role: turn.role,
+      harness: 'codex',
+      model: null,
+      effort: perTurnEffort ?? crewEffort,
+      source: 'driver_default',
+    };
   }
 
   async executeTurn(turn: ProviderTurnRequest): Promise<ProviderTurnResult> {
     turn.signal?.throwIfAborted();
     const resume = workerResumeId(turn);
-    const target = this.targetFor(turn);
+    // When `readCrewYaml` is not enabled, validate target upfront before touching the daemon.
+    if (!(this.options.readCrewYaml ?? !this.customFetch)) {
+      await this.resolveTurnTarget(turn, turn.cwd);
+    }
     const [base, cwd] = await Promise.all([this.resolveBase(), checkedCwd(turn.cwd)]);
+    const resolved = await this.resolveTurnTarget(turn, cwd);
+    this.options.onTurnTarget?.(resolved);
     if (!base) throw new Error('claudexor daemon unavailable');
+    const readonlyTurn = isReadonly(turn);
+    const expectedAccess: ThreadAccess = readonlyTurn ? 'readonly' : 'workspace_write';
+    const expectedMode = readonlyTurn ? 'ask' : 'agent';
     const progress = trackProgress(turn, this.id, this.options.pulseIntervalMs);
     const polling = { failures: 0, cursorSupported: true };
     // What the daemon may be running: a thread, then a run inside it. The run is
     // only uncertain once the turn was actually sent to the daemon.
-    const dispatched = { threadId: null as string | null, runId: null as string | null };
+    const dispatched = {
+      threadId: null as string | null,
+      runId: null as string | null,
+      previousRunId: null as string | null,
+    };
     let turnRequested = false;
     let terminal = false;
     // The slot lease is held (`starting`: a provider without a local child, and
@@ -326,27 +760,60 @@ export class ClaudexorDriver implements ProviderDriver {
       turn.signal?.throwIfAborted();
       turn.recordProcess?.('starting');
       leaseHeld = true;
-      // Delegated: Postbox owns the worktree; Claudexor only executes inside it.
-      const thread = record(
-        await this.request(
+
+      let threadId: string | null = null;
+      if (resume) {
+        const check = await this.canReuseThread(
           base,
-          'POST',
-          '/v2/threads',
-          {
-            workspace: 'delegated',
-            workspaceRoot: cwd,
-            access: isReview(turn) ? 'read-only' : 'workspace-write',
-            harness: target.harness,
-            ...(target.model ? { model: target.model } : {}),
-            role: turn.role,
-            ...(resume ? { resumeThreadId: resume } : {}),
-          },
+          resume,
+          cwd,
+          resolved.harness,
+          expectedAccess,
+          turn.role,
           turn.signal,
-        ),
-      );
-      const threadId = sessionId(thread?.id ?? thread?.threadId ?? thread?.thread_id);
-      if (!threadId) throw new Error('claudexord did not return a thread id');
+        );
+        if (check.reusable) {
+          threadId = resume;
+          dispatched.previousRunId = check.previousRunId;
+        }
+      }
+
+      if (!threadId) {
+        // Delegated: Postbox owns the worktree; Claudexor executes directly inside it.
+        const thread = record(
+          await this.request(
+            base,
+            'POST',
+            '/v2/threads',
+            {
+              scope: { kind: 'project', root: cwd },
+              mode: expectedMode,
+              workspace: 'delegated',
+              workspaceRoot: cwd,
+              primaryHarness: resolved.harness,
+              eligibleHarnesses: [resolved.harness],
+              access: expectedAccess,
+            },
+            turn.signal,
+          ),
+        );
+        const nestedThread = record(thread?.thread);
+        threadId = sessionId(
+          thread?.id ?? thread?.threadId ?? thread?.thread_id ?? nestedThread?.id,
+        );
+        if (!threadId) throw new Error('claudexord did not return a thread id');
+      }
+
       dispatched.threadId = threadId;
+      this.threads.set(threadId, {
+        cwd,
+        harness: resolved.harness,
+        access: expectedAccess,
+        role: turn.role,
+        busy: true,
+        lastRunId: dispatched.previousRunId,
+      });
+
       turn.signal?.throwIfAborted();
       turnRequested = true;
       const started = record(
@@ -354,13 +821,37 @@ export class ClaudexorDriver implements ProviderDriver {
           base,
           'POST',
           `/v2/threads/${threadId}/turns`,
-          { prompt: turn.prompt, role: turn.role },
+          {
+            prompt: turn.prompt,
+            mode: expectedMode,
+            primaryHarness: resolved.harness,
+            ...(resolved.model ? { model: resolved.model } : {}),
+            ...(resolved.effort ? { effort: resolved.effort } : {}),
+          },
           turn.signal,
         ),
       );
-      const runId = sessionId(started?.runId ?? started?.run_id ?? started?.id);
+      let runId = sessionId(
+        started?.runId ?? started?.run_id ?? record(started?.run)?.id ?? started?.id,
+      );
+      const queuedTurnId =
+        !runId && typeof started?.state === 'string'
+          ? sessionId(started.turnId ?? started.turn_id)
+          : null;
+      if (!runId && queuedTurnId) {
+        runId = await this.awaitQueuedTurnRunId(
+          base,
+          threadId,
+          queuedTurnId,
+          dispatched.previousRunId,
+          turn.signal,
+          polling,
+        );
+      }
       if (!runId) throw new Error('claudexord did not return a run id');
       dispatched.runId = runId;
+      const tracked = this.threads.get(threadId);
+      if (tracked) tracked.lastRunId = runId;
 
       let cursor = { seq: undefined as number | undefined, unsequenced: 0 };
       for (let first = true; ; first = false) {
@@ -369,12 +860,15 @@ export class ClaudexorDriver implements ProviderDriver {
         cursor = this.replay(run, cursor, progress.report);
         const usage = run.usage === undefined ? undefined : usageOf(run.usage);
         if (usage) progress.report({ usage: { sample: usage, mode: 'cumulative' } });
-        if (typeof run.status === 'string' && TERMINAL.has(run.status.toLowerCase())) {
+        const statusLower = typeof run.status === 'string' ? run.status.toLowerCase() : '';
+        if (statusLower && TERMINAL.has(statusLower)) {
           terminal = true;
+          const settledThread = this.threads.get(threadId);
+          if (settledThread) settledThread.busy = false;
           turn.signal?.throwIfAborted();
           const session = sessionId(threadId);
           const tokenUsage = progress.tokenUsage;
-          if (run.status.toLowerCase() === 'completed') {
+          if (TERMINAL_SUCCESS.has(statusLower)) {
             progress.report({ terminal: 'success' });
             releaseLease();
             return {
@@ -410,6 +904,10 @@ export class ClaudexorDriver implements ProviderDriver {
       if (error instanceof ClaudexorQuotaError) {
         // A hard quota is final for this window: never retried, never downgraded.
         // The daemon refused to run anything, so nothing is left executing.
+        if (dispatched.threadId) {
+          const tracked = this.threads.get(dispatched.threadId);
+          if (tracked) tracked.busy = false;
+        }
         progress.report({ terminal: 'failure' });
         const quota = this.pausedLimit(error.diagnostic);
         if (quota) {
@@ -431,6 +929,10 @@ export class ClaudexorDriver implements ProviderDriver {
       const active =
         turnRequested && !terminal ? await this.settleInterruptedRun(base, dispatched) : null;
       if (active !== null) throw new ClaudexorRunActiveError(dispatched.runId, dispatched.threadId);
+      if (dispatched.threadId) {
+        const tracked = this.threads.get(dispatched.threadId);
+        if (tracked) tracked.busy = false;
+      }
       releaseLease();
       throw error;
     } finally {
@@ -439,6 +941,141 @@ export class ClaudexorDriver implements ProviderDriver {
   }
 
   // ----- internals ---------------------------------------------------------
+
+  private bearerToken(base: string): string | null {
+    if (this.options.manager) {
+      return this.options.manager.bearerToken(this.options.targetHostId);
+    }
+    return resolveClaudexorBearerToken({
+      tokenFile: this.options.tokenFile,
+      configDir: this.options.configDir,
+      baseUrl: base,
+      allowDefaultHome: !this.customFetch,
+    });
+  }
+
+  private daemonHeaders(base: string, method: string, path: string): Record<string, string> {
+    const token = this.bearerToken(base);
+    return {
+      'content-type': 'application/json',
+      'x-claudexor-protocol-major': String(CLAUDEXOR_PROTOCOL_MAJOR),
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+      ...(method === 'POST' && path !== '/v2/handshake' ? { 'idempotency-key': randomUUID() } : {}),
+    };
+  }
+
+  /**
+   * Check whether `resumeThreadId` can safely run the next turn without leaking
+   * across worktrees, harnesses, or readonly/write access modes.
+   */
+  private async canReuseThread(
+    base: string,
+    resumeThreadId: string,
+    cwd: string,
+    harness: ClaudexorHarness,
+    access: ThreadAccess,
+    role: ProviderTurnRole,
+    signal: AbortSignal | undefined,
+  ): Promise<{ reusable: boolean; previousRunId: string | null }> {
+    const known = this.threads.get(resumeThreadId);
+    if (known) {
+      if (
+        known.busy ||
+        known.cwd !== cwd ||
+        known.harness !== harness ||
+        known.access !== access ||
+        known.role !== role
+      ) {
+        return { reusable: false, previousRunId: null };
+      }
+      return { reusable: true, previousRunId: known.lastRunId };
+    }
+
+    let raw: unknown;
+    try {
+      raw = await this.request(base, 'GET', `/v2/threads/${resumeThreadId}`, undefined, signal);
+    } catch (error) {
+      if (error instanceof DaemonHttpError && error.status === 404) {
+        return { reusable: false, previousRunId: null };
+      }
+      throw error;
+    }
+    const root = record(raw);
+    const threadObj = record(root?.thread) ?? root;
+    if (
+      !threadObj ||
+      sessionId(threadObj.id ?? threadObj.threadId ?? threadObj.thread_id) !== resumeThreadId
+    ) {
+      return { reusable: false, previousRunId: null };
+    }
+    if (threadObj.state === 'trashed') return { reusable: false, previousRunId: null };
+    if (typeof threadObj.workspaceRoot === 'string' && threadObj.workspaceRoot !== cwd)
+      return { reusable: false, previousRunId: null };
+    const threadHarness = threadObj.primaryHarness ?? threadObj.harness;
+    if (typeof threadHarness === 'string' && threadHarness !== harness)
+      return { reusable: false, previousRunId: null };
+    if (
+      typeof threadObj.access === 'string' &&
+      normalizeThreadAccess(threadObj.access) !== access
+    ) {
+      return { reusable: false, previousRunId: null };
+    }
+    if (threadObj.activeRunId !== undefined && threadObj.activeRunId !== null) {
+      return { reusable: false, previousRunId: null };
+    }
+    const headRunId = sessionId(threadObj.headRunId ?? threadObj.head_run_id);
+    if (headRunId) {
+      try {
+        const headRun = record(
+          await this.request(base, 'GET', `/v2/runs/${headRunId}`, undefined, signal),
+        );
+        const headSummary = record(headRun?.summary);
+        const headStatus =
+          headRun?.status ?? headRun?.state ?? headSummary?.state ?? headSummary?.status;
+        if (typeof headStatus !== 'string' || !TERMINAL.has(headStatus.toLowerCase())) {
+          return { reusable: false, previousRunId: null };
+        }
+      } catch (error) {
+        if (!(error instanceof DaemonHttpError && error.status === 404)) throw error;
+      }
+    }
+    return { reusable: true, previousRunId: headRunId };
+  }
+
+  private async awaitQueuedTurnRunId(
+    base: string,
+    threadId: string,
+    turnId: string,
+    previousRunId: string | null,
+    signal: AbortSignal | undefined,
+    polling: { failures: number },
+  ): Promise<string> {
+    for (;;) {
+      await abortableSleep(this.options.pollIntervalMs ?? 1_000, signal);
+      try {
+        const detail = record(
+          await this.request(base, 'GET', `/v2/threads/${threadId}`, undefined, signal),
+        );
+        polling.failures = 0;
+        if (Array.isArray(detail?.turns)) {
+          for (const item of detail.turns) {
+            const turnObj = record(item);
+            if (turnObj && sessionId(turnObj.id) === turnId) {
+              const allocated = sessionId(turnObj.runId ?? turnObj.run_id);
+              if (allocated) return allocated;
+            }
+          }
+        }
+        const probe = activeRunIdOf(detail, threadId, previousRunId);
+        if (probe !== '' && probe !== 'uncertain') return probe;
+      } catch (error) {
+        if (error instanceof ClaudexorQuotaError) throw error;
+        signal?.throwIfAborted();
+        if (++polling.failures >= (this.options.maxDaemonFailures ?? 3))
+          throw new DaemonUnavailableError();
+      }
+    }
+  }
 
   /** `paused_limit` with the supplied reset; null when the value is not a subscription limit. */
   private pausedLimit(value: unknown): QuotaWindowState | null {
@@ -479,9 +1116,14 @@ export class ClaudexorDriver implements ProviderDriver {
   private async reachable(base: string): Promise<boolean> {
     try {
       const response = await this.fetchImpl(`${base}/v2/handshake`, {
+        method: 'POST',
+        headers: this.daemonHeaders(base, 'POST', '/v2/handshake'),
+        body: JSON.stringify({ protocolMajor: CLAUDEXOR_PROTOCOL_MAJOR, client: 'postbox' }),
         signal: AbortSignal.timeout(this.options.requestTimeoutMs ?? 20_000),
       });
-      return response.ok;
+      if (!response.ok) return false;
+      const payload = record(await response.json().catch(() => undefined));
+      return payload?.compatible !== false;
     } catch {
       return false;
     }
@@ -504,7 +1146,7 @@ export class ClaudexorDriver implements ProviderDriver {
     try {
       response = await this.fetchImpl(`${base}${path}`, {
         method,
-        headers: { 'content-type': 'application/json' },
+        headers: this.daemonHeaders(base, method, path),
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         redirect: 'error',
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
@@ -550,10 +1192,12 @@ export class ClaudexorDriver implements ProviderDriver {
         // A hard quota on the poll is final: reported, never retried.
         if (error instanceof ClaudexorQuotaError) throw error;
         turn.signal?.throwIfAborted();
-        // Older endpoints may route the raw URL and reject cursor queries.
-        // Try the known run path once; a failed fallback still uses the normal
-        // failure budget and never proves that the run stopped.
-        if (error instanceof DaemonHttpError && error.status === 404 && path !== runPath) {
+        // Endpoints that reject cursor queries (404/400) fall back once to the bare run path.
+        if (
+          error instanceof DaemonHttpError &&
+          (error.status === 404 || error.status === 400) &&
+          path !== runPath
+        ) {
           path = runPath;
           continue;
         }
@@ -562,9 +1206,10 @@ export class ClaudexorDriver implements ProviderDriver {
         await abortableSleep(this.options.pollIntervalMs ?? 1_000, turn.signal);
         continue;
       }
+      const summary = record(raw?.summary);
       // A run envelope must name its status: anything else is drift, not progress,
       // and is bounded exactly like a failed request.
-      const status = raw?.status ?? raw?.state;
+      const status = raw?.status ?? raw?.state ?? summary?.state ?? summary?.status;
       if (!raw || typeof status !== 'string') {
         if (++polling.failures >= (this.options.maxDaemonFailures ?? 3))
           throw new Error('claudexor turn failed: daemon returned an invalid run');
@@ -574,13 +1219,37 @@ export class ClaudexorDriver implements ProviderDriver {
       polling.failures = 0;
       // Only a valid full-history response confirms compatibility for this turn.
       if (afterSeq !== undefined && path === runPath) polling.cursorSupported = false;
+      const primaryOutput = record(raw.primaryOutput);
+      const rawEvents =
+        Array.isArray(raw.events) && raw.events.length > 0
+          ? raw.events
+          : Array.isArray(raw.timeline) && raw.timeline.length > 0
+            ? raw.timeline
+            : Array.isArray(raw.events)
+              ? raw.events
+              : [];
+      const error = raw.error ?? raw.failure ?? summary?.failure ?? summary?.error;
+      const errorRec = record(error);
       return {
         status,
-        output: raw.output ?? raw.result ?? raw.structuredOutput ?? raw.structured_output,
-        error: raw.error ?? raw.failure,
-        events: Array.isArray(raw.events) ? raw.events.slice(0, MAX_EVENTS_PER_SNAPSHOT) : [],
-        usage: raw.usage,
-        resetsAt: raw.resetsAt ?? raw.resets_at ?? raw.reset_at,
+        output:
+          raw.output ??
+          raw.result ??
+          raw.structuredOutput ??
+          raw.structured_output ??
+          primaryOutput?.text ??
+          raw.finalSummary,
+        error,
+        events: rawEvents.slice(0, MAX_EVENTS_PER_SNAPSHOT),
+        usage: raw.usage ?? summaryUsage(summary),
+        resetsAt:
+          raw.resetsAt ??
+          raw.resets_at ??
+          raw.reset_at ??
+          errorRec?.resetsAt ??
+          errorRec?.resets_at ??
+          summary?.resetsAt ??
+          summary?.resets_at,
         quotaDiagnostic: subscriptionDiagnostic(raw) ?? undefined,
       };
     }
@@ -588,45 +1257,45 @@ export class ClaudexorDriver implements ProviderDriver {
 
   /**
    * After an interrupted turn, find the run the daemon may still be executing
-   * (even when the dispatch response was lost), cancel it, and wait for a
-   * terminal status. None of this uses the turn's aborted signal. Resolves to
-   * the run that could not be confirmed stopped, `null` run with the thread
-   * when the daemon never said whether the dispatched turn became a run, or
-   * `null` once nothing is left that can write into the worktree.
+   * (even when the dispatch response was lost), cancel it via
+   * `POST /v2/runs/:runId/control`, and wait for a terminal status. None of this
+   * uses the turn's aborted signal.
    */
   private async settleInterruptedRun(
     base: string,
-    dispatched: { threadId: string | null; runId: string | null },
+    dispatched: { threadId: string | null; runId: string | null; previousRunId?: string | null },
   ): Promise<string | null> {
     let runId = dispatched.runId;
     if (!runId && dispatched.threadId) {
       // The dispatch response may have been lost while the daemon still created
-      // the run: only a thread that provably has no run settles the turn.
-      const probe = await this.awaitThreadRun(base, dispatched.threadId);
+      // the run: only a thread that provably has no new run settles the turn.
+      const probe = await this.awaitThreadRun(
+        base,
+        dispatched.threadId,
+        dispatched.previousRunId ?? null,
+      );
       if (probe === 'uncertain') return dispatched.threadId;
       runId = probe;
       dispatched.runId = runId;
     }
     if (!runId) return null;
-    // Ask the daemon to stop the run, then require proof that it stopped.
-    await this.request(base, 'POST', `/v2/runs/${runId}/cancel`, {
-      reason: 'cancelled',
+    // Ask the daemon to stop the run (`/v2/runs/:id/control`), then require proof that it stopped.
+    await this.request(base, 'POST', `/v2/runs/${runId}/control`, {
+      control: { kind: 'cancel', reason: 'cancelled' },
     }).catch(() => undefined);
     return (await this.confirmTerminal(base, runId)) ? null : runId;
   }
 
   /**
    * `GET /v2/threads/:id` for up to `uncertainGraceMs`: the active run id once
-   * the daemon names one, `` once the thread provably has no run (the thread
-   * asked about, answering that it has no run, or 404), `null` when the daemon
-   * took the thread with it, and `'uncertain'` for anything else through the
-   * whole grace period (5xx, other 4xx, malformed or unrelated bodies). Only
-   * `maxDaemonFailures` consecutive transport failures mean the daemon is gone:
-   * every answer it gives, even an error status or a malformed body, proves it
-   * is up and starts the count over, so interleaved outages never add up to a
-   * vanished daemon (exactly like `confirmTerminal`).
+   * the daemon names one, `''` once the thread provably has no new run, `null`
+   * when the daemon took the thread with it, and `'uncertain'` for anything else.
    */
-  private async awaitThreadRun(base: string, threadId: string): Promise<string | null> {
+  private async awaitThreadRun(
+    base: string,
+    threadId: string,
+    previousRunId: string | null = null,
+  ): Promise<string | null> {
     const graceUntil = Date.now() + (this.options.uncertainGraceMs ?? 2_000);
     let unreachable = 0;
     // What the latest probe proved: `''` a thread without a run, `'uncertain'` nothing.
@@ -636,6 +1305,7 @@ export class ClaudexorDriver implements ProviderDriver {
         const probe = activeRunIdOf(
           await this.request(base, 'GET', `/v2/threads/${threadId}`),
           threadId,
+          previousRunId,
         );
         unreachable = 0;
         if (probe !== '' && probe !== 'uncertain') return probe;
@@ -670,7 +1340,8 @@ export class ClaudexorDriver implements ProviderDriver {
     while (Date.now() < deadline) {
       try {
         const run = record(await this.request(base, 'GET', `/v2/runs/${runId}`));
-        const status = run?.status ?? run?.state;
+        const summary = record(run?.summary);
+        const status = run?.status ?? run?.state ?? summary?.state ?? summary?.status;
         if (typeof status === 'string' && TERMINAL.has(status.toLowerCase())) return true;
         unreachable = 0;
       } catch (error) {
@@ -688,11 +1359,8 @@ export class ClaudexorDriver implements ProviderDriver {
 
   /**
    * Report every event newer than `cursor`, in bounded batches through the end.
-   * Older daemons may ignore `afterSeq` and repeat their full history. Keep a
-   * monotonic sequence high-water mark and ignore duplicates within each snapshot,
-   * including when events arrive out of order. Until a sequence is observed,
-   * polling uses the full history. Unsequenced events advance by their stable
-   * 1-based ordinal; an unchanged snapshot reports nothing.
+   * Supports both sequenced delta events and unsequenced `ControlTimelineEvent`
+   * histories returned by `claudexord` v6.12.0.
    */
   private replay(
     run: RunView,
@@ -717,9 +1385,24 @@ export class ClaudexorDriver implements ProviderDriver {
           next.unsequenced = ordinal;
         }
         const type = typeof event.type === 'string' ? event.type : '';
+        const harnessType =
+          typeof event.harnessEventType === 'string' ? event.harnessEventType : '';
+        const toolName =
+          typeof event.toolName === 'string' && event.toolName.length > 0
+            ? event.toolName
+            : typeof event.name === 'string' && event.name.length > 0
+              ? event.name
+              : undefined;
         const id = sessionId(event.id ?? event.toolUseId ?? event.step_id) ?? undefined;
-        if (/^(?:tool|step)[_-](?:call|start)$/.test(type) || type === 'tool_use') {
+        if (
+          /^(?:tool|step)[._-](?:call|start)$/.test(type) ||
+          type === 'tool_use' ||
+          harnessType === 'tool_call' ||
+          harnessType === 'file_change' ||
+          (toolName !== undefined && harnessType !== 'tool_result')
+        ) {
           const input = record(event.input);
+          const target = typeof event.target === 'string' ? event.target : undefined;
           report({
             progress: true,
             steps: [
@@ -727,15 +1410,16 @@ export class ClaudexorDriver implements ProviderDriver {
                 action: 'start',
                 id,
                 input: {
-                  toolName: typeof event.name === 'string' ? event.name : type,
-                  command: input?.command,
+                  toolName: toolName ?? (harnessType || type),
+                  command: input?.command ?? target,
                 },
               },
             ],
           });
         } else if (
-          /^(?:tool|step)[_-](?:result|end|complete)$/.test(type) ||
-          type === 'tool_result'
+          /^(?:tool|step)[._-](?:result|end|complete)$/.test(type) ||
+          type === 'tool_result' ||
+          harnessType === 'tool_result'
         ) {
           report({ steps: [{ action: 'complete', id }] });
         } else if (type === 'usage' || event.usage !== undefined) {
@@ -757,19 +1441,26 @@ const THREAD_RUN_FIELDS = [
   'active_run_id',
   'currentRunId',
   'current_run_id',
+  'headRunId',
+  'head_run_id',
   'runId',
   'run_id',
 ] as const;
 
 /**
  * What a `GET /v2/threads/:id` body says about the run the thread `threadId`
- * is executing: the run id once it names a valid one, `''` when the thread
- * provably has none (it is the thread asked about and every run field is absent
- * or null), `'uncertain'` for anything else. A body for another thread, or a
- * present but invalid run reference, is not proof that the worktree is free.
+ * is executing: the run id once it names a valid one newer than `previousRunId`,
+ * `''` when the thread provably has no new run, `'uncertain'` for anything else.
+ * Supports both v6.12.0 `ControlThreadDetail` (`{ thread: { id, headRunId }, turns }`)
+ * and flat `{ id, activeRunId }` payloads.
  */
-function activeRunIdOf(value: unknown, threadId: string): string | 'uncertain' {
-  const thread = record(value);
+function activeRunIdOf(
+  value: unknown,
+  threadId: string,
+  previousRunId: string | null = null,
+): string | 'uncertain' {
+  const root = record(value);
+  const thread = record(root?.thread) ?? root;
   if (!thread || sessionId(thread.id ?? thread.threadId ?? thread.thread_id) !== threadId)
     return 'uncertain';
   let runId: string | null = null;
@@ -781,6 +1472,16 @@ function activeRunIdOf(value: unknown, threadId: string): string | 'uncertain' {
     if (!named) return 'uncertain';
     runId ??= named;
   }
+  if (!runId && Array.isArray(root?.turns) && root.turns.length > 0) {
+    const latestTurn = record(root.turns.at(-1));
+    const turnRunRef = latestTurn?.runId ?? latestTurn?.run_id;
+    if (turnRunRef !== undefined && turnRunRef !== null) {
+      const named = sessionId(turnRunRef);
+      if (!named) return 'uncertain';
+      runId = named;
+    }
+  }
+  if (runId && previousRunId && runId === previousRunId) return '';
   return runId ?? '';
 }
 
@@ -823,6 +1524,7 @@ function finite(value: unknown): number | undefined {
 function describeFailure(run: RunView): string {
   const error = record(run.error);
   const message =
+    (typeof error?.safeMessage === 'string' && error.safeMessage) ||
     (typeof error?.message === 'string' && error.message) ||
     (typeof run.error === 'string' && run.error) ||
     (typeof run.status === 'string' ? run.status : 'unknown error');

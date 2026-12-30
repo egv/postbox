@@ -2,6 +2,11 @@
  * All Factory nodes/classes are namespaced so they can coexist with Mission Control. */
 
 import type { PortalViewFragment } from './portal-shell';
+import {
+  FACTORY_ADMINISTRATION_CSS,
+  FACTORY_ADMINISTRATION_HTML,
+  FACTORY_ADMINISTRATION_SCRIPT,
+} from './factory-portal-administration';
 
 export const FACTORY_PORTAL_CSS = `.factory-identity { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .factory-badge {
@@ -51,6 +56,7 @@ code.factory-mono { background: var(--console); border: 1px solid var(--border);
 .factory-body a:not(.factory-btn):hover { text-decoration: underline; }
 .factory-body button { cursor: pointer; }
 .factory-body :focus-visible, .factory-views :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+${FACTORY_ADMINISTRATION_CSS}
 `;
 
 export const FACTORY_PORTAL_IDENTITY_HTML = `<div class="factory-identity">
@@ -118,7 +124,7 @@ const FACTORY_HOSTS_HTML = `    <section id="factory-panel-hosts" class="factory
 `;
 
 export const FACTORY_PORTAL_VIEWS_HTML = `  <div id="factory-views" class="factory-body">
-${FACTORY_SESSION_HTML}${FACTORY_KEYS_HTML}${FACTORY_HOSTS_HTML}  </div>`;
+${FACTORY_SESSION_HTML}${FACTORY_ADMINISTRATION_HTML}${FACTORY_KEYS_HTML}${FACTORY_HOSTS_HTML}  </div>`;
 
 export interface FactoryPortalController {
   /** Unknown views hide the Factory panels, leaving other shell views in control. */
@@ -147,14 +153,17 @@ window.createFactoryPortalController = function (options) {
   // Identity checks coalesce; resource reads survive checks that retain authorization.
   var identityVersion = 0;
   var inFlightIdentity = null;
+  var inFlightIdentityOptions = null;
   var sessionVersion = 0;
   var authenticating = false;
+  var signingOut = false;
   var resources = {};
   function el(id) { return document.getElementById(id); }
   function record(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
   function text(value) { return typeof value === 'string' && value ? value : '—'; }
   function number(value) { return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? String(value) : '—'; }
   function words(value) { return Array.isArray(value) ? value.filter(function (entry) { return typeof entry === 'string'; }).join(', ') || '—' : '—'; }
+${FACTORY_ADMINISTRATION_SCRIPT}
   // Only these metadata fields cross into resource state/DOM. Never stringify API objects.
   function keyMetadata(key) {
     return [text(key.label), 'Provider: ' + text(key.provider), 'Owner: ' + text(key.ownerGithubLogin),
@@ -238,6 +247,7 @@ window.createFactoryPortalController = function (options) {
     if (current()) renderResources();
   }
   function render() {
+    renderAdministration();
     if (state.view === 'keys' && state.session && !authenticating) {
       if (!resources.keys) loadResource('keys', '/v1/portal/keys', 'API keys', keyMetadata);
       if (!resources.accounts) loadResource('accounts', '/v1/portal/oauth-accounts', 'subscription accounts', accountMetadata);
@@ -271,9 +281,11 @@ window.createFactoryPortalController = function (options) {
     inFlightIdentity = null;
     sessionVersion++;
     authenticating = false;
+    signingOut = false;
     resources = {};
     state.session = null;
     state.snapshot = null;
+    clearAdministration();
     ['factory-badge-login', 'factory-badge-role'].forEach(function (id) {
       el(id).textContent = '';
       el(id).hidden = true;
@@ -324,18 +336,49 @@ window.createFactoryPortalController = function (options) {
     return JSON.stringify([me.githubUserId, me.githubLogin, me.role,
       (me.authorizedScopeIds || []).slice().sort(), scopes]);
   }
+  function retainsAdministration(me) {
+    var previous = state.session;
+    if (!previous || previous.role !== 'operator' || me.role !== 'operator' ||
+        previous.githubUserId !== me.githubUserId || previous.githubLogin !== me.githubLogin) return false;
+    // Onboarding expands standing. Keep the editor (and in-flight invite) only if every
+    // previous grant survives with the same repository identity and at least its permission.
+    var permissions = ['read', 'triage', 'push', 'maintain', 'admin'];
+    return (previous.authorizedScopeIds || []).every(function (id) {
+      return (me.authorizedScopeIds || []).indexOf(id) >= 0;
+    }) && (previous.scopes || []).every(function (scope) {
+      return (me.scopes || []).some(function (next) {
+        var permission = permissions.indexOf(scope.permission);
+        return scope.scopeId === next.scopeId && scope.owner === next.owner && scope.repository === next.repository &&
+          (scope.permission === next.permission || (permission >= 0 && permissions.indexOf(next.permission) >= permission));
+      });
+    });
+  }
   function loadMe(loadOptions) {
-    if (inFlightIdentity) return inFlightIdentity;
+    if (signingOut) return Promise.resolve();
+    // A denial requires a read started after that denial. Starting a fresh read advances
+    // identityVersion so an older fetch or JSON response cannot restore stale authority.
+    // Ordinary shell refreshes still coalesce with the latest read.
+    var preserveOnUnavailable = Boolean(loadOptions && loadOptions.preserveOnUnavailable);
+    if (inFlightIdentity && !(loadOptions && loadOptions.fresh)) {
+      if (preserveOnUnavailable) inFlightIdentityOptions.preserveOnUnavailable = true;
+      return inFlightIdentity;
+    }
+    var identityOptions = { preserveOnUnavailable: preserveOnUnavailable };
+    inFlightIdentityOptions = identityOptions;
     var background = Boolean(loadOptions && loadOptions.background);
     var version = ++identityVersion;
     var hadSession = Boolean(state.session);
     authenticating = !hadSession;
     render();
+    function unavailable(message) {
+      if (!identityOptions.preserveOnUnavailable || !state.session) clearSession();
+      note(message, true); render();
+    }
     var request = (async function () {
       try {
         var res = await fetch('/v1/portal/me', { cache: 'no-store', credentials: 'same-origin' });
         if (version !== identityVersion) return;
-        if (res.status === 422) { clearSession(); note('Factory Portal is not configured on this coordinator.', true); render(); return; }
+        if (res.status === 422) { unavailable('Factory Portal is not configured on this coordinator.'); return; }
         if (res.status === 401 || res.status === 403) {
           if (hadSession) { clearSession(); note('Not signed in.', false); }
           else {
@@ -344,16 +387,17 @@ window.createFactoryPortalController = function (options) {
           }
           render(); return;
         }
-        if (!res.ok) { clearSession(); note('Cannot read the session (HTTP ' + res.status + ').', true); render(); return; }
+        if (!res.ok) { unavailable('Cannot read the session (HTTP ' + res.status + ').'); return; }
         var me = await res.json();
         if (version !== identityVersion) return;
         if (!record(me) || typeof me.githubLogin !== 'string' || ['contributor', 'operator'].indexOf(me.role) < 0) {
-          clearSession(); note('Cannot read the session: unsupported response.', true); render(); return;
+          unavailable('Cannot read the session: unsupported response.'); return;
         }
         var changed = !state.session || authorization(state.session) !== authorization(me);
         if (changed) {
           sessionVersion++;
           resources = {};
+          if (!retainsAdministration(me)) clearAdministration();
           if (state.session) state.snapshot = null;
         }
         authenticating = false;
@@ -362,9 +406,7 @@ window.createFactoryPortalController = function (options) {
         render();
       } catch (e) {
         if (version !== identityVersion) return;
-        clearSession();
-        note('Cannot reach the coordinator.', true);
-        render();
+        unavailable('Cannot reach the coordinator.');
       }
     })().finally(function () {
       if (inFlightIdentity === request) inFlightIdentity = null;
@@ -374,18 +416,26 @@ window.createFactoryPortalController = function (options) {
   }
   async function signOut(event) {
     event.preventDefault();
-    if (!state.session || !state.session.csrfToken) return;
+    if (!state.session || !state.session.csrfToken || signingOut) return;
+    var version = sessionVersion;
+    signingOut = true;
+    identityVersion++;
+    inFlightIdentity = null;
+    clearAdministration();
     try {
       var res = await fetch('/v1/portal/auth/logout', {
         method: 'POST',
         headers: { 'x-csrf-token': state.session.csrfToken },
         credentials: 'same-origin'
       });
+      if (version !== sessionVersion) return;
       if (res.ok) { clearSession(); render(); location.reload(); return; }
       if (res.status === 401) { clearSession(); note('Not signed in.', false); render(); return; }
       note('Sign out failed (HTTP ' + res.status + ').', true);
     } catch (e) {
-      note('Cannot reach the coordinator.', true);
+      if (version === sessionVersion) note('Cannot reach the coordinator.', true);
+    } finally {
+      if (version === sessionVersion) { signingOut = false; renderAdministration(); }
     }
   }
   async function deviceStart() {
@@ -456,6 +506,7 @@ window.createFactoryPortalController = function (options) {
   el('factory-logout-form').addEventListener('submit', signOut);
   el('factory-btn-device').addEventListener('click', deviceStart);
   el('factory-btn-copy-enroll').addEventListener('click', copyEnroll);
+  initializeAdministration();
   render();
   return { selectView: selectView, updateSnapshot: updateSnapshot, loadMe: loadMe };
 };
@@ -466,7 +517,7 @@ export function factoryPortalViewFragments(): PortalViewFragment[] {
   return [
     {
       id: 'factory',
-      html: `${FACTORY_PORTAL_NAVIGATION_HTML}<div id="factory-views" class="factory-body">${FACTORY_SESSION_HTML}</div>`,
+      html: `${FACTORY_PORTAL_NAVIGATION_HTML}<div id="factory-views" class="factory-body">${FACTORY_SESSION_HTML}${FACTORY_ADMINISTRATION_HTML}</div>`,
       css: FACTORY_PORTAL_CSS,
       script: `
 if (typeof window !== 'undefined') {

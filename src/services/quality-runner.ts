@@ -14,8 +14,8 @@ import { redFlagsToReviewFindings, scanDiffForRedFlags } from '../domain/red-fla
 import type { CrewQualityCheckConfig } from '../domain/types';
 import type { RedFlagAdvisory, RedFlagCode } from '../domain/wave1-types';
 
-const MAX_REPORT_BYTES = 1024 * 1024;
-const MAX_DIFF_BYTES = 8 * MAX_REPORT_BYTES;
+const MAX_REPORT_BYTES = 8 * 1024 * 1024;
+const MAX_DIFF_BYTES = 2 * MAX_REPORT_BYTES;
 export const MAX_QUALITY_TIMEOUT_MS = 300_000;
 
 export interface QualityAdvisory {

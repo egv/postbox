@@ -19,6 +19,7 @@ import type { Task } from '../../domain/types';
 import { logger } from '../../obs/logger';
 import { canonicalCrewPayload, type Store } from '../../store/store';
 import { CrossCrewPacts, type CrossCrewPactRun } from '../cross-crew-pacts';
+import { hasSharedScopeAuthority } from '../shared-authorization';
 import type { SharedRunContext } from './shared-context';
 import {
   blockingCrossCrewDependencies,
@@ -466,14 +467,13 @@ export class SharedCrossCrewRuntime {
     const nowMs = this.clock.now().getTime();
     return this.config.credentials.find(
       (credential) =>
+        credential.audience === 'shared-v1' &&
         credential.revokedAt === null &&
         Date.parse(credential.expiresAt) > nowMs &&
-        credential.scopeIds.includes(scope.scopeId) &&
-        credential.repositories.some(
-          (repo) =>
-            repo.installationId === scope.installationId &&
-            repo.repositoryId === scope.repositoryId,
-        ),
+        credential.permissions.some(
+          (permission) => permission === 'operator' || permission === 'reconcile',
+        ) &&
+        hasSharedScopeAuthority(this.store, this.tenantId, credential, scope),
     );
   }
 

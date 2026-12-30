@@ -1,5 +1,6 @@
 import type { ConsultationRecord } from '../domain/consultation';
 import type { OrdinaryRecord } from '../domain/ordinary-consultation';
+import type { IssueMetadataKey, IssueMetadataRecord } from '../domain/issue-metadata';
 import type { InputFilter, InputKind, InputRecord, InputWrite } from '../domain/crew-input';
 import type {
   CrossCrewDependency,
@@ -17,6 +18,7 @@ import type {
   SharedWebhookRecord,
   SharedReconcileLease,
   SharedScopeRecord,
+  SharedScopeAuthorizationRecord,
   SharedGrantRecord,
   SharedSessionRecord,
   SharedRequestRecord,
@@ -118,6 +120,20 @@ export interface CrossCrewDependencyFilter {
 }
 
 export interface Store {
+  getIssueMetadata(key: IssueMetadataKey): IssueMetadataRecord | undefined;
+  /** Upsert a snapshot by its full scoped key, bounding bodyExcerpt before persistence. */
+  putIssueMetadata(record: IssueMetadataRecord): void;
+  /**
+   * Read-only refresh batch with nextRefreshAt <= dueBy, ordered by deadline then
+   * installation, repository, and issue number. Requires a nonnegative safe integer
+   * limit, capped at MAX_ISSUE_METADATA_DUE_LIMIT; zero returns an empty batch.
+   */
+  listDueIssueMetadata(
+    tenantId: string,
+    integrationId: string,
+    dueBy: string,
+    limit: number,
+  ): IssueMetadataRecord[];
   getConsultation(tenantId: string, actorId: string, id: string): ConsultationRecord | undefined;
   getOrdinary(id: string): OrdinaryRecord | undefined;
   activeOrdinary(): OrdinaryRecord[];
@@ -172,6 +188,15 @@ export interface Store {
   isSharedResourceId(id: string): boolean;
   getSharedScope(tenantId: string, scopeId: string): SharedScopeRecord | undefined;
   putSharedScope(record: SharedScopeRecord): void;
+  /** Exact binding lookup; no tenant, scope, installation, or repository fallback. */
+  getSharedScopeAuthorization(
+    tenantId: string,
+    scopeId: string,
+    installationId: string,
+    repositoryId: string,
+  ): SharedScopeAuthorizationRecord | undefined;
+  /** Upsert only this binding, participating in the current Store transaction. */
+  putSharedScopeAuthorization(record: SharedScopeAuthorizationRecord): void;
   getSharedGrant(tenantId: string, scopeId: string, poolId: string): SharedGrantRecord | undefined;
   putSharedGrant(record: SharedGrantRecord): void;
   getSharedSession(tenantId: string, sessionId: string): SharedSessionRecord | undefined;

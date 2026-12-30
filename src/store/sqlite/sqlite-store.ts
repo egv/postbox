@@ -1,5 +1,11 @@
 import { isAbsolute } from 'node:path';
 import type { ConsultationRecord } from '../../domain/consultation';
+import {
+  MAX_ISSUE_BODY_EXCERPT_LENGTH,
+  MAX_ISSUE_METADATA_DUE_LIMIT,
+  type IssueMetadataKey,
+  type IssueMetadataRecord,
+} from '../../domain/issue-metadata';
 import { terminal, type OrdinaryRecord } from '../../domain/ordinary-consultation';
 import type { InputFilter, InputKind, InputRecord, InputWrite } from '../../domain/crew-input';
 import type { CrossCrewDependency, CrossCrewPact } from '../../domain/cross-crew';
@@ -14,6 +20,7 @@ import type {
   SharedWebhookRecord,
   SharedReconcileLease,
   SharedScopeRecord,
+  SharedScopeAuthorizationRecord,
   SharedGrantRecord,
   SharedSessionRecord,
   SharedRequestRecord,
@@ -72,6 +79,53 @@ import {
 import { initializeSqliteSchema, type SharedJsonColumns } from './schema';
 import { BUILTIN_ROLE_PRESETS } from '../../services/role-presets';
 import type { GeneratedStorageRegistry } from '../../storage/types';
+
+interface IssueMetadataRow {
+  tenant_id: string;
+  integration_id: string;
+  installation_id: string;
+  repository_id: string;
+  issue_number: number;
+  issue_id: string;
+  next_refresh_at: string;
+  title: string;
+  state: IssueMetadataRecord['state'];
+  html_url: string;
+  labels_json: string;
+  body_excerpt: string;
+  fetched_at: string;
+}
+
+function toIssueMetadata(row: IssueMetadataRow): IssueMetadataRecord {
+  return {
+    tenantId: row.tenant_id,
+    integrationId: row.integration_id,
+    installationId: row.installation_id,
+    repositoryId: row.repository_id,
+    issueNumber: row.issue_number,
+    issueId: row.issue_id,
+    nextRefreshAt: row.next_refresh_at,
+    title: row.title,
+    state: row.state,
+    htmlUrl: row.html_url,
+    labels: JSON.parse(row.labels_json) as string[],
+    bodyExcerpt: row.body_excerpt,
+    fetchedAt: row.fetched_at,
+  };
+}
+
+function issueMetadataTimestamp(value: string): string {
+  const milliseconds = Date.parse(value);
+  if (!Number.isFinite(milliseconds)) {
+    throw new PostboxError('INVALID_BODY', 'issue metadata requires a valid timestamp');
+  }
+  const normalized = new Date(milliseconds).toISOString();
+  // Four-digit UTC years preserve chronological ordering in the refresh index.
+  if (normalized.length !== 24) {
+    throw new PostboxError('INVALID_BODY', 'issue metadata timestamps require a four-digit year');
+  }
+  return normalized;
+}
 
 interface MessageRow {
   id: string;
@@ -567,6 +621,84 @@ export class SqliteStore implements Store {
     }
   }
 
+  getIssueMetadata(key: IssueMetadataKey): IssueMetadataRecord | undefined {
+    const row = this.stmt(
+      `SELECT * FROM issue_metadata WHERE tenant_id = ? AND integration_id = ?
+       AND installation_id = ? AND repository_id = ? AND issue_number = ?`,
+    ).get(
+      key.tenantId,
+      key.integrationId,
+      key.installationId,
+      key.repositoryId,
+      key.issueNumber,
+    ) as IssueMetadataRow | undefined;
+    return row ? toIssueMetadata(row) : undefined;
+  }
+
+  putIssueMetadata(record: IssueMetadataRecord): void {
+    assertCrewMutationAllowed();
+    if (!Number.isSafeInteger(record.issueNumber) || record.issueNumber <= 0) {
+      throw new PostboxError('INVALID_BODY', 'issueNumber must be a positive safe integer');
+    }
+    const fetchedAt = issueMetadataTimestamp(record.fetchedAt);
+    const nextRefreshAt = issueMetadataTimestamp(record.nextRefreshAt);
+    const bodyExcerpt = record.bodyExcerpt
+      .slice(0, MAX_ISSUE_BODY_EXCERPT_LENGTH)
+      .replace(/[\uD800-\uDBFF]$/u, '');
+    this.stmt(
+      `INSERT INTO issue_metadata (
+         tenant_id, integration_id, installation_id, repository_id, issue_number,
+         issue_id, next_refresh_at, title, state, html_url, labels_json, body_excerpt, fetched_at
+       ) VALUES (
+         @tenantId, @integrationId, @installationId, @repositoryId, @issueNumber,
+         @issueId, @nextRefreshAt, @title, @state, @htmlUrl, @labelsJson, @bodyExcerpt, @fetchedAt
+       ) ON CONFLICT (tenant_id, integration_id, installation_id, repository_id, issue_number)
+       DO UPDATE SET issue_id = excluded.issue_id, next_refresh_at = excluded.next_refresh_at,
+         title = excluded.title, state = excluded.state, html_url = excluded.html_url,
+         labels_json = excluded.labels_json, body_excerpt = excluded.body_excerpt,
+         fetched_at = excluded.fetched_at`,
+    ).run({
+      tenantId: record.tenantId,
+      integrationId: record.integrationId,
+      installationId: record.installationId,
+      repositoryId: record.repositoryId,
+      issueNumber: record.issueNumber,
+      issueId: record.issueId,
+      nextRefreshAt,
+      title: record.title,
+      state: record.state,
+      htmlUrl: record.htmlUrl,
+      labelsJson: JSON.stringify(record.labels),
+      bodyExcerpt,
+      fetchedAt,
+    });
+  }
+
+  listDueIssueMetadata(
+    tenantId: string,
+    integrationId: string,
+    dueBy: string,
+    limit: number,
+  ): IssueMetadataRecord[] {
+    if (!Number.isSafeInteger(limit) || limit < 0) {
+      throw new PostboxError(
+        'INVALID_BODY',
+        'issue metadata limit must be a nonnegative safe integer',
+      );
+    }
+    const rows = this.stmt(
+      `SELECT * FROM issue_metadata
+       WHERE tenant_id = ? AND integration_id = ? AND next_refresh_at <= ?
+       ORDER BY next_refresh_at, installation_id, repository_id, issue_number LIMIT ?`,
+    ).all(
+      tenantId,
+      integrationId,
+      issueMetadataTimestamp(dueBy),
+      Math.min(limit, MAX_ISSUE_METADATA_DUE_LIMIT),
+    ) as IssueMetadataRow[];
+    return rows.map(toIssueMetadata);
+  }
+
   getConsultation(tenantId: string, actorId: string, id: string): ConsultationRecord | undefined {
     const row = this.stmt(
       'SELECT record_json FROM consultation_preparation WHERE tenant_id=? AND actor_id=? AND id=?',
@@ -784,6 +916,55 @@ export class SqliteStore implements Store {
     this.stmt(
       'INSERT INTO shared_scope (tenant_id, scope_id, payload) VALUES (?, ?, ?) ON CONFLICT (tenant_id, scope_id) DO UPDATE SET payload = excluded.payload',
     ).run(record.tenantId, record.scopeId, JSON.stringify(record));
+  }
+  getSharedScopeAuthorization(
+    tenantId: string,
+    scopeId: string,
+    installationId: string,
+    repositoryId: string,
+  ): SharedScopeAuthorizationRecord | undefined {
+    return this.stmt(
+      `SELECT tenant_id AS tenantId, scope_id AS scopeId,
+         installation_id AS installationId, repository_id AS repositoryId,
+         operator_user_id AS operatorUserId, automation_credential_id AS automationCredentialId,
+         accepted_design_receipt_id AS acceptedDesignReceiptId,
+         request_id AS requestId, correlation_id AS correlationId,
+         created_at AS createdAt, updated_at AS updatedAt
+       FROM shared_scope_authorization
+       WHERE tenant_id = ? AND scope_id = ? AND installation_id = ? AND repository_id = ?`,
+    ).get(tenantId, scopeId, installationId, repositoryId) as
+      SharedScopeAuthorizationRecord | undefined;
+  }
+  putSharedScopeAuthorization(record: SharedScopeAuthorizationRecord): void {
+    assertCrewMutationAllowed();
+    // Bind only declared metadata: callers may carry extra credential properties at runtime.
+    this.stmt(
+      `INSERT INTO shared_scope_authorization (
+         tenant_id, scope_id, installation_id, repository_id, operator_user_id,
+         automation_credential_id, accepted_design_receipt_id,
+         request_id, correlation_id, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (tenant_id, scope_id, installation_id, repository_id) DO UPDATE SET
+         operator_user_id = excluded.operator_user_id,
+         automation_credential_id = excluded.automation_credential_id,
+         accepted_design_receipt_id = excluded.accepted_design_receipt_id,
+         request_id = excluded.request_id,
+         correlation_id = excluded.correlation_id,
+         created_at = excluded.created_at,
+         updated_at = excluded.updated_at`,
+    ).run(
+      record.tenantId,
+      record.scopeId,
+      record.installationId,
+      record.repositoryId,
+      record.operatorUserId,
+      record.automationCredentialId,
+      record.acceptedDesignReceiptId,
+      record.requestId,
+      record.correlationId,
+      record.createdAt,
+      record.updatedAt,
+    );
   }
   getSharedGrant(tenantId: string, scopeId: string, poolId: string): SharedGrantRecord | undefined {
     const row = this.stmt(

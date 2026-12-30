@@ -72,22 +72,80 @@ const pactTerritory = Type.Array(
 // JSON Schema lengths count code points, but the bridge's Value.Check counts UTF-16
 // units. Count pairs and unpaired units explicitly, with disjoint alternatives so
 // oversized astral strings cannot backtrack into individual surrogate halves.
-const codePointString = (maxLength: number) =>
+const codePointString = (maxLength: number, nonBlank = true) =>
   Type.String({
     minLength: 1,
     pattern:
-      '^(?=[\\s\\S]*\\S)' +
+      '^' +
+      (nonBlank ? '(?=[\\s\\S]*\\S)' : '') +
       '(?:[\\uD800-\\uDBFF][\\uDC00-\\uDFFF]|[^\\uD800-\\uDBFF]|[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])){1,' +
       maxLength +
       '}' +
       '(?![\\s\\S])',
   });
 const contracts = list(codePointString(256), 32);
+const peerRelationDeclaration = (territory: TSchema) =>
+  object(
+    {
+      kind: values(...PEER_RELATION_KINDS),
+      targetRunId: ref('Id'),
+      taskKeys: { ...list(ref('Id'), 100), uniqueItems: true },
+      upstreamTaskId: ref('Id'),
+      gitMode: values('wait_only', 'rebase_onto_peer'),
+      reason: string(2048),
+      territory,
+      contracts,
+    },
+    ['kind', 'targetRunId'],
+  );
+// Read views retain their existing declaration limits, including relation territory.
 const crossCrewDeclarations = {
   territory,
   contracts,
+  peerRelations: Type.Array(peerRelationDeclaration(territory)),
+};
+// Coordinator wire inputs reject invalid territory prefixes while preserving wire capacities.
+const writeDeclarations = {
+  ...crossCrewDeclarations,
+  territory: pactTerritory,
   peerRelations: Type.Array(ref('PeerRelationDeclaration')),
 };
+// Runner-local planner proposals enforce blackboard projection bounds before HTTP submission.
+const plannerTerritory = list(
+  Type.String({
+    ...pactTerritory.items,
+    pattern: `(?=${codePointString(1024, false).pattern})${pactTerritory.items.pattern}`,
+  }),
+  32,
+);
+const plannerDeclarations = {
+  ...crossCrewDeclarations,
+  territory: plannerTerritory,
+  peerRelations: Type.Array(peerRelationDeclaration(plannerTerritory)),
+};
+function taskInputSchema(declarations: Record<string, TSchema>, description?: TSchema) {
+  return Type.Unsafe({
+    ...legacy.TaskInput,
+    properties: {
+      ...legacy.TaskInput.properties,
+      ...(description ? { description } : {}),
+      role: values('worker', 'dev'),
+      ...declarations,
+      deliveryMode: ref('TaskDeliveryMode'),
+      evidenceOnlyDeclaration: ref('EvidenceOnlyDeclaration'),
+    },
+    allOf: [
+      {
+        if: {
+          properties: { deliveryMode: { const: 'evidence_only' } },
+          required: ['deliveryMode'],
+        },
+        then: { required: ['evidenceOnlyDeclaration'] },
+        else: forbid('evidenceOnlyDeclaration'),
+      },
+    ],
+  });
+}
 const roles = Type.Unsafe({ ...legacy.GrantPutInput.properties.roles, minItems: 0, maxItems: 4 });
 const qaOnlyRoles = [
   {
@@ -938,30 +996,26 @@ const extendedDefinitions: Record<string, TSchema> = {
     generatedAt: ref('Time'),
     entries: Type.Array(ref('BlackboardRunEntry')),
   }),
-  PeerRelationDeclaration: object(
-    {
-      kind: values(...PEER_RELATION_KINDS),
-      targetRunId: ref('Id'),
-      taskKeys: { ...list(ref('Id'), 100), uniqueItems: true },
-      upstreamTaskId: ref('Id'),
-      gitMode: values('wait_only', 'rebase_onto_peer'),
-      reason: string(2048),
-      territory,
-      contracts,
-    },
-    ['kind', 'targetRunId'],
-  ),
+  PeerRelationDeclaration: peerRelationDeclaration(pactTerritory),
   PlanInput: Type.Unsafe({
     ...legacy.PlanInput,
-    properties: { ...legacy.PlanInput.properties, ...crossCrewDeclarations },
+    properties: { ...legacy.PlanInput.properties, ...writeDeclarations },
   }),
   ChangeAmendInput: Type.Unsafe({
     ...legacy.ChangeAmendInput,
-    properties: { ...legacy.ChangeAmendInput.properties, ...crossCrewDeclarations },
+    properties: { ...legacy.ChangeAmendInput.properties, ...writeDeclarations },
   }),
   PlannerProposal: Type.Unsafe({
     ...legacy.PlannerProposal,
-    properties: { ...legacy.PlannerProposal.properties, ...crossCrewDeclarations },
+    properties: {
+      ...legacy.PlannerProposal.properties,
+      ...plannerDeclarations,
+      tasks: {
+        ...legacy.PlannerProposal.properties.tasks,
+        items: taskInputSchema(plannerDeclarations, codePointString(8192, false)),
+        maxItems: 20,
+      },
+    },
   }),
   EvidenceOnlyCategory: values(...EVIDENCE_ONLY_CATEGORIES),
   TaskDeliveryMode: values(...TASK_DELIVERY_MODES),
@@ -1118,26 +1172,7 @@ const extendedDefinitions: Record<string, TSchema> = {
       },
     },
   }),
-  TaskInput: Type.Unsafe({
-    ...legacy.TaskInput,
-    properties: {
-      ...legacy.TaskInput.properties,
-      role: values('worker', 'dev'),
-      ...crossCrewDeclarations,
-      deliveryMode: ref('TaskDeliveryMode'),
-      evidenceOnlyDeclaration: ref('EvidenceOnlyDeclaration'),
-    },
-    allOf: [
-      {
-        if: {
-          properties: { deliveryMode: { const: 'evidence_only' } },
-          required: ['deliveryMode'],
-        },
-        then: { required: ['evidenceOnlyDeclaration'] },
-        else: forbid('evidenceOnlyDeclaration'),
-      },
-    ],
-  }),
+  TaskInput: taskInputSchema(writeDeclarations),
   ScopePutInput: Type.Unsafe({
     ...legacy.ScopePutInput,
     properties: { ...legacy.ScopePutInput.properties, ...scopeOptions },
