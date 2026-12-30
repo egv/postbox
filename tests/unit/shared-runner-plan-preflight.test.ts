@@ -298,7 +298,7 @@ describe('shared runner initial-plan peer relation preflight', () => {
       { length: 32 },
       (_, index) => '🧩'.repeat(255) + String.fromCodePoint(0x4e00 + index),
     );
-    for (const task of value.tasks) task.description = '📝'.repeat(768);
+    for (const task of value.tasks) task.description = '📝'.repeat(8192);
     for (const declaration of [value, value.tasks[19]!]) {
       declaration.territory = territory;
       declaration.contracts = contracts;
@@ -371,9 +371,9 @@ describe('shared runner initial-plan peer relation preflight', () => {
       },
     },
     {
-      name: 'task description above 768 code points',
+      name: 'task description above 8192 code points',
       invalidate: (value) => {
-        value.tasks[1]!.description = '📝'.repeat(769);
+        value.tasks[1]!.description = '📝'.repeat(8193);
       },
     },
     ...(['proposal', 'task'] as const).flatMap((level) => [
