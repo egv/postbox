@@ -2453,15 +2453,19 @@ export class SharedRunner {
     let publicationsSettled = true;
     if (
       this.pool &&
-      session.roles.some((role) => role === 'worker' || role === 'reviewer') &&
+      session.roles.some((role) => ['planner', 'worker', 'reviewer', 'qa'].includes(role)) &&
       ![...this.jobs.values()].some(
         (job) =>
           !job.done &&
           !job.fenced &&
           (job.assignment.kind !== 'planning' || job.live || job.starting || Boolean(job.pending)),
       )
-    )
-      publicationsSettled = await this.reconcilePublications();
+    ) {
+      if (session.roles.some((role) => role === 'worker' || role === 'reviewer'))
+        publicationsSettled = await this.reconcilePublications();
+      const preparationsSettled = await this.reconcilePreparations();
+      publicationsSettled &&= preparationsSettled;
+    }
     if (this.options.verificationExecutor && !this.stopped) {
       await this.turnVerificationJobs(session);
     }
@@ -3039,6 +3043,7 @@ export class SharedRunner {
     }
     const alreadyUnresolved = request.unresolved;
     try {
+      if (!(await this.prepareInvitationGit(invitation, profile))) return 'pending';
       if (this.overnight) request.unresolved = true;
       const raw = await this.call('claim', request.body);
       if (this.stopped) return 'pending';
@@ -3478,6 +3483,104 @@ export class SharedRunner {
   }
   private async gitState(input: PoolGitStateInput): Promise<PoolGitStateResult> {
     return (await this.call('git_state', input)) as PoolGitStateResult;
+  }
+  private async prepareInvitationGit(invitation: Invitation, profile: RunnerProfile) {
+    if (!this.options.turnkey || profile.role === 'planner') return true;
+    return this.prepareRunDependencies(
+      invitation.runId,
+      profile.role === 'qa' ? undefined : invitation.taskId,
+    );
+  }
+  private async prepareRunDependencies(runId: string, taskId?: string) {
+    const authority = {
+      ...this.poolSession(),
+      runId,
+      correlationId: randomUUID(),
+    };
+    let state = await this.gitState({ ...authority, action: 'get' });
+    if (state.run === null) {
+      await this.prepareTurnkeyRun(runId);
+      state = await this.gitState({ ...authority, action: 'get' });
+    }
+    const needed = (entry: NonNullable<PoolGitStateResult['preparations']>[number]) =>
+      entry.state !== 'confirmed' &&
+      (!entry.recoveryTaskId || entry.recoveryTaskId !== taskId) &&
+      !entry.recoveryTaskIds?.includes(taskId ?? '') &&
+      (taskId === undefined || entry.affectedTaskIds.includes(taskId));
+    const requirements = (state.preparations ?? []).filter(needed);
+    if (!requirements.length) return true;
+    await this.prepareTurnkeyRun(runId);
+    let prepared = true;
+    for (const candidate of requirements) {
+      // Each confirmation may advance the downstream tip for the next dependency.
+      const requirement = state.preparations?.find(
+        (entry) => entry.dependencyId === candidate.dependencyId,
+      );
+      if (!requirement || !needed(requirement)) continue;
+      const target = {
+        ...authority,
+        dependencyId: requirement.dependencyId,
+        satisfiedSha: requirement.satisfiedSha,
+        expectedIntegrationSha: requirement.expectedIntegrationSha,
+      };
+      const authorize = async () => {
+        this.shutdown.signal.throwIfAborted();
+        await this.gitState({ ...target, action: 'prepare_dependency' });
+      };
+      await authorize();
+      const integration = await this.pool!.prepareDependency(
+        { ...this.turnkeyRun(runId), ...target },
+        authorize,
+      );
+      this.shutdown.signal.throwIfAborted();
+      if (integration.kind === 'integration_conflict') {
+        state = await this.gitState({
+          ...target,
+          action: 'conflict_dependency',
+          conflictingPaths: integration.paths,
+        });
+        this.event('dependency_preparation_conflict', {
+          runId,
+          dependencyId: requirement.dependencyId,
+        });
+        prepared = false;
+        continue;
+      }
+      state = await this.gitState({
+        ...target,
+        action: 'confirm_dependency',
+        preparedSha: integration.integrationSha,
+      });
+    }
+    return prepared;
+  }
+  private async reconcilePreparations() {
+    let settled = true;
+    try {
+      const pending = await this.gitState({
+        ...this.poolSession(),
+        correlationId: randomUUID(),
+        action: 'pending_preparations',
+      });
+      for (const runId of pending.preparationRunIds ?? []) {
+        if (this.stopped) return false;
+        try {
+          if (!(await this.prepareRunDependencies(runId))) settled = false;
+        } catch (error) {
+          settled = false;
+          this.event('dependency_preparation_deferred', {
+            runId,
+            code: error instanceof CoordinatorError ? error.code : 'UNKNOWN',
+          });
+        }
+      }
+    } catch (error) {
+      settled = false;
+      this.event('dependency_preparation_discovery_failed', {
+        code: error instanceof CoordinatorError ? error.code : 'UNKNOWN',
+      });
+    }
+    return settled;
   }
   private async prepareTurnkeyRun(runId: string) {
     const pool = this.pool!;
@@ -5801,6 +5904,9 @@ export class SharedRunner {
   ) {
     await this.reportPublication(target, integration);
     if (integration.kind !== 'integrated') return;
+    // A repair may be the last task in the run. Confirm its dependency history
+    // here as well, without relying on another work invitation to trigger it.
+    await this.prepareRunDependencies(target.runId);
 
     // Scans can span many Git timeouts. Neither submission nor recovery may
     // await them: supervisor turns must keep heartbeats and other leases alive.

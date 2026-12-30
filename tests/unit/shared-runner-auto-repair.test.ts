@@ -45,6 +45,11 @@ interface RunnerInternals {
   turnkeyDrivers: Map<string, ProviderDriver>;
   call: SharedRunner['call'];
   prepareTurnkeyRun: SharedRunner['prepareTurnkeyRun'];
+  prepareInvitationGit: SharedRunner['prepareInvitationGit'];
+  reconcilePreparations: SharedRunner['reconcilePreparations'];
+  postPublication: SharedRunner['postPublication'];
+  reportPublication: SharedRunner['reportPublication'];
+  probePublicationPeers: SharedRunner['probePublicationPeers'];
   reconcilePublications: SharedRunner['reconcilePublications'];
   executeTurnkey: SharedRunner['executeTurnkey'];
   startExecution: SharedRunner['startExecution'];
@@ -432,6 +437,208 @@ afterEach(async () => {
   await Promise.all(runners.splice(0).map((runner) => runner.stop()));
   vi.restoreAllMocks();
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+describe('shared runner dependency preparation before claims', () => {
+  it('rediscovers unfinished preparation after a transient failure without work invitations', async () => {
+    const f = await fixture();
+    f.call.mockImplementation(async (_operation, body) =>
+      body.action === 'pending_preparations'
+        ? { run: null, preparationRunIds: ['run-1'] }
+        : {
+            run: { baseBranch: 'fixture', baseSha: f.baseSha },
+            preparations: [
+              {
+                dependencyId: 'dependency',
+                satisfiedSha: 'a'.repeat(40),
+                expectedIntegrationSha: f.baseSha,
+                state: 'preparing',
+                affectedTaskIds: [],
+              },
+            ],
+          },
+    );
+    vi.spyOn(f.internal.pool, 'prepareDependency')
+      .mockRejectedValueOnce(new Error('transient Git read failure'))
+      .mockResolvedValue({ kind: 'integrated', integrationSha: 'c'.repeat(40) });
+    await expect(f.internal.reconcilePreparations()).resolves.toBe(false);
+    await expect(f.internal.reconcilePreparations()).resolves.toBe(true);
+    expect(f.call).toHaveBeenLastCalledWith(
+      'git_state',
+      expect.objectContaining({ action: 'confirm_dependency' }),
+    );
+  });
+  it.each(['integrated', 'integration_conflict'] as const)(
+    'processes every dependency when preparation is %s',
+    async (result) => {
+      const f = await fixture();
+      const preparations = ['first', 'second'].map((dependencyId) => ({
+        dependencyId,
+        satisfiedSha: 'a'.repeat(40),
+        expectedIntegrationSha: f.baseSha,
+        state: 'required',
+        affectedTaskIds: ['task-1'],
+      }));
+      f.call.mockImplementation(async (_operation, body) => {
+        if (body.action === 'confirm_dependency') {
+          preparations.find((entry) => entry.dependencyId === body.dependencyId)!.state =
+            'confirmed';
+          for (const entry of preparations) entry.expectedIntegrationSha = 'c'.repeat(40);
+        }
+        return {
+          run: { baseBranch: 'fixture', baseSha: f.baseSha },
+          preparations: structuredClone(preparations),
+        };
+      });
+      const prepare = vi
+        .spyOn(f.internal.pool, 'prepareDependency')
+        .mockResolvedValue(
+          result === 'integrated'
+            ? { kind: 'integrated', integrationSha: 'c'.repeat(40) }
+            : { kind: 'integration_conflict', integrationSha: f.baseSha, paths: ['src/change.ts'] },
+        );
+      await expect(
+        f.internal.prepareInvitationGit({ ...f.job.invitation, taskId: 'task-1' }, f.job.profile),
+      ).resolves.toBe(result === 'integrated');
+      expect(prepare).toHaveBeenCalledTimes(2);
+      expect(prepare.mock.calls[1]![0].expectedIntegrationSha).toBe(
+        result === 'integrated' ? 'c'.repeat(40) : f.baseSha,
+      );
+      expect(
+        f.call.mock.calls.filter(
+          ([, body]) =>
+            body.action ===
+            (result === 'integrated' ? 'confirm_dependency' : 'conflict_dependency'),
+        ),
+      ).toHaveLength(2);
+    },
+  );
+
+  it('confirms dependency preparation after the last repair publication without another invitation', async () => {
+    const f = await fixture('review');
+    f.call.mockResolvedValue({
+      run: { baseBranch: 'fixture', baseSha: f.baseSha },
+      preparations: [
+        {
+          dependencyId: 'dependency',
+          satisfiedSha: 'a'.repeat(40),
+          expectedIntegrationSha: f.baseSha,
+          state: 'conflict',
+          affectedTaskIds: ['task-1'],
+          recoveryTaskId: 'task-1',
+        },
+      ],
+    });
+    vi.spyOn(f.internal, 'reportPublication').mockResolvedValue(undefined);
+    vi.spyOn(f.internal, 'probePublicationPeers').mockResolvedValue(undefined);
+    vi.spyOn(f.internal.pool, 'prepareDependency').mockResolvedValue({
+      kind: 'integrated',
+      integrationSha: 'c'.repeat(40),
+    });
+    await f.internal.postPublication(
+      {
+        runId: 'run-1',
+        taskId: 'task-1',
+        attempt: 0,
+        sourceDigest: 'a'.repeat(64),
+        baseSha: f.baseSha,
+        reviewedSha: 'b'.repeat(40),
+      },
+      { kind: 'integrated', integrationSha: f.baseSha },
+      f.repository,
+    );
+    expect(f.call).toHaveBeenLastCalledWith(
+      'git_state',
+      expect.objectContaining({
+        action: 'confirm_dependency',
+        dependencyId: 'dependency',
+        preparedSha: 'c'.repeat(40),
+      }),
+    );
+  });
+
+  it.each(['work', 'review', 'qa'] as const)(
+    'prepares and confirms the exact peer revision before %s execution',
+    async (kind) => {
+      const f = await fixture(kind);
+      const requirement = {
+        dependencyId: 'dependency',
+        satisfiedSha: 'a'.repeat(40),
+        expectedIntegrationSha: f.baseSha,
+        state: 'required',
+        affectedTaskIds: ['task-1'],
+      };
+      f.call.mockResolvedValue({
+        run: { baseBranch: 'fixture', baseSha: f.baseSha },
+        preparations: [requirement],
+      });
+      const prepareDependency = vi
+        .spyOn(f.internal.pool, 'prepareDependency')
+        .mockImplementation(async (_target, authorize) => {
+          await authorize();
+          return { kind: 'integrated', integrationSha: 'c'.repeat(40) };
+        });
+      await expect(
+        f.internal.prepareInvitationGit(
+          { ...f.job.invitation, ...(kind === 'qa' ? {} : { taskId: 'task-1' }) },
+          f.job.profile,
+        ),
+      ).resolves.toBe(true);
+      expect(prepareDependency).toHaveBeenCalledOnce();
+      const calls = f.call.mock.calls
+        .filter(([operation]) => operation === 'git_state')
+        .map(([, body]) => body);
+      expect(calls.map((body) => body.action)).toEqual([
+        'get',
+        'prepare_dependency',
+        'prepare_dependency',
+        'confirm_dependency',
+      ]);
+      expect(calls.at(-1)).toMatchObject({
+        dependencyId: requirement.dependencyId,
+        satisfiedSha: requirement.satisfiedSha,
+        expectedIntegrationSha: f.baseSha,
+        preparedSha: 'c'.repeat(40),
+      });
+    },
+  );
+
+  it('reports conflicts, keeps dependent claims pending, and allows recovery and independent work', async () => {
+    const f = await fixture();
+    f.call.mockResolvedValue({
+      run: { baseBranch: 'fixture', baseSha: f.baseSha },
+      preparations: [
+        {
+          dependencyId: 'dependency',
+          satisfiedSha: 'a'.repeat(40),
+          expectedIntegrationSha: f.baseSha,
+          state: 'conflict',
+          affectedTaskIds: ['task-1'],
+          recoveryTaskId: 'recovery',
+        },
+      ],
+    });
+    const prepareDependency = vi.spyOn(f.internal.pool, 'prepareDependency').mockResolvedValue({
+      kind: 'integration_conflict',
+      integrationSha: f.baseSha,
+      paths: ['src/change.ts'],
+    });
+    await expect(
+      f.internal.prepareInvitationGit({ ...f.job.invitation, taskId: 'task-1' }, f.job.profile),
+    ).resolves.toBe(false);
+    expect(f.call).toHaveBeenLastCalledWith(
+      'git_state',
+      expect.objectContaining({
+        action: 'conflict_dependency',
+        conflictingPaths: ['src/change.ts'],
+      }),
+    );
+    for (const taskId of ['recovery', 'independent'])
+      await expect(
+        f.internal.prepareInvitationGit({ ...f.job.invitation, taskId }, f.job.profile),
+      ).resolves.toBe(true);
+    expect(prepareDependency).toHaveBeenCalledOnce();
+  });
 });
 
 describe('shared runner rework source coordinates', () => {

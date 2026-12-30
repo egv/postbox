@@ -92,6 +92,76 @@ afterEach(async () => {
 });
 
 describe('033: an isolated worktree pool', () => {
+  it('prepares peer history before claiming work and preserves published downstream history', async () => {
+    await openRun();
+    const worker = await pool.claimWork(assignment('downstream'));
+    const downstream = await commit(worker, 'downstream.txt', 'downstream\n');
+    await pool.completeWork(worker);
+    await pool.completeReview(
+      await pool.claimReview(assignment('downstream')),
+      'SHIP',
+      async () => {},
+    );
+    await writeFile(join(remote, 'peer.txt'), 'peer\n');
+    await git(remote, 'add', '.');
+    await git(remote, 'commit', '-m', 'Peer change');
+    const peer = await git(remote, 'rev-parse', 'HEAD');
+    await openRun();
+    let authorizations = 0;
+    const prepared = await pool.prepareDependency(
+      { ...run, satisfiedSha: peer, expectedIntegrationSha: downstream },
+      async () => {
+        authorizations++;
+      },
+    );
+    expect(prepared.kind).toBe('integrated');
+    expect(authorizations).toBe(1);
+    const published = await git(remote, 'rev-parse', 'postbox/run-run-1');
+    expect(published).toBe(prepared.integrationSha);
+    await git(remote, 'merge-base', '--is-ancestor', peer, published);
+    await git(remote, 'merge-base', '--is-ancestor', downstream, published);
+    const next = await pool.claimWork(assignment('next'));
+    expect(next.baseSha).toBe(published);
+    expect(await readFile(join(next.path, 'peer.txt'), 'utf8')).toBe('peer\n');
+    expect(await readFile(join(next.path, 'downstream.txt'), 'utf8')).toBe('downstream\n');
+    await pool.release(next);
+  }, 20_000);
+
+  it('reports peer preparation conflicts without publishing a partial merge', async () => {
+    await openRun();
+    const worker = await pool.claimWork(assignment('downstream'));
+    const downstream = await commit(worker, 'tracked file.txt', 'downstream\n');
+    await pool.completeWork(worker);
+    await pool.completeReview(
+      await pool.claimReview(assignment('downstream')),
+      'SHIP',
+      async () => {},
+    );
+    await writeFile(join(remote, 'tracked file.txt'), 'peer\n');
+    await git(remote, 'add', '.');
+    await git(remote, 'commit', '-m', 'Conflicting peer change');
+    const peer = await git(remote, 'rev-parse', 'HEAD');
+    await openRun();
+    const prepared = await pool.prepareDependency(
+      { ...run, satisfiedSha: peer, expectedIntegrationSha: downstream },
+      async () => {
+        throw new Error('conflicting preparation must not push');
+      },
+    );
+    expect(prepared).toEqual({
+      kind: 'integration_conflict',
+      integrationSha: downstream,
+      paths: ['tracked file.txt'],
+    });
+    expect(await git(remote, 'rev-parse', 'postbox/run-run-1')).toBe(downstream);
+    await expect(
+      pool.prepareDependency(
+        { ...run, satisfiedSha: peer, expectedIntegrationSha: peer },
+        async () => {},
+      ),
+    ).rejects.toThrow('discard downstream history');
+  }, 20_000);
+
   it('hands the reviewer the exact worker SHA and starts the next wave from the shipped tip', async () => {
     const state = await openRun();
     expect(state).toMatchObject({

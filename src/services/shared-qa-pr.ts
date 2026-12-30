@@ -656,6 +656,12 @@ export async function deliverVerifiedPullRequest(
   const matches = await github.listPullRequests(scope, headBranch, baseBranch, { fresh: true });
   authorize();
   let existing = matchingPullRequest(matches, headBranch, baseBranch, headSha);
+  const retained = deliveryRun(input).preparationDeliveryPr;
+  if (retained && (!existing || existing.number !== retained.prNumber))
+    throw new PostboxError(
+      'UNCERTAIN',
+      'waiting for the original preparation recovery PR readback',
+    );
   if (existing) verifyPrClaim(input, prClaim);
 
   const followUpIssues = await deliverFollowUps(github, input);

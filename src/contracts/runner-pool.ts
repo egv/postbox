@@ -278,9 +278,20 @@ const runCharterOutput = Type.Object(
   closed,
 );
 export type PoolRunCharterResult = Static<typeof runCharterOutput>;
+const gitPreparationTarget = {
+  dependencyId: id,
+  satisfiedSha: gitSha,
+  expectedIntegrationSha: gitSha,
+};
+const gitPreparationPaths = Type.Array(Type.String({ minLength: 1, maxLength: 1024 }), {
+  minItems: 1,
+  maxItems: 128,
+  uniqueItems: true,
+});
 const gitStateInput = Type.Union(
   [
     Type.Object({ ...gitStateRun, action: Type.Literal('get') }, closed),
+    Type.Object({ ...contributorSession, action: Type.Literal('pending_preparations') }, closed),
     Type.Object(
       {
         ...gitStateRun,
@@ -292,6 +303,32 @@ const gitStateInput = Type.Union(
       closed,
     ),
     Type.Object({ ...gitStateRun, ...gitRunPin, action: Type.Literal('pin_run') }, closed),
+    Type.Object(
+      {
+        ...gitStateRun,
+        ...gitPreparationTarget,
+        action: Type.Literal('prepare_dependency'),
+      },
+      closed,
+    ),
+    Type.Object(
+      {
+        ...gitStateRun,
+        ...gitPreparationTarget,
+        action: Type.Literal('confirm_dependency'),
+        preparedSha: gitSha,
+      },
+      closed,
+    ),
+    Type.Object(
+      {
+        ...gitStateRun,
+        ...gitPreparationTarget,
+        action: Type.Literal('conflict_dependency'),
+        conflictingPaths: gitPreparationPaths,
+      },
+      closed,
+    ),
     Type.Object(
       {
         ...publicationIdentity,
@@ -316,6 +353,29 @@ const sharedArtifact = Type.Object(
 const gitStateOutput = Type.Object(
   {
     run: Type.Union([Type.Object(gitRunPin, closed), Type.Null()]),
+    preparationRunIds: Type.Optional(Type.Array(id)),
+    preparations: Type.Optional(
+      Type.Array(
+        Type.Object(
+          {
+            ...gitPreparationTarget,
+            state: Type.Union([
+              Type.Literal('required'),
+              Type.Literal('preparing'),
+              Type.Literal('confirmed'),
+              Type.Literal('conflict'),
+            ]),
+            affectedTaskIds: Type.Array(id),
+            preparedSha: Type.Optional(gitSha),
+            conflictingPaths: Type.Optional(gitPreparationPaths),
+            recoveryTaskId: Type.Optional(id),
+            recoveryTaskIds: Type.Optional(Type.Array(id)),
+            updatedAt: Type.Optional(timestamp),
+          },
+          closed,
+        ),
+      ),
+    ),
     previousAttempt: Type.Optional(Type.Union([counter, Type.Null()])),
     previousReviewedSha: Type.Union([gitSha, Type.Null()]),
     previousEvidence: Type.Union([
@@ -705,7 +765,7 @@ export const poolInviteContract = {
     path: '/v1/shared/git-state',
     tool: 'postbox_pool_git_state',
     description:
-      'Read or verify a run Git base and resolve task commits under an active work lease.',
+      'Read a run Git base and dependency preparations, prepare or confirm peer history, report conflicts, and resolve task commits under an active work lease.',
     inputSchema: gitStateInput,
     outputSchema: gitStateOutput,
   },

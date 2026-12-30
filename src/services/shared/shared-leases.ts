@@ -27,6 +27,7 @@ import {
   coordinationIdentity,
   sameBulletinBatch,
 } from './shared-coordination-queue';
+import { blockingCrossCrewDependencies } from './shared-cross-crew-dependencies';
 import {
   activeWaitingCandidateForTask,
   evaluateWaitingCandidateBaseAuthoritySync,
@@ -148,6 +149,8 @@ type LeasesStore = Pick<
   | 'getTask'
   | 'updateTask'
   | 'listTasks'
+  | 'listCrossCrewDependencies'
+  | 'getRunGitState'
 >;
 
 type LeasesConfiguration = Pick<
@@ -707,6 +710,13 @@ export class SharedLeases<AssignmentView> {
           task = this.store.getTask(this.tenantId, input.taskId);
           if (!task || task.attempt !== input.expectedAttempt)
             throw new PostboxError('STALE_ASSIGNMENT', 'task attempt changed');
+          if (
+            (input.kind === 'review' || resumingWc) &&
+            blockingCrossCrewDependencies(this.store, context.metadata, context.scope, task).some(
+              (dependency) => dependency.state === 'satisfied',
+            )
+          )
+            throw new PostboxError('DEPENDENCY_BLOCKED', 'confirmed Git preparation required');
           if (resumingWc) {
             if (
               (resumingWc.resumeState !== 'checks_passed' &&
@@ -765,6 +775,11 @@ export class SharedLeases<AssignmentView> {
           )
             throw new PostboxError('DEPENDENCY_BLOCKED', 'current immutable outcome required');
         }
+        if (
+          input.kind === 'qa' &&
+          blockingCrossCrewDependencies(this.store, context.metadata, context.scope).length
+        )
+          throw new PostboxError('DEPENDENCY_BLOCKED', 'current accepted prerequisites required');
         if (
           input.kind === 'qa' &&
           context.coordination.assignments.some(

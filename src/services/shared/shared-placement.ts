@@ -1340,9 +1340,10 @@ export class SharedPlacement {
       );
     if (invitation.kind === 'qa') {
       if (
-        // A later fallback blocks new QA admission, while the current owner can
-        // still replay its committed claim and receive an unacknowledged invitation.
-        (blockingCrossCrewDependencies(this.store, metadata, scope).length > 0 &&
+        // Keep preparation-triggering invitations visible; the lease boundary
+        // still requires confirmed Git preparation before a fresh QA claim.
+        (blockingCrossCrewDependencies(this.store, metadata, scope, undefined, undefined, false)
+          .length > 0 &&
           !this.isOwnedActiveClaimedInvitation(metadata, session, invitation)) ||
         metadata.qaState !== 'in_qa' ||
         invitation.attempt !== metadata.qaAttempt ||

@@ -174,6 +174,8 @@ async function fixture(overnight?: RunnerOptions['overnight']) {
     }
     if (operation === 'inbox') return { deliveries: [] };
     if (operation === 'heartbeat') return {};
+    if (operation === 'git_state')
+      return { run: { baseBranch: 'main', baseSha }, preparations: [], preparationRunIds: [] };
     throw new Error(`unexpected coordinator operation: ${operation}`);
   });
   return {
@@ -438,7 +440,7 @@ describe('shared runner inactive lease reconciliation', () => {
       expect(f.executeTurn).toHaveBeenCalledOnce();
       expect(
         f.call.mock.calls.every(([operation]) =>
-          ['status', 'inbox', 'heartbeat'].includes(operation),
+          ['status', 'inbox', 'heartbeat', 'git_state'].includes(operation),
         ),
       ).toBe(true);
       expect(await f.runner.finishOvernight()).toBe(false);

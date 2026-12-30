@@ -516,6 +516,7 @@ export class SharedPlanning<StatusResult extends SharedPlanningStatus = SharedPl
     plan: Coordination.SharedPlannerProposal,
     ids: ReadonlyMap<string, string>,
     now: string,
+    preparedRecoveryPeers: ReadonlySet<string> = new Set(),
   ): SharedPlanArbitration {
     const { scope, run } = context;
     const { arbiter, coordinationMode, pactTimeoutSeconds } =
@@ -534,7 +535,9 @@ export class SharedPlanning<StatusResult extends SharedPlanningStatus = SharedPl
         referencedRunIds.add(pact.targetRunId);
       }
     }
-    const sources = this.crossCrewRunSources(scope.scopeId, true, referencedRunIds);
+    const sources = this.crossCrewRunSources(scope.scopeId, true, referencedRunIds).filter(
+      (source) => !preparedRecoveryPeers.has(source.runId),
+    );
     const local = sources.find((source) => source.runId === run.id);
     const localTasks = new Map(local?.tasks?.map((task) => [task.taskId, task]));
     const entries: BlackboardRunEntry[] = sources
@@ -1295,6 +1298,89 @@ export class SharedPlanning<StatusResult extends SharedPlanningStatus = SharedPl
             'change needs an actual operator decision',
           );
           const affected = change.blocker.affectedTaskIds;
+          const pin = this.store.getRunGitState(this.tenantId, input.runId);
+          const dependencies = this.store.listCrossCrewDependencies(
+            this.tenantId,
+            context.scope.scopeId,
+            {
+              dependentRunId: input.runId,
+            },
+          );
+          const recoveryPreparations = (context.metadata.gitPreparations ?? []).filter(
+            (preparation) => {
+              const recoveryIds = new Set([
+                preparation.recoveryTaskId,
+                ...(preparation.recoveryTaskIds ?? []),
+              ]);
+              return (
+                preparation.state === 'conflict' &&
+                preparation.expectedIntegrationSha === pin?.integrationSha &&
+                affected.every((id) => recoveryIds.has(id)) &&
+                dependencies.some(
+                  (dependency) =>
+                    dependency.depId === preparation.dependencyId &&
+                    dependency.state === 'satisfied' &&
+                    dependency.gitMode === 'rebase_onto_peer' &&
+                    dependency.satisfiedSha === preparation.satisfiedSha,
+                )
+              );
+            },
+          );
+          const recoveryDependencies = dependencies.filter((dependency) =>
+            recoveryPreparations.some(
+              (preparation) => preparation.dependencyId === dependency.depId,
+            ),
+          );
+          const recoveryLabels = this.store
+            .listTasks(input.runId)
+            .filter((task) =>
+              recoveryDependencies.some(
+                (dependency) =>
+                  dependency.dependentTaskId === undefined ||
+                  dependency.dependentTaskId === task.id,
+              ),
+            )
+            .map((task) => context.metadata.taskLabels[task.id]!);
+          const recoveryTerritory = normalizeTerritory([
+            ...recoveryLabels.flatMap(
+              (label) =>
+                label.territory ?? context.metadata.territory ?? context.run.territory ?? [],
+            ),
+            ...recoveryPreparations.flatMap((preparation) =>
+              preparation.recoveryTaskId
+                ? (context.metadata.taskLabels[preparation.recoveryTaskId]?.territory ?? [])
+                : [],
+            ),
+          ]);
+          const recoveryContracts = new Set(
+            recoveryLabels.flatMap((label) => label.contracts ?? context.metadata.contracts ?? []),
+          );
+          // Exact preparation authority covers the additive repair graph and its existing peers.
+          // Wider declarations and explicit peer relations retain ordinary arbitration.
+          const boundedRecovery =
+            recoveryPreparations.length > 0 &&
+            input.territory === undefined &&
+            input.contracts === undefined &&
+            !input.peerRelations?.length &&
+            !input.newTasks.some((task) => task.peerRelations?.length) &&
+            input.newTasks.every(
+              (task) =>
+                normalizeTerritory(
+                  task.territory ?? context.metadata.territory ?? context.run.territory ?? [],
+                ).every((path) =>
+                  recoveryTerritory.some(
+                    (prefix) => path === prefix || path.startsWith(prefix + '/'),
+                  ),
+                ) &&
+                (task.contracts ?? context.metadata.contracts ?? []).every((contract) =>
+                  recoveryContracts.has(contract),
+                ),
+            );
+          const recoveryPeers = new Set(
+            boundedRecovery
+              ? recoveryDependencies.map((dependency) => dependency.upstreamRunId)
+              : [],
+          );
           if (!input.newTasks.length && !input.addDependencies.length)
             throw new PostboxError('BAD_REQUEST', 'empty amendment');
           const tasks = this.store.listTasks(input.runId),
@@ -1470,16 +1556,24 @@ export class SharedPlanning<StatusResult extends SharedPlanningStatus = SharedPl
           const arbitration = this.arbitratePlan(
             context,
             {
-              tasks: graph.map((task) => ({
-                ...definitions.get(task.id)!,
-                dependsOn: task.dependsOn.map((id) => definitions.get(id)!.key),
-              })),
+              tasks: graph
+                .filter(
+                  (task) =>
+                    !boundedRecovery ||
+                    affected.includes(task.id) ||
+                    [...ids.values()].includes(task.id),
+                )
+                .map((task) => ({
+                  ...definitions.get(task.id)!,
+                  dependsOn: task.dependsOn.map((id) => definitions.get(id)!.key),
+                })),
               territory: input.territory ?? declarations.territory ?? context.run.territory,
               contracts: input.contracts ?? declarations.contracts,
               peerRelations: input.peerRelations,
             },
             new Map([...definitions].map(([id, task]) => [task.key, id])),
             now,
+            recoveryPeers,
           );
           if (input.territory !== undefined) declarations.territory = input.territory;
           if (input.contracts !== undefined) declarations.contracts = input.contracts;
@@ -1657,6 +1751,12 @@ export class SharedPlanning<StatusResult extends SharedPlanningStatus = SharedPl
             },
             result: { changeRequestId: change.record.key, state: 'applied' },
           });
+          // Only fresh prerequisites of the bounded repair task inherit its preparation exception.
+          // Existing tasks keep their normal dependency gates even when named by a new edge.
+          for (const preparation of boundedRecovery ? recoveryPreparations : [])
+            preparation.recoveryTaskIds = [
+              ...new Set([...(preparation.recoveryTaskIds ?? []), ...ids.values()]),
+            ];
           context.metadata.projectionState = 'pending';
           this.collaborators.refreshReady(
             context.credential,

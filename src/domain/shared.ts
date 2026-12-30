@@ -516,6 +516,19 @@ export interface SharedRequestRecord {
   fingerprint: string;
   response: unknown;
 }
+/** Evidence for one exact peer revision against the downstream history it must preserve. */
+export interface SharedGitPreparation {
+  dependencyId: string;
+  satisfiedSha: string;
+  expectedIntegrationSha: string;
+  state: 'preparing' | 'confirmed' | 'conflict';
+  preparedSha?: string;
+  conflictingPaths?: string[];
+  recoveryTaskId?: string;
+  recoveryTaskIds?: string[];
+  updatedAt: string;
+}
+
 /** Native crew rows stay authoritative; this contains projection/identity metadata only. */
 export interface SharedRunRecord extends CrossCrewDeclarations {
   reconciliation?: {
@@ -531,6 +544,8 @@ export interface SharedRunRecord extends CrossCrewDeclarations {
   projection?: SharedGitHubProjection;
   planningAttempt: number;
   planningState: 'queued' | 'claimed' | 'planned' | 'suspect' | 'complete';
+  /** Durable exact-revision receipts and conflicts for rebase_onto_peer dependencies. */
+  gitPreparations?: SharedGitPreparation[];
   pactHolds?: Record<string, string[]>;
   pactQuestions?: Record<string, string>;
   /** Coalesced peer milestones; scheduling consumes these separately from publication. */
@@ -569,6 +584,8 @@ export interface SharedRunRecord extends CrossCrewDeclarations {
   pausedByQuestionId?: string;
   qaReports?: QaVerificationReport[];
   deliveryPr?: DeliveryPullRequest;
+  /** Original open PR retained while a published preparation repair repeats QA and projection. */
+  preparationDeliveryPr?: DeliveryPullRequest;
   /** Retained identities require readback before another create can be attempted. */
   deliveryWriteClaims?: string[];
   /** PR-only recovery state; verified entries fence delayed empty readbacks after cleanup. */

@@ -628,7 +628,10 @@ export class SharedService {
             correlationId,
             operation,
           ),
-        prerequisites: (metadata, scope, task) => this.prerequisites(metadata, scope, task),
+        prerequisites: (metadata, scope, task) =>
+          this.prerequisites(metadata, scope, task, undefined, false),
+        recoverPreparationConflicts: (credential, context, correlationId, operation) =>
+          this.recoverPreparationConflicts(credential, context, correlationId, operation),
         publishInvitation: (credential, context, kind, correlationId, operation, task) =>
           this.publishInvitation(credential, context, kind, correlationId, operation, task),
         outcomeFor: (metadata, task) => this.outcomeFor(metadata, task),
@@ -2767,10 +2770,14 @@ export class SharedService {
     scope: SharedScopeRecord,
     task: Task,
     tasks: Task[] = this.store.listTasks(task.crewRunId),
+    includePreparation = true,
   ): boolean {
     if (this.questionBlocks(metadata, task.id)) return false;
     if (this.crossCrewRuntime.taskHeldByPact(metadata, scope, task.id)) return false;
-    if (blockingCrossCrewDependencies(this.store, metadata, scope, task, tasks).length)
+    if (
+      blockingCrossCrewDependencies(this.store, metadata, scope, task, tasks, includePreparation)
+        .length
+    )
       return false;
     if (
       this.planning
@@ -3560,6 +3567,259 @@ export class SharedService {
       operation,
     );
   }
+  /** Materialize one bounded repair graph while preserving all previously accepted tasks. */
+  private recoverPreparationConflicts(
+    credential: SharedCredential,
+    context: SharedRunContext,
+    correlationId: string,
+    operation: SharedOperation,
+  ) {
+    const { metadata, scope, coordination } = context;
+    if (
+      metadata.reconciliation?.blocked ||
+      ['failed', 'stopped', 'paused'].includes(context.run.state) ||
+      metadata.deliveryPr?.mergedAt ||
+      metadata.deliveryPr?.closedAt ||
+      (context.run.state === 'done' && !metadata.deliveryPr)
+    )
+      return;
+    const pin = this.store.getRunGitState(this.tenantId, metadata.runId);
+    if (!pin) return;
+    const dependencies = this.store.listCrossCrewDependencies(this.tenantId, scope.scopeId, {
+      dependentRunId: metadata.runId,
+    });
+    const conflicts = (metadata.gitPreparations ?? []).filter(
+      (entry) =>
+        entry.state === 'conflict' &&
+        entry.expectedIntegrationSha === pin.integrationSha &&
+        dependencies.some(
+          (dependency) =>
+            dependency.depId === entry.dependencyId &&
+            dependency.state === 'satisfied' &&
+            dependency.gitMode === 'rebase_onto_peer' &&
+            dependency.satisfiedSha === entry.satisfiedSha,
+        ) &&
+        !metadata.gitPreparations?.some(
+          (receipt) =>
+            receipt.dependencyId === entry.dependencyId &&
+            receipt.satisfiedSha === entry.satisfiedSha &&
+            receipt.state === 'confirmed',
+        ),
+    );
+    if (!conflicts.length) return;
+    const now = this.clock.now().toISOString();
+    let changed = false;
+    for (const preparation of conflicts) {
+      const task =
+        preparation.recoveryTaskId && this.store.getTask(this.tenantId, preparation.recoveryTaskId);
+      if (
+        task &&
+        task.state === 'completed' &&
+        this.store.getTaskAttemptGit(this.tenantId, metadata.runId, task.id, task.attempt)
+          ?.integratedSha
+      ) {
+        preparation.recoveryTaskIds = [
+          ...new Set([...(preparation.recoveryTaskIds ?? []), task.id]),
+        ];
+        delete preparation.recoveryTaskId;
+        changed = true;
+      }
+    }
+    let sharedRecoveryTaskId = conflicts.find((entry) => {
+      const task = entry.recoveryTaskId && this.store.getTask(this.tenantId, entry.recoveryTaskId);
+      return task && ['blocked', 'ready', 'failed'].includes(task.state);
+    })?.recoveryTaskId;
+    const revisions: string[] = [];
+    let remaining = 6500;
+    for (const entry of conflicts) {
+      const line = `Dependency ${entry.dependencyId}: peer ${entry.satisfiedSha}, downstream ${entry.expectedIntegrationSha}.`;
+      if (line.length + 1 > remaining) break;
+      revisions.push(line);
+      remaining -= line.length + 1;
+    }
+    const description =
+      'Resolve the following Git preparation conflicts. Preserve each peer and prior downstream history. ' +
+      'Publish and confirm the resulting revision through git_state before dependent work resumes. ' +
+      revisions.join('\n') +
+      '\nRead git_state for the complete bound revision set and conflict paths. Diagnostic paths: ' +
+      conflicts
+        .flatMap((entry) => (entry.conflictingPaths ?? []).slice(0, 8))
+        .slice(0, 8)
+        .map((path) => path.slice(0, 128))
+        .join(', ');
+    const territory = [
+      ...new Set(conflicts.flatMap((entry) => entry.conflictingPaths ?? [])),
+    ].filter(
+      (path) =>
+        path.length > 0 &&
+        !path.startsWith('/') &&
+        !/^[a-zA-Z]:|[\\\0*?\[\]]/.test(path) &&
+        !path.split('/').some((part) => part === '..' || part === '.git'),
+    );
+    for (const preparation of conflicts) {
+      if (preparation.recoveryTaskId) continue;
+      if (sharedRecoveryTaskId) {
+        preparation.recoveryTaskId = sharedRecoveryTaskId;
+        changed = true;
+        continue;
+      }
+      if (this.store.listTasks(metadata.runId).length >= 100)
+        throw new PostboxError('CONFLICT', 'preparation recovery exceeds the run task limit');
+      const taskId = newId();
+      const definition: Coordination.SharedPlanTask = {
+        key: `git-preparation-${taskId}`,
+        role: 'worker',
+        title: 'Resolve peer Git preparation conflict',
+        description,
+        territory,
+        capabilities: [],
+        reviewCapabilities: [],
+        integration: false,
+        substantial: false,
+        dependsOn: [],
+      };
+      const rules =
+        metadata.effectiveVerificationPolicy?.rules ?? this.placement.placementRules(scope);
+      const placed = this.placement.placedTask(metadata, definition, rules);
+      this.store.insertTask({
+        id: taskId,
+        tenantId: this.tenantId,
+        crewRunId: metadata.runId,
+        description: definition.description,
+        dependsOn: [],
+        role: 'worker',
+        state: 'blocked',
+        claimedBy: null,
+        attempt: 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+      metadata.taskLabels[taskId] = {
+        key: definition.key,
+        title: definition.title,
+        capabilities: placed.capabilities,
+        reviewCapabilities: placed.reviewCapabilities,
+        workChecks: placed.workChecks,
+        reviewChecks: placed.reviewChecks,
+        integration: false,
+        territory,
+      };
+      if (metadata.projection)
+        metadata.projection.tasks[taskId] = {
+          substantial: false,
+          marker: `<!-- postbox:${this.tenantId}:${metadata.runId}:task:${taskId} -->`,
+        };
+      this.placement.unionQaCapabilities(metadata, rules, placed.paths);
+      this.placement.unionQaChecks(metadata, placed.paths);
+      preparation.recoveryTaskId = taskId;
+      sharedRecoveryTaskId = taskId;
+      metadata.projectionState = 'pending';
+      this.store.putCrewRecord({
+        tenantId: this.tenantId,
+        crewRunId: metadata.runId,
+        kind: 'amendment',
+        key: taskId,
+        payload: {
+          shared: true,
+          gitPreparationRecovery: conflicts.map((entry) => ({
+            dependencyId: entry.dependencyId,
+            satisfiedSha: entry.satisfiedSha,
+            expectedIntegrationSha: entry.expectedIntegrationSha,
+          })),
+          taskId,
+        },
+        result: { taskId },
+      });
+      changed = true;
+    }
+    // Simultaneous conflicts authorize one explicit repair graph, avoiding mutually blocked repairs.
+    const recoveryIds = [
+      ...new Set(
+        conflicts.flatMap((entry) => [entry.recoveryTaskId!, ...(entry.recoveryTaskIds ?? [])]),
+      ),
+    ];
+    for (const preparation of conflicts) {
+      const ids = recoveryIds.filter((id) => id !== preparation.recoveryTaskId);
+      if (canonicalCrewPayload(ids) !== canonicalCrewPayload(preparation.recoveryTaskIds ?? [])) {
+        preparation.recoveryTaskIds = ids;
+        changed = true;
+      }
+    }
+    const sharedTask =
+      sharedRecoveryTaskId && this.store.getTask(this.tenantId, sharedRecoveryTaskId);
+    if (
+      sharedTask &&
+      ['blocked', 'ready', 'failed'].includes(sharedTask.state) &&
+      sharedTask.description !== description
+    ) {
+      this.store.updateTask({ ...sharedTask, description, updatedAt: now });
+      const label = metadata.taskLabels[sharedTask.id]!;
+      const rules =
+        metadata.effectiveVerificationPolicy?.rules ?? this.placement.placementRules(scope);
+      const placed = this.placement.placedTask(
+        metadata,
+        {
+          ...label,
+          description,
+          territory,
+          role: 'worker',
+          substantial: false,
+          dependsOn: sharedTask.dependsOn,
+        },
+        rules,
+      );
+      metadata.taskLabels[sharedTask.id] = {
+        ...label,
+        territory: [...new Set([...(label.territory ?? []), ...territory])],
+        capabilities: placed.capabilities,
+        reviewCapabilities: placed.reviewCapabilities,
+        workChecks: [...new Set([...(label.workChecks ?? []), ...placed.workChecks])],
+        reviewChecks: [...new Set([...(label.reviewChecks ?? []), ...placed.reviewChecks])],
+      };
+      this.placement.unionQaCapabilities(metadata, rules, placed.paths);
+      this.placement.unionQaChecks(metadata, placed.paths);
+      changed = true;
+    }
+    if (context.run.state === 'done') {
+      context.run = { ...context.run, state: 'executing', updatedAt: now };
+      this.store.updateCrewRun(context.run);
+      changed = true;
+    }
+    if (metadata.stage !== 'in_dev') {
+      metadata.stage = 'in_dev';
+      changed = true;
+    }
+    if (metadata.qaState === 'passed') {
+      metadata.qaState = 'idle';
+      changed = true;
+    }
+    const planner = coordination.assignments.find(
+      (assignment) =>
+        assignment.kind === 'planning' &&
+        assignment.planningAttempt === metadata.planningAttempt &&
+        this.held(assignment),
+    );
+    if (!planner) {
+      if (metadata.planningState !== 'queued') {
+        metadata.planningAttempt++;
+        metadata.planningState = 'queued';
+        changed = true;
+      }
+      for (const invitation of coordination.invitations) {
+        if (
+          invitation.kind === 'planning' &&
+          invitation.state !== 'retired' &&
+          invitation.planningAttempt !== metadata.planningAttempt
+        )
+          this.retireInvitation(invitation, 'Git preparation requires replanning');
+      }
+      const count = coordination.invitations.length;
+      this.publishInvitation(credential, context, 'planning', correlationId, operation);
+      changed ||= coordination.invitations.length !== count;
+    }
+    if (changed) this.notify(scope.scopeId);
+  }
+
   private refreshReady(
     credential: SharedCredential,
     context: SharedRunContext,

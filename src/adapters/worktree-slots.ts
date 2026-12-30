@@ -820,6 +820,42 @@ export class WorktreeSlotPool {
     });
   }
 
+  /** Publish peer history without discarding the coordinator's downstream revision. */
+  prepareDependency(
+    input: RunIdentity & { satisfiedSha: string; expectedIntegrationSha: string },
+    authorizePush: () => Promise<void>,
+  ): Promise<GitIntegrationResult> {
+    return this.serial(async () => {
+      if (!validSha(input.satisfiedSha) || !validSha(input.expectedIntegrationSha))
+        throw new Error('Invalid dependency preparation revision');
+      const { repo, state } = this.requireRun(input);
+      const { repositoryPath } = repo;
+      await runGit(
+        repositoryPath,
+        ['fetch', '--no-tags', '--no-recurse-submodules', 'origin', input.satisfiedSha],
+        { authentication: this.authentication },
+      );
+      if (
+        !(await gitIsAncestor(repositoryPath, input.expectedIntegrationSha, state.integrationSha))
+      )
+        throw new Error('Dependency preparation would discard downstream history');
+      const integration = await publishReviewedCommit(
+        repositoryPath,
+        state.integrationBranch,
+        input.satisfiedSha,
+        authorizePush,
+        this.authentication,
+      );
+      if (integration.kind === 'integrated')
+        this.store.saveRun({
+          ...state,
+          integrationSha: integration.integrationSha,
+          updatedAt: now(),
+        });
+      return integration;
+    });
+  }
+
   private requireRun(input: RunIdentity) {
     const repo = this.runs.get(runKey(input));
     const state = this.store.getRun(input);

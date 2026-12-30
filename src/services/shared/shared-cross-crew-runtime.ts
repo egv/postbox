@@ -26,6 +26,12 @@ import { consumeBulletins, restoreBulletins } from './shared-coordination-queue'
 
 /** Facade-owned callbacks connect dependency updates to scheduling and delivery. */
 export interface SharedCrossCrewRuntimeCollaborators {
+  recoverPreparationConflicts?(
+    credential: SharedCredential,
+    context: SharedRunContext,
+    correlationId: string,
+    operation: SharedOperation,
+  ): void;
   scheduleCoordination?(
     credential: SharedCredential,
     context: SharedRunContext,
@@ -585,6 +591,7 @@ export class SharedCrossCrewRuntime {
     correlationId: string,
     operation: SharedOperation,
   ): void {
+    this.collaborators.recoverPreparationConflicts?.(credential, context, correlationId, operation);
     this.reconcilePactState(context);
     this.collaborators.scheduleCoordination?.(credential, context, correlationId, operation);
   }
@@ -595,8 +602,8 @@ export class SharedCrossCrewRuntime {
     correlationId: string,
     operation: SharedOperation,
   ) {
-    const { metadata, scope, run } = context;
     this.reconcileCoordination(credential, context, correlationId, operation);
+    const { metadata, scope, run } = context;
     const executionBlocked =
       ['done', 'failed', 'stopped', 'paused'].includes(run.state) ||
       Boolean(metadata.reconciliation?.blocked) ||

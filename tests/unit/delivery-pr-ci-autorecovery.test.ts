@@ -834,6 +834,242 @@ function deliveryFixture() {
   };
 }
 
+describe('SharedDelivery preparation recovery', () => {
+  function preparedFixture(revisedHead = headSha) {
+    const f = deliveryFixture();
+    const now = f.clock.now().toISOString();
+    f.change((current) => {
+      current.gitPreparations = [
+        {
+          dependencyId: 'dependency',
+          satisfiedSha: 'b'.repeat(40),
+          expectedIntegrationSha: headSha,
+          preparedSha: revisedHead,
+          state: 'confirmed',
+          recoveryTaskId: f.task.id,
+          updatedAt: now,
+        },
+      ];
+    });
+    f.store.upsertRunGitState({
+      tenantId: f.tenantId,
+      crewRunId: f.runId,
+      baseBranch: 'main',
+      baseSha: '0'.repeat(40),
+      integrationBranch: f.read().deliveryPr!.headBranch,
+      integrationSha: revisedHead,
+      updatedAt: now,
+    });
+    const publish = () =>
+      f.store.upsertTaskAttemptGit({
+        tenantId: f.tenantId,
+        crewRunId: f.runId,
+        taskId: f.task.id,
+        attempt: f.task.attempt,
+        baseSha: '0'.repeat(40),
+        reviewedSha: revisedHead,
+        integratedSha: revisedHead,
+        rescueRef: null,
+        updatedAt: now,
+      });
+    return { ...f, publish };
+  }
+
+  it('requires accepted and published repair work before auto-merge and rechecks at the write boundary', async () => {
+    const f = preparedFixture();
+    f.store.updateTask({ ...f.task, state: 'ready' });
+    await f.reconcile();
+    expect(f.mergePullRequestIfReady).not.toHaveBeenCalled();
+    f.store.updateTask({ ...f.task, state: 'completed' });
+    await f.reconcile();
+    expect(f.mergePullRequestIfReady).not.toHaveBeenCalled();
+    f.publish();
+    f.mergePullRequestIfReady.mockImplementation(async (_scope, _input, authorizeWrite) => {
+      authorizeWrite?.();
+      return { merged: false, reason: 'checks_pending' };
+    });
+    await f.reconcile();
+    expect(f.mergePullRequestIfReady).toHaveBeenCalledOnce();
+    f.mergePullRequestIfReady.mockImplementation(async (_scope, _input, authorizeWrite) => {
+      f.store.updateTask({ ...f.task, state: 'ready' });
+      authorizeWrite?.();
+      throw new Error('must not merge after repair authority changes');
+    });
+    await expect(f.reconcile()).rejects.toMatchObject({ code: 'DEPENDENCY_BLOCKED' });
+    expect(f.read().deliveryPr?.mergedAt).toBeUndefined();
+  });
+
+  it.each([true, false])(
+    'retains the original PR across repeated QA and exact readback (repair task: %s)',
+    async (repairTask) => {
+      const revisedHead = 'c'.repeat(40);
+      const revisedTree = 'd'.repeat(40);
+      const f = preparedFixture(revisedHead);
+      const original = f.read().deliveryPr!;
+      f.publish();
+      f.change((current) => {
+        if (!repairTask) delete current.gitPreparations![0]!.recoveryTaskId;
+        current.qaStage = 'required';
+        current.qaState = 'passed';
+        current.qaAttempt = 0;
+        current.reviewedIntegrationSha = headSha;
+        current.reviewedIntegrationTreeSha = 'e'.repeat(40);
+      });
+      f.getPullRequestStatus.mockResolvedValue({
+        number: 42,
+        url: original.prUrl,
+        headBranch: original.headBranch,
+        headSha: revisedHead,
+        baseBranch: 'main',
+        state: 'open',
+        merged: false,
+      });
+      await f.reconcile();
+      expect(f.mergePullRequestIfReady).not.toHaveBeenCalled();
+      expect(f.read()).toMatchObject({
+        preparationDeliveryPr: original,
+        qaState: 'idle',
+        qaAttempt: 1,
+      });
+      expect(f.read().deliveryPr).toBeUndefined();
+      expect(f.store.getCrewRun(f.tenantId, f.runId)?.state).toBe('executing');
+      f.github.getIntegrationRevision = vi.fn(async () => ({
+        headSha: revisedHead,
+        treeSha: revisedTree,
+      }));
+      f.github.getIssue = vi.fn(async () => ({
+        id: '100',
+        number: 10,
+        title: 'Deliver the integration',
+        body: '',
+        labels: ['crew'],
+        state: 'open',
+        pullRequest: false,
+        appCreator: true,
+      }));
+      const list = vi.fn<NonNullable<SharedGitHubExtendedApi['listPullRequests']>>(async () => []);
+      const upsert = vi.fn<NonNullable<SharedGitHubExtendedApi['upsertPullRequest']>>(
+        async (_scope, input, authorizeWrite) => {
+          authorizeWrite?.();
+          return {
+            number: input.number!,
+            url: original.prUrl,
+            headBranch: input.headBranch,
+            headSha: input.headSha,
+            baseBranch: input.baseBranch,
+          };
+        },
+      );
+      f.github.listPullRequests = list;
+      f.github.upsertPullRequest = upsert;
+      await f.delivery.advanceDelivery(f.authorize, 'repeat-qa', 'reconcile');
+      expect(f.read()).toMatchObject({
+        qaState: 'in_qa',
+        reviewedIntegrationSha: revisedHead,
+        preparationDeliveryPr: original,
+      });
+      expect(upsert).not.toHaveBeenCalled();
+      f.change((current) => {
+        current.qaState = 'passed';
+        current.qaReports = [
+          {
+            runId: f.runId,
+            attempt: 1,
+            verdict: 'QA_PASS',
+            reviewedIntegrationSha: revisedHead,
+            criteriaChecks: [{ criterion: 'Repair works', passed: true }],
+            commandEvidence: [{ command: 'npm test', exitCode: 0 }],
+            findings: [],
+          },
+        ];
+      });
+      await expect(
+        f.delivery.advanceDelivery(f.authorize, 'missing-original-pr', 'reconcile'),
+      ).rejects.toMatchObject({ code: 'UNCERTAIN' });
+      expect(upsert).not.toHaveBeenCalled();
+      list.mockResolvedValue([
+        {
+          number: 99,
+          url: original.prUrl,
+          headBranch: original.headBranch,
+          headSha: revisedHead,
+          baseBranch: 'main',
+        },
+      ]);
+      await expect(
+        f.delivery.advanceDelivery(f.authorize, 'wrong-original-pr', 'reconcile'),
+      ).rejects.toMatchObject({ code: 'UNCERTAIN' });
+      expect(upsert).not.toHaveBeenCalled();
+      list.mockResolvedValue([
+        {
+          number: 42,
+          url: original.prUrl,
+          headBranch: original.headBranch,
+          headSha: revisedHead,
+          baseBranch: 'main',
+        },
+      ]);
+      await f.delivery.advanceDelivery(f.authorize, 'repeat-delivery', 'reconcile');
+      expect(upsert).toHaveBeenCalledOnce();
+      expect(upsert.mock.calls[0]![1]).toMatchObject({ number: 42, headSha: revisedHead });
+      expect(f.read().preparationDeliveryPr).toBeUndefined();
+      expect(f.read().deliveryPr).toMatchObject({ prNumber: 42, headSha: revisedHead });
+      expect(f.store.getCrewRun(f.tenantId, f.runId)?.state).toBe('done');
+    },
+  );
+
+  it.each(['merged', 'closed'] as const)(
+    'records external %s state without reopening preparation delivery',
+    async (state) => {
+      const f = preparedFixture('c'.repeat(40));
+      f.publish();
+      const original = f.read().deliveryPr!;
+      f.getPullRequestStatus.mockResolvedValue({
+        number: 42,
+        url: original.prUrl,
+        headBranch: original.headBranch,
+        headSha: 'c'.repeat(40),
+        baseBranch: 'main',
+        state: 'closed',
+        merged: state === 'merged',
+        ...(state === 'merged' ? { mergeCommitSha: 'd'.repeat(40) } : {}),
+      });
+      await f.reconcile();
+      expect(f.read().deliveryPr?.[state === 'merged' ? 'mergedAt' : 'closedAt']).toBeDefined();
+      expect(f.read().preparationDeliveryPr).toBeUndefined();
+      expect(f.store.getCrewRun(f.tenantId, f.runId)?.state).toBe('done');
+    },
+  );
+
+  it.each(['merged', 'closed'] as const)(
+    'observes an externally %s retained PR before another QA or projection attempt',
+    async (state) => {
+      const f = preparedFixture('c'.repeat(40));
+      f.publish();
+      const original = f.read().deliveryPr!;
+      f.change((current) => {
+        current.preparationDeliveryPr = current.deliveryPr;
+        delete current.deliveryPr;
+        current.qaState = 'in_qa';
+      });
+      f.getPullRequestStatus.mockResolvedValue({
+        number: 42,
+        url: original.prUrl,
+        headBranch: original.headBranch,
+        headSha: 'c'.repeat(40),
+        baseBranch: 'main',
+        state: 'closed',
+        merged: state === 'merged',
+        ...(state === 'merged' ? { mergeCommitSha: 'd'.repeat(40) } : {}),
+      });
+      await f.delivery.advanceDelivery(f.authorize, 'retained-terminal', 'reconcile');
+      expect(f.read().deliveryPr?.[state === 'merged' ? 'mergedAt' : 'closedAt']).toBeDefined();
+      expect(f.read().preparationDeliveryPr).toBeUndefined();
+      expect(f.mergePullRequestIfReady).not.toHaveBeenCalled();
+    },
+  );
+});
+
 describe('SharedDelivery CI autorecovery', () => {
   it('records the first rerun for the PR head and preserves the exact public projection', async () => {
     const f = deliveryFixture();

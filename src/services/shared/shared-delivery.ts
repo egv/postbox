@@ -206,11 +206,45 @@ export class SharedDelivery {
     return pin;
   }
 
+  private preparationRecoveryPublished(context: SharedRunContext) {
+    const recoveryIds = new Set(
+      (context.metadata.gitPreparations ?? []).flatMap((preparation) => [
+        ...(preparation.recoveryTaskId ? [preparation.recoveryTaskId] : []),
+        ...(preparation.recoveryTaskIds ?? []),
+      ]),
+    );
+    return [...recoveryIds].every((id) => {
+      const task = this.store.getTask(this.tenantId, id);
+      return (
+        task?.crewRunId === context.run.id &&
+        this.collaborators.accepted(context.metadata, context.scope, task) &&
+        Boolean(
+          this.store.getTaskAttemptGit(
+            this.tenantId,
+            context.run.id,
+            id,
+            activeOrClearedRecheckForTask(context.metadata, task)?.sourceAttempt ?? task.attempt,
+          )?.integratedSha,
+        )
+      );
+    });
+  }
+
+  private preparationRecoveryHeadCurrent(context: SharedRunContext) {
+    return (
+      !context.metadata.gitPreparations?.some((entry) => entry.state === 'confirmed') ||
+      this.store.getRunGitState(this.tenantId, context.run.id)?.integrationSha ===
+        context.metadata.deliveryPr?.headSha
+    );
+  }
+
   async advanceDelivery(
     authorize: () => SharedReconcileContext,
     correlationId: string,
     operation: SharedOperation,
   ) {
+    if (authorize().metadata.preparationDeliveryPr)
+      await this.reconcileDeliveryPullRequest(authorize, correlationId);
     const context = authorize();
     const { metadata, scope, run } = context;
     if (
@@ -239,6 +273,8 @@ export class SharedDelivery {
         current.metadata.reconciliation?.blocked ||
         current.metadata.ownerNeeded ||
         current.metadata.deliveryPr ||
+        current.metadata.preparationDeliveryPr?.prNumber !==
+          metadata.preparationDeliveryPr?.prNumber ||
         ['uncertain', 'blocked'].includes(current.metadata.projectionState) ||
         ['done', 'failed', 'stopped'].includes(current.run.state) ||
         this.publishedRun(current)?.integrationSha !== pin.integrationSha
@@ -438,6 +474,7 @@ export class SharedDelivery {
     this.store.transaction(() => {
       const current = assertDelivery();
       Object.assign(current.metadata, result);
+      delete current.metadata.preparationDeliveryPr;
       current.metadata.waitReason = 'none';
       this.completeRun(current, verifiedQaChecksDigest);
       this.store.putSharedRun(current.metadata);
@@ -560,16 +597,17 @@ export class SharedDelivery {
   ): Promise<void> {
     const context = authorize();
     const { metadata, scope } = context;
+    const trackedPr = metadata.deliveryPr ?? metadata.preparationDeliveryPr;
     if (
-      !metadata.deliveryPr ||
-      metadata.deliveryPr.mergedAt ||
-      metadata.deliveryPr.closedAt ||
+      !trackedPr ||
+      trackedPr.mergedAt ||
+      trackedPr.closedAt ||
       metadata.reconciliation?.blocked
     ) {
       return;
     }
-    const shouldAutoMerge = Boolean(this.config.autoMergePullRequests);
-    const pr = { ...metadata.deliveryPr };
+    const shouldAutoMerge = Boolean(this.config.autoMergePullRequests && metadata.deliveryPr);
+    const pr = { ...trackedPr };
     const github = this.collaborators.github();
     let merged = false;
     let closed = false;
@@ -579,7 +617,9 @@ export class SharedDelivery {
       if (
         shouldAutoMerge &&
         github.mergePullRequestIfReady &&
-        !blockingCrossCrewDependencies(this.store, metadata, scope).length
+        !blockingCrossCrewDependencies(this.store, metadata, scope).length &&
+        this.preparationRecoveryPublished(context) &&
+        this.preparationRecoveryHeadCurrent(context)
       ) {
         const mergeResult = await github.mergePullRequestIfReady(
           scope,
@@ -594,6 +634,14 @@ export class SharedDelivery {
               throw new PostboxError(
                 'DEPENDENCY_BLOCKED',
                 'Run is waiting on cross-crew dependencies',
+              );
+            if (
+              !this.preparationRecoveryPublished(current) ||
+              !this.preparationRecoveryHeadCurrent(current)
+            )
+              throw new PostboxError(
+                'DEPENDENCY_BLOCKED',
+                'Git preparation recovery requires accepted and published task results',
               );
           },
         );
@@ -612,6 +660,45 @@ export class SharedDelivery {
           mergeCommitSha = status.mergeCommitSha;
         } else if (status.state === 'closed') {
           closed = true;
+        } else if (
+          status.state === 'open' &&
+          metadata.gitPreparations?.some((entry) => entry.state === 'confirmed')
+        ) {
+          const reopened = this.store.transaction(() => {
+            const current = authorize();
+            const currentPr = current.metadata.deliveryPr;
+            const pin = this.publishedRun(current);
+            if (
+              !currentPr ||
+              currentPr.prNumber !== pr.prNumber ||
+              currentPr.headSha !== pr.headSha ||
+              currentPr.mergedAt ||
+              currentPr.closedAt ||
+              current.metadata.reconciliation?.blocked ||
+              !pin ||
+              !this.preparationRecoveryPublished(current) ||
+              pin.integrationSha === pr.headSha ||
+              status.headSha !== pin.integrationSha ||
+              status.headBranch !== pin.integrationBranch ||
+              status.baseBranch !== currentPr.baseBranch
+            )
+              return false;
+            const now = this.clock.now().toISOString();
+            current.metadata.preparationDeliveryPr = { ...currentPr };
+            delete current.metadata.deliveryPr;
+            current.metadata.qaState = 'idle';
+            current.metadata.qaAttempt = (current.metadata.qaAttempt ?? 0) + 1;
+            delete current.metadata.reviewedIntegrationSha;
+            delete current.metadata.reviewedIntegrationTreeSha;
+            current.metadata.stage = 'in_review';
+            current.metadata.waitReason = 'none';
+            this.collaborators.supersedePriorQaVerificationJobsInTx(current.metadata, now);
+            this.store.updateCrewRun({ ...current.run, state: 'executing', updatedAt: now });
+            this.store.putSharedRun(current.metadata);
+            this.collaborators.notify(current.scope.scopeId);
+            return true;
+          });
+          if (reopened) return;
         } else if (checksFailed && (status.headSha !== pr.headSha || status.state !== 'open')) {
           return;
         }
@@ -638,7 +725,7 @@ export class SharedDelivery {
     let childIssuesToClose: number[] = [];
     this.store.transaction(() => {
       const current = authorize();
-      const currentPr = current.metadata.deliveryPr;
+      const currentPr = current.metadata.deliveryPr ?? current.metadata.preparationDeliveryPr;
       if (
         !currentPr ||
         currentPr.prNumber !== pr.prNumber ||
@@ -650,6 +737,7 @@ export class SharedDelivery {
         return;
       }
       const now = this.clock.now().toISOString();
+      delete current.metadata.preparationDeliveryPr;
       if (closed) {
         current.metadata.deliveryPr = { ...currentPr, closedAt: now, updatedAt: now };
         this.store.putSharedRun(current.metadata);
