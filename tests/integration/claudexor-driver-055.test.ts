@@ -1227,20 +1227,44 @@ describe('ClaudexorDriver (loopback fake claudexord)', () => {
     expect(seen.find((s) => s.url === '/v2/threads')?.held).toBe(true);
   });
 
-  it('dispatches reviewer and qa turns read-only, planner turns writable, and validates verdicts', async () => {
+  it('dispatches reviewer turns read-only, qa and planner turns workspace_write without cross-role thread reuse, and validates verdicts', async () => {
     const done = (output: unknown): RunSnapshot[] => [{ status: 'completed', output }];
     daemon.runs.push(
       done({ decision: 'SHIP', feedback: 'ok' }),
       done(QA_OUTCOME),
       done({ tasks: [{ key: 't1' }] }),
     );
-    const roles = ['reviewer', 'qa', 'planner'] as const;
-    for (const role of roles)
-      expect(
-        (await driver({ harness: 'agy' }).executeTurn({ cwd, prompt: 'Look', role })).kind,
-      ).toBe('completed');
-    const accesses = posts('/v2/threads').map((r) => (r.body as { access: string }).access);
-    expect(accesses).toEqual(['readonly', 'readonly', 'workspace_write']);
+    const sharedDriver = driver({ harness: 'agy' });
+    const revRes = await sharedDriver.executeTurn({ cwd, prompt: 'Look', role: 'reviewer' });
+    const qaRes = await sharedDriver.executeTurn({ cwd, prompt: 'Look', role: 'qa' });
+    const planRes = await sharedDriver.executeTurn({ cwd, prompt: 'Look', role: 'planner' });
+    expect([revRes.kind, qaRes.kind, planRes.kind]).toEqual([
+      'completed',
+      'completed',
+      'completed',
+    ]);
+    const threadBodies = posts('/v2/threads').map(
+      (r) => r.body as { access: string; mode: string; primaryHarness: string },
+    );
+    expect(threadBodies.map((b) => b.access)).toEqual([
+      'readonly',
+      'workspace_write',
+      'workspace_write',
+    ]);
+    expect(threadBodies.map((b) => b.mode)).toEqual(['ask', 'agent', 'agent']);
+    // A worker turn passed a QA sessionId on the same cwd/harness/access must NOT reuse the QA thread.
+    const sameHarnessDriver = driver({ harness: 'codex' });
+    daemon.runs.push(done(QA_OUTCOME), done({ outcome: 'completed', summary: 'ok' }));
+    const qaTurnOnCodex = await sameHarnessDriver.executeTurn({ cwd, prompt: 'QA', role: 'qa' });
+    expect(qaTurnOnCodex.kind).toBe('completed');
+    const workerAfterQa = await sameHarnessDriver.executeTurn({
+      cwd,
+      prompt: 'Work',
+      role: 'worker',
+      resumeSessionId: qaTurnOnCodex.sessionId ?? undefined,
+    });
+    expect(workerAfterQa.kind).toBe('completed');
+    expect(workerAfterQa.sessionId).not.toBe(qaTurnOnCodex.sessionId);
     // A verdict where a worker outcome is required is rejected, never coerced.
     daemon.runs.push(done({ decision: 'SHIP' }));
     await expect(
@@ -3651,21 +3675,21 @@ describe('postbox CLI: credential-plane drivers (055)', () => {
       },
       {
         prompt: 'QA',
-        mode: 'ask',
+        mode: 'agent',
         primaryHarness: 'codex',
         model: 'gpt-5.4',
         effort: 'xhigh',
       },
       {
         prompt: 'QA explicit claude',
-        mode: 'ask',
+        mode: 'agent',
         primaryHarness: 'claude',
         model: 'claude-sonnet-4-6',
         effort: 'medium',
       },
       {
         prompt: 'QA agy fallback',
-        mode: 'ask',
+        mode: 'agent',
         primaryHarness: 'codex',
         model: 'gpt-5.4',
         effort: 'xhigh',

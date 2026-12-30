@@ -18,7 +18,6 @@ import {
 import { classifyProviderQuota } from './quota';
 import {
   checkedCwd,
-  isReview,
   readTokenUsage,
   record,
   sessionId,
@@ -40,10 +39,12 @@ import type {
  * `claudexord` /v2 API with `workspace: 'delegated'`, so Postbox keeps full
  * ownership of the git worktree, review gates, and PR delivery while Claudexor
  * rotates OAuth subscription accounts for the `claude`, `codex`, and `agy`
- * harnesses. Review and QA turns are dispatched read-only (`mode: 'ask'`,
- * `access: 'readonly'`); planner and worker turns run writable (`mode: 'agent'`,
- * `access: 'workspace_write'`); worker rework reuses the sticky thread only when
- * `cwd`, `harness`, and `access` still match. A `subscription_window_exhausted`
+ * harnesses. Review turns are dispatched read-only (`mode: 'ask'`,
+ * `access: 'readonly'`); planner, worker, and QA turns run with
+ * `mode: 'agent'`, `access: 'workspace_write'` (so QA builds/tests can write
+ * temp/cache/git-ignored artifacts while `SharedRunner` enforces clean git
+ * state afterward); worker rework reuses the sticky thread only when `cwd`,
+ * `harness`, `access`, and `role` still match. A `subscription_window_exhausted`
  * diagnostic — on dispatch or on any poll — maps to `kind: 'quota'`
  * (`paused_limit` with the vendor's `resetsAt`).
  */
@@ -458,10 +459,15 @@ interface RunView {
 
 type ThreadAccess = 'readonly' | 'workspace_write';
 
+function isReadonly(turn: ProviderTurnRequest): boolean {
+  return turn.role === 'reviewer';
+}
+
 interface TrackedThread {
   cwd: string;
   harness: ClaudexorHarness;
   access: ThreadAccess;
+  role: ProviderTurnRole;
   busy: boolean;
   lastRunId: string | null;
 }
@@ -727,9 +733,9 @@ export class ClaudexorDriver implements ProviderDriver {
     const resolved = await this.resolveTurnTarget(turn, cwd);
     this.options.onTurnTarget?.(resolved);
     if (!base) throw new Error('claudexor daemon unavailable');
-    const review = isReview(turn);
-    const expectedAccess: ThreadAccess = review ? 'readonly' : 'workspace_write';
-    const expectedMode = review ? 'ask' : 'agent';
+    const readonlyTurn = isReadonly(turn);
+    const expectedAccess: ThreadAccess = readonlyTurn ? 'readonly' : 'workspace_write';
+    const expectedMode = readonlyTurn ? 'ask' : 'agent';
     const progress = trackProgress(turn, this.id, this.options.pulseIntervalMs);
     const polling = { failures: 0, cursorSupported: true };
     // What the daemon may be running: a thread, then a run inside it. The run is
@@ -763,6 +769,7 @@ export class ClaudexorDriver implements ProviderDriver {
           cwd,
           resolved.harness,
           expectedAccess,
+          turn.role,
           turn.signal,
         );
         if (check.reusable) {
@@ -802,6 +809,7 @@ export class ClaudexorDriver implements ProviderDriver {
         cwd,
         harness: resolved.harness,
         access: expectedAccess,
+        role: turn.role,
         busy: true,
         lastRunId: dispatched.previousRunId,
       });
@@ -966,11 +974,18 @@ export class ClaudexorDriver implements ProviderDriver {
     cwd: string,
     harness: ClaudexorHarness,
     access: ThreadAccess,
+    role: ProviderTurnRole,
     signal: AbortSignal | undefined,
   ): Promise<{ reusable: boolean; previousRunId: string | null }> {
     const known = this.threads.get(resumeThreadId);
     if (known) {
-      if (known.busy || known.cwd !== cwd || known.harness !== harness || known.access !== access) {
+      if (
+        known.busy ||
+        known.cwd !== cwd ||
+        known.harness !== harness ||
+        known.access !== access ||
+        known.role !== role
+      ) {
         return { reusable: false, previousRunId: null };
       }
       return { reusable: true, previousRunId: known.lastRunId };
