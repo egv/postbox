@@ -506,7 +506,7 @@ export interface SharedSessionRecord extends Omit<SharedRegisterInput, keyof Sha
 export interface SharedRequestRecord {
   tenantId: string;
   credentialId: string;
-  operation: SharedOperation;
+  operation: SharedOperation | 'assignment_failure';
   requestId: string;
   scopeId: string;
   correlationId: string;
@@ -569,6 +569,8 @@ export interface SharedRunRecord extends CrossCrewDeclarations {
   pausedByQuestionId?: string;
   qaReports?: QaVerificationReport[];
   deliveryPr?: DeliveryPullRequest;
+  /** Confirmed peer preparation changed an open PR; delivery must revalidate this revision. */
+  deliveryRevalidationSha?: string;
   /** Retained identities require readback before another create can be attempted. */
   deliveryWriteClaims?: string[];
   /** PR-only recovery state; verified entries fence delayed empty readbacks after cleanup. */
@@ -1082,6 +1084,13 @@ export interface SharedAssignmentRecord {
   invitationMessageId: string;
   confirmationMessageId?: string;
   recoveredByRequestId?: string;
+  /** Contributor-confirmed local cessation, separate from operator recovery proof. */
+  failure?: {
+    requestId: string;
+    failureClass: 'execution_rejected' | 'invalid_result' | 'workspace_unavailable';
+    localCessationConfirmed: true;
+    at: string;
+  };
 }
 export interface SharedOutcomeRecord {
   taskId: string;

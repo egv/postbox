@@ -1,3 +1,4 @@
+import { selectReworkBase } from './rework-base-authority';
 import { spawn } from 'node:child_process';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
@@ -36,8 +37,10 @@ import {
   maxRunCharterBytes,
   parsePoolInviteInput,
   poolInviteContract,
+  type PoolAssignmentFailureResult,
   type PoolGitStateInput,
   type PoolGitStateResult,
+  type PoolPeerPreparationRequirement,
   type PoolInviteCreated,
   type PoolJoinConfig,
   type PoolJoinResult,
@@ -79,10 +82,12 @@ import {
   type VerificationTargetIdentity,
 } from '../domain/shared';
 import type { Task } from '../domain/types';
+import type { CrossCrewDependency } from '../domain/cross-crew';
 import type {
   ContributorPoolNodeView,
   PoolInvite,
   ProviderDriverId,
+  PeerGitPreparation,
   QuotaWindowState,
 } from '../domain/wave1-types';
 import { hashToken } from '../http/auth';
@@ -113,6 +118,7 @@ import {
   type WaitingCandidateBaseAuthorityParams,
 } from './shared';
 import type { WakeupRegistry } from './wakeup';
+import { affectedCrossCrewDependencies } from './shared/shared-cross-crew-dependencies';
 
 type VerifiedIdentity = { githubUserId: string; githubLogin: string };
 
@@ -147,6 +153,13 @@ export interface PoolInvitesOptions {
     repository: SharedRepositoryIdentity,
   ): Promise<VerifiedIdentity | null>;
 }
+
+/** Assignment recovery needs shared authority and storage, without pool onboarding. */
+type PoolServiceOptions = Omit<
+  PoolInvitesOptions,
+  'coordinatorUrl' | 'binaryBaseUrl' | 'verifyGitHubIdentity'
+> &
+  Partial<Pick<PoolInvitesOptions, 'coordinatorUrl' | 'binaryBaseUrl' | 'verifyGitHubIdentity'>>;
 
 type StoredInvite = PoolInvite &
   Pick<SharedScopeRecord, 'scopeId' | 'installationId' | 'repositoryId'>;
@@ -221,6 +234,8 @@ function githubPublicationRemote({ owner, repository }: SharedRepositoryIdentity
 }
 
 const TERMINAL_RUN_STATES = new Set(['done', 'failed', 'stopped']);
+const COMPLETED_PLANNING_CONFLICT_NOTE =
+  ' Completed planning cannot authorize conflict repair; the run is paused for operator recovery.';
 const VBUNDLE_GIT_TIMEOUT_MS = 15_000;
 const VBUNDLE_GIT_MAX_STDERR_BYTES = 64 * 1024;
 const VBUNDLE_MAX_FILE_BYTES = 1024 * 1024;
@@ -388,9 +403,31 @@ async function verifyPublicationTip(
   previousTips: string[],
   config?: string,
 ): Promise<string> {
-  if (!/^[A-Za-z0-9_-]+$/.test(intent.runId))
+  const ancestry: Array<[string, string]> = [
+    [intent.baseSha, intent.reviewedSha],
+    [intent.reviewedSha, input.integratedSha],
+  ];
+  if (intent.integratedSha) ancestry.push([intent.integratedSha, input.integratedSha]);
+  return verifyRemoteRunTip(
+    remote,
+    intent.runId,
+    ancestry,
+    [input.integratedSha, ...previousTips],
+    config,
+  );
+}
+
+/** Verify receipts against the fetched remote, never a contributor's local repository. */
+async function verifyRemoteRunTip(
+  remote: string,
+  runId: string,
+  ancestry: Array<[string, string]>,
+  requiredTips: string[],
+  config?: string,
+): Promise<string> {
+  if (!/^[A-Za-z0-9_-]+$/.test(runId))
     throw new PostboxError('BAD_REQUEST', 'invalid Git run branch identifier');
-  const ref = `refs/heads/postbox/run-${intent.runId}`;
+  const ref = `refs/heads/postbox/run-${runId}`;
   const scratch = await mkdtemp(join(tmpdir(), 'postbox-confirm-'));
   try {
     let observed: string;
@@ -416,14 +453,10 @@ async function verifyPublicationTip(
     } catch {
       throw new PostboxError('EXTERNAL_UNAVAILABLE', 'could not verify the remote run branch');
     }
-    const ancestry: Array<[string, string]> = [
-      [intent.baseSha, intent.reviewedSha],
-      [intent.reviewedSha, input.integratedSha],
-      [input.integratedSha, observed],
-      ...previousTips.map((sha): [string, string] => [sha, observed]),
-    ];
-    if (intent.integratedSha) ancestry.push([intent.integratedSha, input.integratedSha]);
-    for (const [ancestor, descendant] of ancestry) {
+    for (const [ancestor, descendant] of [
+      ...ancestry,
+      ...requiredTips.map((sha): [string, string] => [sha, observed]),
+    ]) {
       if (!(await gitIsAncestor(scratch, ancestor, descendant).catch(() => false)))
         throw new PostboxError('CONFLICT', 'Git ancestry does not verify the publication receipt');
     }
@@ -823,8 +856,6 @@ function hasRole(
 const publicationColumns = `scope_id AS scopeId, crew_run_id AS runId, task_id AS taskId, attempt,
   assignment_id AS assignmentId, source_digest AS sourceDigest, base_sha AS baseSha,
   reviewed_sha AS reviewedSha, integrated_sha AS integratedSha, state, updated_at AS updatedAt`;
-const publicationKey = ({ runId, taskId, attempt }: PublicationTarget) =>
-  JSON.stringify([runId, taskId, attempt]);
 
 export class PoolInvitesService {
   private readonly tenantId: string;
@@ -834,27 +865,45 @@ export class PoolInvitesService {
     return this.options.verificationBundleRepoPath?.(scope);
   }
   private readonly storage: InviteStorage;
-  private readonly coordinatorUrl: string;
-  private readonly binaryBaseUrl: string;
-  private readonly binaryProtocol: string;
+  private readonly onboarding?: {
+    coordinatorUrl: string;
+    binaryBaseUrl: string;
+    binaryProtocol: string;
+    verifyGitHubIdentity: PoolInvitesOptions['verifyGitHubIdentity'];
+  };
   private readonly clock: Clock;
   private readonly reworkAffinityMs: number;
   private readonly quotaStates = new Map<string, QuotaWindowState>();
-  private readonly publications = new Map<string, PublicationRecord>();
-  private readonly attemptSources = new Map<string, AttemptSource>();
 
-  constructor(private readonly options: PoolInvitesOptions) {
+  constructor(private readonly options: PoolServiceOptions) {
     this.tenantId = `shared:${options.shared.collaborationId}`;
     this.clock = options.clock ?? systemClock;
     const affinity = options.reworkAffinitySeconds ?? 45;
     this.reworkAffinityMs =
       (Number.isFinite(affinity) ? Math.min(600, Math.max(0, affinity)) : 45) * 1000;
-    const coordinator = safeOrigin(options.coordinatorUrl);
-    if (coordinator.pathname !== '/') throw new Error('coordinator URL must be an origin');
-    this.coordinatorUrl = coordinator.origin;
-    const binaries = safeOrigin(options.binaryBaseUrl);
-    this.binaryBaseUrl = binaries.href.replace(/\/+$/, '');
-    this.binaryProtocol = binaries.protocol.slice(0, -1);
+    if (
+      options.coordinatorUrl !== undefined ||
+      options.binaryBaseUrl !== undefined ||
+      options.verifyGitHubIdentity !== undefined
+    ) {
+      if (
+        options.coordinatorUrl === undefined ||
+        options.binaryBaseUrl === undefined ||
+        options.verifyGitHubIdentity === undefined
+      )
+        throw new Error(
+          'pool onboarding requires coordinator URL, binary URL, and identity verifier',
+        );
+      const coordinator = safeOrigin(options.coordinatorUrl);
+      if (coordinator.pathname !== '/') throw new Error('coordinator URL must be an origin');
+      const binaries = safeOrigin(options.binaryBaseUrl);
+      this.onboarding = {
+        coordinatorUrl: coordinator.origin,
+        binaryBaseUrl: binaries.href.replace(/\/+$/, ''),
+        binaryProtocol: binaries.protocol.slice(0, -1),
+        verifyGitHubIdentity: options.verifyGitHubIdentity,
+      };
+    }
     if (options.database) {
       const sharesTransaction = options.store.transaction(
         () => options.database?.inTransaction === true,
@@ -872,9 +921,16 @@ export class PoolInvitesService {
     }
   }
 
+  private requireOnboarding() {
+    if (!this.onboarding)
+      throw new PostboxError('UNSUPPORTED_CAPABILITY', 'pool onboarding is not configured');
+    return this.onboarding;
+  }
+
   create(bearer: string | undefined, raw: unknown): PoolInviteCreated {
     const operator = this.operator(bearer);
     const input = parsePoolInviteInput(poolInviteContract.create.inputSchema, raw);
+    const onboarding = this.requireOnboarding();
     if (input.allowedCapabilities?.includes('qa')) {
       throw new PostboxError(
         'INVALID_BODY',
@@ -913,7 +969,7 @@ export class PoolInvitesService {
         installationId: scope.installationId,
         repositoryId: scope.repositoryId,
       });
-      const inviteUrl = `${this.coordinatorUrl}/join/${inviteCode}`;
+      const inviteUrl = `${onboarding.coordinatorUrl}/join/${inviteCode}`;
       this.options.store.afterCommit(() =>
         logger.info(
           {
@@ -1026,12 +1082,13 @@ export class PoolInvitesService {
 
   async join(raw: unknown): Promise<PoolJoinResult> {
     const input = parsePoolInviteInput(poolInviteContract.join.inputSchema, raw);
+    const onboarding = this.requireOnboarding();
     const candidate = this.redeemableInvite(input.inviteCode);
     const knownScope = this.inviteScope(candidate);
     const { installationId, repositoryId, owner, repository } = knownScope;
     let identity: VerifiedIdentity | null;
     try {
-      identity = await this.options.verifyGitHubIdentity(input.githubToken, {
+      identity = await onboarding.verifyGitHubIdentity(input.githubToken, {
         installationId,
         repositoryId,
         owner,
@@ -1154,7 +1211,7 @@ export class PoolInvitesService {
         );
       });
       const config: PoolJoinConfig = {
-        coordinatorUrl: this.coordinatorUrl,
+        coordinatorUrl: onboarding.coordinatorUrl,
         scopeId: scope.scopeId,
         repoScope: invite.repoScope,
         hostId: input.hostId,
@@ -1449,6 +1506,12 @@ export class PoolInvitesService {
   async gitState(bearer: string | undefined, raw: unknown): Promise<PoolGitStateResult> {
     let credential = this.credential(bearer);
     const input = parsePoolInviteInput(poolInviteContract.gitState.inputSchema, raw);
+    if (
+      input.action === 'prepare_peer' ||
+      input.action === 'confirm_peer' ||
+      input.action === 'conflict_peer'
+    )
+      return this.peerPreparation(bearer, input);
     const { database, store } = this.options;
     const runScope = (now: number) => {
       const { scope, allows } = this.contributorSession(credential, input, now);
@@ -1625,10 +1688,14 @@ export class PoolInvitesService {
           'existing task attempt Git pins conflict with preserved waiting candidate',
         );
       }
-      const previousTaskAttemptGit =
-        wc.workAttempt > 0
-          ? store.getTaskAttemptGit(this.tenantId, input.runId, wc.taskId, wc.workAttempt - 1)
-          : undefined;
+      const previousReworkBase = selectReworkBase(
+        store,
+        this.tenantId,
+        input.runId,
+        wc.taskId,
+        wc.workAttempt,
+      );
+      const previousTaskAttemptGit = previousReworkBase?.git;
       const baseAuthParams: WaitingCandidateBaseAuthorityParams = {
         tenantId: this.tenantId,
         scope: structuredClone(scope),
@@ -1639,6 +1706,7 @@ export class PoolInvitesService {
         previousTaskAttemptGit: previousTaskAttemptGit
           ? structuredClone(previousTaskAttemptGit)
           : undefined,
+        previousReworkBinding: structuredClone(previousReworkBase?.binding),
       };
       if (evaluateWaitingCandidateBaseAuthoritySync(baseAuthParams) === 'unauthorized') {
         throw new PostboxError(
@@ -1692,13 +1760,7 @@ export class PoolInvitesService {
                 integratedSha: existingTaskGit.integratedSha,
               }
             : null,
-          previousTaskAttemptGit: previousTaskAttemptGit
-            ? {
-                baseSha: previousTaskAttemptGit.baseSha,
-                reviewedSha: previousTaskAttemptGit.reviewedSha,
-                integratedSha: previousTaskAttemptGit.integratedSha,
-              }
-            : null,
+          previousReworkBase: previousReworkBase ?? null,
           existingAttemptGit: existingAttemptGit
             ? {
                 assignmentId: existingAttemptGit.assignmentId,
@@ -1816,9 +1878,21 @@ export class PoolInvitesService {
       }
 
       const result: PoolGitStateResult = {
-        run: pin ? { baseBranch: pin.baseBranch, baseSha: pin.baseSha } : null,
+        run: pin
+          ? {
+              baseBranch: pin.baseBranch,
+              baseSha: pin.baseSha,
+              integrationBranch: pin.integrationBranch,
+              integrationSha: pin.integrationSha,
+            }
+          : null,
         previousReviewedSha: null,
         previousEvidence: null,
+        preparationRequirements: this.peerPreparationRequirements(
+          scope,
+          input.runId,
+          'taskId' in input ? input.taskId : undefined,
+        ),
       };
       if (input.action === 'record_attempt') {
         const { assignment } = this.currentAssignment(credential, input, now.getTime());
@@ -1854,26 +1928,22 @@ export class PoolInvitesService {
         }
       }
       if (input.action === 'get_rework') {
-        const { assignment, task, coordination } = this.currentAssignment(
-          credential,
-          input,
-          now.getTime(),
-        );
+        const { assignment, task } = this.currentAssignment(credential, input, now.getTime());
         if (assignment.kind !== 'work' || !task) throw staleAssignment();
-        const target = { ...input, attempt: input.attempt - 1 };
-        const outcome = currentOutcome(coordination, { ...task, attempt: target.attempt });
-        if (outcome?.sourceDigest) {
-          const recorded = this.getAttemptSource(target);
-          const publication = this.getPublication(target);
-          if (
-            recorded?.assignmentId === outcome.assignmentId &&
-            recorded.sourceDigest === outcome.sourceDigest
-          )
-            result.previousReviewedSha = recorded.reviewedSha;
-          else if (publication?.sourceDigest === outcome.sourceDigest)
-            result.previousReviewedSha = publication.reviewedSha;
+        result.previousAttempt = null;
+        const selected = selectReworkBase(
+          store,
+          this.tenantId,
+          input.runId,
+          task.id,
+          input.attempt,
+        );
+        if (selected) {
+          const { git, outcome } = selected;
+          result.previousAttempt = git.attempt;
+          result.previousReviewedSha = git.reviewedSha;
           result.previousEvidence = {
-            sourceDigest: outcome.sourceDigest,
+            sourceDigest: outcome.sourceDigest!,
             artifacts: outcome.artifacts.filter(({ shareWithTaskIds }) =>
               shareWithTaskIds.includes(task.id),
             ),
@@ -1888,17 +1958,361 @@ export class PoolInvitesService {
     return this.options.store.getRunGitState(this.tenantId, runId);
   }
 
-  private getAttemptSource(target: PublicationTarget): AttemptSource | undefined {
-    const { database } = this.options;
-    return database
-      ? database
-          .prepare<[string, string, string, number], AttemptSource>(
-            `SELECT s.assignment_id AS assignmentId, s.source_digest AS sourceDigest, g.reviewed_sha AS reviewedSha
-           FROM pool_attempt_source s JOIN task_attempt_git g USING (tenant_id, crew_run_id, task_id, attempt)
-           WHERE s.tenant_id = ? AND s.crew_run_id = ? AND s.task_id = ? AND s.attempt = ?`,
+  private peerPreparationRequirements(
+    scope: SharedScopeRecord,
+    runId: string,
+    taskId?: string,
+  ): PoolPeerPreparationRequirement[] {
+    const { store } = this.options;
+    const metadata = store.getSharedRun(this.tenantId, runId)!;
+    const task = taskId === undefined ? undefined : store.getTask(this.tenantId, taskId);
+    if (taskId !== undefined && (!task || task.crewRunId !== runId))
+      throw new PostboxError('NOT_FOUND', 'task not found in the scoped run');
+    const pin = this.getRunPin(runId);
+    return affectedCrossCrewDependencies(store, metadata, scope, task)
+      .filter((dep) => dep.state === 'satisfied' && dep.gitMode === 'rebase_onto_peer')
+      .map((dep) => {
+        const receipt = pin?.peerPreparations?.find(
+          (entry) =>
+            entry.depId === dep.depId &&
+            entry.satisfiedSha === dep.satisfiedSha &&
+            (entry.state === 'confirmed' || entry.expectedIntegrationSha === pin.integrationSha),
+        );
+        return {
+          depId: dep.depId,
+          upstreamRunId: dep.upstreamRunId,
+          ...(dep.dependentTaskId === undefined ? {} : { dependentTaskId: dep.dependentTaskId }),
+          ...(dep.satisfiedSha === undefined ? {} : { satisfiedSha: dep.satisfiedSha }),
+          ...(dep.satisfiedBranch === undefined ? {} : { satisfiedBranch: dep.satisfiedBranch }),
+          ...(pin
+            ? { expectedIntegrationSha: receipt?.expectedIntegrationSha ?? pin.integrationSha }
+            : {}),
+          state: receipt?.state ?? 'required',
+          ...(receipt?.integratedSha ? { integratedSha: receipt.integratedSha } : {}),
+          ...(receipt?.conflictingPaths ? { conflictingPaths: receipt.conflictingPaths } : {}),
+        };
+      });
+  }
+
+  private peerPreparationResult(scope: SharedScopeRecord, runId: string): PoolGitStateResult {
+    const pin = this.getRunPin(runId)!;
+    return {
+      run: {
+        baseBranch: pin.baseBranch,
+        baseSha: pin.baseSha,
+        integrationBranch: pin.integrationBranch,
+        integrationSha: pin.integrationSha,
+      },
+      previousReviewedSha: null,
+      previousEvidence: null,
+      preparationRequirements: this.peerPreparationRequirements(scope, runId),
+    };
+  }
+
+  private wakePeerPreparation(scopeId: string, metadata: SharedRunRecord): void {
+    const { store, wakeup } = this.options;
+    store.afterCommit(() => {
+      if (metadata.coordination) wakeup?.signal(metadata.coordination.coordinatorActorId);
+      for (const session of store.listSharedSessions(this.tenantId, scopeId))
+        wakeup?.signal(session.actorId);
+    });
+  }
+
+  private recordPeerPreparationConflict(
+    scope: SharedScopeRecord,
+    metadata: SharedRunRecord,
+    dependency: CrossCrewDependency,
+    preparation: PeerGitPreparation,
+    decision?: { key: string; summary: string },
+  ): void {
+    const summary =
+      decision?.summary ??
+      `Git preparation conflict for dependency ${dependency.depId}: ${preparation.conflictingPaths!.join(', ')}`.slice(
+        0,
+        4096,
+      );
+    const decisionKey = decision?.key ?? `git-preparation:${dependency.depId}`;
+    metadata.reconciliation ??= { decisions: {} };
+    metadata.reconciliation.decisions[decisionKey] = summary;
+    // Queue durable coordination input so waking planners leads to replanning.
+    // Both the bulletin and its decision summary are bounded.
+    const bulletin = {
+      bulletinId: newId(),
+      scopeId: scope.scopeId,
+      sourceRunId: dependency.upstreamRunId,
+      targetRunId: metadata.runId,
+      kind: 'merge_conflict_detected' as const,
+      summary: summary.slice(0, 1024),
+      paths: preparation.conflictingPaths!.filter((path) => path.length <= 128).slice(0, 8),
+      createdAt: preparation.updatedAt,
+    };
+    metadata.pendingBulletins = [
+      ...(metadata.pendingBulletins ?? metadata.bulletins?.entries ?? []),
+      bulletin,
+    ];
+    const run = this.options.store.getCrewRun(this.tenantId, metadata.runId);
+    if (
+      run &&
+      (run.state === 'done' || metadata.planningState === 'complete') &&
+      metadata.deliveryPr &&
+      !metadata.deliveryPr.mergedAt &&
+      !metadata.deliveryPr.closedAt
+    ) {
+      // Completed planning cannot authorize a repair from a bulletin-only turn.
+      // The scheduler may already have reopened this run to trigger preparation;
+      // pause both paths for explicit operator recovery without reviving old leases.
+      this.options.store.updateCrewRun({
+        ...run,
+        state: 'paused',
+        updatedAt: preparation.updatedAt,
+      });
+      metadata.stage = 'in_dev';
+      metadata.ownerNeeded = true;
+      metadata.waitReason = 'waiting_on_operator_triage';
+      metadata.reconciliation.decisions[decisionKey] = summary + COMPLETED_PLANNING_CONFLICT_NOTE;
+    }
+    this.options.store.putSharedRun(metadata);
+    this.wakePeerPreparation(scope.scopeId, metadata);
+  }
+
+  private async peerPreparation(
+    bearer: string | undefined,
+    input: Extract<
+      PoolGitStateInput,
+      { action: 'prepare_peer' | 'confirm_peer' | 'conflict_peer' }
+    >,
+  ): Promise<PoolGitStateResult> {
+    const { store } = this.options;
+    const read = () => {
+      const { scope, allows } = this.contributorSession(
+        this.credential(bearer),
+        input,
+        this.clock.now().getTime(),
+      );
+      if (!allows('planner') && !allows('worker') && !allows('reviewer'))
+        throw new PostboxError('FORBIDDEN', 'planning, work, or review authority required');
+      const metadata = store.getSharedRun(this.tenantId, input.runId);
+      const run = store.getCrewRun(this.tenantId, input.runId);
+      if (metadata?.scopeId !== scope.scopeId || !run)
+        throw new PostboxError('NOT_FOUND', 'run not found in the scoped pool');
+      // Completed runs may acquire a late peer dependency while their delivery PR is open.
+      if (metadata.reconciliation?.blocked || ['failed', 'stopped'].includes(run.state))
+        throw new PostboxError('CONFLICT', 'run is unavailable for Git preparation');
+      if (
+        input.action === 'conflict_peer' &&
+        run.state === 'done' &&
+        (!metadata.deliveryPr || metadata.deliveryPr.mergedAt || metadata.deliveryPr.closedAt)
+      )
+        throw new PostboxError('CONFLICT', 'completed run has no open delivery to recover');
+      const dependency = store.getCrossCrewDependency(this.tenantId, scope.scopeId, input.depId);
+      if (
+        !dependency ||
+        dependency.dependentRunId !== input.runId ||
+        dependency.gitMode !== 'rebase_onto_peer' ||
+        dependency.state !== 'satisfied' ||
+        dependency.satisfiedSha !== input.satisfiedSha
+      )
+        throw new PostboxError('CONFLICT', 'matching satisfied peer dependency required');
+      const pin = this.getRunPin(input.runId);
+      if (!pin) throw new PostboxError('CONFLICT', 'pinned run required for Git preparation');
+      const existing = pin.peerPreparations?.find((entry) => entry.depId === input.depId);
+      if (
+        existing?.state === 'confirmed' &&
+        existing.satisfiedSha === input.satisfiedSha &&
+        existing.expectedIntegrationSha !== input.expectedIntegrationSha
+      )
+        throw new PostboxError('CONFLICT', 'peer preparation is already confirmed for another tip');
+      const receipt =
+        existing?.satisfiedSha === input.satisfiedSha &&
+        existing.expectedIntegrationSha === input.expectedIntegrationSha
+          ? existing
+          : undefined;
+      if (input.action !== 'prepare_peer' && !receipt)
+        throw new PostboxError('CONFLICT', 'matching peer preparation required');
+      if (receipt?.state !== 'confirmed' && pin.integrationSha !== input.expectedIntegrationSha)
+        throw new PostboxError('CONFLICT', 'downstream integration tip changed before preparation');
+      return {
+        scope,
+        metadata,
+        dependency,
+        pin,
+        receipt,
+        tips: this.publicationHistory(input.runId),
+      };
+    };
+    if (input.action !== 'confirm_peer')
+      return store.transaction(() => {
+        const { scope, metadata, dependency, pin, receipt } = read();
+        if (input.action === 'conflict_peer' && input.rework) {
+          const rework = input.rework;
+          const { assignment, task } = this.currentAssignment(
+            this.credential(bearer),
+            { ...input, ...rework },
+            this.clock.now().getTime(),
+          );
+          if (assignment.kind !== 'work' || !task) throw staleAssignment();
+          const selected = selectReworkBase(
+            store,
+            this.tenantId,
+            input.runId,
+            task.id,
+            rework.attempt,
+          );
+          if (
+            receipt?.state !== 'confirmed' ||
+            pin.integrationSha !== rework.integrationSha ||
+            selected?.git.attempt !== rework.previousAttempt ||
+            selected.git.reviewedSha !== rework.previousReviewedSha ||
+            !affectedCrossCrewDependencies(store, metadata, scope, task).some(
+              (entry) => entry.depId === dependency.depId,
+            )
           )
-          .get(this.tenantId, target.runId, target.taskId, target.attempt)
-      : this.attemptSources.get(publicationKey(target));
+            throw new PostboxError('CONFLICT', 'current reviewed rework and peer history required');
+          const paths = [...input.conflictingPaths].sort();
+          const binding = {
+            depId: dependency.depId,
+            upstreamRunId: dependency.upstreamRunId,
+            satisfiedSha: input.satisfiedSha,
+            expectedIntegrationSha: input.expectedIntegrationSha,
+            taskId: task.id,
+            attempt: rework.attempt,
+            previousAttempt: rework.previousAttempt,
+            previousReviewedSha: rework.previousReviewedSha,
+            integrationSha: rework.integrationSha,
+          };
+          const key = `git-preparation-rework:${dependency.depId}:${task.id}:${rework.attempt}:${hashToken(canonicalCrewPayload(binding))}`;
+          const summary =
+            `Git preparation conflict for rework ${task.id} attempt ${rework.attempt} against dependency ${dependency.depId} (${hashToken(canonicalCrewPayload(paths))}): ${paths.join(', ')}`.slice(
+              0,
+              4096,
+            );
+          const prior = metadata.reconciliation?.decisions[key];
+          if (
+            prior !== undefined &&
+            prior !== summary &&
+            prior !== summary + COMPLETED_PLANNING_CONFLICT_NOTE
+          )
+            throw new PostboxError(
+              'CONFLICT',
+              'rework conflict evidence changed for the same history',
+            );
+          if (prior === undefined)
+            this.recordPeerPreparationConflict(
+              scope,
+              metadata,
+              dependency,
+              { ...receipt, conflictingPaths: paths, updatedAt: this.clock.now().toISOString() },
+              { key, summary },
+            );
+          // The run-level peer merge succeeded. Only the new work attempt needs
+          // replanning; retain its confirmed history and all prior work outcomes.
+          return this.peerPreparationResult(scope, input.runId);
+        }
+        if (input.action === 'prepare_peer' && receipt)
+          return this.peerPreparationResult(scope, input.runId);
+        if (receipt?.state === 'confirmed')
+          throw new PostboxError('CONFLICT', 'peer preparation already confirmed');
+        const conflictingPaths =
+          input.action === 'conflict_peer' ? [...input.conflictingPaths].sort() : undefined;
+        if (
+          receipt?.state === 'conflict' &&
+          canonicalCrewPayload(receipt.conflictingPaths) === canonicalCrewPayload(conflictingPaths)
+        )
+          return this.peerPreparationResult(scope, input.runId);
+        const preparation: PeerGitPreparation = {
+          depId: input.depId,
+          satisfiedSha: input.satisfiedSha,
+          expectedIntegrationSha: input.expectedIntegrationSha,
+          state: input.action === 'prepare_peer' ? 'prepared' : 'conflict',
+          ...(conflictingPaths ? { conflictingPaths } : {}),
+          updatedAt: this.clock.now().toISOString(),
+        };
+        store.upsertRunGitState({
+          ...pin,
+          peerPreparations: [
+            ...(pin.peerPreparations ?? []).filter((entry) => entry.depId !== input.depId),
+            preparation,
+          ],
+          updatedAt: preparation.updatedAt,
+        });
+        if (preparation.state === 'conflict')
+          this.recordPeerPreparationConflict(scope, metadata, dependency, preparation);
+        return this.peerPreparationResult(scope, input.runId);
+      });
+
+    const before = store.transaction(read);
+    if (
+      before.receipt?.state === 'confirmed' &&
+      before.receipt.integratedSha !== input.integratedSha
+    )
+      throw new PostboxError('CONFLICT', 'peer confirmation does not match the recorded revision');
+    const observed = await verifyRemoteRunTip(
+      await this.verifiedPublicationRemote(before.scope),
+      input.runId,
+      [
+        [input.satisfiedSha, input.integratedSha],
+        [input.expectedIntegrationSha, input.integratedSha],
+      ],
+      [input.integratedSha, ...before.tips],
+      this.options.publicationGitConfig,
+    );
+    return store.transaction(() => {
+      const current = read();
+      // Recheck authority and history after asynchronous remote verification.
+      if (
+        current.scope.revision !== before.scope.revision ||
+        canonicalCrewPayload(current.dependency) !== canonicalCrewPayload(before.dependency) ||
+        canonicalCrewPayload(current.pin) !== canonicalCrewPayload(before.pin) ||
+        canonicalCrewPayload(current.tips) !== canonicalCrewPayload(before.tips)
+      )
+        throw new PostboxError('CONFLICT', 'Git preparation authority changed during verification');
+      const { scope, metadata, pin, receipt } = current;
+      const pr = metadata.deliveryPr;
+      const revalidateDelivery =
+        pr &&
+        !pr.mergedAt &&
+        !pr.closedAt &&
+        pr.headBranch === pin.integrationBranch &&
+        pr.headSha !== observed;
+      if (receipt!.state === 'confirmed' && pin.integrationSha === observed && !revalidateDelivery)
+        return this.peerPreparationResult(scope, input.runId);
+      const at = this.clock.now().toISOString();
+      const preparation: PeerGitPreparation =
+        receipt!.state === 'confirmed'
+          ? receipt!
+          : { ...receipt!, state: 'confirmed', integratedSha: input.integratedSha, updatedAt: at };
+      delete preparation.conflictingPaths;
+      store.upsertRunGitState({
+        ...pin,
+        integrationSha: observed,
+        peerPreparations: [
+          ...(pin.peerPreparations ?? []).filter((entry) => entry.depId !== input.depId),
+          preparation,
+        ],
+        updatedAt: at,
+      });
+      if (metadata.reconciliation?.decisions[`git-preparation:${input.depId}`]) {
+        delete metadata.reconciliation.decisions[`git-preparation:${input.depId}`];
+      }
+      if (revalidateDelivery) {
+        metadata.deliveryPr = { ...pr, headSha: observed, updatedAt: at };
+        delete metadata.deliveryPr.ciRerunHeadSha;
+        // Keep the existing PR, but never merge a revision using its predecessor's QA.
+        metadata.deliveryRevalidationSha = observed;
+      }
+      store.putSharedRun(metadata);
+      this.wakePeerPreparation(scope.scopeId, metadata);
+      return this.peerPreparationResult(scope, input.runId);
+    });
+  }
+
+  private getAttemptSource(target: PublicationTarget): AttemptSource | undefined {
+    return this.options.store.getAttemptSource(
+      this.tenantId,
+      target.runId,
+      target.taskId,
+      target.attempt,
+    );
   }
 
   private recordAttemptSource(
@@ -1922,13 +2336,10 @@ export class PoolInvitesService {
         rescueRef: existing?.rescueRef ?? null,
         updatedAt: at,
       });
-      store.afterCommit(() =>
-        this.attemptSources.set(publicationKey(target), {
-          assignmentId,
-          sourceDigest,
-          reviewedSha,
-        }),
-      );
+      store.putAttemptSource(this.tenantId, runId, taskId, attempt, {
+        assignmentId,
+        sourceDigest,
+      });
       return;
     }
     const row = {
@@ -2049,9 +2460,11 @@ export class PoolInvitesService {
           )
           .all(this.tenantId, runId)
           .map(({ sha }) => sha)
-      : [...this.publications.values()].flatMap((entry) =>
-          entry.runId === runId && entry.integratedSha ? [entry.integratedSha] : [],
-        );
+      : this.options.store
+          .listPublications(this.tenantId)
+          .flatMap((entry) =>
+            entry.runId === runId && entry.integratedSha ? [entry.integratedSha] : [],
+          );
     return [...new Set(tracked ? [tracked, ...receipts] : receipts)].sort();
   }
 
@@ -2285,15 +2698,12 @@ export class PoolInvitesService {
   }
 
   private getPublication(target: PublicationTarget): PublicationRecord | undefined {
-    const { database } = this.options;
-    return database
-      ? database
-          .prepare<[string, string, string, number], PublicationRecord>(
-            `SELECT ${publicationColumns} FROM pool_publication_intent
-            WHERE tenant_id = ? AND crew_run_id = ? AND task_id = ? AND attempt = ?`,
-          )
-          .get(this.tenantId, target.runId, target.taskId, target.attempt)
-      : this.publications.get(publicationKey(target));
+    return this.options.store.getPublication(
+      this.tenantId,
+      target.runId,
+      target.taskId,
+      target.attempt,
+    );
   }
 
   private pendingPublications(scopeId: string): PublicationRecord[] {
@@ -2305,9 +2715,9 @@ export class PoolInvitesService {
             WHERE tenant_id = ? AND scope_id = ? AND state = 'intent' ORDER BY crew_run_id, task_id, attempt`,
           )
           .all(this.tenantId, scopeId)
-      : [...this.publications.values()].filter(
-          (entry) => entry.scopeId === scopeId && entry.state === 'intent',
-        );
+      : this.options.store
+          .listPublications(this.tenantId)
+          .filter((entry) => entry.scopeId === scopeId && entry.state === 'intent');
   }
 
   private savePublication(record: PublicationRecord, sourceAttempt?: number): void {
@@ -2345,7 +2755,7 @@ export class PoolInvitesService {
         rescueRef: existing?.rescueRef ?? null,
         updatedAt,
       });
-      store.afterCommit(() => this.publications.set(publicationKey(record), record));
+      store.putPublication(this.tenantId, record);
       return;
     }
     const row = { ...record, tenantId: this.tenantId, gitAttempt };
@@ -2386,8 +2796,135 @@ export class PoolInvitesService {
       .run(row);
   }
 
+  reportAssignmentFailure(bearer: string | undefined, raw: unknown): PoolAssignmentFailureResult {
+    const { store, wakeup } = this.options;
+    return store.transaction(() => {
+      const credential = this.credential(bearer);
+      const input = parsePoolInviteInput(poolInviteContract.assignmentFailure.inputSchema, raw);
+      const now = this.clock.now();
+      const at = now.toISOString();
+      const authority = this.contributorSession(credential, input, now.getTime());
+      const fingerprint = createHash('sha256')
+        .update(
+          canonicalCrewPayload({
+            userId: credential.userId,
+            poolId: credential.poolId,
+            input: { ...input, contractVersion: '1.0', correlationId: undefined },
+          }),
+        )
+        .digest('hex');
+      const previous = store.getSharedRequest(
+        this.tenantId,
+        credential.id,
+        'assignment_failure',
+        input.requestId,
+      );
+      if (previous) {
+        if (previous.fingerprint !== fingerprint)
+          throw new PostboxError('CONFLICT', 'request ID reused with changed payload');
+        // A receipt survives subsequent target progress, but never revoked session,
+        // role, or workspace authority. The fingerprint binds the old lease token.
+        const assignment = store
+          .getSharedRun(this.tenantId, input.runId)
+          ?.coordination?.assignments.find((entry) => entry.assignmentId === input.assignmentId);
+        if (
+          !assignment ||
+          assignment.kind !== input.kind ||
+          assignment.sessionId !== authority.session.sessionId ||
+          assignment.generation !== authority.session.generation ||
+          assignment.hostId !== authority.session.hostId ||
+          assignment.agentId !== authority.session.agentId
+        )
+          throw staleAssignment();
+        if (
+          !authority.allows(assignmentRoles[input.kind]) ||
+          !authority.session.workspaceIds.includes(assignment.workspaceId) ||
+          ![credential.workspaces, authority.grant.workspaces].every((workspaces) =>
+            workspaces.some(
+              (workspace) =>
+                workspace.id === assignment.workspaceId &&
+                workspace.repositoryId === authority.scope.repositoryId,
+            ),
+          )
+        )
+          throw new PostboxError('FORBIDDEN', 'assignment role or workspace is no longer granted');
+        return structuredClone(previous.response) as PoolAssignmentFailureResult;
+      }
+      const context = this.currentAssignment(
+        credential,
+        input.kind === 'qa' ? { ...input, taskId: input.runId, attempt: input.qaAttempt } : input,
+        now.getTime(),
+      );
+      const { assignment, coordination, metadata, scope } = context;
+      if (
+        assignment.kind !== input.kind ||
+        (input.kind === 'review'
+          ? assignment.sourceDigest !== input.sourceDigest ||
+            assignment.checksDigest !== input.checksDigest
+          : assignment.reviewedIntegrationSha !== input.reviewedIntegrationSha) ||
+        coordination.quarantines.some((entry) => entry.assignmentId === assignment.assignmentId)
+      )
+        throw staleAssignment();
+      const correlationId = input.correlationId ?? newCorrelationId();
+      const { replacementInvitationMessageId } = this.releaseAssignment(
+        credential,
+        context,
+        correlationId,
+        at,
+        'local assignment failure',
+      );
+      if (!replacementInvitationMessageId)
+        throw new PostboxError('INTERNAL', 'assignment failure replacement missing');
+      assignment.failure = {
+        requestId: input.requestId,
+        failureClass: input.failureClass,
+        localCessationConfirmed: input.localCessationConfirmed,
+        at,
+      };
+      const response: PoolAssignmentFailureResult = {
+        assignmentId: assignment.assignmentId,
+        requestId: input.requestId,
+        failureClass: input.failureClass,
+        retryCost: 0,
+        replacementInvitationMessageId,
+        ...(input.kind === 'review'
+          ? {
+              kind: input.kind,
+              taskId: input.taskId,
+              attempt: input.attempt,
+              sourceDigest: input.sourceDigest,
+              checksDigest: input.checksDigest,
+            }
+          : {
+              kind: input.kind,
+              qaAttempt: input.qaAttempt,
+              reviewedIntegrationSha: input.reviewedIntegrationSha,
+            }),
+      };
+      store.putSharedRun(metadata);
+      store.putSharedRequest({
+        tenantId: this.tenantId,
+        credentialId: credential.id,
+        operation: 'assignment_failure',
+        requestId: input.requestId,
+        scopeId: scope.scopeId,
+        correlationId,
+        userId: credential.userId,
+        poolId: credential.poolId,
+        createdAt: at,
+        fingerprint,
+        response,
+      });
+      store.afterCommit(() => {
+        for (const candidate of store.listSharedSessions(this.tenantId, scope.scopeId))
+          wakeup?.signal(candidate.actorId);
+      });
+      return response;
+    });
+  }
+
   releaseQuota(bearer: string | undefined, raw: unknown): PoolQuotaReleaseResult {
-    const { store, bus, wakeup } = this.options;
+    const { store, wakeup } = this.options;
     return store.transaction(() => {
       const credential = this.credential(bearer);
       const input = parsePoolInviteInput(poolInviteContract.quotaRelease.inputSchema, raw);
@@ -2396,150 +2933,19 @@ export class PoolInvitesService {
         throw new PostboxError('BAD_REQUEST', 'invalid quota reset time');
       const now = this.clock.now();
       const at = now.toISOString();
-      const { scope, session, metadata, coordination, assignment, task, member, invitation } =
-        this.currentAssignment(credential, input, now.getTime());
-      if (!bus)
-        throw new PostboxError(
-          'UNSUPPORTED_CAPABILITY',
-          'coordinator quota release is unavailable',
-        );
-      const work = assignment.kind === 'work' && task;
-      const qa = assignment.kind === 'qa';
+      const context = this.currentAssignment(credential, input, now.getTime());
+      const { scope, session, metadata, assignment } = context;
+      const correlationId = input.correlationId ?? newCorrelationId();
+      const { taskState, planningState } = this.releaseAssignment(
+        credential,
+        context,
+        correlationId,
+        at,
+        'provider quota release',
+      );
       const coordinationAssignment = assignment.kind === 'coordination';
       const bulletinCoordination =
         coordinationAssignment && assignment.coordinationKind === 'bulletin';
-      const taskState = work
-        ? this.workCanResume(
-            task,
-            metadata.taskLabels[task.id]!.integration,
-            coordination,
-            metadata.requiredChecks ?? scope.requiredChecks,
-            scope.reviewIndependence,
-          )
-          ? 'ready'
-          : 'blocked'
-        : ('completed' as const);
-      const planningState = metadata.planningState === 'planned' ? 'planned' : 'queued';
-      const role = assignmentRoles[assignment.kind];
-      const mailbox =
-        role === 'planner' ? coordination.coordinatorActorId : scope.mailboxes?.[role];
-      if (!mailbox || mailbox !== invitation.mailboxActorId) throw staleAssignment();
-
-      assignment.state = 'fenced';
-      assignment.updatedAt = at;
-      invitation.state = 'retired';
-      invitation.retirementReason = 'provider quota release';
-      for (const [messageId, actorId] of [
-        [invitation.messageId, mailbox],
-        [assignment.confirmationMessageId, member.id],
-      ] as const) {
-        if (!messageId) continue;
-        const delivery = store.getDeliveryForMessageAndRecipient(this.tenantId, messageId, actorId);
-        if (delivery?.state === 'pending') store.setDeliveryState(delivery.id, 'aged_out', null);
-      }
-      if (
-        !coordination.assignments.some(
-          (other) =>
-            other.memberId === member.id && (other.state === 'active' || other.state === 'suspect'),
-        )
-      ) {
-        store.releaseHeldReservationsByHolder(member.id, at);
-        store.updateCrewMember({
-          ...member,
-          state: 'finished',
-          currentActivity: 'provider quota release',
-        });
-      }
-      if (work) store.updateTask({ ...work, state: taskState, claimedBy: null, updatedAt: at });
-      if (assignment.kind === 'planning') metadata.planningState = planningState;
-      if (coordinationAssignment) restoreBulletins(metadata, assignment);
-
-      const correlationId = input.correlationId ?? newCorrelationId();
-      if (taskState !== 'blocked') {
-        const target = coordinationAssignment
-          ? bulletinCoordination
-            ? {
-                coordinationKind: 'bulletin' as const,
-                bulletinBatch: pendingBulletinBatch(metadata)!,
-              }
-            : { pactId: assignment.pactId, pactRound: assignment.pactRound }
-          : qa
-            ? {
-                attempt: assignment.attempt,
-                reviewedIntegrationSha: assignment.reviewedIntegrationSha,
-              }
-            : task
-              ? {
-                  taskId: task.id,
-                  attempt: task.attempt,
-                  ...(work
-                    ? {}
-                    : {
-                        sourceDigest: invitation.sourceDigest,
-                        checksDigest: invitation.checksDigest,
-                      }),
-                }
-              : { planningAttempt: metadata.planningAttempt };
-        const label = task && metadata.taskLabels[task.id]!;
-        const kind = coordinationAssignment
-          ? 'coordination_request'
-          : qa
-            ? 'qa_available'
-            : !task
-              ? 'planning_request'
-              : work
-                ? 'work_available'
-                : 'review_available';
-        const sent = sharedServiceAccess(
-          {
-            credentialId: credential.id,
-            userId: credential.userId,
-            poolId: credential.poolId,
-            tenantId: this.tenantId,
-          },
-          scope.scopeId,
-          'claim',
-        )(() =>
-          bus.send(
-            { tenantId: this.tenantId, actorId: coordination.coordinatorActorId },
-            {
-              destKind: 'actor',
-              dest: mailbox,
-              type: 'event',
-              correlationId,
-              body: {
-                scopeId: scope.scopeId,
-                runId: metadata.runId,
-                kind,
-                summary: label
-                  ? label.title
-                  : coordinationAssignment
-                    ? bulletinCoordination
-                      ? 'Review peer bulletins'
-                      : 'Respond to peer pact'
-                    : qa
-                      ? 'Verify integrated run'
-                      : 'Scoped planning',
-                createdAt: at,
-                ...(qa
-                  ? { capabilities: [] }
-                  : label
-                    ? { capabilities: work ? label.capabilities : label.reviewCapabilities }
-                    : {}),
-                ...target,
-              },
-            },
-          ),
-        );
-        coordination.invitations.push({
-          messageId: sent.messageId,
-          mailboxActorId: mailbox,
-          kind: assignment.kind,
-          state: 'active',
-          eligibilityGeneration: ++coordination.invitationGeneration,
-          ...target,
-        });
-      }
       const prior = this.quotaState(session.poolId, input.provider);
       const quota = {
         provider: input.provider,
@@ -2587,6 +2993,176 @@ export class PoolInvitesService {
             : { planningAttempt: metadata.planningAttempt, planningState }),
       };
     });
+  }
+
+  private releaseAssignment(
+    credential: SharedCredential,
+    context: ReturnType<PoolInvitesService['currentAssignment']>,
+    correlationId: string,
+    at: string,
+    reason: string,
+  ) {
+    const { store, bus } = this.options;
+    const { scope, metadata, coordination, assignment, task, member, invitation } = context;
+    if (!bus)
+      throw new PostboxError(
+        'UNSUPPORTED_CAPABILITY',
+        'coordinator assignment release is unavailable',
+      );
+    const work = assignment.kind === 'work' && task;
+    const qa = assignment.kind === 'qa';
+    const coordinationAssignment = assignment.kind === 'coordination';
+    const bulletinCoordination =
+      coordinationAssignment && assignment.coordinationKind === 'bulletin';
+    const taskState: 'ready' | 'blocked' | 'completed' = work
+      ? this.workCanResume(
+          task,
+          metadata.taskLabels[task.id]!.integration,
+          coordination,
+          metadata.requiredChecks ?? scope.requiredChecks,
+          scope.reviewIndependence,
+        )
+        ? 'ready'
+        : 'blocked'
+      : ('completed' as const);
+    const planningState: 'planned' | 'queued' =
+      metadata.planningState === 'planned' ? 'planned' : 'queued';
+    const role = assignmentRoles[assignment.kind];
+    const mailbox = role === 'planner' ? coordination.coordinatorActorId : scope.mailboxes?.[role];
+    if (!mailbox || mailbox !== invitation.mailboxActorId) throw staleAssignment();
+
+    assignment.state = 'fenced';
+    assignment.updatedAt = at;
+    const retired = coordination.invitations.filter(
+      (entry) =>
+        entry.messageId === assignment.invitationMessageId ||
+        entry.assignmentId === assignment.assignmentId,
+    );
+    for (const entry of retired) {
+      entry.state = 'retired';
+      entry.retirementReason = reason;
+    }
+    for (const [messageId, actorId] of [
+      ...retired.map((entry) => [entry.messageId, entry.mailboxActorId] as const),
+      [assignment.confirmationMessageId, member.id],
+    ] as const) {
+      if (!messageId) continue;
+      const delivery = store.getDeliveryForMessageAndRecipient(this.tenantId, messageId, actorId);
+      if (delivery?.state === 'pending') store.setDeliveryState(delivery.id, 'aged_out', null);
+    }
+    if (
+      !coordination.assignments.some(
+        (other) =>
+          other.memberId === member.id && (other.state === 'active' || other.state === 'suspect'),
+      )
+    ) {
+      store.releaseHeldReservationsByHolder(member.id, at);
+      store.updateCrewMember({
+        ...member,
+        state: 'finished',
+        currentActivity: reason,
+      });
+    }
+    if (work) store.updateTask({ ...work, state: taskState, claimedBy: null, updatedAt: at });
+    if (assignment.kind === 'planning') metadata.planningState = planningState;
+    if (coordinationAssignment) restoreBulletins(metadata, assignment);
+
+    let replacementInvitationMessageId: string | undefined;
+    if (taskState !== 'blocked') {
+      const target = coordinationAssignment
+        ? bulletinCoordination
+          ? {
+              coordinationKind: 'bulletin' as const,
+              bulletinBatch: pendingBulletinBatch(metadata)!,
+            }
+          : { pactId: assignment.pactId, pactRound: assignment.pactRound }
+        : qa
+          ? {
+              attempt: assignment.attempt,
+              reviewedIntegrationSha: assignment.reviewedIntegrationSha,
+            }
+          : task
+            ? {
+                taskId: task.id,
+                attempt: task.attempt,
+                ...(work
+                  ? {}
+                  : {
+                      sourceDigest: invitation.sourceDigest,
+                      checksDigest: invitation.checksDigest,
+                    }),
+              }
+            : { planningAttempt: metadata.planningAttempt };
+      const label = task && metadata.taskLabels[task.id]!;
+      const kind = coordinationAssignment
+        ? 'coordination_request'
+        : qa
+          ? 'qa_available'
+          : !task
+            ? 'planning_request'
+            : work
+              ? 'work_available'
+              : 'review_available';
+      const sent = sharedServiceAccess(
+        {
+          credentialId: credential.id,
+          userId: credential.userId,
+          poolId: credential.poolId,
+          tenantId: this.tenantId,
+        },
+        scope.scopeId,
+        'claim',
+      )(() =>
+        bus.send(
+          { tenantId: this.tenantId, actorId: coordination.coordinatorActorId },
+          {
+            destKind: 'actor',
+            dest: mailbox,
+            type: 'event',
+            correlationId,
+            body: {
+              scopeId: scope.scopeId,
+              runId: metadata.runId,
+              kind,
+              summary: label
+                ? label.title
+                : coordinationAssignment
+                  ? bulletinCoordination
+                    ? 'Review peer bulletins'
+                    : 'Respond to peer pact'
+                  : qa
+                    ? 'Verify integrated run'
+                    : 'Scoped planning',
+              createdAt: at,
+              ...(qa
+                ? { capabilities: [] }
+                : label
+                  ? { capabilities: work ? label.capabilities : label.reviewCapabilities }
+                  : {}),
+              ...target,
+            },
+          },
+        ),
+      );
+      replacementInvitationMessageId = sent.messageId;
+      // Recovered reviews and QA retain producer, tree, and verification-job bindings.
+      const replacement = {
+        ...(assignment.kind === 'review' || assignment.kind === 'qa' ? invitation : {}),
+      };
+      delete replacement.assignmentId;
+      delete replacement.sessionId;
+      delete replacement.retirementReason;
+      coordination.invitations.push({
+        ...replacement,
+        messageId: sent.messageId,
+        mailboxActorId: mailbox,
+        kind: assignment.kind,
+        state: 'active',
+        eligibilityGeneration: ++coordination.invitationGeneration,
+        ...target,
+      });
+    }
+    return { taskState, planningState, replacementInvitationMessageId };
   }
 
   quotaState(nodeId: string, provider: ProviderDriverId): QuotaWindowState | undefined {
@@ -3016,6 +3592,7 @@ export class PoolInvitesService {
 
   async uploadArtifacts(bearer: string | undefined, raw: unknown) {
     const input = parsePoolInviteInput(poolInviteContract.artifactUpload.inputSchema, raw);
+    const onboarding = this.requireOnboarding();
     const authorize = () =>
       this.options.store.transaction(() => {
         const { assignment } = this.currentAssignment(
@@ -3070,7 +3647,7 @@ export class PoolInvitesService {
     } finally {
       await rm(staging, { force: true });
     }
-    const url = `${this.coordinatorUrl}${poolInviteContract.artifactUpload.path}/${key}`;
+    const url = `${onboarding.coordinatorUrl}${poolInviteContract.artifactUpload.path}/${key}`;
     return { sourceUri: `${url}/${source}`, evidenceUri: `${url}/${evidence}` };
   }
 
@@ -3466,15 +4043,14 @@ export class PoolInvitesService {
         target.taskId,
         target.workAttempt,
       );
-      const previousAttemptGit =
-        target.workAttempt > 0
-          ? this.options.store.getTaskAttemptGit(
-              this.tenantId,
-              params.runId,
-              target.taskId,
-              target.workAttempt - 1,
-            )
-          : undefined;
+      const previousReworkBase = selectReworkBase(
+        this.options.store,
+        this.tenantId,
+        params.runId,
+        target.taskId,
+        target.workAttempt,
+      );
+      const previousAttemptGit = previousReworkBase?.git;
       if (taskAttemptGit) {
         if (taskAttemptGit.baseSha !== target.baseSha) {
           throw new PostboxError('CONFLICT', 'work target baseSha disagrees with taskAttemptGit');
@@ -3555,7 +4131,7 @@ export class PoolInvitesService {
         waitingCandidateResumeState: waitingCandidate?.resumeState ?? null,
         taskAttemptBaseSha: taskAttemptGit?.baseSha ?? null,
         taskAttemptReviewedSha: taskAttemptGit?.reviewedSha ?? null,
-        prevReviewedSha: previousAttemptGit?.reviewedSha ?? null,
+        previousReworkBase: previousReworkBase ?? null,
       });
       return {
         scope,
@@ -3723,15 +4299,14 @@ export class PoolInvitesService {
           'review target commitSha disagrees with pinned reviewedSha',
         );
       }
-      const previousAttemptGit =
-        target.workAttempt > 0
-          ? this.options.store.getTaskAttemptGit(
-              this.tenantId,
-              params.runId,
-              target.taskId,
-              target.workAttempt - 1,
-            )
-          : undefined;
+      const previousReworkBase = selectReworkBase(
+        this.options.store,
+        this.tenantId,
+        params.runId,
+        target.taskId,
+        target.workAttempt,
+      );
+      const previousAttemptGit = previousReworkBase?.git;
       const snapshot = canonicalCrewPayload({
         stage: 'review',
         target,
@@ -3750,7 +4325,7 @@ export class PoolInvitesService {
         workAssignmentUserId: workAssignment.userId,
         taskAttemptBaseSha: taskAttemptGit.baseSha,
         taskAttemptReviewedSha: taskAttemptGit.reviewedSha,
-        prevReviewedSha: previousAttemptGit?.reviewedSha ?? null,
+        previousReworkBase: previousReworkBase ?? null,
         legacyRecheckMatched: recheckMatched,
         legacyRecheckId: recheckMatched ? (persistedRecheck?.recheckId ?? null) : null,
         legacyRecheckState: recheckMatched ? (persistedRecheck?.state ?? null) : null,
@@ -4821,15 +5396,13 @@ export class PoolInvitesService {
           input.taskId,
           input.attempt,
         );
-        const previousAttemptGit =
-          input.attempt > 0
-            ? this.options.store.getTaskAttemptGit(
-                this.tenantId,
-                input.runId,
-                input.taskId,
-                input.attempt - 1,
-              )
-            : undefined;
+        const previousAttemptGit = selectReworkBase(
+          this.options.store,
+          this.tenantId,
+          input.runId,
+          input.taskId,
+          input.attempt,
+        )?.git;
         if (taskAttemptGit && taskAttemptGit.baseSha !== input.baseSha) {
           throw new PostboxError(
             'CONFLICT',
@@ -4997,15 +5570,13 @@ export class PoolInvitesService {
         params.target.taskId,
         params.target.workAttempt,
       );
-      const previousAttemptGit =
-        params.target.workAttempt > 0
-          ? this.options.store.getTaskAttemptGit(
-              this.tenantId,
-              params.runId,
-              params.target.taskId,
-              params.target.workAttempt - 1,
-            )
-          : undefined;
+      const previousAttemptGit = selectReworkBase(
+        this.options.store,
+        this.tenantId,
+        params.runId,
+        params.target.taskId,
+        params.target.workAttempt,
+      )?.git;
       if (taskAttemptGit) {
         if (taskAttemptGit.baseSha !== params.target.baseSha) {
           throw new PostboxError('CONFLICT', 'review target baseSha disagrees with taskAttemptGit');
@@ -5584,14 +6155,15 @@ export class PoolInvitesService {
 
   installer(raw: unknown): string {
     const { inviteCode } = parsePoolInviteInput(poolInviteContract.installer.inputSchema, raw);
+    const onboarding = this.requireOnboarding();
     const invite = this.redeemableInvite(inviteCode);
     this.inviteScope(invite);
     return `#!/bin/sh
 set -eu
 umask 077
-coordinator=${shellQuote(this.coordinatorUrl)}
+coordinator=${shellQuote(onboarding.coordinatorUrl)}
 invite=${shellQuote(inviteCode)}
-binary_base=${shellQuote(this.binaryBaseUrl)}
+binary_base=${shellQuote(onboarding.binaryBaseUrl)}
 suffix=''
 case "$(uname -s):$(uname -m)" in
   Darwin:arm64) platform=darwin-arm64 ;;
@@ -5607,7 +6179,7 @@ target="$bin_dir/postbox$suffix"
 staging=$(mktemp "$bin_dir/.postbox-install.XXXXXXXX")
 trap 'rm -f -- "$staging"' 0
 trap 'exit 1' HUP INT TERM
-curl --fail --silent --show-error --location --proto '=${this.binaryProtocol}' --proto-redir '=https' \\
+curl --fail --silent --show-error --location --proto '=${onboarding.binaryProtocol}' --proto-redir '=https' \\
   --output "$staging" "$binary_base/postbox-$platform$suffix"
 chmod 700 "$staging"
 mv -f -- "$staging" "$target"

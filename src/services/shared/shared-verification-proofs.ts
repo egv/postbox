@@ -24,6 +24,11 @@ import {
 } from '../../domain/placement-rules';
 import { isAbsolute } from 'node:path';
 import { parseStrictIsoTimestampMs } from '../../domain/verification-eligibility';
+import {
+  isReviewedReworkBase,
+  type ReviewedReworkBase,
+  type ReworkSourceBinding,
+} from '../rework-base-authority';
 
 export const gitSha = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
 
@@ -529,6 +534,7 @@ export interface WaitingCandidateBaseAuthorityParams {
   runGitState: RunGitState | undefined;
   taskAttemptGit: TaskAttemptGitRecord | undefined;
   previousTaskAttemptGit: TaskAttemptGitRecord | undefined;
+  previousReworkBinding?: ReworkSourceBinding;
 }
 
 export function evaluateWaitingCandidateBaseAuthoritySync(
@@ -566,12 +572,15 @@ export function evaluateWaitingCandidateBaseAuthoritySync(
     return 'authorized';
   }
   if (
-    wc.workAttempt > 0 &&
     previousTaskAttemptGit &&
     previousTaskAttemptGit.tenantId === tenantId &&
-    previousTaskAttemptGit.crewRunId === metadata.runId &&
-    previousTaskAttemptGit.taskId === wc.taskId &&
-    previousTaskAttemptGit.attempt === wc.workAttempt - 1 &&
+    isReviewedReworkBase(
+      metadata,
+      previousTaskAttemptGit,
+      wc.taskId,
+      wc.workAttempt,
+      params.previousReworkBinding,
+    ) &&
     previousTaskAttemptGit.reviewedSha !== null &&
     gitSha.test(previousTaskAttemptGit.reviewedSha) &&
     wc.baseSha === previousTaskAttemptGit.reviewedSha
@@ -625,6 +634,7 @@ export function waitingCandidateBaseAuthorityDriftKey(params: {
   runGitState: RunGitState | undefined;
   taskAttemptGit: TaskAttemptGitRecord | undefined;
   previousTaskAttemptGit: TaskAttemptGitRecord | undefined;
+  previousReworkBase?: ReviewedReworkBase;
   wc: Pick<
     Coordination.SharedWaitingCandidateRecord,
     'waitingCandidateId' | 'baseSha' | 'commitSha' | 'policyDigest' | 'resumeState'
@@ -633,6 +643,7 @@ export function waitingCandidateBaseAuthorityDriftKey(params: {
   return sha256(
     canonicalCrewPayload({
       scopeRevision: params.scopeRevision,
+      previousReworkBase: params.previousReworkBase,
       waitingCandidateId: params.wc.waitingCandidateId,
       wcBaseSha: params.wc.baseSha,
       wcCommitSha: params.wc.commitSha,

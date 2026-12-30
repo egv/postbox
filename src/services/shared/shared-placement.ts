@@ -52,7 +52,10 @@ import {
 import { canonicalCrewPayload, type Store } from '../../store/store';
 import type { PlacementRulesResolver, SharedRunWithPlacement } from './shared-context';
 import { verificationGrantAllows } from './shared-verification-jobs';
-import { blockingCrossCrewDependencies } from './shared-cross-crew-dependencies';
+import {
+  blockingCrossCrewDependencies,
+  peerPreparationNeedsOperator,
+} from './shared-cross-crew-dependencies';
 import { pendingBulletinBatch } from './shared-coordination-queue';
 import {
   pinnedStageChecks,
@@ -417,7 +420,12 @@ export class SharedPlacement {
   constructor(
     private readonly store: Pick<
       Store,
-      'getCrewRun' | 'listSharedSessions' | 'listTasks' | 'getTask' | 'listCrossCrewDependencies'
+      | 'getCrewRun'
+      | 'listSharedSessions'
+      | 'listTasks'
+      | 'getTask'
+      | 'listCrossCrewDependencies'
+      | 'getRunGitState'
     > &
       Partial<Pick<Store, 'getCrossCrewPact'>>,
     private readonly clock: Clock,
@@ -1245,7 +1253,7 @@ export class SharedPlacement {
     invitation: Coordination.SharedInvitationRecord,
     options?: { skipReadinessCheck?: boolean; verifiedWaitingCandidateIds?: ReadonlySet<string> },
   ): boolean {
-    if (metadata.reconciliation?.blocked) return false;
+    if (metadata.reconciliation?.blocked || peerPreparationNeedsOperator(metadata)) return false;
     if (
       !hasRole(session, assignmentRoles[invitation.kind]) ||
       this.collaborators.questionBlocks(metadata, invitation.taskId)
@@ -1339,6 +1347,9 @@ export class SharedPlacement {
         checkReadiness()
       );
     if (invitation.kind === 'qa') {
+      // Confirmation can advance the pin before reconciliation replaces old QA invitations.
+      const runPin = this.store.getRunGitState(this.tenantId, metadata.runId);
+      if (runPin && invitation.reviewedIntegrationSha !== runPin.integrationSha) return false;
       if (
         // A later fallback blocks new QA admission, while the current owner can
         // still replay its committed claim and receive an unacknowledged invitation.

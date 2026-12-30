@@ -33,6 +33,7 @@ type RunnerInternals = {
   pool: WorktreeSlotPool;
   prepareTurnkeyRun: SharedRunner['prepareTurnkeyRun'];
   jobs: Map<string, Parameters<SharedRunner['startExecution']>[0]>;
+  peerClaimPreparations: Map<string, { settled: boolean; ready: boolean }>;
   renew: SharedRunner['renew'];
 };
 
@@ -143,6 +144,11 @@ async function harness(kind: 'memory' | 'sqlite', oneSlotPerHost = false) {
     { schema: { response: { 200: poolInviteContract.quotaRelease.outputSchema } } },
     (request) => pool.releaseQuota(tokens.contributor, request.body),
   );
+  app.post(
+    poolInviteContract.gitState.path,
+    { schema: { response: { 200: poolInviteContract.gitState.outputSchema } } },
+    (request) => pool.gitState(tokens.contributor, request.body),
+  );
   await app.ready();
   const requests: Array<{ operation: string; body: Record<string, unknown> }> = [];
   let loseNextResponse = false;
@@ -154,9 +160,11 @@ async function harness(kind: 'memory' | 'sqlite', oneSlotPerHost = false) {
     const operation =
       url.pathname === poolInviteContract.quotaRelease.path
         ? 'quota_release'
-        : sharedCatalog
-            .find((tool) => tool.http.path === url.pathname)
-            ?.name.slice('postbox_shared_'.length);
+        : url.pathname === poolInviteContract.gitState.path
+          ? 'git_state'
+          : sharedCatalog
+              .find((tool) => tool.http.path === url.pathname)
+              ?.name.slice('postbox_shared_'.length);
     if (!operation) throw new Error('unexpected coordinator path: ' + url.pathname);
     const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
     requests.push({ operation, body });
@@ -313,6 +321,13 @@ fs.writeSync(1, JSON.stringify({type:'result', subtype:'success', session_id:'fi
     const target = oneSlotPerHost && pact()?.round === 2 ? runners[1]! : selectedRunner;
     await target.step();
     await target.settle();
+    const internal = target as unknown as RunnerInternals;
+    if (
+      [...internal.peerClaimPreparations.values()].some((entry) => entry.settled && entry.ready)
+    ) {
+      await target.step();
+      await target.settle();
+    }
   };
   const logs = async () =>
     (await readFile(logPath, 'utf8'))

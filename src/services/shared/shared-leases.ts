@@ -27,6 +27,7 @@ import {
   coordinationIdentity,
   sameBulletinBatch,
 } from './shared-coordination-queue';
+import { pendingPeerPreparations } from './shared-cross-crew-dependencies';
 import {
   activeWaitingCandidateForTask,
   evaluateWaitingCandidateBaseAuthoritySync,
@@ -138,6 +139,7 @@ type LeasesStore = Pick<
   Store,
   | 'getSharedSession'
   | 'getCrewRun'
+  | 'getCrewRevision'
   | 'putSharedRun'
   | 'getCrewMember'
   | 'updateCrewMember'
@@ -145,6 +147,8 @@ type LeasesStore = Pick<
   | 'listSharedRuns'
   | 'transaction'
   | 'getCrossCrewPact'
+  | 'listCrossCrewDependencies'
+  | 'getRunGitState'
   | 'getTask'
   | 'updateTask'
   | 'listTasks'
@@ -189,12 +193,39 @@ export class SharedLeases<AssignmentView> {
     let changed = false;
     if (delivered || crewRun?.state === 'stopped') {
       const now = this.clock.now().toISOString();
+      // Terminal delivery alone does not supersede QA. A reopened delivery can
+      // still be preparing a peer before the explicit revalidation pin exists.
+      const peerQaPending =
+        metadata.deliveryPr &&
+        crewRun &&
+        ['executing', 'reviewing', 'paused'].includes(crewRun.state) &&
+        metadata.planningState === 'complete' &&
+        metadata.qaState === 'in_qa' &&
+        this.store
+          .listCrossCrewDependencies(this.tenantId, metadata.scopeId, {
+            dependentRunId: metadata.runId,
+          })
+          .some(
+            (dependency) =>
+              dependency.state === 'satisfied' && dependency.gitMode === 'rebase_onto_peer',
+          );
       if (delivered && metadata.planningState !== 'complete') {
         metadata.planningState = 'complete';
         changed = true;
       }
       for (const assignment of metadata.coordination.assignments) {
         if (!this.held(assignment)) continue;
+        if (assignment.kind === 'qa' && (metadata.deliveryRevalidationSha || peerQaPending)) {
+          this.fenceAssignment(
+            { coordination: metadata.coordination },
+            assignment,
+            'integration_changed',
+            now,
+            'unconfirmed',
+          );
+          changed = true;
+          continue;
+        }
         assignment.state = delivered && assignment.kind === 'planning' ? 'completed' : 'fenced';
         assignment.updatedAt = now;
         const member = this.store.getCrewMember(this.tenantId, assignment.memberId);
@@ -225,8 +256,15 @@ export class SharedLeases<AssignmentView> {
         }
       }
       if (metadata.coordination.quarantines.length) {
-        metadata.coordination.quarantines = [];
-        changed = true;
+        // A terminal run does not prove a superseded QA process has stopped.
+        // Isolation permits replacement work; only verified stop releases this workspace.
+        const retained = metadata.coordination.quarantines.filter(
+          (quarantine) => quarantine.reason === 'integration_changed',
+        );
+        if (retained.length !== metadata.coordination.quarantines.length) {
+          metadata.coordination.quarantines = retained;
+          changed = true;
+        }
       }
       if (changed) this.store.putSharedRun(metadata);
       return;
@@ -707,6 +745,11 @@ export class SharedLeases<AssignmentView> {
           task = this.store.getTask(this.tenantId, input.taskId);
           if (!task || task.attempt !== input.expectedAttempt)
             throw new PostboxError('STALE_ASSIGNMENT', 'task attempt changed');
+          if (
+            input.kind === 'work' &&
+            pendingPeerPreparations(this.store, context.metadata, context.scope, task).length
+          )
+            throw new PostboxError('DEPENDENCY_BLOCKED', 'confirmed peer Git preparation required');
           if (resumingWc) {
             if (
               (resumingWc.resumeState !== 'checks_passed' &&
@@ -1149,6 +1192,8 @@ export class SharedLeases<AssignmentView> {
           this.currentPact(context, assignment.pactId!, assignment.pactRound!);
       }
     } else if (kind === 'qa') {
+      // Peer confirmation can advance the durable pin before reconciliation retires old QA.
+      const pin = this.store.getRunGitState(this.tenantId, context.run.id);
       if (
         input.attempt !== assignment.attempt ||
         input.expectedIntegrationSha !== assignment.reviewedIntegrationSha ||
@@ -1156,6 +1201,7 @@ export class SharedLeases<AssignmentView> {
           (context.metadata.qaState !== 'in_qa' ||
             assignment.attempt !== context.metadata.qaAttempt ||
             assignment.reviewedIntegrationSha !== context.metadata.reviewedIntegrationSha ||
+            (pin && assignment.reviewedIntegrationSha !== pin.integrationSha) ||
             !this.collaborators.independentQa(context.scope, context.metadata, credential.userId)))
       )
         throw new PostboxError('STALE_ASSIGNMENT', 'QA attempt or integration SHA changed');
@@ -1238,9 +1284,13 @@ export class SharedLeases<AssignmentView> {
               Math.min(now, Math.max(previousAt, reportedAt ?? now)),
             ).toISOString(),
           };
+        }
+        if (progressAdvanced || idlePlannedStandby)
           assignment.noProgressDeadlineAt = new Date(now + noProgressWindow).toISOString();
-        } else if (idlePlannedStandby) {
-          assignment.noProgressDeadlineAt = new Date(now + noProgressWindow).toISOString();
+        if (idlePlannedStandby) {
+          assignment.continuousDeadlineAt = new Date(
+            now + (this.config.leasePolicy?.continuousMs ?? 14_400_000),
+          ).toISOString();
         }
         assignment.processState = input.processState;
         assignment.progressSequence = input.progressSequence;
@@ -1277,8 +1327,65 @@ export class SharedLeases<AssignmentView> {
     );
   }
 
-  fenceAssignment(
+  /** Release a recovered process's workspace without recovering its assignment again. */
+  releaseIsolatedQaQuarantine(
     context: SharedRunContext,
+    assignment: Coordination.SharedAssignmentRecord,
+    credential: SharedCredential,
+    input: Coordination.SharedRecoverInput,
+  ): boolean {
+    const { coordination } = context;
+    if (
+      input.proofKind !== 'verified_stop' ||
+      assignment.kind !== 'qa' ||
+      assignment.state !== 'fenced' ||
+      !assignment.recoveredByRequestId ||
+      !coordination.quarantines.some(
+        (row) =>
+          row.assignmentId === assignment.assignmentId && row.reason === 'integration_changed',
+      )
+    )
+      return false;
+    const recovery = coordination.recoveries.find(
+      (row) =>
+        row.requestId === assignment.recoveredByRequestId &&
+        row.assignmentId === assignment.assignmentId &&
+        row.processInstanceId === assignment.processInstanceId &&
+        row.proofKind === 'isolated_workspace',
+    );
+    if (!recovery) return false;
+    if (
+      this.store.getCrewRevision(this.tenantId, input.runId) !== input.expectedRevision ||
+      assignment.leaseRevision !== input.expectedLeaseRevision
+    )
+      throw new PostboxError('STALE_REVISION', 'run/lease revision changed');
+    reject(
+      !input.replacementWorkspaceId ||
+        input.replacementWorkspaceId === recovery.replacementWorkspaceId,
+      'follow-up recovery cannot change replacement workspace',
+    );
+    coordination.quarantines = coordination.quarantines.filter(
+      (row) => row.assignmentId !== assignment.assignmentId,
+    );
+    coordination.recoveries.push({
+      requestId: input.requestId,
+      assignmentId: assignment.assignmentId,
+      processInstanceId: assignment.processInstanceId,
+      userId: credential.userId,
+      proofKind: input.proofKind,
+      proofEvidenceDigest: input.proofEvidenceDigest,
+      ...(input.replacementWorkspaceId
+        ? { replacementWorkspaceId: input.replacementWorkspaceId }
+        : {}),
+      at: this.clock.now().toISOString(),
+    });
+    this.store.putSharedRun(context.metadata);
+    this.collaborators.notify(context.scope.scopeId);
+    return true;
+  }
+
+  fenceAssignment(
+    context: Pick<SharedRunContext, 'coordination'>,
     assignment: Coordination.SharedAssignmentRecord,
     reason: string,
     at: string,

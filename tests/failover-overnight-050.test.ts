@@ -32,6 +32,20 @@ const candidates = [
 const available = ['claude-code', 'codex'];
 const exec = promisify(execFile);
 
+async function stepPreparedClaims(runner: SharedRunner) {
+  await runner.step();
+  const internal = runner as unknown as {
+    peerClaimPreparations: Map<
+      string,
+      { execution: Promise<void>; settled: boolean; ready: boolean }
+    >;
+  };
+  const preparations = [...internal.peerClaimPreparations.values()];
+  await Promise.all(preparations.map((preparation) => preparation.execution));
+  if (preparations.some((preparation) => preparation.settled && preparation.ready))
+    await runner.step();
+}
+
 async function git(cwd: string, ...args: string[]) {
   const { stdout } = await exec(
     'git',
@@ -297,21 +311,21 @@ it('reclaims the same attempt across hard quota windows and archives the selecte
     },
   });
   try {
-    await runner.step();
+    await stepPreparedClaims(runner);
     await runner.settle();
     expect(h.store.getTask(tenant, h.ids.a)).toMatchObject({ attempt: 0, state: 'ready' });
-    await runner.step();
+    await stepPreparedClaims(runner);
     await runner.settle();
     expect(fallback.executeTurn).toHaveBeenCalledTimes(1);
     expect(h.store.getTask(tenant, h.ids.a)).toMatchObject({ attempt: 0, state: 'ready' });
-    await runner.step();
+    await stepPreparedClaims(runner);
     expect(runner.contributorStatus().waitReason).toBe('quota_hibernating');
     expect(runner.events).toContainEqual(
       expect.objectContaining({ event: 'slot_waiting', earliestResetAt: fallbackPause.resetsAt }),
     );
     expect(await runner.finishOvernight()).toBe(false);
     h.clock.advanceMs(30_000);
-    await runner.step();
+    await stepPreparedClaims(runner);
     await runner.settle();
     expect(fallback.executeTurn).toHaveBeenCalledTimes(2);
     expect(fallback.executeTurn).toHaveBeenLastCalledWith(
@@ -324,7 +338,7 @@ it('reclaims the same attempt across hard quota windows and archives the selecte
     expect(h.store.getTask(tenant, h.ids.a)).toMatchObject({ attempt: 0, state: 'completed' });
     h.clock.advanceMs(30_000);
     const second = h.publishFixtureWork('after-primary-reset');
-    await runner.step();
+    await stepPreparedClaims(runner);
     await runner.settle();
     expect(primary.executeTurn).toHaveBeenCalledTimes(2);
     expect(primary.executeTurn).toHaveBeenLastCalledWith(
@@ -383,9 +397,9 @@ it('keeps ordinary provider errors on the configured driver and drains after con
     ),
   });
   try {
-    await runner.step();
+    await stepPreparedClaims(runner);
     await runner.settle();
-    await runner.step();
+    await stepPreparedClaims(runner);
     expect(primary.executeTurn).toHaveBeenCalledTimes(1);
     expect(fallback.executeTurn).not.toHaveBeenCalled();
     expect(runner.contributorStatus().quota).toBeNull();
@@ -396,23 +410,23 @@ it('keeps ordinary provider errors on the configured driver and drains after con
     const expiresAt = Date.parse(lease().leaseExpiresAt);
     while (h.clock.now().getTime() + 20_000 < expiresAt) {
       h.clock.advanceMs(20_000);
-      await runner.step();
+      await stepPreparedClaims(runner);
     }
     expect(lease().state).toBe('active');
     expect(runner.contributorStatus().busySlots).toBe(1);
     expect(await runner.finishOvernight()).toBe(false);
     setStatusUnavailable(true);
     h.clock.advanceMs(expiresAt - h.clock.now().getTime());
-    await runner.step();
+    await stepPreparedClaims(runner);
     expect(lease().state).toBe('suspect');
     expect(runner.contributorStatus().busySlots).toBe(1);
     expect(await runner.finishOvernight()).toBe(false);
 
     setStatusUnavailable(false);
-    await runner.step();
+    await stepPreparedClaims(runner);
     expect(runner.contributorStatus().busySlots).toBe(0);
     h.clock.advanceMs(99);
-    await runner.step();
+    await stepPreparedClaims(runner);
     expect(await runner.finishOvernight()).toBe(false);
     h.clock.advanceMs(1);
     const signal = AbortSignal.timeout(8_000);

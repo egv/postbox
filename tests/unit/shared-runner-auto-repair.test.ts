@@ -12,7 +12,12 @@ import {
   type RunnerConfiguration,
   type TurnkeyRunnerOptions,
 } from '../../src/adapters/shared-runner';
-import type { WorktreeSlot, WorktreeSlotPool } from '../../src/adapters/worktree-slots';
+import {
+  ReleasedWorktreeSlotError,
+  UnsettledWorktreeSlotError,
+  type WorktreeSlot,
+  type WorktreeSlotPool,
+} from '../../src/adapters/worktree-slots';
 import {
   QA_FULL_SUITE_COMMANDS,
   QA_FULL_SUITE_FAILED_STAGE,
@@ -42,8 +47,15 @@ interface RunnerInternals {
   prepareTurnkeyRun: SharedRunner['prepareTurnkeyRun'];
   reconcilePublications: SharedRunner['reconcilePublications'];
   executeTurnkey: SharedRunner['executeTurnkey'];
+  startExecution: SharedRunner['startExecution'];
+  turnkeyReviewEvidence: SharedRunner['turnkeyReviewEvidence'];
+  artifactBytes: SharedRunner['artifactBytes'];
+  turnkeyReworkBase: SharedRunner['turnkeyReworkBase'];
   submitPending: SharedRunner['submitPending'];
   verifyArtifacts: SharedRunner['verifyArtifacts'];
+  currentReadinessOffers: SharedRunner['currentReadinessOffers'];
+  register: SharedRunner['register'];
+  cancel: SharedRunner['cancel'];
 }
 
 async function git(root: string, ...args: string[]) {
@@ -51,7 +63,7 @@ async function git(root: string, ...args: string[]) {
   return stdout.trim();
 }
 
-async function fixture(kind: 'work' | 'qa' = 'work') {
+async function fixture(kind: 'work' | 'review' | 'qa' = 'work', readiness = false) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'postbox-auto-repair-')));
   roots.push(root);
   const repository = join(root, 'repo');
@@ -66,7 +78,7 @@ async function fixture(kind: 'work' | 'qa' = 'work') {
   await git(repository, 'commit', '-m', 'Initial fixture');
   const baseSha = await git(repository, 'rev-parse', 'HEAD');
   const now = Date.parse('2026-12-24T00:00:00.000Z');
-  const role = kind === 'qa' ? 'qa' : 'worker';
+  const role = kind === 'qa' ? 'qa' : kind === 'review' ? 'reviewer' : 'worker';
   const config: RunnerConfiguration = {
     coordinatorUrl: 'https://coordinator.invalid',
     credentialFile: join(root, 'credential'),
@@ -101,12 +113,14 @@ async function fixture(kind: 'work' | 'qa' = 'work') {
       outcome:
         kind === 'work'
           ? { outcome: 'completed', delivery: 'runner' }
-          : {
-              verdict: 'QA_PASS',
-              criteriaChecks: [{ criterion: 'Required behavior', passed: true, evidence: 'OK' }],
-              commandEvidence: [{ command: 'npm test', exitCode: 0, evidence: 'Runner checks' }],
-              findings: [],
-            },
+          : kind === 'review'
+            ? { decision: 'NEEDS_WORK', feedback: 'Required behavior missing', findings: [] }
+            : {
+                verdict: 'QA_PASS',
+                criteriaChecks: [{ criterion: 'Required behavior', passed: true, evidence: 'OK' }],
+                commandEvidence: [{ command: 'npm test', exitCode: 0, evidence: 'Runner checks' }],
+                findings: [],
+              },
     };
   });
   const driver: ProviderDriver = {
@@ -140,7 +154,18 @@ async function fixture(kind: 'work' | 'qa' = 'work') {
     gitRefOnlyArtifacts: true,
     workerChecks: { prepare, verify, verifyQaFullSuite },
   };
-  const runner = new SharedRunner(config, { now: () => now, turnkey: options });
+  const runner = new SharedRunner(config, {
+    now: () => now,
+    turnkey: options,
+    ...(readiness
+      ? {
+          verificationReadiness: {
+            catalog: new Map(),
+            registry: { probes: {}, executors: new Set<string>(), sandboxBoundaries: {} },
+          },
+        }
+      : {}),
+  });
   runners.push(runner);
   const internal = runner as unknown as RunnerInternals;
   internal.turnkeyDrivers.set(driver.id, driver);
@@ -171,13 +196,16 @@ async function fixture(kind: 'work' | 'qa' = 'work') {
       requiredChecks: ['test'],
       artifacts: [],
       ...(kind === 'qa' ? { reviewedIntegrationSha: baseSha } : {}),
+      ...(kind === 'review' ? { sourceDigest: 'a'.repeat(64) } : {}),
     },
     invitation: {
       messageId: 'message-1',
       correlationId: 'correlation-1',
       scopeId: config.scopeId,
       runId: 'run-1',
-      kind: kind === 'qa' ? 'qa_available' : 'work_available',
+      kind:
+        kind === 'qa' ? 'qa_available' : kind === 'review' ? 'review_available' : 'work_available',
+      ...(kind === 'review' ? { checksDigest: 'b'.repeat(64) } : {}),
     },
     profile: config.profiles[0]!,
     workspace: config.workspaces[0]!,
@@ -199,10 +227,10 @@ async function fixture(kind: 'work' | 'qa' = 'work') {
     leaseId: 'slot-lease',
     path: repository,
     repositoryPath: repository,
-    role: kind === 'qa' ? 'reviewer' : 'worker',
+    role: kind === 'work' ? 'worker' : 'reviewer',
     branch: 'fixture',
     baseSha,
-    reviewedSha: kind === 'qa' ? baseSha : null,
+    reviewedSha: kind === 'work' ? null : baseSha,
   };
   // Keep real runner commits and immutable candidate receipts; replace lease storage and I/O.
   const heldPool = internal.pool as unknown as { held: WorktreeSlotPool['held'] };
@@ -241,12 +269,18 @@ async function fixture(kind: 'work' | 'qa' = 'work') {
   });
   vi.spyOn(internal, 'reconcilePublications').mockResolvedValue(true);
   vi.spyOn(internal, 'verifyArtifacts').mockResolvedValue(undefined);
-  const submissions: Array<NonNullable<TestJob['pending']>> = [];
-  vi.spyOn(internal, 'submitPending').mockImplementation(async (pendingJob) => {
-    submissions.push(pendingJob.pending!);
-    pendingJob.pending = undefined;
-    pendingJob.done = true;
+  vi.spyOn(internal, 'turnkeyReviewEvidence').mockResolvedValue({
+    baseSha,
+    reviewedSha: baseSha,
   });
+  const submissions: Array<NonNullable<TestJob['pending']>> = [];
+  const submitPending = vi
+    .spyOn(internal, 'submitPending')
+    .mockImplementation(async (pendingJob) => {
+      submissions.push(pendingJob.pending!);
+      pendingJob.pending = undefined;
+      pendingJob.done = true;
+    });
   let leaseState = 'active';
   const call = vi.spyOn(internal, 'call').mockImplementation(async (operation) => {
     if (operation === 'status')
@@ -254,7 +288,9 @@ async function fixture(kind: 'work' | 'qa' = 'work') {
         runId: job.assignment.runId,
         scopeId: config.scopeId,
         state: kind === 'qa' ? 'reviewing' : 'executing',
-        tasks: [{ taskId: job.assignment.taskId, attempt: 0 }],
+        tasks: [
+          { taskId: job.assignment.taskId, attempt: 0, sourceDigest: job.assignment.sourceDigest },
+        ],
         leases: [{ ...job.assignment, state: leaseState }],
         ...(kind === 'qa'
           ? { qaState: 'in_qa', qaAttempt: 0, reviewedIntegrationSha: baseSha }
@@ -288,16 +324,86 @@ async function fixture(kind: 'work' | 'qa' = 'work') {
     preserveCandidate,
     completeWork,
     submissions,
+    submitPending,
     call,
     setLeaseState: (state: string) => {
       leaseState = state;
     },
     runTurn: () => internal.executeTurnkey(job, options),
+    runSupervisor: async () => {
+      internal.startExecution(job);
+      await runner.settle();
+    },
     retryTurn: async () => {
       await runner.step();
       await runner.settle();
     },
   };
+}
+
+async function coordinatorRejection(f: Awaited<ReturnType<typeof fixture>>, code: string) {
+  const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+    new Response(
+      JSON.stringify({
+        code,
+        message: 'Coordinator response',
+        correlationId: 'failure-response',
+      }),
+      { status: 409 },
+    ),
+  );
+  try {
+    const actualCall = (SharedRunner.prototype as unknown as Pick<RunnerInternals, 'call'>).call;
+    const rejection = await actualCall
+      .call(f.runner, 'heartbeat', {})
+      .catch((error: unknown) => error);
+    expect(rejection).toMatchObject({ code });
+    return rejection;
+  } finally {
+    fetch.mockRestore();
+  }
+}
+
+async function ambiguousReviewFixture(sourceAttempt?: number) {
+  const f = await fixture('review');
+  f.submitPending.mockRestore();
+  if (sourceAttempt !== undefined) {
+    f.job.assignment.attempt = sourceAttempt + 1;
+    f.job.assignment.sourceAttempt = sourceAttempt;
+    f.slot = { ...f.slot, attempt: sourceAttempt + 1, sourceAttempt };
+    f.claimReview.mockResolvedValue(f.slot);
+  }
+  f.executeTurn.mockResolvedValue({
+    kind: 'completed',
+    sessionId: null,
+    outcome: { decision: 'SHIP', feedback: 'Verified', findings: [] },
+  });
+  const completeReview = vi
+    .spyOn(f.internal.pool, 'completeReview')
+    .mockImplementation(async (_slot, _decision, authorizePush) => {
+      await authorizePush!();
+      throw new Error('expected ambiguous publication');
+    });
+  const coordinator = f.call.getMockImplementation()!;
+  f.call.mockImplementation(async (operation, body, signal) => {
+    if (operation === 'pool_publication') throw new Error('publication reply lost');
+    const result = await coordinator(operation, body, signal);
+    if (operation === 'status' && sourceAttempt !== undefined)
+      result.tasks = [
+        {
+          taskId: f.job.assignment.taskId,
+          attempt: f.job.assignment.attempt,
+          sourceDigest: f.job.assignment.sourceDigest,
+        },
+      ];
+    return result;
+  });
+  await f.runSupervisor();
+  const pending = f.job.pending;
+  const staged = f.job.stagedReview;
+  expect(pending?.operation).toBe('review');
+  expect(staged?.publicationStarted).toBe(true);
+  return { ...f, completeReview, pending, staged };
 }
 
 function enablePathOnlyChecks(f: Awaited<ReturnType<typeof fixture>>) {
@@ -327,6 +433,51 @@ afterEach(async () => {
   await Promise.all(runners.splice(0).map((runner) => runner.stop()));
   vi.restoreAllMocks();
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+describe('shared runner rework source coordinates', () => {
+  it.each([null, -1, 0.5, 3, 4, Number.MAX_SAFE_INTEGER + 1])(
+    'rejects invalid source coordinate %s before retrieving evidence or claiming work',
+    async (previousAttempt) => {
+      const f = await fixture();
+      const coordinator = f.call.getMockImplementation()!;
+      f.call.mockImplementation(async (operation, body, signal) => {
+        if (operation === 'git_state')
+          return {
+            previousAttempt,
+            previousReviewedSha: null,
+            previousEvidence: { sourceDigest: 'a'.repeat(64), artifacts: [] },
+          };
+        return coordinator(operation, body, signal);
+      });
+      await expect(
+        f.internal.turnkeyReworkBase(f.job, {
+          runId: f.job.assignment.runId,
+          taskId: f.job.assignment.taskId!,
+          attempt: 3,
+        }),
+      ).rejects.toThrow('invalid rework source attempt');
+      expect(f.internal.turnkeyReviewEvidence).not.toHaveBeenCalled();
+      expect(f.claimWork).not.toHaveBeenCalled();
+      expect(f.executeTurn).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps adjacent compatibility for a coordinator that omits the source coordinate', async () => {
+    const f = await fixture();
+    const coordinator = f.call.getMockImplementation()!;
+    f.call.mockImplementation(async (operation, body, signal) => {
+      if (operation === 'git_state') return { previousReviewedSha: f.baseSha };
+      return coordinator(operation, body, signal);
+    });
+    await expect(
+      f.internal.turnkeyReworkBase(f.job, {
+        runId: f.job.assignment.runId,
+        taskId: f.job.assignment.taskId!,
+        attempt: 1,
+      }),
+    ).resolves.toEqual({ previousAttempt: 0, previousReviewedSha: f.baseSha });
+  });
 });
 
 describe('shared runner managed check repairs', () => {
@@ -673,14 +824,17 @@ describe('shared runner QA precheck retry', () => {
     });
   });
 
-  it('propagates a repeated infrastructure failure without starting a provider', async () => {
+  it('submits a repeated infrastructure failure after its bounded retry without starting a provider', async () => {
     const f = await fixture('qa');
     const error = new WorkerCheckError('full-suite QA timed out');
     f.verifyQaFullSuite.mockRejectedValue(error);
-    await expect(f.runTurn()).rejects.toBe(error);
+    await f.runSupervisor();
     expect(f.verifyQaFullSuite).toHaveBeenCalledTimes(2);
     expect(f.executeTurn).not.toHaveBeenCalled();
-    expect(f.submissions).toEqual([]);
+    expect(f.submissions).toMatchObject([
+      { operation: 'assignment_failure', body: { kind: 'qa', localCessationConfirmed: true } },
+    ]);
+    expect(f.job.done).toBe(true);
     expect(f.release).toHaveBeenCalledOnce();
     expect(f.release).toHaveBeenCalledWith(f.slot, { interrupted: true });
     expect(f.runner.events.filter(({ event }) => event === 'qa_precheck_retried')).toHaveLength(1);
@@ -693,7 +847,11 @@ describe('shared runner QA precheck retry', () => {
       reviewedIntegrationSha: 'b'.repeat(40),
       commands: QA_FULL_SUITE_COMMANDS,
     });
-    await expect(f.runTurn()).rejects.toThrow('invalid QA full-suite precheck result');
+    await f.runSupervisor();
+    expect(f.submissions).toMatchObject([
+      { operation: 'assignment_failure', body: { kind: 'qa', localCessationConfirmed: true } },
+    ]);
+    expect(f.job.done).toBe(true);
     expect(f.verifyQaFullSuite).toHaveBeenCalledOnce();
     expect(f.executeTurn).not.toHaveBeenCalled();
     expect(f.runner.events.some(({ event }) => event === 'qa_precheck_retried')).toBe(false);
@@ -746,6 +904,655 @@ describe('shared runner QA precheck retry', () => {
       expect(f.executeTurn).not.toHaveBeenCalled();
       expect(f.submissions).toEqual([]);
       expect(f.runner.events.some(({ event }) => event === 'qa_precheck_retried')).toBe(false);
+    },
+  );
+});
+
+describe('shared runner supervisor rejection settlement', () => {
+  it.each(['malformed JSON', 'mismatched pin'] as const)(
+    'reports %s in review evidence before allocating a slot or provider',
+    async (rejection) => {
+      const f = await fixture('review');
+      vi.mocked(f.internal.turnkeyReviewEvidence).mockRestore();
+      f.job.assignment.artifacts = [
+        {
+          kind: 'evidence',
+          uri: 'https://artifacts.invalid/evidence.json',
+          digest: 'c'.repeat(64),
+          shareWithTaskIds: ['task-1'],
+        },
+      ];
+      vi.spyOn(f.internal, 'artifactBytes').mockResolvedValue(
+        Buffer.from(
+          rejection === 'malformed JSON'
+            ? '{'
+            : JSON.stringify({
+                kind: 'postbox-worktree',
+                runId: 'another-run',
+                taskId: f.job.assignment.taskId,
+                attempt: f.job.assignment.attempt,
+                repositoryId: f.job.workspace.repositoryId,
+                sourceDigest: f.job.assignment.sourceDigest,
+                baseSha: f.baseSha,
+                reviewedSha: f.baseSha,
+              }),
+        ),
+      );
+      await f.runSupervisor();
+      expect(f.claimReview).not.toHaveBeenCalled();
+      expect(f.executeTurn).not.toHaveBeenCalled();
+      expect(f.release).not.toHaveBeenCalled();
+      expect(f.submissions).toMatchObject([
+        {
+          operation: 'assignment_failure',
+          body: {
+            kind: 'review',
+            taskId: 'task-1',
+            sourceDigest: 'a'.repeat(64),
+            checksDigest: 'b'.repeat(64),
+            localCessationConfirmed: true,
+          },
+        },
+      ]);
+      expect(f.job.done).toBe(true);
+    },
+  );
+
+  it('does not treat an interrupted allocation as confirmed non-allocation', async () => {
+    const f = await fixture('review');
+    f.claimReview.mockRejectedValue(new Error('allocation outcome unknown'));
+    await f.runSupervisor();
+    expect(f.claimReview).toHaveBeenCalledOnce();
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.executeTurn).not.toHaveBeenCalled();
+    expect(f.submissions).toEqual([]);
+    expect(f.job.done).toBe(false);
+  });
+
+  it('submits rejected QA evidence through the supervisor after slot settlement', async () => {
+    const f = await fixture('qa');
+    f.verifyQaFullSuite.mockResolvedValue({
+      status: 'test_failure',
+      reviewedIntegrationSha: f.baseSha,
+      failedStage: QA_FULL_SUITE_FAILED_STAGE,
+      failingTests: ['tests/unit/required-behavior.test.ts'],
+    });
+    await f.runSupervisor();
+    expect(f.executeTurn).toHaveBeenCalledOnce();
+    expect(f.release).toHaveBeenCalledOnce();
+    expect(f.runner.events).toContainEqual(
+      expect.objectContaining({
+        event: 'provider_result_rejected',
+        reason: 'QA_PASS rejected after full-suite assertion failure',
+      }),
+    );
+    expect(f.submissions).toMatchObject([
+      {
+        operation: 'assignment_failure',
+        body: {
+          assignmentId: 'assignment-1',
+          kind: 'qa',
+          qaAttempt: 0,
+          reviewedIntegrationSha: f.baseSha,
+          localCessationConfirmed: true,
+        },
+      },
+    ]);
+    expect(f.job.done).toBe(true);
+  });
+
+  it('submits reviewer verification-precheck failure through the supervisor', async () => {
+    const f = await fixture('review');
+    f.verify.mockRejectedValue(new WorkerCheckError('review verification failed'));
+    await f.runSupervisor();
+    expect(f.verify).toHaveBeenCalledOnce();
+    expect(f.executeTurn).not.toHaveBeenCalled();
+    expect(f.release).toHaveBeenCalledOnce();
+    expect(f.runner.events).toContainEqual(
+      expect.objectContaining({
+        event: 'provider_result_rejected',
+        reason: 'review verification failed',
+      }),
+    );
+    expect(f.submissions).toMatchObject([
+      {
+        operation: 'assignment_failure',
+        body: {
+          assignmentId: 'assignment-1',
+          kind: 'review',
+          taskId: 'task-1',
+          attempt: 0,
+          sourceDigest: 'a'.repeat(64),
+          checksDigest: 'b'.repeat(64),
+          localCessationConfirmed: true,
+        },
+      },
+    ]);
+    expect(f.job.done).toBe(true);
+  });
+});
+
+describe('shared runner rejected assignment ownership', () => {
+  it.each(['qa', 'review'] as const)(
+    'retains the same %s failure request across lost replies and mismatched receipts',
+    async (kind) => {
+      const f = await fixture(kind);
+      f.submitPending.mockRestore();
+      if (kind === 'qa')
+        f.verifyQaFullSuite.mockRejectedValue(new WorkerCheckError('verification unavailable'));
+      else f.verify.mockRejectedValue(new WorkerCheckError('verification unavailable'));
+      const coordinator = f.call.getMockImplementation()!;
+      const requests: Record<string, unknown>[] = [];
+      const mismatches = [
+        { requestId: 'another-request' },
+        { assignmentId: 'another-assignment' },
+        { failureClass: 'invalid_result' },
+        { retryCost: 1 },
+        kind === 'qa'
+          ? { reviewedIntegrationSha: 'c'.repeat(40) }
+          : { checksDigest: 'c'.repeat(64) },
+      ];
+      f.call.mockImplementation(async (operation, body, signal) => {
+        if (operation !== 'assignment_failure') return coordinator(operation, body, signal);
+        requests.push(structuredClone(body));
+        if (requests.length === 1) throw new Error('reply lost after write');
+        return {
+          assignmentId: body.assignmentId,
+          requestId: body.requestId,
+          failureClass: body.failureClass,
+          replacementInvitationMessageId: 'replacement-1',
+          retryCost: 0,
+          ...(kind === 'qa'
+            ? {
+                kind,
+                qaAttempt: body.qaAttempt,
+                reviewedIntegrationSha: body.reviewedIntegrationSha,
+              }
+            : {
+                kind,
+                taskId: body.taskId,
+                attempt: body.attempt,
+                sourceDigest: body.sourceDigest,
+                checksDigest: body.checksDigest,
+              }),
+          ...(mismatches[requests.length - 2] ?? {}),
+        };
+      });
+      await f.runSupervisor();
+      const pending = f.job.pending;
+      expect(pending?.operation).toBe('assignment_failure');
+      expect(f.job.done).toBe(false);
+      for (let retry = 0; retry < mismatches.length; retry++) {
+        await f.retryTurn();
+        expect(f.job.pending).toBe(pending);
+        expect(f.job.done).toBe(false);
+        expect(f.job.fenced).toBe(false);
+      }
+      await f.retryTurn();
+      expect(f.job.pending).toBeUndefined();
+      expect(f.job.done).toBe(true);
+      expect(requests).toHaveLength(mismatches.length + 2);
+      for (const request of requests) expect(request).toEqual(requests[0]);
+      expect(f.claimReview).toHaveBeenCalledOnce();
+      expect(f.release).toHaveBeenCalledOnce();
+      expect(f.executeTurn).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { kind: 'qa', fallback: false },
+    { kind: 'qa', fallback: true },
+    { kind: 'review', fallback: false },
+    { kind: 'review', fallback: true },
+  ] as const)(
+    'replays the same $kind rejection after heartbeat timeout with readiness fallback=$fallback',
+    async ({ kind, fallback }) => {
+      const f = await fixture(kind, fallback);
+      f.submitPending.mockRestore();
+      if (kind === 'qa')
+        f.verifyQaFullSuite.mockRejectedValue(new WorkerCheckError('verification unavailable'));
+      else f.verify.mockRejectedValue(new WorkerCheckError('verification unavailable'));
+      const staleReadiness = await coordinatorRejection(f, 'BAD_REQUEST');
+      if (fallback)
+        vi.spyOn(f.internal, 'currentReadinessOffers').mockReturnValue([
+          {
+            scopeId: 'scope-1',
+            checkId: 'test',
+            profileVersion: '1',
+            profileDigest: 'a'.repeat(64),
+            inputsDigest: 'b'.repeat(64),
+            requiredCapabilities: [],
+            probedAt: '2026-12-24T00:00:00.000Z',
+            expiresAt: '2026-12-24T00:01:00.000Z',
+            probeDigest: 'c'.repeat(64),
+          },
+        ]);
+      let connected = false;
+      const requests: Record<string, unknown>[] = [];
+      const heartbeatRequests: Record<string, unknown>[] = [];
+      const coordinator = f.call.getMockImplementation()!;
+      f.call.mockImplementation(async (operation, body, signal) => {
+        if (operation === 'heartbeat') {
+          heartbeatRequests.push(structuredClone(body));
+          if (!connected) {
+            if (fallback && Array.isArray(body.readiness) && body.readiness.length > 0)
+              throw staleReadiness;
+            throw new Error('heartbeat transport timed out');
+          }
+        }
+        if (operation !== 'assignment_failure') return coordinator(operation, body, signal);
+        requests.push(structuredClone(body));
+        if (!connected) throw new Error('failure receipt lost after acceptance');
+        return {
+          assignmentId: body.assignmentId,
+          requestId: body.requestId,
+          failureClass: body.failureClass,
+          replacementInvitationMessageId: 'replacement-1',
+          retryCost: 0,
+          ...(kind === 'qa'
+            ? {
+                kind,
+                qaAttempt: body.qaAttempt,
+                reviewedIntegrationSha: body.reviewedIntegrationSha,
+              }
+            : {
+                kind,
+                taskId: body.taskId,
+                attempt: body.attempt,
+                sourceDigest: body.sourceDigest,
+                checksDigest: body.checksDigest,
+              }),
+        };
+      });
+      await f.runSupervisor();
+      const pending = f.job.pending;
+      expect(pending?.operation).toBe('assignment_failure');
+      expect(f.job.done).toBe(false);
+      f.internal.heartbeatAt = 0;
+      await expect(f.runner.step()).rejects.toThrow('heartbeat transport timed out');
+      expect(heartbeatRequests).toHaveLength(fallback ? 2 : 1);
+      if (fallback) expect(heartbeatRequests[1]?.readiness).toEqual([]);
+      expect(f.job.pending).toBe(pending);
+      const afterTimeout = { fenced: f.job.fenced, aborted: f.job.controller.signal.aborted };
+      connected = true;
+      await f.retryTurn();
+      expect(afterTimeout).toEqual({ fenced: false, aborted: false });
+      expect(requests).toEqual([requests[0], requests[0]]);
+      expect(f.job.pending).toBeUndefined();
+      expect(f.job.done).toBe(true);
+      expect(f.job.fenced).toBe(false);
+      expect(f.claimReview).toHaveBeenCalledOnce();
+      expect(f.release).toHaveBeenCalledOnce();
+      expect(f.executeTurn).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['STALE_ASSIGNMENT', 'FORBIDDEN', 'UNAUTHENTICATED'] as const)(
+    'fences a pending failure after authoritative heartbeat %s',
+    async (code) => {
+      const f = await fixture('qa');
+      const rejection = await coordinatorRejection(f, code);
+      f.submitPending.mockRestore();
+      f.verifyQaFullSuite.mockRejectedValue(new WorkerCheckError('verification unavailable'));
+      const coordinator = f.call.getMockImplementation()!;
+      f.call.mockImplementation(async (operation, body, signal) => {
+        if (operation === 'assignment_failure') throw new Error('failure receipt lost');
+        if (operation === 'heartbeat') throw rejection;
+        return coordinator(operation, body, signal);
+      });
+      await f.runSupervisor();
+      const pending = f.job.pending;
+      expect(pending?.operation).toBe('assignment_failure');
+      // A stale-session response reconnects; isolate that registration from this lease's fence.
+      vi.spyOn(f.internal, 'register').mockResolvedValue();
+      f.internal.heartbeatAt = 0;
+      if (code === 'STALE_ASSIGNMENT') await f.runner.step();
+      else await expect(f.runner.step()).rejects.toBe(rejection);
+      expect(f.job.fenced).toBe(true);
+      expect(f.job.controller.signal.aborted).toBe(true);
+      expect(f.job.pending).toBe(pending);
+      expect(f.job.done).toBe(false);
+      expect(
+        f.call.mock.calls.filter(([operation]) => operation === 'assignment_failure'),
+      ).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    ['BAD_REQUEST', false],
+    ['CONFLICT', false],
+    ['INTERNAL', false],
+    ['UNCERTAIN', false],
+    ['STALE_ASSIGNMENT', true],
+    ['FORBIDDEN', true],
+    ['UNAUTHENTICATED', true],
+  ] as const)(
+    'handles %s failure responses only as authoritative when fenced=%s',
+    async (code, fenced) => {
+      const f = await fixture('qa');
+      const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            code,
+            message: 'Failure not accepted',
+            correlationId: 'failure-response',
+          }),
+          { status: 409 },
+        ),
+      );
+      const actualCall = (SharedRunner.prototype as unknown as Pick<RunnerInternals, 'call'>).call;
+      const rejection = await actualCall
+        .call(f.runner, 'heartbeat', {})
+        .catch((error: unknown) => error);
+      fetch.mockRestore();
+      expect(rejection).toMatchObject({ code });
+      f.submitPending.mockRestore();
+      f.verifyQaFullSuite.mockRejectedValue(new WorkerCheckError('verification unavailable'));
+      const coordinator = f.call.getMockImplementation()!;
+      f.call.mockImplementation(async (operation, body, signal) => {
+        if (operation === 'assignment_failure') throw rejection;
+        return coordinator(operation, body, signal);
+      });
+      await f.runSupervisor();
+      const pending = f.job.pending;
+      expect(pending?.operation).toBe('assignment_failure');
+      expect(f.job.fenced).toBe(fenced);
+      expect(f.job.controller.signal.aborted).toBe(fenced);
+      await f.retryTurn();
+      expect(f.job.pending).toBe(pending);
+      expect(f.job.done).toBe(false);
+      expect(
+        f.call.mock.calls.filter(([operation]) => operation === 'assignment_failure'),
+      ).toHaveLength(fenced ? 1 : 2);
+      expect(f.claimReview).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([
+    ['qa', 'NOT_FOUND'],
+    ['review', 'NOT_FOUND'],
+    ['qa', 'UNSUPPORTED_CAPABILITY'],
+    ['review', 'UNSUPPORTED_CAPABILITY'],
+  ] as const)(
+    'reconciles an inactive %s lease after assignment failure reporting returns %s',
+    async (kind, code) => {
+      const f = await fixture(kind);
+      const rejection = await coordinatorRejection(f, code);
+      f.submitPending.mockRestore();
+      if (kind === 'qa')
+        f.verifyQaFullSuite.mockRejectedValue(new WorkerCheckError('verification unavailable'));
+      else f.verify.mockRejectedValue(new WorkerCheckError('verification unavailable'));
+      const coordinator = f.call.getMockImplementation()!;
+      f.call.mockImplementation(async (operation, body, signal) => {
+        if (operation === 'assignment_failure') throw rejection;
+        return coordinator(operation, body, signal);
+      });
+      await f.runSupervisor();
+      expect(f.job.pending).toBeUndefined();
+      expect(f.job.done).toBe(false);
+      expect(f.job.fenced).toBe(false);
+      expect(f.job.controller.signal.aborted).toBe(false);
+      await f.retryTurn();
+      await f.retryTurn();
+      expect(f.job.pending).toBeUndefined();
+      expect(f.job.fenced).toBe(false);
+      expect(
+        f.call.mock.calls.filter(([operation]) => operation === 'assignment_failure'),
+      ).toHaveLength(1);
+      f.setLeaseState('suspect');
+      await f.retryTurn();
+      expect(f.job.fenced).toBe(true);
+      expect(f.job.controller.signal.aborted).toBe(true);
+      expect(f.job.done).toBe(false);
+      expect(f.job.pending).toBeUndefined();
+      expect(
+        f.call.mock.calls.filter(([operation]) => operation === 'assignment_failure'),
+      ).toHaveLength(1);
+      expect(f.claimReview).toHaveBeenCalledOnce();
+      expect(f.release).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([
+    ['quarantined', new Error('cleanup failed')],
+    ['stale', new gitGuards.GitGuardError('STALE_WORKTREE_SLOT', 'ownership uncertain')],
+    ['unsettled', new UnsettledWorktreeSlotError()],
+  ] as const)('withholds failure submission when slot cleanup is %s', async (_label, error) => {
+    const f = await fixture('qa');
+    f.verifyQaFullSuite.mockRejectedValue(new WorkerCheckError('verification unavailable'));
+    f.release.mockRejectedValue(error);
+    await f.runSupervisor();
+    await f.retryTurn();
+    expect(f.submissions).toEqual([]);
+    expect(f.job.pending).toBeUndefined();
+    expect(f.job.done).toBe(false);
+    expect(f.claimReview).toHaveBeenCalledOnce();
+    expect(f.executeTurn).not.toHaveBeenCalled();
+  });
+
+  it('waits for completed provider execution and successful cleanup before submitting failure', async () => {
+    const f = await fixture('qa');
+    let cleanupStarted!: () => void;
+    let finishCleanup!: () => void;
+    const cleaning = new Promise<void>((resolve) => {
+      cleanupStarted = resolve;
+    });
+    const cleaned = new Promise<void>((resolve) => {
+      finishCleanup = resolve;
+    });
+    let providerTerminated = false;
+    f.executeTurn.mockImplementation(async () => {
+      providerTerminated = true;
+      return { kind: 'completed', sessionId: null, outcome: { verdict: 'invalid' } };
+    });
+    f.release.mockImplementation(async () => {
+      expect(providerTerminated).toBe(true);
+      cleanupStarted();
+      await cleaned;
+      return null;
+    });
+    const execution = f.runSupervisor();
+    await cleaning;
+    expect(f.submissions).toEqual([]);
+    expect(f.job.pending).toBeUndefined();
+    expect(f.job.done).toBe(false);
+    finishCleanup();
+    await execution;
+    expect(f.submissions).toMatchObject([
+      { operation: 'assignment_failure', body: { localCessationConfirmed: true } },
+    ]);
+  });
+
+  it('does not start a local correction after dirty-tree cleanup fails', async () => {
+    const f = await fixture('qa');
+    f.executeTurn.mockImplementation(async ({ cwd }) => {
+      await writeFile(join(cwd, 'tracked.txt'), 'unexpected QA edit\n');
+      return { kind: 'completed', sessionId: null, outcome: { verdict: 'QA_PASS' } };
+    });
+    f.release.mockRejectedValue(new Error('workspace quarantined'));
+    await f.runSupervisor();
+    await f.retryTurn();
+    expect(f.executeTurn).toHaveBeenCalledOnce();
+    expect(f.claimReview).toHaveBeenCalledOnce();
+    expect(f.submissions).toEqual([]);
+  });
+
+  it.each(['publication intent', 'review submission'] as const)(
+    'preserves staged review after uncertain %s and a later dirty-tree rejection',
+    async (uncertainWrite) => {
+      const f = await fixture('review');
+      f.submitPending.mockRestore();
+      f.executeTurn.mockResolvedValue({
+        kind: 'completed',
+        sessionId: null,
+        outcome: { decision: 'SHIP', feedback: 'Verified', findings: [] },
+      });
+      const completeReview = vi
+        .spyOn(f.internal.pool, 'completeReview')
+        .mockImplementationOnce(async (_slot, _decision, authorizePush) => {
+          await authorizePush!();
+          throw new Error('expected ambiguous write');
+        })
+        .mockRejectedValue(new gitGuards.GitGuardError('REVIEWER_MODIFIED_TREE', 'tree changed'));
+      const coordinator = f.call.getMockImplementation()!;
+      f.call.mockImplementation(async (operation, body, signal) => {
+        if (operation === 'pool_publication') {
+          if (uncertainWrite === 'publication intent') throw new Error('publication reply lost');
+          return { ...body, state: 'intent' };
+        }
+        if (operation === 'review') throw new Error('review reply lost');
+        return coordinator(operation, body, signal);
+      });
+      await f.runSupervisor();
+      const pending = f.job.pending;
+      const staged = f.job.stagedReview;
+      expect(pending?.operation).toBe('review');
+      expect(staged?.publicationStarted).toBe(true);
+      expect(staged?.submitted).toBe(uncertainWrite === 'review submission');
+      await f.retryTurn();
+      expect(completeReview).toHaveBeenCalledTimes(2);
+      expect(f.job.pending).toBe(pending);
+      expect(f.job.stagedReview).toBe(staged);
+      expect(f.job.guardRetry).toBeUndefined();
+      expect(f.job.fenced).toBe(false);
+      expect(f.release).not.toHaveBeenCalled();
+      expect(f.executeTurn).toHaveBeenCalledOnce();
+      expect(f.call.mock.calls.some(([operation]) => operation === 'assignment_failure')).toBe(
+        false,
+      );
+    },
+  );
+
+  it('preserves sourceAttempt and the pending review when recovering a confirmed released slot', async () => {
+    const f = await ambiguousReviewFixture(0);
+    f.completeReview.mockRejectedValueOnce(
+      new ReleasedWorktreeSlotError(
+        f.slot.leaseId,
+        new gitGuards.GitGuardError('REVIEWER_MODIFIED_TREE', 'tree changed'),
+      ),
+    );
+    await f.retryTurn();
+    expect(f.staged?.slotReleased).toBe(true);
+    const freshSlot = { ...f.slot, leaseId: 'fresh-slot-lease' };
+    f.claimReview.mockResolvedValueOnce(freshSlot);
+    await f.retryTurn();
+    expect(f.claimReview).toHaveBeenCalledTimes(2);
+    expect(f.claimReview).toHaveBeenLastCalledWith({
+      tenantId: f.slot.tenantId,
+      runId: f.slot.runId,
+      taskId: f.slot.taskId,
+      attempt: 1,
+      sourceAttempt: 0,
+      baseSha: f.slot.baseSha,
+      reviewedSha: f.slot.reviewedSha,
+    });
+    expect(f.completeReview.mock.calls.at(-1)?.[0]).toBe(freshSlot);
+    expect(f.staged?.slot).toBe(freshSlot);
+    expect(f.staged?.slotReleased).toBe(false);
+    expect(f.job.pending).toBe(f.pending);
+    expect(f.pending?.body.attempt).toBe(1);
+    expect(f.job.guardRetry).toBeUndefined();
+    expect(f.executeTurn).toHaveBeenCalledOnce();
+    expect(f.prepare).toHaveBeenCalledOnce();
+    expect(f.release).not.toHaveBeenCalled();
+  });
+
+  it('cleans up a fresh review slot when cancellation occurs during reacquisition', async () => {
+    const f = await ambiguousReviewFixture();
+    f.completeReview.mockRejectedValueOnce(
+      new ReleasedWorktreeSlotError(
+        f.slot.leaseId,
+        new gitGuards.GitGuardError('REVIEWER_MODIFIED_TREE', 'tree changed'),
+      ),
+    );
+    await f.retryTurn();
+    expect(f.staged?.slotReleased).toBe(true);
+    let claimStarted!: () => void;
+    let finishClaim!: (slot: WorktreeSlot) => void;
+    const claiming = new Promise<void>((resolve) => {
+      claimStarted = resolve;
+    });
+    const claimed = new Promise<WorktreeSlot>((resolve) => {
+      finishClaim = resolve;
+    });
+    f.claimReview.mockImplementationOnce(async () => {
+      claimStarted();
+      return claimed;
+    });
+    const retry = f.retryTurn();
+    await claiming;
+    await f.internal.cancel(f.job);
+    expect(f.release).not.toHaveBeenCalled();
+    const freshSlot = { ...f.slot, leaseId: 'fresh-slot-lease' };
+    finishClaim(freshSlot);
+    await retry;
+    expect(f.release).toHaveBeenCalledOnce();
+    expect(f.release).toHaveBeenCalledWith(freshSlot, { interrupted: true });
+    expect(f.completeReview).toHaveBeenCalledTimes(2);
+    expect(f.job.pending).toBe(f.pending);
+    expect(f.job.stagedReview).toBeUndefined();
+    expect(f.job.controller.signal.aborted).toBe(true);
+    expect(f.job.done).toBe(false);
+    expect(f.job.guardRetry).toBeUndefined();
+    expect(f.executeTurn).toHaveBeenCalledOnce();
+    expect(
+      f.call.mock.calls.some(
+        ([operation]) => operation === 'review' || operation === 'assignment_failure',
+      ),
+    ).toBe(false);
+  });
+
+  it.each([
+    [
+      'generic stale slot',
+      new gitGuards.GitGuardError('STALE_WORKTREE_SLOT', 'ownership uncertain'),
+    ],
+    [
+      'mismatched release receipt',
+      new ReleasedWorktreeSlotError(
+        'another-slot-lease',
+        new gitGuards.GitGuardError('REVIEWER_MODIFIED_TREE', 'tree changed'),
+      ),
+    ],
+  ] as const)('does not reacquire after %s', async (_label, error) => {
+    const f = await ambiguousReviewFixture();
+    f.completeReview.mockRejectedValue(error);
+    await f.retryTurn();
+    await f.retryTurn();
+    expect(f.claimReview).toHaveBeenCalledOnce();
+    expect(f.job.pending).toBe(f.pending);
+    expect(f.job.stagedReview).toBe(f.staged);
+    expect(f.staged?.slotReleased).not.toBe(true);
+    expect(f.job.guardRetry).toBeUndefined();
+    expect(f.job.fenced).toBe(false);
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.executeTurn).toHaveBeenCalledOnce();
+    expect(
+      f.call.mock.calls.some(
+        ([operation]) => operation === 'review' || operation === 'assignment_failure',
+      ),
+    ).toBe(false);
+  });
+
+  it.each(['qa', 'review'] as const)(
+    'preserves an existing ambiguous %s result instead of substituting assignment failure',
+    async (kind) => {
+      const f = await fixture(kind);
+      if (kind === 'review')
+        f.executeTurn.mockResolvedValue({
+          kind: 'completed',
+          sessionId: null,
+          outcome: { decision: 'SHIP', feedback: 'Verified', findings: [] },
+        });
+      f.submitPending.mockRejectedValue(new Error('submission uncertain'));
+      await f.runSupervisor();
+      const pending = f.job.pending;
+      expect(pending?.operation).toBe(kind === 'qa' ? 'qa_submit' : 'review');
+      expect(f.job.done).toBe(false);
+      expect(f.submitPending).toHaveBeenCalledOnce();
+      if (kind === 'review') expect(f.job.stagedReview?.slot).toBe(f.slot);
+      expect(f.job.pending).toBe(pending);
+      expect(f.submissions).toEqual([]);
     },
   );
 });

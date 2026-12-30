@@ -22,6 +22,7 @@ import type {
 } from '../../domain/shared';
 import type { CrewChangeRecord, CrewRun } from '../../domain/types';
 import type { RunGitState, TaskAttemptGitRecord } from '../../domain/wave1-types';
+import type { ReworkSourceBinding } from '../rework-base-authority';
 
 /** Structural state shared by run operations; it carries no service implementation. */
 export interface SharedRunContext {
@@ -91,8 +92,10 @@ export interface ResolveTrustedStageChecksInput {
   readonly runGitState?: RunGitState;
   /** Authoritative task-attempt Git record from store (`store.getTaskAttemptGit`). Required for `review`. */
   readonly taskAttemptGit?: TaskAttemptGitRecord;
-  /** Previous task-attempt Git record from store (`store.getTaskAttemptGit` for `attempt - 1`) authorizing rework base. */
+  /** Latest earlier task-attempt Git record with matching immutable source/outcome evidence. */
   readonly previousTaskAttemptGit?: TaskAttemptGitRecord;
+  /** Immutable producer or legacy publication binding for the selected earlier source. */
+  readonly previousReworkBinding?: ReworkSourceBinding;
   /** Current coordinator task attempt from store (`task.attempt`). Required for `work` and `review`. */
   readonly expectedTaskAttempt?: number;
   /** Coordinator-only opt-in for D3b legacy verification recheck bound to the exact fenced producer assignment. */
@@ -154,6 +157,7 @@ export interface AuthoritativeStageSnapshot {
   taskAttemptBaseSha?: string;
   taskAttemptReviewedSha?: string | null;
   previousTaskAttemptReviewedSha?: string | null;
+  previousReworkBaseKey?: string;
   waitingCandidateId?: string;
   waitingCandidateBaseSha?: string;
   workAssignmentSourceDigest?: string;

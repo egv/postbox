@@ -71,6 +71,7 @@ describe.each(['memory', 'sqlite'] as const)('%s delivery merge milestones', (ki
       github: () => config.github!,
       accepted: () => true,
       held: () => false,
+      fenceAssignment: vi.fn(),
       outcomeFor: () => undefined,
       decisionsDigest: () => [],
       effectiveQaStage: () => 'off' as const,

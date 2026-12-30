@@ -303,6 +303,12 @@ describe('terminal lease and quarantine cleanup', () => {
     { name: 'delivered', state: 'executing', patch: { stage: 'delivered' }, absent: false },
     { name: 'merged delivery', state: 'executing', patch: { deliveryPr }, absent: false },
     {
+      name: 'merged delivery with completed planning and unfinished QA',
+      state: 'executing',
+      patch: { deliveryPr, planningState: 'complete', qaState: 'in_qa' },
+      absent: false,
+    },
+    {
       name: 'absent run with delivered stage',
       state: 'executing',
       patch: { stage: 'delivered' },
@@ -312,6 +318,12 @@ describe('terminal lease and quarantine cleanup', () => {
       name: 'absent run with merged delivery',
       state: 'executing',
       patch: { deliveryPr },
+      absent: true,
+    },
+    {
+      name: 'absent run with merged delivery and unfinished QA',
+      state: 'executing',
+      patch: { deliveryPr, planningState: 'complete', qaState: 'in_qa' },
       absent: true,
     },
     { name: 'stopped', state: 'stopped', patch: {}, absent: false },

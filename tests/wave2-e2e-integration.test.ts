@@ -1020,6 +1020,9 @@ describe('Wave 2 cross-crew E2E integration (045 + 044 + 036 + 034 + 033)', () =
       ['typescript'],
     );
     await devRunner.step();
+    // Peer preparation completes in the background; the next supervisor turn claims.
+    await devRunner.settle();
+    await devRunner.step();
     await devRunner.settle();
     expect(store.getTask(tenantId, taskId)?.state).toBe('completed');
 

@@ -24,7 +24,7 @@ import {
   candidateReceiptPath,
   preserveCandidateArtifact,
 } from '../src/adapters/candidate-preservation';
-import { WorktreeSlotPool } from '../src/adapters/worktree-slots';
+import { ReleasedWorktreeSlotError, WorktreeSlotPool } from '../src/adapters/worktree-slots';
 import * as gitGuards from '../src/adapters/git-guards';
 import {
   SharedRunner,
@@ -46,6 +46,20 @@ import { inProcessApp, inProcessFetch } from './helpers/in-process-fetch';
 import { envelope, hash, tenant, tokens } from './helpers/shared-026';
 
 const execute = promisify(execFile);
+async function stepPreparedClaims(runner: SharedRunner) {
+  await runner.step();
+  const internal = runner as unknown as {
+    peerClaimPreparations: Map<
+      string,
+      { execution: Promise<void>; settled: boolean; ready: boolean }
+    >;
+  };
+  const preparations = [...internal.peerClaimPreparations.values()];
+  await Promise.all(preparations.map((preparation) => preparation.execution));
+  if (preparations.some((preparation) => preparation.settled && preparation.ready))
+    await runner.step();
+}
+
 async function git(cwd: string, ...args: string[]) {
   return (
     await execute(
@@ -108,6 +122,8 @@ async function fixture(planning = false, options: { inProcess?: boolean } = {}) 
   let unavailableQuotaResponses = 0;
   let rejectReview = false;
   let lostReviewResponses = 0;
+  let lostPublicationIntentResponses = 0;
+  const reviewWrites: Array<{ operation: string; body: Record<string, unknown> }> = [];
   let unavailableConfirmation = false;
   app.addHook('onRequest', async (request, reply) => {
     if (request.url === '/v1/shared/quota-release' && unavailableQuotaResponses > 0) {
@@ -126,6 +142,20 @@ async function fixture(planning = false, options: { inProcess?: boolean } = {}) 
   app.addHook('preHandler', async (request, reply) => {
     const body = request.body;
     if (
+      body &&
+      typeof body === 'object' &&
+      (request.url === '/v1/shared/reviews' ||
+        request.url === '/v1/shared/assignment-failure' ||
+        (request.url === '/v1/shared/pool-publication' &&
+          'action' in body &&
+          body.action === 'intent'))
+    ) {
+      reviewWrites.push({
+        operation: request.url,
+        body: structuredClone(body) as Record<string, unknown>,
+      });
+    }
+    if (
       request.url === '/v1/shared/pool-publication' &&
       unavailableConfirmation &&
       body &&
@@ -142,6 +172,19 @@ async function fixture(planning = false, options: { inProcess?: boolean } = {}) 
     }
   });
   app.addHook('onSend', async (request, reply, payload) => {
+    if (
+      request.url === '/v1/shared/pool-publication' &&
+      reply.statusCode === 200 &&
+      lostPublicationIntentResponses &&
+      request.body &&
+      typeof request.body === 'object' &&
+      'action' in request.body &&
+      request.body.action === 'intent'
+    ) {
+      lostPublicationIntentResponses--;
+      void reply.status(503);
+      return '{}';
+    }
     if (request.url === '/v1/shared/reviews' && reply.statusCode === 200 && lostReviewResponses) {
       lostReviewResponses--;
       void reply.status(503);
@@ -270,6 +313,10 @@ async function fixture(planning = false, options: { inProcess?: boolean } = {}) 
     loseReviewResponses(count: number) {
       lostReviewResponses = count;
     },
+    losePublicationIntentResponses(count: number) {
+      lostPublicationIntentResponses = count;
+    },
+    reviewWrites,
     failNextConfirmation() {
       unavailableConfirmation = true;
     },
@@ -304,7 +351,7 @@ it.each(['pass', 'fail'] as const)(
         }),
         { workerChecks: { prepare, verify } },
       );
-      await worker.step();
+      await stepPreparedClaims(worker);
       await worker.settle();
       expect(verify, JSON.stringify(worker.events)).toHaveBeenCalledOnce();
       const record = f.h.store.getSharedRun(tenant, f.h.runId)!.coordination!.outcomes.at(-1)!;
@@ -357,7 +404,7 @@ it('corrects empty runner delivery once without publishing or claiming a new att
     }));
     const alice = await f.runner('alice', fakeDriver('codex', driver));
     for (let i = 0; i < 3; i++) {
-      await alice.step();
+      await stepPreparedClaims(alice);
       await alice.settle();
     }
     expect(driver).toHaveBeenCalledTimes(2);
@@ -384,7 +431,7 @@ it('keeps actionable worker failure categories without publishing provider text'
         },
       })),
     );
-    await worker.step();
+    await stepPreparedClaims(worker);
     await worker.settle();
     const record = f.h.store.getSharedRun(tenant, f.h.runId)!.coordination!.outcomes.at(-1)!;
     expect(record.note).toContain('Git index');
@@ -452,6 +499,9 @@ it('rescues a killed runner’s one-slot checkout before claiming work in anothe
        },
      });
      await runner.step();
+     const preparations = [...runner.peerClaimPreparations.values()];
+     await Promise.all(preparations.map((entry) => entry.execution));
+     if (preparations.some((entry) => entry.settled && entry.ready)) await runner.step();
      await runner.settle();`,
     ],
     { cwd: process.cwd(), stdio: ['pipe', 'pipe', 'inherit'], shell: false },
@@ -493,7 +543,7 @@ it('rescues a killed runner’s one-slot checkout before claiming work in anothe
     });
     expect(recovery.status, JSON.stringify(recovery.body)).toBe(200);
 
-    await replacement.step();
+    await stepPreparedClaims(replacement);
     await replacement.settle();
     expect(replacementTurn.mock.calls, JSON.stringify(replacement.events)).toHaveLength(1);
     expect(f.h.store.getTask(tenant, unrelated)).toMatchObject({ attempt: 0, state: 'completed' });
@@ -616,7 +666,7 @@ it.each([
           };
         }),
       );
-      await alice.step();
+      await stepPreparedClaims(alice);
       await alice.settle();
       await git(f.repository, 'checkout', '-B', 'source-sibling', baseSha);
       await writeFile(join(f.repository, 'integrated-only.txt'), 'published addition\n');
@@ -917,7 +967,7 @@ it.each(
           };
         }),
       );
-      await alice.step();
+      await stepPreparedClaims(alice);
       await alice.settle();
       const driver = fakeDriver('codex', async (turn) => {
         if (turn.role === 'reviewer')
@@ -1043,7 +1093,7 @@ while (!fs.existsSync(${JSON.stringify(fetchRelease)}))
         expect.objectContaining({ event: 'publication_confirmed' }),
       );
       await withinTurn(firstTurn);
-      await withinTurn(publisher.step());
+      await withinTurn(stepPreparedClaims(publisher));
       if (delay === 'during fetch') {
         await withinTurn(poolFetched.then((error) => expect(error).toBeUndefined()));
         expect(peerFetchRunning).toBe(true);
@@ -1427,7 +1477,7 @@ const timer = setInterval(() => {
         ['worker'],
         { maxSlots: 1 },
       );
-      await original.step();
+      await stepPreparedClaims(original);
       const providerPid = await vi.waitFor(
         async () => {
           const pid = Number(await readFile(started, 'utf8'));
@@ -1471,7 +1521,7 @@ const timer = setInterval(() => {
         ['worker'],
         { maxSlots: 1, capabilities: ['independent'] },
       );
-      await replacement.step();
+      await stepPreparedClaims(replacement);
       await replacement.settle();
       expect(replacement.events).toContainEqual(
         expect.objectContaining({ event: 'slot_waiting', code: 'NO_FREE_WORKTREE_SLOT' }),
@@ -1489,7 +1539,7 @@ const timer = setInterval(() => {
       await exited;
       expect(() => process.kill(-providerPid, 0)).toThrow(/ESRCH/);
       expect(await readFile(join(slot, 'orphan.txt'), 'utf8')).toBe('final orphan edit\n');
-      await replacement.step();
+      await stepPreparedClaims(replacement);
       await replacement.settle();
       expect(replacementTurn.mock.calls, JSON.stringify(replacement.events)).toHaveLength(1);
       expect(f.h.store.getTask(tenant, unrelated)).toMatchObject({
@@ -1626,6 +1676,9 @@ else process.exit(2);
              },
            });
            await runner.step();
+           const preparations = [...runner.peerClaimPreparations.values()];
+           await Promise.all(preparations.map((entry) => entry.execution));
+           if (preparations.some((entry) => entry.settled && entry.ready)) await runner.step();
            await runner.settle();`,
         ],
         { cwd: process.cwd(), stdio: 'inherit', shell: false },
@@ -1658,7 +1711,7 @@ else process.exit(2);
       vi.stubEnv('PATH', `${f.h.root}${delimiter}${process.env.PATH ?? ''}`);
 
       const expectQuarantine = async () => {
-        await replacement.step();
+        await stepPreparedClaims(replacement);
         await replacement.settle();
         expect(replacement.events).toContainEqual(
           expect.objectContaining({ event: 'slot_waiting', code: 'NO_FREE_WORKTREE_SLOT' }),
@@ -1686,7 +1739,7 @@ else process.exit(2);
       await writeFile(join(slot, 'tracked.txt'), 'final BB edit\n');
       await writeFile(join(slot, 'orphan.txt'), 'final BB file\n');
       await writeState('idle');
-      await replacement.step();
+      await stepPreparedClaims(replacement);
       await replacement.settle();
       expect(replacementTurn.mock.calls, JSON.stringify(replacement.events)).toHaveLength(1);
       expect(f.h.store.getTask(tenant, unrelated)).toMatchObject({
@@ -1812,7 +1865,7 @@ it.each([true, false])(
         },
       }));
       const alice = await f.runner('alice', fakeDriver('claude-code', driver));
-      await alice.step();
+      await stepPreparedClaims(alice);
       await alice.settle();
       const run = f.h.store.getSharedRun(tenant, f.h.runId)!;
       if (enabled) {
@@ -2014,7 +2067,7 @@ it.each([
 ] as const)(
   'runs Claude work and pinned independent Codex review (%s)',
   async (scenario) => {
-    const f = await fixture();
+    const f = await fixture(false, { inProcess: true });
     try {
       const loseReview =
         scenario === 'lost response' || scenario === 'lost response across restart';
@@ -2100,7 +2153,7 @@ it.each([
         {},
         scenario === 'rework' ? ['reviewer', 'worker'] : ['reviewer'],
       );
-      await alice.step();
+      await stepPreparedClaims(alice);
       await alice.settle();
       if (scenario === 'dirty worker') {
         expect(alice.events).toContainEqual(
@@ -2111,7 +2164,7 @@ it.each([
           attempt: 0,
         });
         f.h.clock.advanceMs(19_000);
-        await alice.step();
+        await stepPreparedClaims(alice);
         await alice.settle();
         expect(workTurns).toBe(2);
       }
@@ -2129,7 +2182,7 @@ it.each([
             throw new Error('replacement may not publish a rejected review');
           }),
         );
-        await replacement.step();
+        await stepPreparedClaims(replacement);
         await replacement.settle();
         await expect(
           git(f.remoteUrl, 'rev-parse', '--verify', `refs/heads/postbox/run-${f.h.runId}`),
@@ -2171,7 +2224,7 @@ it.each([
           const replacement = await f.runner('bob', fakeDriver('codex', provider), {
             postboxHome: join(f.h.root, 'replacement-host'),
           });
-          await replacement.step();
+          await stepPreparedClaims(replacement);
           await replacement.settle();
           expect(provider).not.toHaveBeenCalled();
           expect(replacement.events).toContainEqual(
@@ -2205,13 +2258,13 @@ it.each([
       }
       if (scenario === 'rework') {
         expect(f.h.store.getTask(tenant, f.h.ids.a)).toMatchObject({ state: 'ready', attempt: 1 });
-        await bob.step();
+        await stepPreparedClaims(bob);
         await bob.settle();
         expect(bob.events).toContainEqual(
           expect.objectContaining({ event: 'claim_rejected', code: 'FORBIDDEN' }),
         );
         expect(f.h.store.getTask(tenant, f.h.ids.a)).toMatchObject({ state: 'ready', attempt: 1 });
-        await alice.step();
+        await stepPreparedClaims(alice);
         await alice.settle();
         expect(workTurns).toBe(2);
         expect(f.h.store.getTask(tenant, f.h.ids.a)).toMatchObject({
@@ -2239,89 +2292,225 @@ it.each([
   30_000,
 );
 
-it('hands off rework across three hosts and rejects the unchanged previous commit', async () => {
-  const f = await fixture();
-  const completed = {
-    kind: 'completed',
-    sessionId: null,
-    outcome: { outcome: 'completed', checks: [{ name: 'test', status: 'pass' }] },
-  } as const;
+it.each([
+  { attempt: 1, evidenceOnly: false },
+  { attempt: 3, evidenceOnly: false },
+  { attempt: 3, evidenceOnly: true },
+])(
+  'hands off rework attempt $attempt across fresh hosts using evidence=$evidenceOnly and rejects the unchanged previous commit',
+  async ({ attempt, evidenceOnly }) => {
+    const f = await fixture(false, { inProcess: true });
+    const dispatch = globalThis.fetch;
+    const completed = {
+      kind: 'completed',
+      sessionId: null,
+      outcome: { outcome: 'completed', checks: [{ name: 'test', status: 'pass' }] },
+    } as const;
+    try {
+      let firstSha = '';
+      const original = await f.runner(
+        'alice',
+        fakeDriver('claude-code', async ({ cwd }) => {
+          await writeFile(join(cwd, 'tracked.txt'), 'first implementation\n');
+          await git(cwd, 'add', 'tracked.txt');
+          await git(cwd, 'commit', '-m', 'Implement first attempt');
+          firstSha = await git(cwd, 'rev-parse', 'HEAD');
+          return completed;
+        }),
+      );
+      const reviewHeads: string[] = [];
+      const reviewer = await f.runner(
+        'bob',
+        fakeDriver('codex', async ({ cwd }) => {
+          reviewHeads.push(await git(cwd, 'rev-parse', 'HEAD'));
+          return {
+            kind: 'completed',
+            sessionId: null,
+            outcome: {
+              decision: reviewHeads.length === 1 ? 'NEEDS_WORK' : 'SHIP',
+              feedback: 'Reviewed the assigned commit.',
+            },
+          };
+        }),
+      );
+      await stepPreparedClaims(original);
+      await original.settle();
+      await reviewer.step();
+      await reviewer.settle();
+      expect(reviewHeads).toEqual([firstSha]);
+      expect(f.h.store.getTask(tenant, f.h.ids.a)).toMatchObject({ state: 'ready', attempt: 1 });
+      const originalGit = f.h.store.getTaskAttemptGit(tenant, f.h.runId, f.h.ids.a, 0)!;
+      if (attempt > 1) {
+        f.h.store.updateTask({ ...f.h.store.getTask(tenant, f.h.ids.a)!, attempt });
+        const metadata = f.h.store.getSharedRun(tenant, f.h.runId)!;
+        for (const invitation of metadata.coordination!.invitations) {
+          if (
+            invitation.kind === 'work' &&
+            invitation.taskId === f.h.ids.a &&
+            invitation.state === 'active'
+          )
+            invitation.attempt = attempt;
+        }
+        f.h.store.putSharedRun(metadata);
+        for (let skipped = 1; skipped < attempt; skipped++)
+          f.h.store.upsertTaskAttemptGit({ ...originalGit, attempt: skipped, reviewedSha: null });
+      }
+      if (evidenceOnly) {
+        globalThis.fetch = async (input, init) => {
+          const response = await dispatch(input, init);
+          if (
+            new URL(String(input)).pathname === '/v1/shared/git-state' &&
+            JSON.parse(String(init?.body)).action === 'get_rework' &&
+            response.ok
+          ) {
+            const state = (await response.json()) as Record<string, unknown>;
+            expect(state.previousAttempt).toBe(0);
+            return new Response(JSON.stringify({ ...state, previousReviewedSha: null }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return response;
+        };
+      }
+      await original.stop();
+      f.h.clock.advanceMs(46_000);
+
+      let correctionSha = '';
+      const startingHeads: string[] = [];
+      const replacement = await f.runner(
+        'alice',
+        fakeDriver('claude-code', async ({ cwd, prompt }) => {
+          startingHeads.push(await git(cwd, 'rev-parse', 'HEAD'));
+          if (startingHeads.length === 1) {
+            return completed;
+          }
+          expect(prompt).toContain('NO_REWORK_COMMIT');
+          expect(await readFile(join(cwd, 'tracked.txt'), 'utf8')).toBe('first implementation\n');
+          await writeFile(join(cwd, 'tracked.txt'), 'corrected implementation\n');
+          await git(cwd, 'add', 'tracked.txt');
+          await git(cwd, 'commit', '-m', 'Address review feedback');
+          correctionSha = await git(cwd, 'rev-parse', 'HEAD');
+          return completed;
+        }),
+        { postboxHome: join(f.h.root, 'replacement-worker') },
+        ['worker'],
+        { hostId: 'replacement-worker' },
+      );
+      await stepPreparedClaims(replacement);
+      await replacement.settle();
+      expect(replacement.events).toContainEqual(
+        expect.objectContaining({ event: 'provider_result_rejected', code: 'NO_REWORK_COMMIT' }),
+      );
+      expect(startingHeads).toEqual([firstSha]);
+      expect(f.h.store.getTask(tenant, f.h.ids.a)).toMatchObject({ state: 'claimed', attempt });
+      await stepPreparedClaims(replacement);
+      await replacement.settle();
+      expect(startingHeads).toEqual([firstSha, firstSha]);
+      expect(f.h.store.getTask(tenant, f.h.ids.a)).toMatchObject({ state: 'completed', attempt });
+      await reviewer.step();
+      await reviewer.settle();
+      expect(reviewHeads).toEqual([firstSha, correctionSha]);
+      expect(await git(f.remoteUrl, 'rev-parse', `refs/heads/postbox/run-${f.h.runId}`)).toBe(
+        correctionSha,
+      );
+      expect(f.h.store.getTaskAttemptGit(tenant, f.h.runId, f.h.ids.a, 0)).toEqual(originalGit);
+      const taskRef = `refs/heads/postbox/${f.h.runId}/%${Buffer.from(f.h.ids.a).toString('base64url')}`;
+      expect(await git(f.remoteUrl, 'rev-parse', `${taskRef}/a0`)).toBe(firstSha);
+      expect(await git(f.remoteUrl, 'rev-parse', `${taskRef}/a${attempt}`)).toBe(correctionSha);
+      expect(correctionSha).not.toBe(firstSha);
+    } finally {
+      globalThis.fetch = dispatch;
+      await f.close();
+    }
+  },
+  30_000,
+);
+
+it('honors coordinator no-source after an orphan local completion and an empty retry', async () => {
+  const f = await fixture(false, { inProcess: true });
+  const dispatch = globalThis.fetch;
   try {
-    let firstSha = '';
-    const original = await f.runner(
+    const postboxHome = join(f.h.root, 'alice');
+    const pool = new WorktreeSlotPool({ postboxHome });
+    const run = {
+      tenantId: 'scope',
+      runId: f.h.runId,
+      repoScope: 'owner/repo',
+      remoteUrl: f.remoteUrl,
+      baseBranch: 'main',
+    };
+    const state = await pool.prepareRun(run);
+    const first = await pool.claimWork({ ...run, taskId: f.h.ids.a, attempt: 0 });
+    await writeFile(join(first.path, 'tracked.txt'), 'orphan implementation\n');
+    await git(first.path, 'add', 'tracked.txt');
+    await git(first.path, 'commit', '-m', 'Interrupted before submitting completed outcome');
+    const orphan = await pool.completeWork(first);
+    const coordinatorPin = { ...orphan, tenantId: tenant };
+    f.h.store.upsertTaskAttemptGit(coordinatorPin);
+    const empty = await pool.claimWork({ ...run, taskId: f.h.ids.a, attempt: 1 });
+    await pool.release(empty);
+
+    f.h.store.updateTask({ ...f.h.store.getTask(tenant, f.h.ids.a)!, attempt: 2 });
+    const metadata = f.h.store.getSharedRun(tenant, f.h.runId)!;
+    expect(metadata.coordination!.outcomes).toEqual([]);
+    for (const invitation of metadata.coordination!.invitations) {
+      if (
+        invitation.kind === 'work' &&
+        invitation.taskId === f.h.ids.a &&
+        invitation.state === 'active'
+      )
+        invitation.attempt = 2;
+    }
+    f.h.store.putSharedRun(metadata);
+    const reworkResponses: unknown[] = [];
+    globalThis.fetch = async (input, init) => {
+      const response = await dispatch(input, init);
+      if (
+        new URL(String(input)).pathname === '/v1/shared/git-state' &&
+        JSON.parse(String(init?.body)).action === 'get_rework' &&
+        response.ok
+      )
+        reworkResponses.push(await response.clone().json());
+      return response;
+    };
+
+    const startingHeads: string[] = [];
+    const worker = await f.runner(
       'alice',
-      fakeDriver('claude-code', async ({ cwd }) => {
-        await writeFile(join(cwd, 'tracked.txt'), 'first implementation\n');
-        await git(cwd, 'add', 'tracked.txt');
-        await git(cwd, 'commit', '-m', 'Implement first attempt');
-        firstSha = await git(cwd, 'rev-parse', 'HEAD');
-        return completed;
-      }),
-    );
-    const reviewHeads: string[] = [];
-    const reviewer = await f.runner(
-      'bob',
       fakeDriver('codex', async ({ cwd }) => {
-        reviewHeads.push(await git(cwd, 'rev-parse', 'HEAD'));
+        startingHeads.push(await git(cwd, 'rev-parse', 'HEAD'));
+        expect(await readFile(join(cwd, 'tracked.txt'), 'utf8')).toBe('original\n');
+        await writeFile(join(cwd, 'tracked.txt'), 'fresh implementation\n');
+        await git(cwd, 'add', 'tracked.txt');
+        await git(cwd, 'commit', '-m', 'Complete retry from authorized integration base');
         return {
           kind: 'completed',
           sessionId: null,
-          outcome: {
-            decision: reviewHeads.length === 1 ? 'NEEDS_WORK' : 'SHIP',
-            feedback: 'Reviewed the assigned commit.',
-          },
+          outcome: { outcome: 'completed', checks: [{ name: 'test', status: 'pass' }] },
         };
       }),
+      { postboxHome },
     );
-    await original.step();
-    await original.settle();
-    await reviewer.step();
-    await reviewer.settle();
-    expect(reviewHeads).toEqual([firstSha]);
-    expect(f.h.store.getTask(tenant, f.h.ids.a)).toMatchObject({ state: 'ready', attempt: 1 });
-    await original.stop();
-    f.h.clock.advanceMs(46_000);
-
-    let correctionSha = '';
-    const startingHeads: string[] = [];
-    const replacement = await f.runner(
-      'alice',
-      fakeDriver('claude-code', async ({ cwd, prompt }) => {
-        startingHeads.push(await git(cwd, 'rev-parse', 'HEAD'));
-        if (startingHeads.length === 1) {
-          await git(cwd, 'reset', '--hard', firstSha);
-          return completed;
-        }
-        expect(prompt).toContain('NO_REWORK_COMMIT');
-        expect(await readFile(join(cwd, 'tracked.txt'), 'utf8')).toBe('first implementation\n');
-        await writeFile(join(cwd, 'tracked.txt'), 'corrected implementation\n');
-        await git(cwd, 'add', 'tracked.txt');
-        await git(cwd, 'commit', '-m', 'Address review feedback');
-        correctionSha = await git(cwd, 'rev-parse', 'HEAD');
-        return completed;
-      }),
-      { postboxHome: join(f.h.root, 'replacement-worker') },
-      ['worker'],
-      { hostId: 'replacement-worker' },
-    );
-    await replacement.step();
-    await replacement.settle();
-    expect(replacement.events).toContainEqual(
-      expect.objectContaining({ event: 'provider_result_rejected', code: 'NO_REWORK_COMMIT' }),
-    );
-    expect(startingHeads).toEqual([firstSha]);
-    expect(f.h.store.getTask(tenant, f.h.ids.a)).toMatchObject({ state: 'claimed', attempt: 1 });
-    await replacement.step();
-    await replacement.settle();
-    expect(startingHeads).toEqual([firstSha, firstSha]);
-    expect(f.h.store.getTask(tenant, f.h.ids.a)).toMatchObject({ state: 'completed', attempt: 1 });
-    await reviewer.step();
-    await reviewer.settle();
-    expect(reviewHeads).toEqual([firstSha, correctionSha]);
-    expect(await git(f.remoteUrl, 'rev-parse', `refs/heads/postbox/run-${f.h.runId}`)).toBe(
-      correctionSha,
+    await stepPreparedClaims(worker);
+    await worker.settle();
+    expect(reworkResponses).toMatchObject([
+      { previousAttempt: null, previousReviewedSha: null, previousEvidence: null },
+    ]);
+    expect(startingHeads).toEqual([state.integrationSha]);
+    expect(f.h.store.getTask(tenant, f.h.ids.a)).toMatchObject({
+      state: 'completed',
+      attempt: 2,
+    });
+    expect(f.h.store.getTaskAttemptGit(tenant, f.h.runId, f.h.ids.a, 2)).toMatchObject({
+      baseSha: state.integrationSha,
+    });
+    expect(f.h.store.getTaskAttemptGit(tenant, f.h.runId, f.h.ids.a, 0)).toEqual(coordinatorPin);
+    expect(await git(first.repositoryPath, 'rev-parse', `refs/heads/${first.branch}`)).toBe(
+      orphan.reviewedSha,
     );
   } finally {
+    globalThis.fetch = dispatch;
     await f.close();
   }
 }, 30_000);
@@ -2355,7 +2544,7 @@ it.each(['restarted', 'fresh'])(
           outcome: { decision: 'SHIP', feedback: 'Reviewed upstream work.' },
         })),
       );
-      await original.step();
+      await stepPreparedClaims(original);
       await original.settle();
       await reviewer.step();
       await reviewer.settle();
@@ -2382,7 +2571,7 @@ it.each(['restarted', 'fresh'])(
         ['worker'],
         { hostId: host === 'fresh' ? 'fresh-worker' : 'alice' },
       );
-      await replacement.step();
+      await stepPreparedClaims(replacement);
       await replacement.settle();
       expect(head).toHaveBeenCalledOnce();
       expect(f.h.store.getTask(tenant, f.h.ids.b)?.state).toBe('completed');
@@ -2434,7 +2623,7 @@ it.each(['memory recovers', 'sibling finishes'])(
       const alice = await f.runner('alice', driver, {
         quota: { memoryProbe, minFreeMemoryMb: 2048 },
       });
-      await alice.step();
+      await stepPreparedClaims(alice);
       const assignment = f.h.store
         .getSharedRun(tenant, f.h.runId)!
         .coordination!.assignments.find((entry) => entry.taskId === f.h.ids.a)!;
@@ -2454,7 +2643,7 @@ it.each(['memory recovers', 'sibling finishes'])(
       freeMb = 800;
       memoryProbe.mockClear();
       f.h.clock.advanceMs(19_000);
-      await alice.step();
+      await stepPreparedClaims(alice);
       expect(alice.events).toContainEqual(
         expect.objectContaining({
           event: 'slot_waiting',
@@ -2484,7 +2673,7 @@ it.each(['memory recovers', 'sibling finishes'])(
           { timeout: 10_000 },
         );
       }
-      await alice.step();
+      await stepPreparedClaims(alice);
       await vi.waitFor(
         () => expect(f.h.store.getTask(tenant, f.h.ids.a)?.state).toBe('completed'),
         {
@@ -2537,13 +2726,13 @@ it('rescues a quota-limited turn and withholds additional low-RAM claims before 
     const alice = await f.runner('alice', fakeDriver('claude-code', driver), {
       quota: { memoryProbe: () => 900 },
     });
-    await alice.step();
+    await stepPreparedClaims(alice);
     await vi.waitFor(() => expect(driver).toHaveBeenCalledTimes(1));
     expect(alice.events).toContainEqual(
       expect.objectContaining({ event: 'slot_waiting', waitReason: 'memory_pressure' }),
     );
     f.h.clock.advanceMs(19_000);
-    await alice.step();
+    await stepPreparedClaims(alice);
     const [assignment] = f.h.store.getSharedRun(tenant, f.h.runId)!.coordination!.assignments;
     expect(assignment?.progressSequence).toBe(1);
     expect(f.h.store.getSharedSession(tenant, assignment!.sessionId)?.activity).toContain(
@@ -2553,17 +2742,17 @@ it('rescues a quota-limited turn and withholds additional low-RAM claims before 
     release();
     await alice.settle();
     expect(f.h.store.getTask(tenant, f.h.ids.a)).toMatchObject({ attempt: 0, state: 'claimed' });
-    await alice.step();
+    await stepPreparedClaims(alice);
     expect(alice.events).toContainEqual(
       expect.objectContaining({ event: 'quota_released', attempt: 0, retryCost: 0 }),
     );
-    await alice.step();
+    await stepPreparedClaims(alice);
     expect(driver).toHaveBeenCalledTimes(1);
     const replacement = (await f.h.inbox('b', 'worker')).find((i) => i.taskId === f.h.ids.a);
     expect(replacement).toMatchObject({ attempt: 0 });
     expect((await f.h.claim('b', replacement!, 'quota-replacement')).status).toBe(200);
     f.h.clock.advanceMs(60_001);
-    await alice.step();
+    await stepPreparedClaims(alice);
     expect(alice.events).toContainEqual(
       expect.objectContaining({ event: 'quota_resumed', provider: 'claude-code' }),
     );
@@ -2640,7 +2829,7 @@ it('preserves exact committed candidate before checks so interruption leaves exa
       ['worker'],
       { maxSlots: 1 },
     );
-    await worker.step();
+    await stepPreparedClaims(worker);
     await verifyStarted;
     expect(verifyError).toBeUndefined();
     await worker.stop();
@@ -2709,7 +2898,7 @@ it('preserves exact committed candidate before checks so interruption leaves exa
       ['worker'],
       { maxSlots: 1, capabilities: ['independent'] },
     );
-    await replacement.step();
+    await stepPreparedClaims(replacement);
     await replacement.settle();
     expect(f.h.store.getTask(tenant, unrelated)).toMatchObject({ state: 'completed' });
     await expect(
@@ -2964,7 +3153,7 @@ it('rejects wrong expectedCommitSha, wrong supplied sourceDigest, and gitattribu
       ['worker'],
       { maxSlots: 1 },
     );
-    await normWorker.step();
+    await stepPreparedClaims(normWorker);
     await normWorker.settle();
     expect(verify).not.toHaveBeenCalled();
     expect(publishArtifacts).not.toHaveBeenCalled();
@@ -3138,7 +3327,7 @@ it('binds successful runner receipt sourceDigest to canonical committed Git sour
       ['worker'],
       { maxSlots: 1 },
     );
-    await worker.step();
+    await stepPreparedClaims(worker);
     await worker.settle();
     expect(f.h.store.getTask(tenant, f.h.ids.a)?.state).toBe('completed');
     const outcome = f.h.store.getSharedRun(tenant, f.h.runId)!.coordination!.outcomes.at(-1)!;
@@ -3209,7 +3398,7 @@ it.each(['fs.rename', 'git mv'] as const)(
         ['worker'],
         { maxSlots: 1 },
       );
-      await worker.step();
+      await stepPreparedClaims(worker);
       await worker.settle();
       expect(verify, JSON.stringify(worker.events)).toHaveBeenCalledOnce();
       expect(f.h.store.getTask(tenant, f.h.ids.a)?.state).toBe('completed');
@@ -3423,7 +3612,7 @@ it('verifies already-published legacy rename manifest on review and reconciliati
       ['reviewer'],
       { maxSlots: 1 },
     );
-    await replacement.step();
+    await stepPreparedClaims(replacement);
     await replacement.settle();
     expect(replacement.events).toContainEqual(
       expect.objectContaining({ event: 'publication_confirmed', taskId: f.h.ids.a }),
@@ -7325,10 +7514,11 @@ it('C2b rev4: revalidates base authority and QA in_qa on cached/new reads plus g
     const bareRepo = join(tmpRoot, 'bare.git');
     const prevRepoPaths = process.env[sharedSvc.SHARED_REPO_PATHS_ENV];
     process.env[sharedSvc.SHARED_REPO_PATHS_ENV] = `owner/repo=${bareRepo}`;
-    const h = await coordinationHarness(storeKind, false);
+    const h = await coordinationHarness(storeKind, false, { inProcess: true });
+    const coordinator = inProcessApp(h.app);
     const invites = new PoolInvitesService({
-      coordinatorUrl: h.baseUrl,
-      binaryBaseUrl: h.baseUrl,
+      coordinatorUrl: coordinator.origin,
+      binaryBaseUrl: coordinator.origin,
       clock: h.clock,
       store: h.store,
       bus: h.services.bus,
@@ -7517,7 +7707,7 @@ it('C2b rev4: revalidates base authority and QA in_qa on cached/new reads plus g
         procId: string,
         reqId: string,
       ) => {
-        const res = await fetch(h.baseUrl + '/v1/shared/verification/claim', {
+        const res = await fetch(coordinator.origin + '/v1/shared/verification/claim', {
           method: 'POST',
           headers: { authorization: `Bearer ${tokens.other}`, 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -7743,6 +7933,7 @@ it('C2b rev4: revalidates base authority and QA in_qa on cached/new reads plus g
         (a) => a.assignmentId === asgn.assignmentId,
       )!;
       doneAsgn0.state = 'completed';
+      doneAsgn0.sourceDigest = digestBC;
       mRev.coordination!.outcomes.push({
         taskId: h.ids.a,
         attempt: 0,
@@ -7752,7 +7943,20 @@ it('C2b rev4: revalidates base authority and QA in_qa on cached/new reads plus g
         evidenceDigest: 'e'.repeat(64),
         checks: [],
         checksDigest: 'd'.repeat(64),
-        artifacts: [],
+        artifacts: [
+          {
+            kind: 'source',
+            uri: `https://artifacts.example/rev4/${shaC}/source.json`,
+            digest: digestBC,
+            shareWithTaskIds: [h.ids.a],
+          },
+          {
+            kind: 'evidence',
+            uri: `https://artifacts.example/rev4/${shaC}/evidence.json`,
+            digest: 'e'.repeat(64),
+            shareWithTaskIds: [h.ids.a],
+          },
+        ],
         completedAt: h.clock.now().toISOString(),
       });
       h.store.putSharedRun(mRev);
@@ -7766,6 +7970,10 @@ it('C2b rev4: revalidates base authority and QA in_qa on cached/new reads plus g
         integratedSha: null,
         rescueRef: null,
         updatedAt: h.clock.now().toISOString(),
+      });
+      h.store.putAttemptSource(tenant, h.runId, h.ids.a, 0, {
+        assignmentId: doneAsgn0.assignmentId,
+        sourceDigest: digestBC,
       });
       const reviewReqDigest = hash(
         canonicalCrewPayload([
@@ -7842,6 +8050,7 @@ it('C2b rev4: revalidates base authority and QA in_qa on cached/new reads plus g
         assignmentId: reworkAsgnId,
         invitationMessageId: reworkInvId,
         attempt: 1,
+        sourceDigest: undefined,
         credentialId: credA.id,
         sessionId: sessA.sessionId,
         generation: sessA.generation,
@@ -7927,6 +8136,7 @@ it('C2b rev4: revalidates base authority and QA in_qa on cached/new reads plus g
       expect(okRework.treeSha).toBe(treeD);
       expect(okRework.files.map((f) => f.path).sort()).toEqual(['index.ts', 'keep.ts']);
     } finally {
+      coordinator.close();
       if (prevRepoPaths === undefined) delete process.env[sharedSvc.SHARED_REPO_PATHS_ENV];
       else process.env[sharedSvc.SHARED_REPO_PATHS_ENV] = prevRepoPaths;
       fsSync.rmSync(tmpRoot, { recursive: true, force: true });
@@ -7951,10 +8161,11 @@ it('C2b rev4: work bundle read unions supplemental run-base comparison against v
     const bareRepo = join(tmpRoot, 'bare.git');
     const prevRepoPaths = process.env[sharedSvc.SHARED_REPO_PATHS_ENV];
     process.env[sharedSvc.SHARED_REPO_PATHS_ENV] = `owner/repo=${bareRepo}`;
-    const h = await coordinationHarness(storeKind, false);
+    const h = await coordinationHarness(storeKind, false, { inProcess: true });
+    const coordinator = inProcessApp(h.app);
     const invites = new PoolInvitesService({
-      coordinatorUrl: h.baseUrl,
-      binaryBaseUrl: h.baseUrl,
+      coordinatorUrl: coordinator.origin,
+      binaryBaseUrl: coordinator.origin,
       clock: h.clock,
       store: h.store,
       bus: h.services.bus,
@@ -8261,7 +8472,7 @@ it('C2b rev4: work bundle read unions supplemental run-base comparison against v
         readinessBinding: { sessionId: sessB.sessionId, generation: sessB.generation },
         expiresAt: expIso,
       });
-      const claimResB = await fetch(h.baseUrl + '/v1/shared/verification/claim', {
+      const claimResB = await fetch(coordinator.origin + '/v1/shared/verification/claim', {
         method: 'POST',
         headers: { authorization: `Bearer ${tokens.other}`, 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -8313,6 +8524,7 @@ it('C2b rev4: work bundle read unions supplemental run-base comparison against v
         /requiredChecksDigest/i,
       );
     } finally {
+      coordinator.close();
       if (prevRepoPaths === undefined) delete process.env[sharedSvc.SHARED_REPO_PATHS_ENV];
       else process.env[sharedSvc.SHARED_REPO_PATHS_ENV] = prevRepoPaths;
       fsSync.rmSync(tmpRoot, { recursive: true, force: true });
@@ -8341,15 +8553,18 @@ it('C2b rev4: SharedRunner keeps overnightReady false and avoids forever renewal
       const coordBare = join(coordRepoRoot, 'coord-repo.git');
       const prevRepoPaths = process.env[sharedSvc.SHARED_REPO_PATHS_ENV];
       process.env[sharedSvc.SHARED_REPO_PATHS_ENV] = `owner/repo=${coordBare}`;
-      const h = await coordinationHarness(storeKind, false);
+      const h = await coordinationHarness(storeKind, false, { inProcess: true });
       const repoWork = join(h.root, 'work-repo');
       const scratchBase = fsSync.realpathSync(
         fsSync.mkdtempSync(join(os.tmpdir(), `postbox-c2b-rev4-sc-${mode}-`)),
       );
       const bundleDir = join(h.root, 'bundles');
+      const app = buildApp(h.services);
+      const coordinator = inProcessApp(app);
+      const coordUrl = coordinator.origin;
       const invites = new PoolInvitesService({
-        coordinatorUrl: h.baseUrl,
-        binaryBaseUrl: h.baseUrl,
+        coordinatorUrl: coordUrl,
+        binaryBaseUrl: coordUrl,
         clock: h.clock,
         store: h.store,
         bus: h.services.bus,
@@ -8359,9 +8574,7 @@ it('C2b rev4: SharedRunner keeps overnightReady false and avoids forever renewal
         verificationBundleRepoPath: () => coordBare,
         verifyGitHubIdentity: async () => null,
       });
-      const app = buildApp(h.services);
       poolJoin.registerPoolJoinRoutes(app, invites);
-      const coordUrl = await app.listen({ host: '127.0.0.1', port: 0 });
       const wsBId = h.shared.credentials.find((c) => c.tokenHash === hash(tokens.other))!
         .workspaces[0]!.id;
       const wsBRoot = join(h.root, 'ws-b-ov');
@@ -8771,6 +8984,7 @@ it('C2b rev4: SharedRunner keeps overnightReady false and avoids forever renewal
         else process.env[sharedSvc.SHARED_REPO_PATHS_ENV] = prevRepoPaths;
         await mcpClient.close();
         await bridge.close();
+        coordinator.close();
         await app.close();
         fsSync.rmSync(scratchBase, { recursive: true, force: true });
         fsSync.rmSync(coordRepoRoot, { recursive: true, force: true });
@@ -12048,6 +12262,8 @@ async function runC3SharedRunnerCase(
     injectConflictDuringResumeVerify?: boolean;
     advanceIntegrationBeforeVerify?: boolean;
     reworkAttemptOne?: boolean;
+    reworkAttempt?: number;
+    reworkEvidenceOnly?: boolean;
     providerSelfCommitNoDelivery?: boolean;
     providerDeliveryOverride?: string;
     reworkWithSiblingCommit?: boolean;
@@ -12106,6 +12322,7 @@ async function runC3SharedRunnerCase(
       | 'v1_fail_unknown_failed_job_compressed';
   } = {},
 ) {
+  const reworkAttempt = caseOptions.reworkAttempt ?? (caseOptions.reworkAttemptOne ? 1 : 0);
   const crypto = await import('node:crypto');
   const fsSync = await import('node:fs');
   const vp = await import('../src/adapters/verification-profiles');
@@ -12126,23 +12343,20 @@ async function runC3SharedRunnerCase(
   await git(gitTempRoot, 'clone', '--bare', repository, remoteUrl);
   const prevRepoPaths = process.env.POSTBOX_SHARED_REPO_PATHS;
   process.env.POSTBOX_SHARED_REPO_PATHS = `owner/repo=${remoteUrl}`;
-  const h = await coordinationHarness(storeKind, false);
+  const h = await coordinationHarness(storeKind, false, { inProcess: true });
   const bundleDir = join(h.root, 'vbundles-c3');
   const scratchBase = join(h.root, 'scratch-c3');
   await mkdir(bundleDir, { recursive: true, mode: 0o700 });
   await mkdir(scratchBase, { recursive: true, mode: 0o700 });
 
   const artifacts = new Map<string, Buffer | string>();
-  const server = createServer((request, response) => {
-    const value = artifacts.get(decodeURI(request.url ?? ''));
-    response.statusCode = value === undefined ? 404 : 200;
-    response.end(value);
+  const artifactRoute = inProcessFetch(async (request) => {
+    const value = artifacts.get(decodeURI(new URL(request.url).pathname));
+    return new Response(value === undefined ? null : new Uint8Array(Buffer.from(value)), {
+      status: value === undefined ? 404 : 200,
+    });
   });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const address = server.address();
-  if (!address || typeof address === 'string') throw new Error('missing artifact listener');
-  const origin = `http://127.0.0.1:${address.port}`;
+  const origin = artifactRoute.origin;
   h.services.config.shared!.artifactOrigins!.push(origin);
   const publishArtifacts = vi.fn<NonNullable<TurnkeyRunnerOptions['publishArtifacts']>>(
     async (source) => {
@@ -12299,7 +12513,7 @@ async function runC3SharedRunnerCase(
     });
   }
   let reworkOutcome0: Record<string, unknown> | undefined;
-  if (caseOptions.reworkAttemptOne) {
+  if (reworkAttempt > 0) {
     const prevDir = join(h.root, `prev-a0-${storeKind}`);
     await git(h.root, 'clone', remoteUrl, prevDir);
     await git(prevDir, 'config', 'user.email', 'test@example.com');
@@ -12331,10 +12545,11 @@ async function runC3SharedRunnerCase(
     artifacts.set(`/work/${reworkPreviousSha}/evidence.json`, prevEvidenceJson);
     const prevSourceUri = `${origin}/work/${reworkPreviousSha}/manifest.json`;
     const prevEvidenceUri = `${origin}/work/${reworkPreviousSha}/evidence.json`;
+    const prevAssignmentId = `prev-asgn-a0-${h.runId}`;
     reworkOutcome0 = {
       taskId,
       attempt: 0,
-      assignmentId: `prev-asgn-a0-${h.runId}`,
+      assignmentId: prevAssignmentId,
       outcome: 'completed',
       sourceDigest: prevSourceDigest,
       evidenceDigest: prevEvidenceDigest,
@@ -12360,10 +12575,48 @@ async function runC3SharedRunnerCase(
       ],
       completedAt: h.clock.now().toISOString(),
     };
+    const prevCredential = h.shared.credentials.find(
+      (credential) => credential.tokenHash === hash(tokens.contributor),
+    )!;
+    const prevSession = h.store.getSharedSession(tenant, String(h.a.sessionId))!;
+    const prevCompletedAt = h.clock.now().toISOString();
+    runMeta.coordination!.assignments.push({
+      assignmentId: prevAssignmentId,
+      kind: 'work',
+      scopeId: 'scope',
+      runId: h.runId,
+      taskId,
+      attempt: 0,
+      credentialId: prevCredential.id,
+      userId: prevCredential.userId,
+      poolId: prevCredential.poolId!,
+      hostId: prevSession.hostId,
+      agentId: prevSession.agentId,
+      sessionId: prevSession.sessionId,
+      generation: prevSession.generation,
+      memberId: `prev-member-a0-${h.runId}`,
+      workspaceId: prevSession.workspaceIds[0]!,
+      tokenHash: hash(`prev-token-a0-${h.runId}`),
+      processInstanceId: `prev-process-a0-${h.runId}`,
+      leaseRevision: 0,
+      renewSequence: 0,
+      progressSequence: 0,
+      progressDigest: null,
+      leaseExpiresAt: prevCompletedAt,
+      renewBy: prevCompletedAt,
+      noProgressDeadlineAt: prevCompletedAt,
+      continuousDeadlineAt: prevCompletedAt,
+      state: 'completed',
+      requiredChecks: ['test'],
+      sourceDigest: prevSourceDigest,
+      createdAt: prevCompletedAt,
+      updatedAt: prevCompletedAt,
+      invitationMessageId: `prev-inv-a0-${h.runId}`,
+    });
     const task0 = h.store.getTask(tenant, taskId)!;
     h.store.updateTask({
       ...task0,
-      attempt: 1,
+      attempt: reworkAttempt,
       state: 'ready',
       updatedAt: h.clock.now().toISOString(),
     });
@@ -12387,6 +12640,10 @@ async function runC3SharedRunnerCase(
       rescueRef: null,
       updatedAt: h.clock.now().toISOString(),
     });
+    h.store.putAttemptSource(tenant, h.runId, taskId, 0, {
+      assignmentId: prevAssignmentId,
+      sourceDigest: prevSourceDigest,
+    });
   }
   h.store.putSharedRun({
     ...runMeta,
@@ -12397,12 +12654,14 @@ async function runC3SharedRunnerCase(
         ...runMeta.taskLabels[taskId]!,
       },
     },
-    ...(caseOptions.reworkAttemptOne
+    ...(reworkAttempt > 0
       ? {
           coordination: {
             ...runMeta.coordination!,
             invitations: runMeta.coordination!.invitations.map((inv) =>
-              inv.kind === 'work' && inv.taskId === taskId ? { ...inv, attempt: 1 } : inv,
+              inv.kind === 'work' && inv.taskId === taskId
+                ? { ...inv, attempt: reworkAttempt }
+                : inv,
             ),
             outcomes: reworkOutcome0
               ? [...runMeta.coordination!.outcomes, reworkOutcome0 as never]
@@ -12453,10 +12712,12 @@ async function runC3SharedRunnerCase(
   sharedCfg.verifierKeys = [...(sharedCfg.verifierKeys ?? []), hostBKeyReg];
 
   const app = buildApp(h.services);
+  const coordinatorRoute = inProcessApp(app);
+  const coordinatorUrl = coordinatorRoute.origin;
   registerPoolJoinRoutes(
     app,
     new PoolInvitesService({
-      coordinatorUrl: h.baseUrl,
+      coordinatorUrl,
       binaryBaseUrl: origin,
       clock: h.clock,
       store: h.store,
@@ -12469,7 +12730,6 @@ async function runC3SharedRunnerCase(
       verificationBundleRepoPath: () => remoteUrl,
     }),
   );
-  const coordinatorUrl = await app.listen({ host: '127.0.0.1', port: 0 });
 
   const probeScript = join(h.root, `probe-c3-${storeKind}-${verifierOutcome}.js`);
   const execScript = join(h.root, `exec-c3-${storeKind}-${verifierOutcome}.js`);
@@ -12641,6 +12901,10 @@ await server.connect(new StdioServerTransport());
     },
     async executeTurn(turn) {
       providerCalls += 1;
+      if (reworkAttempt > 0) {
+        expect(await git(turn.cwd, 'rev-parse', 'HEAD')).toBe(reworkPreviousSha);
+        expect(await readFile(join(turn.cwd, 'tracked.txt'), 'utf8')).toBe('attempt 0 reviewed\n');
+      }
       await writeFile(join(turn.cwd, 'tracked.txt'), 'edited by host A\n');
       if (caseOptions.providerSelfCommitNoDelivery) {
         await git(turn.cwd, 'add', 'tracked.txt');
@@ -12696,6 +12960,31 @@ await server.connect(new StdioServerTransport());
   const mcpClientA = new Client({ name: 'c3-runner-a-bridge', version: '1.0.0' });
   await Promise.all([bridgeA.connect(stA), mcpClientA.connect(ctA)]);
   let restoreInjectFetch: (() => void) | undefined;
+  if (caseOptions.reworkEvidenceOnly) {
+    const dispatch = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const body = await request.clone().text();
+      const response = await dispatch(input, init);
+      if (
+        new URL(request.url).pathname === '/v1/shared/git-state' &&
+        body &&
+        JSON.parse(body).action === 'get_rework' &&
+        response.ok
+      ) {
+        const state = (await response.json()) as Record<string, unknown>;
+        expect(state.previousAttempt).toBe(0);
+        return new Response(JSON.stringify({ ...state, previousReviewedSha: null }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return response;
+    };
+    restoreInjectFetch = () => {
+      globalThis.fetch = dispatch;
+    };
+  }
   let headerIntercepted = 0;
   if (caseOptions.injectRunnerWorkHeader) {
     const origFetch = globalThis.fetch;
@@ -12967,7 +13256,7 @@ await server.connect(new StdioServerTransport());
                             tenantId: tenant,
                             crewRunId: h.runId,
                             taskId,
-                            attempt: caseOptions.reworkAttemptOne ? 1 : 0,
+                            attempt: reworkAttempt,
                             baseSha: expectedBaseSha,
                             reviewedSha: '1'.repeat(40),
                             integratedSha: null,
@@ -13058,10 +13347,10 @@ await server.connect(new StdioServerTransport());
 
     // 1. Host A runs provider once, preserves candidate, genuinely detects missing facility (no injected error), defers.
     if (caseOptions.expectClaimHeaderError) {
-      await expect(runnerA.step()).rejects.toThrow(/INTERNAL/);
+      await expect(stepPreparedClaims(runnerA)).rejects.toThrow(/INTERNAL/);
       await runnerA.settle();
     } else {
-      await runnerA.step();
+      await stepPreparedClaims(runnerA);
       await runnerA.settle();
     }
     if (caseOptions.expectBlockedBeforeClaim) {
@@ -13205,7 +13494,7 @@ await server.connect(new StdioServerTransport());
       ).toHaveLength(1);
       return;
     }
-    expect(providerCalls).toBe(1);
+    expect(providerCalls, rejectedReasonsA.join('; ')).toBe(1);
     expect(verifyCalls).toHaveLength(0);
     expect(publishArtifacts).not.toHaveBeenCalled();
 
@@ -13233,7 +13522,10 @@ await server.connect(new StdioServerTransport());
     expect(Boolean(badBridgeUpload.isError)).toBe(true);
 
     const afterDefer = h.store.getSharedRun(tenant, h.runId)!;
-    const origAsgn = afterDefer.coordination!.assignments.find((a) => a.kind === 'work')!;
+    const expectedAttempt = reworkAttempt;
+    const origAsgn = afterDefer.coordination!.assignments.find(
+      (a) => a.kind === 'work' && a.taskId === taskId && a.attempt === expectedAttempt,
+    )!;
     expect(origAsgn.state).toBe('waiting_verification');
     const origAssignmentId = origAsgn.assignmentId;
     const origLeaseRevision = origAsgn.leaseRevision;
@@ -13249,23 +13541,35 @@ await server.connect(new StdioServerTransport());
         }>;
       }
     ).waitingCandidates![0]!;
-    const expectedAttempt = caseOptions.reworkAttemptOne ? 1 : 0;
+    const preservedReceipt = await new WorktreeSlotPool({
+      postboxHome: aliceHome,
+      maxSlots: 1,
+    }).readPreservedCandidate({
+      scopeId: 'scope',
+      runId: h.runId,
+      taskId,
+      workAttempt: expectedAttempt,
+    });
+    expect(preservedReceipt).not.toBeNull();
+    const receiptFile = candidateReceiptPath(aliceHome, preservedReceipt!.candidate);
+    const receiptBefore = await readFile(receiptFile);
+    const receiptStatBefore = fsSync.statSync(receiptFile);
     expect(wcDefer.resumeState).toBe('waiting_checks');
     expect(wcDefer.baseSha).toBe(expectedBaseSha);
     expect(wcDefer.commitSha).toMatch(/^[a-f0-9]{40}$/);
     expect(h.store.getTask(tenant, taskId)!.state).toBe('blocked');
     expect(h.store.getTask(tenant, taskId)!.attempt).toBe(expectedAttempt);
-    expect(afterDefer.coordination!.outcomes).toHaveLength(caseOptions.reworkAttemptOne ? 1 : 0);
+    expect(afterDefer.coordination!.outcomes).toHaveLength(reworkAttempt > 0 ? 1 : 0);
     expect(afterDefer.coordination!.invitations.filter((i) => i.kind === 'review')).toHaveLength(0);
     expect(h.store.getTaskAttemptGit(tenant, h.runId, taskId, expectedAttempt)).toBeUndefined();
-    if (!caseOptions.reworkAttemptOne) {
+    if (reworkAttempt === 0) {
       expect(await git(remoteUrl, 'for-each-ref', `refs/heads/postbox/${h.runId}/`)).toBe('');
     } else {
       expect(
         await git(
           remoteUrl,
           'for-each-ref',
-          `refs/heads/postbox/${h.runId}/%${Buffer.from(taskId).toString('base64url')}/a1`,
+          `refs/heads/postbox/${h.runId}/%${Buffer.from(taskId).toString('base64url')}/a${reworkAttempt}`,
         ),
       ).toBe('');
     }
@@ -13303,7 +13607,7 @@ await server.connect(new StdioServerTransport());
     expect(wcVerify.resumeState).toBe(
       verifierOutcome === 'pass' ? 'checks_passed' : 'checks_failed',
     );
-    expect(afterVerify.coordination!.outcomes).toHaveLength(caseOptions.reworkAttemptOne ? 1 : 0);
+    expect(afterVerify.coordination!.outcomes).toHaveLength(reworkAttempt > 0 ? 1 : 0);
     expect(afterVerify.coordination!.invitations.filter((i) => i.kind === 'review')).toHaveLength(
       0,
     );
@@ -13473,7 +13777,7 @@ await server.connect(new StdioServerTransport());
         }),
       ).rejects.toMatchObject({ code: 'CONFLICT' });
       const afterDirect = h.store.getSharedRun(tenant, h.runId)!;
-      expect(afterDirect.coordination!.outcomes).toHaveLength(caseOptions.reworkAttemptOne ? 1 : 0);
+      expect(afterDirect.coordination!.outcomes).toHaveLength(reworkAttempt > 0 ? 1 : 0);
       expect(afterDirect.coordination!.invitations.filter((i) => i.kind === 'review')).toHaveLength(
         0,
       );
@@ -13719,7 +14023,7 @@ await server.connect(new StdioServerTransport());
     }
 
     // 3. Host A resumes SAME assignmentId with zero new provider calls/edits/commits.
-    await runnerA.step();
+    await stepPreparedClaims(runnerA);
     await runnerA.settle();
 
     if (caseOptions.injectResumeClaimHeader) {
@@ -13741,11 +14045,14 @@ await server.connect(new StdioServerTransport());
       return;
     }
     if (caseOptions.ordinaryCheckFailsOnResume) {
-      await runnerA.step();
+      await stepPreparedClaims(runnerA);
       await runnerA.settle();
     }
     expect(providerCalls).toBe(1);
 
+    expect(await readFile(receiptFile)).toEqual(receiptBefore);
+    expect(fsSync.statSync(receiptFile).mtimeMs).toBe(receiptStatBefore.mtimeMs);
+    expect(fsSync.statSync(receiptFile).ino).toBe(receiptStatBefore.ino);
     const afterResume = h.store.getSharedRun(tenant, h.runId)!;
     const resumedAsgn = afterResume.coordination!.assignments.find(
       (a) => a.assignmentId === origAssignmentId,
@@ -13762,17 +14069,17 @@ await server.connect(new StdioServerTransport());
       caseOptions.rollbackIntegrationAfterVerify
     ) {
       expect(publishArtifacts).not.toHaveBeenCalled();
-      if (caseOptions.reworkAttemptOne) {
+      if (reworkAttempt > 0) {
         expect(
           await git(
             remoteUrl,
             'for-each-ref',
-            `refs/heads/postbox/${h.runId}/%${Buffer.from(taskId).toString('base64url')}/a1`,
+            `refs/heads/postbox/${h.runId}/%${Buffer.from(taskId).toString('base64url')}/a${reworkAttempt}`,
           ),
         ).toBe('');
         expect(afterResume.coordination!.outcomes).toHaveLength(1);
         expect(afterResume.coordination!.outcomes[0]!.attempt).toBe(0);
-        expect(h.store.getTaskAttemptGit(tenant, h.runId, taskId, 1)).toBeUndefined();
+        expect(h.store.getTaskAttemptGit(tenant, h.runId, taskId, reworkAttempt)).toBeUndefined();
       } else {
         expect(await git(remoteUrl, 'for-each-ref', `refs/heads/postbox/${h.runId}/`)).toBe('');
         expect(afterResume.coordination!.outcomes).toHaveLength(0);
@@ -13833,6 +14140,15 @@ await server.connect(new StdioServerTransport());
       const branchRef = `refs/heads/postbox/${h.runId}/%${Buffer.from(taskId).toString('base64url')}/a${expectedAttempt}`;
       const remoteRef = await git(remoteUrl, 'rev-parse', branchRef);
       expect(remoteRef).toBe(wcDefer.commitSha);
+      if (reworkAttempt > 0) {
+        expect(wcDefer.commitSha).not.toBe(reworkPreviousSha);
+        expect(await git(remoteUrl, 'rev-parse', branchRef.replace(/a\d+$/, 'a0'))).toBe(
+          reworkPreviousSha,
+        );
+        expect(h.store.getTaskAttemptGit(tenant, h.runId, taskId, 0)?.reviewedSha).toBe(
+          reworkPreviousSha,
+        );
+      }
       expect(afterResume.coordination!.invitations.filter((i) => i.kind === 'review')).toHaveLength(
         1,
       );
@@ -13861,8 +14177,8 @@ await server.connect(new StdioServerTransport());
     await mcpClientB.close().catch(() => {});
     await bridgeB.close().catch(() => {});
     await app.close();
-    server.closeAllConnections();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    coordinatorRoute.close();
+    artifactRoute.close();
     await h.close();
     if (prevRepoPaths === undefined) delete process.env.POSTBOX_SHARED_REPO_PATHS;
     else process.env.POSTBOX_SHARED_REPO_PATHS = prevRepoPaths;
@@ -14166,6 +14482,19 @@ it.each(['memory', 'sqlite'] as const)(
   'C3 attempt4 F4b on %s: real runner/bridge attempt 1 rework uses get_rework, defers on previousReviewedSha, verifies on B, and resumes unchanged commit',
   async (storeKind) => {
     await runC3SharedRunnerCase(storeKind, 'pass', { reworkAttemptOne: true });
+  },
+  60_000,
+);
+
+it.each([
+  ['memory', false],
+  ['sqlite', false],
+  ['memory', true],
+  ['sqlite', true],
+] as const)(
+  'C3 nonadjacent rework on %s using evidence=%s: fresh host fetches attempt 0 for attempt 3 and completes verification round trip',
+  async (storeKind, reworkEvidenceOnly) => {
+    await runC3SharedRunnerCase(storeKind, 'pass', { reworkAttempt: 3, reworkEvidenceOnly });
   },
   60_000,
 );
@@ -14707,7 +15036,7 @@ it('integrated QA full-suite precheck: pass evidence replaces prompt, keeps role
       }),
       { workerChecks: { prepare, verify, verifyQaFullSuite } },
     );
-    await worker.step();
+    await stepPreparedClaims(worker);
     await worker.settle();
     const reviewer = await f.runner(
       'bob',
@@ -14790,7 +15119,7 @@ it('integrated QA full-suite precheck: pass evidence replaces prompt, keeps role
       ['qa'],
       { maxSlots: 1, capabilities: ['typescript', 'qa'] },
     );
-    await offRunner.step();
+    await stepPreparedClaims(offRunner);
     await offRunner.settle();
     expect(verify).toHaveBeenCalledTimes(3);
     expect(verify.mock.calls[2]![1]).toBe(off.qaSha);
@@ -14979,3 +15308,301 @@ it('integrated QA full-suite precheck: output digest advances renew progressSequ
     await Promise.all([f.close(), errF.close()]);
   }
 }, 30_000);
+
+it.each(['qa', 'review'] as const)(
+  'supervisor assignment rejection replaces %s immediately and never leaves a suspect lease',
+  async (kind) => {
+    const f = await fixture(false, { inProcess: true });
+    try {
+      if (kind === 'qa') {
+        await seedQaTurnkeyFixture(f);
+      } else {
+        const worker = await f.runner(
+          'alice',
+          fakeDriver('codex', async ({ cwd }) => {
+            await writeFile(join(cwd, 'tracked.txt'), 'reviewable candidate\n');
+            return {
+              kind: 'completed',
+              sessionId: null,
+              outcome: { outcome: 'completed', delivery: 'runner' },
+            };
+          }),
+          { workerChecks: { prepare: async () => {}, verify: async () => {} } },
+        );
+        await stepPreparedClaims(worker);
+        await worker.settle();
+      }
+      let reject = true;
+      const provider = vi.fn<ProviderDriver['executeTurn']>(async () =>
+        kind === 'qa'
+          ? qaOutcome('QA_PASS')
+          : {
+              kind: 'completed',
+              sessionId: null,
+              outcome: { decision: 'SHIP', feedback: 'Verified the replacement review.' },
+            },
+      );
+      const verify = vi.fn(async () => {
+        if (kind === 'review' && reject) throw new Error('review verification precheck failed');
+      });
+      const runner = await f.runner(
+        'bob',
+        fakeDriver('codex', provider),
+        {
+          workerChecks: {
+            prepare: async () => {},
+            verify,
+            verifyQaFullSuite: async (_slot, sha) =>
+              reject
+                ? {
+                    status: 'test_failure',
+                    reviewedIntegrationSha: sha,
+                    failedStage: QA_FULL_COMMANDS[4],
+                    failingTests: ['tests/integration/shared-026.store.test.ts'],
+                  }
+                : qaPassResult(sha),
+          },
+        },
+        [kind === 'qa' ? 'qa' : 'reviewer'],
+        { maxSlots: 1, capabilities: kind === 'qa' ? ['typescript', 'qa'] : ['typescript'] },
+      );
+      await runner.step();
+      await runner.settle();
+      expect(runner.events, JSON.stringify(runner.events)).toContainEqual(
+        expect.objectContaining({ event: 'provider_result_rejected' }),
+      );
+      expect(provider).toHaveBeenCalledTimes(kind === 'qa' ? 1 : 0);
+      const rejected = f.h.store.getSharedRun(tenant, f.h.runId)!;
+      const original = rejected.coordination!.assignments.find((entry) => entry.kind === kind)!;
+      expect(original.state, JSON.stringify(runner.events)).toBe('fenced');
+      expect(original.failure).toMatchObject({ localCessationConfirmed: true });
+      const receipt = f.h.store.getSharedRequest(
+        tenant,
+        'other',
+        'assignment_failure',
+        original.failure!.requestId,
+      );
+      expect(receipt?.response).toMatchObject({
+        assignmentId: original.assignmentId,
+        requestId: original.failure!.requestId,
+        kind,
+        retryCost: 0,
+      });
+      const replacements = rejected.coordination!.invitations.filter(
+        (entry) => entry.kind === kind && entry.state === 'active',
+      );
+      expect(replacements).toHaveLength(1);
+      expect(replacements[0]).toMatchObject({
+        messageId: (receipt!.response as { replacementInvitationMessageId: string })
+          .replacementInvitationMessageId,
+        attempt: original.attempt,
+        ...(kind === 'qa'
+          ? { reviewedIntegrationSha: original.reviewedIntegrationSha }
+          : { taskId: original.taskId, sourceDigest: original.sourceDigest }),
+      });
+      expect(rejected.coordination!.quarantines).toEqual([]);
+
+      reject = false;
+      await runner.step();
+      await runner.settle();
+      const completed = f.h.store.getSharedRun(tenant, f.h.runId)!;
+      const replacementAssignments = completed.coordination!.assignments.filter(
+        (entry) => entry.kind === kind && entry.assignmentId !== original.assignmentId,
+      );
+      expect(replacementAssignments).toHaveLength(1);
+      expect(provider).toHaveBeenCalledTimes(kind === 'qa' ? 2 : 1);
+      if (kind === 'qa') {
+        expect(completed.qaReports?.at(-1)?.verdict).toBe('QA_PASS');
+      } else {
+        expect(f.h.store.listReviewsForTask(f.h.ids.a)).toMatchObject([{ decision: 'SHIP' }]);
+      }
+
+      f.h.clock.advanceMs(900_001);
+      const status = await f.h.request('status', {
+        contractVersion: '1.0',
+        correlationId: 'after-rejection',
+        runId: f.h.runId,
+      });
+      expect(status.status, JSON.stringify(status.body)).toBe(200);
+      const afterExpiry = f.h.store.getSharedRun(tenant, f.h.runId)!.coordination!;
+      expect(
+        afterExpiry.assignments.find((entry) => entry.assignmentId === original.assignmentId),
+      ).toMatchObject({ state: 'fenced', failure: original.failure });
+      expect(afterExpiry.assignments.some((entry) => entry.state === 'suspect')).toBe(false);
+      expect(afterExpiry.quarantines).toEqual([]);
+    } finally {
+      await f.close();
+    }
+  },
+  30_000,
+);
+
+it.each(['publication intent', 'review response'] as const)(
+  'reconciles an ambiguous %s after the real review pool removes a dirty staged slot',
+  async (uncertainWrite) => {
+    const f = await fixture(false, { inProcess: true });
+    try {
+      const worker = await f.runner(
+        'alice',
+        fakeDriver('codex', async ({ cwd }) => {
+          await writeFile(join(cwd, 'tracked.txt'), 'reviewable candidate\n');
+          return {
+            kind: 'completed',
+            sessionId: null,
+            outcome: { outcome: 'completed', delivery: 'runner' },
+          };
+        }),
+        { workerChecks: { prepare: async () => {}, verify: async () => {} } },
+      );
+      await stepPreparedClaims(worker);
+      await worker.settle();
+      const provider = vi.fn<ProviderDriver['executeTurn']>(async () => ({
+        kind: 'completed',
+        sessionId: null,
+        outcome: { decision: 'SHIP', feedback: 'Reviewed the exact immutable candidate.' },
+      }));
+      const reviewer = await f.runner('bob', fakeDriver('codex', provider), {}, ['reviewer'], {
+        maxSlots: 1,
+      });
+      type TestJob = Parameters<SharedRunner['startExecution']>[0];
+      const internal = reviewer as unknown as {
+        jobs: Map<string, TestJob>;
+        pool: WorktreeSlotPool;
+      };
+      const dropped =
+        uncertainWrite === 'publication intent'
+          ? f.losePublicationIntentResponses
+          : f.loseReviewResponses;
+      dropped(100);
+      await reviewer.step();
+      await reviewer.settle();
+      const job = [...internal.jobs.values()].find((entry) => entry.assignment.kind === 'review')!;
+      expect(job.pending?.operation).toBe('review');
+      expect(job.stagedReview).toMatchObject({ publicationStarted: true });
+      const pending = job.pending!;
+      const pendingBody = structuredClone(pending.body);
+      const slot = job.stagedReview!.slot;
+      const initialIntent = f.reviewWrites.find(
+        ({ operation }) => operation === '/v1/shared/pool-publication',
+      )!.body;
+      const completeReview = internal.pool.completeReview.bind(internal.pool);
+      const deletedLeases: string[] = [];
+      const completion = vi
+        .spyOn(internal.pool, 'completeReview')
+        .mockImplementation(async (...args) => {
+          try {
+            return await completeReview(...args);
+          } catch (error) {
+            if (error instanceof ReleasedWorktreeSlotError) {
+              expect(error.leaseId).toBe(args[0].leaseId);
+              expect(fsExistsSync(args[0].path)).toBe(false);
+              deletedLeases.push(error.leaseId);
+            }
+            throw error;
+          }
+        });
+      try {
+        await writeFile(join(slot.path, 'late-dirty.txt'), 'late workspace modification\n');
+        await reviewer.step();
+        await reviewer.settle();
+        expect(deletedLeases).toEqual([slot.leaseId]);
+        const pins = {
+          tenantId: slot.tenantId,
+          runId: slot.runId,
+          taskId: slot.taskId,
+          attempt: slot.attempt,
+          ...(slot.sourceAttempt !== undefined ? { sourceAttempt: slot.sourceAttempt } : {}),
+          baseSha: slot.baseSha,
+          reviewedSha: slot.reviewedSha!,
+        };
+        const retryPending = async (count: number) => {
+          for (let retry = 0; retry < count; retry++) {
+            await reviewer.step();
+            await reviewer.settle();
+            expect(job.pending).toBe(pending);
+            expect(job.pending!.body).toEqual(pendingBody);
+            expect(job.done).toBe(false);
+            expect(job.fenced).toBe(false);
+            expect(job.guardRetry).toBeUndefined();
+            expect(provider).toHaveBeenCalledOnce();
+            expect(
+              f.reviewWrites.filter(
+                ({ operation }) => operation === '/v1/shared/assignment-failure',
+              ),
+            ).toEqual([]);
+          }
+        };
+        // Another local owner can take the one available slot before recovery.
+        const occupied = await internal.pool.claimReview(pins);
+        try {
+          await retryPending(2);
+          expect(job.stagedReview!.slot.leaseId).toBe(slot.leaseId);
+          expect(job.stagedReview!.slotReleased).toBe(true);
+          await internal.pool.verifySlot(occupied);
+        } finally {
+          await internal.pool.release(occupied);
+        }
+        await retryPending(3);
+        const recoveredSlot = job.stagedReview!.slot;
+        expect(recoveredSlot).toMatchObject(pins);
+        expect(recoveredSlot.leaseId).not.toBe(slot.leaseId);
+        expect(recoveredSlot.leaseId).not.toBe(occupied.leaseId);
+        expect(recoveredSlot.sourceAttempt).toBe(slot.sourceAttempt);
+        expect(job.stagedReview!.slotReleased).toBe(false);
+        await writeFile(join(recoveredSlot.path, 'dirty-again.txt'), 'second late edit\n');
+        await reviewer.step();
+        await reviewer.settle();
+        expect(deletedLeases).toEqual([slot.leaseId, recoveredSlot.leaseId]);
+        await retryPending(3);
+        const recoveredAgain = job.stagedReview!.slot;
+        expect(recoveredAgain).toMatchObject(pins);
+        expect(recoveredAgain.leaseId).not.toBe(recoveredSlot.leaseId);
+        expect(recoveredAgain.leaseId).not.toBe(slot.leaseId);
+        expect(recoveredAgain.sourceAttempt).toBe(slot.sourceAttempt);
+        dropped(0);
+        for (let retry = 0; retry < 3 && !job.done; retry++) {
+          await reviewer.step();
+          await reviewer.settle();
+        }
+        expect(job.done, JSON.stringify(reviewer.events)).toBe(true);
+        expect(job.pending).toBeUndefined();
+        expect(job.stagedReview).toBeUndefined();
+        expect(provider).toHaveBeenCalledOnce();
+        const reviewWrites = f.reviewWrites.filter(
+          ({ operation }) => operation === '/v1/shared/reviews',
+        );
+        expect(reviewWrites.length).toBeGreaterThan(0);
+        for (const { body } of reviewWrites) expect(body).toEqual(pendingBody);
+        for (const { body } of f.reviewWrites.filter(
+          ({ operation }) => operation === '/v1/shared/pool-publication',
+        ))
+          expect(body).toEqual(initialIntent);
+        expect(
+          f.reviewWrites.some(({ operation }) => operation === '/v1/shared/assignment-failure'),
+        ).toBe(false);
+        expect(f.h.store.listReviewsForTask(f.h.ids.a)).toMatchObject([
+          { decision: 'SHIP', attempt: 0 },
+        ]);
+        expect(f.h.store.listReviewsForTask(f.h.ids.a)).toHaveLength(1);
+        expect(await git(f.remoteUrl, 'rev-parse', `refs/heads/postbox/run-${f.h.runId}`)).toBe(
+          slot.reviewedSha,
+        );
+        expect(reviewer.events).toContainEqual(
+          expect.objectContaining({
+            event: 'publication_confirmed',
+            taskId: f.h.ids.a,
+          }),
+        );
+        expect(f.h.store.getTask(tenant, f.h.ids.b)?.state).toBe('ready');
+        const coordination = f.h.store.getSharedRun(tenant, f.h.runId)!.coordination!;
+        expect(coordination.assignments.filter((entry) => entry.kind === 'review')).toHaveLength(1);
+        expect(coordination.quarantines).toEqual([]);
+      } finally {
+        completion.mockRestore();
+      }
+    } finally {
+      await f.close();
+    }
+  },
+  30_000,
+);
