@@ -722,9 +722,44 @@ describe.each(['memory', 'sqlite'] as const)('%s S7 graph changes', (kind) => {
   it.each(['http', 'mcp'] as const)(
     '%s bounded whole-notice InboxView batches drain maximum Blockers without loss',
     async (mode) => {
-      const g = await graphHarness(kind, 'http', 100);
+      const g = await graphHarness(kind, 'http', 20);
       let wire: Awaited<ReturnType<typeof productionInbox>> | undefined;
       try {
+        // Keep maximum-size Blocker coverage with a graph built through bounded
+        // plans and amendments rather than an invalid 100-task initial plan.
+        const authority: Record<string, unknown> = { ...g.planning.input };
+        delete authority.tasks;
+        for (let batch = 0; batch < 4; batch++) {
+          const request = await g.call('change_request', {
+            ...envelope('expand-graph-request-' + batch),
+            runId: g.runId,
+            blocker: {
+              classification: 'in_scope_prerequisite',
+              reason: 'Add bounded prerequisites for maximum-size Blocker coverage',
+              affectedTaskIds: [g.id('original')],
+              evidenceDigest: hash('expand-graph-' + batch),
+            },
+          });
+          expect(request.ok, JSON.stringify(request.body)).toBe(true);
+          const newTasks = Array.from({ length: 20 }, (_, index) =>
+            g.task('bounded-extra-' + batch + '-' + index),
+          );
+          const amended = await g.call(
+            'change_amend',
+            {
+              ...authority,
+              ...envelope('expand-graph-amend-' + batch),
+              changeRequestId: request.body.requestId,
+              expectedRevision: g.h.store.getCrewRevision(tenant, g.runId),
+              newTasks,
+              addDependencies: [
+                { taskId: g.id('original'), dependsOn: newTasks.map((task) => task.key) },
+              ],
+            },
+            tokens.contributor,
+          );
+          expect(amended.ok, JSON.stringify(amended.body)).toBe(true);
+        }
         wire = await productionInbox(g, mode);
         const session = g.planning.session;
         const input = {
