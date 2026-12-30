@@ -193,19 +193,29 @@ export class SharedLeases<AssignmentView> {
     let changed = false;
     if (delivered || crewRun?.state === 'stopped') {
       const now = this.clock.now().toISOString();
+      // Terminal delivery alone does not supersede QA. A reopened delivery can
+      // still be preparing a peer before the explicit revalidation pin exists.
+      const peerQaPending =
+        metadata.deliveryPr &&
+        crewRun &&
+        ['executing', 'reviewing', 'paused'].includes(crewRun.state) &&
+        metadata.planningState === 'complete' &&
+        metadata.qaState === 'in_qa' &&
+        this.store
+          .listCrossCrewDependencies(this.tenantId, metadata.scopeId, {
+            dependentRunId: metadata.runId,
+          })
+          .some(
+            (dependency) =>
+              dependency.state === 'satisfied' && dependency.gitMode === 'rebase_onto_peer',
+          );
       if (delivered && metadata.planningState !== 'complete') {
         metadata.planningState = 'complete';
         changed = true;
       }
       for (const assignment of metadata.coordination.assignments) {
         if (!this.held(assignment)) continue;
-        if (
-          assignment.kind === 'qa' &&
-          (metadata.deliveryRevalidationSha ||
-            (metadata.deliveryPr &&
-              crewRun?.state !== 'done' &&
-              metadata.planningState === 'complete'))
-        ) {
+        if (assignment.kind === 'qa' && (metadata.deliveryRevalidationSha || peerQaPending)) {
           this.fenceAssignment(
             { coordination: metadata.coordination },
             assignment,

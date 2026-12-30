@@ -328,6 +328,77 @@ describe.each(['memory', 'sqlite'] as const)(
       },
     );
 
+    it.each(['executing', 'absent'] as const)(
+      'releases an ordinary merged QA workspace with an %s run and no peer recovery',
+      async (state) => {
+        const f = await setup('merged', true);
+        const metadata = f.read();
+        delete metadata.deliveryRevalidationSha;
+        // Completed planning and unfinished QA can be residual terminal state.
+        // An unrelated receipt alone does not establish a pending peer recovery.
+        h.store.upsertRunGitState({
+          tenantId: tenant,
+          crewRunId: h.older,
+          baseBranch: 'main',
+          baseSha: 'a'.repeat(40),
+          integrationBranch: metadata.deliveryPr!.headBranch,
+          integrationSha: metadata.deliveryPr!.headSha,
+          peerPreparations: [
+            {
+              depId: 'unrelated-historical-peer',
+              satisfiedSha: 'e'.repeat(40),
+              expectedIntegrationSha: 'a'.repeat(40),
+              integratedSha: metadata.deliveryPr!.headSha,
+              state: 'confirmed',
+              updatedAt: h.clock.now().toISOString(),
+            },
+          ],
+          updatedAt: h.clock.now().toISOString(),
+        });
+        metadata.coordination!.quarantines.push({
+          assignmentId: f.qa.assignmentId,
+          scopeId: metadata.scopeId,
+          poolId: f.qa.poolId,
+          hostId: f.qa.hostId,
+          workspaceId: f.qa.workspaceId,
+          reason: 'lease expired; explicit recovery required',
+        });
+        h.store.putSharedRun(metadata);
+        const contributor = h.config.credentials.find((row) => row.id === 'contributor')!;
+        const chooseOldWorkspace = () =>
+          f.internal.leases.chooseWorkspace(
+            f.internal.boundRun(contributor, h.newer),
+            {
+              ...h.store.getSharedSession(tenant, h.session.sessionId)!,
+              workspaceIds: [f.qa.workspaceId],
+            },
+            contributor,
+            'work',
+            h.taskId(h.newer),
+          );
+        expect(chooseOldWorkspace).toThrow('no safe granted workspace available');
+        if (state === 'absent') {
+          const getCrewRun = h.store.getCrewRun.bind(h.store);
+          vi.spyOn(h.store, 'getCrewRun').mockImplementation((tenantId, runId) =>
+            runId === h.older ? undefined : getCrewRun(tenantId, runId),
+          );
+        }
+
+        h.store.transaction(() => f.internal.leases.observeLeases(f.read()));
+
+        const cleaned = f.read();
+        expect(cleaned.planningState).toBe('complete');
+        expect(
+          cleaned.coordination!.assignments.find((row) => row.assignmentId === f.qa.assignmentId),
+        ).toMatchObject({ state: 'fenced' });
+        expect(h.store.getCrewMember(tenant, f.qa.memberId)?.state).toBe('finished');
+        expect(cleaned.coordination!.quarantines).toEqual([]);
+        expect(chooseOldWorkspace()).toBe(f.qa.workspaceId);
+        h.store.transaction(() => f.internal.leases.observeLeases(f.read()));
+        expect(f.read()).toEqual(cleaned);
+      },
+    );
+
     it.each(['done', 'stopped'] as const)(
       'releases an isolated superseded QA workspace after the run becomes %s without reopening work',
       async (state) => {
