@@ -53,9 +53,12 @@ export interface ClaudexorTarget {
   model: string | null;
 }
 
-/** `'agy/gemini-3-pro'` targets a harness and model; a bare model uses `harness`. */
+/** `'agy/gemini-3-pro'` targets a harness and model; a bare harness targets its default model; any other bare model uses `harness`. */
 export function parseTarget(model?: string | null, harness?: ClaudexorHarness): ClaudexorTarget {
   if (model) {
+    if (isClaudexorHarness(model)) {
+      return { harness: model, model: null };
+    }
     const slash = model.indexOf('/');
     if (slash > 0) {
       const prefix = model.slice(0, slash);
@@ -209,11 +212,51 @@ export function mapCrewRoleToClaudexorTarget(
   return { target, effort };
 }
 
+function isShellCapableQaHarness(harness: ClaudexorHarness): harness is 'codex' | 'claude' {
+  return harness === 'codex' || harness === 'claude';
+}
+
+function defaultQaHarness(fallbackHarness?: ClaudexorHarness): 'codex' | 'claude' {
+  return fallbackHarness === 'claude' ? 'claude' : 'codex';
+}
+
+function isShellCapableQaTarget(
+  target: string | null | undefined,
+  fallbackHarness?: ClaudexorHarness,
+): target is string {
+  if (!target) return false;
+  try {
+    return isShellCapableQaHarness(parseTarget(target, fallbackHarness).harness);
+  } catch {
+    return false;
+  }
+}
+
+function mapCrewRoleRecord(
+  rolePatch: Record<string, unknown> | undefined,
+  fallbackHarness?: ClaudexorHarness,
+): { target: string | null; effort: string | null } | null {
+  if (!rolePatch) return null;
+  return mapCrewRoleToClaudexorTarget(
+    {
+      provider: typeof rolePatch.provider === 'string' ? rolePatch.provider : null,
+      model: typeof rolePatch.model === 'string' ? rolePatch.model : null,
+      reasoningLevel:
+        typeof rolePatch.reasoningLevel === 'string' ? rolePatch.reasoningLevel : null,
+    },
+    fallbackHarness,
+  );
+}
+
 /**
  * Safely read `<worktree>/.postbox/crew.yaml` without following symlinks and
- * resolve the target/effort for `role` (`roles.qa ?? roles.reviewer` fallback for
- * `qa`). Never throws when `.postbox/crew.yaml` is absent, symlinked, or
- * malformed so FR-001 fallback to runner/driver defaults always succeeds.
+ * resolve the target/effort for `role`. For `qa`, never routes to `agy`
+ * (whose `readonly` `permission_deny` confinement blocks `run_command` shell
+ * invocations needed by QA `commandEvidence`); prefers `roles.qa`, then
+ * `roles.reviewer`, then `roles.worker` when mapped to `codex` or `claude`,
+ * falling back to `codex` (or `claude` when `fallbackHarness === 'claude'`).
+ * Never throws when `.postbox/crew.yaml` is absent, symlinked, or malformed so
+ * FR-001 fallback to runner/driver defaults always succeeds.
  */
 export async function readWorktreeCrewRoleTarget(
   worktreePath: string,
@@ -259,17 +302,32 @@ export async function readWorktreeCrewRoleTarget(
   const root = record(parsed);
   const roles = record(root?.roles);
   if (!roles) return null;
-  const rolePatch = record(role === 'qa' ? (roles.qa ?? roles.reviewer) : roles[role]);
-  if (!rolePatch) return null;
-  return mapCrewRoleToClaudexorTarget(
-    {
-      provider: typeof rolePatch.provider === 'string' ? rolePatch.provider : null,
-      model: typeof rolePatch.model === 'string' ? rolePatch.model : null,
-      reasoningLevel:
-        typeof rolePatch.reasoningLevel === 'string' ? rolePatch.reasoningLevel : null,
-    },
-    fallbackHarness,
-  );
+  if (role !== 'qa') {
+    return mapCrewRoleRecord(record(roles[role]), fallbackHarness);
+  }
+
+  const qaMapped = mapCrewRoleRecord(record(roles.qa), fallbackHarness);
+  if (isShellCapableQaTarget(qaMapped?.target, fallbackHarness)) {
+    return qaMapped;
+  }
+  const qaEffortOverride = qaMapped?.target === null ? qaMapped.effort : null;
+  const reviewerMapped = mapCrewRoleRecord(record(roles.reviewer), fallbackHarness);
+  if (isShellCapableQaTarget(reviewerMapped?.target, fallbackHarness)) {
+    return {
+      target: reviewerMapped.target,
+      effort: qaEffortOverride ?? reviewerMapped.effort,
+    };
+  }
+  const workerMapped = mapCrewRoleRecord(record(roles.worker), fallbackHarness);
+  if (isShellCapableQaTarget(workerMapped?.target, fallbackHarness)) {
+    return {
+      target: workerMapped.target,
+      effort: qaEffortOverride ?? workerMapped.effort,
+    };
+  }
+  if (!qaMapped && !reviewerMapped && !workerMapped) return null;
+  const effort = qaMapped?.effort ?? reviewerMapped?.effort ?? workerMapped?.effort ?? null;
+  return { target: defaultQaHarness(fallbackHarness), effort };
 }
 
 /**
@@ -566,13 +624,15 @@ export class ClaudexorDriver implements ProviderDriver {
     const perTurnEffort = normalizeClaudexorEffort(turnTargeting.reasoningLevel);
     if (perTurnModel) {
       const target = parseTarget(perTurnModel, this.options.harness);
-      return {
-        role: turn.role,
-        harness: target.harness,
-        model: target.model,
-        effort: perTurnEffort,
-        source: 'turn',
-      };
+      if (turn.role !== 'qa' || isShellCapableQaHarness(target.harness)) {
+        return {
+          role: turn.role,
+          harness: target.harness,
+          model: target.model,
+          effort: perTurnEffort,
+          source: 'turn',
+        };
+      }
     }
 
     let crewEffort: string | null = null;
@@ -582,34 +642,75 @@ export class ClaudexorDriver implements ProviderDriver {
         crewEffort = crew.effort;
         if (crew.target) {
           const target = parseTarget(crew.target, this.options.harness);
+          if (turn.role !== 'qa' || isShellCapableQaHarness(target.harness)) {
+            return {
+              role: turn.role,
+              harness: target.harness,
+              model: target.model,
+              effort: perTurnEffort ?? crewEffort,
+              source: 'crew_yaml',
+            };
+          }
+        }
+      }
+    }
+
+    if (turn.role === 'qa') {
+      for (const candidate of [
+        this.options.targets?.qa,
+        this.options.targets?.reviewer,
+        this.options.targets?.worker,
+      ]) {
+        if (!candidate) continue;
+        const target = parseTarget(candidate, this.options.harness);
+        if (isShellCapableQaHarness(target.harness)) {
           return {
             role: turn.role,
             harness: target.harness,
             model: target.model,
             effort: perTurnEffort ?? crewEffort,
-            source: 'crew_yaml',
+            source: 'role_target',
           };
         }
       }
+    } else {
+      const roleTarget = this.options.targets?.[turn.role];
+      if (roleTarget) {
+        const target = parseTarget(roleTarget, this.options.harness);
+        return {
+          role: turn.role,
+          harness: target.harness,
+          model: target.model,
+          effort: perTurnEffort ?? crewEffort,
+          source: 'role_target',
+        };
+      }
     }
 
-    const roleTarget = this.options.targets?.[turn.role];
-    if (roleTarget) {
-      const target = parseTarget(roleTarget, this.options.harness);
+    if (!perTurnModel || this.options.model !== undefined || this.options.harness !== undefined) {
+      const target = parseTarget(this.options.model, this.options.harness);
+      if (turn.role === 'qa' && !isShellCapableQaHarness(target.harness)) {
+        return {
+          role: turn.role,
+          harness: defaultQaHarness(this.options.harness),
+          model: null,
+          effort: perTurnEffort ?? crewEffort,
+          source: 'driver_default',
+        };
+      }
       return {
         role: turn.role,
         harness: target.harness,
         model: target.model,
         effort: perTurnEffort ?? crewEffort,
-        source: 'role_target',
+        source: 'driver_default',
       };
     }
 
-    const target = parseTarget(this.options.model, this.options.harness);
     return {
       role: turn.role,
-      harness: target.harness,
-      model: target.model,
+      harness: 'codex',
+      model: null,
       effort: perTurnEffort ?? crewEffort,
       source: 'driver_default',
     };

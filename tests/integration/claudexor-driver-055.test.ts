@@ -3571,13 +3571,55 @@ describe('postbox CLI: credential-plane drivers (055)', () => {
       [{ status: 'completed', output: WORKTREE_OUTCOME }],
       [{ status: 'completed', output: { decision: 'SHIP', feedback: 'ok' } }],
       [{ status: 'completed', output: QA_OUTCOME }],
+      [{ status: 'completed', output: QA_OUTCOME }],
+      [{ status: 'completed', output: QA_OUTCOME }],
       [{ status: 'completed', output: WORKTREE_OUTCOME }],
     );
     await built.executeTurn({ cwd: worktree, prompt: 'Plan', role: 'planner' });
     await built.executeTurn({ cwd: worktree, prompt: 'Work', role: 'worker' });
     await built.executeTurn({ cwd: worktree, prompt: 'Review', role: 'reviewer' });
-    // QA falls back to roles.reviewer when roles.qa is omitted
+    // QA avoids agy readonly permission_deny and falls back to shell-capable roles.worker
     await built.executeTurn({ cwd: worktree, prompt: 'QA', role: 'qa' });
+    // Explicit shell-capable roles.qa (claude) wins directly
+    writeFileSync(
+      join(worktree, '.postbox', 'crew.yaml'),
+      [
+        'roles:',
+        '  worker:',
+        '    provider: pi',
+        '    model: openai-codex/gpt-5.4',
+        '    reasoningLevel: xhigh',
+        '  reviewer:',
+        '    provider: acp-antigravity',
+        '    model: gemini-3.1-pro-high',
+        '    reasoningLevel: high',
+        '  qa:',
+        '    provider: claude-code',
+        '    model: claude-sonnet-4-6',
+        '    reasoningLevel: medium',
+      ].join('\n'),
+    );
+    await built.executeTurn({ cwd: worktree, prompt: 'QA explicit claude', role: 'qa' });
+    // Explicit roles.qa pointing to agy still falls back safely to shell-capable roles.worker
+    writeFileSync(
+      join(worktree, '.postbox', 'crew.yaml'),
+      [
+        'roles:',
+        '  worker:',
+        '    provider: pi',
+        '    model: openai-codex/gpt-5.4',
+        '    reasoningLevel: xhigh',
+        '  reviewer:',
+        '    provider: acp-antigravity',
+        '    model: gemini-3.1-pro-high',
+        '    reasoningLevel: high',
+        '  qa:',
+        '    provider: acp-antigravity',
+        '    model: gemini-4-carbon',
+        '    reasoningLevel: high',
+      ].join('\n'),
+    );
+    await built.executeTurn({ cwd: worktree, prompt: 'QA agy fallback', role: 'qa' });
     // Malformed .postbox/crew.yaml safely falls back to host FR-001 default (codex)
     writeFileSync(join(worktree, '.postbox', 'crew.yaml'), 'roles: [broken');
     await built.executeTurn({ cwd: worktree, prompt: 'Fallback work', role: 'worker' });
@@ -3610,9 +3652,23 @@ describe('postbox CLI: credential-plane drivers (055)', () => {
       {
         prompt: 'QA',
         mode: 'ask',
-        primaryHarness: 'agy',
-        model: 'gemini-3.1-pro-high',
-        effort: 'high',
+        primaryHarness: 'codex',
+        model: 'gpt-5.4',
+        effort: 'xhigh',
+      },
+      {
+        prompt: 'QA explicit claude',
+        mode: 'ask',
+        primaryHarness: 'claude',
+        model: 'claude-sonnet-4-6',
+        effort: 'medium',
+      },
+      {
+        prompt: 'QA agy fallback',
+        mode: 'ask',
+        primaryHarness: 'codex',
+        model: 'gpt-5.4',
+        effort: 'xhigh',
       },
       {
         prompt: 'Fallback work',
@@ -3628,7 +3684,13 @@ describe('postbox CLI: credential-plane drivers (055)', () => {
       'claudexor turn: role=worker target=codex/gpt-5.4 effort=xhigh (crew_yaml)',
     );
     expect(logged).toContain(
-      'claudexor turn: role=qa target=agy/gemini-3.1-pro-high effort=high (crew_yaml)',
+      'claudexor turn: role=reviewer target=agy/gemini-3.1-pro-high effort=high (crew_yaml)',
+    );
+    expect(logged).toContain(
+      'claudexor turn: role=qa target=codex/gpt-5.4 effort=xhigh (crew_yaml)',
+    );
+    expect(logged).toContain(
+      'claudexor turn: role=qa target=claude/claude-sonnet-4-6 effort=medium (crew_yaml)',
     );
     expect(logged).toContain(
       'claudexor turn: role=worker target=codex/default effort=default (driver_default)',
