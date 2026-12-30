@@ -132,6 +132,7 @@ async function fixture() {
     throw new Error(`unexpected operation: ${operation}`);
   });
   return {
+    config,
     internal,
     profile,
     invitation,
@@ -189,6 +190,30 @@ it('discovers and prepares peer history, publishes and confirms it before callin
     expectedIntegrationSha: baseSha,
     stageOnly: true,
   });
+});
+
+it('claims non-pool work on the first attempt without peer preparation', async () => {
+  const f = await fixture();
+  const runner = new SharedRunner(f.config);
+  runners.push(runner);
+  const internal = runner as unknown as Internals;
+  internal.session = f.internal.session;
+  const prepare = vi.spyOn(internal, 'prepareTurnkeyRun');
+  const call = vi.spyOn(internal, 'call').mockRejectedValue(new Error('claim boundary'));
+
+  await expect(internal.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
+
+  expect(call).toHaveBeenCalledTimes(1);
+  expect(call).toHaveBeenCalledWith(
+    'claim',
+    expect.objectContaining({
+      kind: 'work',
+      runId: f.invitation.runId,
+      taskId: f.invitation.taskId,
+    }),
+  );
+  expect(prepare).not.toHaveBeenCalled();
+  expect(internal.peerClaimPreparations.size).toBe(0);
 });
 
 it.each(['prepare_peer', 'confirm_peer'] as const)(
@@ -304,30 +329,48 @@ it.each([false, true])(
   },
 );
 
-it('blocks claiming while confirmation is still in flight', async () => {
-  const f = await fixture();
-  let release!: () => void;
-  let entered!: () => void;
-  const confirmation = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const waiting = new Promise<void>((resolve) => {
-    entered = resolve;
-  });
-  const call = f.call.getMockImplementation()!;
-  f.call.mockImplementation(async (operation, input) => {
-    if (operation === 'git_state' && input.action === 'confirm_peer') {
+it.each(['prepare_peer', 'integrate', 'publish', 'confirm_peer'] as const)(
+  'blocks claiming while %s is still in flight',
+  async (phase) => {
+    const f = await fixture();
+    let release!: () => void;
+    let entered!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const waiting = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const wait = async () => {
       entered();
-      await confirmation;
+      await blocked;
+    };
+    const call = f.call.getMockImplementation()!;
+    f.call.mockImplementation(async (operation, input) => {
+      if (operation === 'git_state' && input.action === phase) await wait();
+      return call(operation, input);
+    });
+    const prepare = f.prepare.getMockImplementation()!;
+    f.prepare.mockImplementation(async (...args) => {
+      if (phase === 'integrate') await wait();
+      return prepare(...args);
+    });
+    const publish = f.publish.getMockImplementation()!;
+    f.publish.mockImplementation(async (...args) => {
+      if (phase === 'publish') await wait();
+      return publish(...args);
+    });
+    const claimed = expect(f.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
+    try {
+      await waiting;
+      await expect(f.internal.claim(f.invitation, f.profile)).resolves.toBe('pending');
+      expect(f.events).not.toContain('claim');
+    } finally {
+      release();
     }
-    return call(operation, input);
-  });
-  const claimed = expect(f.claim(f.invitation, f.profile)).rejects.toThrow('claim boundary');
-  await waiting;
-  expect(f.events).not.toContain('claim');
-  release();
-  await claimed;
-});
+    await claimed;
+  },
+);
 
 it('rejects changed preparation authority before publishing or claiming', async () => {
   const f = await fixture();
