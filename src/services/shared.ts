@@ -2870,12 +2870,28 @@ export class SharedService {
             evidenceDigest: outcome.evidenceDigest,
           })
         : undefined;
+    let declinedChanges = changes.filter((change) => change.view.state === 'declined');
+    if (failureAttention && declinedChanges.length) {
+      // Only requests recorded after this failure may supersede its attention reason.
+      // A retry can reuse evidence from an earlier attempt with a declined request.
+      const records = this.store.listCrewRecords(this.tenantId, task.crewRunId);
+      const failureIndex = records.findIndex(
+        (record) => record.kind === failureAttention.kind && record.key === failureAttention.key,
+      );
+      const currentRequestIds = new Set(
+        records
+          .slice(failureIndex + 1)
+          .filter((record) => record.kind === 'request')
+          .map((record) => record.key),
+      );
+      declinedChanges = declinedChanges.filter((change) =>
+        currentRequestIds.has(change.record.key),
+      );
+    }
     const blocker =
       changes.find((change) => change.view.state === 'pending' || change.view.state === 'approved')
         ?.blocker ??
-      (task.state === 'needs_human'
-        ? changes.filter((change) => change.view.state === 'declined').at(-1)?.blocker
-        : undefined) ??
+      (task.state === 'needs_human' ? declinedChanges.at(-1)?.blocker : undefined) ??
       workerAttentionBlocker ??
       (outcome?.outcome === 'failed' ? outcome.blocker : undefined);
     const state = this.accepted(metadata, scope, task)

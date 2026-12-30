@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CHILD_RESULTS_PROTOCOL_V1 } from '../../src/domain/shared';
 import { buildApp } from '../../src/http/app';
 import { buildServices } from '../../src/services/container';
+import { FactoryOperatorService } from '../../src/services/factory-operator';
 import { SqliteStore } from '../../src/store/sqlite/sqlite-store';
 import { canonicalCrewPayload } from '../../src/store/store';
 import { envelope, hash, scopeInput, tenant, tokens } from '../helpers/shared-026';
@@ -588,6 +589,89 @@ describe.each(['memory', 'sqlite'] as const)('%s shared worker retry', (kind) =>
       expect((await status()).tasks).toContainEqual(expected);
       expect(h.store.getTask(tenant, h.ids.a)?.state).toBe('needs_human');
       expect(metadata().coordination!.outcomes).toEqual(originalOutcome);
+      if (kind === 'sqlite') expect((await reopenedStatus()).tasks).toContainEqual(expected);
+    },
+  );
+
+  it.each(['tests failed', 'Provider reported incomplete work'])(
+    'keeps the current %s failure visible after retrying a declined earlier request',
+    async (note) => {
+      h = await coordinationHarness(kind, false, { inProcess: true });
+      const run = h.store.getCrewRun(tenant, h.runId)!;
+      h.store.updateCrewRun({ ...run, config: { ...run.config, reviewIterationCap: 1 } });
+      const reconcile = projectStructuredStatus();
+      const first = failure(await claimInitial());
+      expect((await h.request('outcome', first, tokens.contributor)).status).toBe(200);
+      const originalOutcomes = metadata().coordination!.outcomes;
+      const blocker = {
+        classification: 'authority_decision',
+        reason: 'Owner must authorize the changed repository boundary',
+        affectedTaskIds: [h.ids.a],
+        evidenceDigest: first.evidenceDigest,
+      };
+      const requested = await h.request(
+        'change_request',
+        { ...envelope('request-authority'), runId: h.runId, blocker },
+        tokens.contributor,
+      );
+      expect(requested.status).toBe(200);
+      const declined = await h.request('change_decide', {
+        ...envelope('decline-authority'),
+        runId: h.runId,
+        changeRequestId: requested.body.requestId,
+        expectedRevision: h.store.getCrewRevision(tenant, h.runId),
+        decision: 'declined',
+        reason: 'Boundary expansion is not authorized',
+      });
+      expect(declined.status).toBe(200);
+      expect((await status()).tasks).toContainEqual(
+        expect.objectContaining({ taskId: h.ids.a, blocker }),
+      );
+
+      const operator = new FactoryOperatorService(h.services);
+      expect(
+        await operator.execute(
+          'factory_task_retry',
+          tokens.operator,
+          { runId: h.runId, taskId: h.ids.a, guidance: 'Work within the existing boundary' },
+          'retry-declined-request',
+        ),
+      ).toMatchObject({ state: 'ready', attempt: 1 });
+      const claimed = await h.claim('a', (await h.inbox('a', 'worker'))[0]!, 'retry-claim');
+      expect(claimed.status).toBe(200);
+      expect(claimed.body.attempt).toBe(1);
+      // Reusing the same failure evidence must not revive the earlier declined request.
+      const input = failure(claimed.body as unknown as Assignment, note, 'failed-retry');
+      const failed = await h.request('outcome', input, tokens.contributor);
+      expect(failed.status).toBe(200);
+      const expected = expect.objectContaining({
+        taskId: h.ids.a,
+        state: 'needs_decision',
+        attempt: 1,
+        evidenceDigest: input.evidenceDigest,
+        blocker: {
+          classification: 'execution_failure',
+          reason: `Worker retry exhausted after attempt 1: ${note}; operator attention required`,
+          affectedTaskIds: [h.ids.a],
+          evidenceDigest: input.evidenceDigest,
+        },
+      });
+      expect((await status()).tasks).toContainEqual(expected);
+      expect(failed.body).toEqual(expected);
+      await reconcile();
+      expect((await status()).tasks).toContainEqual(expected);
+      expect(h.store.getTask(tenant, h.ids.a)).toMatchObject({
+        attempt: 1,
+        state: 'needs_human',
+        claimedBy: null,
+      });
+      expect(metadata().coordination!.outcomes).toEqual([
+        ...originalOutcomes,
+        expect.objectContaining({ attempt: 1, evidenceDigest: input.evidenceDigest }),
+      ]);
+      expect(
+        (await h.inbox('a', 'worker')).filter((entry) => entry.kind === 'work_available'),
+      ).toEqual([]);
       if (kind === 'sqlite') expect((await reopenedStatus()).tasks).toContainEqual(expected);
     },
   );
