@@ -1012,7 +1012,7 @@ const extendedDefinitions: Record<string, TSchema> = {
       ...plannerDeclarations,
       tasks: {
         ...legacy.PlannerProposal.properties.tasks,
-        items: taskInputSchema(plannerDeclarations, codePointString(768, false)),
+        items: taskInputSchema(plannerDeclarations, codePointString(8192, false)),
         maxItems: 20,
       },
     },

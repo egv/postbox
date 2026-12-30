@@ -265,26 +265,29 @@ describe('planner proposal and task boundaries', () => {
   });
 
   it.each(['a', '😀', '\ud800', '\udc00'])(
-    'bounds PlannerProposal task description code points at 768 for %j while preserving coordinator wire descriptions',
+    'bounds PlannerProposal task description code points at 8192 for %j matching coordinator wire descriptions',
     (unit) => {
-      for (const count of [0, 1, 768, 769]) {
+      for (const count of [0, 1, 8192, 8193]) {
         const value = { ...task, description: unit.repeat(count) };
-        expectSchema('PlannerProposal', { tasks: [value] }, count > 0 && count <= 768);
+        expectSchema('PlannerProposal', { tasks: [value] }, count > 0 && count <= 8192);
       }
-      expectCoordinator({ tasks: [{ ...task, description: '🧾'.repeat(1500) }] }, true);
+      expectCoordinator({ tasks: [{ ...task, description: '🧾'.repeat(4096) }] }, true);
     },
   );
 
-  it('preserves whitespace descriptions and counts embedded newlines on PlannerProposal', () => {
+  it('preserves whitespace and multi-kilobyte descriptions and counts embedded newlines on PlannerProposal', () => {
+    expectProposalParity({ tasks: [{ ...task, description: 'a'.repeat(4398) }] }, true);
+    expectProposalParity({ tasks: [{ ...task, description: 'a'.repeat(8192) }] }, true);
+    expectProposalParity({ tasks: [{ ...task, description: 'a'.repeat(8193) }] }, false);
     expectSchema('PlannerProposal', { tasks: [{ ...task, description: ' \n\t' }] }, true);
     expectSchema(
       'PlannerProposal',
-      { tasks: [{ ...task, description: `${'😀'.repeat(767)}\n` }] },
+      { tasks: [{ ...task, description: `${'😀'.repeat(8191)}\n` }] },
       true,
     );
     expectSchema(
       'PlannerProposal',
-      { tasks: [{ ...task, description: `${'😀'.repeat(768)}\n` }] },
+      { tasks: [{ ...task, description: `${'😀'.repeat(8192)}\n` }] },
       false,
     );
   });
