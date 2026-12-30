@@ -14,6 +14,7 @@ import {
   QA_FULL_SUITE_COMMANDS,
   QA_FULL_SUITE_FAILED_STAGE,
 } from '../../src/adapters/worker-checks';
+import { compileCharter } from '../../src/services/charter';
 
 const baseSha = 'a'.repeat(40);
 const reviewedSha = 'b'.repeat(40);
@@ -35,7 +36,10 @@ interface RunnerInternals {
   postPublication: SharedRunner['postPublication'];
 }
 
-async function fixture(overnight?: RunnerOptions['overnight']) {
+async function fixture(
+  overnight?: RunnerOptions['overnight'],
+  turnkeyOverrides: Partial<NonNullable<RunnerOptions['turnkey']>> = {},
+) {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'postbox-dogfood-unit-'));
   roots.push(root);
   let now = Date.parse('2026-12-24T00:00:00.000Z');
@@ -60,7 +64,7 @@ async function fixture(overnight?: RunnerOptions['overnight']) {
       },
     ],
   };
-  const executeTurn = vi.fn(async () => {
+  const executeTurn = vi.fn<ProviderDriver['executeTurn']>(async () => {
     throw new Error('ordinary provider failure');
   });
   const driver: ProviderDriver = {
@@ -90,6 +94,7 @@ async function fixture(overnight?: RunnerOptions['overnight']) {
         throw new Error('failed provider must not publish');
       },
       workerChecks: { prepare: async () => {}, verify: async () => {} },
+      ...turnkeyOverrides,
     },
   });
   runners.push(runner);
@@ -477,6 +482,121 @@ describe('shared runner inactive lease reconciliation', () => {
       expect.arrayContaining(['overnight_lease_inactive', 'overnight_drained']),
     );
   });
+});
+
+describe('shared runner worker verification prompts', () => {
+  it.each([undefined, '## Verification commands\n\nRun the package-specific checks.'])(
+    'uses available repository guidance without weakening required checks (charter=%s)',
+    async (charter) => {
+      const f = await fixture(undefined, { workerChecks: undefined });
+      f.job.assignment.requiredChecks = ['test', 'lint'];
+      const prompt = f.internal.turnkeyPrompt(f.job, f.slot, charter);
+
+      expect(prompt).toContain(
+        charter
+          ? 'Use the pinned charter below for repository-specific verification guidance.'
+          : 'No pinned charter is available. Inspect repository documentation and package scripts for verification guidance.',
+      );
+      if (charter) expect(prompt.endsWith(charter)).toBe(true);
+      expect(prompt).toContain('Choose the smallest relevant checks for the diff.');
+      expect(prompt).toContain('Required checks: test, lint');
+      expect(prompt).toContain('Explicit required checks remain mandatory');
+      expect(prompt).toContain('narrower checks do not replace them');
+      expect(prompt).toContain(
+        'Use available tooling; do not install dependencies or attempt checks that need unavailable build, network, listener, or container prerequisites.',
+      );
+      expect(prompt).toContain(
+        'If a required check is unavailable, return failure and name the check and blocker in the note; never fabricate pass evidence or mark an unrun check as passed.',
+      );
+      expect(prompt).toContain(
+        'On success return ONLY {"outcome":"completed","delivery":"runner","checks":[{"name":"<required-check>","status":"pass"}]}.',
+      );
+      expect(prompt).toContain('On failure return ONLY {"outcome":"failed","note":"..."}.');
+      expect(prompt).not.toContain('The runner performs typecheck');
+      expect(prompt).not.toContain('Dependencies are preinstalled');
+    },
+  );
+
+  it.each([undefined, '## Verification commands\n\nRun the package-specific checks.'])(
+    'limits cleanup to temporary artifacts from this attempt (charter=%s)',
+    async (charter) => {
+      const f = await fixture(undefined, { workerChecks: undefined });
+      const prompt = f.internal.turnkeyPrompt(f.job, f.slot, charter);
+      expect(prompt).toContain('remove only temporary artifacts created during this attempt');
+      expect(prompt).toContain('Python bytecode (__pycache__ directories and .pyc files)');
+      expect(prompt).toContain('preserve pre-existing files and task deliverables');
+      expect(prompt).toContain(
+        'Edit only task files. Do not stage, commit, or push. The runner commits your edits.',
+      );
+    },
+  );
+
+  it('delivers the actual repository verification charter through the pinned run path', async () => {
+    const charter = compileCharter(process.cwd(), ['typescript']);
+    const f = await fixture(undefined, { workerChecks: undefined, loadCharter: undefined });
+    const fallback = f.call.getMockImplementation()!;
+    f.call.mockImplementation(async (operation, body) =>
+      operation === 'run_charter'
+        ? { runId: f.job.assignment.runId, charter }
+        : fallback(operation, body),
+    );
+
+    await f.rejectProvider();
+    expect(f.call).toHaveBeenCalledWith(
+      'run_charter',
+      expect.objectContaining({ runId: f.job.assignment.runId, taskId: 'task-1', attempt: 0 }),
+    );
+    const prompt = f.executeTurn.mock.calls[0]![0].prompt;
+    expect(prompt).toContain('Use the pinned charter below');
+    expect(prompt.endsWith(charter.renderedMarkdown)).toBe(true);
+    expect(prompt).toContain('For docs-only diffs, review prose for accuracy');
+    expect(prompt).toContain('local links and anchors');
+    expect(prompt).toContain('`git diff --check`');
+    expect(prompt).toContain('For code changes, run targeted tests for the affected package');
+    expect(prompt).toContain(
+      '`./node_modules/.bin/vitest run <files> --maxWorkers=4 --minWorkers=1`',
+    );
+    expect(prompt).toContain('`npm run typecheck` and `npm run lint`');
+    expect(prompt).toContain('`./node_modules/.bin/tsc --noEmit` from that package');
+    expect(prompt).toContain('Do not install dependencies or require unavailable builds');
+    expect(prompt).toContain('network access, listeners, or containers');
+    expect(prompt).toContain('Report unavailable checks and their blockers honestly');
+    expect(prompt).toContain('never fabricate pass evidence');
+    expect(prompt).not.toContain('Use `npm test');
+    expect(prompt).not.toContain('Run the repository’s documented build, test, and lint checks.');
+  });
+
+  it('rejects a mismatched pinned charter before delivering a worker prompt', async () => {
+    const charter = compileCharter(process.cwd());
+    const f = await fixture(undefined, {
+      workerChecks: undefined,
+      loadCharter: async () => ({ ...charter, renderedMarkdown: 'Unpinned guidance' }),
+    });
+    f.internal.jobs.set(f.job.assignment.assignmentId, f.job);
+    f.internal.startExecution(f.job);
+    await f.runner.settle();
+    expect(f.executeTurn).not.toHaveBeenCalled();
+    expect(f.runner.events).toContainEqual(
+      expect.objectContaining({ event: 'charter_rejected', assignmentId: 'assignment-1' }),
+    );
+  });
+
+  it.each([undefined, '## Verification commands\n\nRun the package-specific checks.'])(
+    'preserves managed-check instructions and outcome protocol (charter=%s)',
+    async (charter) => {
+      const f = await fixture();
+      const prompt = f.internal.turnkeyPrompt(f.job, f.slot, charter);
+      expect(prompt.split('\n\n')[0]).toBe(
+        'Edit only task files. Do not stage, commit, or push. The runner commits your edits. ' +
+          'Dependencies are preinstalled. The runner performs typecheck, lint and isolated tests after your turn. Do not install dependencies or run network/listener tests. Run focused sandbox-compatible tests only. On implementation success return ONLY {"outcome":"completed","delivery":"runner"}. ' +
+          'On failure return ONLY {"outcome":"failed","note":"..."}.',
+      );
+      expect(prompt).toContain('Required checks: test');
+      expect(prompt).not.toContain('"checks":');
+      expect(prompt).not.toContain('Choose the smallest relevant checks');
+      if (charter) expect(prompt.endsWith(charter)).toBe(true);
+    },
+  );
 });
 
 describe('shared runner planning and read-only QA prompts', () => {

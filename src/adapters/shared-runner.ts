@@ -4709,7 +4709,16 @@ export class SharedRunner {
               : []),
             this.options.turnkey?.workerChecks
               ? 'Dependencies are preinstalled. The runner performs typecheck, lint and isolated tests after your turn. Do not install dependencies or run network/listener tests. Run focused sandbox-compatible tests only. On implementation success return ONLY {"outcome":"completed","delivery":"runner"}.'
-              : 'Run required checks. On success return ONLY {"outcome":"completed","delivery":"runner","checks":[{"name":"<required-check>","status":"pass"}]}.',
+              : [
+                  charter
+                    ? 'Use the pinned charter below for repository-specific verification guidance.'
+                    : 'No pinned charter is available. Inspect repository documentation and package scripts for verification guidance.',
+                  'Choose the smallest relevant checks for the diff. Explicit required checks remain mandatory; narrower checks do not replace them.',
+                  'Use available tooling; do not install dependencies or attempt checks that need unavailable build, network, listener, or container prerequisites.',
+                  'If a required check is unavailable, return failure and name the check and blocker in the note; never fabricate pass evidence or mark an unrun check as passed.',
+                  'Before returning, remove only temporary artifacts created during this attempt, including Python bytecode (__pycache__ directories and .pyc files); preserve pre-existing files and task deliverables.',
+                  'On success return ONLY {"outcome":"completed","delivery":"runner","checks":[{"name":"<required-check>","status":"pass"}]}.',
+                ].join(' '),
             'On failure return ONLY {"outcome":"failed","note":"..."}.',
           ].join(' ')
         : assignment.kind === 'review'
