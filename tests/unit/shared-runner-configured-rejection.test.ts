@@ -11,7 +11,7 @@ import { buildApp } from '../../src/http/app';
 import { registerPoolJoinRoutes } from '../../src/http/routes/pool-join';
 import { PoolInvitesService } from '../../src/services/pool-invites';
 import { inProcessApp } from '../helpers/in-process-fetch';
-import { envelope, tenant, tokens } from '../helpers/shared-026';
+import { tenant, tokens } from '../helpers/shared-026';
 import { coordinationHarness, type Assignment } from '../helpers/shared-026.coordination';
 
 type Job = Parameters<SharedRunner['startExecution']>[0];
@@ -212,7 +212,7 @@ afterEach(async () => {
 describe.each(['cli', 'mcp'] as const)(
   'configured %s against actual shared routes',
   (transport) => {
-    async function listenerFixture(poolCoordinator: boolean) {
+    async function listenerFixture(poolCoordinator: boolean, kind: 'review' | 'qa' = 'review') {
       const h = await coordinationHarness('memory', false, { inProcess: true });
       cleanups.push(h.close);
       const work = (await h.claim('a', (await h.inbox('a', 'worker'))[0]!))
@@ -223,6 +223,46 @@ describe.each(['cli', 'mcp'] as const)(
       const invitation = (await h.inbox('b', 'reviewer'))[0]!;
       const claimed = await h.claim('b', invitation, 'review');
       expect(claimed.status).toBe(200);
+      const assignmentBody = claimed.body as unknown as Job['assignment'];
+      if (kind === 'qa') {
+        // Reuse the claimed lease with an exact QA target to exercise both recovery bindings.
+        const metadata = h.store.getSharedRun(tenant, h.runId)!;
+        const assignment = metadata.coordination!.assignments.find(
+          (entry) => entry.assignmentId === assignmentBody.assignmentId,
+        )!;
+        const storedInvitation = metadata.coordination!.invitations.find(
+          (entry) => entry.messageId === invitation.messageId,
+        )!;
+        const session = h.store.getSharedSession(tenant, assignment.sessionId)!;
+        const grant = h.store.getSharedGrant(tenant, 'scope', session.poolId)!;
+        h.shared.credentials
+          .find((entry) => entry.id === session.credentialId)!
+          .capabilities.push('qa');
+        h.store.putSharedSession({ ...session, capabilities: [...session.capabilities, 'qa'] });
+        h.store.putSharedGrant({ ...grant, capabilities: [...grant.capabilities, 'qa'] });
+        const scope = h.store.getSharedScope(tenant, 'scope')!;
+        h.store.putSharedScope({
+          ...scope,
+          mailboxes: { ...scope.mailboxes!, qa: storedInvitation.mailboxActorId },
+        });
+        const member = h.store.getCrewMember(tenant, assignment.memberId)!;
+        h.store.updateCrewMember({ ...member, role: 'qa' });
+        Object.assign(metadata, {
+          stage: 'in_qa',
+          qaState: 'in_qa',
+          qaAttempt: 2,
+          reviewedIntegrationSha: 'a'.repeat(40),
+        });
+        for (const record of [assignment, storedInvitation, assignmentBody]) {
+          record.kind = 'qa';
+          record.attempt = 2;
+          record.reviewedIntegrationSha = 'a'.repeat(40);
+          delete record.taskId;
+          delete record.sourceDigest;
+          if ('checksDigest' in record) delete record.checksDigest;
+        }
+        h.store.putSharedRun(metadata);
+      }
       const app = poolCoordinator ? buildApp(h.services) : h.app;
       const route = inProcessApp(app);
       cleanups.push(async () => {
@@ -245,8 +285,9 @@ describe.each(['cli', 'mcp'] as const)(
         );
         await app.ready();
       }
-      const f = await fixture('review', transport, '{');
+      const f = await fixture(kind, transport, '{');
       f.call.mockRestore();
+      const coordinatorCall = f.internal.call.bind(f.internal);
       const calls = vi.spyOn(f.internal, 'call');
       f.internal.config.coordinatorUrl = route.origin;
       f.internal.config.scopeId = 'scope';
@@ -254,12 +295,13 @@ describe.each(['cli', 'mcp'] as const)(
       f.internal.now = () => h.clock.now().getTime();
       f.internal.heartbeatAt = h.clock.now().getTime();
       f.internal.session = h.b as unknown as Internals['session'];
-      f.job.assignment = claimed.body as unknown as Job['assignment'];
+      f.job.assignment = assignmentBody;
       f.job.acknowledged = false;
       f.job.invitation = {
         ...f.job.invitation,
         ...invitation,
         scopeId: 'scope',
+        kind: kind === 'qa' ? 'qa_available' : 'review_available',
       } as Job['invitation'];
       f.job.workspace.id = f.job.assignment.workspaceId;
       f.internal.jobs.clear();
@@ -271,65 +313,98 @@ describe.each(['cli', 'mcp'] as const)(
           .coordination!.assignments.find(
             ({ assignmentId }) => assignmentId === f.job.assignment.assignmentId,
           )!;
-      return { ...f, h, calls, assignment };
+      return { ...f, h, calls, coordinatorCall, assignment };
     }
 
-    it('stops unsupported failure reports and reconciles expired standard-listener leases', async () => {
-      const f = await listenerFixture(false);
-      await f.run();
-      expect(f.job.child).toBeDefined();
-      expect(f.job.child!.exitCode !== null || f.job.child!.signalCode !== null).toBe(true);
-      expect(f.runner.events).toContainEqual(
-        expect.objectContaining({
-          event: 'provider_result_rejected',
-          reason: expect.stringMatching(/JSON/),
-        }),
-      );
-      expect(f.runner.events).toContainEqual(
-        expect.objectContaining({ event: 'report_unknown_or_rejected', code: 'NOT_FOUND' }),
-      );
-      expect(f.job.pending).toBeUndefined();
-      expect(f.assignment().state).toBe('active');
-      expect(f.runner.contributorStatus().busySlots).toBe(1);
-      await f.runner.step();
-      await f.runner.step();
-      expect(
-        f.calls.mock.calls.filter(([operation]) => operation === 'assignment_failure'),
-      ).toHaveLength(1);
-      expect(f.runner.contributorStatus().busySlots).toBe(1);
+    it.each(['review', 'qa'] as const)(
+      'recovers a locally rejected %s assignment through the standard shared listener',
+      async (kind) => {
+        const f = await listenerFixture(false, kind);
+        const before = f.h.store.getSharedRun(tenant, f.h.runId)!;
+        await f.run();
+        expect(f.job.child).toBeDefined();
+        expect(f.job.child!.exitCode !== null || f.job.child!.signalCode !== null).toBe(true);
+        expect(f.runner.events).toContainEqual(
+          expect.objectContaining({
+            event: 'provider_result_rejected',
+            reason: expect.stringMatching(/JSON/),
+          }),
+        );
+        expect(f.job.pending).toBeUndefined();
+        expect(f.job.done).toBe(true);
+        expect(f.runner.contributorStatus().busySlots).toBe(0);
+        expect(f.assignment()).toMatchObject({
+          state: 'fenced',
+          failure: { failureClass: 'execution_rejected', localCessationConfirmed: true },
+        });
+        expect(
+          f.calls.mock.calls.filter(([operation]) => operation === 'assignment_failure'),
+        ).toHaveLength(1);
+        const after = f.h.store.getSharedRun(tenant, f.h.runId)!;
+        const replacements = after.coordination!.invitations.filter(
+          (entry) => entry.kind === kind && entry.state === 'active',
+        );
+        expect(replacements).toEqual([
+          expect.objectContaining({
+            attempt: f.job.assignment.attempt,
+            ...(kind === 'qa'
+              ? { reviewedIntegrationSha: f.job.assignment.reviewedIntegrationSha }
+              : {
+                  taskId: f.job.assignment.taskId,
+                  sourceDigest: f.job.assignment.sourceDigest,
+                  checksDigest: f.job.invitation.checksDigest,
+                }),
+          }),
+        ]);
+        expect(replacements[0]!.messageId).not.toBe(f.job.invitation.messageId);
+        expect(after.coordination!.outcomes).toEqual(before.coordination!.outcomes);
+        expect(after.coordination!.reviewBindings).toEqual(before.coordination!.reviewBindings);
+        expect(after.qaAttempt).toBe(before.qaAttempt);
+        expect(
+          f.calls.mock.calls.some(([operation]) =>
+            ['outcome', 'review', 'qa_submit'].includes(operation),
+          ),
+        ).toBe(false);
+        expect(f.runner.events).toContainEqual(
+          expect.objectContaining({ event: 'assignment_failed' }),
+        );
+      },
+    );
 
-      // Keep host authority current while allowing this unrenewed process lease to expire.
-      f.h.clock.advanceMs(
-        Date.parse(f.job.assignment.leaseExpiresAt) - f.h.clock.now().getTime() - 1,
-      );
-      expect(
-        (
-          await f.h.request(
-            'heartbeat',
-            {
-              ...envelope('before-rejected-lease-expiry'),
-              scopeId: 'scope',
-              sessionId: f.job.assignment.sessionId,
-              generation: f.job.assignment.generation,
-              activity: 'Supervising configured jobs',
-            },
-            tokens.other,
-          )
-        ).status,
-      ).toBe(200);
-      f.h.clock.advanceMs(2);
-      await f.runner.step();
-      expect(f.job.fenced).toBe(true);
-      expect(f.runner.contributorStatus().busySlots).toBe(0);
-      expect(f.runner.events).toContainEqual(
-        expect.objectContaining({ event: 'overnight_lease_inactive', state: 'suspect' }),
-      );
-      expect(
-        f.calls.mock.calls.filter(([operation]) => operation === 'assignment_failure'),
-      ).toHaveLength(1);
-      expect(f.assignment().state).toBe('suspect');
-      expect(f.assignment().failure).toBeUndefined();
-    });
+    it.each(['review', 'qa'] as const)(
+      'replays an uncertain standard-listener %s failure receipt without a duplicate replacement',
+      async (kind) => {
+        const f = await listenerFixture(false, kind);
+        let loseReply = true;
+        f.calls.mockImplementation(async (...args) => {
+          const response = await f.coordinatorCall(...args);
+          if (args[0] === 'assignment_failure' && loseReply) {
+            loseReply = false;
+            throw new Error('failure receipt lost after coordinator commit');
+          }
+          return response;
+        });
+        await f.run();
+        expect(f.job.pending?.operation).toBe('assignment_failure');
+        expect(f.job.done).toBe(false);
+        expect(f.assignment().state).toBe('fenced');
+        const after = f.h.store.getSharedRun(tenant, f.h.runId)!;
+        // Replay this result without starting another provider for the replacement invitation.
+        f.internal.config.profiles = [];
+        await f.runner.step();
+        await f.runner.settle();
+        const requests = f.calls.mock.calls.filter(
+          ([operation]) => operation === 'assignment_failure',
+        );
+        expect(requests).toHaveLength(2);
+        expect(requests[1]).toEqual(requests[0]);
+        expect(f.job.done).toBe(true);
+        expect(f.job.pending).toBeUndefined();
+        expect(f.runner.contributorStatus().busySlots).toBe(0);
+        expect(f.h.store.getSharedRun(tenant, f.h.runId)).toEqual(after);
+        expect(f.runner.events.filter(({ event }) => event === 'provider_started')).toHaveLength(1);
+      },
+    );
 
     it('reports the same local rejection through the pool-coordinator failure route', async () => {
       const f = await listenerFixture(true);

@@ -11,7 +11,11 @@ import { envelope, hash, tenant, tokens } from './helpers/shared-026';
 
 const path = '/v1/shared/assignment-failure';
 
-async function failureHarness(storage: 'memory' | 'sqlite', target: 'review' | 'qa') {
+async function failureHarness(
+  storage: 'memory' | 'sqlite',
+  target: 'review' | 'qa',
+  listener: 'standard' | 'pool' = 'pool',
+) {
   const h = await coordinationHarness(storage, false, { inProcess: true });
   try {
     const [workInvitation] = await h.inbox('b', 'worker');
@@ -97,7 +101,7 @@ async function failureHarness(storage: 'memory' | 'sqlite', target: 'review' | '
       verifyGitHubIdentity: async () => null,
     });
     const app = buildApp(h.services);
-    registerPoolJoinRoutes(app, service);
+    if (listener === 'pool') registerPoolJoinRoutes(app, service);
     return {
       ...h,
       app,
@@ -123,10 +127,15 @@ async function failureHarness(storage: 'memory' | 'sqlite', target: 'review' | '
   }
 }
 
-describe.each(['memory', 'sqlite'] as const)('%s pool assignment failure', (storage) => {
+describe.each([
+  ['memory', 'standard'],
+  ['memory', 'pool'],
+  ['sqlite', 'standard'],
+  ['sqlite', 'pool'],
+] as const)('%s %s assignment failure', (storage, listener) => {
   describe.each(['review', 'qa'] as const)('%s', (target) => {
     it('fences the stopped assignment and replaces it at exactly the same target without charging quota or attempts', async () => {
-      const h = await failureHarness(storage, target);
+      const h = await failureHarness(storage, target, listener);
       try {
         const before = h.store.getSharedRun(tenant, h.runId)!;
         const taskBefore = h.store.getTask(tenant, h.ids.a);
@@ -244,7 +253,7 @@ describe.each(['memory', 'sqlite'] as const)('%s pool assignment failure', (stor
     });
 
     it('requires exact live authority, exact coordinates, a bounded classification, and confirmed cessation', async () => {
-      const h = await failureHarness(storage, target);
+      const h = await failureHarness(storage, target, listener);
       try {
         const before = h.store.getSharedRun(tenant, h.runId);
         expect((await h.post(h.input, 'invalid')).statusCode).toBe(401);
@@ -336,7 +345,7 @@ describe.each(['memory', 'sqlite'] as const)('%s pool assignment failure', (stor
     });
 
     it('replays a lost response once and rejects changed requests or fresh requests for the fenced assignment', async () => {
-      const h = await failureHarness(storage, target);
+      const h = await failureHarness(storage, target, listener);
       try {
         const first = await h.post();
         expect(first.statusCode, first.body).toBe(200);
@@ -398,7 +407,7 @@ describe.each(['memory', 'sqlite'] as const)('%s pool assignment failure', (stor
     });
 
     it('retires all invitations tied to the assignment and preserves verification metadata on one replacement', async () => {
-      const h = await failureHarness(storage, target);
+      const h = await failureHarness(storage, target, listener);
       try {
         const metadata = h.store.getSharedRun(tenant, h.runId)!;
         const invitation = metadata.coordination!.invitations.find(
@@ -449,7 +458,7 @@ describe.each(['memory', 'sqlite'] as const)('%s pool assignment failure', (stor
     });
 
     it('rolls back fencing and the receipt if replacement delivery fails, then accepts the same request', async () => {
-      const h = await failureHarness(storage, target);
+      const h = await failureHarness(storage, target, listener);
       const before = h.store.getSharedRun(tenant, h.runId);
       const send = vi.spyOn(h.services.bus, 'send');
       try {
@@ -476,79 +485,92 @@ describe.each(['memory', 'sqlite'] as const)('%s pool assignment failure', (stor
       }
     });
 
-    it('keeps quota release behavior when sharing the assignment replacement transition', async () => {
-      const h = await failureHarness(storage, target);
-      try {
-        const session = h.store.getSharedSession(tenant, h.assigned.sessionId)!;
-        h.store.putSharedSession({ ...session, provider: 'codex' });
-        const resetsAt = new Date(h.clock.now().getTime() + 60_000).toISOString();
-        const input = {
-          scopeId: 'scope',
-          runId: h.runId,
-          sessionId: h.assigned.sessionId,
-          generation: h.assigned.generation,
-          assignmentId: h.assigned.assignmentId,
-          processInstanceId: h.assigned.processInstanceId,
-          token: h.assigned.token,
-          taskId: target === 'review' ? h.ids.a : h.runId,
-          attempt: target === 'review' ? 0 : 2,
-          provider: 'codex',
-          resetsAt,
-        };
-        const release = () =>
-          h.app.inject({
-            method: 'POST',
-            url: poolInviteContract.quotaRelease.path,
-            headers: { authorization: `Bearer ${tokens.contributor}` },
-            payload: input,
-          });
-        const first = await release();
-        expect(first.statusCode, first.body).toBe(200);
-        expect(Value.Check(poolInviteContract.quotaRelease.outputSchema, first.json())).toBe(true);
-        expect(first.json()).toMatchObject({
-          assignmentId: h.assigned.assignmentId,
-          attempt: target === 'review' ? 0 : 2,
-          retryCost: 0,
-          taskState: 'completed',
-          quota: { provider: 'codex', state: 'paused_limit', resetsAt },
-        });
-        expect(h.service.quotaState(session.poolId, 'codex')).toMatchObject({
-          state: 'paused_limit',
-          resetsAt,
-        });
-        const after = h.store.getSharedRun(tenant, h.runId)!;
-        expect(
-          after.coordination!.invitations.filter(
-            (entry) => entry.kind === target && entry.state === 'active',
-          ),
-        ).toEqual([
-          expect.objectContaining({
+    if (listener === 'pool')
+      it('keeps quota release behavior when sharing the assignment replacement transition', async () => {
+        const h = await failureHarness(storage, target, listener);
+        try {
+          const session = h.store.getSharedSession(tenant, h.assigned.sessionId)!;
+          h.store.putSharedSession({ ...session, provider: 'codex' });
+          const resetsAt = new Date(h.clock.now().getTime() + 60_000).toISOString();
+          const input = {
+            scopeId: 'scope',
+            runId: h.runId,
+            sessionId: h.assigned.sessionId,
+            generation: h.assigned.generation,
+            assignmentId: h.assigned.assignmentId,
+            processInstanceId: h.assigned.processInstanceId,
+            token: h.assigned.token,
+            taskId: target === 'review' ? h.ids.a : h.runId,
             attempt: target === 'review' ? 0 : 2,
-            ...(target === 'review'
-              ? {
-                  taskId: h.ids.a,
-                  sourceDigest: h.invitation.sourceDigest,
-                  checksDigest: h.invitation.checksDigest,
-                }
-              : { reviewedIntegrationSha: 'a'.repeat(40) }),
-          }),
-        ]);
-        expect((await release()).json()).toMatchObject({ code: 'STALE_ASSIGNMENT' });
-        expect(h.store.getSharedRun(tenant, h.runId)).toEqual(after);
-        expect(
-          h.store.getSharedRequest(tenant, 'contributor', 'assignment_failure', h.input.requestId),
-        ).toBeUndefined();
-      } finally {
-        await h.close();
-      }
-    });
+            provider: 'codex',
+            resetsAt,
+          };
+          const release = () =>
+            h.app.inject({
+              method: 'POST',
+              url: poolInviteContract.quotaRelease.path,
+              headers: { authorization: `Bearer ${tokens.contributor}` },
+              payload: input,
+            });
+          const first = await release();
+          expect(first.statusCode, first.body).toBe(200);
+          expect(Value.Check(poolInviteContract.quotaRelease.outputSchema, first.json())).toBe(
+            true,
+          );
+          expect(first.json()).toMatchObject({
+            assignmentId: h.assigned.assignmentId,
+            attempt: target === 'review' ? 0 : 2,
+            retryCost: 0,
+            taskState: 'completed',
+            quota: { provider: 'codex', state: 'paused_limit', resetsAt },
+          });
+          expect(h.service.quotaState(session.poolId, 'codex')).toMatchObject({
+            state: 'paused_limit',
+            resetsAt,
+          });
+          const after = h.store.getSharedRun(tenant, h.runId)!;
+          expect(
+            after.coordination!.invitations.filter(
+              (entry) => entry.kind === target && entry.state === 'active',
+            ),
+          ).toEqual([
+            expect.objectContaining({
+              attempt: target === 'review' ? 0 : 2,
+              ...(target === 'review'
+                ? {
+                    taskId: h.ids.a,
+                    sourceDigest: h.invitation.sourceDigest,
+                    checksDigest: h.invitation.checksDigest,
+                  }
+                : { reviewedIntegrationSha: 'a'.repeat(40) }),
+            }),
+          ]);
+          expect((await release()).json()).toMatchObject({ code: 'STALE_ASSIGNMENT' });
+          expect(h.store.getSharedRun(tenant, h.runId)).toEqual(after);
+          expect(
+            h.store.getSharedRequest(
+              tenant,
+              'contributor',
+              'assignment_failure',
+              h.input.requestId,
+            ),
+          ).toBeUndefined();
+        } finally {
+          await h.close();
+        }
+      });
   });
 });
 
-it.each(['review', 'qa'] as const)(
-  'retains the %s replay receipt after SQLite service and store restart',
-  async (target) => {
-    const h = await failureHarness('sqlite', target);
+it.each([
+  ['review', 'standard'],
+  ['review', 'pool'],
+  ['qa', 'standard'],
+  ['qa', 'pool'],
+] as const)(
+  'retains the %s replay receipt on the %s listener after SQLite service and store restart',
+  async (target, listener) => {
+    const h = await failureHarness('sqlite', target, listener);
     let restarted: SqliteStore | undefined;
     let app: ReturnType<typeof buildApp> | undefined;
     try {
@@ -569,7 +591,7 @@ it.each(['review', 'qa'] as const)(
         verifyGitHubIdentity: async () => null,
       });
       app = buildApp(services);
-      registerPoolJoinRoutes(app, service);
+      if (listener === 'pool') registerPoolJoinRoutes(app, service);
       const replay = await app.inject({
         method: 'POST',
         url: path,

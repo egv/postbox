@@ -17,6 +17,28 @@ function readCorrelation(request: FastifyRequest): void {
   }
 }
 
+/** Local rejection recovery is available on both shared and pool coordinators. */
+export function registerAssignmentFailureRoute(
+  app: FastifyInstance,
+  service: Pick<PoolInvitesService, 'reportAssignmentFailure'>,
+): void {
+  const contract = poolInviteContract.assignmentFailure;
+  if (app.hasRoute({ method: 'POST', url: contract.path })) return;
+  app.post(
+    contract.path,
+    {
+      onRequest: async (_request, reply) => {
+        applyPrivateNoStoreHeaders(reply);
+      },
+      schema: { response: { 200: contract.outputSchema } },
+    },
+    async (request) => {
+      readCorrelation(request);
+      return service.reportAssignmentFailure(readBearer(request), request.body);
+    },
+  );
+}
+
 export function registerPoolJoinRoutes(app: FastifyInstance, service: PoolInvitesService): void {
   const claimPath = '/v1/shared/claims';
   const reviewPath = '/v1/shared/reviews';
@@ -71,15 +93,7 @@ export function registerPoolJoinRoutes(app: FastifyInstance, service: PoolInvite
       return service.releaseQuota(readBearer(request), request.body);
     },
   );
-  const assignmentFailure = poolInviteContract.assignmentFailure;
-  app.post(
-    assignmentFailure.path,
-    { ...privateResponse, schema: { response: { 200: assignmentFailure.outputSchema } } },
-    async (request) => {
-      readCorrelation(request);
-      return service.reportAssignmentFailure(readBearer(request), request.body);
-    },
-  );
+  registerAssignmentFailureRoute(app, service);
   const planningAuthority = poolInviteContract.planningAuthority;
   app.post(
     planningAuthority.path,

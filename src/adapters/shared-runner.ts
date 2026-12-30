@@ -6889,8 +6889,8 @@ export class SharedRunner {
           pending.operation === 'assignment_failure' &&
           ['NOT_FOUND', 'UNSUPPORTED_CAPABILITY'].includes(error.code)
         ) {
-          // Standard shared listeners do not expose this pool operation. Stop
-          // retrying it so inactive-lease reconciliation can close the local job.
+          // Older coordinators may not expose assignment recovery. Stop retrying
+          // an unsupported operation and reconcile the lease independently.
           job.assignmentFailureUnsupported = true;
           job.pending = undefined;
           return;

@@ -154,6 +154,13 @@ export interface PoolInvitesOptions {
   ): Promise<VerifiedIdentity | null>;
 }
 
+/** Assignment recovery needs shared authority and storage, without pool onboarding. */
+type PoolServiceOptions = Omit<
+  PoolInvitesOptions,
+  'coordinatorUrl' | 'binaryBaseUrl' | 'verifyGitHubIdentity'
+> &
+  Partial<Pick<PoolInvitesOptions, 'coordinatorUrl' | 'binaryBaseUrl' | 'verifyGitHubIdentity'>>;
+
 type StoredInvite = PoolInvite &
   Pick<SharedScopeRecord, 'scopeId' | 'installationId' | 'repositoryId'>;
 
@@ -858,25 +865,45 @@ export class PoolInvitesService {
     return this.options.verificationBundleRepoPath?.(scope);
   }
   private readonly storage: InviteStorage;
-  private readonly coordinatorUrl: string;
-  private readonly binaryBaseUrl: string;
-  private readonly binaryProtocol: string;
+  private readonly onboarding?: {
+    coordinatorUrl: string;
+    binaryBaseUrl: string;
+    binaryProtocol: string;
+    verifyGitHubIdentity: PoolInvitesOptions['verifyGitHubIdentity'];
+  };
   private readonly clock: Clock;
   private readonly reworkAffinityMs: number;
   private readonly quotaStates = new Map<string, QuotaWindowState>();
 
-  constructor(private readonly options: PoolInvitesOptions) {
+  constructor(private readonly options: PoolServiceOptions) {
     this.tenantId = `shared:${options.shared.collaborationId}`;
     this.clock = options.clock ?? systemClock;
     const affinity = options.reworkAffinitySeconds ?? 45;
     this.reworkAffinityMs =
       (Number.isFinite(affinity) ? Math.min(600, Math.max(0, affinity)) : 45) * 1000;
-    const coordinator = safeOrigin(options.coordinatorUrl);
-    if (coordinator.pathname !== '/') throw new Error('coordinator URL must be an origin');
-    this.coordinatorUrl = coordinator.origin;
-    const binaries = safeOrigin(options.binaryBaseUrl);
-    this.binaryBaseUrl = binaries.href.replace(/\/+$/, '');
-    this.binaryProtocol = binaries.protocol.slice(0, -1);
+    if (
+      options.coordinatorUrl !== undefined ||
+      options.binaryBaseUrl !== undefined ||
+      options.verifyGitHubIdentity !== undefined
+    ) {
+      if (
+        options.coordinatorUrl === undefined ||
+        options.binaryBaseUrl === undefined ||
+        options.verifyGitHubIdentity === undefined
+      )
+        throw new Error(
+          'pool onboarding requires coordinator URL, binary URL, and identity verifier',
+        );
+      const coordinator = safeOrigin(options.coordinatorUrl);
+      if (coordinator.pathname !== '/') throw new Error('coordinator URL must be an origin');
+      const binaries = safeOrigin(options.binaryBaseUrl);
+      this.onboarding = {
+        coordinatorUrl: coordinator.origin,
+        binaryBaseUrl: binaries.href.replace(/\/+$/, ''),
+        binaryProtocol: binaries.protocol.slice(0, -1),
+        verifyGitHubIdentity: options.verifyGitHubIdentity,
+      };
+    }
     if (options.database) {
       const sharesTransaction = options.store.transaction(
         () => options.database?.inTransaction === true,
@@ -894,9 +921,16 @@ export class PoolInvitesService {
     }
   }
 
+  private requireOnboarding() {
+    if (!this.onboarding)
+      throw new PostboxError('UNSUPPORTED_CAPABILITY', 'pool onboarding is not configured');
+    return this.onboarding;
+  }
+
   create(bearer: string | undefined, raw: unknown): PoolInviteCreated {
     const operator = this.operator(bearer);
     const input = parsePoolInviteInput(poolInviteContract.create.inputSchema, raw);
+    const onboarding = this.requireOnboarding();
     if (input.allowedCapabilities?.includes('qa')) {
       throw new PostboxError(
         'INVALID_BODY',
@@ -935,7 +969,7 @@ export class PoolInvitesService {
         installationId: scope.installationId,
         repositoryId: scope.repositoryId,
       });
-      const inviteUrl = `${this.coordinatorUrl}/join/${inviteCode}`;
+      const inviteUrl = `${onboarding.coordinatorUrl}/join/${inviteCode}`;
       this.options.store.afterCommit(() =>
         logger.info(
           {
@@ -1048,12 +1082,13 @@ export class PoolInvitesService {
 
   async join(raw: unknown): Promise<PoolJoinResult> {
     const input = parsePoolInviteInput(poolInviteContract.join.inputSchema, raw);
+    const onboarding = this.requireOnboarding();
     const candidate = this.redeemableInvite(input.inviteCode);
     const knownScope = this.inviteScope(candidate);
     const { installationId, repositoryId, owner, repository } = knownScope;
     let identity: VerifiedIdentity | null;
     try {
-      identity = await this.options.verifyGitHubIdentity(input.githubToken, {
+      identity = await onboarding.verifyGitHubIdentity(input.githubToken, {
         installationId,
         repositoryId,
         owner,
@@ -1176,7 +1211,7 @@ export class PoolInvitesService {
         );
       });
       const config: PoolJoinConfig = {
-        coordinatorUrl: this.coordinatorUrl,
+        coordinatorUrl: onboarding.coordinatorUrl,
         scopeId: scope.scopeId,
         repoScope: invite.repoScope,
         hostId: input.hostId,
@@ -3557,6 +3592,7 @@ export class PoolInvitesService {
 
   async uploadArtifacts(bearer: string | undefined, raw: unknown) {
     const input = parsePoolInviteInput(poolInviteContract.artifactUpload.inputSchema, raw);
+    const onboarding = this.requireOnboarding();
     const authorize = () =>
       this.options.store.transaction(() => {
         const { assignment } = this.currentAssignment(
@@ -3611,7 +3647,7 @@ export class PoolInvitesService {
     } finally {
       await rm(staging, { force: true });
     }
-    const url = `${this.coordinatorUrl}${poolInviteContract.artifactUpload.path}/${key}`;
+    const url = `${onboarding.coordinatorUrl}${poolInviteContract.artifactUpload.path}/${key}`;
     return { sourceUri: `${url}/${source}`, evidenceUri: `${url}/${evidence}` };
   }
 
@@ -6119,14 +6155,15 @@ export class PoolInvitesService {
 
   installer(raw: unknown): string {
     const { inviteCode } = parsePoolInviteInput(poolInviteContract.installer.inputSchema, raw);
+    const onboarding = this.requireOnboarding();
     const invite = this.redeemableInvite(inviteCode);
     this.inviteScope(invite);
     return `#!/bin/sh
 set -eu
 umask 077
-coordinator=${shellQuote(this.coordinatorUrl)}
+coordinator=${shellQuote(onboarding.coordinatorUrl)}
 invite=${shellQuote(inviteCode)}
-binary_base=${shellQuote(this.binaryBaseUrl)}
+binary_base=${shellQuote(onboarding.binaryBaseUrl)}
 suffix=''
 case "$(uname -s):$(uname -m)" in
   Darwin:arm64) platform=darwin-arm64 ;;
@@ -6142,7 +6179,7 @@ target="$bin_dir/postbox$suffix"
 staging=$(mktemp "$bin_dir/.postbox-install.XXXXXXXX")
 trap 'rm -f -- "$staging"' 0
 trap 'exit 1' HUP INT TERM
-curl --fail --silent --show-error --location --proto '=${this.binaryProtocol}' --proto-redir '=https' \\
+curl --fail --silent --show-error --location --proto '=${onboarding.binaryProtocol}' --proto-redir '=https' \\
   --output "$staging" "$binary_base/postbox-$platform$suffix"
 chmod 700 "$staging"
 mv -f -- "$staging" "$target"

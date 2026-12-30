@@ -334,7 +334,7 @@ it.each([false, true])(
   },
 );
 
-it.each(['prepare_peer', 'integrate', 'publish', 'confirm_peer'] as const)(
+it.each(['get', 'prepare_run', 'prepare_peer', 'integrate', 'publish', 'confirm_peer'] as const)(
   'blocks claiming while %s is still in flight',
   async (phase) => {
     const f = await fixture();
@@ -354,6 +354,12 @@ it.each(['prepare_peer', 'integrate', 'publish', 'confirm_peer'] as const)(
     f.call.mockImplementation(async (operation, input) => {
       if (operation === 'git_state' && input.action === phase) await wait();
       return call(operation, input);
+    });
+    const prepareRun = vi.mocked(f.internal.prepareTurnkeyRun);
+    const prepareRunImplementation = prepareRun.getMockImplementation()!;
+    prepareRun.mockImplementation(async (...args) => {
+      if (phase === 'prepare_run') await wait();
+      return prepareRunImplementation(...args);
     });
     const prepare = f.prepare.getMockImplementation()!;
     f.prepare.mockImplementation(async (...args) => {
