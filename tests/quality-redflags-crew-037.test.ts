@@ -589,7 +589,7 @@ describe('037 quality checks', () => {
       ['existing-link.json', 'require("node:fs").writeFileSync("should-not-run", "yes")'],
       ['linked-dir/report.json', 'require("node:fs").writeFileSync("should-not-run", "yes")'],
       ['new-link.json', 'require("node:fs").symlinkSync("outside-report.json", "new-link.json")'],
-      ['large.json', 'require("node:fs").writeFileSync("large.json", Buffer.alloc(1048577))'],
+      ['large.json', 'require("node:fs").writeFileSync("large.json", Buffer.alloc(8388609))'],
     ] as const) {
       const report = await run({
         allowRepoQualityCommands: true,

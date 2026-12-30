@@ -128,6 +128,45 @@ const FactoryScopeUpsertInputSchema = Type.Object(
   closed,
 );
 
+/** Editable settings never accept repository identity, pool authority or design grants. */
+export const FactoryScopeSettingsSchema = Type.Partial(
+  Type.Pick(FactoryScopeSchema, [
+    'eligibleLabel',
+    'requiredChecks',
+    'maxConcurrent',
+    'enabled',
+    'qaStage',
+    'baseBranch',
+    'coordinationMode',
+    'pactTimeoutSeconds',
+  ]),
+  closed,
+);
+
+export const FactoryRepositoryIdentitySchema = Type.Object(
+  {
+    installationId: remoteId,
+    repositoryId: remoteId,
+    owner: githubLogin,
+    repository: Type.String({ pattern: '^(?!\\.{1,2}$)[A-Za-z0-9_.-]{1,100}$' }),
+  },
+  closed,
+);
+export const FactoryRepositorySchema = Type.Object(
+  {
+    ...FactoryRepositoryIdentitySchema.properties,
+    repoScope,
+    scopes: Type.Array(FactoryScopeSchema, { maxItems: 1024 }),
+  },
+  closed,
+);
+const labelName = Type.String({ minLength: 1, maxLength: 128, pattern: '^[^\\x00-\\x1f\\x7f]+$' });
+const labelColor = Type.String({ pattern: '^[0-9a-fA-F]{6}$' });
+export const FactoryRepositoryLabelSchema = Type.Object(
+  { id: remoteId, name: labelName, color: labelColor, description: nullable(Type.String()) },
+  closed,
+);
+
 export const ReconcileSummarySchema = Type.Object(
   { alreadyRunning: Type.Boolean(), scopesChecked: counter, issuesAdmitted: counter },
   closed,
@@ -490,6 +529,73 @@ const tools = {
       closed,
     ),
   },
+  factory_repositories_list: {
+    description:
+      'List installed repositories with their configured scopes, including disabled scopes.',
+    http: { method: 'GET', path: '/v1/factory/repositories' },
+    inputSchema: Type.Object(empty, closed),
+    outputSchema: Type.Object(
+      { repositories: Type.Array(FactoryRepositorySchema, { maxItems: 1024 }) },
+      closed,
+    ),
+  },
+  factory_repository_onboard: {
+    description:
+      'Resolve and onboard a repository using trusted coordinator defaults and durable authority grants.',
+    http: { method: 'POST', path: '/v1/factory/repositories/onboard' },
+    inputSchema: Type.Object(
+      {
+        correlationId,
+        requestId,
+        repoScope,
+        expectedRevision: Type.Literal(0),
+        settings: Type.Optional(FactoryScopeSettingsSchema),
+      },
+      closed,
+    ),
+    outputSchema: FactoryScopeSchema,
+  },
+  factory_scope_settings_update: {
+    description:
+      'Merge editable settings into a scope at the expected revision, preserving its policies.',
+    http: { method: 'POST', path: '/v1/factory/scopes/settings' },
+    inputSchema: Type.Object(
+      {
+        correlationId,
+        requestId,
+        scopeId: id,
+        expectedRevision: counter,
+        settings: FactoryScopeSettingsSchema,
+      },
+      closed,
+    ),
+    outputSchema: FactoryScopeSchema,
+  },
+  factory_repository_labels_list: {
+    description: 'Inspect repository labels for an authorized scope without changing them.',
+    http: { method: 'GET', path: '/v1/factory/repositories/labels' },
+    inputSchema: Type.Object({ correlationId, scopeId: id }, closed),
+    outputSchema: Type.Object(
+      { labels: Type.Array(FactoryRepositoryLabelSchema, { maxItems: 1024 }) },
+      closed,
+    ),
+  },
+  factory_repository_label_ensure: {
+    description:
+      'Explicitly create a requested missing label; preserve existing labels and metadata.',
+    http: { method: 'POST', path: '/v1/factory/repositories/labels/ensure' },
+    inputSchema: Type.Object(
+      {
+        correlationId,
+        scopeId: id,
+        name: labelName,
+        color: Type.Optional(labelColor),
+        description: Type.Optional(Type.String({ maxLength: 1024 })),
+      },
+      closed,
+    ),
+    outputSchema: FactoryRepositoryLabelSchema,
+  },
   factory_scope_upsert: {
     description: 'Create or update a GitHub repository scope. Repository identity is immutable.',
     http: { method: 'POST', path: '/v1/factory/scopes/upsert' },
@@ -534,6 +640,7 @@ const tools = {
         inviteCode: Type.String({ pattern: '^[A-Za-z0-9_-]{43}$' }),
         inviteUrl: Type.String({ minLength: 1, maxLength: 2048, pattern: '^https?://\\S+$' }),
         installCommand: Type.String({ minLength: 1, maxLength: 4096 }),
+        joinCommand: Type.String({ minLength: 1, maxLength: 4096 }),
         invite: FactoryInviteSchema,
       },
       closed,

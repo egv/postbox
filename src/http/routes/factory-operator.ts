@@ -38,7 +38,7 @@ function emittable(value: string): boolean {
  * only bounds length, so a contract-valid id can still be un-emittable as a header (a bare
  * 500 after a committed mutation) or credential-shaped (a refused value echoed to the client).
  */
-function reflectable(value: unknown): value is string {
+export function reflectableFactoryCorrelationId(value: unknown): value is string {
   return (
     typeof value === 'string' &&
     sharedCorrelationId(value) !== undefined &&
@@ -46,6 +46,8 @@ function reflectable(value: unknown): value is string {
     !CREDENTIAL_SHAPED.some((pattern) => pattern.test(value))
   );
 }
+
+const reflectable = reflectableFactoryCorrelationId;
 
 /** `Authorization: Bearer <token>` and nothing else: no query, cookie or legacy fallback. */
 function readBearer(request: FastifyRequest): string | undefined {

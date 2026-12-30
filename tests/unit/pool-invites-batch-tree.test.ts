@@ -40,7 +40,7 @@ import { MemoryStore } from '../../src/store/memory';
 import { tenant } from '../helpers/shared-026';
 import { coordinationHarness } from '../helpers/shared-026.coordination';
 
-const VBUNDLE_MAX_FILE_BYTES = 1024 * 1024;
+const VBUNDLE_MAX_FILE_BYTES = 8 * 1024 * 1024;
 
 type TreeMaterializer = {
   materializeFullTreeFromGitTree(
@@ -401,16 +401,16 @@ describe('PoolInvitesService batched git cat-file --batch tree materializer', ()
     expect(catFileSpawns).toHaveLength(0);
   });
 
-  it('accepts exact per-file (1 MiB) and exact cumulative bundle (12 MiB) boundary sizes in 2 git spawns', async () => {
+  it('accepts exact per-file (8 MiB) and exact cumulative bundle (12 MiB) boundary sizes in 2 git spawns', async () => {
     const repoDir = await makeTempDir('postbox-batch-tree-exact-limits-');
     initGitRepo(repoDir);
     const materializer = createService() as unknown as TreeMaterializer;
 
-    // 1. Single file at exact VBUNDLE_MAX_FILE_BYTES (1 MiB)
-    const oneMibBuf = Buffer.alloc(VBUNDLE_MAX_FILE_BYTES, 0x61); // 'a'
-    const exactFileOid = hashBlobSync(repoDir, oneMibBuf);
+    // 1. Single file at exact VBUNDLE_MAX_FILE_BYTES (8 MiB)
+    const maxFileBuf = Buffer.alloc(VBUNDLE_MAX_FILE_BYTES, 0x61); // 'a'
+    const exactFileOid = hashBlobSync(repoDir, maxFileBuf);
     const singleFileTree = makeFlatTreeSync(repoDir, [
-      { mode: '100644', type: 'blob', oid: exactFileOid, name: 'exact-1mib.txt' },
+      { mode: '100644', type: 'blob', oid: exactFileOid, name: 'exact-8mib.txt' },
     ]);
 
     spawnCalls.length = 0;
@@ -426,14 +426,18 @@ describe('PoolInvitesService batched git cat-file --batch tree materializer', ()
       VBUNDLE_MAX_FILE_BYTES,
     );
 
-    // 2. 12 files of 1 MiB each = exact SOURCE_BUNDLE_MAX_RAW_BYTES (12 MiB)
-    const twelveEntries = Array.from({ length: 12 }, (_, idx) => ({
-      mode: '100644',
-      type: 'blob' as const,
-      oid: exactFileOid,
-      name: `chunk-${String(idx).padStart(2, '0')}.txt`,
-    }));
-    const exactBundleTree = makeFlatTreeSync(repoDir, twelveEntries);
+    // 2. 1 x 8 MiB + 4 x 1 MiB = exact SOURCE_BUNDLE_MAX_RAW_BYTES (12 MiB)
+    const oneMibOid = hashBlobSync(repoDir, Buffer.alloc(1024 * 1024, 0x61));
+    const exactBundleEntries = [
+      { mode: '100644', type: 'blob' as const, oid: exactFileOid, name: 'chunk-00.txt' },
+      ...Array.from({ length: 4 }, (_, idx) => ({
+        mode: '100644',
+        type: 'blob' as const,
+        oid: oneMibOid,
+        name: `chunk-${String(idx + 1).padStart(2, '0')}.txt`,
+      })),
+    ];
+    const exactBundleTree = makeFlatTreeSync(repoDir, exactBundleEntries);
 
     spawnCalls.length = 0;
     const bundleRes = await materializer.materializeFullTreeFromGitTree(
@@ -443,7 +447,7 @@ describe('PoolInvitesService batched git cat-file --batch tree materializer', ()
       [],
     );
     expect(spawnCalls.filter((c) => c.command === 'git')).toHaveLength(2);
-    expect(bundleRes.sortedFiles).toHaveLength(12);
+    expect(bundleRes.sortedFiles).toHaveLength(5);
     const totalBytes = bundleRes.sortedFiles.reduce(
       (sum, entry) => sum + Buffer.from(entry.bytes, 'base64').length,
       0,
@@ -451,19 +455,19 @@ describe('PoolInvitesService batched git cat-file --batch tree materializer', ()
     expect(totalBytes).toBe(SOURCE_BUNDLE_MAX_RAW_BYTES);
   });
 
-  it('rejects oversized single files (1 MiB + 1 and > 12 MiB) and oversized cumulative bundles (> 12 MiB) with exact BAD_REQUEST errors', async () => {
+  it('rejects oversized single files (8 MiB + 1 and > 12 MiB) and oversized cumulative bundles (> 12 MiB) with exact BAD_REQUEST errors', async () => {
     const repoDir = await makeTempDir('postbox-batch-tree-oversize-');
     initGitRepo(repoDir);
     const materializer = createService() as unknown as TreeMaterializer;
 
     // 1. Single file = VBUNDLE_MAX_FILE_BYTES + 1
-    const overOneMibOid = hashBlobSync(repoDir, Buffer.alloc(VBUNDLE_MAX_FILE_BYTES + 1, 0x62));
-    const overOneMibTree = makeFlatTreeSync(repoDir, [
-      { mode: '100644', type: 'blob', oid: overOneMibOid, name: 'over-1mib.txt' },
+    const overMaxFileOid = hashBlobSync(repoDir, Buffer.alloc(VBUNDLE_MAX_FILE_BYTES + 1, 0x62));
+    const overMaxFileTree = makeFlatTreeSync(repoDir, [
+      { mode: '100644', type: 'blob', oid: overMaxFileOid, name: 'over-8mib.txt' },
     ]);
     spawnCalls.length = 0;
     await expectPostboxError(
-      materializer.materializeFullTreeFromGitTree(repoDir, overOneMibTree, {}, []),
+      materializer.materializeFullTreeFromGitTree(repoDir, overMaxFileTree, {}, []),
       'BAD_REQUEST',
       'source-only bundle file exceeds per-file size limit',
     );
@@ -486,7 +490,7 @@ describe('PoolInvitesService batched git cat-file --batch tree materializer', ()
     expect(spawnCalls.filter((c) => c.command === 'git').length).toBeLessThanOrEqual(2);
 
     // 3. Cumulative raw bytes = SOURCE_BUNDLE_MAX_RAW_BYTES + 1 (12 x 1 MiB + 1 byte)
-    const oneMibOid = hashBlobSync(repoDir, Buffer.alloc(VBUNDLE_MAX_FILE_BYTES, 0x64));
+    const oneMibOid = hashBlobSync(repoDir, Buffer.alloc(1024 * 1024, 0x64));
     const oneByteOid = hashBlobSync(repoDir, Buffer.from('x', 'utf8'));
     const overBundleByOneTree = makeFlatTreeSync(repoDir, [
       ...Array.from({ length: 12 }, (_, idx) => ({

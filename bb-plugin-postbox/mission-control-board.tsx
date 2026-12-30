@@ -428,6 +428,7 @@ function TaskCard({
   task,
   runId,
   tasksById,
+  terminalLabel,
   selected,
   onSelect,
   children,
@@ -435,11 +436,12 @@ function TaskCard({
   task: TaskCardData;
   runId: string;
   tasksById: ReadonlyMap<string, TaskCardData>;
+  terminalLabel: string | null;
   selected: boolean;
   onSelect: () => void;
   children?: ReactNode;
 }) {
-  const blockers = blockingDependencies(task, tasksById);
+  const blockers = terminalLabel ? [] : blockingDependencies(task, tasksById);
   const detail =
     task.waitReason === 'waiting_on_dependencies' && blockers.length
       ? undefined
@@ -474,7 +476,11 @@ function TaskCard({
         {task.host && (
           <span className="rounded border border-border px-1.5 py-0.5 font-mono">{task.host}</span>
         )}
-        {task.attention?.length ? (
+        {terminalLabel ? (
+          task.stage !== 'delivered' && (
+            <span className="rounded bg-muted px-1.5 py-0.5">{terminalLabel}</span>
+          )
+        ) : task.attention?.length ? (
           <AttentionBadges items={task.attention} />
         ) : (
           <>
@@ -522,7 +528,7 @@ function TaskCard({
             </span>
           )}
           {task.assignee.host && <span className="font-mono">{task.assignee.host}</span>}
-          {task.assignee.pulse && <ProgressPulse pulse={task.assignee.pulse} />}
+          {!terminalLabel && task.assignee.pulse && <ProgressPulse pulse={task.assignee.pulse} />}
         </div>
       )}
       {children && (
@@ -542,24 +548,26 @@ function TaskXRayInspector({
   task,
   runId,
   tasksById,
+  terminalLabel,
   actions,
 }: {
   task: TaskCardData;
   runId: string;
   tasksById: ReadonlyMap<string, TaskCardData>;
+  terminalLabel: string | null;
   actions?: ReactNode;
 }) {
   const shortKey = shortTaskId(task.taskId, runId);
   const pulse = task.assignee?.pulse;
   const steps = pulse?.recentSteps ?? [];
-  const blockers = blockingDependencies(task, tasksById);
+  const blockers = terminalLabel ? [] : blockingDependencies(task, tasksById);
   const fullBrief = task.description?.trim() || task.title || shortKey;
   return (
     <aside
       aria-label="Task X-Ray"
       className="space-y-2 rounded-md border border-border bg-muted/20 p-3 text-xs"
     >
-      {task.attention?.some((item) => item.reason !== 'approval') && (
+      {!terminalLabel && task.attention?.some((item) => item.reason !== 'approval') && (
         <p className="text-muted-foreground">
           {task.attention.some((item) => item.reason === 'owner_decision')
             ? 'The supervisor can relay the decision from its private Postbox inbox.'
@@ -570,10 +578,10 @@ function TaskXRayInspector({
         <span className="rounded bg-blue-500/15 px-1.5 py-0.5 font-mono text-[11px] font-semibold uppercase tracking-wide text-blue-700 dark:text-blue-400">
           Task X-Ray
         </span>
-        <AttentionBadges items={task.attention} />
+        {!terminalLabel && <AttentionBadges items={task.attention} />}
         <span className="font-mono font-medium text-foreground">{shortKey}</span>
         <span className="rounded border border-border bg-card px-1.5 py-0.5">
-          {stageLabels[task.stage]}
+          {terminalLabel && task.stage !== 'delivered' ? terminalLabel : stageLabels[task.stage]}
         </span>
         <span className="text-muted-foreground">Wave {task.waveIndex}</span>
         {task.maxAttempts > 0 && (
@@ -625,7 +633,9 @@ function TaskXRayInspector({
                   <span className="break-words text-foreground">{step.label}</span>
                 </span>
                 <span className="shrink-0 tabular-nums text-muted-foreground">
-                  {stepDuration(step.durationMs)}
+                  {terminalLabel && step.durationMs === null
+                    ? 'Duration not recorded'
+                    : stepDuration(step.durationMs)}
                 </span>
               </li>
             ))}
@@ -705,6 +715,20 @@ export function PipelineBoard({
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [waveFilter, setWaveFilter] = useState<number | 'all'>('all');
   const { currentWave, totalWaves, horizon } = board;
+  const terminalLabel =
+    board.state === 'stopped'
+      ? board.terminal?.kind === 'cancelled'
+        ? 'Cancelled'
+        : 'Stopped'
+      : null;
+  const displayStages: Array<{ key: PipelineStage | 'stopped'; label: string }> = terminalLabel
+    ? [
+        { key: 'stopped', label: terminalLabel },
+        { key: 'delivered', label: 'Delivered' },
+      ]
+    : stages;
+  const displayStage = (task: TaskCardData) =>
+    terminalLabel && task.stage !== 'delivered' ? 'stopped' : task.stage;
   const tasksById = new Map(board.tasks.map((task) => [task.taskId, task]));
   const waves = new Map<number, TaskCardData[]>();
   for (const task of board.tasks) {
@@ -725,7 +749,9 @@ export function PipelineBoard({
       <header className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <h3 className="text-sm font-semibold">Task pipeline</h3>
-          <AttentionBadges items={board.attention} compact={board.tasks.length > 0} />
+          {!terminalLabel && (
+            <AttentionBadges items={board.attention} compact={board.tasks.length > 0} />
+          )}
           <span className="rounded bg-muted px-1.5 py-0.5 text-xs tabular-nums text-muted-foreground">
             {board.counts.shippedTasks}/{board.counts.totalTasks} shipped
           </span>
@@ -738,22 +764,50 @@ export function PipelineBoard({
         {totalWaves > 0 && (
           <p className="text-xs text-muted-foreground">
             Wave {currentWave} of {totalWaves}
-            {horizon.calibrating
-              ? ' (calibrating)'
-              : horizon.estimatedRemainingSeconds !== null &&
-                ` · ${duration(horizon.estimatedRemainingSeconds)} remaining`}
+            {!terminalLabel &&
+              (horizon.calibrating
+                ? ' (calibrating)'
+                : horizon.estimatedRemainingSeconds !== null &&
+                  ` · ${duration(horizon.estimatedRemainingSeconds)} remaining`)}
           </p>
         )}
       </header>
+      {terminalLabel && (
+        <div
+          role="status"
+          className="space-y-1 rounded border border-border bg-muted/30 p-2 text-sm"
+        >
+          <p>
+            <strong>{terminalLabel}</strong>
+            {' · '}
+            {board.terminal?.reason || 'Reason not recorded'}
+            {' · '}
+            {(!board.terminal || board.terminal.timestampSource === 'run_updated_at') &&
+              'Last updated '}
+            {board.terminal?.at || board.updatedAt}
+          </p>
+          {(!board.terminal || board.terminal.timestampSource === 'run_updated_at') && (
+            <p className="text-xs text-muted-foreground">
+              Timestamp uses the last recorded run update, which may be later than the stop.
+            </p>
+          )}
+          <p className="text-xs text-muted-foreground">
+            Inspect retained results and delivery evidence. Start a new run for unfinished work.
+          </p>
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <ol aria-label="Pipeline stages" className="flex flex-wrap gap-1 text-xs">
-          {stages.map(({ key, label }) => {
-            const timing = horizon.stageTelemetry.find((entry) => entry.stage === key);
+          {displayStages.map(({ key, label }) => {
+            const timing =
+              !terminalLabel && horizon.stageTelemetry.find((entry) => entry.stage === key);
+            const currentStage =
+              terminalLabel && board.stage !== 'delivered' ? 'stopped' : board.stage;
             return (
               <li
                 key={key}
-                aria-current={board.stage === key ? 'step' : undefined}
-                className={`rounded border border-border px-1.5 py-0.5 ${board.stage === key ? 'bg-muted font-medium' : ''}`}
+                aria-current={currentStage === key ? 'step' : undefined}
+                className={`rounded border border-border px-1.5 py-0.5 ${currentStage === key ? 'bg-muted font-medium' : ''}`}
               >
                 {label}
                 {timing && timing.sampleCount >= 3 && timing.medianSeconds !== null && (
@@ -810,14 +864,18 @@ export function PipelineBoard({
       >
         <div className="min-w-0 space-y-3">
           {waves.size === 0 && (
-            <p className="text-sm text-muted-foreground">No tasks in the pipeline yet.</p>
+            <p className="text-sm text-muted-foreground">
+              {terminalLabel
+                ? `${terminalLabel} before a task plan was created.`
+                : 'No tasks in the pipeline yet.'}
+            </p>
           )}
           {visibleWaves.map(([wave, tasks]) => {
-            const activeStages = stages
+            const activeStages = displayStages
               .map(({ key, label }) => ({
                 key,
                 label,
-                cards: tasks.filter((task) => task.stage === key),
+                cards: tasks.filter((task) => displayStage(task) === key),
               }))
               .filter((entry) => entry.cards.length > 0);
             const deliveredInWave = tasks.filter((task) => task.stage === 'delivered').length;
@@ -862,10 +920,11 @@ export function PipelineBoard({
                             task={task}
                             runId={board.runId}
                             tasksById={tasksById}
+                            terminalLabel={terminalLabel}
                             selected={inspectedTask?.taskId === task.taskId}
                             onSelect={() => setSelectedTaskId(task.taskId)}
                           >
-                            {renderTaskActions?.(task)}
+                            {!terminalLabel && renderTaskActions?.(task)}
                           </TaskCard>
                         ))}
                       </ul>
@@ -882,7 +941,8 @@ export function PipelineBoard({
             task={inspectedTask}
             runId={board.runId}
             tasksById={tasksById}
-            actions={renderTaskActions?.(inspectedTask)}
+            terminalLabel={terminalLabel}
+            actions={!terminalLabel && renderTaskActions?.(inspectedTask)}
           />
         )}
       </div>

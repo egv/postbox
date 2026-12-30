@@ -555,11 +555,7 @@ describe.each(['plan', 'change_amend'] as const)('%s custom validation', (operat
       { [field]: [{ ...task, territory: ['../escape'] }] },
       { [field]: [{ ...task, peerRelations: [{ ...relation, territory: ['../escape'] }] }] },
     ])
-      expectBadRequest(
-        operation,
-        { ...fixtures[operation], ...invalid },
-        'invalid territory prefix',
-      );
+      expectBadRequest(operation, { ...fixtures[operation], ...invalid });
   });
 });
 

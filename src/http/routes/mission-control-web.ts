@@ -9,10 +9,15 @@ import {
   MissionControlSnapshotSchema,
   RunBoardProjectionSchema,
   CROSS_CREW_SUMMARY_LIMITS,
+  CrossCrewDependencyGroupSchema,
   CrossCrewSummarySchema,
+  IssueMetadataSchema,
+  ISSUE_METADATA_LIMITS,
   isValidVerificationWaitDiagnostic,
   type CrewBoardResponse,
+  type CrossCrewPeerDisplay,
   type CrossCrewSummary,
+  type IssueMetadataPreview,
   type VerificationWaitDiagnostic,
   type WaitDiagnostic,
 } from '../../contracts/mission-control';
@@ -62,6 +67,15 @@ type Audience = {
 
 /** Use only bounded display labels from the authorized projection. */
 function scopedLabels(services: Services): DisplayLabel {
+  return filteredDisplayText(services, /^[\p{L}\p{N}][\p{L}\p{N} .,'_:/#-]*$/u);
+}
+
+/** Issue text is rendered as text nodes and can include punctuation and paragraphs. */
+function cachedIssueProse(services: Services): DisplayLabel {
+  return filteredDisplayText(services, /^[\p{L}\p{M}\p{N}\p{P}\p{S}\p{Zs}\t\r\n]*$/u);
+}
+
+function filteredDisplayText(services: Services, allowedCharacters: RegExp): DisplayLabel {
   const credentialHashes = new Set(
     services.config.shared?.credentials.map(({ tokenHash }) => tokenHash),
   );
@@ -70,8 +84,10 @@ function scopedLabels(services: Services): DisplayLabel {
     if (
       !label ||
       label.length > maxLength ||
-      !/^[\p{L}\p{N}][\p{L}\p{N} .,'_:/#-]*$/u.test(label) ||
-      /(?:^|[\s:/])(?:~?\/|\.\.\/)|\/\.\.(?:\/|$)/.test(label) ||
+      !allowedCharacters.test(label) ||
+      /<\/?[a-z][^>]*>/i.test(label) ||
+      /(?:^|[\s("'`=:/\[{])(?:[a-z]:[\\/]|~?[\\/]|\.\.[\\/])|[\\/]\.\.(?:[\\/]|$)/i.test(label) ||
+      /\b(?:token|api[_-]?key|[a-z][\w-]*(?:token|api[_-]?key)[\w-]*)\s*[:=]/i.test(label) ||
       /[a-z\d_-]{24,}|\b(?:bearer|password|secret|credential)\b|\b(?:tok_|github_pat_|sk-|gh[pousr]_)[\w-]+/i.test(
         label,
       )
@@ -153,17 +169,25 @@ function visibleRun(
   run: CrewRun,
   projectPath?: string,
 ): boolean {
-  if (!runIdPattern.test(run.id)) return false;
+  if (run.tenantId !== viewer.tenantId || !runIdPattern.test(run.id)) return false;
   if (!viewer.scopes) {
     return !projectPath || resolve(projectPath) === resolve(run.workingContext.repoPath);
   }
   const shared = services.store.getSharedRun(viewer.tenantId, run.id);
-  if (!shared || !viewer.scopes.has(shared.scopeId)) return false;
+  if (
+    shared?.tenantId !== viewer.tenantId ||
+    shared.runId !== run.id ||
+    !viewer.scopes.has(shared.scopeId)
+  )
+    return false;
   const scope = services.store.getSharedScope(viewer.tenantId, shared.scopeId);
   return (
-    !!scope?.enabled &&
+    scope?.tenantId === viewer.tenantId &&
+    scope.scopeId === shared.scopeId &&
+    scope.enabled &&
     (!projectPath ||
       projectPath === `${scope.owner}/${scope.repository}` ||
+      projectPath === `shared:${scope.repositoryId}` ||
       projectPath === run.workingContext.repoPath)
   );
 }
@@ -262,7 +286,48 @@ function publicPulse(pulse: SlotProgressPulse, label?: DisplayLabel): SlotProgre
   };
 }
 
-function githubLinks(github: CrewBoardResponse['github']): CrewBoardResponse['github'] {
+const record = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** Cache prose has its own allowlist; it never becomes the authored run title. */
+function publicIssueMetadata(
+  value: unknown,
+  issueNumber: number | null,
+  issueUrl: string | null,
+  label: DisplayLabel,
+): IssueMetadataPreview | undefined {
+  if (
+    !record(value) ||
+    !issueUrl ||
+    value.issueNumber !== issueNumber ||
+    value.htmlUrl !== issueUrl ||
+    typeof value.fetchedAt !== 'string'
+  )
+    return undefined;
+  const text = (value: unknown, length: number) =>
+    typeof value === 'string' ? label(value, length) : undefined;
+  const preview = {
+    issueNumber,
+    title: text(value.title, ISSUE_METADATA_LIMITS.titleLength) ?? `Issue #${issueNumber}`,
+    state: value.state,
+    htmlUrl: issueUrl,
+    labels: Array.isArray(value.labels)
+      ? [
+          ...new Set(
+            value.labels.flatMap((item) => text(item, ISSUE_METADATA_LIMITS.labelLength) ?? []),
+          ),
+        ].slice(0, ISSUE_METADATA_LIMITS.labels)
+      : [],
+    bodyExcerpt: text(value.bodyExcerpt, ISSUE_METADATA_LIMITS.bodyExcerptLength) ?? '',
+    fetchedAt: timestamp(value.fetchedAt),
+  };
+  return Value.Check(IssueMetadataSchema, preview) ? preview : undefined;
+}
+
+function githubLinks(
+  github: CrewBoardResponse['github'],
+  cacheLabel: DisplayLabel,
+): CrewBoardResponse['github'] {
   const repo = github?.repo;
   if (
     !repo ||
@@ -274,14 +339,83 @@ function githubLinks(github: CrewBoardResponse['github']): CrewBoardResponse['gi
     number !== null && Number.isSafeInteger(number) && number > 0
       ? `https://github.com/${repo}/${kind}/${number}`
       : null;
+  const issueUrl = link('issues', github.issueNumber);
+  const issueMetadata = publicIssueMetadata(
+    github.issueMetadata,
+    github.issueNumber,
+    issueUrl,
+    cacheLabel,
+  );
   return {
     repo,
     issueNumber: github.issueNumber,
-    issueUrl: link('issues', github.issueNumber),
+    issueUrl,
     prNumber: github.prNumber,
     prUrl: link('pull', github.prNumber),
+    ...(issueMetadata && { issueMetadata }),
   };
 }
+
+function webDisclosure(services: Services, viewer: Audience, projectPath?: string) {
+  // Public scope access permits sanitized issue cache text, not authored run/ledger prose.
+  const cacheLabel = cachedIssueProse(services);
+  return {
+    cacheLabel,
+    peerDisplay(runId: string, peerId: unknown, value: unknown): CrossCrewPeerDisplay | undefined {
+      if (typeof peerId !== 'string' || peerId === runId || !record(value)) return undefined;
+      const peer = services.store.getCrewRun(viewer.tenantId, peerId);
+      if (!peer || !visibleRun(services, viewer, peer, projectPath)) return undefined;
+      const current = services.store.getSharedRun(viewer.tenantId, runId);
+      const shared = services.store.getSharedRun(viewer.tenantId, peerId);
+      if (
+        current?.tenantId !== viewer.tenantId ||
+        current.runId !== runId ||
+        shared?.tenantId !== viewer.tenantId ||
+        shared.runId !== peerId ||
+        shared.scopeId !== current.scopeId
+      )
+        return undefined;
+      const scope = services.store.getSharedScope(viewer.tenantId, shared.scopeId);
+      const issueNumber = shared.projection?.parentIssueNumber;
+      if (
+        scope?.tenantId !== viewer.tenantId ||
+        scope.scopeId !== shared.scopeId ||
+        !scope.enabled ||
+        !Number.isSafeInteger(issueNumber) ||
+        !issueNumber ||
+        issueNumber < 1 ||
+        value.repo !== `${scope.owner}/${scope.repository}` ||
+        value.issueNumber !== issueNumber
+      )
+        return undefined;
+      const github = githubLinks(
+        {
+          repo: value.repo,
+          issueNumber,
+          issueUrl: null,
+          prNumber: null,
+          prUrl: null,
+        },
+        cacheLabel,
+      );
+      if (!github?.repo || !github.issueUrl) return undefined;
+      const issueMetadata = publicIssueMetadata(
+        value.issueMetadata,
+        issueNumber,
+        github.issueUrl,
+        cacheLabel,
+      );
+      return {
+        runId: peerId,
+        repo: github.repo,
+        issueNumber,
+        issueUrl: github.issueUrl,
+        ...(issueMetadata && { issueMetadata }),
+      };
+    },
+  };
+}
+type WebDisclosure = ReturnType<typeof webDisclosure>;
 
 const waitLabels: Record<WaitDiagnostic['code'], string> = {
   none: 'Ready',
@@ -354,13 +488,13 @@ const safeTasks = (ids: string[], labels: ReadonlyMap<string, string>) =>
     return label ? [label] : [];
   });
 
-/** A separate disclosure boundary: never forward peer prose or ledger identifiers. */
+/** Keep ledger prose/IDs private; disclose cached peer metadata only after visibility checks. */
 function publicCrossCrewSummary(
   value: unknown,
+  runId: string,
+  disclosure: WebDisclosure,
   label?: DisplayLabel,
 ): CrossCrewSummary | undefined {
-  const record = (item: unknown): item is Record<string, unknown> =>
-    typeof item === 'object' && item !== null && !Array.isArray(item);
   if (!record(value)) return undefined;
   const entries = (items: unknown) =>
     Array.isArray(items) ? items.filter(record).slice(0, CROSS_CREW_SUMMARY_LIMITS.entries) : [];
@@ -390,6 +524,10 @@ function publicCrossCrewSummary(
       .every((part) => !part || label(part, CROSS_CREW_SUMMARY_LIMITS.pathLength) === part);
   };
   const summary: CrossCrewSummary = { pacts: [], dependencies: [], conflictWarnings: [] };
+  const display = (row: Record<string, unknown>) => {
+    const peerDisplay = disclosure.peerDisplay(runId, row.peerRunId, row.peerDisplay);
+    return peerDisplay ? { peerDisplay } : {};
+  };
   for (const pact of entries(value.pacts)) {
     const entry = {
       pactId: `pact-${summary.pacts.length + 1}`,
@@ -398,6 +536,7 @@ function publicCrossCrewSummary(
       round: pact.round,
       peerRunId: peer(pact.peerRunId),
       expiresAt: pact.expiresAt,
+      ...display(pact),
     };
     if (
       validTime(entry.expiresAt) &&
@@ -412,6 +551,7 @@ function publicCrossCrewSummary(
       peerRunId: peer(dependency.peerRunId),
       gitMode: dependency.gitMode,
       state: dependency.state,
+      ...display(dependency),
     };
     if (Value.Check(CrossCrewSummarySchema.properties.dependencies.items, entry))
       summary.dependencies.push(entry);
@@ -424,22 +564,44 @@ function publicCrossCrewSummary(
         .sort()
         .slice(0, CROSS_CREW_SUMMARY_LIMITS.paths),
       reportedAt: warning.reportedAt,
+      ...display(warning),
     };
     if (Value.Check(CrossCrewSummarySchema.properties.conflictWarnings.items, entry))
       summary.conflictWarnings.push(entry);
   }
-  return summary.pacts.length || summary.dependencies.length || summary.conflictWarnings.length
+  if (Array.isArray(value.dependencyGroups)) {
+    summary.dependencyGroups = [];
+    // Keep service aggregation intact and reuse legacy peer aliases before adding new peers.
+    for (const group of entries(value.dependencyGroups)) {
+      const entry = {
+        peerRunId: peer(group.peerRunId),
+        direction: group.direction,
+        gitMode: group.gitMode,
+        state: group.state,
+        dependentTaskCount: group.dependentTaskCount,
+        runWideDependencyCount: group.runWideDependencyCount,
+        ...display(group),
+      };
+      if (Value.Check(CrossCrewDependencyGroupSchema, entry)) summary.dependencyGroups.push(entry);
+    }
+  }
+  return summary.pacts.length ||
+    summary.dependencies.length ||
+    summary.dependencyGroups?.length ||
+    summary.conflictWarnings.length
     ? summary
     : undefined;
 }
 
 function publicBoard(
   board: CrewBoardResponse,
+  disclosure: WebDisclosure,
   label?: DisplayLabel,
   labels = taskLabels(board),
 ): CrewBoardResponse {
-  const github = githubLinks(board.github);
-  const crossCrew = publicCrossCrewSummary(board.crossCrew, label);
+  const github = githubLinks(board.github, disclosure.cacheLabel);
+  const crossCrew = publicCrossCrewSummary(board.crossCrew, board.runId, disclosure, label);
+  const terminal = board.state === 'stopped' ? board.terminal : undefined;
   return {
     runId: board.runId,
     sourceKind: board.sourceKind,
@@ -448,6 +610,17 @@ function publicBoard(
       (github?.issueNumber ? `Issue #${github.issueNumber}` : runLabel(board.runId)),
     brief: '',
     state: board.state,
+    ...(terminal && {
+      terminal: {
+        kind: terminal.kind,
+        reason:
+          terminal.reason === 'cancelled'
+            ? 'cancelled'
+            : (label?.(terminal.reason, 240) ?? (terminal.reason ? 'Stop reason withheld' : null)),
+        at: timestamp(terminal.at) ?? timestamp(board.updatedAt) ?? '',
+        timestampSource: terminal.timestampSource,
+      },
+    }),
     bucket: board.bucket,
     stage: board.stage,
     ownerNeeded: board.ownerNeeded,
@@ -464,6 +637,7 @@ function publicBoard(
       title: label?.(task.title, 160) ?? `Task ${index + 1}`,
       description: '',
       stage: task.stage,
+      ...(task.displayState && { displayState: task.displayState }),
       state: [
         'needs_human',
         'ready',
@@ -580,16 +754,20 @@ export function registerMissionControlWebRoutes(
     async (request) => {
       const viewer = await audience(services, request, portal);
       const { projectPath, history } = request.query;
+      const disclosure = webDisclosure(services, viewer, projectPath);
       const { buckets, attentionCounts, generatedAt, contributorPool } =
         services.missionControl.getNow(viewer.tenantId, { projectPath }, viewer.scopes);
       const views = new Map<string, ReadonlyMap<string, string>>();
       const boards = (items: CrewBoardResponse[]) =>
         items
-          .filter(({ runId }) => runIdPattern.test(runId))
+          .filter(({ runId }) => {
+            const run = services.store.getCrewRun(viewer.tenantId, runId);
+            return !!run && visibleRun(services, viewer, run, projectPath);
+          })
           .map((board) => {
             const labels = taskLabels(board);
             views.set(board.runId, labels);
-            return publicBoard(board, viewer.label, labels);
+            return publicBoard(board, disclosure, viewer.label, labels);
           });
       return {
         ...(viewer.portalAccess ? { portalAccess: viewer.portalAccess } : {}),
@@ -624,6 +802,7 @@ export function registerMissionControlWebRoutes(
         throw new PostboxError('NOT_FOUND', 'run not found');
       return publicBoard(
         services.missionControl.getBoard(viewer.tenantId, run.id, viewer.scopes),
+        webDisclosure(services, viewer, request.query.projectPath),
         viewer.label,
       );
     },
@@ -762,6 +941,38 @@ const css = `
   margin-bottom: 4px;
 }
 .run:hover { background: var(--surface); border-color: var(--border); }
+.run-select {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.run-select:focus-visible, .issue-label a:focus-visible, .issue-preview-toggle:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 3px;
+}
+.issue-label { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; min-width: 0; max-width: 100%; }
+.issue-link, .issue-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; font-size: 12px; color: var(--blue); }
+.issue-preview-toggle { font: inherit; font-size: 11px; color: var(--text-2); background: var(--surface); border: 1px solid var(--border); border-radius: 4px; cursor: pointer; }
+.issue-preview {
+  flex-basis: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.issue-preview[hidden] { display: none; }
+.peer-identity { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; }
+.dependency-group { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
 .run[aria-current='true'] {
   background: var(--accent-soft);
   border-color: var(--accent-line);
@@ -1160,6 +1371,162 @@ let poolTimelines = new Map();
 let boardTimelines = new Map();
 const waveScrollPositions = new Map();
 const waveScrollers = new Map();
+const displayFocusNodes = new Map();
+const issuePreviews = new Map();
+let previewSequence = 0;
+let displayPaintDepth = 0;
+
+function displayFocus(node, key, fallbackKey = key) {
+  node.dataset.displayFocusKey = key;
+  node.dataset.displayFocusFallbackKey = fallbackKey;
+  displayFocusNodes.set(key, node);
+  return node;
+}
+function preserveDisplayFocus(paint) {
+  const active = document.activeElement;
+  const key = active?.dataset?.displayFocusKey;
+  const fallbackKey = active?.dataset?.displayFocusFallbackKey;
+  const previewFor = (node) => issuePreviews.get(node?.closest?.('[data-issue-preview-key]')?.dataset?.issuePreviewKey);
+  const previousPreview = previewFor(active);
+  displayPaintDepth += 1;
+  try { paint(); } finally { displayPaintDepth -= 1; }
+  let replacement = key && displayFocusNodes.get(key);
+  if ((!replacement || replacement.isConnected === false) && fallbackKey) {
+    // A group can disappear into another state group for the same peer on a poll.
+    replacement = [...displayFocusNodes.values()].find((node) =>
+      node.isConnected !== false && node.dataset.displayFocusFallbackKey === fallbackKey);
+    const survivingPreview = previewFor(replacement);
+    // Run-link focus alone must not replace an existing pin with untouched preview defaults.
+    const hasSourceDisclosure = previousPreview &&
+      (previousPreview.open || previousPreview.pinned || previousPreview.focused || previousPreview.dismissed);
+    if (hasSourceDisclosure && survivingPreview && survivingPreview !== previousPreview) {
+      for (const field of ['open', 'pinned', 'dismissed', 'hovered', 'focused']) survivingPreview[field] = previousPreview[field];
+      survivingPreview.paint();
+    }
+  }
+  if (replacement && replacement !== active && replacement.isConnected !== false) replacement.focus?.({ preventScroll: true });
+}
+function dismissIssuePreviews() {
+  for (const state of issuePreviews.values()) {
+    state.open = false;
+    state.pinned = false;
+    state.dismissed = state.focused || state.hovered;
+    state.paint();
+  }
+}
+function pruneDisplayState() {
+  for (const [key, node] of displayFocusNodes) {
+    if (node.isConnected === false) displayFocusNodes.delete(key);
+  }
+  for (const [key, state] of issuePreviews) {
+    if (state.root.isConnected === false) issuePreviews.delete(key);
+  }
+}
+document.addEventListener?.('keydown', (event) => {
+  if (event.key === 'Escape') dismissIssuePreviews();
+});
+
+// Every placement uses the same cached text and disclosure behavior. No preview fetches.
+function issueLabel(identity, key, focusKey = key) {
+  const number = identity?.issueNumber;
+  if (!Number.isSafeInteger(number) || number < 1) return null;
+  const metadata = identity.issueMetadata?.issueNumber === number ? identity.issueMetadata : null;
+  const title = metadata?.title ? scrub(metadata.title) : 'Title unavailable';
+  const root = el('span', undefined, 'issue-label');
+  root.dataset.issuePreviewKey = key;
+  const url = identity.issueUrl;
+  const safeUrl = typeof url === 'string' && /^https:\\/\\/github\\.com\\/[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+\\/issues\\/[1-9][0-9]*$/.test(url);
+  const name = safeUrl ? link('#' + number + ' · ' + title, url) : el('span', '#' + number + ' · ' + title);
+  name.className = safeUrl ? 'issue-link' : 'issue-name';
+  if (safeUrl) displayFocus(name, key + ':issue', focusKey + ':issue');
+  const toggle = displayFocus(el('button', 'Preview', 'issue-preview-toggle'), key + ':preview', focusKey + ':preview');
+  toggle.type = 'button';
+  toggle.setAttribute('aria-label', 'Preview issue #' + number);
+  const preview = el('span', undefined, 'issue-preview');
+  const state = issuePreviews.get(key) || { id: 'issue-preview-' + (++previewSequence), open: false, pinned: false, hovered: false, focused: false, dismissed: false };
+  state.root = root;
+  preview.id = state.id;
+  preview.setAttribute('role', 'region');
+  preview.setAttribute('aria-label', 'Cached issue #' + number);
+  toggle.setAttribute('aria-controls', state.id);
+  preview.append(
+    el('strong', '#' + number + ' · ' + title),
+    el('span', 'State: ' + (metadata?.state === 'open' || metadata?.state === 'closed' ? metadata.state : 'Unavailable'), 'muted'),
+    el('span', 'Labels: ' + (metadata ? (metadata.labels?.length ? metadata.labels.map(scrub).join(', ') : 'None') : 'Unavailable'), 'muted'),
+    el('span', metadata?.bodyExcerpt ? scrub(metadata.bodyExcerpt) : 'Excerpt unavailable.', 'issue-excerpt'),
+  );
+  if (!metadata) preview.append(el('span', 'Cached issue metadata unavailable.', 'muted'));
+  state.paint = () => {
+    preview.hidden = !state.open;
+    toggle.setAttribute('aria-expanded', String(state.open));
+  };
+  issuePreviews.set(key, state);
+  state.paint();
+  const open = () => {
+    if (!state.dismissed) state.open = true;
+    state.paint();
+  };
+  const closeTransient = () => {
+    if (!state.pinned && !state.hovered && !state.focused) state.open = false;
+    state.paint();
+  };
+  root.addEventListener('mouseenter', () => {
+    if (!state.hovered) state.dismissed = false;
+    state.hovered = true;
+    open();
+  });
+  root.addEventListener('mouseleave', () => { state.hovered = false; closeTransient(); });
+  root.addEventListener('focusin', () => { state.focused = true; open(); });
+  root.addEventListener('focusout', (event) => {
+    // Removing a focused node during a repaint must not reset its disclosure state.
+    if (displayPaintDepth) return;
+    if (root.contains?.(event.relatedTarget)) return;
+    state.focused = false;
+    state.dismissed = false;
+    closeTransient();
+  });
+  toggle.addEventListener('click', (event) => {
+    event?.stopPropagation();
+    state.pinned = !state.pinned;
+    state.open = state.pinned;
+    state.dismissed = !state.open;
+    state.paint();
+  });
+  root.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    event.stopPropagation();
+    dismissIssuePreviews();
+  });
+  root.append(name, toggle, preview);
+  return root;
+}
+
+function visiblePeerState(display) {
+  if (!display?.runId) return null;
+  const buckets = lastSnapshot?.buckets;
+  const runs = [...(buckets?.needsAttention || []), ...(buckets?.active || []), ...(buckets?.recentCompleted || []), ...(lastSnapshot?.history || [])];
+  return runs.find((run) => run.runId === display.runId)?.state || null;
+}
+
+function peerIdentity(entry, key, fallback, focusKey = key) {
+  const identity = el('span', undefined, 'peer-identity');
+  identity.dataset.issuePreviewKey = key;
+  const display = entry.peerDisplay;
+  const issue = issueLabel(display, key, focusKey);
+  if (issue) identity.append(issue);
+  else identity.append(el('span', fallback + ' · Issue metadata unavailable', 'muted'));
+  // Only peerDisplay.runId is authorized for navigation; peerRunId may be an opaque alias.
+  if (typeof display?.runId === 'string' && display.runId) {
+    const params = new URLSearchParams(location.search);
+    params.set('run', display.runId);
+    params.delete('task');
+    const runLink = displayFocus(el('a', 'View run', 'peer-run-link'), key + ':run', focusKey + ':run');
+    runLink.href = base + '?' + params.toString();
+    identity.append(runLink);
+  } else identity.append(el('span', 'Run link unavailable', 'muted'));
+  return identity;
+}
 
 if (hasWindow) {
   try {
@@ -1171,6 +1538,35 @@ const historyPanel = byId('history');
 const keyFor = (value) => String(value ?? '').replaceAll('_', ' ');
 const tag = (value, kind) =>
   el('span', value, kind === true || kind === 'amber' ? 'tag amber' : kind ? 'tag ' + kind : 'tag');
+// Legacy snapshots lack display metadata: stopped never implies cancellation, and
+// updatedAt is the best available timestamp rather than a claimed stop event time.
+function stoppedDisplay(board) {
+  if (board?.state !== 'stopped') return null;
+  const terminal = board.terminal;
+  const kind = terminal?.kind === 'cancelled' ? 'cancelled' : 'stopped';
+  const recordedAt = typeof terminal?.at === 'string' && Number.isFinite(Date.parse(terminal.at)) ? terminal.at : null;
+  const fallbackAt = typeof board.updatedAt === 'string' && Number.isFinite(Date.parse(board.updatedAt)) ? board.updatedAt : null;
+  return {
+    kind,
+    label: kind === 'cancelled' ? 'Cancelled' : 'Stopped',
+    reason: typeof terminal?.reason === 'string' && terminal.reason.trim() ? scrub(terminal.reason).slice(0, 512) : null,
+    at: recordedAt || fallbackAt,
+    fallback: !recordedAt || terminal?.timestampSource !== 'cancellation_activity',
+  };
+}
+const stoppedNextAction = 'Next action: Inspect retained results and start a new run for unfinished work.';
+function appendStoppedBanner(target, stopped) {
+  if (!stopped) return;
+  const banner = el('div', undefined, 'insp-box terminal-banner');
+  banner.setAttribute('data-terminal', stopped.kind);
+  banner.append(
+    el('strong', stopped.label + (stopped.at ? ' · ' + (stopped.fallback ? 'Last updated ' : '') + stopped.at : ' · Timestamp unavailable')),
+    el('p', stopped.reason ? 'Reason: ' + stopped.reason : 'Reason not recorded.', 'muted'),
+  );
+  if (stopped.fallback && stopped.at) banner.append(el('p', 'The last run update is shown because no cancellation timestamp is recorded; it may be later than the stop.', 'muted'));
+  banner.append(el('p', stoppedNextAction, 'muted'));
+  target.append(banner);
+}
 const crossCrewPathRe = ${crossCrewPathPattern};
 const crossCrewSensitiveRe = ${crossCrewSensitivePattern};
 const crossCrewPrivatePathRe = ${crossCrewPrivatePathPattern};
@@ -1183,7 +1579,7 @@ function safeCrossCrewPath(path) {
   return typeof path === 'string' && path.length <= ${CROSS_CREW_SUMMARY_LIMITS.pathLength}
     && crossCrewPathRe.test(path) && !crossCrewSensitiveRe.test(path) && !crossCrewPrivatePathRe.test(path);
 }
-function addCrossCrew(target, summary, details = false) {
+function addCrossCrew(target, summary, details = false, board = {}) {
   if (!summary || typeof summary !== 'object' || Array.isArray(summary)) return;
   const entries = (items) => Array.isArray(items)
     ? items.slice(0, ${CROSS_CREW_SUMMARY_LIMITS.entries}).filter((item) => item && typeof item === 'object' && !Array.isArray(item)
@@ -1195,40 +1591,70 @@ function addCrossCrew(target, summary, details = false) {
     return peers.get(id);
   };
   const rows = [];
-  const badges = new Map();
+  const context = (details ? 'board:' : 'rail:') + board.runId + ':peer:';
+  const identity = (entry) => Number.isSafeInteger(entry.peerDisplay?.issueNumber) && entry.peerDisplay.issueNumber > 0
+    ? '#' + entry.peerDisplay.issueNumber : peer(entry.peerRunId);
   for (const pact of entries(summary.pacts)) {
     if (!Object.hasOwn(crossCrewKinds, pact.kind) || !Object.hasOwn(crossCrewPactStates, pact.state) || ![1, 2].includes(pact.round)) continue;
     const state = crossCrewPactStates[pact.state];
     const warning = ['rejected', 'escalated'].includes(pact.state);
-    badges.set('Pact: ' + state, warning ? 'amber' : pact.state === 'accepted' ? 'green' : '');
-    rows.push([peer(pact.peerRunId) + ' · ' + crossCrewKinds[pact.kind] + ' pact: ' + state + ' · Round ' + pact.round, warning]);
+    peer(pact.peerRunId);
+    rows.push({ entry: pact, key: 'pact:' + pact.pactId, warning,
+      description: details ? identity(pact) + ' · ' + crossCrewKinds[pact.kind] + ' pact: ' + state + ' · Round ' + pact.round : 'Pact: ' + state });
   }
-  for (const dependency of entries(summary.dependencies)) {
+  // Grouped counts cover the full ledger. Legacy rows cannot supply distinct task counts.
+  const grouped = Array.isArray(summary.dependencyGroups);
+  const dependencies = grouped ? summary.dependencyGroups : summary.dependencies;
+  const seen = new Set();
+  const placements = new Map();
+  for (const dependency of entries(dependencies)) {
+    if (board.state === 'stopped' && dependency.direction === 'upstream' && dependency.state === 'waiting') continue;
     if (!Object.hasOwn(crossCrewDirections, dependency.direction) || !Object.hasOwn(crossCrewDependencyStates, dependency.state) || !Object.hasOwn(crossCrewGitModes, dependency.gitMode)) continue;
-    const description = crossCrewDirections[dependency.direction] + ': ' + crossCrewDependencyStates[dependency.state] + ' · ' + crossCrewGitModes[dependency.gitMode];
-    const warning = dependency.state === 'upstream_failed';
-    badges.set(description, warning ? 'amber' : dependency.state === 'satisfied' ? 'green' : '');
-    rows.push([peer(dependency.peerRunId) + ' · ' + description, warning]);
+    const key = JSON.stringify([dependency.peerRunId, dependency.direction, dependency.gitMode, dependency.state]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    let status = dependency.state;
+    const warning = dependency.state === 'upstream_failed'
+      || (dependency.direction === 'downstream' && dependency.state === 'waiting' && ['stopped', 'failed'].includes(board.state));
+    if (warning) {
+      const downstream = dependency.direction === 'downstream';
+      const prerequisite = downstream ? board.state : visiblePeerState(dependency.peerDisplay);
+      const reason = prerequisite === 'stopped' ? (downstream ? 'this run stopped' : 'prerequisite stopped')
+        : prerequisite === 'failed' ? (downstream ? 'this run failed' : 'prerequisite failed')
+        : downstream ? 'this prerequisite failed or stopped' : 'prerequisite failed or stopped';
+      status = 'blocked (' + reason + ')';
+    }
+    const validCount = (value) => Number.isSafeInteger(value) && value >= 0;
+    const counts = grouped && validCount(dependency.dependentTaskCount) && validCount(dependency.runWideDependencyCount)
+      ? dependency.dependentTaskCount + (dependency.dependentTaskCount === 1 ? ' dependent task' : ' dependent tasks')
+        + (dependency.runWideDependencyCount ? ' · ' + dependency.runWideDependencyCount + (dependency.runWideDependencyCount === 1 ? ' run-wide dependency' : ' run-wide dependencies') : '')
+      : 'Dependent task count unavailable';
+    const description = crossCrewDirections[dependency.direction] + ' ' + identity(dependency) + ' ' + status + ' · ' + crossCrewGitModes[dependency.gitMode] + ' · ' + counts;
+    // Keep an issue's controls stable when its dependency state changes on a poll.
+    const placement = JSON.stringify([dependency.peerDisplay?.runId || dependency.peerRunId, dependency.direction, dependency.gitMode]);
+    const ordinal = placements.get(placement) || 0;
+    placements.set(placement, ordinal + 1);
+    rows.push({ entry: dependency, key: 'dependency:' + placement + ':' + ordinal, focusKey: 'dependency:' + placement, description, warning, dependency: true });
   }
   let conflicts = 0;
   for (const conflict of entries(summary.conflictWarnings)) {
     if (!Array.isArray(conflict.paths)) continue;
     const paths = [...new Set(conflict.paths.filter(safeCrossCrewPath))].slice(0, ${CROSS_CREW_SUMMARY_LIMITS.paths});
-    rows.push(['Conflict warning · ' + peer(conflict.peerRunId) + ' · ' + (paths.length ? paths.join(', ') : 'paths withheld'), true]);
+    rows.push({ entry: conflict, key: 'conflict:' + conflict.peerRunId + ':' + conflict.reportedAt,
+      description: details ? 'Conflict warning · ' + identity(conflict) + ' · ' + (paths.length ? paths.join(', ') : 'paths withheld') : null, warning: true });
     conflicts += 1;
   }
-  if (conflicts) badges.set(conflicts + (conflicts === 1 ? ' conflict warning' : ' conflict warnings'), 'amber');
   if (!rows.length) return;
-  if (details) {
-    const section = el('section', undefined, 'cross-crew-details');
-    section.append(el('h3', 'Cross-crew'));
-    for (const [description, warning] of rows) section.append(el('p', description, 'cross-crew-row' + (warning ? ' amber' : '')));
-    target.append(section);
-  } else {
-    const group = el('span', undefined, 'cross-crew-badges');
-    for (const [description, kind] of badges) group.append(tag(description, kind));
-    target.append(group);
+  const section = el(details ? 'section' : 'div', undefined, details ? 'cross-crew-details' : 'cross-crew-badges');
+  if (details) section.append(el('h3', 'Cross-crew'));
+  else if (conflicts) section.append(tag(conflicts + (conflicts === 1 ? ' conflict warning' : ' conflict warnings'), 'amber'));
+  for (const row of rows) {
+    const node = el('div', undefined, (details ? 'cross-crew-row' : 'cross-crew-badge') + (row.dependency ? ' dependency-group' : '') + (row.warning ? ' amber' : ''));
+    if (row.description) node.append(el('span', row.description));
+    node.append(peerIdentity(row.entry, context + row.key, peer(row.entry.peerRunId), row.focusKey ? context + row.focusKey : undefined));
+    section.append(node);
   }
+  target.append(section);
 }
 const attentionNames = { needsAuthor: 'Needs Author', needsSupervisor: 'Needs Supervisor', deferred: 'Deferred', overdue: 'Overdue' };
 function addAttention(target, item, compact = false) {
@@ -1502,7 +1928,9 @@ function boardChildCount(node) {
 }
 
 function boardSignature(board) {
-  return JSON.stringify([board, selectedTaskId, selectedWave, operatorMode], (_, value) =>
+  const peerStates = (board.crossCrew?.dependencyGroups || board.crossCrew?.dependencies || [])
+    .map((entry) => visiblePeerState(entry.peerDisplay));
+  return JSON.stringify([board, selectedTaskId, selectedWave, operatorMode, peerStates], (_, value) =>
     value && typeof value === 'object' && !Array.isArray(value)
       ? Object.keys(value)
           .sort()
@@ -1597,14 +2025,19 @@ async function operatorPost(path, body) {
 }
 
 function paintRuns(id, runs, attention) {
+  preserveDisplayFocus(() => renderRuns(id, runs, attention));
+}
+
+function renderRuns(id, runs, attention) {
   const target = byId(id);
   if (!target) return;
-  const focused = document.activeElement?.dataset?.runId;
   target.replaceChildren();
   const needle = runFilterText.trim().toLowerCase();
   const filtered = needle
     ? runs.filter((r) =>
         String(r.title || '').toLowerCase().includes(needle) ||
+        String(r.github?.issueMetadata?.title || '').toLowerCase().includes(needle) ||
+        (r.github?.issueNumber && ('#' + r.github.issueNumber).includes(needle)) ||
         String(r.runId || '').toLowerCase().includes(needle),
       )
     : runs;
@@ -1613,7 +2046,14 @@ function paintRuns(id, runs, attention) {
     return;
   }
   for (const run of filtered) {
-    const button = el('button', undefined, 'run');
+    const card = el('article', undefined, 'run');
+    card.dataset.runId = run.runId;
+    if (run.runId === selected) card.setAttribute('aria-current', 'true');
+    card.addEventListener('click', (event) => {
+      if (event?.target?.closest?.('a, button, .issue-label')) return;
+      selectRun(run.runId);
+    });
+    const button = displayFocus(el('button', undefined, 'run-select'), 'rail:' + run.runId + ':select');
     button.type = 'button';
     button.dataset.runId = run.runId;
     if (run.runId === selected) button.setAttribute('aria-current', 'true');
@@ -1621,30 +2061,33 @@ function paintRuns(id, runs, attention) {
     const top = el('span', undefined, 'run-top');
     const name = el('span', cleanRunTitle(run.title, run.runId), 'run-name');
     name.title = scrub(run.title || run.runId);
-    const badgeKind = attention ? 'amber' : run.state === 'done' ? 'green' : run.state === 'executing' ? 'blue' : '';
-    const badgeText = attention
+    const stopped = stoppedDisplay(run);
+    const badgeKind = stopped ? '' : attention ? 'amber' : run.state === 'done' ? 'green' : run.state === 'executing' ? 'blue' : '';
+    const badgeText = stopped ? stopped.label : attention
       ? run.ownerNeeded
         ? 'Needs Author'
         : 'Needs Triage'
       : keyFor(run.state);
     top.append(name);
-    if (!run.attention?.length || run.waitReason === 'waiting_on_operator_triage') top.append(tag(run.waitReason === 'waiting_on_operator_triage' ? 'Needs Triage' : badgeText, badgeKind));
+    if (stopped || !run.attention?.length || run.waitReason === 'waiting_on_operator_triage') top.append(tag(!stopped && run.waitReason === 'waiting_on_operator_triage' ? 'Needs Triage' : badgeText, badgeKind));
     button.append(top);
-    addCrossCrew(button, run.crossCrew);
-    if (run.attention?.length) {
+    card.append(button);
+    const issue = issueLabel(run.github, 'rail:' + run.runId + ':issue');
+    if (issue) card.append(issue);
+    addCrossCrew(card, run.crossCrew, false, run);
+    if (!stopped && run.attention?.length) {
       const badges = el('span', undefined, 'pills');
       addAttention(badges, run, true);
-      button.append(badges);
+      card.append(badges);
     }
     if (run.counts) {
       const sub = el('span', undefined, 'run-sub');
       if (run.totalWaves) sub.append(el('span', 'W' + run.currentWave + '/' + run.totalWaves));
       sub.append(el('span', run.counts.shippedTasks + '/' + run.counts.totalTasks + ' SHIP'));
       sub.append(el('span', '#' + String(run.runId).slice(-6)));
-      button.append(sub);
+      card.append(sub);
     }
-    target.append(button);
-    if (focused === run.runId && button.focus) button.focus();
+    target.append(card);
   }
 }
 
@@ -1720,6 +2163,10 @@ function chooseDefaultTask(board) {
 }
 
 function paintBoard(board) {
+  preserveDisplayFocus(() => renderBoard(board));
+}
+
+function renderBoard(board) {
   const target = byId('board');
   if (!target) return;
   const hasChildren = boardChildCount(target) > 0;
@@ -1735,21 +2182,23 @@ function paintBoard(board) {
   waveScrollers.clear();
   const timelines = new Map();
 
+  const stopped = stoppedDisplay(board);
   const head = el('div', undefined, 'board-head');
   const left = el('div');
   const heading = el('header', undefined, 'board-title');
   heading.append(
     el('h2', scrub(board.title)),
-    tag(keyFor(board.state), board.bucket === 'needs_attention' ? 'amber' : board.state === 'done' ? 'green' : 'blue'),
+    tag(stopped?.label || keyFor(board.state), stopped ? '' : board.bucket === 'needs_attention' ? 'amber' : board.state === 'done' ? 'green' : 'blue'),
   );
-  addAttention(heading, board, board.tasks.length > 0);
+  if (!stopped) addAttention(heading, board, board.tasks.length > 0);
   addUsagePills(heading, board.tokenUsage);
-  if (board.github?.issueUrl) heading.append(link('GitHub issue #' + board.github.issueNumber, board.github.issueUrl));
+  const issue = issueLabel(board.github, 'board:' + board.runId + ':issue');
+  if (issue) heading.append(issue);
   if (board.github?.prUrl) heading.append(link('PR #' + board.github.prNumber, board.github.prUrl));
   left.append(heading);
 
-  const waveLabel = board.totalWaves ? 'Wave ' + board.currentWave + ' of ' + board.totalWaves : 'Awaiting plan';
-  const horizon = board.horizon.calibrating
+  const waveLabel = board.totalWaves ? 'Wave ' + board.currentWave + ' of ' + board.totalWaves : stopped ? 'No task plan' : 'Awaiting plan';
+  const horizon = stopped ? '' : board.horizon.calibrating
     ? ' (calibrating)'
     : board.horizon.estimatedRemainingSeconds > 0
       ? ' · about ' + Math.ceil(board.horizon.estimatedRemainingSeconds / 60) + ' min remaining'
@@ -1758,12 +2207,16 @@ function paintBoard(board) {
   if (board.counts) {
     progress.append(tag(board.counts.shippedTasks + '/' + board.counts.totalTasks + ' SHIP', board.counts.shippedTasks === board.counts.totalTasks && board.counts.totalTasks > 0 ? 'green' : ''));
   }
-  if (board.activeMembersCount) progress.append(tag(board.activeMembersCount + ' active'));
+  if (!stopped && board.activeMembersCount) progress.append(tag(board.activeMembersCount + ' active'));
   if (board.historicalMembersCount) progress.append(' ', tag('+' + board.historicalMembersCount + ' finished'));
   left.append(progress);
   head.append(left);
 
-  if (operatorMode) {
+  if (stopped) {
+    const steerBar = byId('steer-bar');
+    if (steerBar) steerBar.hidden = true;
+  }
+  if (operatorMode && !stopped) {
     const controls = el('div', undefined, 'board-controls');
     const terminal = ['done', 'stopped', 'failed'].includes(board.state);
     const pauseBtn = el('button', 'Pause', 'btn');
@@ -1802,7 +2255,8 @@ function paintBoard(board) {
   }
 
   target.replaceChildren(head);
-  addCrossCrew(target, board.crossCrew, true);
+  appendStoppedBanner(target, stopped);
+  addCrossCrew(target, board.crossCrew, true, board);
 
   const names = new Map(board.tasks.map((task) => [task.taskId, cleanTaskTitle(task.title, task.taskId, board.runId)]));
   const delivered = new Set(board.tasks.filter((task) => task.stage === 'delivered').map((task) => task.taskId));
@@ -1817,12 +2271,14 @@ function paintBoard(board) {
     waves.get(task.waveIndex).push(task);
   }
   const boardVw =
-    board.stage !== 'delivered' ? safeVerificationWait(board.waitDiagnostic?.verificationWait) : null;
+    !stopped && board.stage !== 'delivered' ? safeVerificationWait(board.waitDiagnostic?.verificationWait) : null;
   if (boardVw) {
     target.append(el('p', formatVerificationWaitLine(boardVw), boardVw.needsTriage ? 'tag amber' : 'muted'));
   }
   if (!waves.size) {
-    target.append(board.waitReason === 'waiting_on_operator_triage'
+    target.append(stopped
+      ? el('p', stopped.label + ' before a task plan was available.', 'muted')
+      : board.waitReason === 'waiting_on_operator_triage'
       ? el('p', 'Planning is blocked. Operator attention required.', 'tag amber')
       : el('p', 'Waiting for the task plan.', 'muted'));
     lastPaintedBoardSignature = signature;
@@ -1864,16 +2320,18 @@ function paintBoard(board) {
     waveSection.append(waveHead, columns);
 
     const waveComplete = tasks.length > 0 && waveShipped === tasks.length && board.totalWaves > 1 && selectedWave === 'all';
-    const visibleStages = stages.filter(([key]) =>
+    const displayStages = stopped ? [[stopped.kind, stopped.label], ['delivered', 'Delivered']] : stages;
+    const displayStage = (task) => stopped && task.stage !== 'delivered' ? stopped.kind : task.stage;
+    const visibleStages = displayStages.filter(([key]) =>
       waveComplete
-        ? tasks.some((item) => item.stage === key)
-        : coreStageKeys.has(key) || tasks.some((item) => item.stage === key),
+        ? tasks.some((item) => displayStage(item) === key)
+        : (!stopped && coreStageKeys.has(key)) || tasks.some((item) => displayStage(item) === key),
     );
     for (const [key, label] of visibleStages) {
-      const stageTasks = tasks.filter((item) => item.stage === key);
+      const stageTasks = tasks.filter((item) => displayStage(item) === key);
       const stage = el('section', undefined, 'stage');
       const stageHead = el('div', undefined, 'stage-head');
-      const median = medians.get(key);
+      const median = stopped ? null : medians.get(key);
       const medTxt = median != null ? ' · ' + (median < 60 ? median + 's' : Math.ceil(median / 60) + 'm') : '';
       stageHead.append(el('h4', label + medTxt), el('span', String(stageTasks.length)));
       stage.append(stageHead);
@@ -1883,7 +2341,7 @@ function paintBoard(board) {
       for (const task of stageTasks) {
         const card = el('article', undefined, 'card');
         if (task.taskId === selectedTaskId) card.setAttribute('aria-selected', 'true');
-        if (task.ownerNeeded || task.attention?.some((a) => a.kind !== 'deferred') || task.state === 'needs_human' || task.state === 'failed') {
+        if (!stopped && (task.ownerNeeded || task.attention?.some((a) => a.kind !== 'deferred') || task.state === 'needs_human' || task.state === 'failed')) {
           card.setAttribute('data-attention', 'true');
         }
         card.addEventListener('click', () => selectTask(task.taskId));
@@ -1905,7 +2363,7 @@ function paintBoard(board) {
 
         const dependencies =
           task.waitDiagnostic?.dependencyIds || task.dependsOn.filter((id) => !delivered.has(id));
-        if (dependencies?.length) {
+        if (!stopped && dependencies?.length) {
           card.append(
             el(
               'p',
@@ -1913,14 +2371,15 @@ function paintBoard(board) {
               'muted',
             ),
           );
-        } else if (!task.attention?.length && task.waitDiagnostic && task.stage !== 'delivered') {
+        } else if (!stopped && !task.attention?.length && task.waitDiagnostic && task.stage !== 'delivered') {
           card.append(el('p', scrub(task.waitDiagnostic.detail), 'muted'));
         }
-        const taskVw = task.stage !== 'delivered' ? safeVerificationWait(task.waitDiagnostic?.verificationWait) : null;
+        const taskVw = !stopped && task.stage !== 'delivered' ? safeVerificationWait(task.waitDiagnostic?.verificationWait) : null;
         if (taskVw) card.append(el('p', formatVerificationWaitLine(taskVw), taskVw.needsTriage ? 'tag amber' : 'muted'));
 
         const pills = el('div', undefined, 'pills');
-        addAttention(pills, task);
+        if (stopped && task.stage !== 'delivered') pills.append(tag(stopped.label));
+        if (!stopped) addAttention(pills, task);
         if (task.stage === 'delivered' && !task.findingsSummary.p1 && !task.findingsSummary.p2) {
           pills.append(tag('SHIP', 'green'));
         }
@@ -1931,7 +2390,7 @@ function paintBoard(board) {
         if (task.decisionsCount) {
           pills.append(tag(task.decisionsCount + (task.decisionsCount === 1 ? ' decision' : ' decisions')));
         }
-        const pulse = task.assignee?.pulse;
+        const pulse = stopped ? null : task.assignee?.pulse;
         if (pulse?.isSilent) pills.append(tag(silence(pulse), 'amber'));
         if (pulse) addPulsePills(pills, pulse);
         if (pills.childElementCount) card.append(pills);
@@ -1954,11 +2413,13 @@ function paintInspector(board, detail) {
   const insp = byId('inspector');
   if (!insp) return;
   insp.replaceChildren();
+  const stopped = stoppedDisplay(board);
   if (!board || !board.tasks?.length) {
     insp.append(
       el('div', 'X-Ray · Native Step Telemetry', 'insp-kicker'),
-      el('p', 'Select a crew run and task card to inspect live hook steps, decisions, and approvals.', 'muted'),
+      el('p', stopped ? stopped.label + ' before a task plan was available.' : 'Select a crew run and task card to inspect live hook steps, decisions, and approvals.', 'muted'),
     );
+    if (stopped) appendStoppedBanner(insp, stopped);
     return;
   }
   const task = board.tasks.find((t) => t.taskId === selectedTaskId) || board.tasks[0];
@@ -1980,7 +2441,7 @@ function paintInspector(board, detail) {
   );
 
   const pills = el('div', undefined, 'pills');
-  const stageName = stages.find(([k]) => k === task.stage)?.[1] || task.stage;
+  const stageName = stopped && task.stage !== 'delivered' ? stopped.label : stages.find(([k]) => k === task.stage)?.[1] || task.stage;
   pills.append(
     tag(stageName, task.stage === 'delivered' ? 'green' : 'blue'),
     tag('Wave ' + task.waveIndex),
@@ -1991,19 +2452,20 @@ function paintInspector(board, detail) {
     if (task.assignee.provider) pills.append(tag(scrub(task.assignee.provider)));
     if (task.assignee.host) pills.append(tag(scrub(task.assignee.host)));
   }
-  addAttention(pills, task);
+  if (!stopped) addAttention(pills, task);
   if (task.assignee?.pulse?.tokenUsage) addUsagePills(pills, task.assignee.pulse.tokenUsage);
   if (task.reviewedSha) pills.append(tag('SHA ' + String(task.reviewedSha).slice(0, 7)));
   insp.append(pills);
   if (task.failureReason) insp.append(el('p', 'Failure: ' + scrub(task.failureReason), 'tag amber'));
 
-  if (task.attention?.some((item) => item.reason !== 'approval')) {
+  if (stopped && task.stage !== 'delivered') insp.append(el('p', stoppedNextAction, 'muted'));
+  if (!stopped && task.attention?.some((item) => item.reason !== 'approval')) {
     const hint = task.attention.some((item) => item.reason === 'owner_decision')
       ? 'The supervisor can relay the decision from its private Postbox inbox.'
       : 'The crew supervisor handles this technical hold. No author decision is required for it.';
     insp.append(el('p', hint, 'muted'));
   }
-  if (operatorMode && (pendingReqs.length > 0 || task.state === 'needs_human' || task.state === 'failed' || (task.ownerNeeded && !task.attention?.length))) {
+  if (operatorMode && !stopped && (pendingReqs.length > 0 || task.state === 'needs_human' || task.state === 'failed' || (task.ownerNeeded && !task.attention?.length))) {
     const actionBox = el('div', undefined, 'insp-box');
     actionBox.setAttribute('data-alert', 'true');
     actionBox.append(
@@ -2099,9 +2561,9 @@ function paintInspector(board, detail) {
   const stepBox = el('div', undefined, 'insp-box');
   stepBox.append(el('div', 'Sanitized Hook Events', 'insp-kicker'));
   if (pulse) {
-    const summaryText = [keyFor(pulse.phase), scrub(pulse.summary)].filter(Boolean).join(' · ');
+    const summaryText = stopped ? 'Recorded task activity.' : [keyFor(pulse.phase), scrub(pulse.summary)].filter(Boolean).join(' · ');
     const line = el('p', summaryText);
-    if (pulse.isSilent) line.append(' ', tag(silence(pulse), 'amber'));
+    if (!stopped && pulse.isSilent) line.append(' ', tag(silence(pulse), 'amber'));
     stepBox.append(line);
     if (pulse.recentSteps?.length) {
       const ul = el('ul', undefined, 'step-list');
@@ -2110,13 +2572,13 @@ function paintInspector(board, detail) {
         li.append(
           el('span', s.category, 'step-category'),
           el('span', scrub(s.label), 'step-label'),
-          el('span', stepDuration(s.durationMs), 'step-dur'),
+          el('span', stopped && s.durationMs == null ? 'Duration not recorded' : stepDuration(s.durationMs), 'step-dur'),
         );
         ul.append(li);
       }
       stepBox.append(ul);
     } else {
-      stepBox.append(el('p', 'No hook step events recorded for this attempt yet.', 'muted'));
+      stepBox.append(el('p', stopped ? 'No hook step events recorded for this attempt.' : 'No hook step events recorded for this attempt yet.', 'muted'));
     }
   } else {
     stepBox.append(
@@ -2124,7 +2586,9 @@ function paintInspector(board, detail) {
         'p',
         task.stage === 'delivered'
           ? 'Task shipped and verified by independent reviewer.'
-          : task.waitDiagnostic?.detail
+          : stopped
+            ? stopped.label + '. Retained task history.'
+            : task.waitDiagnostic?.detail
             ? scrub(task.waitDiagnostic.detail)
             : 'Waiting for an active worker assignment.',
         'muted',
@@ -2133,7 +2597,7 @@ function paintInspector(board, detail) {
   }
   insp.append(stepBox);
 
-  const inspVw = task.stage !== 'delivered' ? safeVerificationWait(task.waitDiagnostic?.verificationWait) : null;
+  const inspVw = !stopped && task.stage !== 'delivered' ? safeVerificationWait(task.waitDiagnostic?.verificationWait) : null;
   if (inspVw) appendVerificationWaitBox(insp, inspVw);
 
   const fullDesc = scrub(rawTask?.description || task.description || task.title || '');
@@ -2314,12 +2778,14 @@ async function refresh() {
     }
 
     paintPool(snapshot.contributorPool, runTitleMap);
-    paintRuns('attention', groups.needsAttention, true);
-    paintRuns('running', groups.active, false);
-    paintRuns('finished', groups.recentCompleted, false);
+    preserveDisplayFocus(() => {
+      paintRuns('attention', groups.needsAttention, true);
+      paintRuns('running', groups.active, false);
+      paintRuns('finished', groups.recentCompleted, false);
+      if (historyPanel?.open && dataQuery.has('history')) paintRuns('archive', historyItems, false);
+      else byId('archive')?.replaceChildren();
+    });
     if (byId('history-count')) byId('history-count').textContent = 'History (' + groups.historyCount + ')';
-    if (historyPanel?.open && dataQuery.has('history')) paintRuns('archive', historyItems, false);
-    else byId('archive')?.replaceChildren();
     if (byId('status')) byId('status').textContent = 'Updated ' + new Date(snapshot.generatedAt).toLocaleTimeString();
 
     const opened = selected;
@@ -2367,6 +2833,7 @@ async function refresh() {
       byId('status').textContent = 'Could not refresh Mission Control. Retrying…';
     }
   } finally {
+    pruneDisplayState();
     busy = false;
     if (prog) prog.setAttribute('data-busy', 'false');
     const delay = queued ? 0 : 3000;

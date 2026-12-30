@@ -1,6 +1,14 @@
+import type * as Coordination from '../../domain/shared';
 import type { Task } from '../../domain/types';
+import { sharedWorkerFailureTransition } from '../../domain/shared-worker-retry';
 import type { Store } from '../../store/store';
 import type { SharedRunContext } from './shared-context';
+
+export interface TaskChangeBlockerView {
+  record: { key: string };
+  view: { state: string };
+  blocker: Coordination.SharedBlocker;
+}
 
 function failureAttention(store: Store, task: Task) {
   const record = store.getCrewRecord(
@@ -10,6 +18,121 @@ function failureAttention(store: Store, task: Task) {
     `shared-worker-failure:${task.id}:${task.attempt}`,
   );
   return record?.payload.sharedWorkerFailure === true ? record : undefined;
+}
+
+export function resolveTaskBlocker(
+  store: Store,
+  tenantId: string,
+  task: Task,
+  outcome: Coordination.SharedOutcomeRecord | undefined,
+  changes: readonly TaskChangeBlockerView[],
+): Coordination.SharedBlocker | undefined {
+  const attention =
+    task.state === 'needs_human'
+      ? store.getCrewRecord(
+          tenantId,
+          task.crewRunId,
+          'blocker',
+          `shared-worker-failure:${task.id}:${task.attempt}`,
+        )
+      : undefined;
+  const workerAttentionBlocker =
+    attention && typeof attention.payload.reason === 'string' && outcome
+      ? (outcome.blocker ?? {
+          classification: 'execution_failure' as const,
+          reason: attention.payload.reason,
+          affectedTaskIds: [task.id],
+          evidenceDigest: outcome.evidenceDigest,
+        })
+      : undefined;
+  let declinedChanges = changes.filter((change) => change.view.state === 'declined');
+  if (attention && declinedChanges.length) {
+    // Only requests recorded after this failure may supersede its attention reason.
+    // A retry can reuse evidence from an earlier attempt with a declined request.
+    const records = store.listCrewRecords(tenantId, task.crewRunId);
+    const failureIndex = records.findIndex(
+      (record) => record.kind === attention.kind && record.key === attention.key,
+    );
+    const currentRequestIds = new Set(
+      records
+        .slice(failureIndex + 1)
+        .filter((record) => record.kind === 'request')
+        .map((record) => record.key),
+    );
+    declinedChanges = declinedChanges.filter((change) => currentRequestIds.has(change.record.key));
+  }
+  return (
+    changes.find((change) => change.view.state === 'pending' || change.view.state === 'approved')
+      ?.blocker ??
+    (task.state === 'needs_human' ? declinedChanges.at(-1)?.blocker : undefined) ??
+    workerAttentionBlocker ??
+    (outcome?.outcome === 'failed' ? outcome.blocker : undefined)
+  );
+}
+
+export function applyWorkerOutcomeTaskTransition(
+  store: Store,
+  tenantId: string,
+  context: SharedRunContext & {
+    assignment: Coordination.SharedAssignmentRecord;
+    coordination: Coordination.SharedCoordinationState;
+  },
+  task: Task,
+  record: Coordination.SharedOutcomeRecord,
+  input: Pick<Coordination.SharedOutcomeInput, 'outcome' | 'note' | 'blocker'>,
+  now: string,
+  retireInvitation: (invitation: Coordination.SharedInvitationRecord, reason: string) => void,
+): void {
+  context.coordination.outcomes.push(record);
+  context.assignment.state = 'completed';
+  context.assignment.updatedAt = now;
+  const failureTransition =
+    input.outcome === 'failed'
+      ? sharedWorkerFailureTransition({
+          attempt: task.attempt,
+          reviewIterationCap: context.run.config.reviewIterationCap,
+          note: input.note ?? '',
+          blocker: input.blocker,
+        })
+      : undefined;
+  store.updateTask({
+    ...task,
+    state: !failureTransition
+      ? 'completed'
+      : failureTransition.kind === 'retry'
+        ? 'blocked'
+        : 'needs_human',
+    attempt: failureTransition?.attempt ?? task.attempt,
+    claimedBy: failureTransition ? null : task.claimedBy,
+    updatedAt: now,
+  });
+  const member = store.getCrewMember(tenantId, context.assignment.memberId)!;
+  store.updateCrewMember({ ...member, state: 'finished', currentActivity: input.outcome });
+  if (!failureTransition) return;
+  // Retain the original outcome and Git/rescue coordinates on their old
+  // attempt. Readiness alone decides whether the new attempt can be offered.
+  for (const invitation of context.coordination.invitations) {
+    if (invitation.taskId === task.id && invitation.state !== 'retired')
+      retireInvitation(invitation, 'worker outcome failed');
+  }
+  if (failureTransition.kind !== 'retry') {
+    store.putCrewRecord({
+      tenantId,
+      crewRunId: task.crewRunId,
+      kind: 'blocker',
+      key: `shared-worker-failure:${task.id}:${task.attempt}`,
+      payload: {
+        sharedWorkerFailure: true,
+        taskId: task.id,
+        attempt: task.attempt,
+        assignmentId: context.assignment.assignmentId,
+        reason: failureTransition.reason,
+        ownsOperatorTriage: workerFailureOwnsTriage(store, context),
+      },
+      result: { state: 'needs_human' },
+    });
+    context.metadata.waitReason = 'waiting_on_operator_triage';
+  }
 }
 
 /** Preserve an unrelated wait that was already present when the worker failed. */

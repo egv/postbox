@@ -53,9 +53,11 @@ import {
   type VerificationBundleReadOutput,
   type VerificationBundleUploadOutput,
 } from '../contracts/runner-pool';
-import { parseSharedInput, sharedDefinition } from '../contracts/shared';
+import { parseSharedInput } from '../contracts/shared';
 import { systemClock, type Clock } from '../domain/clock';
 import { PostboxError } from '../domain/errors';
+import { resolveFactoryOperator } from './factory-operator-context';
+import { hasSharedScopeAuthority } from './shared-authorization';
 import {
   activeOrClearedRecheckForTask,
   boundActiveRecheckForCandidate,
@@ -101,6 +103,7 @@ import {
 import { canonicalCrewPayload, type Store } from '../store/store';
 import type { BusService } from './bus';
 import { sharedServiceAccess } from './shared-access';
+import { resolveSharedDesignAuthorization } from './shared-design-authorization';
 import {
   pendingBulletinBatch,
   restoreBulletins,
@@ -238,7 +241,7 @@ const COMPLETED_PLANNING_CONFLICT_NOTE =
   ' Completed planning cannot authorize conflict repair; the run is paused for operator recovery.';
 const VBUNDLE_GIT_TIMEOUT_MS = 15_000;
 const VBUNDLE_GIT_MAX_STDERR_BYTES = 64 * 1024;
-const VBUNDLE_MAX_FILE_BYTES = 1024 * 1024;
+const VBUNDLE_MAX_FILE_BYTES = 8 * 1024 * 1024;
 const VBUNDLE_MAX_FILES = 10_000;
 const VBUNDLE_LS_TREE_META = /^([0-7]{6}) (blob|tree|commit) ([0-9a-f]{40,64})$/;
 const VBUNDLE_DIFF_META = /^:([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40,64}) ([0-9a-f]{40,64}) ([A-Z])$/;
@@ -928,7 +931,26 @@ export class PoolInvitesService {
   }
 
   create(bearer: string | undefined, raw: unknown): PoolInviteCreated {
-    const operator = this.operator(bearer);
+    return this.createWithOperator(() => this.operator(bearer), raw);
+  }
+
+  /** Server-owned portal context; never accepted from an HTTP or MCP request body. */
+  createAuthenticatedOperator(
+    authenticate: () => SharedCredential,
+    raw: unknown,
+  ): PoolInviteCreated {
+    return this.createWithOperator(
+      () => resolveFactoryOperator(authenticate, this.options.shared, this.clock.now()),
+      raw,
+    );
+  }
+
+  private createWithOperator(
+    authenticate: () => SharedCredential,
+    raw: unknown,
+  ): PoolInviteCreated {
+    const asserted = authenticate();
+    const subject = { id: asserted.id, userId: asserted.userId, poolId: asserted.poolId };
     const input = parsePoolInviteInput(poolInviteContract.create.inputSchema, raw);
     const onboarding = this.requireOnboarding();
     if (input.allowedCapabilities?.includes('qa')) {
@@ -938,6 +960,13 @@ export class PoolInvitesService {
       );
     }
     return this.options.store.transaction(() => {
+      const operator = authenticate();
+      if (
+        operator.id !== subject.id ||
+        operator.userId !== subject.userId ||
+        operator.poolId !== subject.poolId
+      )
+        throw new PostboxError('FORBIDDEN', 'operator identity changed during invite creation');
       const scope = this.scope(input.repoScope);
       if (!this.operatorOwns(operator, scope))
         throw new PostboxError('FORBIDDEN', 'operator lacks authority for this repository scope');
@@ -3477,34 +3506,13 @@ export class PoolInvitesService {
     scope: SharedScopeRecord,
     runId: string,
   ): SharedDesignAuthorization | undefined {
-    const entry = this.options.shared.acceptedDesigns?.find(
-      (candidate) => candidate.receiptId === scope.acceptedDesignReceiptId,
-    );
-    if (
-      !entry ||
-      !Value.Check(sharedDefinition('AcceptedDesignEntry'), entry) ||
-      !entry.enabled ||
-      !entry.authorizedScopeIds.includes(scope.scopeId) ||
-      entry.receipt.id !== entry.receiptId ||
-      entry.receipt.decision !== 'SHIP' ||
-      entry.receipt.authorMemberId === entry.receipt.reviewerMemberId ||
-      !entry.receipt.validatedByOperatorId ||
-      !Number.isSafeInteger(entry.registryRevision) ||
-      entry.registryRevision < 0
-    )
-      return undefined;
-    return {
-      receiptId: entry.receiptId,
-      manifestDigest: entry.receipt.manifestDigest,
-      registryRevision: entry.registryRevision,
-      scopeId: scope.scopeId,
+    return resolveSharedDesignAuthorization(
+      this.options.store,
+      this.tenantId,
+      this.options.shared,
+      scope,
       runId,
-      designRunId: entry.receipt.runId,
-      designTaskId: entry.receipt.taskId,
-      designTaskAttempt: entry.receipt.attempt,
-      reviewerMemberId: entry.receipt.reviewerMemberId,
-      decision: 'SHIP',
-    };
+    );
   }
 
   private assertPlanningAuthority(
@@ -6191,15 +6199,9 @@ fi
 `;
   }
 
-  /** Scope membership plus current repository identity: the boundary `create` enforces. */
+  /** Resolve scope authority only after authenticating the current operator credential. */
   private operatorOwns(operator: SharedCredential, scope: SharedScopeRecord): boolean {
-    return (
-      operator.scopeIds.includes(scope.scopeId) &&
-      operator.repositories.some(
-        ({ installationId, repositoryId }) =>
-          installationId === scope.installationId && repositoryId === scope.repositoryId,
-      )
-    );
+    return hasSharedScopeAuthority(this.options.store, this.tenantId, operator, scope);
   }
 
   /** Authority over a scope, resolved once per scope for the lifetime of one call. */

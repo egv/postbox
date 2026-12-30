@@ -9,6 +9,7 @@ import {
 } from '../domain/verification';
 import type { PipelineStage, SanitizedStepCategory, WaitReason } from '../domain/wave1-types';
 import { MAX_RECENT_STEPS } from '../domain/step-telemetry';
+import { MAX_ISSUE_BODY_EXCERPT_LENGTH, MAX_ISSUE_TITLE_LENGTH } from '../domain/issue-metadata';
 
 export const pipelineStages = [
   'clarifying',
@@ -291,6 +292,8 @@ const boardTaskCard = Type.Object({
   description: Type.String(),
   stage,
   state: Type.String(),
+  // Display overlay only; the native task state and pipeline stage remain unchanged.
+  displayState: Type.Optional(literals(['stopped', 'cancelled'])),
   waveIndex: count,
   dependsOn: Type.Array(Type.String()),
   role: nullable(Type.String()),
@@ -343,6 +346,72 @@ const crossCrewPath = Type.String({
   pattern:
     '^(?!\\.{1,2}(?:/|$))(?!.*/\\.{1,2}(?:/|$))[A-Za-z0-9_@.-]+(?:/[A-Za-z0-9_@.-]+)*(?![\\s\\S])',
 });
+export const ISSUE_METADATA_LIMITS = {
+  titleLength: MAX_ISSUE_TITLE_LENGTH,
+  labels: 20,
+  labelLength: 64,
+  bodyExcerptLength: MAX_ISSUE_BODY_EXCERPT_LENGTH,
+  urlLength: 512,
+  repoLength: 140,
+} as const;
+const issueNumber = Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
+const repositoryName = Type.String({
+  maxLength: ISSUE_METADATA_LIMITS.repoLength,
+  pattern: '^[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?!\\.\\.?$)[A-Za-z0-9_.-]{1,100}(?![\\s\\S])',
+});
+
+/** Display-only cached fields; repository identity and refresh scheduling stay in storage. */
+export const IssueMetadataSchema = Type.Object(
+  {
+    issueNumber,
+    title: Type.String({ minLength: 1, maxLength: ISSUE_METADATA_LIMITS.titleLength }),
+    state: literals(['open', 'closed']),
+    htmlUrl: Type.String({ minLength: 1, maxLength: ISSUE_METADATA_LIMITS.urlLength }),
+    labels: Type.Array(
+      Type.String({ minLength: 1, maxLength: ISSUE_METADATA_LIMITS.labelLength }),
+      {
+        maxItems: ISSUE_METADATA_LIMITS.labels,
+        uniqueItems: true,
+      },
+    ),
+    bodyExcerpt: Type.String({ maxLength: ISSUE_METADATA_LIMITS.bodyExcerptLength }),
+    fetchedAt: crossCrewTimestamp,
+  },
+  { additionalProperties: false },
+);
+export type IssueMetadataPreview = Static<typeof IssueMetadataSchema>;
+
+/** Web disclosure independently authorizes runId before exposing internal navigation. */
+export const CrossCrewPeerDisplaySchema = Type.Object(
+  {
+    runId: Type.Optional(crossCrewIdentifier),
+    repo: Type.Optional(repositoryName),
+    issueNumber: Type.Optional(issueNumber),
+    issueUrl: Type.Optional(
+      Type.String({ minLength: 1, maxLength: ISSUE_METADATA_LIMITS.urlLength }),
+    ),
+    issueMetadata: Type.Optional(IssueMetadataSchema),
+  },
+  { additionalProperties: false },
+);
+export type CrossCrewPeerDisplay = Static<typeof CrossCrewPeerDisplaySchema>;
+
+/** Counts cover the full validated ledger, before either dependency display budget. */
+export const CrossCrewDependencyGroupSchema = Type.Object(
+  {
+    peerRunId: crossCrewIdentifier,
+    direction: literals(['upstream', 'downstream']),
+    gitMode: literals(['wait_only', 'rebase_onto_peer']),
+    state: literals(['waiting', 'satisfied', 'upstream_failed']),
+    // Distinct dependent task IDs; rows without a task never contribute to this count.
+    dependentTaskCount: Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }),
+    runWideDependencyCount: Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }),
+    peerDisplay: Type.Optional(CrossCrewPeerDisplaySchema),
+  },
+  { additionalProperties: false },
+);
+export type CrossCrewDependencyGroup = Static<typeof CrossCrewDependencyGroupSchema>;
+
 export const CrossCrewSummarySchema = Type.Object(
   {
     pacts: Type.Array(
@@ -360,6 +429,7 @@ export const CrossCrewSummarySchema = Type.Object(
           ]),
           round: Type.Union([Type.Literal(1), Type.Literal(2)]),
           peerRunId: crossCrewIdentifier,
+          peerDisplay: Type.Optional(CrossCrewPeerDisplaySchema),
           expiresAt: crossCrewTimestamp,
         },
         { additionalProperties: false },
@@ -372,6 +442,7 @@ export const CrossCrewSummarySchema = Type.Object(
           depId: crossCrewIdentifier,
           direction: literals(['upstream', 'downstream']),
           peerRunId: crossCrewIdentifier,
+          peerDisplay: Type.Optional(CrossCrewPeerDisplaySchema),
           gitMode: literals(['wait_only', 'rebase_onto_peer']),
           state: literals(['waiting', 'satisfied', 'upstream_failed']),
         },
@@ -379,10 +450,15 @@ export const CrossCrewSummarySchema = Type.Object(
       ),
       { maxItems: CROSS_CREW_SUMMARY_LIMITS.entries },
     ),
+    // Optional so stored projections and clients that only know depId rows remain valid.
+    dependencyGroups: Type.Optional(
+      Type.Array(CrossCrewDependencyGroupSchema, { maxItems: CROSS_CREW_SUMMARY_LIMITS.entries }),
+    ),
     conflictWarnings: Type.Array(
       Type.Object(
         {
           peerRunId: crossCrewIdentifier,
+          peerDisplay: Type.Optional(CrossCrewPeerDisplaySchema),
           // A valid conflict remains visible when every path is withheld.
           paths: Type.Array(crossCrewPath, {
             maxItems: CROSS_CREW_SUMMARY_LIMITS.paths,
@@ -399,6 +475,18 @@ export const CrossCrewSummarySchema = Type.Object(
 );
 export type CrossCrewSummary = Static<typeof CrossCrewSummarySchema>;
 
+/**
+ * Optional for older clients/records. Cancellation activity supplies the stop time when
+ * present; legacy records and other stop reasons fall back to the run's updatedAt.
+ * The fallback is a last-known update, not proof of an exact stop time.
+ */
+export const RunTerminalDisplaySchema = Type.Object({
+  kind: literals(['stopped', 'cancelled']),
+  reason: nullable(Type.String({ maxLength: 240 })),
+  at: Type.String(),
+  timestampSource: literals(['cancellation_activity', 'run_updated_at']),
+});
+
 export const RunBoardProjectionSchema = Type.Object({
   runId: Type.String(),
   sourceKind: literals(['local_crew', 'shared_github']),
@@ -414,6 +502,7 @@ export const RunBoardProjectionSchema = Type.Object({
     'stopped',
     'failed',
   ]),
+  terminal: Type.Optional(RunTerminalDisplaySchema),
   bucket: literals(['needs_attention', 'active', 'recent_completed', 'history']),
   stage,
   ownerNeeded: Type.Boolean(),
@@ -443,6 +532,7 @@ export const RunBoardProjectionSchema = Type.Object({
       repo: nullable(Type.String()),
       issueNumber: nullable(count),
       issueUrl: nullable(Type.String()),
+      issueMetadata: Type.Optional(IssueMetadataSchema),
       prNumber: nullable(count),
       prUrl: nullable(Type.String()),
     }),
