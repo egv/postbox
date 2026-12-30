@@ -37,7 +37,7 @@ interface SetupPlannedRunOptions {
 }
 
 async function setupPlannedRun(options?: SetupPlannedRunOptions) {
-  const h = await runnerHarness('memory', true);
+  const h = await runnerHarness('memory', true, { inProcess: true });
   const logFile = join(h.root, 'planner-invocations.jsonl');
   const gateFile = join(h.root, 'planner-gate.flag');
   const modeFile = join(h.root, 'planner-mode.json');
@@ -479,12 +479,9 @@ describe('distributed child results delivery to existing planner', () => {
       await ctx.runner.step();
       const second = await ctx.claimWorkerTask('busy-second');
       await ctx.commitSuccess(second.assignment, 'ok-2');
-      const firstTask = ctx.h.store.getTask(tenant, first.taskId)!;
-      ctx.h.store.updateTask({
-        ...firstTask,
-        attempt: firstTask.attempt + 1,
+      expect(ctx.h.store.getTask(tenant, first.taskId)).toMatchObject({
+        attempt: 1,
         state: 'ready',
-        updatedAt: ctx.h.clock.now().toISOString(),
       });
 
       await unlink(ctx.gateFile).catch(() => {});
@@ -703,7 +700,7 @@ describe('distributed child results delivery to existing planner', () => {
     }
 
     // No-planner control (worker-only) with opt-in flag -> no child-results-v1.
-    const hWorker = await runnerHarness('memory', false);
+    const hWorker = await runnerHarness('memory', false, { inProcess: true });
     const workerRegisters: Record<string, unknown>[] = [];
     const workerProxy = await coordinatorProxy(hWorker, async (path, body) => {
       if (path === '/v1/shared/hosts/register') workerRegisters.push(body);
@@ -727,7 +724,7 @@ describe('distributed child results delivery to existing planner', () => {
     }
 
     // No-planner control (worker-only) with turnkey -> no child-results-v1.
-    const hTurnkeyWorker = await runnerHarness('memory', false);
+    const hTurnkeyWorker = await runnerHarness('memory', false, { inProcess: true });
     const { remoteDir, postboxHome } = await setupTurnkeyRepo(hTurnkeyWorker.root);
     const turnkeyWorkerRegisters: Record<string, unknown>[] = [];
     const turnkeyWorkerProxy = await coordinatorProxy(hTurnkeyWorker, async (path, body) => {
@@ -1086,7 +1083,7 @@ describe('distributed child results delivery to existing planner', () => {
     ).toBe(false);
 
     // Turnkey planner path receives framed prompt and allowNoAction=true only on observation turn.
-    const h = await runnerHarness('memory', true);
+    const h = await runnerHarness('memory', true, { inProcess: true });
     const { remoteDir, postboxHome, baseSha } = await setupTurnkeyRepo(h.root);
 
     const turns: ProviderTurnRequest[] = [];
@@ -1216,7 +1213,7 @@ describe('distributed child results delivery to existing planner', () => {
   });
 
   it('rejects turnkey child-results InvalidProviderOutcome without initial-plan correction or repeated polls', async () => {
-    const h = await runnerHarness('memory', true);
+    const h = await runnerHarness('memory', true, { inProcess: true });
     const { remoteDir, postboxHome, baseSha } = await setupTurnkeyRepo(h.root);
     const turns: ProviderTurnRequest[] = [];
     const driver: TurnkeyProviderDriver = {
@@ -1372,7 +1369,7 @@ describe('distributed child decisions on child_results_ready', () => {
   }
 
   it('drives turnkey planner request_change -> durable change_request -> result ack only -> normal change_amend', async () => {
-    const h = await runnerHarness('memory', true);
+    const h = await runnerHarness('memory', true, { inProcess: true });
     const { remoteDir, postboxHome, baseSha } = await setupTurnkeyRepo(h.root);
     const turns: ProviderTurnRequest[] = [];
     const changeRequests: Array<{ body: Record<string, unknown>; status: number }> = [];
@@ -1814,6 +1811,71 @@ describe('distributed child decisions on child_results_ready', () => {
     ).toBe(false);
   });
 
+  it('delivers historical failure facts but rejects child-bound changes after automatic retry', async () => {
+    const ctx = await setupPlannedRun({ childResultsObservation: true });
+    try {
+      const { taskId, assignment } = await ctx.claimWorkerTask('superseded-child');
+      const note = 'tests failed';
+      await ctx.commitFailure(assignment, note, 'superseded-child-failure');
+      const polled = await ctx.pollPlannerInbox();
+      const notice = (polled.body.deliveries as Array<{ kind: string; messageId: string }>).find(
+        (delivery) => delivery.kind === 'child_results_ready',
+      )!;
+      expect(notice).toBeDefined();
+      const meta = ctx.h.store.getSharedRun(tenant, ctx.h.runId)!;
+      const planner = meta.coordination!.assignments.find(
+        (entry) => entry.kind === 'planning' && entry.state === 'active',
+      )!;
+      const rejected = await ctx.h.request(
+        'change_request',
+        {
+          ...envelope('superseded-child-change'),
+          runId: ctx.h.runId,
+          blocker: {
+            classification: 'in_scope_prerequisite',
+            reason: 'Add a prerequisite for the historical failure',
+            affectedTaskIds: [taskId],
+            evidenceDigest: hash(note),
+          },
+          childResult: {
+            sessionId: planner.sessionId,
+            generation: planner.generation,
+            planningAttempt: meta.planningAttempt,
+            planningAssignmentId: planner.assignmentId,
+            noticeMessageId: notice.messageId,
+            taskId,
+            attempt: assignment.attempt,
+            assignmentId: assignment.assignmentId,
+            evidenceDigest: hash(note),
+          },
+        },
+        tokens.contributor,
+      );
+      expect(rejected.status, JSON.stringify(rejected.body)).toBe(409);
+      expect(ctx.h.store.getTask(tenant, taskId)).toMatchObject({ attempt: 1, state: 'ready' });
+      expect(
+        ctx.h.store
+          .listCrewRecords(tenant, ctx.h.runId)
+          .filter((entry) => entry.kind === 'request'),
+      ).toHaveLength(0);
+      await writeFile(ctx.modeFile, JSON.stringify({ action: 'no_action' }));
+      await ctx.runner.step();
+      await ctx.runner.settle();
+      const invocations = await ctx.readInvocations();
+      expect(invocations[1]!.context.childResults).toEqual([
+        expect.objectContaining({
+          taskId,
+          attempt: 0,
+          assignmentId: assignment.assignmentId,
+          outcome: 'failed',
+          failureCause: 'tests failed',
+        }),
+      ]);
+    } finally {
+      await ctx.close();
+    }
+  });
+
   it('validates childResult binding atomically inside the write transaction and preserves ordinary change_request', async () => {
     const ctx = await setupPlannedRun({ childResultsObservation: true });
     try {
@@ -2252,7 +2314,7 @@ describe('distributed child decisions on child_results_ready', () => {
   it.skipIf(process.platform === 'win32')(
     'drives SharedRunner with real CodexDriver and fake executable through plan, wrapped observations, amend, and invalid suppression',
     async () => {
-      const h = await runnerHarness('memory', true);
+      const h = await runnerHarness('memory', true, { inProcess: true });
       const { remoteDir, postboxHome, baseSha } = await setupTurnkeyRepo(h.root);
       const capturePath = join(h.root, 'codex-e2e-captures.jsonl');
       const responsePath = join(h.root, 'codex-e2e-response.txt');

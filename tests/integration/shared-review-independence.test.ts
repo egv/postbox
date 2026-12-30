@@ -43,6 +43,7 @@ import { MemoryStore } from '../../src/store/memory';
 import { SqliteStore } from '../../src/store/sqlite/sqlite-store';
 import { canonicalCrewPayload } from '../../src/store/store';
 import { FakeWaker } from '../helpers';
+import { inProcessApp } from '../helpers/in-process-fetch';
 import {
   coordinationHarness,
   type Assignment,
@@ -62,7 +63,7 @@ afterEach(async () => {
 
 describe.each(['memory', 'sqlite'] as const)('%s scope reviewIndependence policy', (kind) => {
   it('blocks same-user review by default and allows distinct-member same-user review when configured', async () => {
-    h = await coordinationHarness(kind);
+    h = await coordinationHarness(kind, false, { inProcess: true });
 
     const work = (await h.claim('a', (await h.inbox('a', 'worker'))[0]!))
       .body as unknown as Assignment;
@@ -106,7 +107,7 @@ describe.each(['memory', 'sqlite'] as const)('%s scope reviewIndependence policy
   });
 
   it('still rejects same-member self-review even when reviewIndependence is distinct_member', async () => {
-    h = await coordinationHarness(kind);
+    h = await coordinationHarness(kind, false, { inProcess: true });
     const updatedScope = await h.request('scope_put', {
       ...scopeInput('scope-distinct-member-self'),
       expectedRevision: 1,
@@ -417,12 +418,15 @@ async function openC4Harness(
     new FakeProjectResolver(),
   );
   const app = buildApp(services);
-  const baseUrl = await app.listen({ port: 0, host: '127.0.0.1' });
+  await app.ready();
+  const route = inProcessApp(app);
+  const baseUrl = route.origin;
   await services.shared?.webhooks.stop();
 
   const cleanup = async () => {
     if (savedRepoPaths === undefined) delete process.env[SHARED_REPO_PATHS_ENV];
     else process.env[SHARED_REPO_PATHS_ENV] = savedRepoPaths;
+    route.close();
     await app.close();
     store.close();
     while (tempDirs.length > 0) {
@@ -1758,7 +1762,7 @@ describe.each(['memory', 'sqlite'] as const)('%s C4 independent review recovery'
   });
 
   it('rejects BLOCKED_VERIFICATION on non-opted-in legacy runs and rejects unavailableCheckIds on SHIP', async () => {
-    h = await coordinationHarness(kind);
+    h = await coordinationHarness(kind, false, { inProcess: true });
     const work = (await h.claim('a', (await h.inbox('a', 'worker'))[0]!))
       .body as unknown as Assignment;
     expect(

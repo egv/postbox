@@ -1109,6 +1109,7 @@ export class SharedLeases<AssignmentView> {
     },
     kind: Coordination.SharedAssignmentKind,
     terminal?: 'completed' | 'reviewed',
+    allowSupersededOutcomeReplay = false,
   ): SharedAssignmentContext {
     const context = this.collaborators.boundRun(credential, input.runId);
     const session = this.collaborators.currentSession(
@@ -1207,11 +1208,26 @@ export class SharedLeases<AssignmentView> {
         throw new PostboxError('STALE_ASSIGNMENT', 'QA attempt or integration SHA changed');
     } else {
       const task = this.store.getTask(this.tenantId, assignment.taskId!);
+      // Only outcome replay may authenticate a completed failed worker after its
+      // retry advanced the task. The caller must still check its replay receipt
+      // before any mutation; all owner, session and token checks above apply.
+      const historicalOutcome =
+        allowSupersededOutcomeReplay &&
+        kind === 'work' &&
+        terminal === 'completed' &&
+        assignment.state === 'completed' &&
+        context.coordination.outcomes.some(
+          (outcome) =>
+            outcome.assignmentId === assignment.assignmentId &&
+            outcome.taskId === assignment.taskId &&
+            outcome.attempt === assignment.attempt &&
+            outcome.outcome === 'failed',
+        );
       if (
         !task ||
-        task.attempt !== assignment.attempt ||
+        (!historicalOutcome && task.attempt !== assignment.attempt) ||
         input.taskId !== task.id ||
-        input.attempt !== task.attempt
+        input.attempt !== assignment.attempt
       )
         throw new PostboxError('STALE_ASSIGNMENT', 'task attempt changed');
       if (kind === 'review') {

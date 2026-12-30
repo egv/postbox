@@ -9,11 +9,19 @@ import type { SharedConfiguration } from '../../src/domain/shared';
 import { hash, tokens, envelope } from './shared-026';
 import { coordinationHarness } from './shared-026.coordination';
 import { canonicalCrewPayload } from '../../src/store/store';
+import { inProcessApp, inProcessFetch } from './in-process-fetch';
 
 const exec = promisify(execFile);
 /** S4 uses retained S2 component fixtures; S5 owns real admission/plan integration. */
-export async function runnerHarness(kind: 'memory' | 'sqlite' = 'memory', planning = false) {
-  const h = await coordinationHarness(kind, planning);
+export async function runnerHarness(
+  kind: 'memory' | 'sqlite' = 'memory',
+  planning = false,
+  options: { inProcess?: boolean } = {},
+) {
+  const h = await coordinationHarness(kind, planning, options);
+  const appRoute = options.inProcess ? inProcessApp(h.app) : undefined;
+  const baseUrl = appRoute?.origin ?? h.baseUrl;
+  let artifactRoute: ReturnType<typeof inProcessFetch> | undefined;
   let ownedRoot: string | undefined;
   let ownedServer: ReturnType<typeof createServer> | undefined;
   try {
@@ -37,11 +45,23 @@ export async function runnerHarness(kind: 'memory' | 'sqlite' = 'memory', planni
       if (!response.destroyed) response.end(await readFile(path));
     });
     ownedServer = artifacts;
-    artifacts.listen(0, '127.0.0.1');
-    await once(artifacts, 'listening');
-    const address = artifacts.address();
-    if (!address || typeof address === 'string') throw new Error('artifact address');
-    const origin = 'http://127.0.0.1:' + address.port;
+    artifactRoute = options.inProcess
+      ? inProcessFetch(async (request) => {
+          const pathName = new URL(request.url).pathname;
+          const path = files.get(pathName);
+          if (!path) return new Response(null, { status: 404 });
+          await artifactGates.get(pathName)?.wait();
+          return new Response(new Uint8Array(await readFile(path)));
+        })
+      : undefined;
+    let origin = artifactRoute?.origin ?? '';
+    if (!options.inProcess) {
+      artifacts.listen(0, '127.0.0.1');
+      await once(artifacts, 'listening');
+      const address = artifacts.address();
+      if (!address || typeof address === 'string') throw new Error('artifact address');
+      origin = 'http://127.0.0.1:' + address.port;
+    }
     (h.shared as SharedConfiguration).artifactOrigins!.push(origin);
     const workspaceRoot = join(root, 'repo');
     await mkdir(workspaceRoot);
@@ -71,7 +91,7 @@ process.stdout.write(JSON.stringify(result));
     await writeFile(providerFile, provider);
     const resultFile = join(root, 'result.json');
     const config = {
-      coordinatorUrl: h.baseUrl,
+      coordinatorUrl: baseUrl,
       credentialFile,
       scopeId: 'scope',
       capabilities: ['typescript'],
@@ -179,8 +199,12 @@ process.stdout.write(JSON.stringify(result));
     async function close() {
       try {
         for (const gate of artifactGates.values()) gate.release();
-        artifacts.closeAllConnections();
-        await new Promise<void>((resolve) => artifacts.close(() => resolve()));
+        if (artifacts.listening) {
+          artifacts.closeAllConnections();
+          await new Promise<void>((resolve) => artifacts.close(() => resolve()));
+        }
+        artifactRoute?.close();
+        appRoute?.close();
         await h.close();
       } finally {
         await rm(root, { recursive: true, force: true });
@@ -193,6 +217,8 @@ process.stdout.write(JSON.stringify(result));
     }
     return {
       ...h,
+      baseUrl,
+      inProcess: options.inProcess ?? false,
       root,
       componentRoot: h.root,
       workspaceRoot,
@@ -217,6 +243,8 @@ process.stdout.write(JSON.stringify(result));
       ownedServer.closeAllConnections();
       await new Promise<void>((resolve) => ownedServer!.close(() => resolve()));
     }
+    artifactRoute?.close();
+    appRoute?.close();
     await h.close();
     if (ownedRoot) await rm(ownedRoot, { recursive: true, force: true });
     throw error;
@@ -263,6 +291,50 @@ export async function coordinatorProxy(
     response: import('node:http').ServerResponse,
   ) => Promise<boolean>,
 ) {
+  if (h.inProcess) {
+    const route = inProcessFetch(async (request) => {
+      const path = new URL(request.url).pathname;
+      const input = await request.text();
+      const body = JSON.parse(input) as Record<string, unknown>;
+      let status = 200;
+      let headers: Record<string, string> = {};
+      let output = '';
+      let destroyed = false;
+      const response = {
+        writeHead(code: number, values: Record<string, string>) {
+          status = code;
+          headers = values;
+        },
+        end(value = '') {
+          output = value;
+        },
+        destroy() {
+          destroyed = true;
+        },
+        socket: {
+          destroy: () => {
+            destroyed = true;
+          },
+        },
+        get destroyed() {
+          return destroyed;
+        },
+      } as unknown as import('node:http').ServerResponse;
+      if (await intercept(path, body, response)) {
+        if (destroyed) throw new TypeError('fetch failed');
+        return new Response(output, { status, headers });
+      }
+      return fetch(h.baseUrl + path, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: request.headers.get('authorization') ?? '',
+        },
+        body: input,
+      });
+    });
+    return { url: route.origin, close: async () => route.close() };
+  }
   const server = createServer(async (request, response) => {
     let input = '';
     for await (const part of request) input += part;

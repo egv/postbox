@@ -1648,6 +1648,15 @@ export class MissionControlService {
             ? 'in_dev'
             : 'queued';
       const attention = byTask.get(task.id) ?? [];
+      const failureAttention =
+        shared && task.state === 'needs_human'
+          ? records.find(
+              (record) =>
+                record.kind === 'blocker' &&
+                record.key === `shared-worker-failure:${task.id}:${task.attempt}` &&
+                record.payload.sharedWorkerFailure === true,
+            )
+          : undefined;
       const title = shared?.taskLabels[task.id]?.title ?? deriveRunTitle(task.description, task.id);
       const git = gitByTask.get(task.id);
       const activeRecheck = shared ? activeRecheckForTask(shared, task) : undefined;
@@ -1713,18 +1722,20 @@ export class MissionControlService {
                   : (activity.get(task.id)?.pulse ?? null),
               }
             : null,
-        ...(shared && task.state === 'failed'
-          ? {
-              failureReason: workerFailure(
-                shared.coordination?.outcomes.find(
-                  (entry) =>
-                    entry.taskId === task.id &&
-                    entry.attempt === task.attempt &&
-                    entry.outcome === 'failed',
-                )?.note,
-              ),
-            }
-          : {}),
+        ...(failureAttention && typeof failureAttention.payload.reason === 'string'
+          ? { failureReason: displayText(failureAttention.payload.reason, 512) }
+          : shared && task.state === 'failed'
+            ? {
+                failureReason: workerFailure(
+                  shared.coordination?.outcomes.find(
+                    (entry) =>
+                      entry.taskId === task.id &&
+                      entry.attempt === task.attempt &&
+                      entry.outcome === 'failed',
+                  )?.note,
+                ),
+              }
+            : {}),
         findingsSummary: findings(reviews),
         decisionsCount: decisionsByTask.get(task.id) ?? 0,
         reviewedSha: gitSha(git?.reviewedSha),

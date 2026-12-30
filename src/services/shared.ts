@@ -146,6 +146,7 @@ import {
   normalizeSharedRole,
 } from '../domain/shared';
 import { workerFailure } from '../domain/worker-failure';
+import { sharedWorkerFailureTransition } from '../domain/shared-worker-retry';
 import { sameTargetIdentity } from '../domain/verification-diff';
 import {
   resolveCommittedTreeSha,
@@ -2850,9 +2851,28 @@ export class SharedService {
     const changes = this.changes(task.crewRunId).filter((change) =>
       change.blocker.affectedTaskIds.includes(task.id),
     );
+    const failureAttention =
+      task.state === 'needs_human'
+        ? this.store.getCrewRecord(
+            this.tenantId,
+            task.crewRunId,
+            'blocker',
+            `shared-worker-failure:${task.id}:${task.attempt}`,
+          )
+        : undefined;
+    const workerAttentionBlocker =
+      failureAttention && typeof failureAttention.payload.reason === 'string' && outcome
+        ? (outcome.blocker ?? {
+            classification: 'execution_failure' as const,
+            reason: failureAttention.payload.reason,
+            affectedTaskIds: [task.id],
+            evidenceDigest: outcome.evidenceDigest,
+          })
+        : undefined;
     const blocker =
       changes.find((change) => change.view.state === 'pending' || change.view.state === 'approved')
         ?.blocker ??
+      workerAttentionBlocker ??
       (task.state === 'needs_human'
         ? changes.filter((change) => change.view.state === 'declined').at(-1)?.blocker
         : undefined) ??
@@ -3417,8 +3437,15 @@ export class SharedService {
     },
     kind: Coordination.SharedAssignmentKind,
     terminal?: 'completed' | 'reviewed',
+    allowSupersededOutcomeReplay = false,
   ): SharedAssignmentContext {
-    return this.leases.currentAssignment(credential, input, kind, terminal);
+    return this.leases.currentAssignment(
+      credential,
+      input,
+      kind,
+      terminal,
+      allowSupersededOutcomeReplay,
+    );
   }
   private renewLease(credential: SharedCredential, input: Coordination.SharedLeaseRenewInput) {
     return this.leases.renewLease(credential, input);
@@ -4704,7 +4731,13 @@ export class SharedService {
     snapshotRequiredChecks?: readonly string[],
     verifiedNoRequiredWorkChecks?: boolean,
   ) {
-    const context = this.currentAssignment(credential, input, 'work', 'completed');
+    const context = this.currentAssignment(
+      credential,
+      input,
+      'work',
+      'completed',
+      input.outcome === 'failed',
+    );
     return this.replay(credential, 'outcome', { ...input, scopeId: context.scope.scopeId }, () => {
       if (context.assignment.state !== 'active')
         throw new PostboxError('STALE_ASSIGNMENT', 'outcome is immutable');
@@ -4783,11 +4816,51 @@ export class SharedService {
       context.coordination.outcomes.push(record);
       context.assignment.state = 'completed';
       context.assignment.updatedAt = now;
+      const failureTransition =
+        input.outcome === 'failed'
+          ? sharedWorkerFailureTransition({
+              attempt: task.attempt,
+              reviewIterationCap: context.run.config.reviewIterationCap,
+              note: input.note,
+              blocker: input.blocker,
+            })
+          : undefined;
       this.store.updateTask({
         ...task,
-        state: input.outcome === 'completed' ? 'completed' : 'failed',
+        state: !failureTransition
+          ? 'completed'
+          : failureTransition.kind === 'retry'
+            ? 'blocked'
+            : 'needs_human',
+        attempt: failureTransition?.attempt ?? task.attempt,
+        claimedBy: failureTransition ? null : task.claimedBy,
         updatedAt: now,
       });
+      if (failureTransition) {
+        // Retain the original outcome and Git/rescue coordinates on their old
+        // attempt. Readiness alone decides whether the new attempt can be offered.
+        for (const invitation of context.coordination.invitations) {
+          if (invitation.taskId === task.id && invitation.state !== 'retired')
+            this.retireInvitation(invitation, 'worker outcome failed');
+        }
+        if (failureTransition.kind !== 'retry') {
+          this.store.putCrewRecord({
+            tenantId: this.tenantId,
+            crewRunId: task.crewRunId,
+            kind: 'blocker',
+            key: `shared-worker-failure:${task.id}:${task.attempt}`,
+            payload: {
+              sharedWorkerFailure: true,
+              taskId: task.id,
+              attempt: task.attempt,
+              assignmentId: context.assignment.assignmentId,
+              reason: failureTransition.reason,
+            },
+            result: { state: 'needs_human' },
+          });
+          context.metadata.waitReason = 'waiting_on_operator_triage';
+        }
+      }
       const member = this.store.getCrewMember(this.tenantId, context.assignment.memberId)!;
       this.store.updateCrewMember({ ...member, state: 'finished', currentActivity: input.outcome });
       if (input.outcome === 'completed') {
@@ -4796,6 +4869,8 @@ export class SharedService {
           ...task,
           state: 'completed',
         });
+      } else {
+        this.refreshReady(credential, context, input.correlationId, 'outcome');
       }
       const activePlanner = context.coordination.assignments.find(
         (a) =>
@@ -5813,7 +5888,7 @@ export class SharedService {
             throw new PostboxError('NOT_FOUND', 'affected task not found');
           if (
             task.attempt !== binding.attempt ||
-            task.state !== 'failed' ||
+            !['failed', 'needs_human'].includes(task.state) ||
             context.coordination.assignments.some(
               (a) => a.taskId === binding.taskId && this.held(a),
             )
