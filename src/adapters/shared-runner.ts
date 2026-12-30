@@ -40,7 +40,6 @@ import {
   type CrossCrewPact,
   type ProjectBlackboardSnapshot,
 } from '../domain/cross-crew';
-import { sharedInitialPlan } from '../domain/taskgraph';
 import type {
   CanonicalSharedRole,
   SharedArtifact,
@@ -126,6 +125,11 @@ import {
 import { CHILD_RESULTS_PROTOCOL_V1 } from '../domain/shared';
 import { allowedFailureCause, workerFailure } from '../domain/worker-failure';
 import { computeCommittedSourceDigest } from './candidate-preservation';
+import {
+  INITIAL_PLAN_FORMAT_FEEDBACK,
+  MAX_INITIAL_PLAN_FEEDBACK_LENGTH,
+  initialPlanFeedback,
+} from './initial-plan-validation';
 
 const PRESERVED_PROVIDER_CHECKS_DIR = 'verification-check-evidence';
 const MAX_PRESERVED_PROVIDER_CHECKS_BYTES = 64 * 1024;
@@ -4483,12 +4487,8 @@ export class SharedRunner {
         slot = undefined;
         if (!job.change && !job.childResults) {
           // Preflight only fresh plans. Never retry a rejected or ambiguous coordinator write.
-          try {
-            const proposal = checked<SharedPlannerProposal>('PlannerProposal', outcome);
-            sharedInitialPlan(proposal.tasks);
-          } catch {
-            return this.correctInitialPlan(job);
-          }
+          const feedback = initialPlanFeedback(outcome);
+          if (feedback) return this.correctInitialPlan(job, feedback);
         }
       }
       job.live = false;
@@ -4584,12 +4584,15 @@ export class SharedRunner {
       }
     }
   }
-  private correctInitialPlan(job: Job) {
+  private correctInitialPlan(job: Job, feedback = INITIAL_PLAN_FORMAT_FEEDBACK) {
     // One shared budget for malformed output, contract errors and invalid graphs.
     // Never log provider text or retry a coordinator write.
     if (job.planCorrectionUsed) throw new Error('Invalid initial plan after correction');
     job.planCorrectionUsed = true;
-    job.guardRetry = { code: 'INVALID_INITIAL_PLAN' };
+    job.guardRetry = {
+      code: 'INVALID_INITIAL_PLAN',
+      feedback: feedback.slice(0, MAX_INITIAL_PLAN_FEEDBACK_LENGTH),
+    };
     this.event('provider_result_rejected', {
       assignmentId: job.assignment.assignmentId,
       code: job.guardRetry.code,
@@ -4732,7 +4735,10 @@ export class SharedRunner {
       instructions,
       ...(assignment.kind === 'planning' && !(job.childResults && !job.change)
         ? [
+            'Return 1..20 tasks. Task limits: description: 1..768 Unicode code points; title: 1..200; key and each dependency/capability ID: 1..128. dependsOn: at most 100 unique IDs; capabilities and reviewCapabilities: at most 32 unique IDs each. All string limits count Unicode code points, not UTF-16 code units.',
             'Optional planning declarations on the proposal and individual tasks: territory (affected repository paths), contracts (shared interface identifiers), and peerRelations (intended relationships with peer runs). Each peerRelations entry requires kind (sequence, deduplicate, partition, or shared_contract) and targetRunId. Omit peerRelations when peer runs have disjoint file territories. Optional taskKeys are proposal-local task keys; omission applies to the whole run. Optional upstreamTaskId is a persisted task ID in the peer run. These declarations express intent only; they do not negotiate or apply a pact.',
+            'At every declaration level, including inside peerRelations, territory: at most 32 entries, each 1..1024 Unicode code points; contracts: at most 32 nonblank strings, each 1..256 Unicode code points. Apply these limits to authored values before normalization or deduplication. Territory entries are repository-relative path prefixes using forward slashes. Reject absolute paths, drive prefixes, backslashes, NUL, .. segments, and glob characters (*, ?, [, ]). Prefixes must identify a nonempty path after removing . and empty segments; ./src//feature/ is allowed and becomes src/feature. Use src/feature to cover that subtree, without a glob.',
+            'Peer relation limits: targetRunId and upstreamTaskId: 1..128 Unicode code points; taskKeys: at most 100 unique IDs, each 1..128 Unicode code points; reason: a nonblank string of 1..2048 Unicode code points. Omit unused optional fields.',
           ]
         : []),
       ...(assignment.kind === 'planning' && !job.change && !job.childResults
@@ -4767,6 +4773,11 @@ export class SharedRunner {
       ...(correction
         ? [
             `The previous turn was rejected with ${correction}. Correct the issue and submit a fresh result for this attempt.`,
+            ...(correction === 'INVALID_INITIAL_PLAN'
+              ? [
+                  `Initial plan validation feedback: ${(correctionFeedback ?? INITIAL_PLAN_FORMAT_FEEDBACK).slice(0, MAX_INITIAL_PLAN_FEEDBACK_LENGTH)}`,
+                ]
+              : []),
             ...(correction === 'WORKER_CHECK_FAILED'
               ? [
                   `Runner verification feedback: ${workerFailure(correctionFeedback).slice(0, MAX_WORKER_CHECK_FEEDBACK_LENGTH)}.`,

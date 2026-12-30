@@ -487,12 +487,13 @@ describe.each(['memory', 'sqlite'] as const)('%s atomic cross-crew planning', (k
     expect(store.getSharedRun(tenantId, 'territory-peer')?.bulletins).toBeUndefined();
   });
 
-  it('accepts a large plan with a bounded milestone while routing through omitted paths', async () => {
+  it('accepts a 20-task plan with a bounded milestone while routing through omitted paths', async () => {
     const h = await setup(adapter(() => ({ kind: 'allow' })));
-    const tasks = Array.from({ length: 25 }, (_, index) =>
+    // Keep the plan at its task bound and exceed the bulletin byte budget with paths.
+    const tasks = Array.from({ length: 19 }, (_, index) =>
       task(`component-${index}`, {
         territory: Array.from(
-          { length: 5 },
+          { length: 7 },
           (_, file) =>
             `src/components/billing/subscriptions/generated/interfaces/customer/account-${String(index).padStart(3, '0')}-field-${file}.ts`,
         ),
@@ -513,7 +514,7 @@ describe.each(['memory', 'sqlite'] as const)('%s atomic cross-crew planning', (k
     const response = await h.submit();
     const metadata = store.getSharedRun(tenantId, 'local')!;
     expect(store.getCrewRun(tenantId, 'local')?.state).toBe('executing');
-    expect(store.listTasks('local')).toHaveLength(26);
+    expect(store.listTasks('local')).toHaveLength(20);
     expect(
       Object.values(metadata.taskLabels)
         .flatMap((label) => label.territory ?? [])
@@ -532,7 +533,7 @@ describe.each(['memory', 'sqlite'] as const)('%s atomic cross-crew planning', (k
     expect(store.getSharedRun(tenantId, 'unrelated')!.bulletins).toBeUndefined();
 
     expect(await h.submit()).toEqual(response);
-    expect(store.listTasks('local')).toHaveLength(26);
+    expect(store.listTasks('local')).toHaveLength(20);
     expect(store.getSharedRun(tenantId, 'last-path-peer')!.bulletins).toEqual(aggregate);
   });
 

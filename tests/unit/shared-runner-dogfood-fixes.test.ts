@@ -618,6 +618,24 @@ describe('shared runner planning and read-only QA prompts', () => {
         'Both fields MUST be [] unless required pool capability IDs are explicitly specified.',
       );
       expect(prompt).toContain('"capabilities":[],"reviewCapabilities":[]');
+      expect(prompt).toContain('1..20 tasks');
+      expect(prompt).toContain('description: 1..768 Unicode code points');
+      expect(prompt).toContain('title: 1..200');
+      expect(prompt).toContain('key and each dependency/capability ID: 1..128');
+      expect(prompt).toContain('dependsOn: at most 100 unique IDs');
+      expect(prompt).toContain('capabilities and reviewCapabilities: at most 32 unique IDs each');
+      expect(prompt).toContain('repository-relative path prefixes using forward slashes');
+      expect(prompt).toContain('absolute paths, drive prefixes, backslashes, NUL, .. segments');
+      expect(prompt).toContain('glob characters (*, ?, [, ])');
+      expect(prompt).toContain('./src//feature/ is allowed and becomes src/feature');
+      expect(prompt).toContain('territory: at most 32 entries, each 1..1024 Unicode code points');
+      expect(prompt).toContain('contracts: at most 32 nonblank strings, each 1..256');
+      expect(prompt).toContain('including inside peerRelations');
+      expect(prompt).toContain('before normalization or deduplication');
+      expect(prompt).toContain('targetRunId and upstreamTaskId: 1..128');
+      expect(prompt).toContain('taskKeys: at most 100 unique IDs, each 1..128');
+      expect(prompt).toContain('reason: a nonblank string of 1..2048');
+      expect(prompt).toContain('All string limits count Unicode code points');
     },
   );
 
