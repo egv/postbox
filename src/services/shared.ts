@@ -3191,8 +3191,17 @@ export class SharedService {
           ? 'Resolve the failed QA checks on the integrated revision.\n' +
             qaFailure.criteriaChecks
               .filter((check) => !check.passed)
-              .map((check) => check.criterion)
-              .concat(qaFailure.findings.map((finding) => finding.title + ': ' + finding.detail))
+              .map((check) => {
+                const evidence = check.evidence?.trim();
+                return evidence ? `${check.criterion}: ${evidence}` : check.criterion;
+              })
+              .concat(
+                qaFailure.findings.map((finding) =>
+                  [finding.severity, finding.filePath, finding.line, finding.title, finding.detail]
+                    .filter(Boolean)
+                    .join(': '),
+                ),
+              )
               .join('\n')
           : '';
     let recheckSourceAttempt: number | undefined;
