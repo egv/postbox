@@ -373,7 +373,7 @@ export class GitHubClient {
           const next = await reader.read();
           if (next.done) break;
           size += next.value.length;
-          if (size > 2 * 1024 * 1024) {
+          if (size > 8 * 1024 * 1024) {
             await reader.cancel();
             throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
           }

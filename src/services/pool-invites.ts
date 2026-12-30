@@ -226,7 +226,7 @@ function githubPublicationRemote({ owner, repository }: SharedRepositoryIdentity
 const TERMINAL_RUN_STATES = new Set(['done', 'failed', 'stopped']);
 const VBUNDLE_GIT_TIMEOUT_MS = 15_000;
 const VBUNDLE_GIT_MAX_STDERR_BYTES = 64 * 1024;
-const VBUNDLE_MAX_FILE_BYTES = 1024 * 1024;
+const VBUNDLE_MAX_FILE_BYTES = 8 * 1024 * 1024;
 const VBUNDLE_MAX_FILES = 10_000;
 const VBUNDLE_LS_TREE_META = /^([0-7]{6}) (blob|tree|commit) ([0-9a-f]{40,64})$/;
 const VBUNDLE_DIFF_META = /^:([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40,64}) ([0-9a-f]{40,64}) ([A-Z])$/;

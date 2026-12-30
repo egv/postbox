@@ -50,7 +50,7 @@ import { gitIsAncestor, optionalGitRef, runGit, runGitBuffer, validSha } from '.
 
 export const CANDIDATE_REF_PREFIX = 'refs/postbox/candidates/';
 const MAX_RECEIPT_BYTES = 16_384;
-const MAX_SOURCE_BYTES = 1024 * 1024;
+export const MAX_SOURCE_BYTES = 8 * 1024 * 1024;
 const MAX_SOURCE_FILES = 10_000;
 const LOCK_WAIT_MS = 5_000;
 const LOCK_POLL_MS = 10;
