@@ -88,6 +88,7 @@ import {
   RetainedWorktreeRecoveryError,
   RetainedWorktreeRefreshRetryError,
   UnsettledWorktreeSlotError,
+  WorktreeIntegrationConflictError,
   WorktreeSlotPool,
   validateWorktreeRemote,
   type WorktreeSlot,
@@ -896,6 +897,13 @@ interface Job {
   pulse?: SlotProgressPulse;
   guardRetry?: { code: CorrectionCode; slot?: WorktreeSlot; feedback?: string };
   peerRepairRecovery?: { conflictingPaths: string[]; rescueRef: string; indexRescueRef: string };
+  peerReworkConflict?: {
+    previousAttempt: number;
+    previousReviewedSha: string;
+    integrationSha: string;
+    paths: string[];
+    reports?: PoolGitStateInput[];
+  };
   workerCheckRepairs?: number;
   planCorrectionUsed?: boolean;
   emptyDeliveryCorrectionUsed?: boolean;
@@ -3806,6 +3814,72 @@ export class SharedRunner {
     return pins;
   }
 
+  private async reportPeerReworkConflict(job: Job): Promise<void> {
+    const conflict = job.peerReworkConflict!;
+    job.admissionDeferred = true;
+    try {
+      if (!conflict.reports) {
+        const state = await this.gitState({
+          ...this.poolSession(),
+          runId: job.assignment.runId,
+          taskId: job.assignment.taskId,
+          correlationId: randomUUID(),
+          action: 'get',
+        });
+        if (!this.executionOpen(job)) return;
+        // A new tip or requirement needs another merge probe, not a stale conflict report.
+        const requirements = state.preparationRequirements ?? [];
+        if (
+          state.run?.integrationSha !== conflict.integrationSha ||
+          requirements.some((entry) => entry.state !== 'confirmed')
+        ) {
+          job.peerReworkConflict = undefined;
+          return;
+        }
+        conflict.reports = requirements.map((entry) => {
+          ensure(entry.satisfiedSha && entry.expectedIntegrationSha, 'peer pins missing');
+          const { assignmentId, processInstanceId, token } = job.assignment;
+          return {
+            ...this.poolSession(),
+            correlationId: job.invitation.correlationId,
+            runId: job.assignment.runId,
+            action: 'conflict_peer',
+            depId: entry.depId,
+            satisfiedSha: entry.satisfiedSha,
+            expectedIntegrationSha: entry.expectedIntegrationSha,
+            conflictingPaths: conflict.paths,
+            rework: {
+              assignmentId,
+              processInstanceId,
+              token,
+              taskId: job.assignment.taskId!,
+              attempt: job.assignment.attempt!,
+              previousAttempt: conflict.previousAttempt,
+              previousReviewedSha: conflict.previousReviewedSha,
+              integrationSha: conflict.integrationSha,
+            },
+          };
+        });
+      }
+      while (conflict.reports.length && this.executionOpen(job)) {
+        await this.gitState(conflict.reports[0]!);
+        conflict.reports.shift();
+      }
+      if (!this.executionOpen(job)) return;
+      job.peerReworkConflict = undefined;
+      this.event('peer_rework_conflict', {
+        assignmentId: job.assignment.assignmentId,
+        paths: conflict.paths,
+      });
+    } catch (error) {
+      // Unknown acknowledgments replay the exact report before trying allocation again.
+      // Changed authority requires fresh discovery rather than replaying obsolete pins.
+      if (error instanceof CoordinatorError && error.code === 'CONFLICT')
+        job.peerReworkConflict = undefined;
+      this.event('peer_preparation_waiting', { assignmentId: job.assignment.assignmentId });
+    }
+  }
+
   private async loadTurnkeyCharter(job: Job, options: TurnkeyRunnerOptions) {
     const { assignment, invitation } = job;
     try {
@@ -3862,10 +3936,15 @@ export class SharedRunner {
     job.admissionDeferred = false;
     job.slotCleanupConfirmed = false;
     let slot = correction?.slot;
+    let rework: Awaited<ReturnType<SharedRunner['turnkeyReworkBase']>> = {};
     let reviewId: string | undefined;
     job.live = true;
     try {
       if (!(await this.canStart(job))) return;
+      if (job.peerReworkConflict) {
+        await this.reportPeerReworkConflict(job);
+        return;
+      }
       const pinned = await this.loadTurnkeyCharter(job, options);
       if (!this.executionOpen(job)) return;
       const runPin = await this.prepareTurnkeyRun(assignment.runId);
@@ -3899,10 +3978,11 @@ export class SharedRunner {
           }
         }
       }
-      const { previousAttempt, previousReviewedSha } =
+      rework =
         assignment.kind === 'work' && target.attempt > 0 && !slot
           ? await this.turnkeyReworkBase(job, target)
           : {};
+      const { previousAttempt, previousReviewedSha } = rework;
       const review =
         assignment.kind === 'review'
           ? await this.turnkeyReviewEvidence(
@@ -4401,6 +4481,23 @@ export class SharedRunner {
     } catch (error) {
       if (error instanceof ReleasedWorktreeSlotError && error.leaseId === slot?.leaseId)
         job.slotCleanupConfirmed = true;
+      if (
+        !slot &&
+        assignment.kind === 'work' &&
+        error instanceof WorktreeIntegrationConflictError &&
+        rework.previousAttempt !== undefined &&
+        rework.previousReviewedSha &&
+        this.executionOpen(job)
+      ) {
+        job.peerReworkConflict = {
+          previousAttempt: rework.previousAttempt,
+          previousReviewedSha: rework.previousReviewedSha,
+          integrationSha: error.integration.integrationSha,
+          paths: error.integration.paths,
+        };
+        await this.reportPeerReworkConflict(job);
+        return;
+      }
       if (!slot && error instanceof RequiredPeerHistoryError && this.executionOpen(job)) {
         job.admissionDeferred = true;
         this.event('peer_preparation_waiting', { assignmentId: assignment.assignmentId });

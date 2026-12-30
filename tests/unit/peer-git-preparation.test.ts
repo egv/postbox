@@ -12,7 +12,7 @@ import type { SharedRunContext } from '../../src/services/shared/shared-context'
 import { PoolInvitesService } from '../../src/services/pool-invites';
 import { SqliteStore } from '../../src/store/sqlite/sqlite-store';
 import type { Store } from '../../src/store/store';
-import { coordinationHarness } from '../helpers/shared-026.coordination';
+import { coordinationHarness, type Assignment } from '../helpers/shared-026.coordination';
 import { envelope, tenant, tokens } from '../helpers/shared-026';
 
 const cleanup: Array<() => unknown | Promise<unknown>> = [];
@@ -135,7 +135,184 @@ async function fixture(kind: 'memory' | 'sqlite') {
   };
 }
 
+async function reworkFixture(kind: 'memory' | 'sqlite') {
+  const f = await fixture(kind);
+  await f.transition('prepare_peer');
+  f.publish(f.merged);
+  await f.transition('confirm_peer', { integratedSha: f.merged });
+  const workClaim = await f.h.claim('a', (await f.h.inbox('a', 'worker'))[0]!, 'original-work');
+  expect(workClaim.status).toBe(200);
+  const work = workClaim.body as unknown as Assignment;
+  const outcome = await f.h.outcomeInput(work);
+  expect((await f.h.request('outcome', outcome, tokens.contributor)).status).toBe(200);
+  f.h.store.upsertTaskAttemptGit({
+    tenantId: tenant,
+    crewRunId: f.h.runId,
+    taskId: f.h.ids.a,
+    attempt: 0,
+    baseSha: f.base,
+    reviewedSha: f.concurrent,
+    integratedSha: null,
+    rescueRef: null,
+    updatedAt: f.h.clock.now().toISOString(),
+  });
+  f.h.store.putAttemptSource(tenant, f.h.runId, f.h.ids.a, 0, {
+    assignmentId: work.assignmentId,
+    sourceDigest: outcome.sourceDigest,
+  });
+  const review = await f.h.claim('b', (await f.h.inbox('b', 'reviewer'))[0]!, 'original-review');
+  expect(review.status).toBe(200);
+  expect(
+    (
+      await f.h.request(
+        'review',
+        await f.h.reviewInput(review.body as unknown as Assignment, 'NEEDS_WORK'),
+        tokens.other,
+      )
+    ).status,
+  ).toBe(200);
+  const next = await f.h.claim('a', (await f.h.inbox('a', 'worker'))[0]!, 'rework');
+  expect(next.status).toBe(200);
+  const assignment = next.body as unknown as Assignment;
+  const rework = {
+    assignmentId: assignment.assignmentId,
+    processInstanceId: assignment.processInstanceId,
+    token: assignment.token,
+    taskId: assignment.taskId!,
+    attempt: assignment.attempt!,
+    previousAttempt: 0,
+    previousReviewedSha: f.concurrent,
+    integrationSha: f.merged,
+  };
+  const conflict = (changes: Partial<typeof rework> = {}, paths = ['src/change.ts']) =>
+    f.transition('conflict_peer', { rework: { ...rework, ...changes }, conflictingPaths: paths });
+  return { ...f, rework, conflict };
+}
+
 describe.each(['memory', 'sqlite'] as const)('%s peer Git preparation coordinator', (kind) => {
+  it('records a reviewed rework conflict once while preserving confirmed peer history and worker outcomes', async () => {
+    const f = await reworkFixture(kind);
+    const pin = f.h.store.getRunGitState(tenant, f.h.runId);
+    const outcomes = structuredClone(
+      f.h.store.getSharedRun(tenant, f.h.runId)!.coordination!.outcomes,
+    );
+    const signal = vi.spyOn(f.h.services.wakeup, 'signal');
+    const result = await f.conflict();
+    expect(result.preparationRequirements).toMatchObject([{ state: 'confirmed' }]);
+    const metadata = f.h.store.getSharedRun(tenant, f.h.runId)!;
+    expect(Object.keys(metadata.reconciliation!.decisions)).toEqual([
+      expect.stringContaining(`git-preparation-rework:${f.dependency.depId}:${f.h.ids.a}:1:`),
+    ]);
+    expect(Object.values(metadata.reconciliation!.decisions)[0]).toContain('src/change.ts');
+    expect(metadata.pendingBulletins).toMatchObject([
+      { kind: 'merge_conflict_detected', paths: ['src/change.ts'] },
+    ]);
+    expect(signal).toHaveBeenCalledWith(metadata.coordination!.coordinatorActorId);
+    f.h.clock.advanceMs(1000);
+    f.h.store.putCrossCrewDependency({ ...f.dependency, updatedAt: f.h.clock.now().toISOString() });
+    expect(await f.conflict()).toEqual(result);
+    expect(f.h.store.getSharedRun(tenant, f.h.runId)!.pendingBulletins).toEqual(
+      metadata.pendingBulletins,
+    );
+    expect(f.h.store.getSharedRun(tenant, f.h.runId)!.coordination!.outcomes).toEqual(outcomes);
+    expect(f.h.store.getRunGitState(tenant, f.h.runId)).toEqual(pin);
+    expect(f.h.store.getTask(tenant, f.h.ids.a)).toMatchObject({ state: 'claimed', attempt: 1 });
+    await expect(f.conflict({}, ['different.ts'])).rejects.toMatchObject({ code: 'CONFLICT' });
+  });
+
+  it('replays a reviewed rework conflict after completed planning requires operator triage', async () => {
+    const f = await reworkFixture(kind);
+    f.h.publishFixtureWork('existing-work');
+    const invitation = (await f.h.inbox('b', 'worker')).find(
+      (entry) => entry.taskId === `${f.h.runId}:existing-work`,
+    );
+    expect(invitation).toBeDefined();
+    f.h.store.putSharedRun({
+      ...f.h.store.getSharedRun(tenant, f.h.runId)!,
+      planningState: 'complete',
+      deliveryPr: {
+        runId: f.h.runId,
+        prNumber: 42,
+        prUrl: 'https://github.com/owner/repo/pull/42',
+        headBranch: `postbox/run-${f.h.runId}`,
+        headSha: f.merged,
+        baseBranch: 'main',
+        updatedAt: f.h.clock.now().toISOString(),
+      },
+    });
+    const result = await f.conflict();
+    const metadata = f.h.store.getSharedRun(tenant, f.h.runId)!;
+    expect(metadata.waitReason).toBe('waiting_on_operator_triage');
+    expect(metadata.ownerNeeded).toBe(true);
+    expect(Object.keys(metadata.reconciliation!.decisions)).toEqual([
+      expect.stringContaining(`git-preparation-rework:${f.dependency.depId}:${f.h.ids.a}:1:`),
+    ]);
+    expect(Object.values(metadata.reconciliation!.decisions)[0]).toContain('operator recovery');
+    const internal = f.h.services.shared! as unknown as {
+      reconcileVerificationOwnerNeededInTx(metadata: SharedRunRecord): boolean;
+    };
+    f.h.store.transaction(() => {
+      expect(internal.reconcileVerificationOwnerNeededInTx(metadata)).toBe(false);
+      expect(metadata.ownerNeeded).toBe(true);
+      f.h.store.putSharedRun(metadata);
+    });
+    // The operator hold also fences invitations fetched before the rework conflict.
+    const claim = await f.h.claim('b', invitation!, 'held-rework-claim');
+    expect(claim.status, JSON.stringify(claim.body)).toBe(403);
+    expect(claim.body).toMatchObject({ code: 'FORBIDDEN' });
+    expect(f.h.store.getTask(tenant, invitation!.taskId!)?.state).toBe('ready');
+    expect(f.h.store.getSharedRun(tenant, f.h.runId)?.ownerNeeded).toBe(true);
+    expect(await f.conflict()).toEqual(result);
+    expect(f.h.store.getSharedRun(tenant, f.h.runId)!.pendingBulletins).toEqual(
+      metadata.pendingBulletins,
+    );
+  });
+
+  it('fences reviewed rework conflict reports against current assignment, source, tip and dependency authority', async () => {
+    const f = await reworkFixture(kind);
+    await f.conflict();
+    const before = structuredClone(f.h.store.getSharedRun(tenant, f.h.runId));
+    for (const changes of [
+      { assignmentId: 'stale' },
+      { processInstanceId: 'stale' },
+      { token: 'z'.repeat(43) },
+      { taskId: f.h.ids.b },
+      { attempt: 2 },
+      { previousAttempt: 1 },
+      { previousReviewedSha: f.base },
+      { integrationSha: f.downstream },
+    ])
+      await expect(f.conflict(changes)).rejects.toMatchObject({
+        code: expect.stringMatching(/CONFLICT|STALE_ASSIGNMENT/),
+      });
+    f.h.store.putCrossCrewDependency({
+      ...f.dependency,
+      depId: 'unrelated',
+      dependentTaskId: f.h.ids.b,
+    });
+    const pin = f.h.store.getRunGitState(tenant, f.h.runId)!;
+    f.h.store.upsertRunGitState({
+      ...pin,
+      peerPreparations: [
+        ...pin.peerPreparations!,
+        { ...pin.peerPreparations![0]!, depId: 'unrelated' },
+      ],
+    });
+    await expect(
+      f.transition('conflict_peer', {
+        depId: 'unrelated',
+        rework: f.rework,
+        conflictingPaths: ['src/change.ts'],
+      }),
+    ).rejects.toMatchObject({ code: 'CONFLICT' });
+    f.h.store.upsertRunGitState({
+      ...f.h.store.getRunGitState(tenant, f.h.runId)!,
+      integrationSha: f.concurrent,
+    });
+    await expect(f.conflict()).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect(f.h.store.getSharedRun(tenant, f.h.runId)).toEqual(before);
+  });
+
   it('prepares a late peer dependency for a done run with an open delivery PR without reopening work', async () => {
     const f = await fixture(kind);
     f.h.store.putCrossCrewDependency({ ...f.dependency, state: 'waiting' });

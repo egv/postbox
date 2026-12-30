@@ -340,132 +340,143 @@ describe.each(['memory', 'sqlite'] as const)('%s review and bounded progress lea
       { assignmentId: planner.assignmentId, state: 'active' },
     ]);
   });
-  it('renews standby beyond four hours while workers and QA make progress', async () => {
-    h = await coordinationHarness(kind, true, { inProcess: true });
-    Object.assign(h.shared, { leasePolicy: { noProgressMs: 60_000 } });
-    const planner = await plannedPlanner(h);
-    const workClaim = await h.claim('a', (await h.inbox('a', 'worker'))[0]!, 'worker');
-    expect(workClaim.status).toBe(200);
-    const work = workClaim.body as unknown as Assignment;
-    let plannerRevision = 0;
-    let renewedPlanner = planner;
-    const progressFor = async (
-      iterations: number,
-      input: Record<string, unknown>,
-      token: string,
-      continuousDeadlineAt: string,
-    ) => {
-      for (let i = 0; i < iterations; i++) {
-        h!.clock.advanceMs(45_000);
-        await heartbeatHosts(h!, 'long-host-' + plannerRevision);
-        const renewed = await h!.request(
-          'lease_renew',
-          renewal(planner, 'long-planner-' + plannerRevision, plannerRevision),
-          tokens.contributor,
-        );
-        expect(renewed.status, JSON.stringify(renewed.body)).toBe(200);
-        renewedPlanner = renewed.body as unknown as Assignment;
-        plannerRevision++;
-        const progress = await h!.request(
-          'lease_renew',
-          {
-            ...input,
-            ...envelope('long-progress-' + plannerRevision),
-            expectedLeaseRevision: i,
-            renewSequence: i + 1,
-            progressSequence: i + 1,
-            progressDigest: hash('checkpoint-' + plannerRevision),
-            processState: 'running',
-          },
-          token,
-        );
-        expect(progress.status, JSON.stringify(progress.body)).toBe(200);
-        expect(progress.body.continuousDeadlineAt).toBe(continuousDeadlineAt);
-      }
-    };
+  it.each([false, true])(
+    'renews standby beyond four hours with advancing planner=%s',
+    async (advancingPlanner) => {
+      h = await coordinationHarness(kind, true, { inProcess: true });
+      Object.assign(h.shared, { leasePolicy: { noProgressMs: 60_000 } });
+      const planner = await plannedPlanner(h);
+      const workClaim = await h.claim('a', (await h.inbox('a', 'worker'))[0]!, 'worker');
+      expect(workClaim.status).toBe(200);
+      const work = workClaim.body as unknown as Assignment;
+      let plannerRevision = 0;
+      let renewedPlanner = planner;
+      const progressFor = async (
+        iterations: number,
+        input: Record<string, unknown>,
+        token: string,
+        continuousDeadlineAt: string,
+      ) => {
+        for (let i = 0; i < iterations; i++) {
+          h!.clock.advanceMs(45_000);
+          await heartbeatHosts(h!, 'long-host-' + plannerRevision);
+          const renewed = await h!.request(
+            'lease_renew',
+            {
+              ...renewal(planner, 'long-planner-' + plannerRevision, plannerRevision),
+              ...(advancingPlanner
+                ? {
+                    progressSequence: plannerRevision + 1,
+                    progressDigest: hash('planner-checkpoint-' + plannerRevision),
+                  }
+                : {}),
+            },
+            tokens.contributor,
+          );
+          expect(renewed.status, JSON.stringify(renewed.body)).toBe(200);
+          renewedPlanner = renewed.body as unknown as Assignment;
+          plannerRevision++;
+          const progress = await h!.request(
+            'lease_renew',
+            {
+              ...input,
+              ...envelope('long-progress-' + plannerRevision),
+              expectedLeaseRevision: i,
+              renewSequence: i + 1,
+              progressSequence: i + 1,
+              progressDigest: hash('checkpoint-' + plannerRevision),
+              processState: 'running',
+            },
+            token,
+          );
+          expect(progress.status, JSON.stringify(progress.body)).toBe(200);
+          expect(progress.body.continuousDeadlineAt).toBe(continuousDeadlineAt);
+        }
+      };
 
-    await progressFor(
-      240,
-      renewal(work, 'worker-progress'),
-      tokens.contributor,
-      work.continuousDeadlineAt,
-    );
-    const outcome = await h.outcomeInput(work);
-    for (const artifact of outcome.artifacts) artifact.shareWithTaskIds = [work.taskId!];
-    expect((await h.request('outcome', outcome, tokens.contributor)).status).toBe(200);
-    // Seed the integration-to-QA boundary; exercise actual QA claim and lease authority.
-    h.shared.credentials[2]!.roles.push('qa');
-    const grant = h.store.getSharedGrant(tenant, 'scope', 'pool-b')!;
-    grant.roles.push('qa');
-    h.store.putSharedGrant(grant);
-    const session = h.store.getSharedSession(tenant, String(h.b.sessionId))!;
-    session.roles.push('qa');
-    h.store.putSharedSession(session);
-    const run = h.store.getSharedRun(tenant, h.runId)!;
-    run.stage = 'in_qa';
-    run.qaState = 'in_qa';
-    run.qaAttempt = 0;
-    run.reviewedIntegrationSha = 'a'.repeat(40);
-    run.coordination!.invitations.push({
-      messageId: 'long-qa-invitation',
-      mailboxActorId: h.store.getSharedScope(tenant, 'scope')!.mailboxes!.reviewer,
-      kind: 'qa',
-      state: 'active',
-      eligibilityGeneration: 0,
-      attempt: 0,
-      reviewedIntegrationSha: run.reviewedIntegrationSha,
-    });
-    h.store.putSharedRun(run);
-    const qa = await h.request(
-      'claim',
-      {
-        ...envelope('long-qa-claim'),
-        runId: h.runId,
-        sessionId: h.b.sessionId,
-        generation: h.b.generation,
+      await progressFor(
+        240,
+        renewal(work, 'worker-progress'),
+        tokens.contributor,
+        work.continuousDeadlineAt,
+      );
+      const outcome = await h.outcomeInput(work);
+      for (const artifact of outcome.artifacts) artifact.shareWithTaskIds = [work.taskId!];
+      expect((await h.request('outcome', outcome, tokens.contributor)).status).toBe(200);
+      // Seed the integration-to-QA boundary; exercise actual QA claim and lease authority.
+      h.shared.credentials[2]!.roles.push('qa');
+      const grant = h.store.getSharedGrant(tenant, 'scope', 'pool-b')!;
+      grant.roles.push('qa');
+      h.store.putSharedGrant(grant);
+      const session = h.store.getSharedSession(tenant, String(h.b.sessionId))!;
+      session.roles.push('qa');
+      h.store.putSharedSession(session);
+      const run = h.store.getSharedRun(tenant, h.runId)!;
+      run.stage = 'in_qa';
+      run.qaState = 'in_qa';
+      run.qaAttempt = 0;
+      run.reviewedIntegrationSha = 'a'.repeat(40);
+      run.coordination!.invitations.push({
+        messageId: 'long-qa-invitation',
+        mailboxActorId: h.store.getSharedScope(tenant, 'scope')!.mailboxes!.reviewer,
         kind: 'qa',
-        expectedAttempt: 0,
-        expectedIntegrationSha: run.reviewedIntegrationSha,
-        invitationMessageId: 'long-qa-invitation',
-        processInstanceId: 'long-qa-process',
-      },
-      tokens.other,
-    );
-    expect(qa.status, JSON.stringify(qa.body)).toBe(200);
-    await progressFor(
-      120,
-      {
-        runId: h.runId,
-        sessionId: h.b.sessionId,
-        generation: h.b.generation,
-        assignmentId: qa.body.assignmentId,
-        token: qa.body.token,
-        processInstanceId: qa.body.processInstanceId,
-        kind: 'qa',
+        state: 'active',
+        eligibilityGeneration: 0,
         attempt: 0,
-        expectedIntegrationSha: run.reviewedIntegrationSha,
-      },
-      tokens.other,
-      String(qa.body.continuousDeadlineAt),
-    );
-    const now = h.clock.now().getTime();
-    expect(now).toBeGreaterThan(Date.parse(planner.continuousDeadlineAt));
-    expect(renewedPlanner.noProgressDeadlineAt).toBe(new Date(now + 60_000).toISOString());
-    expect(renewedPlanner.continuousDeadlineAt).toBe(new Date(now + 14_400_000).toISOString());
-    expect(renewedPlanner.leaseExpiresAt).toBe(new Date(now + 60_000).toISOString());
-    const stored = h.store.getSharedRun(tenant, h.runId)!;
-    expect(stored.planningState).toBe('planned');
-    expect(
-      stored.coordination!.assignments.find((a) => a.assignmentId === planner.assignmentId),
-    ).toMatchObject({
-      state: 'active',
-      progressSequence: 0,
-      leaseRevision: 360,
-      noProgressDeadlineAt: renewedPlanner.noProgressDeadlineAt,
-      continuousDeadlineAt: renewedPlanner.continuousDeadlineAt,
-    });
-    expect(stored.coordination!.quarantines).toEqual([]);
-  });
+        reviewedIntegrationSha: run.reviewedIntegrationSha,
+      });
+      h.store.putSharedRun(run);
+      const qa = await h.request(
+        'claim',
+        {
+          ...envelope('long-qa-claim'),
+          runId: h.runId,
+          sessionId: h.b.sessionId,
+          generation: h.b.generation,
+          kind: 'qa',
+          expectedAttempt: 0,
+          expectedIntegrationSha: run.reviewedIntegrationSha,
+          invitationMessageId: 'long-qa-invitation',
+          processInstanceId: 'long-qa-process',
+        },
+        tokens.other,
+      );
+      expect(qa.status, JSON.stringify(qa.body)).toBe(200);
+      await progressFor(
+        120,
+        {
+          runId: h.runId,
+          sessionId: h.b.sessionId,
+          generation: h.b.generation,
+          assignmentId: qa.body.assignmentId,
+          token: qa.body.token,
+          processInstanceId: qa.body.processInstanceId,
+          kind: 'qa',
+          attempt: 0,
+          expectedIntegrationSha: run.reviewedIntegrationSha,
+        },
+        tokens.other,
+        String(qa.body.continuousDeadlineAt),
+      );
+      const now = h.clock.now().getTime();
+      expect(now).toBeGreaterThan(Date.parse(planner.continuousDeadlineAt));
+      expect(renewedPlanner.noProgressDeadlineAt).toBe(new Date(now + 60_000).toISOString());
+      expect(renewedPlanner.continuousDeadlineAt).toBe(new Date(now + 14_400_000).toISOString());
+      expect(renewedPlanner.leaseExpiresAt).toBe(new Date(now + 60_000).toISOString());
+      const stored = h.store.getSharedRun(tenant, h.runId)!;
+      expect(stored.planningState).toBe('planned');
+      expect(
+        stored.coordination!.assignments.find((a) => a.assignmentId === planner.assignmentId),
+      ).toMatchObject({
+        state: 'active',
+        progressSequence: advancingPlanner ? 360 : 0,
+        leaseRevision: 360,
+        noProgressDeadlineAt: renewedPlanner.noProgressDeadlineAt,
+        continuousDeadlineAt: renewedPlanner.continuousDeadlineAt,
+      });
+      expect(stored.coordination!.quarantines).toEqual([]);
+    },
+  );
   it.each(['running', 'claimed', 'pending prerequisite', 'approved change'] as const)(
     'stops extending the continuous budget when standby returns to %s planning',
     async (activity) => {

@@ -7,8 +7,8 @@ export function peerPreparationNeedsOperator(metadata: SharedRunRecord): boolean
   return (
     metadata.ownerNeeded === true &&
     metadata.waitReason === 'waiting_on_operator_triage' &&
-    Object.keys(metadata.reconciliation?.decisions ?? {}).some((key) =>
-      key.startsWith('git-preparation:'),
+    Object.keys(metadata.reconciliation?.decisions ?? {}).some(
+      (key) => key.startsWith('git-preparation:') || key.startsWith('git-preparation-rework:'),
     )
   );
 }
