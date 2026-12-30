@@ -187,6 +187,52 @@ const contributorSession = {
   sessionId: id,
   generation: counter,
 };
+const assignmentFailureClass = Type.Union([
+  Type.Literal('execution_rejected'),
+  Type.Literal('invalid_result'),
+  Type.Literal('workspace_unavailable'),
+]);
+const reviewFailureTarget = {
+  kind: Type.Literal('review'),
+  taskId: id,
+  attempt: counter,
+  sourceDigest: digest,
+  checksDigest: digest,
+};
+const qaFailureTarget = {
+  kind: Type.Literal('qa'),
+  qaAttempt: counter,
+  reviewedIntegrationSha: gitSha,
+};
+const assignmentFailureAuthority = {
+  ...contributorSession,
+  ...assignmentLease,
+  requestId: id,
+  runId: id,
+  localCessationConfirmed: Type.Literal(true),
+  failureClass: assignmentFailureClass,
+};
+const assignmentFailureSchema = Type.Union(
+  [
+    Type.Object({ ...assignmentFailureAuthority, ...reviewFailureTarget }, closed),
+    Type.Object({ ...assignmentFailureAuthority, ...qaFailureTarget }, closed),
+  ],
+  { type: 'object' },
+);
+const assignmentFailureResult = {
+  assignmentId: id,
+  requestId: id,
+  replacementInvitationMessageId: id,
+  retryCost: Type.Literal(0),
+  failureClass: assignmentFailureClass,
+};
+const assignmentFailureResultSchema = Type.Union([
+  Type.Object({ ...assignmentFailureResult, ...reviewFailureTarget }, closed),
+  Type.Object({ ...assignmentFailureResult, ...qaFailureTarget }, closed),
+]);
+export type PoolAssignmentFailureInput = Static<typeof assignmentFailureSchema>;
+export type PoolAssignmentFailureResult = Static<typeof assignmentFailureResultSchema>;
+
 const planningAuthorityInput = Type.Object({ ...contributorSession, runId: id }, closed);
 const planningAuthorityOutput = Type.Object(
   { scopeId: id, runId: id, acceptedDesignReceiptId: Type.Union([id, Type.Null()]) },
@@ -232,9 +278,46 @@ const runCharterOutput = Type.Object(
   closed,
 );
 export type PoolRunCharterResult = Static<typeof runCharterOutput>;
+const peerPreparationIdentity = {
+  ...gitStateRun,
+  depId: id,
+  satisfiedSha: gitSha,
+  expectedIntegrationSha: gitSha,
+};
+const peerPreparationConflictingPaths = Type.Array(Type.String({ minLength: 1, maxLength: 4096 }), {
+  minItems: 1,
+  maxItems: 1000,
+  uniqueItems: true,
+});
 const gitStateInput = Type.Union(
   [
-    Type.Object({ ...gitStateRun, action: Type.Literal('get') }, closed),
+    Type.Object({ ...gitStateRun, action: Type.Literal('get'), taskId: Type.Optional(id) }, closed),
+    Type.Object({ ...peerPreparationIdentity, action: Type.Literal('prepare_peer') }, closed),
+    Type.Object(
+      { ...peerPreparationIdentity, action: Type.Literal('confirm_peer'), integratedSha: gitSha },
+      closed,
+    ),
+    Type.Object(
+      {
+        ...peerPreparationIdentity,
+        action: Type.Literal('conflict_peer'),
+        conflictingPaths: peerPreparationConflictingPaths,
+        rework: Type.Optional(
+          Type.Object(
+            {
+              ...assignmentLease,
+              taskId: id,
+              attempt: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
+              previousAttempt: counter,
+              previousReviewedSha: gitSha,
+              integrationSha: gitSha,
+            },
+            closed,
+          ),
+        ),
+      },
+      closed,
+    ),
     Type.Object(
       {
         ...gitStateRun,
@@ -267,9 +350,41 @@ const sharedArtifact = Type.Object(
   },
   closed,
 );
+const peerPreparationRequirement = Type.Object(
+  {
+    depId: id,
+    upstreamRunId: id,
+    dependentTaskId: Type.Optional(id),
+    satisfiedSha: Type.Optional(gitSha),
+    satisfiedBranch: Type.Optional(Type.String({ minLength: 1, maxLength: 255 })),
+    expectedIntegrationSha: Type.Optional(gitSha),
+    state: Type.Union([
+      Type.Literal('required'),
+      Type.Literal('prepared'),
+      Type.Literal('confirmed'),
+      Type.Literal('conflict'),
+    ]),
+    integratedSha: Type.Optional(gitSha),
+    conflictingPaths: Type.Optional(peerPreparationConflictingPaths),
+  },
+  closed,
+);
+export type PoolPeerPreparationRequirement = Static<typeof peerPreparationRequirement>;
 const gitStateOutput = Type.Object(
   {
-    run: Type.Union([Type.Object(gitRunPin, closed), Type.Null()]),
+    run: Type.Union([
+      Type.Object(
+        {
+          ...gitRunPin,
+          integrationBranch: Type.Optional(Type.String({ minLength: 1, maxLength: 255 })),
+          integrationSha: Type.Optional(gitSha),
+        },
+        closed,
+      ),
+      Type.Null(),
+    ]),
+    preparationRequirements: Type.Optional(Type.Array(peerPreparationRequirement)),
+    previousAttempt: Type.Optional(Type.Union([counter, Type.Null()])),
     previousReviewedSha: Type.Union([gitSha, Type.Null()]),
     previousEvidence: Type.Union([
       Type.Object({ sourceDigest: digest, artifacts: Type.Array(sharedArtifact) }, closed),
@@ -636,6 +751,15 @@ export const poolInviteContract = {
     inputSchema: quotaReleaseSchema,
     outputSchema: quotaReleaseResultSchema,
   },
+  assignmentFailure: {
+    method: 'POST',
+    path: '/v1/shared/assignment-failure',
+    tool: 'postbox_pool_assignment_failure',
+    description:
+      'Release a locally rejected review or QA assignment after its execution has stopped.',
+    inputSchema: assignmentFailureSchema,
+    outputSchema: assignmentFailureResultSchema,
+  },
   planningAuthority: {
     method: 'POST',
     path: '/v1/shared/planning-authority',
@@ -649,7 +773,7 @@ export const poolInviteContract = {
     path: '/v1/shared/git-state',
     tool: 'postbox_pool_git_state',
     description:
-      'Read or verify a run Git base and resolve task commits under an active work lease.',
+      'Read a run Git base, discover and prepare peer dependencies before work claims, or resolve task commits under an active work lease.',
     inputSchema: gitStateInput,
     outputSchema: gitStateOutput,
   },

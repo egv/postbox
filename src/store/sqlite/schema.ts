@@ -281,6 +281,7 @@ CREATE TABLE IF NOT EXISTS run_git_state (
   integration_branch TEXT NOT NULL,
   integration_sha TEXT NOT NULL,
   charter_sha256 TEXT,
+  peer_preparations TEXT,
   updated_at TEXT NOT NULL,
   PRIMARY KEY (tenant_id, crew_run_id)
 );
@@ -745,6 +746,8 @@ function migrateColumns(db: Database): void {
   const gitColumns = db.prepare<[], { name: string }>('PRAGMA table_info(run_git_state)').all();
   if (!gitColumns.some(({ name }) => name === 'charter_sha256'))
     db.exec('ALTER TABLE run_git_state ADD COLUMN charter_sha256 TEXT');
+  if (!gitColumns.some(({ name }) => name === 'peer_preparations'))
+    db.exec('ALTER TABLE run_git_state ADD COLUMN peer_preparations TEXT');
 }
 
 function migrateSharedProjections(db: Database): SharedJsonColumns {

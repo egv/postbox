@@ -184,6 +184,7 @@ describe('3A.1 projected child subtask issue auto-closing on delivery PR', () =>
         github: () => githubStub,
         accepted: () => true,
         held: () => false,
+        fenceAssignment: vi.fn(),
         outcomeFor: () => undefined,
         decisionsDigest: () => [],
         effectiveQaStage: () => 'off',

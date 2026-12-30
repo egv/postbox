@@ -7,6 +7,7 @@ import type { CrossCrewDependency, CrossCrewPact } from '../../src/domain/cross-
 import type {
   DeliveryPullRequest,
   SharedAssignmentRecord,
+  SharedBulletinBatchIdentity,
   SharedConfiguration,
   SharedCredential,
   SharedOperation,
@@ -16,8 +17,14 @@ import type {
   SharedScopeRecord,
 } from '../../src/domain/shared';
 import type { CrewRun, Task } from '../../src/domain/types';
+import type { PeerGitPreparation } from '../../src/domain/wave1-types';
 import { buildServices } from '../../src/services/container';
+import { PoolInvitesService } from '../../src/services/pool-invites';
 import type { SharedRunContext } from '../../src/services/shared/shared-context';
+import {
+  blockingCrossCrewDependencies,
+  pendingPeerPreparations,
+} from '../../src/services/shared/shared-cross-crew-dependencies';
 import { SharedCrossCrewRuntime } from '../../src/services/shared/shared-cross-crew-runtime';
 import { MemoryStore } from '../../src/store/memory';
 import { SqliteStore } from '../../src/store/sqlite/sqlite-store';
@@ -372,10 +379,9 @@ function assertReady(h: Harness, runId = 'dependent', taskId = 'dependent:task-0
   expect(h.store.getTask(tenantId, taskId)?.state).toBe('ready');
   const persisted = h.store.getSharedRun(tenantId, runId)!;
   expect(persisted.waitReason).toBe('none');
-  expect(persisted.coordination!.invitations).toEqual([
-    expect.objectContaining({ kind: 'work', taskId, state: 'active' }),
-  ]);
-  const invitation = persisted.coordination!.invitations[0]!;
+  const invitations = persisted.coordination!.invitations.filter((row) => row.kind === 'work');
+  expect(invitations).toEqual([expect.objectContaining({ kind: 'work', taskId, state: 'active' })]);
+  const invitation = invitations[0]!;
   expect(h.store.getMessage(tenantId, invitation.messageId)?.body).toMatchObject({
     kind: 'work_available',
     runId,
@@ -446,6 +452,223 @@ describe.each(['memory', 'sqlite'] as const)(
       };
     }
 
+    function completedDelivery(h: Harness) {
+      const local = store.getSharedRun(tenantId, 'local')!;
+      const priorPlanner: SharedAssignmentRecord = {
+        ...local.coordination!.assignments[0]!,
+        assignmentId: 'completed-planner',
+        runId: 'dependent',
+        state: 'completed',
+      };
+      store.putSharedRun({ ...local, coordination: { ...local.coordination!, assignments: [] } });
+      const metadata = h.seedRun('dependent', { taskCount: 1, terminal: true });
+      metadata.planningState = 'complete';
+      metadata.stage = 'delivered';
+      metadata.waitReason = 'none';
+      metadata.coordination!.assignments = [priorPlanner];
+      metadata.deliveryPr = deliveryPr({
+        runId: 'dependent',
+        headBranch: 'postbox/run-dependent',
+        mergedAt: undefined,
+        mergeCommitSha: undefined,
+      });
+      store.putSharedRun(metadata);
+      store.updateTask({ ...store.getTask(tenantId, 'dependent:task-0')!, state: 'completed' });
+      store.upsertRunGitState({
+        tenantId,
+        crewRunId: 'dependent',
+        baseBranch: 'main',
+        baseSha: '0'.repeat(40),
+        integrationBranch: 'postbox/run-dependent',
+        integrationSha: 'a'.repeat(40),
+        updatedAt: h.clock.now().toISOString(),
+      });
+      const inbox = () =>
+        h.service.execute('inbox', token, {
+          contractVersion: '1.0',
+          correlationId: 'late-delivery-preparation',
+          scopeId: 'scope',
+          sessionId: h.input.sessionId,
+          generation: h.input.generation,
+          role: 'planner',
+          waitMs: 0,
+          limit: 100,
+        }) as Promise<{
+          deliveries: Array<{
+            runId: string;
+            kind: string;
+            messageId: string;
+            bulletinBatch: SharedBulletinBatchIdentity;
+          }>;
+        }>;
+      return {
+        priorPlanner,
+        tasks: store.listTasks('dependent'),
+        read: () => store.getSharedRun(tenantId, 'dependent')!,
+        inbox,
+      };
+    }
+
+    it('schedules preparation for a completed open delivery when its late upstream is already done', async () => {
+      const h = await setup();
+      const f = completedDelivery(h);
+      setUpstream(h, 'done', { deliveryPr: deliveryPr() });
+      store.putCrossCrewDependency(dependency({ gitMode: 'rebase_onto_peer' }));
+      h.refresh();
+      expect(store.getCrossCrewDependency(tenantId, 'scope', 'dependency')).toMatchObject({
+        state: 'satisfied',
+        satisfiedBranch: 'main',
+        satisfiedSha: 'b'.repeat(40),
+      });
+      expect(store.getCrewRun(tenantId, 'dependent')?.state).toBe('executing');
+      expect(f.read()).toMatchObject({
+        planningState: 'complete',
+        waitReason: 'waiting_on_peer_run',
+        pendingBulletins: [
+          expect.objectContaining({ sourceRunId: 'peer', targetRunId: 'dependent' }),
+        ],
+        coordination: {
+          invitations: [expect.objectContaining({ kind: 'coordination', state: 'active' })],
+          assignments: [f.priorPlanner],
+        },
+      });
+      const bulletin = f.read().pendingBulletins![0]!;
+      expect(bulletin.summary).toContain('dependency');
+      expect(bulletin.summary).toContain('b'.repeat(40));
+      const invitations = f.read().coordination!.invitations;
+      h.refresh();
+      h.refresh();
+      expect(f.read().pendingBulletins).toEqual([bulletin]);
+      expect(f.read().coordination!.invitations).toEqual(invitations);
+      expect(store.listTasks('dependent')).toEqual(f.tasks);
+      expect(
+        blockingCrossCrewDependencies(store, f.read(), store.getSharedScope(tenantId, 'scope')!),
+      ).toHaveLength(1);
+      expect((await f.inbox()).deliveries).toContainEqual(
+        expect.objectContaining({ runId: 'dependent', kind: 'coordination_request' }),
+      );
+    });
+
+    it.each([
+      'wait_only',
+      'absent PR',
+      'merged PR',
+      'closed PR',
+      'paused',
+      'failed',
+      'stopped',
+      'quarantined',
+    ] as const)('does not reopen completed preparation coordination for %s', async (guard) => {
+      const h = await setup();
+      const f = completedDelivery(h);
+      const metadata = f.read();
+      if (guard === 'absent PR') delete metadata.deliveryPr;
+      if (guard === 'merged PR') metadata.deliveryPr!.mergedAt = initialUpdatedAt;
+      if (guard === 'closed PR') metadata.deliveryPr!.closedAt = initialUpdatedAt;
+      if (guard === 'quarantined')
+        metadata.reconciliation = { blocked: 'repository_revoked', decisions: {} };
+      store.putSharedRun(metadata);
+      if (guard === 'paused' || guard === 'failed' || guard === 'stopped')
+        store.updateCrewRun({ ...store.getCrewRun(tenantId, 'dependent')!, state: guard });
+      store.putCrossCrewDependency(
+        dependency({
+          gitMode: guard === 'wait_only' ? 'wait_only' : 'rebase_onto_peer',
+          state: 'satisfied',
+          satisfiedSha: 'b'.repeat(40),
+        }),
+      );
+      const run = store.getCrewRun(tenantId, 'dependent');
+      h.refresh();
+      expect(store.getCrewRun(tenantId, 'dependent')).toEqual(run);
+      expect(f.read()).toEqual(metadata);
+      expect(store.listTasks('dependent')).toEqual(f.tasks);
+      expect(f.read().pendingBulletins).toBeUndefined();
+      expect(f.read().coordination!.invitations).toEqual([]);
+    });
+
+    it.each(['done', 'executing', 'reviewing'] as const)(
+      'recovers a satisfied preparation in the %s planner inbox and renews its trigger after no action',
+      async (state) => {
+        const h = await setup();
+        const f = completedDelivery(h);
+        if (state !== 'done') {
+          const metadata = f.read();
+          delete metadata.deliveryPr;
+          metadata.stage = state === 'reviewing' ? 'in_review' : 'in_dev';
+          store.putSharedRun(metadata);
+          store.updateCrewRun({ ...store.getCrewRun(tenantId, 'dependent')!, state });
+        }
+        store.putCrossCrewDependency(
+          dependency({
+            gitMode: 'rebase_onto_peer',
+            state: 'satisfied',
+            satisfiedSha: 'b'.repeat(40),
+          }),
+        );
+        const first = (await f.inbox()).deliveries.find((row) => row.runId === 'dependent')!;
+        expect(first).toMatchObject({ kind: 'coordination_request' });
+        expect(store.getCrewRun(tenantId, 'dependent')?.state).toBe(
+          state === 'done' ? 'executing' : state,
+        );
+        const bulletin = f.read().pendingBulletins![0]!;
+        expect((await f.inbox()).deliveries.find((row) => row.runId === 'dependent')).toEqual(
+          first,
+        );
+        expect(f.read().pendingBulletins).toEqual([bulletin]);
+        const session = {
+          runId: 'dependent',
+          sessionId: h.input.sessionId,
+          generation: h.input.generation,
+        };
+        const assignment = (await h.service.execute('claim', token, {
+          ...envelope('late-preparation-claim'),
+          ...session,
+          kind: 'coordination',
+          coordinationKind: 'bulletin',
+          bulletinBatch: first.bulletinBatch,
+          invitationMessageId: first.messageId,
+          processInstanceId: 'late-preparation-planner',
+        })) as {
+          assignmentId: string;
+          token: string;
+          processInstanceId: string;
+          bulletinBatch: SharedBulletinBatchIdentity;
+        };
+        await f.inbox();
+        expect(f.read().pendingBulletins).toEqual([]);
+        expect(
+          f.read().coordination!.invitations.filter((row) => row.state !== 'retired'),
+        ).toHaveLength(1);
+        await h.service.execute('coordination_complete', token, {
+          ...envelope('preparation-no-action'),
+          ...session,
+          assignmentId: assignment.assignmentId,
+          token: assignment.token,
+          processInstanceId: assignment.processInstanceId,
+          bulletinBatch: assignment.bulletinBatch,
+          coordinationKind: 'bulletin',
+          action: 'no_action',
+        });
+        const next = (await f.inbox()).deliveries.find((row) => row.runId === 'dependent')!;
+        expect(next).toMatchObject({ kind: 'coordination_request' });
+        expect(next.messageId).not.toBe(first.messageId);
+        expect(f.read().pendingBulletins).toEqual([bulletin]);
+        expect(
+          f.read().coordination!.invitations.filter((row) => row.state !== 'retired'),
+        ).toHaveLength(1);
+        expect(
+          f
+            .read()
+            .coordination!.assignments.find((row) => row.assignmentId === 'completed-planner'),
+        ).toEqual(f.priorPlanner);
+        expect(store.listTasks('dependent')).toEqual(f.tasks);
+        expect(store.getRunGitState(tenantId, 'dependent')?.peerPreparations).toBeUndefined();
+        expect(
+          blockingCrossCrewDependencies(store, f.read(), store.getSharedScope(tenantId, 'scope')!),
+        ).toHaveLength(1);
+      },
+    );
+
     it('honors durable pending pacts without a cached hold map while unrelated work stays ready', async () => {
       const h = await setup();
       h.seedRun('dependent', { taskCount: 2 });
@@ -497,6 +720,98 @@ describe.each(['memory', 'sqlite'] as const)(
       });
       assertReady(h);
       expect(put.mock.invocationCallOrder[0]).toBeLessThan(updateTask.mock.invocationCallOrder[0]!);
+    });
+
+    it('uses the completed upstream Git pin to prepare a late rebase dependency without a PR', async () => {
+      const h = await setup();
+      setUpstream(h, 'done');
+      const local = store.getSharedRun(tenantId, 'local')!;
+      store.putSharedRun({ ...local, coordination: { ...local.coordination!, assignments: [] } });
+      const peerSha = 'b'.repeat(40);
+      const downstreamSha = 'c'.repeat(40);
+      const now = h.clock.now().toISOString();
+      store.upsertRunGitState({
+        tenantId,
+        crewRunId: 'peer',
+        baseBranch: 'main',
+        baseSha: 'a'.repeat(40),
+        integrationBranch: 'postbox/run-peer',
+        integrationSha: peerSha,
+        updatedAt: now,
+      });
+      prepareDependent(h);
+      store.upsertRunGitState({
+        tenantId,
+        crewRunId: 'dependent',
+        baseBranch: 'main',
+        baseSha: 'a'.repeat(40),
+        integrationBranch: 'postbox/run-dependent',
+        integrationSha: downstreamSha,
+        updatedAt: now,
+      });
+      store.putCrossCrewDependency(dependency({ gitMode: 'rebase_onto_peer' }));
+
+      h.refresh();
+
+      expect(store.getCrossCrewDependency(tenantId, 'scope', 'dependency')).toEqual({
+        ...dependency({ gitMode: 'rebase_onto_peer' }),
+        state: 'satisfied',
+        satisfiedBranch: 'postbox/run-peer',
+        satisfiedSha: peerSha,
+        updatedAt: now,
+      });
+      assertReady(h);
+      const invitation = store
+        .getSharedRun(tenantId, 'dependent')!
+        .coordination!.invitations.find((row) => row.kind === 'work')!;
+      const claim = (requestId: string) =>
+        h.service.execute('claim', token, {
+          ...envelope(requestId),
+          runId: 'dependent',
+          sessionId: h.input.sessionId,
+          generation: h.input.generation,
+          kind: 'work',
+          taskId: 'dependent:task-0',
+          expectedAttempt: 0,
+          invitationMessageId: invitation.messageId,
+          processInstanceId: 'late-peer-worker',
+        });
+      await expect(claim('late-peer-before-preparation')).rejects.toMatchObject({
+        code: 'DEPENDENCY_BLOCKED',
+      });
+      const pool = new PoolInvitesService({
+        coordinatorUrl: 'https://coordinator.example',
+        binaryBaseUrl: 'https://artifacts.example/releases',
+        verifyGitHubIdentity: async () => null,
+        shared: h.config,
+        clock: h.clock,
+        store,
+      });
+      await expect(
+        pool.gitState(token, {
+          scopeId: 'scope',
+          runId: 'dependent',
+          sessionId: h.input.sessionId,
+          generation: h.input.generation,
+          action: 'prepare_peer',
+          depId: 'dependency',
+          satisfiedSha: peerSha,
+          expectedIntegrationSha: downstreamSha,
+        }),
+      ).resolves.toMatchObject({
+        preparationRequirements: [
+          {
+            depId: 'dependency',
+            satisfiedBranch: 'postbox/run-peer',
+            satisfiedSha: peerSha,
+            expectedIntegrationSha: downstreamSha,
+            state: 'prepared',
+          },
+        ],
+      });
+      await expect(claim('late-peer-awaiting-confirmation')).rejects.toMatchObject({
+        code: 'DEPENDENCY_BLOCKED',
+      });
     });
 
     it('persists the current dependency before prerequisites without refreshing sibling runs', async () => {
@@ -663,7 +978,13 @@ describe.each(['memory', 'sqlite'] as const)(
           store.updateCrewRun({ ...dependent, state: guard });
         store.putSharedRun({
           ...store.getSharedRun(tenantId, 'dependent')!,
-          deliveryPr: deliveryPr({ runId: 'dependent', mergedAt: undefined }),
+          // A done run remains terminal when delivery is closed. Open deliveries
+          // with pending preparation are covered by the recovery tests above.
+          deliveryPr: deliveryPr({
+            runId: 'dependent',
+            mergedAt: undefined,
+            closedAt: guard === 'done' ? initialUpdatedAt : undefined,
+          }),
           ...(guard === 'question'
             ? {
                 questions: [
@@ -869,6 +1190,207 @@ describe.each(['memory', 'sqlite'] as const)(
       expect(store.getCrossCrewDependency(tenantId, 'scope', 'dependency')?.state).toBe('waiting');
       expect(store.getTask(tenantId, 'dependent:task-0')?.state).toBe('blocked');
       assertReady(h, 'dependent', 'dependent:task-1');
+    });
+
+    it.each([undefined, 'b'.repeat(40)])(
+      'retains the preparation invitation but rejects work on an unprepared satisfied peer (SHA: %s)',
+      async (satisfiedSha) => {
+        const h = await setup();
+        const local = store.getSharedRun(tenantId, 'local')!;
+        store.putSharedRun({
+          ...local,
+          coordination: { ...local.coordination!, assignments: [] },
+        });
+        prepareDependent(h);
+        store.putCrossCrewDependency(
+          dependency({
+            gitMode: 'rebase_onto_peer',
+            state: 'satisfied',
+            satisfiedSha,
+          }),
+        );
+        h.refresh();
+        assertReady(h);
+        const invitation = store
+          .getSharedRun(tenantId, 'dependent')!
+          .coordination!.invitations.find((row) => row.kind === 'work')!;
+
+        await expect(
+          h.service.execute('claim', token, {
+            ...envelope('unprepared-peer-claim'),
+            runId: 'dependent',
+            sessionId: h.input.sessionId,
+            generation: h.input.generation,
+            kind: 'work',
+            taskId: 'dependent:task-0',
+            expectedAttempt: 0,
+            invitationMessageId: invitation.messageId,
+            processInstanceId: 'preparation-worker',
+          }),
+        ).rejects.toMatchObject({ code: 'DEPENDENCY_BLOCKED' });
+      },
+    );
+
+    it('keeps independent work claimable while exposing peer preparation invitations in the inbox', async () => {
+      const h = await setup();
+      const local = store.getSharedRun(tenantId, 'local')!;
+      store.putSharedRun({ ...local, coordination: { ...local.coordination!, assignments: [] } });
+      h.seedRun('dependent', { taskCount: 2 });
+      store.putCrossCrewDependency(
+        dependency({
+          dependentTaskId: 'dependent:task-0',
+          gitMode: 'rebase_onto_peer',
+          state: 'satisfied',
+          satisfiedSha: 'b'.repeat(40),
+        }),
+      );
+      h.refresh();
+      const inbox = (await h.service.execute('inbox', token, {
+        contractVersion: '1.0',
+        correlationId: 'peer-preparation-inbox',
+        scopeId: 'scope',
+        sessionId: h.input.sessionId,
+        generation: h.input.generation,
+        role: 'worker',
+        waitMs: 0,
+        limit: 100,
+      })) as { deliveries: Array<{ taskId: string; messageId: string }> };
+      expect(inbox.deliveries.map((entry) => entry.taskId)).toEqual(
+        expect.arrayContaining(['dependent:task-0', 'dependent:task-1']),
+      );
+      const claim = (taskId: string, requestId: string) =>
+        h.service.execute('claim', token, {
+          ...envelope(requestId),
+          runId: 'dependent',
+          sessionId: h.input.sessionId,
+          generation: h.input.generation,
+          kind: 'work',
+          taskId,
+          expectedAttempt: 0,
+          invitationMessageId: inbox.deliveries.find((entry) => entry.taskId === taskId)!.messageId,
+          processInstanceId: 'preparation-worker',
+        });
+      await expect(claim('dependent:task-0', 'blocked-peer')).rejects.toMatchObject({
+        code: 'DEPENDENCY_BLOCKED',
+      });
+      await expect(claim('dependent:task-1', 'independent-work')).resolves.toMatchObject({
+        kind: 'work',
+        taskId: 'dependent:task-1',
+      });
+    });
+
+    it('authorizes dependent work only for an exact confirmed peer revision', async () => {
+      const h = await setup();
+      const local = store.getSharedRun(tenantId, 'local')!;
+      store.putSharedRun({ ...local, coordination: { ...local.coordination!, assignments: [] } });
+      prepareDependent(h);
+      const peer = dependency({
+        gitMode: 'rebase_onto_peer',
+        state: 'satisfied',
+        satisfiedSha: 'b'.repeat(40),
+      });
+      store.putCrossCrewDependency(peer);
+      h.refresh();
+      const invitation = store
+        .getSharedRun(tenantId, 'dependent')!
+        .coordination!.invitations.find((row) => row.kind === 'work')!;
+      const claim = (requestId: string) =>
+        h.service.execute('claim', token, {
+          ...envelope(requestId),
+          runId: 'dependent',
+          sessionId: h.input.sessionId,
+          generation: h.input.generation,
+          kind: 'work',
+          taskId: 'dependent:task-0',
+          expectedAttempt: 0,
+          invitationMessageId: invitation.messageId,
+          processInstanceId: 'preparation-worker',
+        });
+      const record: PeerGitPreparation = {
+        depId: peer.depId,
+        satisfiedSha: peer.satisfiedSha!,
+        expectedIntegrationSha: 'a'.repeat(40),
+        integratedSha: 'c'.repeat(40),
+        state: 'confirmed',
+        updatedAt: h.clock.now().toISOString(),
+      };
+      const pin = (preparation: PeerGitPreparation) =>
+        store.upsertRunGitState({
+          tenantId,
+          crewRunId: 'dependent',
+          baseBranch: 'main',
+          baseSha: 'a'.repeat(40),
+          integrationBranch: 'postbox/run-dependent',
+          // Later verified publications may advance the run after preparation.
+          integrationSha: 'd'.repeat(40),
+          peerPreparations: [preparation],
+          updatedAt: h.clock.now().toISOString(),
+        });
+      for (const [label, patch] of [
+        ['prepared', { state: 'prepared' }],
+        ['conflict', { state: 'conflict' }],
+        ['wrong-dependency', { depId: 'other' }],
+        ['wrong-sha', { satisfiedSha: 'e'.repeat(40) }],
+      ] as const) {
+        pin({ ...record, ...patch });
+        await expect(claim(label)).rejects.toMatchObject({ code: 'DEPENDENCY_BLOCKED' });
+      }
+      pin(record);
+      await expect(claim('confirmed-peer')).resolves.toMatchObject({
+        kind: 'work',
+        taskId: 'dependent:task-0',
+      });
+    });
+
+    it('applies preparation to accepted ancestors and integration tasks without holding independent tasks', async () => {
+      const h = await setup();
+      const metadata = h.seedRun('dependent', { taskCount: 4 });
+      metadata.taskLabels['dependent:task-3']!.integration = true;
+      store.putSharedRun(metadata);
+      const scope = store.getSharedScope(tenantId, 'scope')!;
+      store.updateTask({ ...store.getTask(tenantId, 'dependent:task-0')!, state: 'completed' });
+      store.updateTask({
+        ...store.getTask(tenantId, 'dependent:task-1')!,
+        dependsOn: ['dependent:task-0'],
+      });
+      store.putCrossCrewDependency(
+        dependency({
+          dependentTaskId: 'dependent:task-0',
+          gitMode: 'rebase_onto_peer',
+          state: 'satisfied',
+          satisfiedSha: 'b'.repeat(40),
+        }),
+      );
+      for (const index of [0, 1, 3]) {
+        const dependent = store.getTask(tenantId, 'dependent:task-' + index)!;
+        expect(pendingPeerPreparations(store, metadata, scope, dependent)).toHaveLength(1);
+      }
+      expect(
+        pendingPeerPreparations(
+          store,
+          metadata,
+          scope,
+          store.getTask(tenantId, 'dependent:task-2')!,
+        ),
+      ).toEqual([]);
+      expect(blockingCrossCrewDependencies(store, metadata, scope)).toHaveLength(1);
+      store.putCrossCrewDependency(
+        dependency({
+          dependentTaskId: 'dependent:task-0',
+          gitMode: 'rebase_onto_peer',
+          state: 'satisfied',
+        }),
+      );
+      expect(blockingCrossCrewDependencies(store, metadata, scope)).toHaveLength(1);
+      store.putCrossCrewDependency(
+        dependency({
+          dependentTaskId: 'dependent:task-0',
+          gitMode: 'rebase_onto_peer',
+          state: 'cancelled',
+        }),
+      );
+      store.putCrossCrewDependency(dependency({ depId: 'wait-only', state: 'satisfied' }));
+      expect(blockingCrossCrewDependencies(store, metadata, scope)).toEqual([]);
     });
 
     it('does not refresh satisfaction timestamps or duplicate invitations on repeated refreshes', async () => {

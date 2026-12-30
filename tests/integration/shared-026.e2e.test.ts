@@ -15,6 +15,8 @@ describe.each([
 ] as const)(
   '%s reversed=%s standalone=%s actual two-supervisor P1',
   (kind, reverse, standalone) => {
+    // Standalone supervisors boot tsx subprocesses, including a restart during recovery.
+    const supervisorTimeout = standalone ? 30000 : 10000;
     it('discovers the actual planner/work/review graph from private scope-only configuration and independently integrates it', async () => {
       const h = await e2eHarness(kind, reverse, standalone);
       try {
@@ -48,7 +50,7 @@ describe.each([
         const a = await h.start('a');
         const b = await h.start('b');
         await vi.waitFor(() => expect(h.store.listTasks(runId)).toHaveLength(3), {
-          timeout: 10000,
+          timeout: supervisorTimeout,
           interval: 20,
         });
         const uncertainProjection = !reverse && !standalone;
@@ -64,7 +66,7 @@ describe.each([
         expect(projection.second.isError).toBe(false);
         if (uncertainProjection) expect(Number(projection.first.body.uncertain)).toBeGreaterThan(0);
         await vi.waitFor(() => expect(work.observations).toHaveLength(1), {
-          timeout: 10000,
+          timeout: supervisorTimeout,
           interval: 20,
         });
         const workId = String(work.observations[0]!.assignmentId);
@@ -125,7 +127,7 @@ describe.each([
         await renewAcrossPeriods(workId);
         work.release.resolve();
         await vi.waitFor(() => expect(review.observations).toHaveLength(1), {
-          timeout: 10000,
+          timeout: supervisorTimeout,
           interval: 20,
         });
         const waiting = await h.rpc('status', {
@@ -142,7 +144,7 @@ describe.each([
         await renewAcrossPeriods(String(review.observations[0]!.assignmentId));
         review.release.resolve();
         await vi.waitFor(() => expect(interrupted.observations).toHaveLength(1), {
-          timeout: 10000,
+          timeout: supervisorTimeout,
           interval: 20,
         });
         const partial = await readFile(
@@ -196,7 +198,7 @@ describe.each([
         );
         await h.start('b');
         await vi.waitFor(() => expect(integrationReview.observations).toHaveLength(1), {
-          timeout: 10000,
+          timeout: supervisorTimeout,
           interval: 20,
         });
         const integrating = (
@@ -247,7 +249,7 @@ describe.each([
             });
             expect(status.body.state).toBe('done');
           },
-          { timeout: 15000, interval: 30 },
+          { timeout: standalone ? 30000 : 15000, interval: 30 },
         );
         await h.pair('reconcile', { ...envelope('final-dashboard'), runId });
         const metadata = h.store.getSharedRun(tenant, runId)!;
@@ -457,7 +459,7 @@ describe.each([
       } finally {
         await h.close();
       }
-    }, 45000);
+    }, 120000);
   },
 );
 

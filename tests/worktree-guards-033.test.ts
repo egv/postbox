@@ -17,7 +17,12 @@ import { promisify } from 'node:util';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { sanitizeSubtaskMessage, verifyWorkerTree } from '../src/adapters/git-guards';
-import { SqliteWorktreeStateStore, WorktreeSlotPool } from '../src/adapters/worktree-slots';
+import {
+  MemoryWorktreeStateStore,
+  ReleasedWorktreeSlotError,
+  SqliteWorktreeStateStore,
+  WorktreeSlotPool,
+} from '../src/adapters/worktree-slots';
 import type { WorktreeSlot } from '../src/adapters/worktree-slots';
 import { WorkerCheckError, postboxChecks } from '../src/adapters/worker-checks';
 import { SCHEMA_SQL } from '../src/store/sqlite/schema';
@@ -209,6 +214,40 @@ describe('033: an isolated worktree pool', () => {
     await pool.release(next);
   }, 25_000);
 
+  it('fetches a nonadjacent reviewed retry source on a fresh host and preserves its ref', async () => {
+    await openRun();
+    const retryPool = new WorktreeSlotPool({ postboxHome: join(root, 'retry-home') });
+    await openRun(retryPool);
+    const first = await pool.claimWork(assignment('remote-retry'));
+    const previousReviewedSha = await commit(first, 'retry.txt', 'reviewed work\n');
+    await pool.completeWork(first);
+    await git(first.repositoryPath, 'push', 'origin', `refs/heads/${first.branch}`);
+
+    const retryClaim = {
+      ...assignment('remote-retry', 3),
+      previousAttempt: 0,
+      previousReviewedSha,
+    };
+    const retry = await retryPool.claimWork(retryClaim);
+    expect(retry.baseSha).toBe(previousReviewedSha);
+    expect(await git(retry.path, 'rev-parse', 'HEAD')).toBe(previousReviewedSha);
+    expect(await readFile(join(retry.path, 'retry.txt'), 'utf8')).toBe('reviewed work\n');
+    await expect(retryPool.completeWork(retry)).rejects.toHaveProperty('code', 'NO_REWORK_COMMIT');
+    const reviewedSha = await commit(retry, 'retry.txt', 'reviewed work with fix\n');
+    await expect(retryPool.completeWork(retry)).resolves.toMatchObject({
+      attempt: 3,
+      baseSha: previousReviewedSha,
+      reviewedSha,
+    });
+    expect(await git(remote, 'rev-parse', `refs/heads/${first.branch}`)).toBe(previousReviewedSha);
+    expect(await git(first.repositoryPath, 'rev-parse', `refs/heads/${first.branch}`)).toBe(
+      previousReviewedSha,
+    );
+    expect(await git(retry.repositoryPath, 'rev-parse', `refs/heads/${retry.branch}`)).toBe(
+      reviewedSha,
+    );
+  }, 25_000);
+
   it.each(['untracked changes', 'moving HEAD'])(
     'rejects a reviewer making %s and allows a clean re-review',
     async (change) => {
@@ -219,10 +258,12 @@ describe('033: an isolated worktree pool', () => {
       const review = await pool.claimReview(assignment('task'));
       if (change === 'moving HEAD') await git(review.path, 'reset', '--hard', baseSha);
       else await writeFile(join(review.path, 'untracked'), 'unsafe reviewer edit');
-      await expect(pool.completeReview(review, 'SHIP')).rejects.toHaveProperty(
-        'code',
-        'REVIEWER_MODIFIED_TREE',
-      );
+      const rejection = await pool.completeReview(review, 'SHIP').catch((error: unknown) => error);
+      expect(rejection).toBeInstanceOf(ReleasedWorktreeSlotError);
+      expect(rejection).toMatchObject({
+        code: 'REVIEWER_MODIFIED_TREE',
+        leaseId: review.leaseId,
+      });
       expect(await git(work.repositoryPath, 'rev-parse', state.integrationBranch)).toBe(baseSha);
       await expect(readFile(join(review.path, 'untracked'))).rejects.toHaveProperty(
         'code',
@@ -245,15 +286,36 @@ describe('033: an isolated worktree pool', () => {
     const review = await pool.claimReview(assignment('task'));
     await rm(join(review.path, '.git'));
     await symlink(join(remote, '.git'), join(review.path, '.git'));
-    await expect(pool.completeReview(review, 'SHIP')).rejects.toHaveProperty(
-      'code',
-      'REVIEWER_MODIFIED_TREE',
-    );
+    const rejection = await pool.completeReview(review, 'SHIP').catch((error: unknown) => error);
+    expect(rejection).toMatchObject({ code: 'REVIEWER_MODIFIED_TREE' });
+    expect(rejection).not.toBeInstanceOf(ReleasedWorktreeSlotError);
+    expect(rejection).not.toHaveProperty('leaseId');
     const retry = await pool.claimReview(assignment('task'));
     expect(retry.path).not.toBe(review.path);
     expect(await git(retry.path, 'rev-parse', 'HEAD')).toBe(reviewedSha);
     expect(await git(remote, 'rev-parse', 'HEAD')).toBe(baseSha);
     await pool.release(retry);
+  }, 15_000);
+
+  it('withholds release proof when removing a modified reviewer checkout fails', async () => {
+    await openRun();
+    const worker = await pool.claimWork(assignment('task'));
+    await commit(worker, 'changed.txt', 'worker change\n');
+    await pool.completeWork(worker);
+    const review = await pool.claimReview(assignment('task'));
+    await writeFile(join(review.path, 'untracked'), 'unsafe reviewer edit');
+    await git(review.repositoryPath, 'worktree', 'lock', review.path);
+    try {
+      const rejection = await pool.completeReview(review, 'SHIP').catch((error: unknown) => error);
+      expect(rejection).toBeInstanceOf(Error);
+      expect(rejection).not.toBeInstanceOf(ReleasedWorktreeSlotError);
+      expect(rejection).not.toHaveProperty('leaseId');
+      expect(await readFile(join(review.path, 'untracked'), 'utf8')).toBe('unsafe reviewer edit');
+      await expect(pool.verifySlot(review)).resolves.toBeUndefined();
+    } finally {
+      await git(review.repositoryPath, 'worktree', 'unlock', review.path);
+      await pool.release(review, { interrupted: true });
+    }
   }, 15_000);
 
   it('merges disjoint sibling commits and reports a conflict without advancing the run ref', async () => {
@@ -368,16 +430,149 @@ describe('033: an isolated worktree pool', () => {
     expect((await pool.completeWork(next)).reviewedSha).toBe(sha);
   });
 
-  it('can seed a fresh operator retry with a pinned local task branch after a capped review', async () => {
+  it.each(['file', 'memory', 'sqlite'] as const)(
+    'seeds retries from the latest earlier reviewed record in the %s store',
+    async (kind) => {
+      const database = kind === 'sqlite' ? new Database(join(root, 'retry.db')) : undefined;
+      try {
+        database?.exec(SCHEMA_SQL);
+        pool = new WorktreeSlotPool({
+          postboxHome,
+          store: database
+            ? new SqliteWorktreeStateStore(database)
+            : kind === 'memory'
+              ? new MemoryWorktreeStateStore()
+              : undefined,
+        });
+        await openRun();
+        const first = await pool.claimWork(assignment('reviewed'));
+        const firstSha = await commit(first, 'new.txt', 'saved work\n');
+        await pool.completeWork(first);
+        const second = await pool.claimWork(assignment('reviewed', 2));
+        expect(second.baseSha).toBe(firstSha);
+        expect(await pool.restoreRescue(second, firstSha)).toBe(false);
+        await expect(pool.completeWork(second)).rejects.toHaveProperty('code', 'NO_REWORK_COMMIT');
+        const secondSha = await commit(second, 'new.txt', 'review fix\n');
+        await pool.completeWork(second);
+        const empty = await pool.claimWork(assignment('reviewed', 3));
+        await pool.release(empty);
+
+        const next = await pool.claimWork(assignment('reviewed', 5));
+        expect(next.baseSha).toBe(secondSha);
+        expect(await git(next.path, 'rev-parse', 'HEAD')).toBe(secondSha);
+        expect(await git(next.path, 'status', '--porcelain')).toBe('');
+        await expect(pool.completeWork(next)).rejects.toHaveProperty('code', 'NO_REWORK_COMMIT');
+        expect(await git(next.repositoryPath, 'rev-parse', `refs/heads/${first.branch}`)).toBe(
+          firstSha,
+        );
+        expect(await git(next.repositoryPath, 'rev-parse', `refs/heads/${second.branch}`)).toBe(
+          secondSha,
+        );
+        await pool.release(next);
+      } finally {
+        database?.close();
+      }
+    },
+    20_000,
+  );
+
+  it.each(['ordinary', 'preserved'] as const)(
+    'honors authoritative no-source metadata for %s retries over an orphan local pin',
+    async (delivery) => {
+      const store = new MemoryWorktreeStateStore();
+      pool = new WorktreeSlotPool({ postboxHome, store });
+      await openRun();
+      const first = await pool.claimWork(assignment('orphan'));
+      const orphanSha = await commit(first, 'orphan.txt', 'never submitted\n');
+      const orphan = await pool.completeWork(first);
+      // completeWork can persist this pin before the coordinator receives a completed outcome.
+      const empty = await pool.claimWork({
+        ...assignment('orphan', 1),
+        previousReviewedSha: null,
+      });
+      await pool.release(empty);
+
+      const claim = { ...assignment('orphan', 2), previousReviewedSha: null };
+      let retry = await pool.claimWork(claim);
+      expect(retry.baseSha).toBe(baseSha);
+      expect(await git(retry.path, 'rev-parse', 'HEAD')).toBe(baseSha);
+      expect(await git(retry.path, 'ls-files', 'orphan.txt')).toBe('');
+      const reviewedSha = await commit(retry, 'retry.txt', 'independent retry\n');
+      const receipt =
+        delivery === 'preserved'
+          ? await pool.preserveCandidate(retry, {
+              expectedCommitSha: reviewedSha,
+              repositoryId: 'org/project',
+              originalProducerMemberId: 'worker',
+              originalProducerUserId: 'worker-user',
+            })
+          : undefined;
+      if (receipt) {
+        await pool.release(retry);
+        retry = await pool.claimPreservedWork({
+          ...claim,
+          expectedBaseSha: receipt.candidate.baseSha,
+          expectedCommitSha: receipt.candidate.commitSha,
+          expectedTreeSha: receipt.candidate.treeSha,
+          expectedRef: receipt.ref,
+        });
+        await git(retry.path, 'reset', '--hard', receipt.candidate.commitSha);
+      }
+      await expect(pool.completeWork(retry)).resolves.toMatchObject({
+        attempt: 2,
+        baseSha,
+        reviewedSha,
+      });
+      expect(store.getAttempt(first)).toEqual(orphan);
+      expect(await git(first.repositoryPath, 'rev-parse', `refs/heads/${first.branch}`)).toBe(
+        orphanSha,
+      );
+      if (receipt) expect(await pool.readPreservedCandidate(receipt.candidate)).toEqual(receipt);
+    },
+  );
+
+  it.each([-1, 0.5, 3, 4, Number.MAX_SAFE_INTEGER + 1])(
+    'rejects invalid reviewed source attempt %s before allocating a retry',
+    async (previousAttempt) => {
+      await openRun();
+      await expect(
+        pool.claimWork({
+          ...assignment('invalid-source', 3),
+          previousAttempt,
+          previousReviewedSha: baseSha,
+        }),
+      ).rejects.toThrow('Invalid previously reviewed source attempt');
+    },
+  );
+
+  it('rejects unchanged preserved rework from a nonadjacent local source without changing receipts', async () => {
     await openRun();
-    const first = await pool.claimWork(assignment('reviewed'));
-    await writeFile(join(first.path, 'new.txt'), 'saved work\n');
-    const pin = await pool.commitEdits(first);
+    const first = await pool.claimWork(assignment('preserved-retry'));
+    const previousReviewedSha = await commit(first, 'reviewed.txt', 'reviewed work\n');
+    const receipt = await pool.preserveCandidate(first, {
+      expectedCommitSha: previousReviewedSha,
+      repositoryId: 'org/project',
+      originalProducerMemberId: 'worker',
+      originalProducerUserId: 'worker-user',
+    });
     await pool.completeWork(first);
-    const next = await pool.claimWork(assignment('reviewed', 2));
-    expect(await pool.restoreRescue(next, pin)).toBe(true);
-    expect(await git(next.path, 'status', '--porcelain')).toBe('?? new.txt');
-    expect(await git(next.path, 'rev-parse', 'HEAD')).toBe(next.baseSha);
+
+    const resumed = await pool.claimPreservedWork({
+      ...assignment('preserved-retry', 2),
+      expectedBaseSha: receipt.candidate.baseSha,
+      expectedCommitSha: receipt.candidate.commitSha,
+      expectedTreeSha: receipt.candidate.treeSha,
+      expectedRef: receipt.ref,
+    });
+    // Materialize the exact candidate just as the runner's C3 resume path does.
+    await git(resumed.path, 'reset', '--hard', receipt.candidate.commitSha);
+    await expect(pool.completeWork(resumed)).rejects.toHaveProperty('code', 'NO_REWORK_COMMIT');
+    expect(await git(first.repositoryPath, 'rev-parse', `refs/heads/${first.branch}`)).toBe(
+      previousReviewedSha,
+    );
+    expect(await pool.readPreservedCandidate(receipt.candidate)).toEqual(receipt);
+    expect(await git(first.repositoryPath, 'rev-parse', receipt.ref)).toBe(previousReviewedSha);
+    await pool.release(resumed);
   });
 
   it('rejects runner-owned commits after branch changes', async () => {

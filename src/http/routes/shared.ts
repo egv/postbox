@@ -3,9 +3,22 @@ import { sharedCatalog, sharedCorrelationId } from '../../contracts/shared';
 import { PostboxError, httpStatusForCode } from '../../domain/errors';
 import type { SharedOperation } from '../../domain/shared';
 import type { Services } from '../../services/container';
+import { PoolInvitesService } from '../../services/pool-invites';
+import { registerAssignmentFailureRoute } from './pool-join';
 
 /** Authentication plus the same strict service validator as MCP; no legacy routes. */
 export function registerSharedRoutes(app: FastifyInstance, services: Services): void {
+  if (services.config.shared)
+    registerAssignmentFailureRoute(
+      app,
+      new PoolInvitesService({
+        shared: services.config.shared,
+        store: services.store,
+        clock: services.clock,
+        bus: services.bus,
+        wakeup: services.wakeup,
+      }),
+    );
   void app.register(async (webhook) => {
     webhook.removeContentTypeParser('application/json');
     webhook.addContentTypeParser('application/json', (_request, body, done) => {

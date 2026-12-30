@@ -19,6 +19,7 @@ const tools = [
   poolInviteContract.create,
   poolInviteContract.join,
   poolInviteContract.quotaRelease,
+  poolInviteContract.assignmentFailure,
   poolInviteContract.planningAuthority,
   poolInviteContract.gitState,
   poolInviteContract.runCharter,

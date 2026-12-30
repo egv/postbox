@@ -472,7 +472,10 @@ export interface SharedInputs {
 export type SharedOperation = keyof SharedInputs;
 /** Durable internal mutations share replay storage without becoming public shared operations. */
 export type SharedMutationOperation =
-  SharedOperation | 'factory_repository_onboard' | 'factory_scope_settings_update';
+  | SharedOperation
+  | 'assignment_failure'
+  | 'factory_repository_onboard'
+  | 'factory_scope_settings_update';
 export interface SharedScopeRecord extends Omit<
   SharedScopeInput,
   keyof SharedEnvelope | 'expectedRevision'
@@ -597,6 +600,8 @@ export interface SharedRunRecord extends CrossCrewDeclarations {
   pausedByQuestionId?: string;
   qaReports?: QaVerificationReport[];
   deliveryPr?: DeliveryPullRequest;
+  /** Confirmed peer preparation changed an open PR; delivery must revalidate this revision. */
+  deliveryRevalidationSha?: string;
   /** Retained identities require readback before another create can be attempted. */
   deliveryWriteClaims?: string[];
   /** PR-only recovery state; verified entries fence delayed empty readbacks after cleanup. */
@@ -1110,6 +1115,13 @@ export interface SharedAssignmentRecord {
   invitationMessageId: string;
   confirmationMessageId?: string;
   recoveredByRequestId?: string;
+  /** Contributor-confirmed local cessation, separate from operator recovery proof. */
+  failure?: {
+    requestId: string;
+    failureClass: 'execution_rejected' | 'invalid_result' | 'workspace_unavailable';
+    localCessationConfirmed: true;
+    at: string;
+  };
 }
 export interface SharedOutcomeRecord {
   taskId: string;

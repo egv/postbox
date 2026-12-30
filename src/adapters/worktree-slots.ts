@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync,
   constants,
@@ -59,7 +59,11 @@ interface AttemptIdentity extends RunIdentity {
 }
 
 interface WorkerClaim extends AttemptIdentity {
-  previousReviewedSha?: string;
+  previousAttempt?: number;
+  // Null is authoritative absence; omitted metadata permits the local fallback.
+  previousReviewedSha?: string | null;
+  // Exact peer commits required by this task, including on a rework or C3 resume.
+  requiredPeerShas?: readonly string[];
 }
 
 interface ReviewClaim extends AttemptIdentity {
@@ -106,6 +110,8 @@ export interface WorktreeStateStore {
 }
 
 const runKey = ({ tenantId, runId }: RunIdentity) => JSON.stringify([tenantId, runId]);
+const peerPreparationRef = (identity: RunIdentity, suffix: string) =>
+  `refs/postbox/peer-preparations/${createHash('sha256').update(runKey(identity)).digest('hex')}/${suffix}`;
 const attemptKey = ({ tenantId, runId, taskId, attempt }: AttemptIdentity) =>
   JSON.stringify([tenantId, runId, taskId, attempt]);
 
@@ -290,6 +296,7 @@ interface OccupiedSlot {
   leasePath: string;
   gitDir: string;
   previousReviewedSha: string | null;
+  repairRecovery?: { rescueRef: string; indexRescueRef: string };
 }
 
 type SlotLease = AttemptIdentity &
@@ -654,6 +661,37 @@ export class UnsettledWorktreeSlotError extends GitGuardError {
   }
 }
 
+/** A rejected review whose exact slot was successfully removed before the error escaped. */
+export class ReleasedWorktreeSlotError extends GitGuardError {
+  constructor(
+    readonly leaseId: string,
+    error: GitGuardError,
+  ) {
+    super(error.code, error.message);
+  }
+}
+
+export class WorktreeIntegrationConflictError extends GitGuardError {
+  constructor(
+    readonly integration: Extract<GitIntegrationResult, { kind: 'integration_conflict' }>,
+  ) {
+    super('INTEGRATION_CONFLICT', 'Required peer history conflicts with previously reviewed work');
+  }
+}
+
+export class RequiredPeerHistoryError extends Error {}
+
+export class RetainedWorktreeRefreshRetryError extends Error {}
+
+export class RetainedWorktreeRecoveryError extends GitGuardError {
+  constructor(
+    readonly rescueRef: string,
+    readonly indexRescueRef: string,
+  ) {
+    super('STALE_WORKTREE_SLOT', 'Retained repair checkout requires explicit recovery');
+  }
+}
+
 export class WorktreeSlotPool {
   private readonly home: string;
   private readonly maxSlots: number;
@@ -808,6 +846,167 @@ export class WorktreeSlotPool {
     });
   }
 
+  /** Integrate an exact peer pin without rewriting accepted history or touching worktrees. */
+  preparePeerIntegration(
+    input: RunIdentity & {
+      satisfiedSha: string;
+      expectedIntegrationSha: string;
+      stageOnly?: boolean;
+    },
+  ): Promise<GitIntegrationResult> {
+    return this.serial(async () => {
+      const { satisfiedSha, expectedIntegrationSha } = input;
+      if (!validSha(satisfiedSha) || !validSha(expectedIntegrationSha))
+        throw new Error('Invalid peer preparation pins');
+      const { repo, state } = this.requireRun(input);
+      const { repositoryPath } = repo;
+      if (!(await optionalGitRef(repositoryPath, satisfiedSha))) {
+        // Never substitute a mutable peer branch for the coordinator's exact pin.
+        await runGit(
+          repositoryPath,
+          [
+            'fetch',
+            '--no-tags',
+            '--no-recurse-submodules',
+            '--no-write-fetch-head',
+            'origin',
+            satisfiedSha,
+          ],
+          { timeoutMs: 120_000, authentication: this.authentication },
+        );
+      }
+      if ((await optionalGitRef(repositoryPath, satisfiedSha)) !== satisfiedSha)
+        throw new Error('Satisfied peer pin is not an available exact commit');
+      if ((await optionalGitRef(repositoryPath, expectedIntegrationSha)) !== expectedIntegrationSha)
+        throw new Error('Expected integration pin is not an available exact commit');
+      const ref = `refs/heads/${state.integrationBranch}`;
+      const tip = await resolveGitCommit(repositoryPath, ref);
+      if (
+        !(await gitIsAncestor(repositoryPath, state.baseSha, tip)) ||
+        !(await gitIsAncestor(repositoryPath, state.integrationSha, tip))
+      )
+        throw new Error('Integration ref no longer preserves the run history');
+      const applied = await gitIsAncestor(repositoryPath, satisfiedSha, tip);
+      if (
+        tip !== expectedIntegrationSha &&
+        (!applied || !(await gitIsAncestor(repositoryPath, expectedIntegrationSha, tip)))
+      )
+        throw new Error('Run integration tip changed before peer preparation');
+      const requestRef = peerPreparationRef(
+        input,
+        `request-${expectedIntegrationSha}-${satisfiedSha}`,
+      );
+      const staged = input.stageOnly ? await optionalGitRef(repositoryPath, requestRef) : null;
+      if (
+        staged &&
+        !applied &&
+        ((await optionalGitRef(repositoryPath, peerPreparationRef(input, `base-${staged}`))) !==
+          tip ||
+          !(await gitIsAncestor(repositoryPath, tip, staged)) ||
+          !(await gitIsAncestor(repositoryPath, satisfiedSha, staged)))
+      )
+        throw new Error('Staged peer integration no longer matches the run history');
+      const integration: GitIntegrationResult = applied
+        ? { kind: 'integrated', integrationSha: tip }
+        : staged
+          ? { kind: 'integrated', integrationSha: staged }
+          : await planReviewedIntegration(repositoryPath, tip, satisfiedSha);
+      if (integration.kind === 'integration_conflict') {
+        // Do not report a conflict planned against a tip that has since moved.
+        await runGit(repositoryPath, ['update-ref', '--stdin'], {
+          input: `verify ${ref} ${tip}\n`,
+        });
+        return integration;
+      }
+      if (input.stageOnly) {
+        const candidateRef = peerPreparationRef(input, `candidate-${integration.integrationSha}`);
+        const baseRef = peerPreparationRef(input, `base-${integration.integrationSha}`);
+        // Keep speculative merges out of the accepted integration branch. Durable
+        // refs make a retry use the same commit, including after process restart.
+        await runGit(repositoryPath, ['update-ref', '--stdin'], {
+          input: `verify ${ref} ${tip}\nupdate ${requestRef} ${integration.integrationSha}\nupdate ${candidateRef} ${integration.integrationSha}\nupdate ${baseRef} ${tip}\n`,
+        });
+        return integration;
+      }
+      // Check the old tip even on replay, fencing writers outside this pool's queue.
+      await runGit(repositoryPath, ['update-ref', ref, integration.integrationSha, tip]);
+      if (state.integrationSha !== integration.integrationSha) {
+        this.store.saveRun({
+          ...state,
+          integrationSha: integration.integrationSha,
+          updatedAt: now(),
+        });
+      }
+      return integration;
+    });
+  }
+
+  /** Publish the prepared tip without creating a task or review outcome. */
+  publishPeerIntegration(
+    input: RunIdentity & { integratedSha: string },
+    authorize: () => Promise<void>,
+  ): Promise<void> {
+    return this.serial(async () => {
+      const { integratedSha } = input;
+      if (!validSha(integratedSha)) throw new Error('Invalid prepared integration SHA');
+      const { repo, state } = this.requireRun(input);
+      const { repositoryPath } = repo;
+      const ref = `refs/heads/${state.integrationBranch}`;
+      const stagedBase = await optionalGitRef(
+        repositoryPath,
+        peerPreparationRef(input, `base-${integratedSha}`),
+      );
+      const stagedCandidate = await optionalGitRef(
+        repositoryPath,
+        peerPreparationRef(input, `candidate-${integratedSha}`),
+      );
+      if (
+        (state.integrationSha !== integratedSha &&
+          (stagedBase !== state.integrationSha || stagedCandidate !== integratedSha)) ||
+        (await optionalGitRef(repositoryPath, integratedSha)) !== integratedSha ||
+        !(await gitIsAncestor(repositoryPath, state.baseSha, integratedSha)) ||
+        !(await gitIsAncestor(repositoryPath, state.integrationSha, integratedSha))
+      )
+        throw new Error('Peer integration does not match the prepared run history');
+      await authorize();
+      // Recheck the branch after the asynchronous authority read. The push uses
+      // the exact prepared SHA, never a branch that another writer can move.
+      await runGit(repositoryPath, ['update-ref', '--stdin'], {
+        input: `verify ${ref} ${state.integrationSha}\n`,
+      });
+      const adopt = async (tip: string) => {
+        await runGit(repositoryPath, ['update-ref', ref, tip, state.integrationSha]);
+        if (state.integrationSha !== tip)
+          this.store.saveRun({ ...state, integrationSha: tip, updatedAt: now() });
+      };
+      try {
+        await runGit(repositoryPath, ['push', '--porcelain', 'origin', `${integratedSha}:${ref}`], {
+          authentication: this.authentication,
+        });
+      } catch (error) {
+        // A successful push can lose its acknowledgement. Observe remote history
+        // before retrying; a later writer may already have advanced the same tip.
+        const tracking = `refs/remotes/origin/${state.integrationBranch}`;
+        try {
+          await runGit(
+            repositoryPath,
+            ['fetch', '--no-tags', '--no-recurse-submodules', 'origin', `+${ref}:${tracking}`],
+            { authentication: this.authentication },
+          );
+          const current = await resolveGitCommit(repositoryPath, tracking);
+          if (await gitIsAncestor(repositoryPath, integratedSha, current)) {
+            await adopt(current);
+            return;
+          }
+        } catch {
+          // Retain the publication failure when remote state remains unknown.
+        }
+        throw error;
+      }
+      await adopt(integratedSha);
+    });
+  }
+
   private requireRun(input: RunIdentity) {
     const repo = this.runs.get(runKey(input));
     const state = this.store.getRun(input);
@@ -886,49 +1085,112 @@ export class WorktreeSlotPool {
     );
   }
 
+  private previousReviewedSource(input: WorkerClaim): { attempt: number; sha: string } | null {
+    if (
+      input.previousAttempt !== undefined &&
+      (!Number.isSafeInteger(input.previousAttempt) ||
+        input.previousAttempt < 0 ||
+        input.previousAttempt >= input.attempt ||
+        input.previousReviewedSha == null)
+    )
+      throw new Error('Invalid previously reviewed source attempt');
+    if (input.previousReviewedSha === null) return null;
+    if (input.previousReviewedSha !== undefined) {
+      if (!input.attempt || !validSha(input.previousReviewedSha))
+        throw new Error('Invalid previously reviewed SHA');
+      if (input.previousAttempt !== undefined)
+        return { attempt: input.previousAttempt, sha: input.previousReviewedSha };
+    }
+    for (let attempt = input.attempt - 1; attempt >= 0; attempt--) {
+      const previous = this.store.getAttempt({ ...input, attempt });
+      if (
+        previous?.tenantId === input.tenantId &&
+        previous.crewRunId === input.runId &&
+        previous.taskId === input.taskId &&
+        previous.attempt === attempt &&
+        previous.reviewedSha &&
+        validSha(previous.reviewedSha) &&
+        (input.previousReviewedSha === undefined ||
+          previous.reviewedSha === input.previousReviewedSha)
+      )
+        return { attempt, sha: previous.reviewedSha };
+    }
+    // Older callers supplied only the SHA for the immediately preceding attempt.
+    return input.previousReviewedSha
+      ? { attempt: input.attempt - 1, sha: input.previousReviewedSha }
+      : null;
+  }
+
+  private async fetchPreviousReviewedSource(repo: BoundRun, input: WorkerClaim) {
+    const previous = this.previousReviewedSource(input);
+    if (previous && !(await optionalGitRef(repo.repositoryPath, previous.sha))) {
+      const previousBranch = taskBranch({ ...input, attempt: previous.attempt });
+      await runGit(
+        repo.repositoryPath,
+        ['fetch', '--no-tags', '--no-recurse-submodules', 'origin', `refs/heads/${previousBranch}`],
+        { timeoutMs: 120_000, authentication: this.authentication },
+      );
+      if (!(await optionalGitRef(repo.repositoryPath, previous.sha)))
+        throw new Error('Previously reviewed commit is unavailable');
+    }
+    return previous?.sha ?? null;
+  }
+
+  private async requirePeerHistory(
+    repositoryPath: string,
+    requiredPeerShas: readonly string[] | undefined,
+    tip: string,
+  ): Promise<void> {
+    for (const sha of requiredPeerShas ?? []) {
+      if (!validSha(sha) || (await optionalGitRef(repositoryPath, sha)) !== sha)
+        throw new RequiredPeerHistoryError('Required peer pin is not an available exact commit');
+      if (!(await gitIsAncestor(repositoryPath, sha, tip)))
+        throw new RequiredPeerHistoryError(
+          'Required peer commit is missing from the selected history',
+        );
+    }
+  }
+
   claimWork(input: WorkerClaim): Promise<WorktreeSlot> {
     return this.serial(async () => {
       const branch = taskBranch(input);
       const { repo, state } = this.requireRun(input);
       const existing = this.store.getAttempt(input);
       if (existing?.reviewedSha) throw new Error('Task attempt already has a reviewed SHA');
-      const previous =
-        input.attempt > 0
-          ? (input.previousReviewedSha ??
-            this.store.getAttempt({ ...input, attempt: input.attempt - 1 })?.reviewedSha ??
-            null)
-          : null;
+      const previous = await this.fetchPreviousReviewedSource(repo, input);
       const treeTip = await resolveGitCommit(
         repo.repositoryPath,
         `refs/heads/${state.integrationBranch}`,
       );
-      if (previous && !validSha(previous)) throw new Error('Invalid previously reviewed SHA');
-      if (previous && !(await optionalGitRef(repo.repositoryPath, previous))) {
-        const previousBranch = taskBranch({ ...input, attempt: input.attempt - 1 });
-        await runGit(
-          repo.repositoryPath,
-          [
-            'fetch',
-            '--no-tags',
-            '--no-recurse-submodules',
-            'origin',
-            `refs/heads/${previousBranch}`,
-          ],
-          { timeoutMs: 120_000, authentication: this.authentication },
-        );
-        if (!(await optionalGitRef(repo.repositoryPath, previous)))
-          throw new Error('Previously reviewed commit is unavailable');
-      }
-      const reusable =
-        previous &&
-        (
-          await runGit(
+      await this.requirePeerHistory(repo.repositoryPath, input.requiredPeerShas, treeTip);
+      let baseSha = treeTip;
+      if (previous) {
+        if (input.requiredPeerShas?.length) {
+          const containsPeers = await Promise.all(
+            input.requiredPeerShas.map((sha) => gitIsAncestor(repo.repositoryPath, sha, previous)),
+          );
+          if (containsPeers.every(Boolean)) {
+            baseSha = previous;
+          } else {
+            const integration = await planReviewedIntegration(
+              repo.repositoryPath,
+              treeTip,
+              previous,
+            );
+            if (integration.kind === 'integration_conflict')
+              throw new WorktreeIntegrationConflictError(integration);
+            // Only the new attempt uses this merge; historical refs remain immutable.
+            baseSha = integration.integrationSha;
+          }
+        } else {
+          const reusable = await runGit(
             repo.repositoryPath,
             ['merge-tree', '--write-tree', '--quiet', treeTip, previous],
             { allow: [1] },
-          )
-        ).code === 0;
-      const baseSha = reusable ? previous : treeTip;
+          );
+          if (reusable.code === 0) baseSha = previous;
+        }
+      }
       const slot = await this.allocate(
         {
           ...input,
@@ -953,6 +1215,108 @@ export class WorktreeSlotPool {
         updatedAt: now(),
       });
       return slot;
+    });
+  }
+
+  /** Refresh a stopped repair checkout without discarding its index or working edits. */
+  refreshRetainedWork(
+    input: WorktreeSlot,
+    requiredPeerShas: readonly string[],
+  ): Promise<{
+    slot: WorktreeSlot;
+    conflictingPaths: string[];
+    rescueRef: string;
+    indexRescueRef: string;
+  }> {
+    return this.serial(async () => {
+      const occupied = await this.held(input, 'worker');
+      const { slot } = occupied;
+      const { state } = this.requireRun(slot);
+      const record = this.store.getAttempt(slot);
+      if (!record || record.baseSha !== slot.baseSha || record.reviewedSha || record.integratedSha)
+        throw new GitGuardError('STALE_WORKTREE_SLOT', 'Retained repair attempt changed');
+      const branch = `refs/heads/${slot.branch}`;
+      if ((await runGit(slot.path, ['symbolic-ref', 'HEAD'])).stdout.trim() !== branch)
+        throw new GitGuardError('STALE_WORKTREE_SLOT', 'Retained repair switched its task branch');
+      const head = await resolveGitCommit(slot.path, 'HEAD');
+      const baseSha = await resolveGitCommit(
+        slot.repositoryPath,
+        `refs/heads/${state.integrationBranch}`,
+      );
+      await this.requirePeerHistory(slot.repositoryPath, requiredPeerShas, baseSha);
+      const indexTree = (await runGit(slot.path, ['write-tree'])).stdout.trim();
+      const rescueRef = `refs/postbox/rescue/${slot.runId}/${taskRefSegment(slot.taskId)}/${slot.attempt}-refresh-${randomUUID()}`;
+      const indexRescueRef = `${rescueRef}-index`;
+      await preserveRescueRef(slot.path, slot.repositoryPath, rescueRef);
+      const workSnapshot = await resolveGitCommit(slot.repositoryPath, rescueRef);
+      const indexSnapshot = (
+        await runGit(slot.repositoryPath, [
+          'commit-tree',
+          indexTree,
+          '-p',
+          head,
+          '-m',
+          'Preserve retained Postbox repair index',
+        ])
+      ).stdout.trim();
+      await runGit(slot.repositoryPath, [
+        'update-ref',
+        indexRescueRef,
+        indexSnapshot,
+        '0'.repeat(head.length),
+      ]);
+      const mergeSnapshot = async (snapshot: string) => {
+        const merge = await runGit(
+          slot.repositoryPath,
+          ['merge-tree', '--write-tree', '--name-only', '-z', baseSha, snapshot],
+          { allow: [1] },
+        );
+        const [tree, ...entries] = merge.stdout.split('\0');
+        if (!tree || !validSha(tree))
+          throw new Error('Retained repair merge did not produce a tree');
+        const end = entries.indexOf('');
+        if (merge.code === 1 && end < 0)
+          throw new Error('Retained repair merge returned incomplete conflicts');
+        return { tree, paths: merge.code === 1 ? entries.slice(0, end) : [] };
+      };
+      const working = await mergeSnapshot(workSnapshot);
+      const index = await mergeSnapshot(indexSnapshot);
+      const conflictingPaths = [...new Set([...working.paths, ...index.paths])];
+      const { lease } = this.slotLease(slot, 'worker');
+      const refreshed = { ...slot, baseSha };
+      try {
+        // The rescue refs remain durable before any destructive checkout operation.
+        // Restore the index separately so staged, unstaged and untracked edits keep
+        // their original roles even though the task base now includes the peer.
+        await runGit(slot.path, ['read-tree', '--reset', '-u', working.tree]);
+        await runGit(slot.path, ['read-tree', index.tree]);
+        await runGit(slot.repositoryPath, ['update-ref', branch, baseSha, head]);
+        replaceSlotLease(occupied.leasePath, { ...lease, baseSha });
+        this.store.saveAttempt({ ...record, baseSha, rescueRef, updatedAt: now() });
+        occupied.slot = refreshed;
+      } catch {
+        // Restore the original checkout on an operational failure. Its immutable
+        // snapshots also survive a crash or a failed rollback for explicit recovery.
+        try {
+          const currentHead = await resolveGitCommit(slot.path, 'HEAD');
+          if (currentHead === baseSha && head !== baseSha)
+            await runGit(slot.repositoryPath, ['update-ref', branch, head, baseSha]);
+          await runGit(slot.path, ['read-tree', '--reset', '-u', `${workSnapshot}^{tree}`]);
+          await runGit(slot.path, ['read-tree', indexTree]);
+          replaceSlotLease(occupied.leasePath, lease);
+          this.store.saveAttempt(record);
+          if (
+            (await resolveGitCommit(slot.path, 'HEAD')) !== head ||
+            (await runGit(slot.path, ['write-tree'])).stdout.trim() !== indexTree
+          )
+            throw new Error('Retained repair rollback did not restore its original pins');
+        } catch {
+          occupied.repairRecovery = { rescueRef, indexRescueRef };
+          throw new RetainedWorktreeRecoveryError(rescueRef, indexRescueRef);
+        }
+        throw new RetainedWorktreeRefreshRetryError('Retained repair refresh was rolled back');
+      }
+      return { slot: refreshed, conflictingPaths, rescueRef, indexRescueRef };
     });
   }
 
@@ -1014,14 +1378,9 @@ export class WorktreeSlotPool {
       if (baseAnc.code !== 0) {
         throw new Error('Preserved candidate does not descend from authorized baseSha');
       }
-      const previous =
-        input.attempt > 0
-          ? (input.previousReviewedSha ??
-            this.store.getAttempt({ ...input, attempt: input.attempt - 1 })?.reviewedSha ??
-            null)
-          : null;
+      await this.requirePeerHistory(repo.repositoryPath, input.requiredPeerShas, expectedCommitSha);
+      const previous = await this.fetchPreviousReviewedSource(repo, input);
       if (previous !== null) {
-        if (!validSha(previous)) throw new Error('Invalid previously reviewed SHA');
         const prevAnc = await runGit(
           repo.repositoryPath,
           ['merge-base', '--is-ancestor', previous, expectedCommitSha],
@@ -1182,6 +1541,11 @@ export class WorktreeSlotPool {
 
   private async held(slot: WorktreeSlot, role?: WorktreeSlot['role']) {
     const { occupied, lease } = this.slotLease(slot, role);
+    if (occupied.repairRecovery)
+      throw new RetainedWorktreeRecoveryError(
+        occupied.repairRecovery.rescueRef,
+        occupied.repairRecovery.indexRescueRef,
+      );
     if (providerProcessActive(lease) || bbDispatchActive(lease))
       throw new UnsettledWorktreeSlotError();
     try {
@@ -1386,8 +1750,10 @@ export class WorktreeSlotPool {
       try {
         await verifyReviewerTree(slot.path, slot.reviewedSha);
       } catch (error) {
-        if (error instanceof GitGuardError && error.code === 'REVIEWER_MODIFIED_TREE')
+        if (error instanceof GitGuardError && error.code === 'REVIEWER_MODIFIED_TREE') {
           await this.remove(occupied, true);
+          throw new ReleasedWorktreeSlotError(slot.leaseId, error);
+        }
         throw error;
       }
       const { state } = this.requireRun(slot);

@@ -49,6 +49,7 @@ import {
 } from './helpers/shared-026';
 import { coordinationHarness, type Assignment } from './helpers/shared-026.coordination';
 import { githubHarness } from './helpers/shared-026.github';
+import { inProcessApp } from './helpers/in-process-fetch';
 
 const createInput = {
   repoScope: 'Owner/Repo',
@@ -71,17 +72,18 @@ afterEach(async () => {
 });
 
 async function poolCoordination(kind: 'memory' | 'sqlite') {
-  const h = await coordinationHarness(kind);
+  const h = await coordinationHarness(kind, false, { inProcess: true });
   cleanup.push(h.close);
   async function open(remote?: string, publicationBaseBranch?: string) {
     const database = kind === 'sqlite' ? new Database(h.dbPath) : undefined;
     const store = database ? new SqliteStore(h.dbPath, () => database) : h.store;
     const services = buildServices(h.services.config, store, h.clock);
     const app = buildApp(services);
+    const route = inProcessApp(app);
     registerPoolJoinRoutes(
       app,
       new PoolInvitesService({
-        coordinatorUrl: h.baseUrl,
+        coordinatorUrl: route.origin,
         binaryBaseUrl: 'https://artifacts.example/releases',
         verifyGitHubIdentity: async () => null,
         shared: h.shared,
@@ -98,13 +100,14 @@ async function poolCoordination(kind: 'memory' | 'sqlite') {
     const close = async () => {
       if (closed) return;
       closed = true;
+      route.close();
       await app.close();
       if (database) store.close();
     };
     cleanup.push(close);
     const posting = (token: string, url: string, payload: object) =>
       app.inject({ method: 'POST', url, headers: { authorization: `Bearer ${token}` }, payload });
-    return { app, database, posting, close };
+    return { app, database, posting, close, origin: route.origin };
   }
   async function finishWork(requestId = 'work', taskId = h.ids.a, which: 'a' | 'b' = 'a') {
     const invitation = (await h.inbox(which, 'worker')).find((invite) => invite.taskId === taskId)!;
@@ -224,7 +227,11 @@ describe.each(['memory', 'sqlite'] as const)('%s pool coordinator gates', (kind)
       action: 'pin_run',
     });
     expect(pin.statusCode, pin.body).toBe(200);
-    expect(pin.json().run).toEqual(remoteBase);
+    expect(pin.json().run).toEqual({
+      ...remoteBase,
+      integrationBranch: git.branch,
+      integrationSha: remoteBase.baseSha,
+    });
 
     const advancedSha = git.advanceMain();
     if (kind === 'sqlite') {
@@ -240,7 +247,11 @@ describe.each(['memory', 'sqlite'] as const)('%s pool coordinator gates', (kind)
       action: 'pin_run',
     });
     expect(repin.statusCode, repin.body).toBe(200);
-    expect(repin.json().run).toEqual(remoteBase);
+    expect(repin.json().run).toEqual({
+      ...remoteBase,
+      integrationBranch: git.branch,
+      integrationSha: remoteBase.baseSha,
+    });
   });
 
   it('requires the coordinator-configured branch for a new pin when it differs from HEAD', async () => {
@@ -265,7 +276,11 @@ describe.each(['memory', 'sqlite'] as const)('%s pool coordinator gates', (kind)
     const remoteBase = { baseBranch: 'release', baseSha: git.sibling };
     const accepted = await pool.posting(tokens.contributor, endpoint, { ...pin, ...remoteBase });
     expect(accepted.statusCode, accepted.body).toBe(200);
-    expect(accepted.json().run).toEqual(remoteBase);
+    expect(accepted.json().run).toEqual({
+      ...remoteBase,
+      integrationBranch: git.branch,
+      integrationSha: remoteBase.baseSha,
+    });
   });
 
   it('returns previous-attempt Git evidence only to the holder of the matching rework lease', async () => {
@@ -297,7 +312,11 @@ describe.each(['memory', 'sqlite'] as const)('%s pool coordinator gates', (kind)
       action: 'pin_run',
     });
     expect(pin.statusCode, pin.body).toBe(200);
-    expect(pin.json().run).toEqual(remoteBase);
+    expect(pin.json().run).toEqual({
+      ...remoteBase,
+      integrationBranch: git.branch,
+      integrationSha: remoteBase.baseSha,
+    });
     const outcome = await f.h.outcomeInput(work, 'git-state-outcome');
     const record = await pool.posting(tokens.contributor, endpoint, {
       ...session,
@@ -334,7 +353,8 @@ describe.each(['memory', 'sqlite'] as const)('%s pool coordinator gates', (kind)
     const runState = await pool.posting(tokens.other, endpoint, runOnly);
     expect(runState.statusCode, runState.body).toBe(200);
     expect(runState.json()).toEqual({
-      run: remoteBase,
+      run: { ...remoteBase, integrationBranch: git.branch, integrationSha: remoteBase.baseSha },
+      preparationRequirements: [],
       previousReviewedSha: null,
       previousEvidence: null,
     });
@@ -354,8 +374,7 @@ describe.each(['memory', 'sqlite'] as const)('%s pool coordinator gates', (kind)
 
     const credential = pathJoin(f.h.root, 'git-state-credential');
     await writeFile(credential, tokens.other, { mode: 0o600 });
-    const origin = await pool.app.listen({ host: '127.0.0.1', port: 0 });
-    const bridge = createPoolBridge(new URL(origin), credential);
+    const bridge = createPoolBridge(new URL(pool.origin), credential);
     const client = new Client({ name: 'git-state-test', version: '1.0' });
     const [connection, server] = InMemoryTransport.createLinkedPair();
     cleanup.push(
@@ -396,7 +415,9 @@ describe.each(['memory', 'sqlite'] as const)('%s pool coordinator gates', (kind)
     const previous = await pool.posting(tokens.other, endpoint, get);
     expect(previous.statusCode, previous.body).toBe(200);
     expect(previous.json()).toEqual({
-      run: remoteBase,
+      run: { ...remoteBase, integrationBranch: git.branch, integrationSha: remoteBase.baseSha },
+      preparationRequirements: [],
+      previousAttempt: 0,
       previousReviewedSha: reviewedSha,
       previousEvidence: { sourceDigest: outcome.sourceDigest, artifacts: outcome.artifacts },
     });
@@ -621,10 +642,9 @@ describe.each(['memory', 'sqlite'] as const)('%s pool coordinator gates', (kind)
       const stillHeld = await pool.posting(tokens.other, paths.claim!, downstream);
       expect(stillHeld.json()).toMatchObject({ code: 'DEPENDENCY_BLOCKED' });
     }
-    const address = await pool.app.listen({ host: '127.0.0.1', port: 0 });
     const credentialFile = pathJoin(f.h.root, 'publication-token');
     await writeFile(credentialFile, tokens.other, { mode: 0o600 });
-    const bridge = createPoolBridge(new URL(address), credentialFile);
+    const bridge = createPoolBridge(new URL(pool.origin), credentialFile);
     const client = new Client({ name: 'pool-publication-test', version: '1.0' });
     cleanup.push(
       () => bridge.close(),
@@ -829,7 +849,11 @@ async function harness(kind: 'memory' | 'sqlite' = 'memory') {
   }
   let mcpOrigin: string | undefined;
   async function connectPoolMcp(sharedBearer?: string) {
-    mcpOrigin ??= await app.listen({ host: '127.0.0.1', port: 0 });
+    if (!mcpOrigin) {
+      const route = inProcessApp(app);
+      cleanup.push(() => route.close());
+      mcpOrigin = route.origin;
+    }
     let credentialFile: string | undefined;
     if (sharedBearer) {
       const directory = await realpath(await mkdtemp(pathJoin(tmpdir(), 'postbox-pool-mcp-')));
@@ -978,6 +1002,7 @@ it('uses the same invite and join validation and authorization in HTTP and MCP',
     poolInviteContract.create.tool,
     poolInviteContract.join.tool,
     poolInviteContract.quotaRelease.tool,
+    poolInviteContract.assignmentFailure.tool,
     poolInviteContract.planningAuthority.tool,
     poolInviteContract.gitState.tool,
     poolInviteContract.runCharter.tool,
@@ -1175,6 +1200,7 @@ it('enrolls through real coordinator and MCP entrypoints and authenticates the r
       poolInviteContract.create.tool,
       poolInviteContract.join.tool,
       poolInviteContract.quotaRelease.tool,
+      poolInviteContract.assignmentFailure.tool,
       poolInviteContract.planningAuthority.tool,
       poolInviteContract.gitState.tool,
       poolInviteContract.runCharter.tool,
@@ -1283,7 +1309,7 @@ describe.each(['memory', 'sqlite'] as const)('%s C2a scoped check dispatch trans
           'core.hooksPath=/dev/null',
           ...args,
         ],
-        { encoding: 'utf8' },
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
       ).trim();
     git(['init', '-b', 'main']);
     await mkdir(pathJoin(repo, 'src'), { recursive: true });
