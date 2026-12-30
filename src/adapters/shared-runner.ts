@@ -61,6 +61,7 @@ import type { ProviderDriverId, SlotProgressPulse, WaitReason } from '../domain/
 import { isDeterministicQuotaFailure, type RoleModelCandidate } from '../domain/model-failover';
 import {
   GitGuardError,
+  gitIsAncestor,
   probePeerConflicts,
   resolveGitCommit,
   runGit,
@@ -83,6 +84,7 @@ import { QuotaRamGuard, type QuotaRamGuardOptions } from './quota-ram-guard';
 import { SessionPolicy, verifyCharterPin, type SessionPolicyOptions } from './session-policy';
 import {
   ReleasedWorktreeSlotError,
+  RequiredPeerHistoryError,
   UnsettledWorktreeSlotError,
   WorktreeSlotPool,
   validateWorktreeRemote,
@@ -1140,7 +1142,20 @@ export class SharedRunner {
   private verificationClaimRequests = new Map<string, PendingVerificationClaimRequest>();
   private claimRequests = new Map<
     string,
-    { body: Record<string, unknown>; profile: RunnerProfile; unresolved?: boolean }
+    {
+      body: Record<string, unknown>;
+      profile: RunnerProfile;
+      unresolved?: boolean;
+      preparePeers?: boolean;
+    }
+  >();
+  private peerPreparations = new Map<
+    string,
+    {
+      binding: Extract<PoolGitStateInput, { action: 'prepare_peer' }>;
+      integration?: GitIntegrationResult;
+      published?: boolean;
+    }
   >();
   private seen = new Set<string>();
   private now: () => number;
@@ -2238,6 +2253,7 @@ export class SharedRunner {
         this.bootId = randomUUID();
         this.invalidateReadiness(true);
         this.claimRequests.clear();
+        this.peerPreparations.clear();
         this.verificationClaimRequests.clear();
         this.event('reconnecting', {
           sessionId: oldSession.sessionId,
@@ -2989,6 +3005,18 @@ export class SharedRunner {
       checked('BusEnvelope', invitation);
     }
     let request = this.claimRequests.get(invitation.messageId);
+    if (
+      this.pool &&
+      (profile.role === 'worker' || coordinating) &&
+      (!request?.unresolved || request.preparePeers) &&
+      (await this.preparePeerRequirements(
+        invitation.runId,
+        coordinating ? undefined : invitation.taskId,
+        coordinating,
+      )) === undefined
+    )
+      return 'pending';
+    if (request) request.preparePeers = false;
     if (!request) {
       const session = this.session!;
       const design =
@@ -3039,7 +3067,7 @@ export class SharedRunner {
     }
     const alreadyUnresolved = request.unresolved;
     try {
-      if (this.overnight) request.unresolved = true;
+      request.unresolved = true;
       const raw = await this.call('claim', request.body);
       if (this.stopped) return 'pending';
       const assignment = checked<Assignment>(
@@ -3139,6 +3167,9 @@ export class SharedRunner {
         ].includes(code)
       ) {
         if (!alreadyUnresolved) request.unresolved = false;
+        // A replay can reveal a new dependency after an earlier transport failure.
+        // Resume preparation without discarding the original claim identity/ownership.
+        if (code === 'DEPENDENCY_BLOCKED') request.preparePeers = true;
         if (
           this.overnight &&
           code === 'DESIGN_NOT_ACCEPTED' &&
@@ -3497,6 +3528,191 @@ export class SharedRunner {
     return pool.prepareRun({ ...run, ...pin });
   }
 
+  private async preparePeerRequirements(
+    runId: string,
+    taskId?: string,
+    allowConflict = false,
+  ): Promise<string[] | undefined> {
+    const session = this.session;
+    const authority = { ...this.poolSession(), runId, correlationId: randomUUID() };
+    const current = () => !this.stopped && this.session === session;
+    const read = () =>
+      this.gitState({ ...authority, action: 'get', ...(taskId ? { taskId } : {}) });
+    let activeKey: string | undefined;
+    try {
+      let state = await read();
+      let preparedRun = false;
+      // Re-read after each confirmation: it changes the next dependency's expected tip.
+      // Bound a changing requirement set so supervision can renew leases between retries.
+      for (let turn = 0; turn < 32 && current(); turn++) {
+        const requirements = state.preparationRequirements ?? [];
+        const requirement = requirements.find(
+          (entry) => entry.state !== 'confirmed' && !(allowConflict && entry.state === 'conflict'),
+        );
+        if (!requirement) {
+          const pins = requirements.filter((entry) => entry.state === 'confirmed');
+          ensure(
+            pins.every((entry) => entry.satisfiedSha && entry.integratedSha),
+            'peer pins missing',
+          );
+          for (const entry of pins)
+            this.peerPreparations.delete(
+              canonicalCrewPayload({ ...this.poolSession(), runId, depId: entry.depId }),
+            );
+          return pins.map((entry) => entry.satisfiedSha!);
+        }
+        if (requirement.state === 'conflict') return undefined;
+        if (!preparedRun) {
+          await this.prepareTurnkeyRun(runId);
+          preparedRun = true;
+          if (!current()) return undefined;
+          if (!requirement.expectedIntegrationSha) {
+            state = await read();
+            continue;
+          }
+        }
+        ensure(requirement.satisfiedSha && requirement.expectedIntegrationSha, 'peer pins missing');
+        const binding = {
+          ...authority,
+          action: 'prepare_peer' as const,
+          depId: requirement.depId,
+          satisfiedSha: requirement.satisfiedSha,
+          expectedIntegrationSha: requirement.expectedIntegrationSha,
+        };
+        const key = canonicalCrewPayload({
+          ...this.poolSession(),
+          runId,
+          depId: binding.depId,
+        });
+        activeKey = key;
+        let pending = this.peerPreparations.get(key);
+        if (
+          !pending ||
+          pending.binding.satisfiedSha !== binding.satisfiedSha ||
+          pending.binding.expectedIntegrationSha !== binding.expectedIntegrationSha
+        ) {
+          pending = { binding };
+          this.peerPreparations.set(key, pending);
+        }
+        const prepared = await this.gitState(pending.binding);
+        if (!current()) return undefined;
+        const receipt = prepared.preparationRequirements?.find(
+          (entry) => entry.depId === binding.depId,
+        );
+        ensure(
+          receipt?.satisfiedSha === binding.satisfiedSha &&
+            receipt.expectedIntegrationSha === binding.expectedIntegrationSha,
+          'peer preparation binding changed',
+        );
+        if (receipt.state === 'confirmed') {
+          this.peerPreparations.delete(key);
+          state = await read();
+          continue;
+        }
+        if (receipt.state === 'conflict') return undefined;
+        ensure(receipt.state === 'prepared', 'peer preparation was not accepted');
+        pending.integration ??= await this.pool!.preparePeerIntegration({
+          tenantId: this.config.scopeId,
+          runId,
+          satisfiedSha: binding.satisfiedSha,
+          expectedIntegrationSha: binding.expectedIntegrationSha,
+        });
+        if (!current()) return undefined;
+        const integration = pending.integration;
+        if (integration.kind === 'integration_conflict') {
+          await this.gitState({
+            ...pending.binding,
+            action: 'conflict_peer',
+            conflictingPaths: integration.paths,
+          });
+          this.peerPreparations.delete(key);
+          this.event('peer_preparation_conflict', { runId, depId: binding.depId });
+          return undefined;
+        }
+        if (!pending.published) {
+          try {
+            await this.pool!.publishPeerIntegration(
+              { tenantId: this.config.scopeId, runId, integratedSha: integration.integrationSha },
+              async () => {
+                ensure(current(), 'peer preparation session changed');
+                const latest = await read();
+                const peer = latest.preparationRequirements?.find(
+                  (entry) => entry.depId === binding.depId,
+                );
+                ensure(
+                  current() &&
+                    peer?.satisfiedSha === binding.satisfiedSha &&
+                    peer.expectedIntegrationSha === binding.expectedIntegrationSha &&
+                    peer.state === 'prepared' &&
+                    latest.run?.integrationSha === binding.expectedIntegrationSha,
+                  'peer preparation authority changed before publication',
+                );
+              },
+            );
+          } catch (error) {
+            // Confirmation has not started. Reobserve local ancestry on retry in case
+            // another publication advanced the branch; an unchanged tip replays exactly.
+            pending.integration = undefined;
+            throw error;
+          }
+          pending.published = true;
+        }
+        if (!current()) return undefined;
+        await this.gitState({
+          ...pending.binding,
+          action: 'confirm_peer',
+          integratedSha: integration.integrationSha,
+        });
+        this.peerPreparations.delete(key);
+        state = await read();
+      }
+    } catch (error) {
+      if (activeKey && error instanceof CoordinatorError && error.code === 'CONFLICT')
+        this.peerPreparations.delete(activeKey);
+      if (current())
+        this.event('peer_preparation_deferred', {
+          runId,
+          code: error instanceof CoordinatorError ? error.code : 'UNKNOWN',
+        });
+    }
+    return undefined;
+  }
+
+  private async peerRequirementsForWork(job: Job): Promise<string[] | undefined> {
+    let pins = await this.preparePeerRequirements(job.assignment.runId, job.assignment.taskId);
+    if (pins?.length) {
+      try {
+        // A different runner may have confirmed these pins since this run was fetched.
+        await this.prepareTurnkeyRun(job.assignment.runId);
+        const latest = await this.gitState({
+          ...this.poolSession(),
+          runId: job.assignment.runId,
+          taskId: job.assignment.taskId,
+          correlationId: randomUUID(),
+          action: 'get',
+        });
+        const requirements = latest.preparationRequirements ?? [];
+        if (
+          requirements.some(
+            (entry) => entry.state !== 'confirmed' || !entry.satisfiedSha || !entry.integratedSha,
+          ) ||
+          canonicalCrewPayload(
+            [...new Set(requirements.map((entry) => entry.satisfiedSha))].sort(),
+          ) !== canonicalCrewPayload([...new Set(pins)].sort())
+        )
+          pins = undefined;
+      } catch {
+        pins = undefined;
+      }
+    }
+    if (!this.executionOpen(job)) return undefined;
+    if (pins === undefined) {
+      job.admissionDeferred = true;
+      this.event('peer_preparation_waiting', { assignmentId: job.assignment.assignmentId });
+    }
+    return pins;
+  }
+
   private async loadTurnkeyCharter(job: Job, options: TurnkeyRunnerOptions) {
     const { assignment, invitation } = job;
     try {
@@ -3602,6 +3818,28 @@ export class SharedRunner {
               job.controller.signal,
             )
           : undefined;
+      const requiredPeerShas =
+        assignment.kind === 'work' ? await this.peerRequirementsForWork(job) : [];
+      if (requiredPeerShas === undefined) {
+        if (correction?.slot) {
+          job.guardRetry = correction;
+          slot = undefined;
+        }
+        return;
+      }
+      if (slot && requiredPeerShas.length) {
+        const head = await resolveGitCommit(slot.path, 'HEAD');
+        const containsPeers = await Promise.all(
+          requiredPeerShas.map((sha) => gitIsAncestor(slot!.repositoryPath, sha, head)),
+        );
+        if (!containsPeers.every(Boolean)) {
+          job.admissionDeferred = true;
+          job.guardRetry = correction;
+          slot = undefined;
+          this.event('peer_preparation_waiting', { assignmentId: assignment.assignmentId });
+          return;
+        }
+      }
       slot ??= review
         ? await pool.claimReview({
             ...attempt,
@@ -3617,7 +3855,12 @@ export class SharedRunner {
               baseSha: runPin.baseSha,
               reviewedSha: assignment.reviewedIntegrationSha!,
             })
-          : await pool.claimWork({ ...attempt, previousAttempt, previousReviewedSha });
+          : await pool.claimWork({
+              ...attempt,
+              previousAttempt,
+              previousReviewedSha,
+              requiredPeerShas,
+            });
       await canonicalRoot(slot.path);
       await pool.verifySlot(slot);
       job.workspace = { ...job.workspace, root: slot.path };
@@ -4027,6 +4270,11 @@ export class SharedRunner {
     } catch (error) {
       if (error instanceof ReleasedWorktreeSlotError && error.leaseId === slot?.leaseId)
         job.slotCleanupConfirmed = true;
+      if (!slot && error instanceof RequiredPeerHistoryError && this.executionOpen(job)) {
+        job.admissionDeferred = true;
+        this.event('peer_preparation_waiting', { assignmentId: assignment.assignmentId });
+        return;
+      }
       if (
         slot &&
         assignment.kind === 'planning' &&
@@ -4858,9 +5106,12 @@ export class SharedRunner {
     let slot: WorktreeSlot | undefined;
     try {
       const rework = target.attempt > 0 ? await this.turnkeyReworkBase(job, target) : {};
+      const requiredPeerShas = await this.peerRequirementsForWork(job);
+      if (requiredPeerShas === undefined) return true;
       slot = await pool.claimPreservedWork({
         ...attempt,
         ...rework,
+        requiredPeerShas,
         expectedBaseSha: c3Resume.baseSha,
         expectedCommitSha: c3Resume.commitSha,
         expectedTreeSha: c3Resume.treeSha,

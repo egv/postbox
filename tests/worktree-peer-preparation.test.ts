@@ -71,6 +71,13 @@ async function isAncestor(ancestor: string, descendant: string) {
   return guards.gitIsAncestor(repositoryPath, ancestor, descendant);
 }
 
+async function barePublicationRemote() {
+  const bare = join(root, 'publication.git');
+  await git(root, 'clone', '--bare', remote, bare);
+  await git(repositoryPath, 'remote', 'set-url', 'origin', bare);
+  return bare;
+}
+
 beforeEach(async () => {
   root = await realpath(await mkdtemp(join(tmpdir(), 'postbox-peer-worktree-')));
   remote = join(root, 'remote');
@@ -95,6 +102,102 @@ afterEach(async () => {
 });
 
 describe('peer history preparation in existing downstream worktrees', () => {
+  it('publishes the exact prepared tip to a bare remote and replays without changing attempts', async () => {
+    const accepted = await accept('accepted');
+    const satisfiedSha = await peer();
+    const bare = await barePublicationRemote();
+    const integrated = await pin(satisfiedSha);
+    const before = store.getRun(run);
+    const authorize = vi.fn(async () => {});
+
+    await pool.publishPeerIntegration(
+      { ...run, integratedSha: integrated.integrationSha },
+      authorize,
+    );
+    await pool.publishPeerIntegration(
+      { ...run, integratedSha: integrated.integrationSha },
+      authorize,
+    );
+
+    expect(authorize).toHaveBeenCalledTimes(2);
+    expect(await git(bare, 'rev-parse', integrationRef)).toBe(integrated.integrationSha);
+    expect(await isAncestor(accepted.sha, integrated.integrationSha)).toBe(true);
+    expect(await isAncestor(satisfiedSha, integrated.integrationSha)).toBe(true);
+    expect(store.getRun(run)).toEqual(before);
+    expect(store.getAttempt(assignment('accepted'))).toEqual(accepted.record);
+  });
+
+  it('recovers a lost push acknowledgement by observing the prepared SHA on the bare remote', async () => {
+    const satisfiedSha = await peer();
+    const bare = await barePublicationRemote();
+    await pin(satisfiedSha);
+    const runGit = guards.runGit;
+    let lost = false;
+    vi.spyOn(guards, 'runGit').mockImplementation(async (cwd, args, options) => {
+      const result = await runGit(cwd, args, options);
+      if (args[0] === 'push' && !lost) {
+        lost = true;
+        throw new Error('push acknowledgement lost');
+      }
+      return result;
+    });
+
+    await expect(
+      pool.publishPeerIntegration({ ...run, integratedSha: satisfiedSha }, async () => {}),
+    ).resolves.toBeUndefined();
+
+    expect(lost).toBe(true);
+    expect(await git(bare, 'rev-parse', integrationRef)).toBe(satisfiedSha);
+    expect(store.getRun(run)?.integrationSha).toBe(satisfiedSha);
+  });
+
+  it('does not replace incompatible remote history when publishing a prepared peer', async () => {
+    const satisfiedSha = await peer();
+    const competing = await peer('competing.txt', 'another writer\n');
+    const bare = await barePublicationRemote();
+    await pin(satisfiedSha);
+    await git(bare, 'update-ref', integrationRef, competing);
+    const before = store.getRun(run);
+
+    await expect(
+      pool.publishPeerIntegration({ ...run, integratedSha: satisfiedSha }, async () => {}),
+    ).rejects.toThrow();
+
+    expect(await git(bare, 'rev-parse', integrationRef)).toBe(competing);
+    expect(await git(repositoryPath, 'rev-parse', integrationRef)).toBe(satisfiedSha);
+    expect(store.getRun(run)).toEqual(before);
+  });
+
+  it('rechecks the local prepared tip after publication authorization', async () => {
+    const satisfiedSha = await peer();
+    const bare = await barePublicationRemote();
+    await pin(satisfiedSha);
+    const before = store.getRun(run);
+
+    await expect(
+      pool.publishPeerIntegration({ ...run, integratedSha: satisfiedSha }, async () => {
+        await git(repositoryPath, 'update-ref', integrationRef, baseSha, satisfiedSha);
+      }),
+    ).rejects.toThrow();
+
+    expect(await guards.optionalGitRef(bare, integrationRef)).toBeNull();
+    expect(store.getRun(run)).toEqual(before);
+  });
+
+  it('does not publish when coordinator authorization is rejected', async () => {
+    const satisfiedSha = await peer();
+    const bare = await barePublicationRemote();
+    await pin(satisfiedSha);
+
+    await expect(
+      pool.publishPeerIntegration({ ...run, integratedSha: satisfiedSha }, async () => {
+        throw new Error('peer requirement changed');
+      }),
+    ).rejects.toThrow('peer requirement changed');
+
+    expect(await guards.optionalGitRef(bare, integrationRef)).toBeNull();
+  });
+
   it('fetches and fast-forwards to the exact pin after its delivery branch advances', async () => {
     const satisfiedSha = await peer();
     const later = await commit(remote, 'later.txt', 'not part of the pin\n');

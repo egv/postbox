@@ -676,6 +676,8 @@ export class WorktreeIntegrationConflictError extends GitGuardError {
   }
 }
 
+export class RequiredPeerHistoryError extends Error {}
+
 export class WorktreeSlotPool {
   private readonly home: string;
   private readonly maxSlots: number;
@@ -895,6 +897,53 @@ export class WorktreeSlotPool {
     });
   }
 
+  /** Publish the prepared tip without creating a task or review outcome. */
+  publishPeerIntegration(
+    input: RunIdentity & { integratedSha: string },
+    authorize: () => Promise<void>,
+  ): Promise<void> {
+    return this.serial(async () => {
+      const { integratedSha } = input;
+      if (!validSha(integratedSha)) throw new Error('Invalid prepared integration SHA');
+      const { repo, state } = this.requireRun(input);
+      const { repositoryPath } = repo;
+      const ref = `refs/heads/${state.integrationBranch}`;
+      if (
+        state.integrationSha !== integratedSha ||
+        (await optionalGitRef(repositoryPath, integratedSha)) !== integratedSha ||
+        !(await gitIsAncestor(repositoryPath, state.baseSha, integratedSha))
+      )
+        throw new Error('Peer integration does not match the prepared run history');
+      await authorize();
+      // Recheck the branch after the asynchronous authority read. The push uses
+      // the exact prepared SHA, never a branch that another writer can move.
+      await runGit(repositoryPath, ['update-ref', '--stdin'], {
+        input: `verify ${ref} ${integratedSha}\n`,
+      });
+      try {
+        await runGit(repositoryPath, ['push', '--porcelain', 'origin', `${integratedSha}:${ref}`], {
+          authentication: this.authentication,
+        });
+      } catch (error) {
+        // A successful push can lose its acknowledgement. Observe remote history
+        // before retrying; a later writer may already have advanced the same tip.
+        const tracking = `refs/remotes/origin/${state.integrationBranch}`;
+        try {
+          await runGit(
+            repositoryPath,
+            ['fetch', '--no-tags', '--no-recurse-submodules', 'origin', `+${ref}:${tracking}`],
+            { authentication: this.authentication },
+          );
+          const current = await resolveGitCommit(repositoryPath, tracking);
+          if (await gitIsAncestor(repositoryPath, integratedSha, current)) return;
+        } catch {
+          // Retain the publication failure when remote state remains unknown.
+        }
+        throw error;
+      }
+    });
+  }
+
   private requireRun(input: RunIdentity) {
     const repo = this.runs.get(runKey(input));
     const state = this.store.getRun(input);
@@ -1031,9 +1080,11 @@ export class WorktreeSlotPool {
   ): Promise<void> {
     for (const sha of requiredPeerShas ?? []) {
       if (!validSha(sha) || (await optionalGitRef(repositoryPath, sha)) !== sha)
-        throw new Error('Required peer pin is not an available exact commit');
+        throw new RequiredPeerHistoryError('Required peer pin is not an available exact commit');
       if (!(await gitIsAncestor(repositoryPath, sha, tip)))
-        throw new Error('Required peer commit is missing from the selected history');
+        throw new RequiredPeerHistoryError(
+          'Required peer commit is missing from the selected history',
+        );
     }
   }
 

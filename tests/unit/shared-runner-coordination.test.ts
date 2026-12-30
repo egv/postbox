@@ -231,6 +231,18 @@ async function fixture() {
       };
     if (operation === 'inbox') return { deliveries: state.deliveries };
     if (operation === 'heartbeat') return {};
+    if (operation === 'git_state' && body.action === 'get')
+      return {
+        run: {
+          baseBranch: 'fixture',
+          baseSha,
+          integrationBranch: 'fixture',
+          integrationSha: baseSha,
+        },
+        preparationRequirements: [],
+        previousReviewedSha: null,
+        previousEvidence: null,
+      };
     if (operation === 'claim') {
       assignment.processInstanceId = String(body.processInstanceId);
       return { ...assignment };
