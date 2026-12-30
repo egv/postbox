@@ -1284,9 +1284,10 @@ export class SharedLeases<AssignmentView> {
               Math.min(now, Math.max(previousAt, reportedAt ?? now)),
             ).toISOString(),
           };
+        }
+        if (progressAdvanced || idlePlannedStandby)
           assignment.noProgressDeadlineAt = new Date(now + noProgressWindow).toISOString();
-        } else if (idlePlannedStandby) {
-          assignment.noProgressDeadlineAt = new Date(now + noProgressWindow).toISOString();
+        if (idlePlannedStandby) {
           assignment.continuousDeadlineAt = new Date(
             now + (this.config.leasePolicy?.continuousMs ?? 14_400_000),
           ).toISOString();

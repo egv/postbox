@@ -227,6 +227,8 @@ function githubPublicationRemote({ owner, repository }: SharedRepositoryIdentity
 }
 
 const TERMINAL_RUN_STATES = new Set(['done', 'failed', 'stopped']);
+const COMPLETED_PLANNING_CONFLICT_NOTE =
+  ' Completed planning cannot authorize conflict repair; the run is paused for operator recovery.';
 const VBUNDLE_GIT_TIMEOUT_MS = 15_000;
 const VBUNDLE_GIT_MAX_STDERR_BYTES = 64 * 1024;
 const VBUNDLE_MAX_FILE_BYTES = 1024 * 1024;
@@ -1986,16 +1988,19 @@ export class PoolInvitesService {
     metadata: SharedRunRecord,
     dependency: CrossCrewDependency,
     preparation: PeerGitPreparation,
+    decision?: { key: string; summary: string },
   ): void {
     const summary =
+      decision?.summary ??
       `Git preparation conflict for dependency ${dependency.depId}: ${preparation.conflictingPaths!.join(', ')}`.slice(
         0,
         4096,
       );
+    const decisionKey = decision?.key ?? `git-preparation:${dependency.depId}`;
     metadata.reconciliation ??= { decisions: {} };
-    metadata.reconciliation.decisions[`git-preparation:${dependency.depId}`] = summary;
+    metadata.reconciliation.decisions[decisionKey] = summary;
     // Queue durable coordination input so waking planners leads to replanning.
-    // The full path list stays in the receipt; the bulletin is bounded.
+    // Both the bulletin and its decision summary are bounded.
     const bulletin = {
       bulletinId: newId(),
       scopeId: scope.scopeId,
@@ -2029,8 +2034,7 @@ export class PoolInvitesService {
       metadata.stage = 'in_dev';
       metadata.ownerNeeded = true;
       metadata.waitReason = 'waiting_on_operator_triage';
-      metadata.reconciliation.decisions[`git-preparation:${dependency.depId}`] =
-        `${summary} Completed planning cannot authorize conflict repair; the run is paused for operator recovery.`;
+      metadata.reconciliation.decisions[decisionKey] = summary + COMPLETED_PLANNING_CONFLICT_NOTE;
     }
     this.options.store.putSharedRun(metadata);
     this.wakePeerPreparation(scope.scopeId, metadata);
@@ -2104,6 +2108,71 @@ export class PoolInvitesService {
     if (input.action !== 'confirm_peer')
       return store.transaction(() => {
         const { scope, metadata, dependency, pin, receipt } = read();
+        if (input.action === 'conflict_peer' && input.rework) {
+          const rework = input.rework;
+          const { assignment, task } = this.currentAssignment(
+            this.credential(bearer),
+            { ...input, ...rework },
+            this.clock.now().getTime(),
+          );
+          if (assignment.kind !== 'work' || !task) throw staleAssignment();
+          const selected = selectReworkBase(
+            store,
+            this.tenantId,
+            input.runId,
+            task.id,
+            rework.attempt,
+          );
+          if (
+            receipt?.state !== 'confirmed' ||
+            pin.integrationSha !== rework.integrationSha ||
+            selected?.git.attempt !== rework.previousAttempt ||
+            selected.git.reviewedSha !== rework.previousReviewedSha ||
+            !affectedCrossCrewDependencies(store, metadata, scope, task).some(
+              (entry) => entry.depId === dependency.depId,
+            )
+          )
+            throw new PostboxError('CONFLICT', 'current reviewed rework and peer history required');
+          const paths = [...input.conflictingPaths].sort();
+          const binding = {
+            depId: dependency.depId,
+            upstreamRunId: dependency.upstreamRunId,
+            satisfiedSha: input.satisfiedSha,
+            expectedIntegrationSha: input.expectedIntegrationSha,
+            taskId: task.id,
+            attempt: rework.attempt,
+            previousAttempt: rework.previousAttempt,
+            previousReviewedSha: rework.previousReviewedSha,
+            integrationSha: rework.integrationSha,
+          };
+          const key = `git-preparation-rework:${dependency.depId}:${task.id}:${rework.attempt}:${hashToken(canonicalCrewPayload(binding))}`;
+          const summary =
+            `Git preparation conflict for rework ${task.id} attempt ${rework.attempt} against dependency ${dependency.depId} (${hashToken(canonicalCrewPayload(paths))}): ${paths.join(', ')}`.slice(
+              0,
+              4096,
+            );
+          const prior = metadata.reconciliation?.decisions[key];
+          if (
+            prior !== undefined &&
+            prior !== summary &&
+            prior !== summary + COMPLETED_PLANNING_CONFLICT_NOTE
+          )
+            throw new PostboxError(
+              'CONFLICT',
+              'rework conflict evidence changed for the same history',
+            );
+          if (prior === undefined)
+            this.recordPeerPreparationConflict(
+              scope,
+              metadata,
+              dependency,
+              { ...receipt, conflictingPaths: paths, updatedAt: this.clock.now().toISOString() },
+              { key, summary },
+            );
+          // The run-level peer merge succeeded. Only the new work attempt needs
+          // replanning; retain its confirmed history and all prior work outcomes.
+          return this.peerPreparationResult(scope, input.runId);
+        }
         if (input.action === 'prepare_peer' && receipt)
           return this.peerPreparationResult(scope, input.runId);
         if (receipt?.state === 'confirmed')

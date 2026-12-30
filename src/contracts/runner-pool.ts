@@ -302,6 +302,19 @@ const gitStateInput = Type.Union(
         ...peerPreparationIdentity,
         action: Type.Literal('conflict_peer'),
         conflictingPaths: peerPreparationConflictingPaths,
+        rework: Type.Optional(
+          Type.Object(
+            {
+              ...assignmentLease,
+              taskId: id,
+              attempt: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
+              previousAttempt: counter,
+              previousReviewedSha: gitSha,
+              integrationSha: gitSha,
+            },
+            closed,
+          ),
+        ),
       },
       closed,
     ),

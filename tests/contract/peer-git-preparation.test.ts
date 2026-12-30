@@ -62,6 +62,34 @@ describe('peer Git preparation contract', () => {
       expectSchema(schema, { ...identity, ...transition }, false);
   });
 
+  it('requires complete assignment and reviewed history authority for rework conflicts', () => {
+    const rework = {
+      assignmentId: 'assignment',
+      processInstanceId: 'process',
+      token: 't'.repeat(43),
+      taskId: 'dependent',
+      attempt: 1,
+      previousAttempt: 0,
+      previousReviewedSha: 'c'.repeat(40),
+      integrationSha: 'd'.repeat(40),
+    };
+    const request = { ...identity, action: 'conflict_peer', conflictingPaths: ['file'], rework };
+    expectSchema(schema, request, true);
+    for (const field of Object.keys(rework)) {
+      const incomplete: Record<string, unknown> = { ...rework };
+      delete incomplete[field];
+      expectSchema(schema, { ...request, rework: incomplete }, false);
+    }
+    for (const invalid of [
+      { attempt: 0 },
+      { previousAttempt: -1 },
+      { previousReviewedSha: 'HEAD' },
+      { integrationSha: 'main' },
+      { scopeId: 'foreign' },
+    ])
+      expectSchema(schema, { ...request, rework: { ...rework, ...invalid } }, false);
+  });
+
   it('returns scoped preparation requirements alongside the integration tip', () => {
     const output = {
       run: {

@@ -7,12 +7,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as guards from '../../src/adapters/git-guards';
 import type { ProviderDriver } from '../../src/adapters/providers/types';
 import { SharedRunner, type RunnerConfiguration } from '../../src/adapters/shared-runner';
-import type { WorktreeSlotPool } from '../../src/adapters/worktree-slots';
+import type { WorktreeSlotPool, WorktreeStateStore } from '../../src/adapters/worktree-slots';
 import type { PoolGitStateInput } from '../../src/contracts/runner-pool';
 import { encodeC3ResumeHeader } from '../../src/domain/c3-headers';
 import type { SharedOperation } from '../../src/domain/shared';
 import { PoolInvitesService } from '../../src/services/pool-invites';
 import type { SharedDelivery } from '../../src/services/shared/shared-delivery';
+import type { SharedInvitations } from '../../src/services/shared/shared-invitations';
 import { pactHarness } from '../helpers/cross-crew-pact-059';
 import { envelope, hash, registerInput, tenant, tokens } from '../helpers/shared-026';
 
@@ -50,6 +51,7 @@ interface Internals {
   turnkeyDrivers: Map<string, ProviderDriver>;
   call: SharedRunner['call'];
   startExecution: SharedRunner['startExecution'];
+  renew: SharedRunner['renew'];
   peerClaimPreparations: Map<string, { ready: boolean }>;
   claim(invitation: Job['invitation'], profile: Job['profile']): Promise<string>;
 }
@@ -636,6 +638,193 @@ describe.each(['memory', 'sqlite'] as const)('%s two-run peer integration', (kin
       ),
     ).toBe(false);
   });
+
+  it.each(['none', 'before', 'after'] as const)(
+    'defers reviewed rework conflicts and retries acknowledgments (response loss: %s)',
+    async (lostAcknowledgment) => {
+      const f = await fixture(kind, false);
+      await f.merge();
+      const taskId = f.h.taskId(f.h.newer);
+      await git(f.work, 'checkout', '--detach', f.priorSha);
+      const previousReviewedSha = await f.commit('shared.txt', 'reviewed worker edit\n');
+      const taskSegment = taskId.includes(':')
+        ? `%${Buffer.from(taskId).toString('base64url')}`
+        : taskId;
+      const previousBranch = `postbox/${f.h.newer}/${taskSegment}/a0`;
+      await git(f.work, 'push', f.remote, `${previousReviewedSha}:refs/heads/${previousBranch}`);
+      await git(f.work, 'checkout', 'main');
+      const satisfiedSha = await f.commit('shared.txt', 'required peer edit\n');
+      await git(f.work, 'push', f.remote, 'main');
+      const dependency = f.h.store.listCrossCrewDependencies(tenant, 'scope')[0]!;
+      f.h.store.putCrossCrewDependency({ ...dependency, satisfiedSha });
+      const metadata = f.h.store.getSharedRun(tenant, f.h.newer)!;
+      const at = f.h.clock.now().toISOString();
+      const sourceDigest = hash('reviewed rework source');
+      const evidenceDigest = hash('reviewed rework evidence');
+      const producer = {
+        ...metadata.coordination!.assignments[0]!,
+        assignmentId: 'previous-work',
+        kind: 'work' as const,
+        taskId,
+        attempt: 0,
+        state: 'completed' as const,
+        sourceDigest,
+      };
+      metadata.coordination!.assignments.push(producer);
+      metadata.coordination!.outcomes.push({
+        taskId,
+        attempt: 0,
+        assignmentId: producer.assignmentId,
+        outcome: 'completed',
+        sourceDigest,
+        evidenceDigest,
+        checks: [],
+        checksDigest: hash('reviewed rework checks'),
+        completedAt: at,
+        artifacts: [
+          {
+            kind: 'source',
+            uri: 'https://artifacts.invalid/source',
+            digest: sourceDigest,
+            shareWithTaskIds: [taskId],
+          },
+          {
+            kind: 'evidence',
+            uri: 'https://artifacts.invalid/evidence',
+            digest: evidenceDigest,
+            shareWithTaskIds: [taskId],
+          },
+        ],
+      });
+      f.h.store.putSharedRun(metadata);
+      const previousGit = {
+        tenantId: tenant,
+        crewRunId: f.h.newer,
+        taskId,
+        attempt: 0,
+        baseSha: f.priorSha,
+        reviewedSha: previousReviewedSha,
+        integratedSha: null,
+        rescueRef: null,
+        updatedAt: at,
+      };
+      f.h.store.upsertTaskAttemptGit(previousGit);
+      f.h.store.putAttemptSource(tenant, f.h.newer, taskId, 0, {
+        assignmentId: producer.assignmentId,
+        sourceDigest,
+      });
+      f.h.store.updateTask({
+        ...f.h.store.getTask(tenant, taskId)!,
+        state: 'ready',
+        attempt: 1,
+      });
+      const invitations = (f.h.service as unknown as { invitations: SharedInvitations })
+        .invitations;
+      invitations.publishInvitation(
+        f.h.config.credentials.find((entry) => entry.id === 'contributor')!,
+        {
+          scope: f.h.store.getSharedScope(tenant, 'scope')!,
+          run: f.h.store.getCrewRun(tenant, f.h.newer)!,
+          metadata,
+          coordination: metadata.coordination!,
+        },
+        'work',
+        'reviewed-rework-invitation',
+        'review',
+        f.h.store.getTask(tenant, taskId)!,
+      );
+      f.h.store.putSharedRun(metadata);
+      const before = structuredClone(metadata.coordination!.outcomes);
+      const call = f.calls.getMockImplementation()!;
+      let interrupted = false;
+      f.calls.mockImplementation(async (operation, body, ...args) => {
+        if (
+          lostAcknowledgment !== 'none' &&
+          !interrupted &&
+          operation === 'git_state' &&
+          body.action === 'conflict_peer'
+        ) {
+          interrupted = true;
+          if (lostAcknowledgment === 'after') await call(operation, body, ...args);
+          throw new Error('conflict acknowledgment unavailable');
+        }
+        return call(operation, body, ...args);
+      });
+      const allocate = vi.spyOn(f.internal.pool, 'claimWork');
+      const invitation = await f.invitation();
+      await f.claim(invitation, f.profile);
+      await f.runner.settle();
+
+      const job = f.internal.jobs.get(invitation.messageId)!;
+      expect(job, JSON.stringify(f.events)).toMatchObject({
+        admissionDeferred: true,
+        live: false,
+        done: false,
+        fenced: false,
+      });
+      expect(allocate).toHaveBeenCalledOnce();
+      expect(allocate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          previousAttempt: 0,
+          previousReviewedSha,
+          requiredPeerShas: [satisfiedSha],
+        }),
+      );
+      if (lostAcknowledgment !== 'none') {
+        expect(job.peerReworkConflict).toBeDefined();
+        f.internal.startExecution(job);
+        await f.runner.settle();
+        const reports = f.calls.mock.calls.filter(
+          ([operation, body]) => operation === 'git_state' && body.action === 'conflict_peer',
+        );
+        expect(reports).toHaveLength(2);
+        expect(reports[0]).toEqual(reports[1]);
+        expect(allocate).toHaveBeenCalledOnce();
+      }
+      expect(job.peerReworkConflict, JSON.stringify(f.events)).toBeUndefined();
+      const pin = f.h.store.getRunGitState(tenant, f.h.newer)!;
+      expect(pin.peerPreparations).toMatchObject([
+        { satisfiedSha, state: 'confirmed', integratedSha: pin.integrationSha },
+      ]);
+      const conflictReports = () =>
+        f.h.store
+          .getSharedRun(tenant, f.h.newer)!
+          .pendingBulletins!.filter((bulletin) => bulletin.kind === 'merge_conflict_detected');
+      expect(conflictReports()).toHaveLength(1);
+      expect(
+        Object.entries(f.h.store.getSharedRun(tenant, f.h.newer)!.reconciliation!.decisions)
+          .filter(([key]) => key.startsWith('git-preparation-rework:'))
+          .map(([, value]) => value),
+      ).toEqual([expect.stringContaining('shared.txt')]);
+      f.internal.startExecution(job);
+      await f.runner.settle();
+      expect(conflictReports()).toHaveLength(1);
+      expect(f.executeTurn).not.toHaveBeenCalled();
+      expect(f.h.store.getSharedRun(tenant, f.h.newer)!.coordination!.outcomes).toEqual(before);
+      expect(f.h.store.listTaskAttemptGit(tenant, f.h.newer)).toEqual([previousGit]);
+      const local = f.internal.pool as unknown as {
+        store: WorktreeStateStore;
+        slots: Map<string, unknown>;
+      };
+      expect(local.slots.size).toBe(0);
+      expect(
+        local.store.getAttempt({ tenantId: 'scope', runId: f.h.newer, taskId, attempt: 1 }),
+      ).toBeUndefined();
+      expect(await git(f.remote, 'rev-parse', `refs/heads/${previousBranch}`)).toBe(
+        previousReviewedSha,
+      );
+      expect(
+        f.calls.mock.calls.some(([operation]) =>
+          ['outcome', 'assignment_failure'].includes(operation),
+        ),
+      ).toBe(false);
+      f.h.clock.advanceMs(20_000);
+      await f.internal.renew(job);
+      expect(job.assignment.leaseRevision).toBe(1);
+      expect(job).toMatchObject({ admissionDeferred: true, fenced: false, done: false });
+      expect(f.h.store.getSharedRun(tenant, f.h.newer)!.coordination!.quarantines).toEqual([]);
+    },
+  );
 
   it.each(['discovery', 'refresh'] as const)(
     'uses current peer pins when another host confirms a new peer during allocation %s',
