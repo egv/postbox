@@ -3669,8 +3669,8 @@ describe('postbox CLI: credential-plane drivers (055)', () => {
       {
         prompt: 'Review',
         mode: 'ask',
-        primaryHarness: 'agy',
-        model: 'gemini-3.1-pro-high',
+        primaryHarness: 'codex',
+        model: 'gpt-5.4',
         effort: 'high',
       },
       {
@@ -3708,7 +3708,7 @@ describe('postbox CLI: credential-plane drivers (055)', () => {
       'claudexor turn: role=worker target=codex/gpt-5.4 effort=xhigh (crew_yaml)',
     );
     expect(logged).toContain(
-      'claudexor turn: role=reviewer target=agy/gemini-3.1-pro-high effort=high (crew_yaml)',
+      'claudexor turn: role=reviewer target=codex/gpt-5.4 effort=high (crew_yaml)',
     );
     expect(logged).toContain(
       'claudexor turn: role=qa target=codex/gpt-5.4 effort=xhigh (crew_yaml)',
