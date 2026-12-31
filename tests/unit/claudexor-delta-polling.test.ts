@@ -847,7 +847,7 @@ describe('Claudexor v6.12.0 wire protocol, crew.yaml mapping, and auth', () => {
       effort: 'high',
     });
     expect(await readWorktreeCrewRoleTarget(dir, 'reviewer')).toEqual({
-      target: 'agy/gemini-3.1-pro-high',
+      target: 'codex/gpt-5.4',
       effort: 'high',
     });
     expect(await readWorktreeCrewRoleTarget(dir, 'qa')).toEqual({

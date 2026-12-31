@@ -251,11 +251,17 @@ function mapCrewRoleRecord(
 
 /**
  * Safely read `<worktree>/.postbox/crew.yaml` without following symlinks and
- * resolve the target/effort for `role`. For `qa`, never routes to `agy`
- * (whose `readonly` `permission_deny` confinement blocks `run_command` shell
- * invocations needed by QA `commandEvidence`); prefers `roles.qa`, then
- * `roles.reviewer`, then `roles.worker` when mapped to `codex` or `claude`,
- * falling back to `codex` (or `claude` when `fallbackHarness === 'claude'`).
+ * resolve the target/effort for `role`. For `reviewer` and `qa`, never routes
+ * to `agy` (whose `readonly` `permission_deny` confinement blocks `run_command`
+ * shell invocations — `git diff`, `git log`, `git grep`, and directory listing
+ * for `reviewer`, as well as command execution for QA `commandEvidence`):
+ * - For `reviewer`: prefers `roles.reviewer` when mapped to `codex` or `claude`,
+ *   else falls back to `roles.worker`, then `roles.qa` when shell-capable
+ *   (preserving `reviewerMapped?.effort` when set), else `codex` (`claude` when
+ *   `fallbackHarness === 'claude'`).
+ * - For `qa`: prefers `roles.qa`, then `roles.reviewer`, then `roles.worker`
+ *   when mapped to `codex` or `claude`, falling back to `codex` (or `claude`
+ *   when `fallbackHarness === 'claude'`).
  * Never throws when `.postbox/crew.yaml` is absent, symlinked, or malformed so
  * FR-001 fallback to runner/driver defaults always succeeds.
  */
@@ -303,23 +309,45 @@ export async function readWorktreeCrewRoleTarget(
   const root = record(parsed);
   const roles = record(root?.roles);
   if (!roles) return null;
-  if (role !== 'qa') {
+  if (role !== 'qa' && role !== 'reviewer') {
     return mapCrewRoleRecord(record(roles[role]), fallbackHarness);
   }
 
   const qaMapped = mapCrewRoleRecord(record(roles.qa), fallbackHarness);
+  const reviewerMapped = mapCrewRoleRecord(record(roles.reviewer), fallbackHarness);
+  const workerMapped = mapCrewRoleRecord(record(roles.worker), fallbackHarness);
+
+  if (role === 'reviewer') {
+    if (isShellCapableQaTarget(reviewerMapped?.target, fallbackHarness)) {
+      return reviewerMapped;
+    }
+    if (isShellCapableQaTarget(workerMapped?.target, fallbackHarness)) {
+      return {
+        target: workerMapped.target,
+        effort: reviewerMapped?.effort ?? workerMapped.effort,
+      };
+    }
+    if (isShellCapableQaTarget(qaMapped?.target, fallbackHarness)) {
+      return {
+        target: qaMapped.target,
+        effort: reviewerMapped?.effort ?? qaMapped.effort,
+      };
+    }
+    if (!reviewerMapped && !workerMapped && !qaMapped) return null;
+    const effort = reviewerMapped?.effort ?? workerMapped?.effort ?? qaMapped?.effort ?? null;
+    return { target: defaultQaHarness(fallbackHarness), effort };
+  }
+
   if (isShellCapableQaTarget(qaMapped?.target, fallbackHarness)) {
     return qaMapped;
   }
   const qaEffortOverride = qaMapped?.target === null ? qaMapped.effort : null;
-  const reviewerMapped = mapCrewRoleRecord(record(roles.reviewer), fallbackHarness);
   if (isShellCapableQaTarget(reviewerMapped?.target, fallbackHarness)) {
     return {
       target: reviewerMapped.target,
       effort: qaEffortOverride ?? reviewerMapped.effort,
     };
   }
-  const workerMapped = mapCrewRoleRecord(record(roles.worker), fallbackHarness);
   if (isShellCapableQaTarget(workerMapped?.target, fallbackHarness)) {
     return {
       target: workerMapped.target,
@@ -648,7 +676,10 @@ export class ClaudexorDriver implements ProviderDriver {
         crewEffort = crew.effort;
         if (crew.target) {
           const target = parseTarget(crew.target, this.options.harness);
-          if (turn.role !== 'qa' || isShellCapableQaHarness(target.harness)) {
+          if (
+            (turn.role !== 'qa' && turn.role !== 'reviewer') ||
+            isShellCapableQaHarness(target.harness)
+          ) {
             return {
               role: turn.role,
               harness: target.harness,
