@@ -228,12 +228,16 @@ describe.each(['memory', 'sqlite'] as const)('%s shared worker retry helpers', (
     expect(blockers()).toHaveLength(1);
   });
 
-  it('keeps structured evidence when the automatically issued attempt is exhausted', () => {
+  it('keeps an exhausted structured failure failed while raising operator triage', () => {
     fail();
-    store.updateTask({ ...task(), state: 'failed' });
+    store.updateTask({ ...task(), state: 'failed', claimedBy: 'worker-b' });
     expect(fail({ blocker }).action).toBe('attention');
-    expect(task()).toMatchObject({ attempt: 1, state: 'needs_human' });
-    expect(blockers()[0]?.payload).toMatchObject({ blocker, category });
+    expect(task()).toMatchObject({ attempt: 1, state: 'failed', claimedBy: null });
+    expect(blockers()).toMatchObject([
+      { payload: { attempt: 1, blocker, category }, result: { state: 'failed' } },
+    ]);
+    reconcile();
+    expect(metadata().waitReason).toBe('waiting_on_operator_triage');
   });
 
   it('uses a persisted structured outcome blocker even when the caller omits it', () => {
@@ -1002,6 +1006,57 @@ describe.each(['memory', 'sqlite'] as const)('%s shared worker retry outcomes', 
       ).toEqual([]);
     },
   );
+
+  it('returns a failed retry receipt and lets the released worker request the prerequisite once', async () => {
+    await fail();
+    const work = await claim('retry-work');
+    const failure = failureInput(work, 'tests failed', 'retry-blocked');
+    const prerequisite: SharedBlocker = {
+      classification: 'in_scope_prerequisite',
+      affectedTaskIds: [h.ids.a],
+      reason: 'Prepare the missing test fixture',
+      evidenceDigest: failure.evidenceDigest,
+    };
+    const input = { ...failure, blocker: prerequisite };
+    const response = await h.request('outcome', input, tokens.contributor);
+    expect(response).toMatchObject({
+      status: 200,
+      body: { taskId: h.ids.a, attempt: 1, state: 'failed', blocker: prerequisite },
+    });
+    expect(task()).toMatchObject({ attempt: 1, state: 'failed', claimedBy: null });
+    expect(metadata().waitReason).toBe('waiting_on_operator_triage');
+    const history = receipts();
+    expect(history.find((entry) => entry.kind === 'blocker')).toMatchObject({
+      payload: { attempt: 1, blocker: prerequisite },
+      result: { state: 'failed' },
+    });
+
+    const invitation = metadata().coordination!.invitations.find(
+      (entry) => entry.assignmentId === work.assignmentId,
+    )!;
+    const ack = {
+      ...envelope('retry-ack'),
+      scopeId: 'scope',
+      sessionId: work.sessionId,
+      generation: work.generation,
+      role: 'worker',
+      messageIds: [invitation.messageId],
+    };
+    const acknowledged = await h.request('inbox_ack', ack, tokens.contributor);
+    expect(acknowledged.status).toBe(200);
+    expect(await h.request('inbox_ack', ack, tokens.contributor)).toEqual(acknowledged);
+    const change = { ...envelope('retry-change'), runId: h.runId, blocker: prerequisite };
+    const requested = await h.request('change_request', change, tokens.contributor);
+    expect(requested).toMatchObject({ status: 200, body: { state: 'pending' } });
+    expect(await h.request('change_request', change, tokens.contributor)).toEqual(requested);
+    expect(
+      h.store.listCrewRecords(tenant, h.runId).filter((entry) => entry.kind === 'request'),
+    ).toMatchObject([{ payload: { blocker: prerequisite } }]);
+    expect(await h.request('outcome', input, tokens.contributor)).toEqual(response);
+    expect(task()).toMatchObject({ attempt: 1, state: 'blocked' });
+    expect(metadata().waitReason).toBe('waiting_on_operator_triage');
+    expect(receipts()).toEqual(history);
+  });
 
   it('clears exhausted worker attention after an operator retry while preserving prior failures', async () => {
     await fail();

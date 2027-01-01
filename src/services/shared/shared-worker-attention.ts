@@ -146,8 +146,9 @@ export function applySharedWorkerFailure(
     }
 
     const attention = automatic || (eligible && run.config.reviewIterationCap <= 1);
+    // A structured failure stays failed until the released worker requests its change.
     const updated: Task = attention
-      ? { ...task, state: 'needs_human', claimedBy: null, updatedAt: now }
+      ? { ...task, state: blocker ? 'failed' : 'needs_human', claimedBy: null, updatedAt: now }
       : task;
     store.putCrewRecord({
       tenantId,
