@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { delimiter, isAbsolute, join } from 'node:path';
 
@@ -69,46 +69,79 @@ export async function runGitBuffer(cwd: string, args: string[], options: GitOpti
       GIT_CONFIG_VALUE_1: 'false',
     };
   }
-  return new Promise<{ stdout: Buffer; code: number }>((resolve, reject) => {
-    const child = spawn(
-      'git',
-      [
-        '-c',
-        `core.hooksPath=${nullFile}`,
-        '-c',
-        'core.fsmonitor=false',
-        '-c',
-        'core.untrackedCache=false',
-        '-c',
-        'commit.gpgSign=false',
-        '-c',
-        'protocol.ext.allow=never',
-        '-c',
-        'user.name=Postbox',
-        '-c',
-        'user.email=postbox@localhost',
-        ...args,
-      ],
-      {
-        cwd,
-        shell: false,
-        detached: !windows,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        env: {
-          PATH: path,
-          SystemRoot: process.env.SystemRoot,
-          HOME: process.env.HOME,
-          GIT_TERMINAL_PROMPT: '0',
-          GIT_CONFIG_NOSYSTEM: '1',
-          GIT_CONFIG_GLOBAL: nullFile,
-          GIT_OPTIONAL_LOCKS: '0',
-          GIT_LITERAL_PATHSPECS: '1',
-          GIT_INDEX_FILE: options.indexFile,
-          LC_ALL: 'C',
-          ...authenticationEnvironment,
+  const gitArgs = [
+    '-c',
+    `core.hooksPath=${nullFile}`,
+    '-c',
+    'core.fsmonitor=false',
+    '-c',
+    'core.untrackedCache=false',
+    '-c',
+    'commit.gpgSign=false',
+    '-c',
+    'protocol.ext.allow=never',
+    '-c',
+    'user.name=Postbox',
+    '-c',
+    'user.email=postbox@localhost',
+    ...args,
+  ];
+  const gitEnv: NodeJS.ProcessEnv = {
+    PATH: path,
+    SystemRoot: process.env.SystemRoot,
+    HOME: process.env.HOME,
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: nullFile,
+    GIT_OPTIONAL_LOCKS: '0',
+    GIT_LITERAL_PATHSPECS: '1',
+    GIT_INDEX_FILE: options.indexFile,
+    LC_ALL: 'C',
+    ...authenticationEnvironment,
+  };
+  if (options.idleTimeoutMs === undefined && options.onProgress === undefined) {
+    return new Promise<{ stdout: Buffer; code: number }>((resolve, reject) => {
+      const child = execFile(
+        'git',
+        gitArgs,
+        {
+          cwd,
+          encoding: 'buffer',
+          maxBuffer: MAX_GIT_STDOUT_BYTES,
+          timeout: options.timeoutMs ?? 15_000,
+          killSignal: 'SIGKILL',
+          windowsHide: true,
+          shell: false,
+          env: gitEnv,
         },
-      },
-    );
+        (error, stdout) => {
+          if (!error) {
+            resolve({ stdout, code: 0 });
+            return;
+          }
+          const failure = error as NodeJS.ErrnoException & { signal?: string | null };
+          const code = typeof failure.code === 'number' ? failure.code : undefined;
+          if (code !== undefined && !failure.signal && options.allow?.includes(code)) {
+            resolve({ stdout, code });
+            return;
+          }
+          reject(new GitCommandError(args[0] ?? '', failure.code ?? failure.signal));
+        },
+      );
+      child.stdin?.on('error', () => {
+        // The exit callback reports command failure.
+      });
+      child.stdin?.end(options.input);
+    });
+  }
+  return new Promise<{ stdout: Buffer; code: number }>((resolve, reject) => {
+    const child = spawn('git', gitArgs, {
+      cwd,
+      shell: false,
+      detached: !windows,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: gitEnv,
+    });
     let settled = false;
     let killReason: string | undefined;
     let wallTimer: NodeJS.Timeout | undefined;

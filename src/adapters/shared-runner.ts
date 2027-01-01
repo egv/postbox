@@ -3609,7 +3609,7 @@ export class SharedRunner {
   private async prepareTurnkeyRun(runId: string, job?: Job) {
     const pool = this.pool!;
     const run = this.turnkeyRun(runId);
-    let lastPulseAt = 0;
+    let lastPulseAt = this.now();
     const onProgress = job
       ? () => {
           const nowMs = this.now();
