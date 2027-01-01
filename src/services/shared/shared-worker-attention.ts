@@ -4,7 +4,7 @@ import {
   type SharedBlocker,
   type SharedRunRecord,
 } from '../../domain/shared';
-import type { CrewRun, Task } from '../../domain/types';
+import type { CrewChangeRecord, CrewRun, Task } from '../../domain/types';
 import type { Store } from '../../store/store';
 
 interface WorkerHold {
@@ -45,6 +45,39 @@ const author = 'waiting_on_github_author';
 const key = (source: string, taskId: string, attempt: number) =>
   `${source}:${JSON.stringify([taskId, attempt])}`;
 
+function automaticRetry(retry: CrewChangeRecord | undefined, taskId: string) {
+  return (
+    retry?.payload.source === retrySource &&
+    retry.payload.automatic === true &&
+    retry.payload.taskId === taskId &&
+    retry.payload.attempt === 0 &&
+    retry.result.attempt === 1
+  );
+}
+
+/** Only the committed failure that triggered automatic advancement can supply rescue edits. */
+export function automaticRetryProducer(
+  store: Pick<Store, 'getCrewRecord'>,
+  metadata: SharedRunRecord,
+  taskId: string,
+) {
+  const { tenantId, runId, coordination } = metadata;
+  const receipt = store.getCrewRecord(tenantId, runId, 'retry', key(retrySource, taskId, 0));
+  if (!automaticRetry(receipt, taskId)) return;
+  const outcome = coordination?.outcomes.find(
+    (o) => o.taskId === taskId && o.attempt === 0 && o.outcome === 'failed',
+  );
+  return coordination?.assignments.find(
+    (a) =>
+      a.assignmentId === outcome?.assignmentId &&
+      a.kind === 'work' &&
+      a.runId === runId &&
+      a.taskId === taskId &&
+      a.attempt === 0 &&
+      a.state === 'completed',
+  );
+}
+
 /**
  * Apply a classified failure after the failed task has been stored. Reads, receipts and
  * state changes share a transaction (or the caller's enclosing savepoint). Callers must
@@ -78,13 +111,7 @@ export function applySharedWorkerFailure(
 
     const retryKey = key(retrySource, taskId, 0);
     const retry = store.getCrewRecord(tenantId, runId, 'retry', retryKey);
-    const automatic =
-      attempt === 1 &&
-      retry?.payload.source === retrySource &&
-      retry.payload.automatic === true &&
-      retry.payload.taskId === taskId &&
-      retry.payload.attempt === 0 &&
-      retry.result.attempt === attempt;
+    const automatic = attempt === 1 && automaticRetry(retry, taskId);
     const blocker =
       metadata.coordination?.outcomes.find(
         (outcome) =>

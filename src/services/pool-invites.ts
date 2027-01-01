@@ -122,6 +122,7 @@ import {
 } from './shared';
 import type { WakeupRegistry } from './wakeup';
 import { affectedCrossCrewDependencies } from './shared/shared-cross-crew-dependencies';
+import { automaticRetryProducer } from './shared/shared-worker-attention';
 
 type VerifiedIdentity = { githubUserId: string; githubLogin: string };
 
@@ -1957,7 +1958,11 @@ export class PoolInvitesService {
         }
       }
       if (input.action === 'get_rework') {
-        const { assignment, task } = this.currentAssignment(credential, input, now.getTime());
+        const { assignment, task, metadata } = this.currentAssignment(
+          credential,
+          input,
+          now.getTime(),
+        );
         if (assignment.kind !== 'work' || !task) throw staleAssignment();
         result.previousAttempt = null;
         const selected = selectReworkBase(
@@ -1977,6 +1982,10 @@ export class PoolInvitesService {
               shareWithTaskIds.includes(task.id),
             ),
           };
+        } else if (task.attempt === 1) {
+          const producer = automaticRetryProducer(store, metadata, task.id);
+          if (producer?.userId === assignment.userId && producer.poolId === assignment.poolId)
+            result.rescueAssignmentId = producer.assignmentId;
         }
       }
       return result;

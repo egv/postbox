@@ -7,6 +7,7 @@ import type { ProviderDriver } from '../../src/adapters/providers/types';
 import { SharedRunner, type TurnkeyRunnerOptions } from '../../src/adapters/shared-runner';
 import { buildApp } from '../../src/http/app';
 import { registerPoolJoinRoutes } from '../../src/http/routes/pool-join';
+import { FactoryOperatorService } from '../../src/services/factory-operator';
 import { PoolInvitesService } from '../../src/services/pool-invites';
 import { coordinationHarness } from '../helpers/shared-026.coordination';
 import { inProcessApp, inProcessFetch } from '../helpers/in-process-fetch';
@@ -161,52 +162,175 @@ async function fixture() {
   };
 }
 
-it('restores pinned rescue edits for a fresh automatic worker retry', async () => {
+it.each(['same runner', 'restarted runner'])(
+  'restores saved edits on automatic retry with the %s',
+  async (mode) => {
+    const f = await fixture();
+    try {
+      const checks = { prepare: vi.fn(async () => {}), verify: vi.fn(async () => {}) };
+      const turn = vi.fn<ProviderDriver['executeTurn']>(async ({ cwd, prompt }) => {
+        expect(prompt).toContain('The previous attempt was restored as uncommitted edits');
+        expect(await readFile(join(cwd, 'tracked.txt'), 'utf8')).toBe('preserved edit\n');
+        expect(await readFile(join(cwd, 'rescued.txt'), 'utf8')).toBe('preserved new file\n');
+        return {
+          kind: 'completed',
+          sessionId: null,
+          outcome: { outcome: 'completed', delivery: 'runner' },
+        };
+      });
+      turn.mockImplementationOnce(async ({ cwd }) => {
+        await writeFile(join(cwd, 'tracked.txt'), 'preserved edit\n');
+        await writeFile(join(cwd, 'rescued.txt'), 'preserved new file\n');
+        return {
+          kind: 'completed',
+          sessionId: null,
+          outcome: { outcome: 'failed', note: 'tests failed' },
+        };
+      });
+      const initial = f.runner(turn, { workerChecks: checks });
+      await runWork(initial);
+      expect(f.h.store.getTask(tenant, f.h.ids.a)).toMatchObject({ attempt: 1, state: 'ready' });
+      expect(initial.events).not.toContainEqual(
+        expect.objectContaining({ event: 'report_unknown_or_rejected' }),
+      );
+      expect(initial.events).toContainEqual(expect.objectContaining({ event: 'acknowledged' }));
+      const original = structuredClone(
+        f.h.store.getSharedRun(tenant, f.h.runId)!.coordination!.outcomes[0],
+      );
+      const repo = join(f.postboxHome, 'repos', 'owner', 'repo');
+      const ref = `refs/postbox/rescue/${f.h.runId}/%${Buffer.from(f.h.ids.a).toString('base64url')}/0`;
+      const rescueSha = await git(repo, 'rev-parse', ref);
+      let retry = initial;
+      if (mode === 'restarted runner') {
+        await initial.stop();
+        retry = f.runner(turn, { workerChecks: checks });
+      }
+      await runWork(retry);
+      expect(turn, JSON.stringify(retry.events)).toHaveBeenCalledTimes(2);
+      expect(checks.prepare).toHaveBeenCalledTimes(2);
+      expect(checks.verify).toHaveBeenCalledOnce();
+      expect(f.h.store.getTask(tenant, f.h.ids.a)).toMatchObject({
+        attempt: 1,
+        state: 'completed',
+      });
+      const outcomes = f.h.store.getSharedRun(tenant, f.h.runId)!.coordination!.outcomes;
+      expect(outcomes[0]).toEqual(original);
+      expect(outcomes).toMatchObject([
+        { attempt: 0, outcome: 'failed' },
+        { attempt: 1, outcome: 'completed' },
+      ]);
+      expect(await git(repo, 'rev-parse', ref)).toBe(rescueSha);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+it.each(['manual retry', 'replaced rescue ref'])(
+  'does not automatically restore edits for a %s',
+  async (mode) => {
+    const f = await fixture();
+    try {
+      const observed: string[] = [];
+      const turn = vi.fn<ProviderDriver['executeTurn']>(async ({ cwd }) => {
+        observed.push(await readFile(join(cwd, 'tracked.txt'), 'utf8'));
+        await writeFile(join(cwd, 'tracked.txt'), 'unapproved edits\n');
+        return {
+          kind: 'completed',
+          sessionId: null,
+          outcome: {
+            outcome: 'failed',
+            note: mode === 'manual retry' ? 'index.lock' : 'tests failed',
+          },
+        };
+      });
+      const runner = f.runner(turn);
+      await runWork(runner);
+      const { runId, ids, services } = f.h;
+      if (mode === 'manual retry') {
+        await new FactoryOperatorService(services).execute(
+          'factory_task_retry',
+          tokens.operator,
+          { runId, taskId: ids.a, guidance: 'Start clean' },
+          'manual-retry',
+        );
+      } else {
+        const repo = join(f.postboxHome, 'repos', 'owner', 'repo');
+        const ref = `refs/postbox/rescue/${runId}/%${Buffer.from(ids.a).toString('base64url')}/0`;
+        // Same task, tree and parent, but a different commit than the runner saved.
+        const other = await git(
+          repo,
+          'commit-tree',
+          ref + '^{tree}',
+          '-p',
+          ref + '^',
+          '-m',
+          'Replacement',
+        );
+        await git(repo, 'update-ref', ref, other);
+      }
+      await runWork(runner);
+      expect(observed).toEqual(['original\n', 'original\n']);
+      expect(turn.mock.calls[1]![0].prompt).not.toContain('restored as uncommitted edits');
+      expect(f.h.store.getTask(tenant, ids.a)).toMatchObject({
+        attempt: 1,
+        state: mode === 'manual retry' ? 'failed' : 'needs_human',
+      });
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+it('replays the released worker acknowledgement before submitting one blocker change request', async () => {
   const f = await fixture();
+  const dispatch = globalThis.fetch;
+  const invitation = f.h.metadata.coordination.invitations[0]!;
+  const calls: string[] = [];
+  const acks: string[] = [];
+  const transport = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const request = new Request(input, init);
+    const path = new URL(request.url).pathname;
+    const response = await dispatch(request.clone());
+    if (path.endsWith('/inbox/ack')) {
+      const body = await request.text();
+      if (!JSON.parse(body).messageIds.includes(invitation.messageId)) return response;
+      calls.push('ack');
+      acks.push(body);
+      if (response.ok && acks.length <= 2) throw new Error('lost acknowledgement');
+    }
+    if (path.endsWith('/changes/request')) calls.push('change');
+    return response;
+  });
   try {
-    const initial = f.runner(async ({ cwd }) => {
-      await writeFile(join(cwd, 'tracked.txt'), 'preserved edit\n');
-      await writeFile(join(cwd, 'rescued.txt'), 'preserved new file\n');
-      return {
-        kind: 'completed',
-        sessionId: null,
-        outcome: { outcome: 'failed', note: 'tests failed' },
-      };
-    });
-    await runWork(initial);
-    expect(f.h.store.getTask(tenant, f.h.ids.a)).toMatchObject({ attempt: 1, state: 'ready' });
-    const original = structuredClone(
-      f.h.store.getSharedRun(tenant, f.h.runId)!.coordination!.outcomes[0],
-    );
-    const repo = join(f.postboxHome, 'repos', 'owner', 'repo');
-    const ref = `refs/postbox/rescue/${f.h.runId}/%${Buffer.from(f.h.ids.a).toString('base64url')}/0`;
-    const rescueSha = await git(repo, 'rev-parse', ref);
-    await initial.stop();
-    const checks = { prepare: vi.fn(async () => {}), verify: vi.fn(async () => {}) };
-    const retryTurn = vi.fn<ProviderDriver['executeTurn']>(async ({ cwd, prompt }) => {
-      expect(prompt).toContain('The previous attempt was restored as uncommitted edits');
-      expect(await readFile(join(cwd, 'tracked.txt'), 'utf8')).toBe('preserved edit\n');
-      expect(await readFile(join(cwd, 'rescued.txt'), 'utf8')).toBe('preserved new file\n');
-      return {
-        kind: 'completed',
-        sessionId: null,
-        outcome: { outcome: 'completed', delivery: 'runner' },
-      };
-    });
-    const retry = f.runner(retryTurn, { rescueSha, workerChecks: checks });
-    await runWork(retry);
-    expect(retryTurn, JSON.stringify(retry.events)).toHaveBeenCalledOnce();
-    expect(checks.prepare).toHaveBeenCalledOnce();
-    expect(checks.verify).toHaveBeenCalledOnce();
-    expect(f.h.store.getTask(tenant, f.h.ids.a)).toMatchObject({ attempt: 1, state: 'completed' });
-    const outcomes = f.h.store.getSharedRun(tenant, f.h.runId)!.coordination!.outcomes;
-    expect(outcomes[0]).toEqual(original);
-    expect(outcomes).toMatchObject([
-      { attempt: 0, outcome: 'failed' },
-      { attempt: 1, outcome: 'completed' },
-    ]);
-    expect(await git(repo, 'rev-parse', ref)).toBe(rescueSha);
+    const blocker = {
+      classification: 'in_scope_prerequisite',
+      reason: 'Prepare the missing fixture',
+      affectedTaskIds: [f.h.ids.a],
+      evidenceDigest: 'a'.repeat(64),
+    };
+    const turn = vi.fn<ProviderDriver['executeTurn']>(async () => ({
+      kind: 'completed',
+      sessionId: null,
+      outcome: { outcome: 'failed', note: 'tests failed', blocker },
+    }));
+    const runner = f.runner(turn);
+    await runWork(runner);
+    expect(f.h.store.getTask(tenant, f.h.ids.a)).toMatchObject({ attempt: 0, state: 'failed' });
+    expect(calls).toEqual(['ack', 'ack']);
+    await runWork(runner);
+    await runWork(runner);
+    expect(calls).toEqual(['ack', 'ack', 'ack', 'change']);
+    expect(new Set(acks).size).toBe(1);
+    expect(turn).toHaveBeenCalledOnce();
+    const coordination = f.h.store.getSharedRun(tenant, f.h.runId)!.coordination!;
+    expect(coordination.invitations[0]).toMatchObject({ state: 'claimed' });
+    expect(coordination.outcomes).toMatchObject([{ attempt: 0, outcome: 'failed', blocker }]);
+    expect(
+      f.h.store.listCrewRecords(tenant, f.h.runId).filter((r) => r.kind === 'request'),
+    ).toMatchObject([{ payload: { blocker } }]);
   } finally {
+    transport.mockRestore();
     await f.close();
   }
 });

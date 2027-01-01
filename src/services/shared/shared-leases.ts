@@ -1507,14 +1507,14 @@ export function applySharedWorkerOutcomeFailure(
     }),
   });
   syncWorkerAttentionMetadata(store, metadata);
-  for (const invitation of coordination.invitations)
-    if (
-      invitation.taskId === outcome.taskId &&
-      invitation.attempt === outcome.attempt &&
-      invitation.state !== 'retired'
-    )
-      retire(invitation);
   if (transition.action === 'retry' && transition.task) {
+    for (const invitation of coordination.invitations)
+      if (
+        invitation.taskId === outcome.taskId &&
+        invitation.attempt === outcome.attempt &&
+        invitation.state !== 'retired'
+      )
+        retire(invitation);
     // Readiness must be checked afresh, including when a paused run cannot publish yet.
     store.updateTask({ ...transition.task, state: 'blocked' });
   }

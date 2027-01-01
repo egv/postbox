@@ -15,7 +15,7 @@ import { CHILD_RESULTS_PROTOCOL_V1 } from '../../src/domain/shared';
 import { allowedFailureCause } from '../../src/domain/worker-failure';
 import { runnerHarness, coordinatorProxy } from '../helpers/shared-026.runner';
 import { tenant, tokens, envelope, hash, registerInput } from '../helpers/shared-026';
-import type { Assignment } from '../helpers/shared-026.coordination';
+import { coordinationHarness, type Assignment } from '../helpers/shared-026.coordination';
 
 const exec = promisify(execFile);
 
@@ -352,6 +352,57 @@ async function setupTurnkeyRepo(root: string) {
 }
 
 describe('distributed child results delivery to existing planner', () => {
+  it('keeps one planner notice per failed attempt through retry exhaustion and replay', async () => {
+    const h = await coordinationHarness('memory', true, { inProcess: true });
+    try {
+      const session = h.store.getSharedSession(tenant, String(h.a.sessionId))!;
+      h.store.putSharedSession({ ...session, protocolCapabilities: [CHILD_RESULTS_PROTOCOL_V1] });
+      const planning = (await h.inbox('a', 'planner'))[0]!;
+      expect((await h.claim('a', planning, 'planner')).status).toBe(200);
+      h.store.putSharedRun({ ...h.store.getSharedRun(tenant, h.runId)!, planningState: 'planned' });
+      h.store.updateCrewRun({ ...h.store.getCrewRun(tenant, h.runId)!, state: 'executing' });
+      const taskId = h.publishFixtureWork('retry');
+      const expected = [];
+      for (const attempt of [0, 1]) {
+        const invitation = (await h.inbox('b', 'worker')).find((i) => i.taskId === taskId)!;
+        const claim = await h.claim('b', invitation, 'worker-' + attempt);
+        expect(claim.status).toBe(200);
+        const { assignmentId, sessionId, generation, token, processInstanceId } = claim.body;
+        const input = {
+          ...envelope('failure-' + attempt),
+          runId: h.runId,
+          taskId,
+          attempt,
+          assignmentId,
+          sessionId,
+          generation,
+          token,
+          processInstanceId,
+          outcome: 'failed',
+          note: 'tests failed',
+          evidenceDigest: hash('failure-' + attempt),
+        };
+        const result = await h.request('outcome', input, tokens.other);
+        expect(result).toMatchObject({ status: 200, body: { taskId, attempt } });
+        expect(await h.request('outcome', input, tokens.other)).toEqual(result);
+        expected.push({ taskId, attempt, assignmentId });
+      }
+      expect(h.store.getTask(tenant, taskId)).toMatchObject({ attempt: 1, state: 'needs_human' });
+      const notices = (await h.inbox('a', 'planner')).filter(
+        (i) => i.kind === 'child_results_ready',
+      );
+      expect(notices).toHaveLength(2);
+      expect(notices).toEqual(
+        expect.arrayContaining(expected.map((n) => expect.objectContaining(n))),
+      );
+      expect(h.store.getSharedRun(tenant, h.runId)!.coordination!.childResultNotices).toMatchObject(
+        expected,
+      );
+    } finally {
+      await h.close();
+    }
+  });
+
   it('delivers a committed successful worker outcome with bounded facts and permits no-op while review proceeds', async () => {
     const ctx = await setupPlannedRun({ childResultsObservation: true });
     try {
@@ -501,6 +552,17 @@ describe('distributed child results delivery to existing planner', () => {
       );
       const replay = await ctx.h.request('outcome', failedInput, tokens.other);
       expect(replay.status).toBe(200);
+      expect(replay.body).toMatchObject({
+        taskId: first.taskId,
+        attempt: 0,
+        state: 'failed',
+        evidenceDigest: failedInput.evidenceDigest,
+      });
+      expect(
+        ctx.h.store.getSharedRun(tenant, ctx.h.runId)!.coordination!.childResultNotices,
+      ).toMatchObject([
+        { taskId: first.taskId, attempt: 0, assignmentId: first.assignment.assignmentId },
+      ]);
       expect(ctx.h.store.getSharedRun(tenant, ctx.h.runId)!.coordination!.outcomes).toEqual(
         committed,
       );

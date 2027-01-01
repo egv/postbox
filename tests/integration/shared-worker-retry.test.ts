@@ -829,6 +829,12 @@ describe.each(['memory', 'sqlite'] as const)('%s shared worker retry outcomes', 
     const input = failureInput(work, 'vitest failed in /private/source with token=secret');
     const response = await h.request('outcome', input, tokens.contributor);
     expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({
+      taskId: work.taskId,
+      attempt: 0,
+      state: 'failed',
+      evidenceDigest: input.evidenceDigest,
+    });
     expect(task()).toMatchObject({ attempt: 1, state: 'ready', claimedBy: null });
     const committed = metadata();
     expect(committed.coordination!.outcomes).toMatchObject([
@@ -870,6 +876,53 @@ describe.each(['memory', 'sqlite'] as const)('%s shared worker retry outcomes', 
     expect(await h.request('outcome', input, tokens.contributor)).toEqual(response);
     expect(task()).toEqual(claimed);
     expect(metadata().coordination!.outcomes).toEqual(committed.coordination!.outcomes);
+  });
+
+  it('lets only the original winner acknowledge retired work after another worker claims the retry', async () => {
+    const { work } = await fail();
+    const old = metadata().coordination!.invitations.find(
+      (invitation) => invitation.assignmentId === work.assignmentId,
+    )!;
+    const offer = (await h.inbox('b', 'worker')).find((entry) => entry.taskId === h.ids.a)!;
+    expect((await h.claim('b', offer, 'replacement')).status).toBe(200);
+    const ack = {
+      ...envelope('released-ack'),
+      scopeId: 'scope',
+      sessionId: work.sessionId,
+      generation: work.generation,
+      role: 'worker',
+      messageIds: [old.messageId],
+    };
+    const claimed = task();
+    const result = await h.request('inbox_ack', ack, tokens.contributor);
+    expect(result).toMatchObject({ status: 200, body: { acknowledged: [old.messageId] } });
+    expect(await h.request('inbox_ack', ack, tokens.contributor)).toEqual(result);
+    expect(
+      (
+        await h.request(
+          'inbox_ack',
+          {
+            ...ack,
+            sessionId: h.b.sessionId,
+            generation: h.b.generation,
+          },
+          tokens.other,
+        )
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await h.request(
+          'inbox_ack',
+          {
+            ...ack,
+            messageIds: [offer.messageId],
+          },
+          tokens.contributor,
+        )
+      ).status,
+    ).toBe(409);
+    expect(task()).toEqual(claimed);
   });
 
   it.each([

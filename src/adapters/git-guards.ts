@@ -413,7 +413,7 @@ export async function preserveRescueRef(
   cwd: string,
   repositoryPath: string,
   ref: string,
-): Promise<void> {
+): Promise<string> {
   if (!ref.startsWith('refs/postbox/rescue/')) throw new Error('Invalid rescue ref');
   await runGit(repositoryPath, ['check-ref-format', ref]);
   const head = await resolveGitCommit(cwd, 'HEAD');
@@ -443,4 +443,5 @@ export async function preserveRescueRef(
     }
   }
   await runGit(repositoryPath, ['update-ref', ref, rescue, previous ?? '0'.repeat(head.length)]);
+  return rescue;
 }
