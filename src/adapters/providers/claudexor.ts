@@ -39,11 +39,14 @@ import type {
  * `claudexord` /v2 API with `workspace: 'delegated'`, so Postbox keeps full
  * ownership of the git worktree, review gates, and PR delivery while Claudexor
  * rotates OAuth subscription accounts for the `claude`, `codex`, and `agy`
- * harnesses. Review turns are dispatched read-only (`mode: 'ask'`,
- * `access: 'readonly'`); planner, worker, and QA turns run with
- * `mode: 'agent'`, `access: 'workspace_write'` (so QA builds/tests can write
- * temp/cache/git-ignored artifacts while `SharedRunner` enforces clean git
- * state afterward); worker rework reuses the sticky thread only when `cwd`,
+ * harnesses. Review turns on shell-capable read-only harnesses (`codex`,
+ * `claude`) are dispatched read-only (`mode: 'ask'`, `access: 'readonly'`),
+ * whereas `agy` review turns (whose `readonly` `permission_deny` confinement
+ * disables `run_command` shell tools such as `git diff`, `git log`, and
+ * directory listing) and planner, worker, and QA turns run with `mode: 'agent'`,
+ * `access: 'workspace_write'` inside disposable slot worktrees while Postbox
+ * enforces `verifyReviewerTree` clean-tree invariants afterward; worker rework
+ * reuses the sticky thread only when `cwd`,
  * `harness`, `access`, and `role` still match. A `subscription_window_exhausted`
  * diagnostic — on dispatch or on any poll — maps to `kind: 'quota'`
  * (`paused_limit` with the vendor's `resetsAt`).
@@ -251,17 +254,14 @@ function mapCrewRoleRecord(
 
 /**
  * Safely read `<worktree>/.postbox/crew.yaml` without following symlinks and
- * resolve the target/effort for `role`. For `reviewer` and `qa`, never routes
- * to `agy` (whose `readonly` `permission_deny` confinement blocks `run_command`
- * shell invocations — `git diff`, `git log`, `git grep`, and directory listing
- * for `reviewer`, as well as command execution for QA `commandEvidence`):
- * - For `reviewer`: prefers `roles.reviewer` when mapped to `codex` or `claude`,
- *   else falls back to `roles.worker`, then `roles.qa` when shell-capable
- *   (preserving `reviewerMapped?.effort` when set), else `codex` (`claude` when
- *   `fallbackHarness === 'claude'`).
- * - For `qa`: prefers `roles.qa`, then `roles.reviewer`, then `roles.worker`
- *   when mapped to `codex` or `claude`, falling back to `codex` (or `claude`
- *   when `fallbackHarness === 'claude'`).
+ * resolve the target/effort for `role`. `planner`, `worker`, and `reviewer`
+ * preserve their configured targets (including `agy`, which `executeTurn`
+ * dispatches with `workspace_write` so shell-based `git diff`/`git log` works
+ * under `verifyReviewerTree`). For `qa`, never routes to `agy` (whose
+ * terminal sandbox blocks localhost/container sockets needed by QA suites):
+ * prefers `roles.qa`, then `roles.reviewer`, then `roles.worker` when mapped to
+ * `codex` or `claude`, falling back to `codex` (or `claude` when
+ * `fallbackHarness === 'claude'`).
  * Never throws when `.postbox/crew.yaml` is absent, symlinked, or malformed so
  * FR-001 fallback to runner/driver defaults always succeeds.
  */
@@ -309,34 +309,13 @@ export async function readWorktreeCrewRoleTarget(
   const root = record(parsed);
   const roles = record(root?.roles);
   if (!roles) return null;
-  if (role !== 'qa' && role !== 'reviewer') {
+  if (role !== 'qa') {
     return mapCrewRoleRecord(record(roles[role]), fallbackHarness);
   }
 
   const qaMapped = mapCrewRoleRecord(record(roles.qa), fallbackHarness);
   const reviewerMapped = mapCrewRoleRecord(record(roles.reviewer), fallbackHarness);
   const workerMapped = mapCrewRoleRecord(record(roles.worker), fallbackHarness);
-
-  if (role === 'reviewer') {
-    if (isShellCapableQaTarget(reviewerMapped?.target, fallbackHarness)) {
-      return reviewerMapped;
-    }
-    if (isShellCapableQaTarget(workerMapped?.target, fallbackHarness)) {
-      return {
-        target: workerMapped.target,
-        effort: reviewerMapped?.effort ?? workerMapped.effort,
-      };
-    }
-    if (isShellCapableQaTarget(qaMapped?.target, fallbackHarness)) {
-      return {
-        target: qaMapped.target,
-        effort: reviewerMapped?.effort ?? qaMapped.effort,
-      };
-    }
-    if (!reviewerMapped && !workerMapped && !qaMapped) return null;
-    const effort = reviewerMapped?.effort ?? workerMapped?.effort ?? qaMapped?.effort ?? null;
-    return { target: defaultQaHarness(fallbackHarness), effort };
-  }
 
   if (isShellCapableQaTarget(qaMapped?.target, fallbackHarness)) {
     return qaMapped;
@@ -487,8 +466,8 @@ interface RunView {
 
 type ThreadAccess = 'readonly' | 'workspace_write';
 
-function isReadonly(turn: ProviderTurnRequest): boolean {
-  return turn.role === 'reviewer';
+function isReadonly(turn: ProviderTurnRequest, harness: ClaudexorHarness): boolean {
+  return turn.role === 'reviewer' && harness !== 'agy';
 }
 
 interface TrackedThread {
@@ -676,10 +655,7 @@ export class ClaudexorDriver implements ProviderDriver {
         crewEffort = crew.effort;
         if (crew.target) {
           const target = parseTarget(crew.target, this.options.harness);
-          if (
-            (turn.role !== 'qa' && turn.role !== 'reviewer') ||
-            isShellCapableQaHarness(target.harness)
-          ) {
+          if (turn.role !== 'qa' || isShellCapableQaHarness(target.harness)) {
             return {
               role: turn.role,
               harness: target.harness,
@@ -764,7 +740,7 @@ export class ClaudexorDriver implements ProviderDriver {
     const resolved = await this.resolveTurnTarget(turn, cwd);
     this.options.onTurnTarget?.(resolved);
     if (!base) throw new Error('claudexor daemon unavailable');
-    const readonlyTurn = isReadonly(turn);
+    const readonlyTurn = isReadonly(turn, resolved.harness);
     const expectedAccess: ThreadAccess = readonlyTurn ? 'readonly' : 'workspace_write';
     const expectedMode = readonlyTurn ? 'ask' : 'agent';
     const progress = trackProgress(turn, this.id, this.options.pulseIntervalMs);

@@ -18,7 +18,7 @@ import { SCHEMA_SQL } from '../../src/store/sqlite/schema';
 
 const turn: ProviderTurnRequest = { cwd: process.cwd(), prompt: 'Do the task', role: 'worker' };
 const completed = { status: 'completed', output: { outcome: 'completed' } };
-const reset = '2027-01-01T01:00:00.000Z';
+const reset = '2099-01-01T01:00:00.000Z';
 const event = (seq: number) => ({ seq, type: 'text' });
 const tool = (seq: number) => ({ seq, type: 'tool_start', name: 'Edit', id: `step-${seq}` });
 
@@ -847,7 +847,7 @@ describe('Claudexor v6.12.0 wire protocol, crew.yaml mapping, and auth', () => {
       effort: 'high',
     });
     expect(await readWorktreeCrewRoleTarget(dir, 'reviewer')).toEqual({
-      target: 'codex/gpt-5.4',
+      target: 'agy/gemini-3.1-pro-high',
       effort: 'high',
     });
     expect(await readWorktreeCrewRoleTarget(dir, 'qa')).toEqual({
