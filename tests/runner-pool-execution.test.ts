@@ -35,6 +35,7 @@ import {
 import { createPoolBridge } from '../src/cli/pool-mcp';
 import { poolInviteContract } from '../src/contracts/runner-pool';
 import type { ProjectBlackboardSnapshot } from '../src/domain/cross-crew';
+import type { SharedPlannerProposal } from '../src/domain/shared';
 import { sharedDefinition } from '../src/contracts/shared';
 import { buildApp } from '../src/http/app';
 import { registerPoolJoinRoutes } from '../src/http/routes/pool-join';
@@ -122,6 +123,9 @@ async function fixture(planning = false, options: { inProcess?: boolean } = {}) 
   let unavailableQuotaResponses = 0;
   let rejectReview = false;
   let lostReviewResponses = 0;
+  let rejectPlan = false;
+  let lostPlanResponses = 0;
+  const planWrites: Record<string, unknown>[] = [];
   let lostPublicationIntentResponses = 0;
   const reviewWrites: Array<{ operation: string; body: Record<string, unknown> }> = [];
   let unavailableConfirmation = false;
@@ -141,6 +145,31 @@ async function fixture(planning = false, options: { inProcess?: boolean } = {}) 
   });
   app.addHook('preHandler', async (request, reply) => {
     const body = request.body;
+    if (request.url === '/v1/shared/plans' && body && typeof body === 'object') {
+      planWrites.push(structuredClone(body) as Record<string, unknown>);
+      if (rejectPlan) {
+        rejectPlan = false;
+        return reply.status(400).send({
+          code: 'BAD_REQUEST',
+          message: 'plan rejected by coordinator',
+          correlationId: 'plan-rejected',
+        });
+      }
+    }
+    if (
+      body &&
+      typeof body === 'object' &&
+      (request.url === '/v1/shared/reviews' ||
+        request.url === '/v1/shared/assignment-failure' ||
+        (request.url === '/v1/shared/pool-publication' &&
+          'action' in body &&
+          body.action === 'intent'))
+    ) {
+      reviewWrites.push({
+        operation: request.url,
+        body: structuredClone(body) as Record<string, unknown>,
+      });
+    }
     if (
       body &&
       typeof body === 'object' &&
@@ -172,6 +201,11 @@ async function fixture(planning = false, options: { inProcess?: boolean } = {}) 
     }
   });
   app.addHook('onSend', async (request, reply, payload) => {
+    if (request.url === '/v1/shared/plans' && reply.statusCode === 200 && lostPlanResponses) {
+      lostPlanResponses--;
+      void reply.status(503);
+      return '{}';
+    }
     if (
       request.url === '/v1/shared/pool-publication' &&
       reply.statusCode === 200 &&
@@ -317,6 +351,13 @@ async function fixture(planning = false, options: { inProcess?: boolean } = {}) 
       lostPublicationIntentResponses = count;
     },
     reviewWrites,
+    planWrites,
+    rejectNextPlan() {
+      rejectPlan = true;
+    },
+    losePlanResponses(count: number) {
+      lostPlanResponses = count;
+    },
     failNextConfirmation() {
       unavailableConfirmation = true;
     },
@@ -1934,7 +1975,7 @@ it.each([true, false])(
 it.each(['graph', 'format', 'both'])(
   'bounds planner corrections before submission: %s',
   async (failure) => {
-    const f = await fixture(true);
+    const f = await fixture(true, { inProcess: true });
     try {
       seedPlanningProjection(f);
       let turns = 0;
@@ -1997,6 +2038,193 @@ it.each(['graph', 'format', 'both'])(
     }
   },
 );
+
+function initialPlannerProposal(): SharedPlannerProposal {
+  return {
+    tasks: [
+      {
+        key: 'implement',
+        title: 'Implement',
+        description: 'Implement the requested source and regression tests.',
+        dependsOn: [],
+        role: 'worker',
+        capabilities: [],
+        reviewCapabilities: [],
+        substantial: false,
+        integration: true,
+      },
+    ],
+  };
+}
+
+type InitialPlannerJob = Parameters<SharedRunner['startExecution']>[0];
+function initialPlannerJob(runner: SharedRunner) {
+  const internal = runner as unknown as { jobs: Map<string, InitialPlannerJob> };
+  const job = [...internal.jobs.values()].find((job) => job.assignment.kind === 'planning');
+  expect(job).toBeDefined();
+  return job!;
+}
+
+it.each([
+  { name: 'nested territory glob', field: 'territory', limit: '1024' },
+  { name: 'oversized nested territory', field: 'territory', limit: '1024' },
+  { name: 'oversized description', field: 'description', limit: '8192' },
+])(
+  'corrects bounded initial planner output through HTTP without losing its lease: $name',
+  async ({ name, field, limit }) => {
+    const f = await fixture(true, { inProcess: true });
+    let releaseCorrection: () => void = () => {};
+    const correctionReady = new Promise<void>((resolve) => {
+      releaseCorrection = resolve;
+    });
+    try {
+      seedPlanningProjection(f);
+      const marker = 'RAW_PROVIDER_SECRET_DO_NOT_ECHO';
+      const invalid = initialPlannerProposal();
+      if (field === 'territory') {
+        invalid.tasks[0]!.peerRelations = [
+          {
+            kind: 'partition',
+            targetRunId: 'peer-run',
+            territory: [
+              name === 'nested territory glob'
+                ? `src/${marker}/**`
+                : `${marker}${'😀'.repeat(1025)}`,
+            ],
+          },
+        ];
+      } else invalid.tasks[0]!.description = `${marker}${'📝'.repeat(8193)}`;
+      const valid = initialPlannerProposal();
+      valid.tasks[0]!.description = '📝'.repeat(8192);
+      valid.tasks[0]!.territory = ['😀'.repeat(1024)];
+      const executeTurn = vi.fn<ProviderDriver['executeTurn']>();
+      executeTurn.mockResolvedValueOnce({
+        kind: 'completed',
+        sessionId: null,
+        outcome: { ...invalid },
+      });
+      executeTurn.mockImplementationOnce(async ({ prompt }) => {
+        expect(prompt).toContain('INVALID_INITIAL_PLAN');
+        expect(prompt).toContain(field);
+        expect(prompt).toContain(limit);
+        expect(prompt).not.toContain(marker);
+        await correctionReady;
+        return { kind: 'completed', sessionId: null, outcome: { ...valid } };
+      });
+      const alice = await f.runner('alice', fakeDriver('codex', executeTurn));
+      await alice.step();
+      await alice.settle();
+      const job = initialPlannerJob(alice);
+      expect(executeTurn).toHaveBeenCalledOnce();
+      expect(job).toMatchObject({
+        planCorrectionUsed: true,
+        fenced: false,
+        waiting: false,
+        guardRetry: { code: 'INVALID_INITIAL_PLAN' },
+      });
+      expect(job.pending).toBeUndefined();
+      expect(f.planWrites).toHaveLength(0);
+      expect(f.h.store.listTasks(f.h.runId)).toHaveLength(0);
+      expect(job.guardRetry?.feedback).toContain(field);
+      expect(job.guardRetry?.feedback?.length).toBeLessThanOrEqual(1024);
+      expect(job.guardRetry?.feedback).not.toContain(marker);
+      const initialLeaseRevision = job.assignment.leaseRevision;
+      f.h.clock.advanceMs(Date.parse(job.assignment.renewBy) - f.h.clock.now().getTime());
+      await alice.step();
+      await vi.waitFor(() => expect(executeTurn).toHaveBeenCalledTimes(2));
+      expect(job.assignment.leaseRevision).toBe(initialLeaseRevision + 1);
+      expect(job.pending).toBeUndefined();
+      expect(f.planWrites).toHaveLength(0);
+      f.h.clock.advanceMs(Date.parse(job.assignment.renewBy) - f.h.clock.now().getTime());
+      await alice.step();
+      expect(job.assignment.leaseRevision).toBe(initialLeaseRevision + 2);
+      expect(job.fenced).toBe(false);
+      releaseCorrection();
+      await alice.settle();
+      expect(f.planWrites).toHaveLength(1);
+      expect(f.planWrites[0]).toMatchObject(valid);
+      expect(f.h.store.getSharedRun(tenant, f.h.runId)).toMatchObject({
+        planningState: 'planned',
+        planningAttempt: 0,
+      });
+      expect(f.h.store.listTasks(f.h.runId)).toHaveLength(1);
+      expect(job.pending).toBeUndefined();
+      expect(job).toMatchObject({ fenced: false, waiting: true });
+      expect(job.guardRetry).toBeUndefined();
+      expect(alice.events.some(({ event }) => event === 'worktree_quarantined')).toBe(false);
+      expect(JSON.stringify(alice.events)).not.toContain(marker);
+    } finally {
+      releaseCorrection();
+      await f.close();
+    }
+  },
+  30_000,
+);
+
+it('fences an initial planner after an actual HTTP BAD_REQUEST without provider correction', async () => {
+  const f = await fixture(true, { inProcess: true });
+  try {
+    seedPlanningProjection(f);
+    f.rejectNextPlan();
+    const executeTurn = vi.fn<ProviderDriver['executeTurn']>(async () => ({
+      kind: 'completed',
+      sessionId: null,
+      outcome: { ...initialPlannerProposal() },
+    }));
+    const alice = await f.runner('alice', fakeDriver('codex', executeTurn));
+    await alice.step();
+    await alice.settle();
+    const job = initialPlannerJob(alice);
+    expect(f.planWrites).toHaveLength(1);
+    expect(job.fenced).toBe(true);
+    expect(job.guardRetry).toBeUndefined();
+    expect(job.planCorrectionUsed).toBeUndefined();
+    expect(f.h.store.listTasks(f.h.runId)).toHaveLength(0);
+    expect(alice.events).toContainEqual(
+      expect.objectContaining({ event: 'report_unknown_or_rejected', code: 'BAD_REQUEST' }),
+    );
+    await alice.step();
+    await alice.settle();
+    expect(executeTurn).toHaveBeenCalledOnce();
+    expect(f.planWrites).toHaveLength(1);
+  } finally {
+    await f.close();
+  }
+}, 30_000);
+
+it('replays an ambiguous initial plan HTTP write without another provider turn', async () => {
+  const f = await fixture(true, { inProcess: true });
+  try {
+    seedPlanningProjection(f);
+    f.losePlanResponses(2);
+    const executeTurn = vi.fn<ProviderDriver['executeTurn']>(async () => ({
+      kind: 'completed',
+      sessionId: null,
+      outcome: { ...initialPlannerProposal() },
+    }));
+    const alice = await f.runner('alice', fakeDriver('codex', executeTurn));
+    await alice.step();
+    await alice.settle();
+    const job = initialPlannerJob(alice);
+    expect(f.planWrites).toHaveLength(2);
+    expect(job.pending?.operation).toBe('plan');
+    expect(job.fenced).toBe(false);
+    expect(job.guardRetry).toBeUndefined();
+    expect(job.planCorrectionUsed).toBeUndefined();
+    expect(f.h.store.listTasks(f.h.runId)).toHaveLength(1);
+    await alice.step();
+    await alice.settle();
+    expect(executeTurn).toHaveBeenCalledOnce();
+    expect(f.planWrites).toHaveLength(3);
+    expect(f.planWrites[1]).toEqual(f.planWrites[0]);
+    expect(f.planWrites[2]).toEqual(f.planWrites[0]);
+    expect(job.pending).toBeUndefined();
+    expect(job).toMatchObject({ fenced: false, waiting: true });
+    expect(f.h.store.listTasks(f.h.runId)).toHaveLength(1);
+  } finally {
+    await f.close();
+  }
+}, 30_000);
 
 it('fences a quota-limited planner and reissues the same planning attempt after its reset', async () => {
   const f = await fixture(true);
