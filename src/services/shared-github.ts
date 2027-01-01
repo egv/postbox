@@ -795,7 +795,11 @@ export class SharedGitHubProjector {
             remoteId = mapping!.issueId;
             issueNumber = mapping!.issueNumber;
           } else {
-            const matches = (await this.github.listIssues(scope)).filter(
+            const appIssues =
+              typeof this.github.listAppIssues === 'function'
+                ? await this.github.listAppIssues(scope, authorize)
+                : await this.github.listIssues(scope);
+            const matches = appIssues.filter(
               (i) => i.appCreator && i.body.includes(intent.marker) && !i.pullRequest,
             );
             if (matches.length > 1)

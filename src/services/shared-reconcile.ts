@@ -848,12 +848,35 @@ export class SharedReconciler {
             } else complete = false;
             if (project) {
               const authorize = guard('reconcile', project.credential);
-              for (const run of this.store
+              const scopeRuns = this.store
                 .listSharedRuns(this.tenantId)
-                .filter((r) => r.scopeId === scope.scopeId)) {
+                .filter((r) => r.scopeId === scope.scopeId)
+                .sort((left, right) => {
+                  const leftTerminal = ['done', 'failed', 'stopped'].includes(
+                    this.store.getCrewRun(this.tenantId, left.runId)?.state ?? '',
+                  );
+                  const rightTerminal = ['done', 'failed', 'stopped'].includes(
+                    this.store.getCrewRun(this.tenantId, right.runId)?.state ?? '',
+                  );
+                  return Number(leftTerminal) - Number(rightTerminal);
+                });
+              for (const run of scopeRuns) {
                 authorize();
                 if (this.isSettledTerminalRun(run, scope, queuedWebhooks)) continue;
-                await this.delegated.project(bearer, run.runId, authorize);
+                try {
+                  await this.delegated.project(bearer, run.runId, authorize);
+                } catch (error) {
+                  if (
+                    (error instanceof PostboxError &&
+                      ['STALE_REVISION', 'FORBIDDEN', 'UNAUTHENTICATED', 'RATE_LIMITED'].includes(
+                        error.code,
+                      )) ||
+                    (error instanceof GitHubFailure && error.code === 'RATE_LIMITED')
+                  ) {
+                    throw error;
+                  }
+                  complete = false;
+                }
               }
               authorize();
               this.delegated.sweepVerificationRecovery?.();

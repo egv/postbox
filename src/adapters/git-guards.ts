@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { delimiter, isAbsolute, join } from 'node:path';
 
@@ -20,7 +20,7 @@ export class GitGuardError extends Error {
   }
 }
 
-class GitCommandError extends Error {
+export class GitCommandError extends Error {
   constructor(
     command: string,
     readonly exitCode: number | string | null | undefined,
@@ -29,13 +29,17 @@ class GitCommandError extends Error {
   }
 }
 
-interface GitOptions {
+export interface GitOptions {
   allow?: number[];
   input?: string;
   indexFile?: string;
   timeoutMs?: number;
+  idleTimeoutMs?: number;
+  onProgress?: (chunkBytes: number) => void;
   authentication?: GitAuthentication;
 }
+
+const MAX_GIT_STDOUT_BYTES = 16 * 1024 * 1024;
 
 export interface GitAuthentication {
   remoteUrl: string;
@@ -66,7 +70,7 @@ export async function runGitBuffer(cwd: string, args: string[], options: GitOpti
     };
   }
   return new Promise<{ stdout: Buffer; code: number }>((resolve, reject) => {
-    const child = execFile(
+    const child = spawn(
       'git',
       [
         '-c',
@@ -88,10 +92,8 @@ export async function runGitBuffer(cwd: string, args: string[], options: GitOpti
       {
         cwd,
         shell: false,
-        encoding: 'buffer',
-        timeout: options.timeoutMs ?? 15_000,
-        killSignal: 'SIGKILL',
-        maxBuffer: 16 * 1024 * 1024,
+        detached: !windows,
+        stdio: ['pipe', 'pipe', 'pipe'],
         env: {
           PATH: path,
           SystemRoot: process.env.SystemRoot,
@@ -106,22 +108,103 @@ export async function runGitBuffer(cwd: string, args: string[], options: GitOpti
           ...authenticationEnvironment,
         },
       },
-      (error, stdout) => {
-        if (!error) {
-          resolve({ stdout, code: 0 });
-          return;
-        }
-        if (typeof error.code === 'number' && options.allow?.includes(error.code)) {
-          resolve({ stdout, code: error.code });
-          return;
-        }
-        reject(new GitCommandError(args[0] ?? '', error.code ?? error.signal));
-      },
     );
-    child.stdin?.on('error', () => {
+    let settled = false;
+    let killReason: string | undefined;
+    let wallTimer: NodeJS.Timeout | undefined;
+    let idleTimer: NodeJS.Timeout | undefined;
+    const stdoutChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    const clearTimers = () => {
+      if (wallTimer) {
+        clearTimeout(wallTimer);
+        wallTimer = undefined;
+      }
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = undefined;
+      }
+    };
+    const terminateTree = () => {
+      if (!windows && child.pid) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+        } catch {
+          // Process group already exited.
+        }
+      }
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Process already exited.
+      }
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+    };
+    const killChild = (reason: string) => {
+      if (settled) return;
+      killReason ??= reason;
+      terminateTree();
+    };
+    const armIdleTimer = () => {
+      if (settled || options.idleTimeoutMs === undefined || options.idleTimeoutMs <= 0) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => killChild('SIGKILL'), options.idleTimeoutMs);
+    };
+    const wallTimeoutMs = options.timeoutMs ?? 15_000;
+    if (wallTimeoutMs > 0) {
+      wallTimer = setTimeout(() => killChild('SIGKILL'), wallTimeoutMs);
+    }
+    armIdleTimer();
+    child.stdout.on('data', (chunk: Buffer) => {
+      armIdleTimer();
+      options.onProgress?.(chunk.length);
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > MAX_GIT_STDOUT_BYTES) {
+        if (!settled) {
+          settled = true;
+          clearTimers();
+          terminateTree();
+          reject(new GitCommandError(args[0] ?? '', 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'));
+        }
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      armIdleTimer();
+      options.onProgress?.(chunk.length);
+    });
+    child.once('error', (error: NodeJS.ErrnoException) => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      reject(new GitCommandError(args[0] ?? '', error.code));
+    });
+    child.once('close', (code, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      const stdout = Buffer.concat(stdoutChunks, stdoutBytes);
+      if (killReason) {
+        reject(new GitCommandError(args[0] ?? '', killReason));
+        return;
+      }
+      if (code === 0 && !signal) {
+        resolve({ stdout, code: 0 });
+        return;
+      }
+      if (typeof code === 'number' && !signal && options.allow?.includes(code)) {
+        resolve({ stdout, code });
+        return;
+      }
+      reject(new GitCommandError(args[0] ?? '', code ?? signal));
+    });
+    child.stdin.on('error', () => {
       // The exit status reports command failure.
     });
-    child.stdin?.end(options.input);
+    child.stdin.end(options.input);
   });
 }
 
