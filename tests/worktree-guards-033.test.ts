@@ -823,7 +823,7 @@ process.stdin.on("end", () => {
         expect(copyIdx).toBeGreaterThan(cmpIdx);
         let cursor = copyIdx;
         for (const gate of [
-          'export NODE_OPTIONS=--max-old-space-size=3072',
+          'export NODE_OPTIONS=--max-old-space-size=4096',
           'npm run build:plugin-engine || exit 22',
           'npm run lint || exit 23',
           'npm run typecheck || exit 24',

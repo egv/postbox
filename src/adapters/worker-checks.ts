@@ -48,7 +48,7 @@ const QA_FULL_SUITE_SCRIPT = [
   'for root in . bb-plugin-postbox; do',
   '  cp -a --no-preserve=ownership "/deps/$root/node_modules" "$root/" || exit 21',
   'done',
-  'export NODE_OPTIONS=--max-old-space-size=3072',
+  'export NODE_OPTIONS=--max-old-space-size=4096',
   'npm run build:plugin-engine || exit 22',
   'npm run lint || exit 23',
   'npm run typecheck || exit 24',

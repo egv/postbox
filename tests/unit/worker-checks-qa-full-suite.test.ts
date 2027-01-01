@@ -357,7 +357,7 @@ it('gives full-suite QA 8 GiB, six CPUs, and 2048 PIDs with four bounded sequent
     boundedTestCommand,
   ]);
   expect(QA_FULL_SUITE_FAILED_STAGE).toBe(boundedTestCommand);
-  const heapExport = 'export NODE_OPTIONS=--max-old-space-size=3072';
+  const heapExport = 'export NODE_OPTIONS=--max-old-space-size=4096';
   expect(script.split('\n')).toContain(heapExport);
   expect(script.indexOf(heapExport)).toBeLessThan(script.indexOf('npm run build:plugin-engine'));
   expect(script.split('\n').filter((line) => line.startsWith('for shard'))).toEqual([
