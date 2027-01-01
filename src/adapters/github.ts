@@ -27,6 +27,8 @@ export interface GitHubIssue {
   id: string;
   number: number;
   title: string;
+  /** Validated browser URL supplied by GitHub; absent when unavailable or invalid. */
+  htmlUrl?: string;
   body: string;
   labels: string[];
   state: string;
@@ -37,6 +39,17 @@ export interface GitHubComment {
   id: string;
   body: string;
   appCreator: boolean;
+}
+export interface GitHubRepositoryLabel {
+  id: string;
+  name: string;
+  color: string;
+  description: string | null;
+}
+export interface GitHubRepositoryLabelInput {
+  name: string;
+  color?: string;
+  description?: string;
 }
 interface TrustedBotIdentity {
   readonly id: string;
@@ -103,6 +116,11 @@ export class GitHubPullRequestCreateConflict extends GitHubFailure {
     super(status === 422 ? 'UNSUPPORTED_CAPABILITY' : 'EXTERNAL_UNAVAILABLE', true);
   }
 }
+class GitHubLabelCreateConflict extends GitHubFailure {
+  constructor(status: number) {
+    super(status === 422 ? 'UNSUPPORTED_CAPABILITY' : 'EXTERNAL_UNAVAILABLE', true);
+  }
+}
 const withHttpStatus = (failure: GitHubFailure, status: number): GitHubFailure => {
   failureHttpStatus.set(failure, status);
   return failure;
@@ -110,7 +128,10 @@ const withHttpStatus = (failure: GitHubFailure, status: number): GitHubFailure =
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   Boolean(value && typeof value === 'object' && !Array.isArray(value));
 
-async function duplicatePullRequestResponse(response: Response): Promise<boolean> {
+async function duplicateCreateResponse(
+  response: Response,
+  resource: 'PullRequest' | 'Label',
+): Promise<boolean> {
   const reader = response.body?.getReader();
   if (!reader) return false;
   try {
@@ -134,9 +155,10 @@ async function duplicatePullRequestResponse(response: Response): Promise<boolean
       value.errors.every(
         (error: unknown) =>
           isPlainObject(error) &&
-          error.resource === 'PullRequest' &&
+          error.resource === resource &&
           (error.code === 'already_exists' ||
-            (error.code === 'custom' &&
+            (resource === 'PullRequest' &&
+              error.code === 'custom' &&
               typeof error.message === 'string' &&
               /^A pull request already exists for\b/i.test(error.message))),
       )
@@ -162,6 +184,27 @@ export const remoteId = (value: unknown): string => {
   return id;
 };
 const text = (value: unknown): string => (typeof value === 'string' ? value : '');
+const validLabelName = (value: unknown): value is string =>
+  typeof value === 'string' && value.trim().length > 0 && !/\p{Cc}/u.test(value);
+const validLabelColor = (value: unknown): value is string =>
+  typeof value === 'string' && /^[a-f0-9]{6}$/i.test(value);
+const repositoryLabel = (value: unknown): GitHubRepositoryLabel => {
+  const label = object(value);
+  if (
+    !validLabelName(label.name) ||
+    !validLabelColor(label.color) ||
+    (label.description != null && typeof label.description !== 'string')
+  )
+    throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
+  return {
+    id: remoteId(label.id),
+    name: label.name,
+    color: label.color,
+    description: label.description ?? null,
+  };
+};
+const validRepositoryComponent = (value: unknown): value is string =>
+  typeof value === 'string' && /^[a-zA-Z0-9_.-]+$/.test(value) && value !== '.' && value !== '..';
 const isGitObjectSha = (value: string): boolean => /^[a-f0-9]{40}([a-f0-9]{24})?$/.test(value);
 const gitObjectSha = (value: unknown): string => {
   const sha = text(value);
@@ -294,12 +337,19 @@ export class GitHubClient {
         method === 'POST' &&
         /^\/repos\/[^/]+\/[^/]+\/pulls$/.test(path) &&
         (response.status === 409 ||
-          (response.status === 422 && (await duplicatePullRequestResponse(response))))
+          (response.status === 422 && (await duplicateCreateResponse(response, 'PullRequest'))))
       )
         throw withHttpStatus(
           new GitHubPullRequestCreateConflict(response.status as 409 | 422),
           response.status,
         );
+      if (
+        method === 'POST' &&
+        /^\/repos\/[^/]+\/[^/]+\/labels$/.test(path) &&
+        (response.status === 409 ||
+          (response.status === 422 && (await duplicateCreateResponse(response, 'Label'))))
+      )
+        throw withHttpStatus(new GitHubLabelCreateConflict(response.status), response.status);
       throw withHttpStatus(
         new GitHubFailure(
           response.status === 404
@@ -323,7 +373,7 @@ export class GitHubClient {
           const next = await reader.read();
           if (next.done) break;
           size += next.value.length;
-          if (size > 2 * 1024 * 1024) {
+          if (size > 8 * 1024 * 1024) {
             await reader.cancel();
             throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
           }
@@ -362,12 +412,8 @@ export class GitHubClient {
       throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
     }
   }
-  protected repo(scope: SharedRepositoryIdentity): string {
-    if (
-      ![scope.owner, scope.repository].every(
-        (s) => /^[a-zA-Z0-9_.-]+$/.test(s) && s !== '.' && s !== '..',
-      )
-    )
+  protected repo(scope: Pick<SharedRepositoryIdentity, 'owner' | 'repository'>): string {
+    if (![scope.owner, scope.repository].every(validRepositoryComponent))
       throw new PostboxError('FORBIDDEN', 'invalid repository identity');
     return '/repos/' + encodeURIComponent(scope.owner) + '/' + encodeURIComponent(scope.repository);
   }
@@ -441,25 +487,31 @@ export class GitHubClient {
     this.tokenInFlight.set(key, pending);
     return pending;
   }
-  private async mintIssuesToken(
-    scope: SharedRepositoryIdentity,
-  ): Promise<{ token: string; expiresAtMs: number }> {
-    const jwt = this.jwt();
+  protected async installationPermissions(
+    installationId: string,
+    jwt: string,
+    path = '/app/installations/' + remoteId(installationId),
+  ): Promise<Record<string, unknown>> {
     const app = object((await this.request('/app', jwt)).value);
     if (remoteId(app.id) !== this.config.appId || app.slug !== this.config.appSlug)
       throw new GitHubFailure('FORBIDDEN', true);
-    const installation = object(
-      (await this.request('/app/installations/' + remoteId(scope.installationId), jwt)).value,
-    );
+    const installation = object((await this.request(path, jwt)).value);
     const permissions = object(installation.permissions);
     if (
-      remoteId(installation.id) !== scope.installationId ||
+      remoteId(installation.id) !== installationId ||
       remoteId(installation.app_id) !== this.config.appId ||
       installation.suspended_at !== null ||
       permissions.issues !== 'write' ||
       !['read', 'write'].includes(text(permissions.metadata))
     )
       throw new GitHubFailure('FORBIDDEN', true);
+    return permissions;
+  }
+  private async mintIssuesToken(
+    scope: SharedRepositoryIdentity,
+  ): Promise<{ token: string; expiresAtMs: number }> {
+    const jwt = this.jwt();
+    await this.installationPermissions(scope.installationId, jwt);
     const result = object(
       (
         await this.request(
@@ -535,6 +587,82 @@ export class GitHubClient {
     }
     throw new GitHubFailure('UNCERTAIN', false);
   }
+  private async discoveryToken(installationId: string, repositoryPath?: string): Promise<string> {
+    const jwt = this.jwt();
+    await this.installationPermissions(
+      installationId,
+      jwt,
+      repositoryPath === undefined ? undefined : repositoryPath + '/installation',
+    );
+    // Repository-restricted issues/pipeline tokens cannot enumerate an installation's inventory.
+    // Mint a fresh, read-only token so every discovery checks live installation standing.
+    const result = object(
+      (
+        await this.request(
+          '/app/installations/' + installationId + '/access_tokens',
+          jwt,
+          'POST',
+          '{"permissions":{"metadata":"read"}}',
+        )
+      ).value,
+    );
+    const token = text(result.token);
+    const granted = object(result.permissions);
+    const expiresAtMs = Date.parse(text(result.expires_at));
+    if (
+      !token ||
+      !Number.isFinite(expiresAtMs) ||
+      expiresAtMs <= this.clock.now().getTime() ||
+      !['read', 'write'].includes(text(granted.metadata))
+    )
+      throw new GitHubFailure('FORBIDDEN', true);
+    return token;
+  }
+  private repositoryIdentity(value: unknown, installationId: string): SharedRepositoryIdentity {
+    const repository = object(value);
+    const owner = object(repository.owner);
+    if (!validRepositoryComponent(owner.login) || !validRepositoryComponent(repository.name))
+      throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
+    return {
+      installationId,
+      repositoryId: remoteId(repository.id),
+      owner: owner.login,
+      repository: repository.name,
+    };
+  }
+  /**
+   * The installation ID must come from trusted coordinator credentials or persisted scope state,
+   * never a request's claimed authority. Returns the complete bounded inventory or fails closed.
+   */
+  async listInstallationRepositories(
+    trustedInstallationId: string,
+  ): Promise<SharedRepositoryIdentity[]> {
+    const installationId = remoteId(trustedInstallationId);
+    const token = await this.discoveryToken(installationId);
+    return (await this.pages('/installation/repositories', token, true)).map((value) =>
+      this.repositoryIdentity(value, installationId),
+    );
+  }
+  /** Resolve names through this App, constrained to an installation from trusted coordinator state. */
+  async resolveRepository(
+    trustedInstallationId: string,
+    owner: string,
+    repository: string,
+  ): Promise<SharedRepositoryIdentity> {
+    const installationId = remoteId(trustedInstallationId);
+    const path = this.repo({ owner, repository });
+    const token = await this.discoveryToken(installationId, path);
+    const identity = this.repositoryIdentity(
+      (await this.request(path, token)).value,
+      installationId,
+    );
+    if (
+      identity.owner.toLowerCase() !== owner.toLowerCase() ||
+      identity.repository.toLowerCase() !== repository.toLowerCase()
+    )
+      throw new GitHubFailure('FORBIDDEN', true);
+    return identity;
+  }
   async verifyRepository(scope: SharedRepositoryIdentity): Promise<SharedRepositoryIdentity> {
     let token: string;
     try {
@@ -560,6 +688,55 @@ export class GitHubClient {
     )
       throw new GitHubFailure('FORBIDDEN', true);
     return { ...scope };
+  }
+  /** Inspect the complete bounded label inventory using verified repository-scoped credentials. */
+  async listRepositoryLabels(scope: SharedRepositoryIdentity): Promise<GitHubRepositoryLabel[]> {
+    const verified = await this.verifyRepository({ ...scope });
+    return this.withIssuesToken(verified, async (token) =>
+      (await this.pages(this.repo(verified) + '/labels', token)).map(repositoryLabel),
+    );
+  }
+  /** Create only the requested missing label; existing names and metadata are never updated. */
+  async ensureRepositoryLabel(
+    scope: SharedRepositoryIdentity,
+    input: GitHubRepositoryLabelInput,
+    authorize: () => void = () => {},
+  ): Promise<GitHubRepositoryLabel> {
+    scope = { ...scope };
+    const { name, color, description } = input;
+    if (
+      !validLabelName(name) ||
+      (color !== undefined && !validLabelColor(color)) ||
+      (description !== undefined && typeof description !== 'string')
+    )
+      throw new PostboxError('BAD_REQUEST', 'invalid repository label');
+    const matches = (label: GitHubRepositoryLabel) =>
+      label.name.toLowerCase() === name.toLowerCase();
+    const existing = (await this.listRepositoryLabels(scope)).find(matches);
+    if (existing) return existing;
+    const path = this.repo(scope) + '/labels';
+    const body = JSON.stringify({
+      name,
+      ...(color !== undefined ? { color } : {}),
+      ...(description !== undefined ? { description } : {}),
+    });
+    return this.withIssuesToken(scope, async (token) => {
+      authorize();
+      let reply: Awaited<ReturnType<GitHubClient['request']>>;
+      try {
+        reply = await this.request(path, token, 'POST', body);
+      } catch (error) {
+        if (error instanceof GitHubLabelCreateConflict) {
+          // A conflict alone is not success: require fresh matching-label readback in this repo.
+          const concurrent = (await this.pages(path, token)).map(repositoryLabel).find(matches);
+          if (concurrent) return concurrent;
+        }
+        throw error;
+      }
+      const created = repositoryLabel(reply.value);
+      if (!matches(created)) throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
+      return created;
+    });
   }
   protected appCreator(value: Record<string, unknown>): boolean {
     if (!isPlainObject(value.user) || !isPlainObject(value.performed_via_github_app)) return false;
@@ -638,6 +815,33 @@ export class GitHubClient {
     const bot = await this.resolveTrustedBotIdentity(token, authorize);
     return authorId === bot.id && user.login === bot.login && user.type === bot.type;
   }
+  private issueHtmlUrl(
+    value: unknown,
+    scope: SharedRepositoryIdentity,
+    number: number,
+    pullRequest: boolean,
+  ): string | undefined {
+    if (typeof value !== 'string' || value.length > 2048) return undefined;
+    try {
+      const url = new URL(value);
+      const hostname = this.base.hostname === 'api.github.com' ? 'github.com' : this.base.hostname;
+      if (
+        url.protocol !== this.base.protocol ||
+        url.hostname !== hostname ||
+        url.port !== this.base.port ||
+        url.username ||
+        url.password ||
+        url.search ||
+        url.hash ||
+        url.pathname.toLowerCase() !==
+          `/${scope.owner}/${scope.repository}/${pullRequest ? 'pull' : 'issues'}/${number}`.toLowerCase()
+      )
+        return undefined;
+      return url.href;
+    } catch {
+      return undefined;
+    }
+  }
   protected async issue(
     value: unknown,
     scope: SharedRepositoryIdentity,
@@ -657,6 +861,7 @@ export class GitHubClient {
       ? v.labels.map((l) => (typeof l === 'string' ? l : text(object(l).name)))
       : [];
     const pullRequest = Boolean(v.pull_request);
+    const htmlUrl = this.issueHtmlUrl(v.html_url, scope, number, pullRequest);
     const appCreator = pullRequest
       ? this.appCreator(v)
       : await this.issueAppCreator(v, token, authorize);
@@ -664,6 +869,7 @@ export class GitHubClient {
       id,
       number,
       title: text(v.title),
+      ...(htmlUrl ? { htmlUrl } : {}),
       body: text(v.body),
       state: text(v.state),
       labels,
@@ -1104,21 +1310,10 @@ export class PipelineGitHubClient extends GitHubClient implements SharedGitHubEx
     scope: SharedRepositoryIdentity,
   ): Promise<{ token: string; expiresAtMs: number }> {
     const jwt = this.jwt();
-    const app = object((await this.request('/app', jwt)).value);
-    if (remoteId(app.id) !== this.config.appId || app.slug !== this.config.appSlug)
-      throw new GitHubFailure('FORBIDDEN', true);
-    const installation = object(
-      (await this.request('/app/installations/' + remoteId(scope.installationId), jwt)).value,
-    );
-    const permissions = object(installation.permissions);
+    const permissions = await this.installationPermissions(scope.installationId, jwt);
     if (
-      remoteId(installation.id) !== scope.installationId ||
-      remoteId(installation.app_id) !== this.config.appId ||
-      installation.suspended_at !== null ||
-      permissions.issues !== 'write' ||
       permissions.pull_requests !== 'write' ||
-      !['read', 'write'].includes(text(permissions.contents)) ||
-      !['read', 'write'].includes(text(permissions.metadata))
+      !['read', 'write'].includes(text(permissions.contents))
     )
       throw new GitHubFailure('FORBIDDEN', true);
     const requestedPermissions: Record<string, string> = {

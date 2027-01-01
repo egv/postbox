@@ -298,7 +298,7 @@ describe('shared runner initial-plan peer relation preflight', () => {
       { length: 32 },
       (_, index) => '🧩'.repeat(255) + String.fromCodePoint(0x4e00 + index),
     );
-    for (const task of value.tasks) task.description = '📝'.repeat(768);
+    for (const task of value.tasks) task.description = '📝'.repeat(8192);
     for (const declaration of [value, value.tasks[19]!]) {
       declaration.territory = territory;
       declaration.contracts = contracts;
@@ -389,7 +389,6 @@ describe('shared runner initial-plan peer relation preflight', () => {
       expect(f.job).toMatchObject({ fenced: false, waiting: true });
     },
   );
-
   const invalidCases: Array<{
     name: string;
     invalidate: (value: SharedPlannerProposal) => void;
@@ -443,9 +442,9 @@ describe('shared runner initial-plan peer relation preflight', () => {
       },
     },
     {
-      name: 'task description above 768 code points',
+      name: 'task description above 8192 code points',
       invalidate: (value) => {
-        value.tasks[1]!.description = '📝'.repeat(769);
+        value.tasks[1]!.description = '📝'.repeat(8193);
       },
     },
     ...(['proposal', 'task'] as const).flatMap((level) => [
@@ -616,12 +615,12 @@ describe('shared runner initial-plan peer relation preflight', () => {
 
   it.each([
     { name: 'task count', path: '/tasks', bound: '20' },
-    { name: 'description', path: '/tasks/1/description', bound: '768' },
+    { name: 'description', path: '/tasks/1/description', bound: '8192' },
   ])('explains the $name bound in correction feedback', async ({ name, path, bound }) => {
     const f = await fixture();
     const invalid = proposal();
     if (name === 'task count') invalid.tasks = proposalWithTaskCount(21).tasks;
-    else invalid.tasks[1]!.description = 'provider-raw-marker' + '📝'.repeat(769);
+    else invalid.tasks[1]!.description = 'provider-raw-marker' + '📝'.repeat(8193);
     f.executeTurn.mockResolvedValueOnce(completed(invalid));
     await f.start();
     expect(f.job.guardRetry?.feedback).toContain(path);
@@ -659,7 +658,7 @@ describe('shared runner initial-plan peer relation preflight', () => {
         invalid.tasks[1]!.peerRelations = [
           { kind: 'partition', targetRunId: 'peer-run', territory: ['src/**'] },
         ];
-      if (failure === 'size') invalid.tasks[1]!.description = '📝'.repeat(769);
+      if (failure === 'size') invalid.tasks[1]!.description = '📝'.repeat(8193);
       if (failure === 'schema') invalid.tasks[1]!.capabilities = [''];
       if (failure === 'format')
         f.executeTurn.mockRejectedValueOnce(

@@ -2328,7 +2328,14 @@ async function pipeline(
         verdict: result === 'fail' ? 'QA_FAIL' : 'QA_PASS',
         criteriaChecks:
           result === 'fail'
-            ? [criteriaChecks[0], { criterion: criteriaChecks[1]!.criterion, passed: false }]
+            ? [
+                criteriaChecks[0],
+                {
+                  criterion: criteriaChecks[1]!.criterion,
+                  passed: false,
+                  evidence: '  Zero-row export omitted CSV header line.  ',
+                },
+              ]
             : criteriaChecks,
         commandEvidence:
           result === 'fail'
@@ -2487,7 +2494,9 @@ describe.each(['memory', 'sqlite'] as const)('%s GitHub issue delivery', (kind) 
       );
       expect(p.pullRequests).toHaveLength(0);
 
-      const rework = await p.ship(integration, 1, { guidance: qaFinding.detail });
+      const rework = await p.ship(integration, 1, {
+        guidance: `${criteriaChecks[1]!.criterion}: Zero-row export omitted CSV header line.\n${qaFinding.severity}: ${qaFinding.filePath}: ${qaFinding.line}: ${qaFinding.title}: ${qaFinding.detail}`,
+      });
       expect(rework.integrated).not.toBe(initial.integrated);
       expect(rework.identity.assignmentId).not.toBe(initial.identity.assignmentId);
       p.labels('in-qa');

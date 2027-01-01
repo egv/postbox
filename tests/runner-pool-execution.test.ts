@@ -171,6 +171,20 @@ async function fixture(planning = false, options: { inProcess?: boolean } = {}) 
       });
     }
     if (
+      body &&
+      typeof body === 'object' &&
+      (request.url === '/v1/shared/reviews' ||
+        request.url === '/v1/shared/assignment-failure' ||
+        (request.url === '/v1/shared/pool-publication' &&
+          'action' in body &&
+          body.action === 'intent'))
+    ) {
+      reviewWrites.push({
+        operation: request.url,
+        body: structuredClone(body) as Record<string, unknown>,
+      });
+    }
+    if (
       request.url === '/v1/shared/pool-publication' &&
       unavailableConfirmation &&
       body &&

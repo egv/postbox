@@ -79,7 +79,7 @@ function schemaFeedback(error: ErrorObject | undefined): string {
         : /(?:^|\/)contracts\/\d+$/.test(path)
           ? 'Use a nonblank contract identifier of 1..256 Unicode code points.'
           : path.endsWith('/description')
-            ? 'Use a description of 1..768 Unicode code points, counting newlines.'
+            ? 'Use a description of 1..8192 Unicode code points, counting newlines.'
             : 'Use a nonblank string matching the planner schema.';
       break;
     default:

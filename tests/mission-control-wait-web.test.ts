@@ -219,6 +219,7 @@ function makeSnapshot(board: CrewBoardResponse, portalAccess?: 'observer' | 'sig
 async function renderHeaderless(
   snapshot: unknown,
   search = `?run=${RUN_ID}`,
+  options?: { operatorDetail: unknown },
 ): Promise<{
   pageBody: string;
   csp: string;
@@ -254,8 +255,22 @@ async function renderHeaderless(
   await new Promise<number>((done) => {
     runInNewContext(scriptSource!, {
       URLSearchParams,
-      location: { pathname: '/mission-control', search },
+      ...(options
+        ? {
+            window: {
+              sessionStorage: { getItem: () => null },
+              localStorage: { getItem: () => null, setItem: () => undefined },
+              history: { replaceState: () => undefined },
+            },
+          }
+        : {}),
+      location: {
+        pathname: '/mission-control',
+        search,
+        href: `http://localhost/mission-control${search}`,
+      },
       document: {
+        documentElement: { getAttribute: () => null, setAttribute: () => undefined },
         getElementById: node,
         createElement: (tagName: string) => new ElementFixture(tagName),
       },
@@ -270,7 +285,8 @@ async function renderHeaderless(
         return {
           ok: true,
           status: 200,
-          json: () => currentSnapshot,
+          json: () =>
+            options && url.startsWith('/v1/crew/runs/') ? options.operatorDetail : currentSnapshot,
         };
       },
     });
@@ -329,6 +345,322 @@ const crossCrew = (): CrossCrewSummary => ({
 const withClass = (node: ElementFixture, className: string) =>
   node.allDescendants().filter((child) => child.className.split(' ').includes(className));
 
+describe('mission control terminal display DOM', () => {
+  const stoppedAt = '2026-12-22T11:45:00.000Z';
+  const staleWait: WaitDiagnostic = {
+    code: 'waiting_on_operator_triage',
+    detail: 'Waiting for triage from a previous attempt',
+    verificationWait: {
+      stage: 'qa',
+      capability: 'macos-arm64',
+      ageSeconds: 240,
+      reason: 'replacement_exhausted',
+      attention: 'exhausted',
+      needsTriage: true,
+      escalation: 'manual_triage',
+      nextAction: 'inspect_exhausted_verification',
+    },
+  };
+  const unfinished = [
+    ['ready', 'queued'],
+    ['blocked', 'queued'],
+    ['failed', 'queued'],
+    ['needs_human', 'queued'],
+    ['in_progress', 'in_dev'],
+    ['completed', 'in_review'],
+    ['completed', 'in_qa'],
+  ] as const;
+
+  function stoppedBoard(kind: 'cancelled' | 'stopped' = 'cancelled') {
+    const task = makeBoard().tasks[0]!;
+    return makeBoard({
+      state: 'stopped',
+      bucket: 'recent_completed',
+      stage: 'queued',
+      terminal: {
+        kind,
+        reason: kind === 'cancelled' ? 'cancelled' : 'step_limit_reached',
+        at: stoppedAt,
+        timestampSource: kind === 'cancelled' ? 'cancellation_activity' : 'run_updated_at',
+      },
+      // Old clients/records may still contain live-looking diagnostics.
+      ownerNeeded: true,
+      attention: [{ kind: 'needsAuthor', reason: 'approval' }],
+      waitReason: 'waiting_on_operator_triage',
+      waitDiagnostic: staleWait,
+      horizon: {
+        calibrating: false,
+        estimatedRemainingSeconds: 600,
+        stageTelemetry: [{ stage: 'queued', sampleCount: 4, medianSeconds: 90, p90Seconds: 120 }],
+      },
+      counts: { ...makeBoard().counts, totalTasks: 8, shippedTasks: 1 },
+      tasks: [
+        ...unfinished.map(([state, stage], index) => ({
+          ...task,
+          taskId: `task-${index + 1}`,
+          title: `Retained ${state} ${stage}`,
+          state,
+          stage,
+          displayState: kind,
+          ownerNeeded: true,
+          attention: [{ kind: 'needsAuthor' as const, reason: 'approval' as const }],
+          dependsOn: ['unfinished-dependency'],
+          waitReason: 'waiting_on_operator_triage' as const,
+          waitDiagnostic: staleWait,
+          reviewedSha: state === 'completed' ? 'a'.repeat(40) : null,
+        })),
+        {
+          ...task,
+          taskId: 'delivered',
+          title: 'Delivered result',
+          state: 'completed',
+          stage: 'delivered',
+          waitReason: 'none',
+          reviewedSha: 'b'.repeat(40),
+          integratedSha: 'c'.repeat(40),
+        },
+      ],
+    });
+  }
+
+  it.each(['cancelled', 'stopped'] as const)(
+    'renders %s across unfinished cards, columns and inspector while retaining delivery',
+    async (kind) => {
+      const board = stoppedBoard(kind);
+      const before = JSON.stringify(board);
+      const rendered = await renderHeaderless(makeSnapshot(board));
+      const label = kind === 'cancelled' ? 'Cancelled' : 'Stopped';
+      const boardText = rendered.node('board').text;
+      expect(rendered.node('finished').text).toContain(label);
+      expect(boardText).toContain(stoppedAt);
+      expect(boardText).toContain(board.terminal!.reason);
+      expect(boardText).toMatch(/next action:/i);
+      expect(boardText).toMatch(/start a new run/i);
+      expect(withClass(rendered.node('board'), 'stage-head').map((node) => node.text)).toEqual([
+        `${label} 7`,
+        'Delivered 1',
+      ]);
+      const cards = withClass(rendered.node('board'), 'card');
+      expect(cards).toHaveLength(8);
+      for (const card of cards.slice(0, -1)) {
+        expect(card.text).toContain(label);
+        expect(card.attrs['data-attention']).toBeUndefined();
+      }
+      expect(cards.at(-1)!.text).toContain('SHIP');
+      expect(cards.at(-1)!.text).not.toContain(label);
+      for (let index = 0; index < unfinished.length; index += 1) {
+        cards[index]!.listeners.get('click')![0]!();
+        expect(rendered.node('inspector').text).toContain(label);
+        expect(rendered.node('inspector').text).not.toContain('Waiting for an active worker');
+        expect(rendered.node('inspector').text).not.toContain('Verification Wait Diagnostic');
+      }
+      for (const text of [boardText, rendered.node('inspector').text]) {
+        for (const forbidden of [
+          'Needs Author',
+          'Needs Triage',
+          'Waiting for',
+          'Queue age',
+          'calibrating',
+          'min remaining',
+          'macos-arm64',
+          '2m',
+        ])
+          expect(text).not.toContain(forbidden);
+      }
+      cards.at(-1)!.listeners.get('click')![0]!();
+      expect(rendered.node('inspector').text).toContain('Delivered');
+      expect(rendered.node('inspector').text).toContain('shipped and verified');
+      expect(rendered.node('inspector').text).toContain('SHA bbbbbbb');
+      expect(rendered.node('inspector').text).not.toContain(label);
+      expect(JSON.stringify(board)).toBe(before);
+    },
+  );
+
+  it.each(['legacy', 'cancelled', 'stopped'] as const)(
+    'renders %s empty-plan runs with a terminal timestamp and no planning wait',
+    async (kind) => {
+      const board = stoppedBoard(kind === 'cancelled' ? 'cancelled' : 'stopped');
+      board.tasks = [];
+      board.totalWaves = 0;
+      board.currentWave = 0;
+      if (kind === 'legacy') delete board.terminal;
+      const { node } = await renderHeaderless(makeSnapshot(board));
+      const label = kind === 'cancelled' ? 'Cancelled' : 'Stopped';
+      expect(node('board').text).toContain(label);
+      expect(node('board').text).toContain(kind === 'legacy' ? board.updatedAt : stoppedAt);
+      expect(node('board').text).toMatch(/start a new run/i);
+      if (kind === 'legacy') {
+        expect(node('board').text).toContain('Reason not recorded');
+        expect(node('board').text).not.toContain('Cancelled');
+      }
+      for (const text of [node('board').text, node('inspector').text]) {
+        expect(text).not.toMatch(/awaiting plan|waiting for|planning is blocked|live hook steps/i);
+      }
+    },
+  );
+
+  it('uses Stopped for legacy task boards with no terminal reason and keeps delivery distinct', async () => {
+    const board = stoppedBoard();
+    delete board.terminal;
+    for (const task of board.tasks) delete task.displayState;
+    const { node } = await renderHeaderless(makeSnapshot(board));
+    expect(node('board').text).toContain('Reason not recorded');
+    expect(node('board').text).toContain(board.updatedAt);
+    expect(node('board').text).not.toContain('Cancelled');
+    expect(withClass(node('board'), 'stage-head').map((item) => item.text)).toEqual([
+      'Stopped 7',
+      'Delivered 1',
+    ]);
+    expect(node('inspector').text).toContain('Stopped');
+  });
+
+  it('retains recorded steps without live progress timers after stopping', async () => {
+    const board = stoppedBoard();
+    board.tasks[0]!.assignee = {
+      actorId: 'worker',
+      githubLogin: null,
+      provider: 'bb',
+      memberState: 'active',
+      pulse: {
+        phase: 'editing',
+        summary: 'Editing source files',
+        lastProgressAt: stoppedAt,
+        silentSeconds: 240,
+        isSilent: true,
+        waitReason: 'none',
+        recentSteps: [
+          {
+            index: 1,
+            category: 'editing',
+            label: 'Editing files',
+            startedAt: stoppedAt,
+            durationMs: null,
+          },
+        ],
+      },
+    };
+    const { node } = await renderHeaderless(makeSnapshot(board));
+    expect(node('inspector').text).toContain('Editing files');
+    expect(node('inspector').text).toContain('Duration not recorded');
+    for (const text of [node('board').text, node('inspector').text]) {
+      expect(text).not.toContain('In progress');
+      expect(text).not.toContain('Editing source files');
+      expect(text).not.toMatch(/silent/i);
+    }
+  });
+
+  it.each(['cancelled', 'step_limit_reached', undefined])(
+    'passes terminal metadata through public route serialization with safe reason disclosure: %s',
+    async (reason) => {
+      h = await makeHarness();
+      const operator = { tenantId: 'default', actorId: 'operator' };
+      const run = await h.services.crew.start(operator, {
+        brief: 'Terminal route projection',
+        workingContext: { repoPath: '/tmp/project' },
+      });
+      const planner = h.services.store
+        .listCrewMembers(run.id)
+        .find(({ role }) => role === 'planner')!;
+      await h.services.crew.submitPlan({ ...operator, actorId: planner.id }, run.id, [
+        { id: 'ready', description: 'Unfinished work' },
+      ]);
+      const current = h.services.store.getCrewRun('default', run.id)!;
+      h.services.store.updateCrewRun({
+        ...current,
+        state: 'stopped',
+        summary: reason ? { reason } : null,
+      });
+      const boardResponse = await h.app.inject(`/mission-control/runs/${run.id}/board`);
+      expect(boardResponse.statusCode).toBe(200);
+      const board = boardResponse.json<CrewBoardResponse>();
+      expect(board.terminal).toEqual({
+        kind: reason === 'cancelled' ? 'cancelled' : 'stopped',
+        reason: reason === 'cancelled' ? reason : reason ? 'Stop reason withheld' : null,
+        at: current.updatedAt,
+        timestampSource: 'run_updated_at',
+      });
+      expect(board.tasks[0]).toMatchObject({
+        state: 'ready',
+        stage: 'queued',
+        displayState: reason === 'cancelled' ? 'cancelled' : 'stopped',
+        waitReason: 'none',
+      });
+      const response = await h.app.inject('/mission-control/data');
+      expect(response.statusCode).toBe(200);
+      expect(response.json().buckets.recentCompleted[0].terminal).toEqual(board.terminal);
+      const rendered = await renderHeaderless(response.json(), `?run=${run.id}`);
+      expect(rendered.node('board').text).toContain(
+        reason === 'cancelled' ? 'Cancelled' : 'Stopped',
+      );
+      expect(rendered.node('board').text).toContain(current.updatedAt);
+      expect(rendered.node('board').text).toMatch(/last (?:run )?update/i);
+      expect(rendered.node('board').text).not.toContain('Queued');
+    },
+  );
+
+  it.each(['failed', 'needs_human', 'request'] as const)(
+    'hides stale %s task controls for operators after stopping, retaining active-run actions',
+    async (state) => {
+      const board = stoppedBoard();
+      const task = board.tasks[0]!;
+      task.state = state === 'request' ? 'ready' : state;
+      const detail = {
+        revision: 3,
+        tasks: [{ id: task.taskId }],
+        requests:
+          state === 'request'
+            ? [
+                {
+                  key: 'change',
+                  result: { status: 'needs_decision' },
+                  payload: { reason: 'Scope changed' },
+                },
+              ]
+            : [],
+      };
+      const rendered = await renderHeaderless(makeSnapshot(board), `?run=${RUN_ID}`, {
+        operatorDetail: detail,
+      });
+      expect(rendered.node('mode-badge').text).toContain('Live Operator');
+      expect(
+        rendered
+          .node('inspector')
+          .allDescendants()
+          .filter((node) => ['button', 'input'].includes(node.tagName)),
+      ).toEqual([]);
+      expect(rendered.node('inspector').text).not.toContain('Operator Recovery');
+
+      const active = { ...board, state: 'executing' as const, bucket: 'active' as const };
+      delete active.terminal;
+      active.tasks = active.tasks.map(({ displayState: _displayState, ...card }) => card);
+      await rendered.poll(makeSnapshot(active));
+      expect(rendered.node('inspector').text).toContain(
+        state === 'request' ? 'Approve' : 'Retry Task & Resume',
+      );
+      expect(rendered.node('board').text).toContain('min remaining');
+      expect(rendered.node('board').text).toContain('Waiting for');
+      expect(rendered.fetched.every(({ method }) => method === 'GET')).toBe(true);
+    },
+  );
+
+  it('repaints an active legacy snapshot when stopped metadata arrives and clears calibration', async () => {
+    const active = makeBoard();
+    const rendered = await renderHeaderless(makeSnapshot(active));
+    expect(rendered.node('board').text).toContain('calibrating');
+    expect(rendered.node('inspector').text).toContain('Waiting for an active worker assignment');
+    const stopped = {
+      ...active,
+      state: 'stopped' as const,
+      bucket: 'recent_completed' as const,
+      terminal: stoppedBoard().terminal,
+    };
+    await rendered.poll(makeSnapshot(stopped));
+    expect(rendered.node('board').text).toContain('Cancelled');
+    expect(rendered.node('board').text).not.toContain('calibrating');
+    expect(rendered.node('inspector').text).not.toContain('Waiting for');
+  });
+});
+
 describe('mission control web cross-crew summary DOM', () => {
   it('renders concise run badges and selected-board rows with fixed peers and safe text nodes', async () => {
     const summary = crossCrew();
@@ -363,8 +695,8 @@ describe('mission control web cross-crew summary DOM', () => {
     expect(withClass(rendered.node('running'), 'cross-crew-badges')).toHaveLength(1);
     for (const badge of [
       'Pact: proposed',
-      'Upstream: waiting · Wait only',
-      'Downstream: satisfied · Rebase onto peer',
+      'Upstream Peer 1 waiting · Wait only · Dependent task count unavailable',
+      'Downstream Peer 2 satisfied · Rebase onto peer · Dependent task count unavailable',
       '1 conflict warning',
     ]) {
       expect(rendered.node('running').text).toContain(badge);
@@ -428,8 +760,8 @@ describe('mission control web cross-crew summary DOM', () => {
       expect(rendered.node('board').text).toContain(`${kind} pact: ${state} · Round 2`);
     }
     for (const dependency of [
-      'Upstream: upstream failed · Wait only',
-      'Downstream: upstream failed · Rebase onto peer',
+      'Upstream Peer 1 blocked (prerequisite failed or stopped) · Wait only · Dependent task count unavailable',
+      'Downstream Peer 2 blocked (this prerequisite failed or stopped) · Rebase onto peer · Dependent task count unavailable',
     ]) {
       expect(rendered.node('running').text).toContain(dependency);
       expect(rendered.node('board').text).toContain(dependency);
@@ -440,7 +772,7 @@ describe('mission control web cross-crew summary DOM', () => {
     expect(warnings).toHaveLength(4);
     expect(warnings.map((row) => row.text).join(' ')).toContain('rejected');
     expect(warnings.map((row) => row.text).join(' ')).toContain('escalated');
-    expect(warnings.map((row) => row.text).join(' ')).toContain('upstream failed');
+    expect(warnings.map((row) => row.text).join(' ')).toContain('failed or stopped');
   });
 
   it('keeps conflict warnings visible when an Observer receives no paths', async () => {
@@ -476,7 +808,7 @@ describe('mission control web cross-crew summary DOM', () => {
     updated.conflictWarnings = [];
     await rendered.poll(makeSnapshot({ ...board, crossCrew: updated }, 'observer'));
     expect(rendered.node('running').text).toContain('Pact: accepted');
-    expect(rendered.node('running').text).toContain('Upstream: satisfied');
+    expect(rendered.node('running').text).toContain('Upstream Peer 1 satisfied');
     expect(rendered.node('running').text).not.toContain('Pact: proposed');
     expect(rendered.node('running').text).not.toContain('conflict warning');
     expect(rendered.node('board').text).toContain('accepted');
@@ -494,6 +826,43 @@ describe('mission control web cross-crew summary DOM', () => {
       { url: '/mission-control/data', method: 'GET' },
       { url: '/mission-control/data', method: 'GET' },
     ]);
+  });
+
+  it('updates prerequisite wording when only the visible peer state changes during polling', async () => {
+    const peerRunId = '01ARZ3NDEKTSV4RRFFQ69G5FAW';
+    const board = makeBoard({
+      crossCrew: {
+        pacts: [],
+        dependencies: [],
+        dependencyGroups: [
+          {
+            peerRunId: 'peer-1',
+            peerDisplay: { runId: peerRunId, issueNumber: 219 },
+            direction: 'upstream',
+            gitMode: 'wait_only',
+            state: 'upstream_failed',
+            dependentTaskCount: 2,
+            runWideDependencyCount: 0,
+          },
+        ],
+        conflictWarnings: [],
+      },
+    });
+    const snapshot = (state?: 'stopped' | 'failed') => {
+      const value = makeSnapshot(board, 'observer');
+      value.buckets.recentCompleted = state
+        ? [makeBoard({ runId: peerRunId, state, bucket: 'recent_completed' })]
+        : [];
+      return value;
+    };
+    const rendered = await renderHeaderless(snapshot('stopped'));
+    const text = () => withClass(rendered.node('board'), 'dependency-group')[0]!.text;
+    expect(text()).toContain('Upstream #219 blocked (prerequisite stopped)');
+    await rendered.poll(snapshot('failed'));
+    expect(text()).toContain('Upstream #219 blocked (prerequisite failed)');
+    expect(text()).not.toContain('prerequisite stopped');
+    await rendered.poll(snapshot());
+    expect(text()).toContain('Upstream #219 blocked (prerequisite failed or stopped)');
   });
 
   it.each([

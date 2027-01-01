@@ -409,7 +409,7 @@ const artifactUploadInput = Type.Object(
       Type.Object(
         {
           path: artifactName,
-          bytes: Type.String({ maxLength: 1_398_104, pattern: '^[A-Za-z0-9+/]*={0,2}$' }),
+          bytes: Type.String({ maxLength: 11_184_812, pattern: '^[A-Za-z0-9+/]*={0,2}$' }),
         },
         closed,
       ),
@@ -603,7 +603,7 @@ const joinedSchema = Type.Object(
 
 export const VERIFICATION_BUNDLE_MAX_RAW_BYTES = 12 * 1024 * 1024;
 export const VERIFICATION_BUNDLE_MAX_ENVELOPE_BYTES = 16 * 1024 * 1024;
-export const VERIFICATION_BUNDLE_MAX_FILE_BYTES = 1024 * 1024;
+export const VERIFICATION_BUNDLE_MAX_FILE_BYTES = 8 * 1024 * 1024;
 export const VERIFICATION_BUNDLE_MAX_FILES = 10_000;
 
 const bundleToken = Type.String({ minLength: 1, maxLength: 512, pattern: '^\\S+$' });
@@ -612,7 +612,7 @@ const bundlePath = Type.String({ minLength: 1, maxLength: 1024 });
 const bundleFileEntry = Type.Object(
   {
     path: bundlePath,
-    bytes: Type.String({ maxLength: 1_398_104, pattern: '^[A-Za-z0-9+/]*={0,2}$' }),
+    bytes: Type.String({ maxLength: 11_184_812, pattern: '^[A-Za-z0-9+/]*={0,2}$' }),
     mode: Type.Union([Type.Literal('file'), Type.Literal('executable')]),
   },
   closed,

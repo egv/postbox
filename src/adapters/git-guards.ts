@@ -91,7 +91,7 @@ export async function runGitBuffer(cwd: string, args: string[], options: GitOpti
         encoding: 'buffer',
         timeout: options.timeoutMs ?? 15_000,
         killSignal: 'SIGKILL',
-        maxBuffer: 8 * 1024 * 1024,
+        maxBuffer: 16 * 1024 * 1024,
         env: {
           PATH: path,
           SystemRoot: process.env.SystemRoot,

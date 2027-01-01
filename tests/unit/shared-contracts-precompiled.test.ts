@@ -427,12 +427,12 @@ describe('compiled schema boundaries and combinations', () => {
     for (const limit of [0, 1, 100, 101]) {
       expectParity('inbox', { ...fixtures.inbox, limit }, limit >= 1 && limit <= 100);
     }
-    for (const count of [0, 1, 20, 21]) {
+    for (const count of [0, 1, 100, 101]) {
       const tasks = Array.from({ length: count }, (_, index) => ({
         ...task,
         key: `task-${index}`,
       }));
-      expectParity('plan', { ...fixtures.plan, tasks }, count > 0 && count <= 20);
+      expectParity('plan', { ...fixtures.plan, tasks }, count > 0 && count <= 100);
     }
     expectParity('plan', { ...fixtures.plan, tasks: [task, task] }, false);
     expectParity('plan', { ...fixtures.plan, tasks: [{ ...task, unexpected: true }] }, false);

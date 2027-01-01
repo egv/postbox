@@ -1,8 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   ClaudexorDriver,
   ClaudexorRunActiveError,
+  mapCrewRoleToClaudexorTarget,
+  readWorktreeCrewRoleTarget,
   type ClaudexorDriverOptions,
 } from '../../src/adapters/providers/claudexor';
 import { InvalidProviderOutcome } from '../../src/adapters/providers/runtime';
@@ -13,7 +18,7 @@ import { SCHEMA_SQL } from '../../src/store/sqlite/schema';
 
 const turn: ProviderTurnRequest = { cwd: process.cwd(), prompt: 'Do the task', role: 'worker' };
 const completed = { status: 'completed', output: { outcome: 'completed' } };
-const reset = '2027-01-01T01:00:00.000Z';
+const reset = '2099-01-01T01:00:00.000Z';
 const event = (seq: number) => ({ seq, type: 'text' });
 const tool = (seq: number) => ({ seq, type: 'tool_start', name: 'Edit', id: `step-${seq}` });
 
@@ -28,24 +33,30 @@ function driverFixture(
   options: Partial<ClaudexorDriverOptions> = {},
   legacyRouting = false,
 ) {
-  const requests: Array<{ path: string; method: string; signal: AbortSignal }> = [];
+  const requests: Array<{ path: string; method: string; signal: AbortSignal; headers: Headers }> =
+    [];
   let index = 0;
-  let run = 0;
+  let threadSeq = 0;
+  let turnSeq = 0;
   let cancelled = false;
   const fetcher = vi.fn<typeof fetch>(async (input, init) => {
     const url = new URL(String(input));
     const path = url.pathname + url.search;
     const method = init?.method ?? 'GET';
     const signal = init?.signal as AbortSignal;
-    requests.push({ path, method, signal });
+    const headers = new Headers(init?.headers);
+    requests.push({ path, method, signal, headers });
     if (path === '/v2/threads') {
       cancelled = false;
-      return Response.json({ id: `thread-${++run}` });
+      return Response.json({ thread: { id: `thread-${++threadSeq}` } });
     }
-    if (path.endsWith('/turns')) return Response.json({ runId: `run-${run}` });
-    if (path.endsWith('/cancel')) {
+    if (path.endsWith('/turns')) {
+      cancelled = false;
+      return Response.json({ runId: `run-${++turnSeq}` });
+    }
+    if (path.endsWith('/control')) {
       cancelled = true;
-      return Response.json({});
+      return Response.json({ accepted: true, status: 'applied' });
     }
     if (cancelled) return Response.json({ status: 'cancelled' });
     // Older routers match the raw request target, including its query string.
@@ -318,7 +329,7 @@ describe('ClaudexorDriver delta polling', () => {
       '/v2/runs/run-1',
     ]);
     expect(h.eventPolls()[1]!.signal.aborted).toBe(true);
-    expect(h.requests.find(({ path }) => path.endsWith('/cancel'))!.signal.aborted).toBe(false);
+    expect(h.requests.find(({ path }) => path.endsWith('/control'))!.signal.aborted).toBe(false);
     expect(recordProcess.mock.calls).toEqual([['starting'], [undefined]]);
   });
 
@@ -368,7 +379,7 @@ describe('ClaudexorDriver delta polling', () => {
       'POST /v2/threads/thread-1/turns',
       'GET /v2/runs/run-1',
       'GET /v2/runs/run-1?afterSeq=6',
-      'POST /v2/runs/run-1/cancel',
+      'POST /v2/runs/run-1/control',
       'GET /v2/runs/run-1',
     ]);
     expect(recordProcess.mock.calls).toEqual([['starting'], [undefined]]);
@@ -405,7 +416,7 @@ describe('ClaudexorDriver delta polling', () => {
       quota: { state: 'paused_limit', resetsAt: reset },
     });
     expect(h.eventPolls()).toHaveLength(2);
-    expect(h.requests.some(({ path }) => path.endsWith('/cancel'))).toBe(false);
+    expect(h.requests.some(({ path }) => path.endsWith('/control'))).toBe(false);
   });
 
   it.each(['http', 'snapshot'] as const)(
@@ -425,7 +436,7 @@ describe('ClaudexorDriver delta polling', () => {
         tokenUsage: { inputTokens: 12 },
       });
       expect(h.eventPolls()).toHaveLength(2);
-      expect(h.requests.some(({ path }) => path.endsWith('/cancel'))).toBe(false);
+      expect(h.requests.some(({ path }) => path.endsWith('/control'))).toBe(false);
     },
   );
 
@@ -491,7 +502,7 @@ describe('ClaudexorDriver delta polling', () => {
       stepCount: 1,
       recentSteps: [expect.objectContaining({ durationMs: expect.any(Number) })],
     });
-    expect(h.requests.some(({ path }) => path.endsWith('/cancel'))).toBe(false);
+    expect(h.requests.some(({ path }) => path.endsWith('/control'))).toBe(false);
   });
 
   it('keeps invalid completed outcomes distinct from poll failures', async () => {
@@ -500,7 +511,7 @@ describe('ClaudexorDriver delta polling', () => {
       { status: 'completed', output: {}, events: [event(1)] },
     ]);
     await expect(h.driver.executeTurn(turn)).rejects.toBeInstanceOf(InvalidProviderOutcome);
-    expect(h.requests.some(({ path }) => path.endsWith('/cancel'))).toBe(false);
+    expect(h.requests.some(({ path }) => path.endsWith('/control'))).toBe(false);
   });
 
   it('settles the run and preserves progress callback errors', async () => {
@@ -741,5 +752,336 @@ describe.each(['memory', 'sqlite'] as const)('ClaudexorManager %s refresh', (kin
     expect(h.manager.getAccount('secondary-account')).toEqual(
       before.find((account) => account.hostId === 'secondary'),
     );
+  });
+});
+
+describe('Claudexor v6.12.0 wire protocol, crew.yaml mapping, and auth', () => {
+  const tempDirs: string[] = [];
+  afterEach(() => {
+    for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('maps existing and explicit .postbox/crew.yaml role definitions across repos', async () => {
+    expect(
+      mapCrewRoleToClaudexorTarget({
+        provider: 'claudexor',
+        model: 'agy/gemini-4-neon',
+        reasoningLevel: 'high',
+      }),
+    ).toEqual({ target: 'agy/gemini-4-neon', effort: 'high' });
+
+    expect(
+      mapCrewRoleToClaudexorTarget({
+        provider: 'pi',
+        model: 'openai-codex/gpt-5.4',
+        reasoningLevel: 'xhigh',
+      }),
+    ).toEqual({ target: 'codex/gpt-5.4', effort: 'xhigh' });
+    expect(
+      mapCrewRoleToClaudexorTarget({
+        provider: 'acp-antigravity',
+        model: 'gemini-3.1-pro-high',
+      }),
+    ).toEqual({ target: 'agy/gemini-3.1-pro-high', effort: null });
+
+    expect(
+      mapCrewRoleToClaudexorTarget({
+        provider: 'pi',
+        model: 'google-ai-ultra/gemini-3.1-pro-high',
+      }),
+    ).toEqual({ target: 'agy/gemini-3.1-pro-high', effort: null });
+    expect(
+      mapCrewRoleToClaudexorTarget({
+        provider: 'pi',
+        model: 'anthropic/claude-opus-4-6',
+        reasoningLevel: 'medium',
+      }),
+    ).toEqual({ target: 'claude/claude-opus-4-6', effort: 'medium' });
+
+    expect(
+      mapCrewRoleToClaudexorTarget({
+        provider: 'acp-antigravity-cli',
+        model: 'gemini-3.1-pro-high',
+      }),
+    ).toEqual({ target: 'agy/gemini-3.1-pro-high', effort: null });
+
+    expect(
+      mapCrewRoleToClaudexorTarget({
+        provider: 'codex',
+        model: 'gpt-5.4',
+        reasoningLevel: 'minimal',
+      }),
+    ).toEqual({ target: 'codex/gpt-5.4', effort: 'minimal' });
+    expect(
+      mapCrewRoleToClaudexorTarget({
+        provider: 'claude-code',
+        model: 'claude-sonnet-4-6',
+      }),
+    ).toEqual({ target: 'claude/claude-sonnet-4-6', effort: null });
+
+    const dir = mkdtempSync(join(tmpdir(), 'claudexor-crew-yaml-'));
+    tempDirs.push(dir);
+    expect(await readWorktreeCrewRoleTarget(dir, 'worker')).toBeNull();
+
+    mkdirSync(join(dir, '.postbox'));
+    writeFileSync(
+      join(dir, '.postbox', 'crew.yaml'),
+      [
+        'roles:',
+        '  planner:',
+        '    provider: pi',
+        '    model: google-ai-ultra/gemini-3.1-pro-high',
+        '  worker:',
+        '    provider: pi',
+        '    model: openai-codex/gpt-5.4',
+        '    reasoningLevel: high',
+        '  reviewer:',
+        '    provider: acp-antigravity',
+        '    model: gemini-3.1-pro-high',
+        '    reasoningLevel: high',
+      ].join('\n'),
+    );
+    expect(await readWorktreeCrewRoleTarget(dir, 'planner')).toEqual({
+      target: 'agy/gemini-3.1-pro-high',
+      effort: null,
+    });
+    expect(await readWorktreeCrewRoleTarget(dir, 'worker')).toEqual({
+      target: 'codex/gpt-5.4',
+      effort: 'high',
+    });
+    expect(await readWorktreeCrewRoleTarget(dir, 'reviewer')).toEqual({
+      target: 'agy/gemini-3.1-pro-high',
+      effort: 'high',
+    });
+    expect(await readWorktreeCrewRoleTarget(dir, 'qa')).toEqual({
+      target: 'codex/gpt-5.4',
+      effort: 'high',
+    });
+
+    writeFileSync(join(dir, '.postbox', 'crew.yaml'), 'roles: [unterminated');
+    expect(await readWorktreeCrewRoleTarget(dir, 'worker')).toBeNull();
+
+    const outside = join(dir, 'outside.yaml');
+    writeFileSync(outside, 'roles:\n  worker:\n    provider: codex\n    model: gpt-5.4\n');
+    rmSync(join(dir, '.postbox', 'crew.yaml'));
+    symlinkSync(outside, join(dir, '.postbox', 'crew.yaml'));
+    expect(await readWorktreeCrewRoleTarget(dir, 'worker')).toBeNull();
+  });
+
+  it('parses real v6.12.0 ControlRunDetail succeeded runs, timeline events, and # Answer fenced JSON', async () => {
+    const fenced = [
+      '# Answer',
+      '',
+      '```json',
+      '{"decision":"SHIP","feedback":"looks great"}',
+      '```',
+      '',
+    ].join('\n');
+    const h = driverFixture([
+      {
+        summary: {
+          runId: 'run-1',
+          threadId: 'thread-1',
+          state: 'running',
+          inputTokens: 40,
+          outputTokens: 10,
+          cachedInputTokens: 5,
+        },
+        timeline: [
+          {
+            seq: 1,
+            eventType: 'tool_call',
+            toolName: 'Bash',
+            target: 'npm test',
+          },
+        ],
+        events: [],
+      },
+      {
+        summary: {
+          runId: 'run-1',
+          threadId: 'thread-1',
+          state: 'succeeded',
+          inputTokens: 120,
+          outputTokens: 35,
+          cachedInputTokens: 20,
+        },
+        primaryOutput: {
+          format: 'markdown',
+          text: fenced,
+        },
+        timeline: [],
+        events: [],
+      },
+    ]);
+    const onPulse = vi.fn();
+    const res = await h.driver.executeTurn({
+      cwd: process.cwd(),
+      prompt: 'Review',
+      role: 'reviewer',
+      onPulse,
+    });
+    expect(res).toMatchObject({
+      kind: 'completed',
+      sessionId: 'thread-1',
+      outcome: { decision: 'SHIP', feedback: 'looks great' },
+      tokenUsage: { inputTokens: 120, cachedInputTokens: 20, outputTokens: 35 },
+    });
+    expect(onPulse.mock.calls.some(([p]) => p.phase === 'testing')).toBe(true);
+  });
+
+  it('waits for queued v6.12.0 turn responses and classifies v6.12.0 failure diagnostics', async () => {
+    let threadPolls = 0;
+    const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? 'GET';
+      if (method === 'POST' && url.pathname === '/v2/threads') {
+        return Response.json({ thread: { id: 'thr-q1' } });
+      }
+      if (method === 'POST' && url.pathname === '/v2/threads/thr-q1/turns') {
+        return Response.json({
+          jobId: 'job-1',
+          threadId: 'thr-q1',
+          turnId: 'turn-q1',
+          state: 'queued',
+        });
+      }
+      if (method === 'GET' && url.pathname === '/v2/threads/thr-q1') {
+        threadPolls += 1;
+        return Response.json({
+          thread: { id: 'thr-q1', headRunId: threadPolls >= 2 ? 'run-q1' : null },
+          turns: [{ id: 'turn-q1', runId: threadPolls >= 2 ? 'run-q1' : null }],
+        });
+      }
+      if (method === 'GET' && url.pathname === '/v2/runs/run-q1') {
+        return Response.json({
+          summary: {
+            state: 'failed',
+            failure: {
+              code: 'credential_pool_exhausted',
+              safeMessage: 'all profiles exhausted',
+              resetsAt: reset,
+            },
+          },
+          failure: {
+            code: 'credential_pool_exhausted',
+            safeMessage: 'all profiles exhausted',
+            resetsAt: reset,
+          },
+        });
+      }
+      throw new Error(`Unexpected request ${method} ${url.pathname}`);
+    });
+    const driver = new ClaudexorDriver({
+      daemonUrl: 'http://127.0.0.1:47321',
+      harness: 'agy',
+      pollIntervalMs: 1,
+      fetch: fetcher,
+    });
+    const result = await driver.executeTurn(turn);
+    expect(threadPolls).toBe(2);
+    expect(result).toMatchObject({
+      kind: 'quota',
+      sessionId: 'thr-q1',
+      quota: { provider: 'claudexor', state: 'paused_limit', resetsAt: reset },
+    });
+  });
+
+  it('attaches protocol major, bearer token, and idempotency headers without leaking secrets', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'claudexor-auth-'));
+    tempDirs.push(dir);
+    mkdirSync(join(dir, 'daemon'), { recursive: true, mode: 0o700 });
+    const secret = 'synthetic-unit-test-token-do-not-leak';
+    const tokenPath = join(dir, 'daemon', 'token');
+    writeFileSync(tokenPath, `${secret}\n`, { mode: 0o600 });
+    writeFileSync(
+      join(dir, 'daemon', 'control-api.json'),
+      JSON.stringify({ port: 47321, protocolMajor: 3, tokenPath }),
+      { mode: 0o600 },
+    );
+    const seen: Array<{ method: string; path: string; headers: Headers }> = [];
+    const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? 'GET';
+      const headers = new Headers(init?.headers);
+      seen.push({ method, path: url.pathname, headers });
+      if (url.pathname === '/v2/handshake') {
+        return Response.json({
+          protocolMajor: 3,
+          compatible: true,
+          engine: { version: '6.12.0', sha: 'deadbeef' },
+        });
+      }
+      return Response.json({ error: { message: 'unauthorized' } }, { status: 401 });
+    });
+    const driver = new ClaudexorDriver({
+      daemonUrl: 'http://127.0.0.1:47321',
+      configDir: dir,
+      harness: 'codex',
+      maxDaemonFailures: 1,
+      fetch: fetcher,
+    });
+    expect(await driver.detect()).toBe('http://127.0.0.1:47321');
+    const err = await driver.executeTurn(turn).catch((e: Error) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).not.toContain(secret);
+    expect(seen[0]?.method).toBe('POST');
+    expect(seen[0]?.path).toBe('/v2/handshake');
+    expect(seen[0]?.headers.get('x-claudexor-protocol-major')).toBe('3');
+    expect(seen[0]?.headers.get('authorization')).toBe(`Bearer ${secret}`);
+    expect(seen[0]?.headers.get('idempotency-key')).toBeNull();
+    expect(seen[1]?.method).toBe('POST');
+    expect(seen[1]?.path).toBe('/v2/threads');
+    expect(seen[1]?.headers.get('x-claudexor-protocol-major')).toBe('3');
+    expect(seen[1]?.headers.get('authorization')).toBe(`Bearer ${secret}`);
+    expect(seen[1]?.headers.get('idempotency-key')).toMatch(/^[0-9a-f-]{36}$/);
+  });
+
+  it('synchronizes real v6.12.0 accountPools and quota snapshots with freshness deduplication', async () => {
+    const h = managerFixture('memory');
+    h.store.upsert({
+      accountId: 'central-agy',
+      hostId: 'central',
+      harness: 'agy',
+      profileId: 'egv-1',
+      ownerGithubUserId: '101',
+      ownerGithubLogin: 'egv',
+      enabled: true,
+      quotaState: 'unknown',
+      resetsAt: null,
+      createdAt: h.clock.now().toISOString(),
+      updatedAt: h.clock.now().toISOString(),
+    });
+    h.bodies.set('central/v2/account-pools', {
+      accountPools: [
+        {
+          harness_id: 'agy',
+          selectable_count: 1,
+          cooling_count: 0,
+          exhausted_count: 0,
+          next_up: { profileId: 'egv-1', state: 'selectable' },
+        },
+      ],
+    });
+    h.bodies.set('central/v2/quota', {
+      snapshots: [
+        {
+          subject: { kind: 'credential_profile', harness: 'agy', subject_id: 'egv-1' },
+          availability: { state: 'exhausted', resets_at: reset },
+          freshness: 'stale',
+        },
+        {
+          subject: { kind: 'credential_profile', harness: 'agy', subject_id: 'egv-1' },
+          availability: { state: 'available', resets_at: null },
+          freshness: 'fresh',
+        },
+      ],
+    });
+    await h.manager.refreshAccounts();
+    expect(h.manager.getAccount('central-agy')).toMatchObject({
+      quotaState: 'ok',
+      resetsAt: null,
+      enabled: true,
+    });
   });
 });

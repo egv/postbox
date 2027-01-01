@@ -5,10 +5,12 @@ roles:
   planner:
     provider: acp-antigravity
     model: gemini-4-neon
+    reasoningLevel: high
   worker:
-    provider: acp-antigravity
-    model: gemini-helium
-  reviewer:
     provider: pi
-    model: openai/gpt-6.3-astra
+    model: openai-codex/gpt-6.3-astra
+    reasoningLevel: high
+  reviewer:
+    provider: acp-antigravity
+    model: gemini-4-carbon
     reasoningLevel: high
