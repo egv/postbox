@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { SharedBlocker } from '../../src/domain/shared';
+import type { GitHubQuestionThread, SharedBlocker } from '../../src/domain/shared';
 import type { Task } from '../../src/domain/types';
 import {
   applySharedWorkerFailure,
@@ -24,6 +24,18 @@ const blocker: SharedBlocker = {
   affectedTaskIds: ['task-a'],
   evidenceDigest: 'a'.repeat(64),
 };
+const question = (patch: Partial<GitHubQuestionThread> = {}): GitHubQuestionThread => ({
+  questionId: 'question-a',
+  runId,
+  taskId: 'task-a',
+  githubIssueNumber: 30,
+  question: 'Which behavior should we preserve?',
+  reasonCategory: 'user_behavior_scope',
+  impactedBoundary: 'User-facing behavior',
+  askedAt: now,
+  status: 'open',
+  ...patch,
+});
 
 function seed(store: Store, cap = 3) {
   store.insertCrewRun({
@@ -414,6 +426,7 @@ describe.each(['memory', 'sqlite'] as const)('%s shared worker retry helpers', (
       ...metadata(),
       waitReason: 'waiting_on_github_author',
       ownerNeeded: true,
+      questions: [question()],
     });
     exhaust();
     expect(metadata().ownerNeeded).toBe(true);
@@ -421,6 +434,172 @@ describe.each(['memory', 'sqlite'] as const)('%s shared worker retry helpers', (
     reconcile();
     expect(metadata()).toMatchObject({ waitReason: 'waiting_on_github_author', ownerNeeded: true });
   });
+
+  it.each(['answered', 'superseded'] as const)(
+    'clears a prior author hold whose question was %s during worker triage',
+    (status) => {
+      store.putSharedRun({
+        ...metadata(),
+        waitReason: 'waiting_on_github_author',
+        ownerNeeded: true,
+        questions: [question()],
+      });
+      exhaust();
+      const history = records();
+      // Answer recovery cannot clear the author flags while the worker owns the scalar wait.
+      store.putSharedRun({ ...metadata(), questions: [question({ status })] });
+      if (kind === 'sqlite') {
+        store.close();
+        store = new SqliteStore(dbPath);
+      }
+      expect(metadata()).toMatchObject({
+        waitReason: 'waiting_on_operator_triage',
+        ownerNeeded: true,
+      });
+      resolve();
+      reconcile();
+      expect(metadata()).toMatchObject({ waitReason: 'none', ownerNeeded: false });
+      expect(metadata()).not.toHaveProperty('workerAttention');
+      expect(records()).toEqual(history);
+      const saved = metadata();
+      reconcile();
+      expect(metadata()).toEqual(saved);
+    },
+  );
+
+  it('does not use stale author flags as evidence of an open question', () => {
+    store.putSharedRun({
+      ...metadata(),
+      waitReason: 'waiting_on_github_author',
+      ownerNeeded: true,
+    });
+    exhaust();
+    resolve();
+    reconcile();
+    expect(metadata()).toMatchObject({ waitReason: 'none', ownerNeeded: false });
+  });
+
+  it('restores author attention while another question is still open', () => {
+    store.putSharedRun({
+      ...metadata(),
+      waitReason: 'waiting_on_github_author',
+      ownerNeeded: true,
+      questions: [question(), question({ questionId: 'question-b', taskId: 'task-b' })],
+    });
+    exhaust();
+    const current = metadata();
+    current.questions![0]!.status = 'answered';
+    store.putSharedRun(current);
+    resolve();
+    reconcile();
+    expect(metadata()).toMatchObject({ waitReason: 'waiting_on_github_author', ownerNeeded: true });
+    expect(metadata().questions![1]!.status).toBe('open');
+  });
+
+  it.each(['escalated', 'superseded'] as const)(
+    'revalidates a linked %s pact before restoring author attention',
+    (state) => {
+      store.putCrossCrewPact({
+        pactId: 'pact',
+        tenantId,
+        scopeId: 'scope',
+        proposerRunId: 'peer-run',
+        targetRunId: runId,
+        arbiterMode: 'hybrid',
+        kind: 'escalate',
+        terms: {
+          reason: 'Parents disagree',
+          reasonCategory: 'user_behavior_scope',
+          question: 'Which behavior should both crews preserve?',
+          impactedBoundary: 'User-facing behavior',
+        },
+        state: 'escalated',
+        round: 1,
+        expiresAt: later,
+        createdAt: now,
+        updatedAt: now,
+      });
+      store.putSharedRun({
+        ...metadata(),
+        waitReason: 'waiting_on_github_author',
+        ownerNeeded: true,
+        pactQuestions: { pact: 'peer-question' },
+      });
+      exhaust();
+      store.putCrossCrewPact({
+        ...store.getCrossCrewPact(tenantId, 'scope', 'pact')!,
+        state,
+        updatedAt: later,
+      });
+      resolve();
+      reconcile();
+      expect(metadata()).toMatchObject({
+        waitReason: state === 'escalated' ? 'waiting_on_github_author' : 'none',
+        ownerNeeded: state === 'escalated',
+      });
+    },
+  );
+
+  it.each(['manual pause', 'decision', 'change request'] as const)(
+    'retains a separate %s hold when the prior author question is answered',
+    (hold) => {
+      store.putSharedRun({
+        ...metadata(),
+        waitReason: 'waiting_on_github_author',
+        ownerNeeded: true,
+        questions: [question()],
+      });
+      exhaust();
+      if (hold === 'manual pause')
+        store.updateCrewRun({ ...run(), state: 'paused', summary: { manualPause: true } });
+      if (hold === 'decision')
+        store.putSharedRun({
+          ...metadata(),
+          reconciliation: { decisions: { 'git-preparation:peer': 'Inspect the peer conflict' } },
+        });
+      if (hold === 'change request')
+        store.putCrewRecord({
+          tenantId,
+          crewRunId: runId,
+          kind: 'request',
+          key: 'independent-change',
+          payload: { shared: true, blocker },
+          result: { state: 'pending' },
+        });
+      store.putSharedRun({ ...metadata(), questions: [question({ status: 'answered' })] });
+      const currentRun = run();
+      const history = records();
+      resolve();
+      reconcile();
+      expect(metadata()).toMatchObject({
+        waitReason: 'waiting_on_operator_triage',
+        ownerNeeded: true,
+        workerAttention: { holds: [] },
+      });
+      expect(run()).toEqual(currentRun);
+      expect(records()).toEqual(history);
+      const saved = metadata();
+      reconcile();
+      expect(metadata()).toEqual(saved);
+
+      if (hold === 'manual pause')
+        store.updateCrewRun({ ...run(), state: 'executing', summary: null });
+      if (hold === 'decision')
+        store.putSharedRun({ ...metadata(), reconciliation: { decisions: {} } });
+      if (hold === 'change request')
+        store.putCrewRecord({
+          tenantId,
+          crewRunId: runId,
+          kind: 'amendment',
+          key: 'resolve-change',
+          payload: { changeRequestId: 'independent-change' },
+          result: { state: 'applied' },
+        });
+      reconcile();
+      expect(metadata()).toMatchObject({ waitReason: 'none', ownerNeeded: false });
+      expect(metadata()).not.toHaveProperty('workerAttention');
+    },
+  );
 
   it('does not overwrite a newer wait reason when clearing worker attention', () => {
     exhaust();

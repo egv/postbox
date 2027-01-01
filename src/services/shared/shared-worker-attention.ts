@@ -41,6 +41,7 @@ export interface SharedWorkerFailureTransition {
 const retrySource = 'shared_worker_retry';
 const attentionSource = 'shared_worker_attention';
 const triage = 'waiting_on_operator_triage';
+const author = 'waiting_on_github_author';
 const key = (source: string, taskId: string, attempt: number) =>
   `${source}:${JSON.stringify([taskId, attempt])}`;
 
@@ -151,6 +152,16 @@ export function applySharedWorkerFailure(
   });
 }
 
+function hasOpenAuthorHold(store: Store, run: CrewRun, metadata: SharedRunRecord): boolean {
+  return Boolean(
+    metadata.questions?.some((question) => question.status === 'open') ||
+    Object.keys(metadata.pactQuestions ?? {}).some(
+      (pactId) =>
+        store.getCrossCrewPact(run.tenantId, metadata.scopeId, pactId)?.state === 'escalated',
+    ),
+  );
+}
+
 /** Current independent holds may have appeared while worker attention owned the scalar wait. */
 function otherTriageHold(
   store: Store,
@@ -158,8 +169,7 @@ function otherTriageHold(
   metadata: SharedRunWithWorkerAttention,
   tasks: Task[],
 ): boolean {
-  const restoringAuthor =
-    metadata.workerAttention?.previousWaitReason === 'waiting_on_github_author';
+  const restoringAuthor = metadata.workerAttention?.previousWaitReason === author;
   if (
     run.summary?.manualPause === true ||
     (run.state === 'paused' && !(restoringAuthor && metadata.pausedByQuestionId)) ||
@@ -174,17 +184,12 @@ function otherTriageHold(
     return true;
 
   if (
-    !restoringAuthor &&
-    (metadata.questions?.some((question) => question.status === 'open') ||
-      Object.keys(metadata.pactQuestions ?? {}).some(
-        (pactId) =>
-          store.getCrossCrewPact(run.tenantId, metadata.scopeId, pactId)?.state === 'escalated',
-      ) ||
-      effectiveChangeRequests(store.listCrewRecords(run.tenantId, run.id)).some((request) =>
-        request.payload.shared === true
-          ? ['pending', 'approved', 'queued'].includes(String(request.result.state))
-          : ['pending', 'needs_decision'].includes(String(request.result.status)),
-      ))
+    (!restoringAuthor && hasOpenAuthorHold(store, run, metadata)) ||
+    effectiveChangeRequests(store.listCrewRecords(run.tenantId, run.id)).some((request) =>
+      request.payload.shared === true
+        ? ['pending', 'approved', 'queued'].includes(String(request.result.state))
+        : ['pending', 'needs_decision'].includes(String(request.result.status)),
+    )
   )
     return true;
 
@@ -259,7 +264,16 @@ export function reconcileSharedWorkerAttention(store: Store, input: WorkerAttent
         if (!changed) return;
         ownership.holds = [];
       } else {
-        if (ownsWait) metadata.waitReason = ownership.previousWaitReason ?? 'none';
+        if (ownsWait) {
+          if (ownership.previousWaitReason === author && !hasOpenAuthorHold(store, run, metadata)) {
+            // Answer recovery leaves author flags untouched while worker triage owns the wait.
+            // Only clear them after both the author hold and independent triage holds resolve.
+            metadata.waitReason = 'none';
+            metadata.ownerNeeded = false;
+          } else {
+            metadata.waitReason = ownership.previousWaitReason ?? 'none';
+          }
+        }
         delete metadata.workerAttention;
       }
     }
