@@ -13,7 +13,9 @@ import type {
   SharedScopeRecord,
   SharedSessionRecord,
 } from '../../domain/shared';
+import { shouldRetrySharedWorkerFailure } from '../../domain/shared-worker-retry';
 import type { Task } from '../../domain/types';
+import { workerFailure } from '../../domain/worker-failure';
 import { canonicalCrewPayload, type Store } from '../../store/store';
 import type { ActorService } from '../actors';
 import type { BusService } from '../bus';
@@ -28,6 +30,12 @@ import {
   sameBulletinBatch,
 } from './shared-coordination-queue';
 import { pendingPeerPreparations } from './shared-cross-crew-dependencies';
+import {
+  applySharedWorkerFailure,
+  reconcileSharedWorkerAttention,
+  type SharedRunWithWorkerAttention,
+  type SharedWorkerFailureTransition,
+} from './shared-worker-attention';
 import {
   activeWaitingCandidateForTask,
   evaluateWaitingCandidateBaseAuthoritySync,
@@ -126,6 +134,11 @@ export interface SharedLeasesCollaborators<AssignmentView> {
     view: Pick<Coordination.SharedChangeView, 'state'>;
     blocker: Pick<Coordination.SharedBlocker, 'classification'>;
   }[];
+  reconcileWorkerAttention?(
+    context: Pick<SharedRunContext, 'metadata' | 'run'>,
+    now: string,
+    persistCurrent?: boolean,
+  ): void;
   syncVerificationAlertIntentsInTx(
     metadata: Coordination.SharedRunRecord,
     nowIso: string,
@@ -344,6 +357,8 @@ export class SharedLeases<AssignmentView> {
     if (this.collaborators.syncVerificationAlertIntentsInTx(metadata, nowIso, nowMs))
       changed = true;
     if (changed) this.store.putSharedRun(metadata);
+    if (crewRun)
+      this.collaborators.reconcileWorkerAttention?.({ metadata, run: crewRun }, nowIso, false);
   }
 
   leaseExpired(assignment: Coordination.SharedAssignmentRecord): boolean {
@@ -1207,11 +1222,25 @@ export class SharedLeases<AssignmentView> {
         throw new PostboxError('STALE_ASSIGNMENT', 'QA attempt or integration SHA changed');
     } else {
       const task = this.store.getTask(this.tenantId, assignment.taskId!);
+      // Completed work may authenticate its immutable receipt after a retry advances
+      // the task. The operation must still enforce exact replay before any mutation.
+      const committedWork =
+        kind === 'work' &&
+        terminal === 'completed' &&
+        assignment.state === 'completed' &&
+        context.coordination.outcomes.some(
+          (outcome) =>
+            outcome.assignmentId === assignment.assignmentId &&
+            outcome.taskId === assignment.taskId &&
+            outcome.attempt === assignment.attempt,
+        );
       if (
         !task ||
-        task.attempt !== assignment.attempt ||
-        input.taskId !== task.id ||
-        input.attempt !== task.attempt
+        task.crewRunId !== context.run.id ||
+        task.attempt < assignment.attempt! ||
+        input.taskId !== assignment.taskId ||
+        input.attempt !== assignment.attempt ||
+        (task.attempt !== assignment.attempt && !committedWork)
       )
         throw new PostboxError('STALE_ASSIGNMENT', 'task attempt changed');
       if (kind === 'review') {
@@ -1423,4 +1452,88 @@ export class SharedLeases<AssignmentView> {
         reason,
       });
   }
+}
+
+/** Preserve callers' live projection/coordination references when a helper changes the hold. */
+function syncWorkerAttentionMetadata(
+  store: Pick<Store, 'getSharedRun'>,
+  metadata: Coordination.SharedRunRecord,
+): void {
+  const saved = store.getSharedRun(
+    metadata.tenantId,
+    metadata.runId,
+  ) as SharedRunWithWorkerAttention;
+  const current = metadata as SharedRunWithWorkerAttention;
+  current.waitReason = saved.waitReason;
+  current.ownerNeeded = saved.ownerNeeded;
+  if (saved.workerAttention) current.workerAttention = saved.workerAttention;
+  else delete current.workerAttention;
+}
+
+/** Apply only after the immutable outcome and released assignment have been constructed. */
+export function applySharedWorkerOutcomeFailure(
+  store: Store,
+  context: SharedRunContext,
+  outcome: Coordination.SharedOutcomeRecord,
+  retire: (invitation: Coordination.SharedInvitationRecord) => void,
+): SharedWorkerFailureTransition | undefined {
+  if (outcome.outcome !== 'failed') return;
+  const { metadata, run, coordination } = context;
+  store.putSharedRun(metadata);
+  const transition = applySharedWorkerFailure(store, {
+    tenantId: metadata.tenantId,
+    runId: run.id,
+    taskId: outcome.taskId,
+    attempt: outcome.attempt,
+    now: outcome.completedAt,
+    category: workerFailure(outcome.note),
+    blocker: outcome.blocker,
+    eligible: shouldRetrySharedWorkerFailure({
+      outcome: outcome.outcome,
+      note: outcome.note,
+      attempt: outcome.attempt,
+      // Classify the cause independently; applySharedWorkerFailure enforces the real cap
+      // and parks an otherwise eligible initial failure when no retry fits that cap.
+      reviewIterationCap: Math.max(2, run.config.reviewIterationCap),
+      blocker: outcome.blocker,
+      effectiveVerificationPolicy: metadata.effectiveVerificationPolicy,
+      hasWaitingCandidate: Boolean(
+        coordination.waitingCandidates?.some(
+          (candidate) =>
+            candidate.originalAssignmentId === outcome.assignmentId ||
+            (candidate.taskId === outcome.taskId && candidate.workAttempt === outcome.attempt),
+        ),
+      ),
+    }),
+  });
+  syncWorkerAttentionMetadata(store, metadata);
+  for (const invitation of coordination.invitations)
+    if (
+      invitation.taskId === outcome.taskId &&
+      invitation.attempt === outcome.attempt &&
+      invitation.state !== 'retired'
+    )
+      retire(invitation);
+  if (transition.action === 'retry' && transition.task) {
+    // Readiness must be checked afresh, including when a paused run cannot publish yet.
+    store.updateTask({ ...transition.task, state: 'blocked' });
+  }
+  return transition;
+}
+
+/** Reconcile durable operator recovery without losing surrounding transaction edits. */
+export function reconcileSharedWorkerAttentionContext(
+  store: Store,
+  context: Pick<SharedRunContext, 'metadata' | 'run'>,
+  now: string,
+  persistCurrent = true,
+): void {
+  if (!(context.metadata as SharedRunWithWorkerAttention).workerAttention) return;
+  if (persistCurrent) store.putSharedRun(context.metadata);
+  reconcileSharedWorkerAttention(store, {
+    tenantId: context.metadata.tenantId,
+    runId: context.run.id,
+    now,
+  });
+  syncWorkerAttentionMetadata(store, context.metadata);
 }

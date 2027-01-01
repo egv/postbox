@@ -19,6 +19,18 @@ import type { Assignment } from '../helpers/shared-026.coordination';
 
 const exec = promisify(execFile);
 
+function pinEmptyVerificationPolicy(h: Awaited<ReturnType<typeof runnerHarness>>) {
+  const metadata = h.store.getSharedRun(tenant, h.runId)!;
+  metadata.effectiveVerificationPolicy = {
+    policyVersion: '1',
+    policyDigest: hash('child-results-policy'),
+    rules: [],
+    checks: {},
+    stageChecks: { work: [], review: [], qa: [] },
+  };
+  h.store.putSharedRun(metadata);
+}
+
 interface PlannerLogEntry {
   context: Record<string, unknown>;
 }
@@ -434,6 +446,7 @@ describe('distributed child results delivery to existing planner', () => {
         affectedTaskIds: [taskId],
         evidenceDigest: hash(secretNote),
       });
+      expect(ctx.h.store.getTask(tenant, taskId)).toMatchObject({ attempt: 0, state: 'failed' });
       await writeFile(ctx.modeFile, JSON.stringify({ action: 'no_action' }));
 
       await ctx.runner.step();
@@ -473,18 +486,38 @@ describe('distributed child results delivery to existing planner', () => {
     try {
       await writeFile(ctx.gateFile, 'hold');
       const first = await ctx.claimWorkerTask('busy-first');
-      await ctx.commitFailure(first.assignment, 'typecheck failed in /secret/path', 'fail-1');
+      const failedInput = await ctx.commitFailure(
+        first.assignment,
+        'typecheck failed in /secret/path',
+        'fail-1',
+      );
+      expect(ctx.h.store.getTask(tenant, first.taskId)).toMatchObject({
+        attempt: 1,
+        state: 'ready',
+        claimedBy: null,
+      });
+      const committed = structuredClone(
+        ctx.h.store.getSharedRun(tenant, ctx.h.runId)!.coordination!.outcomes,
+      );
+      const replay = await ctx.h.request('outcome', failedInput, tokens.other);
+      expect(replay.status).toBe(200);
+      expect(ctx.h.store.getSharedRun(tenant, ctx.h.runId)!.coordination!.outcomes).toEqual(
+        committed,
+      );
+      const changed = await ctx.h.request(
+        'outcome',
+        { ...failedInput, note: 'lint failed' },
+        tokens.other,
+      );
+      expect(changed.status).toBe(409);
       await writeFile(ctx.modeFile, JSON.stringify({ action: 'no_action' }));
 
       await ctx.runner.step();
       const second = await ctx.claimWorkerTask('busy-second');
       await ctx.commitSuccess(second.assignment, 'ok-2');
-      const firstTask = ctx.h.store.getTask(tenant, first.taskId)!;
-      ctx.h.store.updateTask({
-        ...firstTask,
-        attempt: firstTask.attempt + 1,
+      expect(ctx.h.store.getTask(tenant, first.taskId)).toMatchObject({
+        attempt: 1,
         state: 'ready',
-        updatedAt: ctx.h.clock.now().toISOString(),
       });
 
       await unlink(ctx.gateFile).catch(() => {});
@@ -1694,7 +1727,12 @@ describe('distributed child decisions on child_results_ready', () => {
 
       // 2. Fallback label failure -> insufficient evidence -> rejected, no ack, suppressed.
       const fallback = await ctx.claimWorkerTask('fallback-task');
+      pinEmptyVerificationPolicy(ctx.h);
       await ctx.commitFailure(fallback.assignment, 'opaque mystery error', 'fallback-fail');
+      expect(ctx.h.store.getTask(tenant, fallback.taskId)).toMatchObject({
+        attempt: 0,
+        state: 'failed',
+      });
       await writeFile(ctx.modeFile, JSON.stringify(decisionPayload));
       await ctx.runner.step();
       await ctx.runner.settle();
@@ -2001,11 +2039,17 @@ describe('distributed child decisions on child_results_ready', () => {
 
       // Fallback-label outcome and worker-blocker outcome reject inside the write transaction.
       const fallbackWork = await ctx.claimWorkerTask('tx-fallback');
+      // Keep this attempt released so the evidence guard, rather than retry staleness, rejects it.
+      pinEmptyVerificationPolicy(ctx.h);
       await ctx.commitFailure(
         fallbackWork.assignment,
         'opaque mystery failure',
         'tx-fallback-fail',
       );
+      expect(ctx.h.store.getTask(tenant, fallbackWork.taskId)).toMatchObject({
+        attempt: 0,
+        state: 'failed',
+      });
       const blockerWork = await ctx.claimWorkerTask('tx-blocker');
       await ctx.commitFailure(blockerWork.assignment, 'missing dependencies', 'tx-blocker-fail', {
         classification: 'in_scope_prerequisite',
@@ -2019,54 +2063,57 @@ describe('distributed child decisions on child_results_ready', () => {
       ).filter((d) => d.kind === 'child_results_ready');
       const fbNotice = moreNotices.find((d) => d.taskId === fallbackWork.taskId)!;
       const blNotice = moreNotices.find((d) => d.taskId === blockerWork.taskId)!;
-      expect(
-        (
-          await ctx.h.request(
-            'change_request',
-            reqBody('tx-fb-reject', {
-              blocker: {
-                classification: 'in_scope_prerequisite',
-                reason: 'Guessing from fallback',
-                affectedTaskIds: [fallbackWork.taskId],
-                evidenceDigest: hash('opaque mystery failure'),
-              },
-              childResult: {
-                ...binding,
-                noticeMessageId: fbNotice.messageId,
-                taskId: fallbackWork.taskId,
-                attempt: fallbackWork.assignment.attempt,
-                assignmentId: fallbackWork.assignment.assignmentId,
-                evidenceDigest: hash('opaque mystery failure'),
-              },
-            }),
-            tokens.contributor,
-          )
-        ).status,
-      ).toBe(409);
-      expect(
-        (
-          await ctx.h.request(
-            'change_request',
-            reqBody('tx-bl-reject', {
-              blocker: {
-                classification: 'in_scope_prerequisite',
-                reason: 'Duplicate of worker blocker',
-                affectedTaskIds: [blockerWork.taskId],
-                evidenceDigest: hash('missing dependencies'),
-              },
-              childResult: {
-                ...binding,
-                noticeMessageId: blNotice.messageId,
-                taskId: blockerWork.taskId,
-                attempt: blockerWork.assignment.attempt,
-                assignmentId: blockerWork.assignment.assignmentId,
-                evidenceDigest: hash('missing dependencies'),
-              },
-            }),
-            tokens.contributor,
-          )
-        ).status,
-      ).toBe(409);
+      const fallbackRejected = await ctx.h.request(
+        'change_request',
+        reqBody('tx-fb-reject', {
+          blocker: {
+            classification: 'in_scope_prerequisite',
+            reason: 'Guessing from fallback',
+            affectedTaskIds: [fallbackWork.taskId],
+            evidenceDigest: hash('opaque mystery failure'),
+          },
+          childResult: {
+            ...binding,
+            noticeMessageId: fbNotice.messageId,
+            taskId: fallbackWork.taskId,
+            attempt: fallbackWork.assignment.attempt,
+            assignmentId: fallbackWork.assignment.assignmentId,
+            evidenceDigest: hash('opaque mystery failure'),
+          },
+        }),
+        tokens.contributor,
+      );
+      expect(fallbackRejected).toMatchObject({
+        status: 409,
+        body: {
+          code: 'CONFLICT',
+          message: 'insufficient bounded failure evidence for child decision',
+        },
+      });
+      const blockerRejected = await ctx.h.request(
+        'change_request',
+        reqBody('tx-bl-reject', {
+          blocker: {
+            classification: 'in_scope_prerequisite',
+            reason: 'Duplicate of worker blocker',
+            affectedTaskIds: [blockerWork.taskId],
+            evidenceDigest: hash('missing dependencies'),
+          },
+          childResult: {
+            ...binding,
+            noticeMessageId: blNotice.messageId,
+            taskId: blockerWork.taskId,
+            attempt: blockerWork.assignment.attempt,
+            assignmentId: blockerWork.assignment.assignmentId,
+            evidenceDigest: hash('missing dependencies'),
+          },
+        }),
+        tokens.contributor,
+      );
+      expect(blockerRejected).toMatchObject({
+        status: 409,
+        body: { code: 'CONFLICT', message: 'worker blocker already recorded for outcome' },
+      });
 
       // Valid bound change_request succeeds and exact replay returns identical result.
       const first = await ctx.h.request('change_request', reqBody('tx-valid'), tokens.contributor);

@@ -56,6 +56,7 @@ import type {
 } from './shared-context';
 import type { SharedPlacement } from './shared-placement';
 import { sha256 } from './shared-verification-proofs';
+import { reconcileSharedWorkerAttentionContext } from './shared-leases';
 
 export interface SharedPlanningStatus {
   runId: string;
@@ -1672,6 +1673,7 @@ export class SharedPlanning<StatusResult extends SharedPlanningStatus = SharedPl
             result: { changeRequestId: change.record.key, state: 'applied' },
           });
           context.metadata.projectionState = 'pending';
+          reconcileSharedWorkerAttentionContext(this.store, context, now);
           this.collaborators.refreshReady(
             context.credential,
             context,

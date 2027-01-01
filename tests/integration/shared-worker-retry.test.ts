@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GitHubQuestionThread, SharedBlocker } from '../../src/domain/shared';
 import type { Task } from '../../src/domain/types';
+import { FactoryOperatorService } from '../../src/services/factory-operator';
 import {
   applySharedWorkerFailure,
   reconcileSharedWorkerAttention,
@@ -11,7 +12,12 @@ import {
 import { MemoryStore } from '../../src/store/memory';
 import { SqliteStore } from '../../src/store/sqlite/sqlite-store';
 import type { Store } from '../../src/store/store';
-import { scopeInput, sharedHarness, tenant } from '../helpers/shared-026';
+import { envelope, hash, scopeInput, sharedHarness, tenant, tokens } from '../helpers/shared-026';
+import {
+  coordinationHarness,
+  type Assignment,
+  type CoordinationHarness,
+} from '../helpers/shared-026.coordination';
 
 const tenantId = tenant;
 const runId = 'worker-retry-run';
@@ -746,4 +752,360 @@ describe.each(['memory', 'sqlite'] as const)('%s worker attention in Mission Con
       }
     },
   );
+});
+
+describe.each(['memory', 'sqlite'] as const)('%s shared worker retry outcomes', (kind) => {
+  let h: CoordinationHarness;
+
+  beforeEach(async () => {
+    h = await coordinationHarness(kind, false, { inProcess: true });
+  });
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await h?.close();
+  });
+
+  const task = () => h.store.getTask(tenant, h.ids.a)!;
+  const metadata = () => h.store.getSharedRun(tenant, h.runId)!;
+  const receipts = () =>
+    h.store
+      .listCrewRecords(tenant, h.runId)
+      .filter((entry) =>
+        ['shared_worker_retry', 'shared_worker_attention'].includes(String(entry.payload.source)),
+      );
+  const failureInput = (work: Assignment, note = 'tests failed', requestId = 'failed-work') => ({
+    ...envelope(requestId),
+    runId: h.runId,
+    sessionId: work.sessionId,
+    generation: work.generation,
+    taskId: work.taskId!,
+    assignmentId: work.assignmentId,
+    attempt: work.attempt!,
+    token: work.token,
+    processInstanceId: work.processInstanceId,
+    outcome: 'failed' as const,
+    evidenceDigest: hash(note),
+    note,
+  });
+  const status = () =>
+    h.request('status', { contractVersion: '1.0', correlationId: 'status', runId: h.runId });
+  const operatorRetry = (guidance = 'Apply the operator correction') =>
+    new FactoryOperatorService(h.services).execute(
+      'factory_task_retry',
+      tokens.operator,
+      { runId: h.runId, taskId: h.ids.a, guidance },
+      'operator-retry',
+    );
+  async function claim(requestId = 'work-0') {
+    const invitation = (await h.inbox('a', 'worker')).find((entry) => entry.taskId === h.ids.a)!;
+    expect(invitation).toBeDefined();
+    const response = await h.claim('a', invitation, requestId);
+    expect(response.status).toBe(200);
+    return response.body as unknown as Assignment;
+  }
+  async function fail(note = 'tests failed', requestId = 'failed-work') {
+    const work = await claim('work-' + requestId);
+    const input = failureInput(work, note, requestId);
+    const response = await h.request('outcome', input, tokens.contributor);
+    expect(response.status).toBe(200);
+    return { work, input, response };
+  }
+
+  it('commits immutable attempt-0 outcome and rescue Git before publishing exactly one fresh attempt', async () => {
+    const oldInvitation = (await h.inbox('a', 'worker'))[0]!;
+    const work = await claim();
+    const git = {
+      tenantId: tenant,
+      crewRunId: h.runId,
+      taskId: h.ids.a,
+      attempt: 0,
+      baseSha: 'a'.repeat(40),
+      reviewedSha: null,
+      integratedSha: null,
+      rescueRef: 'refs/postbox/rescue/attempt-0',
+      updatedAt: h.clock.now().toISOString(),
+    };
+    h.store.upsertTaskAttemptGit(git);
+    const input = failureInput(work, 'vitest failed in /private/source with token=secret');
+    const response = await h.request('outcome', input, tokens.contributor);
+    expect(response.status).toBe(200);
+    expect(task()).toMatchObject({ attempt: 1, state: 'ready', claimedBy: null });
+    const committed = metadata();
+    expect(committed.coordination!.outcomes).toMatchObject([
+      { taskId: h.ids.a, attempt: 0, assignmentId: work.assignmentId, outcome: 'failed' },
+    ]);
+    expect(committed.coordination!.outcomes[0]!.note).toBe(input.note);
+    expect(h.store.getTaskAttemptGit(tenant, h.runId, h.ids.a, 0)).toEqual(git);
+    expect(h.store.getTaskAttemptGit(tenant, h.runId, h.ids.a, 1)).toBeUndefined();
+    expect(committed.coordination!.assignments).toMatchObject([
+      { assignmentId: work.assignmentId, attempt: 0, state: 'completed' },
+    ]);
+    expect(h.store.getCrewMember(tenant, work.memberId)?.state).toBe('finished');
+    expect(
+      committed.coordination!.invitations.find(
+        (entry) => entry.messageId === oldInvitation.messageId,
+      )?.state,
+    ).toBe('retired');
+    expect(receipts()).toMatchObject([
+      {
+        kind: 'retry',
+        payload: { automatic: true, attempt: 0, category: 'tests failed' },
+        result: { attempt: 1 },
+      },
+    ]);
+    expect(JSON.stringify(receipts())).not.toContain('secret');
+    const offers = await h.inbox('a', 'worker');
+    expect(offers).toHaveLength(1);
+    expect(offers[0]).toMatchObject({ taskId: h.ids.a, attempt: 1, kind: 'work_available' });
+    expect(offers[0]!.messageId).not.toBe(oldInvitation.messageId);
+    expect((await h.claim('a', oldInvitation, 'old-work')).status).not.toBe(200);
+    const before = { metadata: metadata(), task: task(), receipts: receipts() };
+    expect(await h.request('outcome', input, tokens.contributor)).toEqual(response);
+    expect({ metadata: metadata(), task: task(), receipts: receipts() }).toEqual(before);
+    const next = await claim('fresh-work');
+    expect(next).toMatchObject({ attempt: 1 });
+    expect(next.assignmentId).not.toBe(work.assignmentId);
+    expect(next.token).not.toBe(work.token);
+    const claimed = task();
+    expect(await h.request('outcome', input, tokens.contributor)).toEqual(response);
+    expect(task()).toEqual(claimed);
+    expect(metadata().coordination!.outcomes).toEqual(committed.coordination!.outcomes);
+  });
+
+  it.each([
+    'tests failed',
+    'typecheck failed',
+    'lint failed',
+    'command timed out',
+    'Provider reported incomplete work',
+    'tests failed; lint failed',
+  ])('automatically retries the initial ordinary failure: %s', async (note) => {
+    await fail(note);
+    expect(task()).toMatchObject({ attempt: 1, state: 'ready', claimedBy: null });
+    expect(metadata().waitReason ?? 'none').toBe('none');
+    expect(receipts()).toHaveLength(1);
+    expect(receipts()[0]).toMatchObject({ kind: 'retry', payload: { automatic: true } });
+  });
+
+  it.each([
+    'index.lock',
+    'sandbox',
+    'cannot find module',
+    'verification failed',
+    'no edits',
+    'runner commit failed',
+    'rescue restore failed',
+    'EACCES',
+    'tests failed; sandbox',
+  ])('retains actionable failure on attempt 0: %s', async (note) => {
+    await fail(note);
+    expect(task()).toMatchObject({ attempt: 0, state: 'failed' });
+    expect(receipts()).toMatchObject([
+      { kind: 'blocker', payload: { source: 'shared_worker_attention', attempt: 0 } },
+    ]);
+    expect(
+      (await h.inbox('a', 'worker')).filter((entry) => entry.kind === 'work_available'),
+    ).toEqual([]);
+  });
+
+  it.each([0, 1])('parks an otherwise eligible initial failure at cap %s', async (cap) => {
+    const run = h.store.getCrewRun(tenant, h.runId)!;
+    h.store.updateCrewRun({ ...run, config: { ...run.config, reviewIterationCap: cap } });
+    await fail();
+    expect(task()).toMatchObject({ attempt: 0, state: 'needs_human', claimedBy: null });
+    expect(metadata().waitReason).toBe('waiting_on_operator_triage');
+    expect(receipts()).toMatchObject([
+      { kind: 'blocker', payload: { attempt: 0, category: 'tests failed' } },
+    ]);
+    expect(
+      (await h.inbox('a', 'worker')).filter((entry) => entry.kind === 'work_available'),
+    ).toEqual([]);
+  });
+
+  it.each(['tests failed', 'sandbox restricted the command'])(
+    'exhausts the automatic attempt without issuing attempt 2: %s',
+    async (note) => {
+      const first = await fail();
+      const second = await fail(note, 'retry-failed');
+      expect(second.work.attempt).toBe(1);
+      expect(task()).toMatchObject({ attempt: 1, state: 'needs_human', claimedBy: null });
+      expect(metadata().waitReason).toBe('waiting_on_operator_triage');
+      expect(
+        metadata().coordination!.outcomes.map((entry) => [entry.attempt, entry.outcome]),
+      ).toEqual([
+        [0, 'failed'],
+        [1, 'failed'],
+      ]);
+      expect(receipts()).toHaveLength(2);
+      expect(receipts().find((entry) => entry.kind === 'blocker')).toMatchObject({
+        payload: { attempt: 1, category: note },
+      });
+      const before = { metadata: metadata(), task: task(), receipts: receipts() };
+      expect(await h.request('outcome', first.input, tokens.contributor)).toEqual(first.response);
+      expect(await h.request('outcome', second.input, tokens.contributor)).toEqual(second.response);
+      expect({ metadata: metadata(), task: task(), receipts: receipts() }).toEqual(before);
+      expect(
+        (await h.inbox('a', 'worker')).filter((entry) => entry.kind === 'work_available'),
+      ).toEqual([]);
+    },
+  );
+
+  it('clears exhausted worker attention after an operator retry while preserving prior failures', async () => {
+    await fail();
+    await fail('lint failed', 'retry-failed');
+    const outcomes = metadata().coordination!.outcomes;
+    const history = receipts();
+    expect(await operatorRetry()).toMatchObject({ attempt: 2, state: 'ready' });
+    expect((await status()).status).toBe(200);
+    expect(metadata().waitReason).toBe('none');
+    expect(metadata().coordination!.outcomes).toEqual(outcomes);
+    expect(receipts()).toEqual(history);
+    const offers = await h.inbox('a', 'worker');
+    expect(offers).toHaveLength(1);
+    expect(offers[0]).toMatchObject({ taskId: h.ids.a, attempt: 2 });
+    const manual = await fail('tests failed', 'manual-failed');
+    expect(manual.work.attempt).toBe(2);
+    expect(task()).toMatchObject({ attempt: 2, state: 'failed' });
+    expect(metadata().waitReason).toBe('none');
+    expect(receipts().filter((entry) => entry.kind === 'retry')).toHaveLength(1);
+  });
+
+  it('does not treat a manual attempt-1 failure as an automatic retry exhaustion', async () => {
+    await fail('runner commit failed');
+    expect(await operatorRetry()).toMatchObject({ attempt: 1, state: 'ready' });
+    await fail('tests failed', 'manual-failed');
+    expect(task()).toMatchObject({ attempt: 1, state: 'failed' });
+    expect(metadata().waitReason ?? 'none').toBe('none');
+    expect(receipts().filter((entry) => entry.kind === 'retry')).toEqual([]);
+  });
+
+  it('rejects changed payloads and stale producer authority after exact committed replay advances work', async () => {
+    const { input, response } = await fail();
+    const before = { metadata: metadata(), task: task(), receipts: receipts() };
+    expect(
+      (await h.request('outcome', { ...input, note: 'lint failed' }, tokens.contributor)).body.code,
+    ).toBe('CONFLICT');
+    expect(
+      (
+        await h.request(
+          'outcome',
+          { ...input, requestId: 'uncommitted-replay' },
+          tokens.contributor,
+        )
+      ).body.code,
+    ).toBe('STALE_ASSIGNMENT');
+    for (const patch of [
+      { token: 'wrong-token' },
+      { processInstanceId: 'wrong-process' },
+      { generation: input.generation + 1 },
+      { taskId: h.ids.b },
+      { attempt: 1 },
+    ])
+      expect(
+        (await h.request('outcome', { ...input, ...patch }, tokens.contributor)).status,
+      ).not.toBe(200);
+    expect((await h.request('outcome', input, tokens.other)).status).not.toBe(200);
+    expect(await h.request('outcome', input, tokens.contributor)).toEqual(response);
+    expect({ metadata: metadata(), task: task(), receipts: receipts() }).toEqual(before);
+  });
+
+  it.each(['credential', 'session', 'grant'] as const)(
+    'denies cached outcome replay after %s authority is revoked',
+    async (authority) => {
+      const { input } = await fail();
+      if (authority === 'credential')
+        h.shared.credentials[1]!.revokedAt = h.clock.now().toISOString();
+      else if (authority === 'session') {
+        const session = h.store.getSharedSession(tenant, input.sessionId)!;
+        h.store.putSharedSession({ ...session, generation: session.generation + 1 });
+      } else {
+        const grant = h.store.getSharedGrant(tenant, 'scope', 'pool-a')!;
+        h.store.putSharedGrant({ ...grant, enabled: false });
+      }
+      expect((await h.request('outcome', input, tokens.contributor)).status).not.toBe(200);
+      expect(task()).toMatchObject({ attempt: 1, state: 'ready' });
+      expect(metadata().coordination!.outcomes).toHaveLength(1);
+    },
+  );
+
+  it.each(['structured blocker', 'verification policy', 'waiting candidate'] as const)(
+    'keeps %s failures in their existing handling path',
+    async (exclusion) => {
+      const work = await claim();
+      const input = failureInput(work);
+      const record = metadata();
+      if (exclusion === 'verification policy')
+        record.effectiveVerificationPolicy = {
+          policyVersion: '1',
+          policyDigest: hash('policy'),
+          rules: [],
+          checks: {},
+          stageChecks: { work: [], review: [], qa: [] },
+        };
+      if (exclusion === 'waiting candidate')
+        record.coordination!.waitingCandidates = [
+          {
+            waitingCandidateId: 'waiting-candidate',
+            originalAssignmentId: work.assignmentId,
+            originalProducerMemberId: work.memberId,
+            originalProducerUserId: 'user-a',
+            taskId: h.ids.a,
+            workAttempt: 0,
+            baseSha: 'a'.repeat(40),
+            commitSha: 'b'.repeat(40),
+            treeSha: 'c'.repeat(40),
+            sourceDigest: hash('source'),
+            policyDigest: hash('policy'),
+            requiredChecks: ['test'],
+            requiredChecksDigest: hash('checks'),
+            unavailableCheckIds: [],
+            transferKey: 'candidate',
+            verificationJobIds: [],
+            resumeState: 'checks_failed',
+            createdAt: h.clock.now().toISOString(),
+            updatedAt: h.clock.now().toISOString(),
+          },
+        ];
+      h.store.putSharedRun(record);
+      const blocked =
+        exclusion === 'structured blocker'
+          ? { blocker: { ...blocker, affectedTaskIds: [h.ids.a] } }
+          : {};
+      expect(
+        (await h.request('outcome', { ...input, ...blocked }, tokens.contributor)).status,
+      ).toBe(200);
+      expect(task()).toMatchObject({ attempt: 0, state: 'failed' });
+      expect(receipts().filter((entry) => entry.kind === 'retry')).toEqual([]);
+      expect(metadata().coordination!.outcomes).toMatchObject([
+        { attempt: 0, outcome: 'failed', ...blocked },
+      ]);
+      expect(
+        (await h.inbox('a', 'worker')).filter((entry) => entry.kind === 'work_available'),
+      ).toEqual([]);
+    },
+  );
+
+  it('rolls back the outcome, task, member and retry receipt if the transition cannot persist', async () => {
+    const work = await claim();
+    const input = failureInput(work);
+    const before = {
+      task: task(),
+      metadata: metadata(),
+      member: h.store.getCrewMember(tenant, work.memberId),
+      receipts: receipts(),
+    };
+    const write = vi.spyOn(h.store, 'putCrewRecord').mockImplementationOnce(() => {
+      throw new Error('retry write failed');
+    });
+    expect((await h.request('outcome', input, tokens.contributor)).status).toBe(500);
+    write.mockRestore();
+    expect({
+      task: task(),
+      metadata: metadata(),
+      member: h.store.getCrewMember(tenant, work.memberId),
+      receipts: receipts(),
+    }).toEqual(before);
+    expect((await h.request('outcome', input, tokens.contributor)).status).toBe(200);
+    expect(task()).toMatchObject({ attempt: 1, state: 'ready' });
+  });
 });

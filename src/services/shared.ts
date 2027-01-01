@@ -29,7 +29,11 @@ import {
   coordinationIdentity,
   restoreBulletins,
 } from './shared/shared-coordination-queue';
-import { SharedLeases } from './shared/shared-leases';
+import {
+  SharedLeases,
+  applySharedWorkerOutcomeFailure,
+  reconcileSharedWorkerAttentionContext,
+} from './shared/shared-leases';
 import { SharedInvitations } from './shared/shared-invitations';
 import { SharedQuestions, waitingOnAuthor } from './shared/shared-questions';
 import { SharedQa } from './shared/shared-qa';
@@ -412,6 +416,8 @@ export class SharedService {
       changes: (runId) => this.planning.changes(runId),
       syncVerificationAlertIntentsInTx: (metadata, nowIso, nowMs) =>
         this.syncVerificationAlertIntentsInTx(metadata, nowIso, nowMs),
+      reconcileWorkerAttention: (context, now, persistCurrent) =>
+        reconcileSharedWorkerAttentionContext(store, context, now, persistCurrent),
       retireInvitation: (invitation, reason) => this.retireInvitation(invitation, reason),
       notify: (scopeId) => this.notify(scopeId),
       hasRole,
@@ -3572,6 +3578,7 @@ export class SharedService {
     correlationId: string,
     operation: SharedOperation,
   ) {
+    reconcileSharedWorkerAttentionContext(this.store, context, this.clock.now().toISOString());
     return this.crossCrewRuntime.refreshReady(credential, context, correlationId, operation);
   }
 
@@ -4790,6 +4797,11 @@ export class SharedService {
           state: 'completed',
         });
       }
+      const failure = applySharedWorkerOutcomeFailure(this.store, context, record, (invitation) =>
+        this.retireInvitation(invitation, 'worker outcome completed'),
+      );
+      if (failure?.action === 'retry')
+        this.refreshReady(credential, context, input.correlationId, 'outcome');
       const activePlanner = context.coordination.assignments.find(
         (a) =>
           a.kind === 'planning' &&
