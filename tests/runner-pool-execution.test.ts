@@ -2068,7 +2068,7 @@ function initialPlannerJob(runner: SharedRunner) {
 it.each([
   { name: 'nested territory glob', field: 'territory', limit: '1024' },
   { name: 'oversized nested territory', field: 'territory', limit: '1024' },
-  { name: 'oversized description', field: 'description', limit: '768' },
+  { name: 'oversized description', field: 'description', limit: '8192' },
 ])(
   'corrects bounded initial planner output through HTTP without losing its lease: $name',
   async ({ name, field, limit }) => {
@@ -2093,9 +2093,9 @@ it.each([
             ],
           },
         ];
-      } else invalid.tasks[0]!.description = `${marker}${'📝'.repeat(769)}`;
+      } else invalid.tasks[0]!.description = `${marker}${'📝'.repeat(8193)}`;
       const valid = initialPlannerProposal();
-      valid.tasks[0]!.description = '📝'.repeat(768);
+      valid.tasks[0]!.description = '📝'.repeat(8192);
       valid.tasks[0]!.territory = ['😀'.repeat(1024)];
       const executeTurn = vi.fn<ProviderDriver['executeTurn']>();
       executeTurn.mockResolvedValueOnce({
