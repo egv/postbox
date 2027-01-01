@@ -394,6 +394,8 @@ describe('ClaudexorDriver delta polling', () => {
   });
 
   it('classifies a quota diagnostic on a 404 before considering cursor fallback', async () => {
+    // Keep the advertised reset in the future independently of the test date.
+    vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2027-01-01T00:00:00.000Z'));
     const h = driverFixture([
       { status: 'running', events: [event(6)] },
       Response.json({ code: 'subscription_window_exhausted', resetsAt: reset }, { status: 404 }),
@@ -409,6 +411,7 @@ describe('ClaudexorDriver delta polling', () => {
   it.each(['http', 'snapshot'] as const)(
     'classifies a %s quota after earlier events without retrying',
     async (kind) => {
+      vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2027-01-01T00:00:00.000Z'));
       const diagnostic = { code: 'subscription_window_exhausted', resetsAt: reset };
       const h = driverFixture([
         { status: 'running', events: [{ seq: 3, type: 'usage', usage: { input_tokens: 12 } }] },
