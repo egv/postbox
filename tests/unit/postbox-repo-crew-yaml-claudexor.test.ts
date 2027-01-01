@@ -33,7 +33,7 @@ describe('egv/postbox & egv/fleetos .postbox/crew.yaml claudexor role resolution
     return dir;
   }
 
-  it('validates egv/postbox .postbox/crew.yaml and routes planner to agy while routing reviewer and qa to codex worker target', async () => {
+  it('validates egv/postbox .postbox/crew.yaml and routes planner + reviewer to agy while routing qa to codex worker target', async () => {
     const repoRoot = process.cwd();
     const raw = readFileSync(join(repoRoot, '.postbox', 'crew.yaml'), 'utf8');
     const validated = validateCrewFileConfig(parseYaml(raw));
@@ -48,11 +48,11 @@ describe('egv/postbox & egv/fleetos .postbox/crew.yaml claudexor role resolution
       effort: 'high',
     });
     await expect(readWorktreeCrewRoleTarget(repoRoot, 'reviewer')).resolves.toEqual({
-      target: 'codex/gpt-6.3-astra',
+      target: 'agy/gemini-4-carbon',
       effort: 'high',
     });
     await expect(readWorktreeCrewRoleTarget(repoRoot, 'reviewer', 'agy')).resolves.toEqual({
-      target: 'codex/gpt-6.3-astra',
+      target: 'agy/gemini-4-carbon',
       effort: 'high',
     });
     await expect(readWorktreeCrewRoleTarget(repoRoot, 'qa')).resolves.toEqual({
@@ -65,7 +65,7 @@ describe('egv/postbox & egv/fleetos .postbox/crew.yaml claudexor role resolution
     });
   });
 
-  it('resolves egv/fleetos crew.yaml (planner agy, worker codex, reviewer agy, no roles.qa) with planner on agy and reviewer + qa on codex', async () => {
+  it('resolves egv/fleetos crew.yaml (planner agy, worker codex, reviewer agy, no roles.qa) with planner + reviewer on agy and qa on codex', async () => {
     const dir = writeCrewYaml(
       [
         'maxParallelWorkers: 4',
@@ -90,7 +90,7 @@ describe('egv/postbox & egv/fleetos .postbox/crew.yaml claudexor role resolution
       effort: 'high',
     });
     await expect(readWorktreeCrewRoleTarget(dir, 'reviewer', 'agy')).resolves.toEqual({
-      target: 'codex/gpt-6.3-astra',
+      target: 'agy/gemini-4-carbon',
       effort: 'high',
     });
     await expect(readWorktreeCrewRoleTarget(dir, 'qa', 'agy')).resolves.toEqual({
@@ -99,7 +99,7 @@ describe('egv/postbox & egv/fleetos .postbox/crew.yaml claudexor role resolution
     });
   });
 
-  it('uses explicit roles.reviewer and roles.qa when they target codex or claude, and preserves reviewer effort on fallback', async () => {
+  it('uses explicit roles.reviewer and roles.qa targets across agy, codex, and claude', async () => {
     const codexQaDir = writeCrewYaml(
       [
         'roles:',
@@ -154,7 +154,7 @@ describe('egv/postbox & egv/fleetos .postbox/crew.yaml claudexor role resolution
       effort: 'medium',
     });
 
-    const reviewerEffortOverrideDir = writeCrewYaml(
+    const agyReviewerDir = writeCrewYaml(
       [
         'roles:',
         '  worker:',
@@ -167,58 +167,13 @@ describe('egv/postbox & egv/fleetos .postbox/crew.yaml claudexor role resolution
         '    reasoningLevel: medium',
       ].join('\n'),
     );
-    await expect(
-      readWorktreeCrewRoleTarget(reviewerEffortOverrideDir, 'reviewer', 'agy'),
-    ).resolves.toEqual({
-      target: 'codex/gpt-6.3-astra',
+    await expect(readWorktreeCrewRoleTarget(agyReviewerDir, 'reviewer', 'codex')).resolves.toEqual({
+      target: 'agy/gemini-4-carbon',
       effort: 'medium',
-    });
-
-    const reviewerWorkerEffortFallbackDir = writeCrewYaml(
-      [
-        'roles:',
-        '  worker:',
-        '    provider: pi',
-        '    model: openai-codex/gpt-6.3-astra',
-        '    reasoningLevel: xhigh',
-        '  reviewer:',
-        '    provider: acp-antigravity',
-        '    model: gemini-4-carbon',
-      ].join('\n'),
-    );
-    await expect(
-      readWorktreeCrewRoleTarget(reviewerWorkerEffortFallbackDir, 'reviewer', 'agy'),
-    ).resolves.toEqual({
-      target: 'codex/gpt-6.3-astra',
-      effort: 'xhigh',
-    });
-
-    const reviewerFallbackToQaDir = writeCrewYaml(
-      [
-        'roles:',
-        '  worker:',
-        '    provider: acp-antigravity',
-        '    model: gemini-4-neon',
-        '    reasoningLevel: low',
-        '  reviewer:',
-        '    provider: acp-antigravity',
-        '    model: gemini-4-carbon',
-        '    reasoningLevel: max',
-        '  qa:',
-        '    provider: claude-code',
-        '    model: claude-sonnet-4-6',
-        '    reasoningLevel: medium',
-      ].join('\n'),
-    );
-    await expect(
-      readWorktreeCrewRoleTarget(reviewerFallbackToQaDir, 'reviewer', 'agy'),
-    ).resolves.toEqual({
-      target: 'claude/claude-sonnet-4-6',
-      effort: 'max',
     });
   });
 
-  it('never routes qa or reviewer to agy, dispatches qa with workspace_write/agent (reviewer readonly/ask), and isolates threads across roles', async () => {
+  it('never routes qa to agy, dispatches agy reviewer + qa with workspace_write/agent (codex/claude reviewer readonly/ask), and isolates threads across roles', async () => {
     const fallbackToReviewerDir = writeCrewYaml(
       [
         'roles:',
@@ -265,7 +220,7 @@ describe('egv/postbox & egv/fleetos .postbox/crew.yaml claudexor role resolution
     await expect(
       readWorktreeCrewRoleTarget(fallbackToWorkerDir, 'reviewer', 'agy'),
     ).resolves.toEqual({
-      target: 'codex/gpt-6.3-astra',
+      target: 'agy/gemini-4-carbon',
       effort: 'high',
     });
 
@@ -295,19 +250,11 @@ describe('egv/postbox & egv/fleetos .postbox/crew.yaml claudexor role resolution
       effort: 'high',
     });
     await expect(readWorktreeCrewRoleTarget(allAgyDir, 'reviewer')).resolves.toEqual({
-      target: 'codex',
-      effort: 'high',
-    });
-    await expect(readWorktreeCrewRoleTarget(allAgyDir, 'reviewer', 'agy')).resolves.toEqual({
-      target: 'codex',
+      target: 'agy/gemini-4-carbon',
       effort: 'high',
     });
     await expect(readWorktreeCrewRoleTarget(allAgyDir, 'reviewer', 'codex')).resolves.toEqual({
-      target: 'codex',
-      effort: 'high',
-    });
-    await expect(readWorktreeCrewRoleTarget(allAgyDir, 'reviewer', 'claude')).resolves.toEqual({
-      target: 'claude',
+      target: 'agy/gemini-4-carbon',
       effort: 'high',
     });
     await expect(readWorktreeCrewRoleTarget(allAgyDir, 'qa')).resolves.toEqual({
@@ -363,7 +310,7 @@ describe('egv/postbox & egv/fleetos .postbox/crew.yaml claudexor role resolution
             },
           });
         }
-        if (url.pathname === '/v2/runs/run_thr_2') {
+        if (url.pathname === '/v2/runs/run_thr_2' || url.pathname === '/v2/runs/run_thr_4') {
           return Response.json({
             status: 'completed',
             output: { decision: 'SHIP', feedback: 'looks good', findings: [] },
@@ -394,16 +341,25 @@ describe('egv/postbox & egv/fleetos .postbox/crew.yaml claudexor role resolution
     expect(reviewerResult.kind).toBe('completed');
     expect(reviewerResult.sessionId).toBe('thr_2');
 
-    // A worker turn on codex with resumeSessionId pointing to the QA thread must NOT reuse thr_1.
+    // A worker turn on agy with resumeSessionId pointing to the agy reviewer thread must NOT reuse thr_2.
     const workerResult = await driver.executeTurn({
       cwd: allAgyDir,
       prompt: 'Implement fix',
       role: 'worker',
-      model: 'codex',
-      resumeSessionId: 'thr_1',
+      resumeSessionId: 'thr_2',
     });
     expect(workerResult.kind).toBe('completed');
     expect(workerResult.sessionId).toBe('thr_3');
+
+    // An explicit codex reviewer turn still dispatches read-only (mode: ask, access: readonly).
+    const codexReviewerResult = await driver.executeTurn({
+      cwd: allAgyDir,
+      prompt: 'Review on codex',
+      role: 'reviewer',
+      model: 'codex/gpt-6.3-astra',
+    });
+    expect(codexReviewerResult.kind).toBe('completed');
+    expect(codexReviewerResult.sessionId).toBe('thr_4');
 
     expect(seen).toEqual([
       {
@@ -415,15 +371,22 @@ describe('egv/postbox & egv/fleetos .postbox/crew.yaml claudexor role resolution
       },
       {
         role: 'reviewer',
-        harness: 'codex',
-        model: null,
+        harness: 'agy',
+        model: 'gemini-4-carbon',
         effort: 'high',
         source: 'crew_yaml',
       },
       {
         role: 'worker',
+        harness: 'agy',
+        model: 'gemini-4-neon',
+        effort: 'medium',
+        source: 'crew_yaml',
+      },
+      {
+        role: 'reviewer',
         harness: 'codex',
-        model: null,
+        model: 'gpt-6.3-astra',
         effort: null,
         source: 'turn',
       },
@@ -436,14 +399,20 @@ describe('egv/postbox & egv/fleetos .postbox/crew.yaml claudexor role resolution
         eligibleHarnesses: ['codex'],
       },
       {
-        mode: 'ask',
-        access: 'readonly',
-        primaryHarness: 'codex',
-        eligibleHarnesses: ['codex'],
+        mode: 'agent',
+        access: 'workspace_write',
+        primaryHarness: 'agy',
+        eligibleHarnesses: ['agy'],
       },
       {
         mode: 'agent',
         access: 'workspace_write',
+        primaryHarness: 'agy',
+        eligibleHarnesses: ['agy'],
+      },
+      {
+        mode: 'ask',
+        access: 'readonly',
         primaryHarness: 'codex',
         eligibleHarnesses: ['codex'],
       },
@@ -457,14 +426,23 @@ describe('egv/postbox & egv/fleetos .postbox/crew.yaml claudexor role resolution
       },
       {
         prompt: 'Review task diff',
-        mode: 'ask',
-        primaryHarness: 'codex',
+        mode: 'agent',
+        primaryHarness: 'agy',
+        model: 'gemini-4-carbon',
         effort: 'high',
       },
       {
         prompt: 'Implement fix',
         mode: 'agent',
+        primaryHarness: 'agy',
+        model: 'gemini-4-neon',
+        effort: 'medium',
+      },
+      {
+        prompt: 'Review on codex',
+        mode: 'ask',
         primaryHarness: 'codex',
+        model: 'gpt-6.3-astra',
       },
     ]);
   });

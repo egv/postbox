@@ -4386,6 +4386,7 @@ export class SharedRunner {
           await this.prepareTurnkeyRun(assignment.runId);
           job.stagedReview = { slot, recorded: false, submitted: false };
         } else if (decision === 'BLOCKED_VERIFICATION') {
+          await verifyReviewerTree(slot.path, review!.reviewedSha);
           await pool.release(slot);
           job.slotCleanupConfirmed = true;
         } else {

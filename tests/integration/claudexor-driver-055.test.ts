@@ -1227,18 +1227,25 @@ describe('ClaudexorDriver (loopback fake claudexord)', () => {
     expect(seen.find((s) => s.url === '/v2/threads')?.held).toBe(true);
   });
 
-  it('dispatches reviewer turns read-only, qa and planner turns workspace_write without cross-role thread reuse, and validates verdicts', async () => {
+  it('dispatches codex/claude reviewer turns read-only, agy reviewer + qa + planner turns workspace_write without cross-role thread reuse, and validates verdicts', async () => {
     const done = (output: unknown): RunSnapshot[] => [{ status: 'completed', output }];
     daemon.runs.push(
+      done({ decision: 'SHIP', feedback: 'ok' }),
       done({ decision: 'SHIP', feedback: 'ok' }),
       done(QA_OUTCOME),
       done({ tasks: [{ key: 't1' }] }),
     );
+    const codexRevRes = await driver({ harness: 'codex' }).executeTurn({
+      cwd,
+      prompt: 'Look codex',
+      role: 'reviewer',
+    });
     const sharedDriver = driver({ harness: 'agy' });
     const revRes = await sharedDriver.executeTurn({ cwd, prompt: 'Look', role: 'reviewer' });
     const qaRes = await sharedDriver.executeTurn({ cwd, prompt: 'Look', role: 'qa' });
     const planRes = await sharedDriver.executeTurn({ cwd, prompt: 'Look', role: 'planner' });
-    expect([revRes.kind, qaRes.kind, planRes.kind]).toEqual([
+    expect([codexRevRes.kind, revRes.kind, qaRes.kind, planRes.kind]).toEqual([
+      'completed',
       'completed',
       'completed',
       'completed',
@@ -1250,8 +1257,9 @@ describe('ClaudexorDriver (loopback fake claudexord)', () => {
       'readonly',
       'workspace_write',
       'workspace_write',
+      'workspace_write',
     ]);
-    expect(threadBodies.map((b) => b.mode)).toEqual(['ask', 'agent', 'agent']);
+    expect(threadBodies.map((b) => b.mode)).toEqual(['ask', 'agent', 'agent', 'agent']);
     // A worker turn passed a QA sessionId on the same cwd/harness/access must NOT reuse the QA thread.
     const sameHarnessDriver = driver({ harness: 'codex' });
     daemon.runs.push(done(QA_OUTCOME), done({ outcome: 'completed', summary: 'ok' }));
@@ -3113,6 +3121,7 @@ const fs = require('node:fs');
 const join = require('node:path').join;
 const port = Number(process.env.CLAUDEXOR_CONTROL_PORT || process.argv[process.argv.indexOf('--port') + 1]);
 let lastThread = {};
+let lastTurn = {};
 let sequence = 0;
 const server = http.createServer((req, res) => {
   let raw = '';
@@ -3133,14 +3142,17 @@ const server = http.createServer((req, res) => {
       return json(201, { thread: { id, ...lastThread } });
     }
     const turn = /^\\/v2\\/threads\\/([\\w.-]+)\\/turns$/.exec(url);
-    if (req.method === 'POST' && turn) return json(202, { runId: 'run_' + ++sequence });
+    if (req.method === 'POST' && turn) {
+      lastTurn = JSON.parse(raw);
+      return json(202, { runId: 'run_' + ++sequence });
+    }
     const thread = /^\\/v2\\/threads\\/([\\w.-]+)$/.exec(url);
     if (req.method === 'GET' && thread) return json(200, { thread: { id: thread[1], activeRunId: null } });
     const cancel = /^\\/v2\\/runs\\/([\\w.-]+)\\/control$/.exec(url);
     if (req.method === 'POST' && cancel) return json(200, { accepted: true, status: 'applied' });
     const run = /^\\/v2\\/runs\\/([\\w.-]+)$/.exec(url);
     if (req.method === 'GET' && run) {
-      const payload = lastThread.access === 'readonly'
+      const payload = (lastThread.access === 'readonly' || (typeof lastTurn === 'object' && lastTurn && String(lastTurn.prompt || '').includes('review')))
         ? { decision: 'SHIP', feedback: 'ok' }
         : { outcome: 'completed', summary: 'all good' };
       return json(200, {
@@ -3480,15 +3492,15 @@ describe('postbox CLI: credential-plane drivers (055)', () => {
       expect(dispatches).toHaveLength(2);
       expect(dispatches[0]).toMatchObject({
         scope: { kind: 'project', root: cwd },
-        mode: 'ask',
+        mode: 'agent',
         workspace: 'delegated',
         workspaceRoot: cwd,
-        access: 'readonly',
+        access: 'workspace_write',
         primaryHarness: 'agy',
         eligibleHarnesses: ['agy'],
       });
       expect(turnDispatches[0]).toMatchObject({
-        mode: 'ask',
+        mode: 'agent',
         primaryHarness: 'agy',
         model: 'gemini-3-pro',
       });
@@ -3668,9 +3680,9 @@ describe('postbox CLI: credential-plane drivers (055)', () => {
       },
       {
         prompt: 'Review',
-        mode: 'ask',
-        primaryHarness: 'codex',
-        model: 'gpt-5.4',
+        mode: 'agent',
+        primaryHarness: 'agy',
+        model: 'gemini-3.1-pro-high',
         effort: 'high',
       },
       {
@@ -3708,7 +3720,7 @@ describe('postbox CLI: credential-plane drivers (055)', () => {
       'claudexor turn: role=worker target=codex/gpt-5.4 effort=xhigh (crew_yaml)',
     );
     expect(logged).toContain(
-      'claudexor turn: role=reviewer target=codex/gpt-5.4 effort=high (crew_yaml)',
+      'claudexor turn: role=reviewer target=agy/gemini-3.1-pro-high effort=high (crew_yaml)',
     );
     expect(logged).toContain(
       'claudexor turn: role=qa target=codex/gpt-5.4 effort=xhigh (crew_yaml)',
