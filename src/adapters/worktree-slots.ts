@@ -11,7 +11,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { link, lstat, mkdir, open, readdir, realpath, unlink } from 'node:fs/promises';
+import { link, lstat, mkdir, open, readdir, realpath, rename, rm, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { RunGitState, TaskAttemptGitRecord } from '../domain/wave1-types';
@@ -36,7 +36,7 @@ import {
   verifyReviewerTree,
   verifyWorkerTree,
 } from './git-guards';
-import type { GitAuthentication, GitIntegrationResult } from './git-guards';
+import type { GitAuthentication, GitIntegrationResult, GitOptions } from './git-guards';
 import { probeBbThreadSettlement } from './providers/bb';
 import { findExecutable, record, sessionId } from './providers/runtime';
 import type { BbThreadDispatch } from './providers/types';
@@ -692,12 +692,17 @@ export class RetainedWorktreeRecoveryError extends GitGuardError {
   }
 }
 
+export const DEFAULT_GIT_TRANSFER_IDLE_TIMEOUT_MS = 180_000;
+export const DEFAULT_GIT_TRANSFER_MAX_TIMEOUT_MS = 30 * 60_000;
+
 export class WorktreeSlotPool {
   private readonly home: string;
   private readonly maxSlots: number;
   private readonly store: WorktreeStateStore;
   private readonly detectBbExecutable: () => Promise<string | null>;
   private readonly authentication?: GitAuthentication;
+  private readonly gitTransferIdleTimeoutMs: number;
+  private readonly gitTransferMaxTimeoutMs: number;
   private readonly runs = new Map<string, BoundRun>();
   private readonly slots = new Map<string, OccupiedSlot>();
   private queue: Promise<unknown> = Promise.resolve();
@@ -709,6 +714,8 @@ export class WorktreeSlotPool {
       store?: WorktreeStateStore;
       detectBbExecutable?: () => Promise<string | null>;
       authentication?: GitAuthentication;
+      gitTransferIdleTimeoutMs?: number;
+      gitTransferMaxTimeoutMs?: number;
     } = {},
   ) {
     this.home = resolve(options.postboxHome ?? join(homedir(), '.postbox'));
@@ -720,6 +727,19 @@ export class WorktreeSlotPool {
     this.store = options.store ?? new FileWorktreeStateStore(this.home);
     this.detectBbExecutable = options.detectBbExecutable ?? (() => findExecutable('bb'));
     this.authentication = options.authentication;
+    this.gitTransferIdleTimeoutMs =
+      options.gitTransferIdleTimeoutMs ?? DEFAULT_GIT_TRANSFER_IDLE_TIMEOUT_MS;
+    this.gitTransferMaxTimeoutMs =
+      options.gitTransferMaxTimeoutMs ?? DEFAULT_GIT_TRANSFER_MAX_TIMEOUT_MS;
+  }
+
+  private transferGitOptions(onProgress?: () => void): GitOptions {
+    return {
+      timeoutMs: this.gitTransferMaxTimeoutMs,
+      idleTimeoutMs: this.gitTransferIdleTimeoutMs,
+      ...(onProgress ? { onProgress: () => onProgress() } : {}),
+      authentication: this.authentication,
+    };
   }
 
   private serial<T>(action: () => Promise<T>): Promise<T> {
@@ -728,7 +748,10 @@ export class WorktreeSlotPool {
     return result;
   }
 
-  private async fetchRunRepository(input: RunConfiguration): Promise<BoundRun> {
+  private async fetchRunRepository(
+    input: RunConfiguration,
+    onProgress?: () => void,
+  ): Promise<BoundRun> {
     const scope = scopeParts(input.repoScope);
     segment(input.runId, 'run ID');
     const remoteUrl = validateWorktreeRemote(input.remoteUrl);
@@ -739,12 +762,57 @@ export class WorktreeSlotPool {
     if (prior && (prior.repositoryPath !== repositoryPath || prior.remoteUrl !== remoteUrl))
       throw new Error('Run is already bound to another repository');
     await ensureDirectory(dirname(repositoryPath));
+    if (await entry(repositoryPath)) {
+      await ensureDirectory(repositoryPath);
+      const packDir = join(repositoryPath, 'objects', 'pack');
+      let hasPack = false;
+      if ((await entry(packDir))?.isDirectory()) {
+        for (const name of await readdir(packDir)) {
+          if (name.startsWith('tmp_pack_')) {
+            await rm(join(packDir, name), { force: true });
+          } else if (name.endsWith('.pack')) {
+            hasPack = true;
+          }
+        }
+      }
+      if (
+        (await entry(join(repositoryPath, 'config')))?.isFile() &&
+        (
+          await runGit(repositoryPath, ['rev-parse', '--is-bare-repository'], { allow: [128] })
+        ).stdout.trim() === 'true' &&
+        (
+          await runGit(repositoryPath, ['remote', 'get-url', 'origin'], { allow: [2, 128] })
+        ).stdout.trim() === remoteUrl &&
+        !hasPack &&
+        (
+          await runGit(repositoryPath, ['for-each-ref', '--count=1'], { allow: [128] })
+        ).stdout.trim() === ''
+      ) {
+        await rm(repositoryPath, { recursive: true, force: true });
+      }
+    }
     if (!(await entry(repositoryPath))) {
-      await runGit(
-        dirname(repositoryPath),
-        ['clone', '--bare', '--no-local', '--no-tags', '--', remoteUrl, repositoryPath],
-        { timeoutMs: 120_000, authentication: this.authentication },
-      );
+      const stagingPath = `${repositoryPath}.cloning-${process.pid}-${randomUUID()}`;
+      try {
+        await runGit(
+          dirname(repositoryPath),
+          [
+            'clone',
+            '--bare',
+            '--progress',
+            '--no-local',
+            '--no-tags',
+            '--',
+            remoteUrl,
+            stagingPath,
+          ],
+          this.transferGitOptions(onProgress),
+        );
+        await rename(stagingPath, repositoryPath);
+      } catch (error) {
+        await rm(stagingPath, { recursive: true, force: true }).catch(() => undefined);
+        throw error;
+      }
     }
     await ensureDirectory(repositoryPath);
     if (
@@ -758,12 +826,13 @@ export class WorktreeSlotPool {
       repositoryPath,
       [
         'fetch',
+        '--progress',
         '--no-tags',
         '--no-recurse-submodules',
         'origin',
         '+refs/heads/*:refs/remotes/origin/*',
       ],
-      { timeoutMs: 120_000, authentication: this.authentication },
+      this.transferGitOptions(onProgress),
     );
     return { scope, repositoryPath, remoteUrl };
   }
@@ -780,9 +849,12 @@ export class WorktreeSlotPool {
     return baseBranch;
   }
 
-  resolveRemoteBase(input: RunConfiguration): Promise<{ baseBranch: string; baseSha: string }> {
+  resolveRemoteBase(
+    input: RunConfiguration,
+    onProgress?: () => void,
+  ): Promise<{ baseBranch: string; baseSha: string }> {
     return this.serial(async () => {
-      const repo = await this.fetchRunRepository(input);
+      const repo = await this.fetchRunRepository(input, onProgress);
       const saved = this.store.getRun(input);
       const baseBranch = await this.runBaseBranch(input, repo, saved);
       const baseSha =
@@ -792,9 +864,9 @@ export class WorktreeSlotPool {
     });
   }
 
-  prepareRun(input: RunConfiguration): Promise<RunGitState> {
+  prepareRun(input: RunConfiguration, onProgress?: () => void): Promise<RunGitState> {
     return this.serial(async () => {
-      const repo = await this.fetchRunRepository(input);
+      const repo = await this.fetchRunRepository(input, onProgress);
       const { repositoryPath } = repo;
       const runId = input.runId;
       const saved = this.store.getRun(input);
@@ -866,13 +938,14 @@ export class WorktreeSlotPool {
           repositoryPath,
           [
             'fetch',
+            '--progress',
             '--no-tags',
             '--no-recurse-submodules',
             '--no-write-fetch-head',
             'origin',
             satisfiedSha,
           ],
-          { timeoutMs: 120_000, authentication: this.authentication },
+          this.transferGitOptions(),
         );
       }
       if ((await optionalGitRef(repositoryPath, satisfiedSha)) !== satisfiedSha)
@@ -1127,8 +1200,15 @@ export class WorktreeSlotPool {
       const previousBranch = taskBranch({ ...input, attempt: previous.attempt });
       await runGit(
         repo.repositoryPath,
-        ['fetch', '--no-tags', '--no-recurse-submodules', 'origin', `refs/heads/${previousBranch}`],
-        { timeoutMs: 120_000, authentication: this.authentication },
+        [
+          'fetch',
+          '--progress',
+          '--no-tags',
+          '--no-recurse-submodules',
+          'origin',
+          `refs/heads/${previousBranch}`,
+        ],
+        this.transferGitOptions(),
       );
       if (!(await optionalGitRef(repo.repositoryPath, previous.sha)))
         throw new Error('Previously reviewed commit is unavailable');
@@ -1448,8 +1528,15 @@ export class WorktreeSlotPool {
       if (!(await optionalGitRef(repo.repositoryPath, reviewedSha))) {
         await runGit(
           repo.repositoryPath,
-          ['fetch', '--no-tags', '--no-recurse-submodules', 'origin', `refs/heads/${branch}`],
-          { timeoutMs: 120_000, authentication: this.authentication },
+          [
+            'fetch',
+            '--progress',
+            '--no-tags',
+            '--no-recurse-submodules',
+            'origin',
+            `refs/heads/${branch}`,
+          ],
+          this.transferGitOptions(),
         );
       }
       if (

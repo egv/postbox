@@ -260,6 +260,7 @@ export function renderDeliveryPrBody(input: DeliveryBodyInput): string {
 }
 
 type DeliveryGitHub = Pick<GitHubClient, 'listIssues' | 'createIssue'> &
+  Partial<Pick<GitHubClient, 'listAppIssues'>> &
   Pick<SharedGitHubExtendedApi, 'listPullRequests' | 'upsertPullRequest'>;
 
 interface DeliveryInput extends Omit<DeliveryBodyInput, 'followUpIssues'> {
@@ -520,7 +521,10 @@ async function deliverFollowUps(
   if (findings.size === 0) return [];
 
   authorize();
-  const issues = await github.listIssues(scope);
+  const issues =
+    typeof github.listAppIssues === 'function'
+      ? await github.listAppIssues(scope, authorize)
+      : await github.listIssues(scope);
   authorize();
   const result: FollowUpIssueRecord[] = [];
   for (const [findingId, finding] of findings) {

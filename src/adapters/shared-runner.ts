@@ -59,6 +59,7 @@ import type {
 import type { ProviderDriverId, SlotProgressPulse, WaitReason } from '../domain/wave1-types';
 import { isDeterministicQuotaFailure, type RoleModelCandidate } from '../domain/model-failover';
 import {
+  GitCommandError,
   GitGuardError,
   gitIsAncestor,
   probePeerConflicts,
@@ -897,6 +898,7 @@ interface Job {
   localAllocationNotStarted?: boolean;
   providerCessationConfirmed?: boolean;
   executionRejected?: boolean;
+  workspaceUnavailable?: boolean;
   assignmentFailureUnsupported?: boolean;
   submitting?: Promise<void>;
   execution?: Promise<void>;
@@ -1158,6 +1160,7 @@ export class SharedRunner {
   private heartbeatAt = 0;
   private slotWaitReason?: WaitReason;
   private jobs = new Map<string, Job>();
+  private readonly workspaceBackoffByMessage = new Map<string, number>();
   private readonly publicationAwareness = new Set<Promise<void>>();
   private verificationJobs = new Map<string, VerificationJobEntry>();
   private verificationClaimRequests = new Map<string, PendingVerificationClaimRequest>();
@@ -2604,6 +2607,14 @@ export class SharedRunner {
           continue;
         }
         if (this.seen.has(invitation.messageId)) continue;
+        const backoffUntil = this.workspaceBackoffByMessage.get(invitation.messageId);
+        if (backoffUntil !== undefined) {
+          if (this.now() < backoffUntil) {
+            hasWork = true;
+            continue;
+          }
+          this.workspaceBackoffByMessage.delete(invitation.messageId);
+        }
         const parked = coordinating
           ? [...this.jobs.values()].filter((job) => this.isParkedPlanner(job, invitation.runId))
           : [];
@@ -3348,6 +3359,7 @@ export class SharedRunner {
   private startExecution(job: Job) {
     job.starting = true;
     job.executionRejected = false;
+    job.workspaceUnavailable = false;
     job.execution = this.execute(job)
       .catch(async (error) => {
         if (job.change) {
@@ -3410,8 +3422,12 @@ export class SharedRunner {
   }
   private async reportAssignmentFailure(job: Job): Promise<void> {
     const { assignment } = job;
+    const initialPlanning =
+      assignment.kind === 'planning' && !job.change && !job.childResults && !job.waiting;
+    const workspaceUnavailable =
+      Boolean(job.workspaceUnavailable) && (assignment.kind === 'work' || initialPlanning);
     if (
-      !['review', 'qa'].includes(assignment.kind) ||
+      (!['review', 'qa'].includes(assignment.kind) && !workspaceUnavailable) ||
       job.assignmentFailureUnsupported ||
       job.done ||
       job.pending ||
@@ -3442,7 +3458,7 @@ export class SharedRunner {
       scopeId: this.config.scopeId,
       ...this.identity(assignment),
       localCessationConfirmed: true,
-      failureClass: 'execution_rejected',
+      failureClass: workspaceUnavailable ? 'workspace_unavailable' : 'execution_rejected',
       ...(assignment.kind === 'review'
         ? {
             kind: 'review',
@@ -3451,11 +3467,22 @@ export class SharedRunner {
             sourceDigest: assignment.sourceDigest,
             checksDigest: job.invitation.checksDigest,
           }
-        : {
-            kind: 'qa',
-            qaAttempt: assignment.attempt,
-            reviewedIntegrationSha: assignment.reviewedIntegrationSha,
-          }),
+        : assignment.kind === 'qa'
+          ? {
+              kind: 'qa',
+              qaAttempt: assignment.attempt,
+              reviewedIntegrationSha: assignment.reviewedIntegrationSha,
+            }
+          : assignment.kind === 'work'
+            ? {
+                kind: 'work',
+                taskId: assignment.taskId,
+                attempt: assignment.attempt,
+              }
+            : {
+                kind: 'planning',
+                planningAttempt: assignment.planningAttempt,
+              }),
     };
     if (!Value.Check(poolInviteContract.assignmentFailure.inputSchema, body)) return;
     job.pending = { operation: 'assignment_failure', body };
@@ -3583,22 +3610,46 @@ export class SharedRunner {
   private async gitState(input: PoolGitStateInput): Promise<PoolGitStateResult> {
     return (await this.call('git_state', input)) as PoolGitStateResult;
   }
-  private async prepareTurnkeyRun(runId: string) {
+  private async prepareTurnkeyRun(runId: string, job?: Job) {
     const pool = this.pool!;
     const run = this.turnkeyRun(runId);
+    let lastPulseAt = this.now();
+    const onProgress = job
+      ? () => {
+          const nowMs = this.now();
+          if (this.executionOpen(job) && nowMs - lastPulseAt >= 5_000) {
+            lastPulseAt = nowMs;
+            job.outputDigest = digest(canonicalCrewPayload({ phase: 'git_sync', at: nowMs }));
+          }
+        }
+      : undefined;
     const authority = { ...this.poolSession(), runId, correlationId: randomUUID() };
     const state = await this.gitState({ ...authority, action: 'get' });
+    let remoteBase: { baseBranch: string; baseSha: string } | undefined;
+    if (!state.run) {
+      try {
+        remoteBase = await pool.resolveRemoteBase(run, onProgress);
+      } catch (error) {
+        if (job) job.workspaceUnavailable = true;
+        throw error;
+      }
+    }
     const pin =
       state.run ??
       (
         await this.gitState({
           ...authority,
-          ...(await pool.resolveRemoteBase(run)),
+          ...remoteBase!,
           action: 'pin_run',
         })
       ).run;
     ensure(pin, 'coordinator did not pin the run base');
-    return pool.prepareRun({ ...run, ...pin });
+    try {
+      return await pool.prepareRun({ ...run, ...pin }, onProgress);
+    } catch (error) {
+      if (job) job.workspaceUnavailable = true;
+      throw error;
+    }
   }
 
   private invalidatePeerClaims(): void {
@@ -3969,7 +4020,18 @@ export class SharedRunner {
       }
       const pinned = await this.loadTurnkeyCharter(job, options);
       if (!this.executionOpen(job)) return;
-      const runPin = await this.prepareTurnkeyRun(assignment.runId);
+      let runPin: Awaited<ReturnType<SharedRunner['prepareTurnkeyRun']>>;
+      try {
+        runPin = await this.prepareTurnkeyRun(assignment.runId, job);
+      } catch (error) {
+        if (
+          error instanceof GitCommandError ||
+          (error instanceof GitGuardError && error.code !== 'NO_FREE_WORKTREE_SLOT')
+        ) {
+          job.workspaceUnavailable = true;
+        }
+        throw error;
+      }
       if (!this.executionOpen(job)) return;
       const optedInVerificationJobs = Boolean(
         this.session?.protocolCapabilities?.includes('verification-jobs-v1'),
@@ -4074,29 +4136,40 @@ export class SharedRunner {
         }
       }
       job.localAllocationNotStarted = false;
-      slot ??= review
-        ? await pool.claimReview({
-            ...attempt,
-            ...(assignment.sourceAttempt !== undefined
-              ? { sourceAttempt: assignment.sourceAttempt }
-              : {}),
-            baseSha: review.baseSha,
-            reviewedSha: review.reviewedSha,
-          })
-        : assignment.kind === 'qa'
+      try {
+        slot ??= review
           ? await pool.claimReview({
               ...attempt,
-              baseSha: runPin.baseSha,
-              reviewedSha: assignment.reviewedIntegrationSha!,
+              ...(assignment.sourceAttempt !== undefined
+                ? { sourceAttempt: assignment.sourceAttempt }
+                : {}),
+              baseSha: review.baseSha,
+              reviewedSha: review.reviewedSha,
             })
-          : await pool.claimWork({
-              ...attempt,
-              previousAttempt,
-              previousReviewedSha,
-              requiredPeerShas,
-            });
-      await canonicalRoot(slot.path);
-      await pool.verifySlot(slot);
+          : assignment.kind === 'qa'
+            ? await pool.claimReview({
+                ...attempt,
+                baseSha: runPin.baseSha,
+                reviewedSha: assignment.reviewedIntegrationSha!,
+              })
+            : await pool.claimWork({
+                ...attempt,
+                previousAttempt,
+                previousReviewedSha,
+                requiredPeerShas,
+              });
+        await canonicalRoot(slot.path);
+        await pool.verifySlot(slot);
+      } catch (error) {
+        if (
+          !(error instanceof WorktreeIntegrationConflictError) &&
+          !(error instanceof RequiredPeerHistoryError) &&
+          !(error instanceof GitGuardError && error.code === 'NO_FREE_WORKTREE_SLOT')
+        ) {
+          job.workspaceUnavailable = true;
+        }
+        throw error;
+      }
       job.workspace = { ...job.workspace, root: slot.path };
       if (review) {
         reviewId = sessions.beginReview(target, 'reviewer').id;
@@ -5876,7 +5949,12 @@ export class SharedRunner {
         process.env[key] === undefined ? [] : [[key, process.env[key]!]],
       ),
     );
-    await verifyWorkspace(job.workspace);
+    try {
+      await verifyWorkspace(job.workspace);
+    } catch (error) {
+      job.workspaceUnavailable = true;
+      throw error;
+    }
     if (!(await this.canStart(job)) || !this.executionOpen(job)) return;
     // No await between the final local cancellation check and child ownership.
     job.localAllocationNotStarted = false;
@@ -6712,10 +6790,20 @@ export class SharedRunner {
                 result.attempt === body.attempt &&
                 result.sourceDigest === body.sourceDigest &&
                 result.checksDigest === body.checksDigest
-              : result.qaAttempt === body.qaAttempt &&
-                result.reviewedIntegrationSha === body.reviewedIntegrationSha),
+              : result.kind === 'qa'
+                ? result.qaAttempt === body.qaAttempt &&
+                  result.reviewedIntegrationSha === body.reviewedIntegrationSha
+                : result.kind === 'work'
+                  ? result.taskId === body.taskId && result.attempt === body.attempt
+                  : result.planningAttempt === body.planningAttempt),
           'assignment failure receipt identity mismatch',
         );
+        if (result.failureClass === 'workspace_unavailable') {
+          this.workspaceBackoffByMessage.set(
+            String(result.replacementInvitationMessageId),
+            this.now() + 10_000,
+          );
+        }
         job.pending = undefined;
         job.done = true;
         job.waiting = false;

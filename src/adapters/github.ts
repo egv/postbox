@@ -996,6 +996,34 @@ export class GitHubClient {
       return Promise.all(values.map((v) => this.issue(v, scope, token)));
     });
   }
+  async listAppIssues(
+    scope: SharedRepositoryIdentity,
+    authorize?: () => void,
+  ): Promise<GitHubIssue[]> {
+    authorize?.();
+    return this.withIssuesToken(scope, async (token) => {
+      authorize?.();
+      const creator = encodeURIComponent(this.config.appSlug + '[bot]');
+      const maxAppPages = Math.max(this.maxPages, 50);
+      const issues: GitHubIssue[] = [];
+      for (let page = 1; page <= maxAppPages; page++) {
+        authorize?.();
+        const reply = await this.request(
+          `${this.repo(scope)}/issues?state=all&creator=${creator}&per_page=100&page=${page}`,
+          token,
+        );
+        authorize?.();
+        if (!Array.isArray(reply.value) || reply.value.length > 100)
+          throw new GitHubFailure('EXTERNAL_UNAVAILABLE', false);
+        const mapped = await Promise.all(
+          reply.value.map((v) => this.issue(v, scope, token, authorize)),
+        );
+        issues.push(...mapped.filter((issue) => issue.appCreator));
+        if (!reply.next) return issues;
+      }
+      throw new GitHubFailure('UNCERTAIN', false);
+    });
+  }
   /** Watcher continuation only. A partial chunk is never an absence proof. */
   async scanIssues(
     scope: SharedRepositoryIdentity,

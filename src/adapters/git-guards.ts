@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { delimiter, isAbsolute, join } from 'node:path';
 
@@ -20,7 +20,7 @@ export class GitGuardError extends Error {
   }
 }
 
-class GitCommandError extends Error {
+export class GitCommandError extends Error {
   constructor(
     command: string,
     readonly exitCode: number | string | null | undefined,
@@ -29,13 +29,17 @@ class GitCommandError extends Error {
   }
 }
 
-interface GitOptions {
+export interface GitOptions {
   allow?: number[];
   input?: string;
   indexFile?: string;
   timeoutMs?: number;
+  idleTimeoutMs?: number;
+  onProgress?: (chunkBytes: number) => void;
   authentication?: GitAuthentication;
 }
+
+const MAX_GIT_STDOUT_BYTES = 16 * 1024 * 1024;
 
 export interface GitAuthentication {
   remoteUrl: string;
@@ -65,63 +69,175 @@ export async function runGitBuffer(cwd: string, args: string[], options: GitOpti
       GIT_CONFIG_VALUE_1: 'false',
     };
   }
-  return new Promise<{ stdout: Buffer; code: number }>((resolve, reject) => {
-    const child = execFile(
-      'git',
-      [
-        '-c',
-        `core.hooksPath=${nullFile}`,
-        '-c',
-        'core.fsmonitor=false',
-        '-c',
-        'core.untrackedCache=false',
-        '-c',
-        'commit.gpgSign=false',
-        '-c',
-        'protocol.ext.allow=never',
-        '-c',
-        'user.name=Postbox',
-        '-c',
-        'user.email=postbox@localhost',
-        ...args,
-      ],
-      {
-        cwd,
-        shell: false,
-        encoding: 'buffer',
-        timeout: options.timeoutMs ?? 15_000,
-        killSignal: 'SIGKILL',
-        maxBuffer: 16 * 1024 * 1024,
-        env: {
-          PATH: path,
-          SystemRoot: process.env.SystemRoot,
-          HOME: process.env.HOME,
-          GIT_TERMINAL_PROMPT: '0',
-          GIT_CONFIG_NOSYSTEM: '1',
-          GIT_CONFIG_GLOBAL: nullFile,
-          GIT_OPTIONAL_LOCKS: '0',
-          GIT_LITERAL_PATHSPECS: '1',
-          GIT_INDEX_FILE: options.indexFile,
-          LC_ALL: 'C',
-          ...authenticationEnvironment,
+  const gitArgs = [
+    '-c',
+    `core.hooksPath=${nullFile}`,
+    '-c',
+    'core.fsmonitor=false',
+    '-c',
+    'core.untrackedCache=false',
+    '-c',
+    'commit.gpgSign=false',
+    '-c',
+    'protocol.ext.allow=never',
+    '-c',
+    'user.name=Postbox',
+    '-c',
+    'user.email=postbox@localhost',
+    ...args,
+  ];
+  const gitEnv: NodeJS.ProcessEnv = {
+    PATH: path,
+    SystemRoot: process.env.SystemRoot,
+    HOME: process.env.HOME,
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: nullFile,
+    GIT_OPTIONAL_LOCKS: '0',
+    GIT_LITERAL_PATHSPECS: '1',
+    GIT_INDEX_FILE: options.indexFile,
+    LC_ALL: 'C',
+    ...authenticationEnvironment,
+  };
+  if (options.idleTimeoutMs === undefined && options.onProgress === undefined) {
+    return new Promise<{ stdout: Buffer; code: number }>((resolve, reject) => {
+      const child = execFile(
+        'git',
+        gitArgs,
+        {
+          cwd,
+          encoding: 'buffer',
+          maxBuffer: MAX_GIT_STDOUT_BYTES,
+          timeout: options.timeoutMs ?? 15_000,
+          killSignal: 'SIGKILL',
+          windowsHide: true,
+          shell: false,
+          env: gitEnv,
         },
-      },
-      (error, stdout) => {
-        if (!error) {
-          resolve({ stdout, code: 0 });
-          return;
+        (error, stdout) => {
+          if (!error) {
+            resolve({ stdout, code: 0 });
+            return;
+          }
+          const failure = error as NodeJS.ErrnoException & { signal?: string | null };
+          const code = typeof failure.code === 'number' ? failure.code : undefined;
+          if (code !== undefined && !failure.signal && options.allow?.includes(code)) {
+            resolve({ stdout, code });
+            return;
+          }
+          reject(new GitCommandError(args[0] ?? '', failure.code ?? failure.signal));
+        },
+      );
+      child.stdin?.on('error', () => {
+        // The exit callback reports command failure.
+      });
+      child.stdin?.end(options.input);
+    });
+  }
+  return new Promise<{ stdout: Buffer; code: number }>((resolve, reject) => {
+    const child = spawn('git', gitArgs, {
+      cwd,
+      shell: false,
+      detached: !windows,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: gitEnv,
+    });
+    let settled = false;
+    let killReason: string | undefined;
+    let wallTimer: NodeJS.Timeout | undefined;
+    let idleTimer: NodeJS.Timeout | undefined;
+    const stdoutChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    const clearTimers = () => {
+      if (wallTimer) {
+        clearTimeout(wallTimer);
+        wallTimer = undefined;
+      }
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = undefined;
+      }
+    };
+    const terminateTree = () => {
+      if (!windows && child.pid) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+        } catch {
+          // Process group already exited.
         }
-        if (typeof error.code === 'number' && options.allow?.includes(error.code)) {
-          resolve({ stdout, code: error.code });
-          return;
+      }
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Process already exited.
+      }
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+    };
+    const killChild = (reason: string) => {
+      if (settled) return;
+      killReason ??= reason;
+      terminateTree();
+    };
+    const armIdleTimer = () => {
+      if (settled || options.idleTimeoutMs === undefined || options.idleTimeoutMs <= 0) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => killChild('SIGKILL'), options.idleTimeoutMs);
+    };
+    const wallTimeoutMs = options.timeoutMs ?? 15_000;
+    if (wallTimeoutMs > 0) {
+      wallTimer = setTimeout(() => killChild('SIGKILL'), wallTimeoutMs);
+    }
+    armIdleTimer();
+    child.stdout.on('data', (chunk: Buffer) => {
+      armIdleTimer();
+      options.onProgress?.(chunk.length);
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > MAX_GIT_STDOUT_BYTES) {
+        if (!settled) {
+          settled = true;
+          clearTimers();
+          terminateTree();
+          reject(new GitCommandError(args[0] ?? '', 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'));
         }
-        reject(new GitCommandError(args[0] ?? '', error.code ?? error.signal));
-      },
-    );
-    child.stdin?.on('error', () => {
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      armIdleTimer();
+      options.onProgress?.(chunk.length);
+    });
+    child.once('error', (error: NodeJS.ErrnoException) => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      reject(new GitCommandError(args[0] ?? '', error.code));
+    });
+    child.once('close', (code, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      const stdout = Buffer.concat(stdoutChunks, stdoutBytes);
+      if (killReason) {
+        reject(new GitCommandError(args[0] ?? '', killReason));
+        return;
+      }
+      if (code === 0 && !signal) {
+        resolve({ stdout, code: 0 });
+        return;
+      }
+      if (typeof code === 'number' && !signal && options.allow?.includes(code)) {
+        resolve({ stdout, code });
+        return;
+      }
+      reject(new GitCommandError(args[0] ?? '', code ?? signal));
+    });
+    child.stdin.on('error', () => {
       // The exit status reports command failure.
     });
-    child.stdin?.end(options.input);
+    child.stdin.end(options.input);
   });
 }
 
