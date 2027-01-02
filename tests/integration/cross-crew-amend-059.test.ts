@@ -620,17 +620,19 @@ describe.each(['memory', 'sqlite'] as const)('%s atomic cross-crew amendments', 
     const h = await setup(adapter(() => ({ kind: 'allow' })));
     const removedPath = 'src/z-removed/api.ts';
     const addedPath = 'src/z-added/api.ts';
+    // Keep each declaration within 32 prefixes while exceeding the bulletin byte budget.
     const territory = (version: string, lastPath: string) => [
       ...Array.from(
-        { length: 96 },
+        { length: 31 },
         (_, index) =>
-          `src/a-${String(index).padStart(3, '0')}/${'component-'.repeat(12)}${version}.ts`,
+          `src/a-${String(index).padStart(3, '0')}/${'component-'.repeat(48)}${version}.ts`,
       ),
       lastPath,
     ];
     const beforeTerritory = territory('removed', removedPath);
     const afterTerritory = territory('added', addedPath);
     const fullPaths = [...beforeTerritory, ...afterTerritory].sort();
+    expect(Buffer.byteLength(JSON.stringify(fullPaths), 'utf8')).toBeGreaterThan(16_384);
     const local = store.getSharedRun(tenantId, 'local')!;
     local.territory = beforeTerritory;
     local.contracts = ['removed-api'];

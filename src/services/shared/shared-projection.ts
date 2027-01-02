@@ -263,6 +263,13 @@ export class SharedProjection {
     const prClaim = metadata.deliveryWriteClaimMetadata?.[`pull-request:postbox/run-${run.id}`];
     const exhaustedPrCreates =
       !metadata.deliveryPr && !prClaim?.verifiedAt && (prClaim?.attempts ?? 0) >= 3;
+    const quarantines = metadata.coordination?.quarantines ?? [];
+    const quarantineLines = quarantines.map((q) => {
+      const qAssignment = assignments.find((a) => a.assignmentId === q.assignmentId);
+      const kind = escapeMarkdown(qAssignment?.kind ?? q.recordKind ?? 'assignment');
+      const taskSuffix = qAssignment?.taskId ? ` (task ${escapeMarkdown(qAssignment.taskId)})` : '';
+      return `- Quarantined ${kind} ${escapeMarkdown(q.assignmentId)}${taskSuffix} on ${escapeMarkdown(q.hostId)} (${escapeMarkdown(q.poolId)}): ${escapeMarkdown(q.reason)}`;
+    });
     return [
       `Shared crew ${metadata.runId}`,
       `State: ${run.state}; planning: ${metadata.planningState}; revision: ${this.store.getCrewRevision(this.tenantId, run.id)}`,
@@ -282,8 +289,10 @@ export class SharedProjection {
         return `- ${escapeMarkdown(wait.label)} — Waiting on verification-ready host (${count} missing required check${count === 1 ? '' : 's'})`;
       }),
       ...(renderedWaitLines.length ? ['Verification waits', ...renderedWaitLines] : []),
+      ...(quarantineLines.length ? ['Operator triage', ...quarantineLines] : []),
       ...(metadata.waitReason === 'waiting_on_operator_triage' &&
-      this.collaborators.deliveryEnabled(metadata, scope)
+      this.collaborators.deliveryEnabled(metadata, scope) &&
+      (exhaustedPrCreates || quarantineLines.length === 0)
         ? [
             exhaustedPrCreates
               ? 'Delivery PR creation exhausted its automatic retry budget; operator triage is required.'

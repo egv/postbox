@@ -2893,13 +2893,63 @@ export class PoolInvitesService {
         input.kind === 'qa' ? { ...input, taskId: input.runId, attempt: input.qaAttempt } : input,
         now.getTime(),
       );
-      const { assignment, coordination, metadata, scope } = context;
+      const { assignment, coordination, metadata, scope, task } = context;
+      const attemptSourceRecorded =
+        input.kind === 'work' &&
+        Boolean(
+          this.options.database
+            ?.prepare(
+              'SELECT 1 FROM pool_attempt_source WHERE tenant_id = ? AND crew_run_id = ? AND task_id = ? AND attempt = ? LIMIT 1',
+            )
+            .get(this.tenantId, metadata.runId, input.taskId, input.attempt),
+        );
       if (
         assignment.kind !== input.kind ||
         (input.kind === 'review'
           ? assignment.sourceDigest !== input.sourceDigest ||
             assignment.checksDigest !== input.checksDigest
-          : assignment.reviewedIntegrationSha !== input.reviewedIntegrationSha) ||
+          : input.kind === 'qa'
+            ? assignment.reviewedIntegrationSha !== input.reviewedIntegrationSha
+            : input.kind === 'work'
+              ? input.failureClass !== 'workspace_unavailable' ||
+                !task ||
+                !this.workCanResume(
+                  task,
+                  metadata.taskLabels[task.id]!.integration,
+                  coordination,
+                  metadata.requiredChecks ?? scope.requiredChecks,
+                  scope.reviewIndependence,
+                ) ||
+                Boolean(
+                  store.getTaskAttemptGit(
+                    this.tenantId,
+                    metadata.runId,
+                    input.taskId,
+                    input.attempt,
+                  ),
+                ) ||
+                attemptSourceRecorded ||
+                coordination.outcomes.some(
+                  (entry) =>
+                    entry.assignmentId === assignment.assignmentId ||
+                    (entry.taskId === input.taskId && entry.attempt === input.attempt),
+                ) ||
+                Boolean(
+                  coordination.waitingCandidates?.some(
+                    (entry) => entry.taskId === input.taskId && entry.workAttempt === input.attempt,
+                  ),
+                ) ||
+                Boolean(
+                  coordination.verificationJobs?.some(
+                    (entry) =>
+                      entry.target.kind === 'candidate' &&
+                      entry.target.taskId === input.taskId &&
+                      entry.target.workAttempt === input.attempt,
+                  ),
+                )
+              : input.failureClass !== 'workspace_unavailable' ||
+                metadata.planningState !== 'claimed' ||
+                store.listTasks(metadata.runId).length > 0) ||
         coordination.quarantines.some((entry) => entry.assignmentId === assignment.assignmentId)
       )
         throw staleAssignment();
@@ -2933,11 +2983,22 @@ export class PoolInvitesService {
               sourceDigest: input.sourceDigest,
               checksDigest: input.checksDigest,
             }
-          : {
-              kind: input.kind,
-              qaAttempt: input.qaAttempt,
-              reviewedIntegrationSha: input.reviewedIntegrationSha,
-            }),
+          : input.kind === 'qa'
+            ? {
+                kind: input.kind,
+                qaAttempt: input.qaAttempt,
+                reviewedIntegrationSha: input.reviewedIntegrationSha,
+              }
+            : input.kind === 'work'
+              ? {
+                  kind: input.kind,
+                  taskId: input.taskId,
+                  attempt: input.attempt,
+                }
+              : {
+                  kind: input.kind,
+                  planningAttempt: input.planningAttempt,
+                }),
       };
       store.putSharedRun(metadata);
       store.putSharedRequest({

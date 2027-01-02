@@ -204,6 +204,15 @@ const qaFailureTarget = {
   qaAttempt: counter,
   reviewedIntegrationSha: gitSha,
 };
+const workFailureTarget = {
+  kind: Type.Literal('work'),
+  taskId: id,
+  attempt: counter,
+};
+const planningFailureTarget = {
+  kind: Type.Literal('planning'),
+  planningAttempt: counter,
+};
 const assignmentFailureAuthority = {
   ...contributorSession,
   ...assignmentLease,
@@ -216,6 +225,8 @@ const assignmentFailureSchema = Type.Union(
   [
     Type.Object({ ...assignmentFailureAuthority, ...reviewFailureTarget }, closed),
     Type.Object({ ...assignmentFailureAuthority, ...qaFailureTarget }, closed),
+    Type.Object({ ...assignmentFailureAuthority, ...workFailureTarget }, closed),
+    Type.Object({ ...assignmentFailureAuthority, ...planningFailureTarget }, closed),
   ],
   { type: 'object' },
 );
@@ -229,6 +240,8 @@ const assignmentFailureResult = {
 const assignmentFailureResultSchema = Type.Union([
   Type.Object({ ...assignmentFailureResult, ...reviewFailureTarget }, closed),
   Type.Object({ ...assignmentFailureResult, ...qaFailureTarget }, closed),
+  Type.Object({ ...assignmentFailureResult, ...workFailureTarget }, closed),
+  Type.Object({ ...assignmentFailureResult, ...planningFailureTarget }, closed),
 ]);
 export type PoolAssignmentFailureInput = Static<typeof assignmentFailureSchema>;
 export type PoolAssignmentFailureResult = Static<typeof assignmentFailureResultSchema>;
@@ -757,7 +770,7 @@ export const poolInviteContract = {
     path: '/v1/shared/assignment-failure',
     tool: 'postbox_pool_assignment_failure',
     description:
-      'Release a locally rejected review or QA assignment after its execution has stopped.',
+      'Release a locally rejected or workspace-unavailable assignment after its execution has stopped.',
     inputSchema: assignmentFailureSchema,
     outputSchema: assignmentFailureResultSchema,
   },

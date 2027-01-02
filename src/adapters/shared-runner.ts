@@ -40,7 +40,6 @@ import {
   type CrossCrewPact,
   type ProjectBlackboardSnapshot,
 } from '../domain/cross-crew';
-import { sharedInitialPlan } from '../domain/taskgraph';
 import type {
   CanonicalSharedRole,
   SharedArtifact,
@@ -60,6 +59,7 @@ import type {
 import type { ProviderDriverId, SlotProgressPulse, WaitReason } from '../domain/wave1-types';
 import { isDeterministicQuotaFailure, type RoleModelCandidate } from '../domain/model-failover';
 import {
+  GitCommandError,
   GitGuardError,
   gitIsAncestor,
   probePeerConflicts,
@@ -127,11 +127,17 @@ import {
 import { CHILD_RESULTS_PROTOCOL_V1 } from '../domain/shared';
 import { allowedFailureCause, workerFailure } from '../domain/worker-failure';
 import { computeCommittedSourceDigest } from './candidate-preservation';
+import {
+  INITIAL_PLAN_FORMAT_FEEDBACK,
+  MAX_INITIAL_PLAN_FEEDBACK_LENGTH,
+  initialPlanFeedback,
+} from './initial-plan-validation';
 
 const PRESERVED_PROVIDER_CHECKS_DIR = 'verification-check-evidence';
 const MAX_PRESERVED_PROVIDER_CHECKS_BYTES = 64 * 1024;
 const MAX_WORKER_CHECK_REPAIRS = 2;
 const MAX_WORKER_CHECK_FEEDBACK_LENGTH = 512;
+const MAX_REVIEW_FEEDBACK_LENGTH = 2048;
 
 interface PreservedProviderCheckEvidence {
   scopeId: string;
@@ -893,6 +899,7 @@ interface Job {
   localAllocationNotStarted?: boolean;
   providerCessationConfirmed?: boolean;
   executionRejected?: boolean;
+  workspaceUnavailable?: boolean;
   assignmentFailureUnsupported?: boolean;
   submitting?: Promise<void>;
   execution?: Promise<void>;
@@ -1154,6 +1161,7 @@ export class SharedRunner {
   private heartbeatAt = 0;
   private slotWaitReason?: WaitReason;
   private jobs = new Map<string, Job>();
+  private readonly workspaceBackoffByMessage = new Map<string, number>();
   private readonly publicationAwareness = new Set<Promise<void>>();
   private verificationJobs = new Map<string, VerificationJobEntry>();
   private verificationClaimRequests = new Map<string, PendingVerificationClaimRequest>();
@@ -2600,6 +2608,14 @@ export class SharedRunner {
           continue;
         }
         if (this.seen.has(invitation.messageId)) continue;
+        const backoffUntil = this.workspaceBackoffByMessage.get(invitation.messageId);
+        if (backoffUntil !== undefined) {
+          if (this.now() < backoffUntil) {
+            hasWork = true;
+            continue;
+          }
+          this.workspaceBackoffByMessage.delete(invitation.messageId);
+        }
         const parked = coordinating
           ? [...this.jobs.values()].filter((job) => this.isParkedPlanner(job, invitation.runId))
           : [];
@@ -3344,6 +3360,7 @@ export class SharedRunner {
   private startExecution(job: Job) {
     job.starting = true;
     job.executionRejected = false;
+    job.workspaceUnavailable = false;
     job.execution = this.execute(job)
       .catch(async (error) => {
         if (job.change) {
@@ -3406,8 +3423,12 @@ export class SharedRunner {
   }
   private async reportAssignmentFailure(job: Job): Promise<void> {
     const { assignment } = job;
+    const initialPlanning =
+      assignment.kind === 'planning' && !job.change && !job.childResults && !job.waiting;
+    const workspaceUnavailable =
+      Boolean(job.workspaceUnavailable) && (assignment.kind === 'work' || initialPlanning);
     if (
-      !['review', 'qa'].includes(assignment.kind) ||
+      (!['review', 'qa'].includes(assignment.kind) && !workspaceUnavailable) ||
       job.assignmentFailureUnsupported ||
       job.done ||
       job.pending ||
@@ -3438,7 +3459,7 @@ export class SharedRunner {
       scopeId: this.config.scopeId,
       ...this.identity(assignment),
       localCessationConfirmed: true,
-      failureClass: 'execution_rejected',
+      failureClass: workspaceUnavailable ? 'workspace_unavailable' : 'execution_rejected',
       ...(assignment.kind === 'review'
         ? {
             kind: 'review',
@@ -3447,11 +3468,22 @@ export class SharedRunner {
             sourceDigest: assignment.sourceDigest,
             checksDigest: job.invitation.checksDigest,
           }
-        : {
-            kind: 'qa',
-            qaAttempt: assignment.attempt,
-            reviewedIntegrationSha: assignment.reviewedIntegrationSha,
-          }),
+        : assignment.kind === 'qa'
+          ? {
+              kind: 'qa',
+              qaAttempt: assignment.attempt,
+              reviewedIntegrationSha: assignment.reviewedIntegrationSha,
+            }
+          : assignment.kind === 'work'
+            ? {
+                kind: 'work',
+                taskId: assignment.taskId,
+                attempt: assignment.attempt,
+              }
+            : {
+                kind: 'planning',
+                planningAttempt: assignment.planningAttempt,
+              }),
     };
     if (!Value.Check(poolInviteContract.assignmentFailure.inputSchema, body)) return;
     job.pending = { operation: 'assignment_failure', body };
@@ -3579,22 +3611,46 @@ export class SharedRunner {
   private async gitState(input: PoolGitStateInput): Promise<PoolGitStateResult> {
     return (await this.call('git_state', input)) as PoolGitStateResult;
   }
-  private async prepareTurnkeyRun(runId: string) {
+  private async prepareTurnkeyRun(runId: string, job?: Job) {
     const pool = this.pool!;
     const run = this.turnkeyRun(runId);
+    let lastPulseAt = this.now();
+    const onProgress = job
+      ? () => {
+          const nowMs = this.now();
+          if (this.executionOpen(job) && nowMs - lastPulseAt >= 5_000) {
+            lastPulseAt = nowMs;
+            job.outputDigest = digest(canonicalCrewPayload({ phase: 'git_sync', at: nowMs }));
+          }
+        }
+      : undefined;
     const authority = { ...this.poolSession(), runId, correlationId: randomUUID() };
     const state = await this.gitState({ ...authority, action: 'get' });
+    let remoteBase: { baseBranch: string; baseSha: string } | undefined;
+    if (!state.run) {
+      try {
+        remoteBase = await pool.resolveRemoteBase(run, onProgress);
+      } catch (error) {
+        if (job) job.workspaceUnavailable = true;
+        throw error;
+      }
+    }
     const pin =
       state.run ??
       (
         await this.gitState({
           ...authority,
-          ...(await pool.resolveRemoteBase(run)),
+          ...remoteBase!,
           action: 'pin_run',
         })
       ).run;
     ensure(pin, 'coordinator did not pin the run base');
-    return pool.prepareRun({ ...run, ...pin });
+    try {
+      return await pool.prepareRun({ ...run, ...pin }, onProgress);
+    } catch (error) {
+      if (job) job.workspaceUnavailable = true;
+      throw error;
+    }
   }
 
   private invalidatePeerClaims(): void {
@@ -3965,7 +4021,18 @@ export class SharedRunner {
       }
       const pinned = await this.loadTurnkeyCharter(job, options);
       if (!this.executionOpen(job)) return;
-      const runPin = await this.prepareTurnkeyRun(assignment.runId);
+      let runPin: Awaited<ReturnType<SharedRunner['prepareTurnkeyRun']>>;
+      try {
+        runPin = await this.prepareTurnkeyRun(assignment.runId, job);
+      } catch (error) {
+        if (
+          error instanceof GitCommandError ||
+          (error instanceof GitGuardError && error.code !== 'NO_FREE_WORKTREE_SLOT')
+        ) {
+          job.workspaceUnavailable = true;
+        }
+        throw error;
+      }
       if (!this.executionOpen(job)) return;
       const optedInVerificationJobs = Boolean(
         this.session?.protocolCapabilities?.includes('verification-jobs-v1'),
@@ -4070,30 +4137,41 @@ export class SharedRunner {
         }
       }
       job.localAllocationNotStarted = false;
-      slot ??= review
-        ? await pool.claimReview({
-            ...attempt,
-            ...(assignment.sourceAttempt !== undefined
-              ? { sourceAttempt: assignment.sourceAttempt }
-              : {}),
-            baseSha: review.baseSha,
-            reviewedSha: review.reviewedSha,
-          })
-        : assignment.kind === 'qa'
+      try {
+        slot ??= review
           ? await pool.claimReview({
               ...attempt,
-              baseSha: runPin.baseSha,
-              reviewedSha: assignment.reviewedIntegrationSha!,
+              ...(assignment.sourceAttempt !== undefined
+                ? { sourceAttempt: assignment.sourceAttempt }
+                : {}),
+              baseSha: review.baseSha,
+              reviewedSha: review.reviewedSha,
             })
-          : await pool.claimWork({
-              ...attempt,
-              assignmentId: assignment.assignmentId,
-              previousAttempt,
-              previousReviewedSha,
-              requiredPeerShas,
-            });
-      await canonicalRoot(slot.path);
-      await pool.verifySlot(slot);
+          : assignment.kind === 'qa'
+            ? await pool.claimReview({
+                ...attempt,
+                baseSha: runPin.baseSha,
+                reviewedSha: assignment.reviewedIntegrationSha!,
+              })
+            : await pool.claimWork({
+                ...attempt,
+                assignmentId: assignment.assignmentId,
+                previousAttempt,
+                previousReviewedSha,
+                requiredPeerShas,
+              });
+        await canonicalRoot(slot.path);
+        await pool.verifySlot(slot);
+      } catch (error) {
+        if (
+          !(error instanceof WorktreeIntegrationConflictError) &&
+          !(error instanceof RequiredPeerHistoryError) &&
+          !(error instanceof GitGuardError && error.code === 'NO_FREE_WORKTREE_SLOT')
+        ) {
+          job.workspaceUnavailable = true;
+        }
+        throw error;
+      }
       job.workspace = { ...job.workspace, root: slot.path };
       if (review) {
         reviewId = sessions.beginReview(target, 'reviewer').id;
@@ -4366,7 +4444,8 @@ export class SharedRunner {
       } else if (assignment.kind === 'review') {
         sessions.assertReviewTarget(reviewId!, target);
         job.reviewedSha = review!.reviewedSha;
-        const { decision, feedback, findings, unavailableCheckIds } = result.outcome;
+        const { decision, feedback: rawFeedback, findings, unavailableCheckIds } = result.outcome;
+        const trimmed = typeof rawFeedback === 'string' ? rawFeedback.trim() : '';
         const validUnavailableCheckIds =
           unavailableCheckIds === undefined ||
           (Array.isArray(unavailableCheckIds) &&
@@ -4378,7 +4457,7 @@ export class SharedRunner {
             decision === 'NEEDS_WORK' ||
             decision === 'MAJOR_RETHINK' ||
             decision === 'BLOCKED_VERIFICATION') &&
-            typeof feedback === 'string' &&
+            trimmed.length > 0 &&
             (findings === undefined || Array.isArray(findings)) &&
             validUnavailableCheckIds &&
             (decision !== 'BLOCKED_VERIFICATION' ||
@@ -4400,6 +4479,11 @@ export class SharedRunner {
           job.slotCleanupConfirmed = true;
         }
         slot = undefined;
+        const feedback =
+          trimmed.length > MAX_REVIEW_FEEDBACK_LENGTH
+            ? trimmed.slice(0, MAX_REVIEW_FEEDBACK_LENGTH - 3).replace(/[\uD800-\uDBFF]$/u, '') +
+              '...'
+            : trimmed;
         const verdict = {
           decision,
           feedback,
@@ -4501,12 +4585,8 @@ export class SharedRunner {
         slot = undefined;
         if (!job.change && !job.childResults) {
           // Preflight only fresh plans. Never retry a rejected or ambiguous coordinator write.
-          try {
-            const proposal = checked<SharedPlannerProposal>('PlannerProposal', outcome);
-            sharedInitialPlan(proposal.tasks);
-          } catch {
-            return this.correctInitialPlan(job);
-          }
+          const feedback = initialPlanFeedback(outcome);
+          if (feedback) return this.correctInitialPlan(job, feedback);
         }
       }
       job.live = false;
@@ -4602,12 +4682,15 @@ export class SharedRunner {
       }
     }
   }
-  private correctInitialPlan(job: Job) {
+  private correctInitialPlan(job: Job, feedback = INITIAL_PLAN_FORMAT_FEEDBACK) {
     // One shared budget for malformed output, contract errors and invalid graphs.
     // Never log provider text or retry a coordinator write.
     if (job.planCorrectionUsed) throw new Error('Invalid initial plan after correction');
     job.planCorrectionUsed = true;
-    job.guardRetry = { code: 'INVALID_INITIAL_PLAN' };
+    job.guardRetry = {
+      code: 'INVALID_INITIAL_PLAN',
+      feedback: feedback.slice(0, MAX_INITIAL_PLAN_FEEDBACK_LENGTH),
+    };
     this.event('provider_result_rejected', {
       assignmentId: job.assignment.assignmentId,
       code: job.guardRetry.code,
@@ -4727,11 +4810,20 @@ export class SharedRunner {
               : []),
             this.options.turnkey?.workerChecks
               ? 'Dependencies are preinstalled. The runner performs typecheck, lint and isolated tests after your turn. Do not install dependencies or run network/listener tests. Run focused sandbox-compatible tests only. On implementation success return ONLY {"outcome":"completed","delivery":"runner"}.'
-              : 'Run required checks. On success return ONLY {"outcome":"completed","delivery":"runner","checks":[{"name":"<required-check>","status":"pass"}]}.',
+              : [
+                  charter
+                    ? 'Use the pinned charter below for repository-specific verification guidance.'
+                    : 'No pinned charter is available. Inspect repository documentation and package scripts for verification guidance.',
+                  'Choose the smallest relevant checks for the diff. Explicit required checks remain mandatory; narrower checks do not replace them.',
+                  'Use available tooling; do not install dependencies or attempt checks that need unavailable build, network, listener, or container prerequisites.',
+                  'If a required check is unavailable, return failure and name the check and blocker in the note; never fabricate pass evidence or mark an unrun check as passed.',
+                  'Before returning, remove only temporary artifacts created during this attempt, including Python bytecode (__pycache__ directories and .pyc files); preserve pre-existing files and task deliverables.',
+                  'On success return ONLY {"outcome":"completed","delivery":"runner","checks":[{"name":"<required-check>","status":"pass"}]}.',
+                ].join(' '),
             'On failure return ONLY {"outcome":"failed","note":"..."}.',
           ].join(' ')
         : assignment.kind === 'review'
-          ? `Review ${slot.baseSha}...${slot.reviewedSha} without changing files or Git state. Return ONLY a single JSON object (no surrounding prose, no extra keys) matching {"decision":"SHIP"|"NEEDS_WORK"|"MAJOR_RETHINK","feedback":"...","findings":[]}. Each finding (if any) must include: id, severity ("P1"|"P2"|"P3"), filePath (string or null), line (integer >= 1 or null), inDiff (boolean), title, detail.`
+          ? `Review ${slot.baseSha}...${slot.reviewedSha} without changing files or Git state. Return ONLY a single JSON object (no surrounding prose, no extra keys) matching {"decision":"SHIP"|"NEEDS_WORK"|"MAJOR_RETHINK","feedback":"...","findings":[]}. Keep "feedback" concise and nonblank (<= ${MAX_REVIEW_FEEDBACK_LENGTH} characters). Each finding (if any) must include: id, severity ("P1"|"P2"|"P3"), filePath (string or null), line (integer >= 1 or null), inDiff (boolean), title, detail.`
           : assignment.kind === 'qa'
             ? `Verify the integrated run at ${slot.reviewedSha} without changing tracked or untracked files or Git state. Return ONLY a single JSON object (no surrounding prose, no extra keys) matching {"verdict":"QA_PASS"|"QA_FAIL","criteriaChecks":[{"criterion":"...","passed":true,"evidence":"..."}],"commandEvidence":[{"command":"...","exitCode":0,"evidence":"..."}],"findings":[]}. QA_PASS requires non-empty criteriaChecks and non-empty commandEvidence, every criterion passed: true, every command exitCode: 0, and no blocking findings. QA_FAIL requires at least one failed criterion or blocking finding; a nonzero command exitCode alone does not suffice. P1 always blocks and P2 with inDiff: true blocks (explicitly blocking P2 is also recognized where supported; do not add fields outside the closed QA schema). Preserve real failures including nonzero command results; never suppress failures, invent commands or evidence, or coerce a verdict. Record only authoritative verification commands (runner-supplied checks and read-only criteria/Git verification checks) in commandEvidence — exclude ad hoc exploratory search/diff probes (such as rg/grep/diff commands where exitCode 1 merely indicates no matches or expected text differences) or mistyped shell probes. Postbox runs QA on the integrated commit before opening the delivery pull request; PR-creation or PR-summary/PR-body metadata notes in the issue brief are handled automatically by the delivery stage after QA_PASS and must not fail QA because no GitHub pull request exists yet (do not create or edit commits or pull requests during QA, and do not leave untracked non-ignored files in the worktree). When returning QA_FAIL, also include a blocking finding (severity "P1", or "P2" with inDiff: true; each finding requires id, severity, filePath, line, inDiff, title, detail) in findings for each failed criterion naming the exact filePath (or null) and concrete actionable detail so rework workers receive file-level guidance. When running verification commands directly, run the targeted verification commands specified by the issue/task brief and touched packages rather than launching an entire unrelated monorepo test suite (such as an unscoped monorepo make test) when explicit verification commands are defined in the brief.`
             : job.childResults && !job.change
@@ -4741,7 +4833,10 @@ export class SharedRunner {
       instructions,
       ...(assignment.kind === 'planning' && !(job.childResults && !job.change)
         ? [
+            'Return 1..20 tasks. Task limits: description: 1..8192 Unicode code points; title: 1..200; key and each dependency/capability ID: 1..128. dependsOn: at most 100 unique IDs; capabilities and reviewCapabilities: at most 32 unique IDs each. All string limits count Unicode code points, not UTF-16 code units.',
             'Optional planning declarations on the proposal and individual tasks: territory (affected repository paths), contracts (shared interface identifiers), and peerRelations (intended relationships with peer runs). Each peerRelations entry requires kind (sequence, deduplicate, partition, or shared_contract) and targetRunId. Omit peerRelations when peer runs have disjoint file territories. Optional taskKeys are proposal-local task keys; omission applies to the whole run. Optional upstreamTaskId is a persisted task ID in the peer run. These declarations express intent only; they do not negotiate or apply a pact.',
+            'At every declaration level, including inside peerRelations, territory: at most 32 entries, each 1..1024 Unicode code points; contracts: at most 32 nonblank strings, each 1..256 Unicode code points. Apply these limits to authored values before normalization or deduplication. Territory entries are repository-relative path prefixes using forward slashes. Reject absolute paths, drive prefixes, backslashes, NUL, .. segments, and glob characters (*, ?, [, ]). Prefixes must identify a nonempty path after removing . and empty segments; ./src//feature/ is allowed and becomes src/feature. Use src/feature to cover that subtree, without a glob.',
+            'Peer relation limits: targetRunId and upstreamTaskId: 1..128 Unicode code points; taskKeys: at most 100 unique IDs, each 1..128 Unicode code points; reason: a nonblank string of 1..2048 Unicode code points. Omit unused optional fields.',
           ]
         : []),
       ...(assignment.kind === 'planning' && !job.change && !job.childResults
@@ -4776,6 +4871,11 @@ export class SharedRunner {
       ...(correction
         ? [
             `The previous turn was rejected with ${correction}. Correct the issue and submit a fresh result for this attempt.`,
+            ...(correction === 'INVALID_INITIAL_PLAN'
+              ? [
+                  `Initial plan validation feedback: ${(correctionFeedback ?? INITIAL_PLAN_FORMAT_FEEDBACK).slice(0, MAX_INITIAL_PLAN_FEEDBACK_LENGTH)}`,
+                ]
+              : []),
             ...(correction === 'WORKER_CHECK_FAILED'
               ? [
                   `Runner verification feedback: ${workerFailure(correctionFeedback).slice(0, MAX_WORKER_CHECK_FEEDBACK_LENGTH)}.`,
@@ -5867,7 +5967,12 @@ export class SharedRunner {
         process.env[key] === undefined ? [] : [[key, process.env[key]!]],
       ),
     );
-    await verifyWorkspace(job.workspace);
+    try {
+      await verifyWorkspace(job.workspace);
+    } catch (error) {
+      job.workspaceUnavailable = true;
+      throw error;
+    }
     if (!(await this.canStart(job)) || !this.executionOpen(job)) return;
     // No await between the final local cancellation check and child ownership.
     job.localAllocationNotStarted = false;
@@ -6703,10 +6808,20 @@ export class SharedRunner {
                 result.attempt === body.attempt &&
                 result.sourceDigest === body.sourceDigest &&
                 result.checksDigest === body.checksDigest
-              : result.qaAttempt === body.qaAttempt &&
-                result.reviewedIntegrationSha === body.reviewedIntegrationSha),
+              : result.kind === 'qa'
+                ? result.qaAttempt === body.qaAttempt &&
+                  result.reviewedIntegrationSha === body.reviewedIntegrationSha
+                : result.kind === 'work'
+                  ? result.taskId === body.taskId && result.attempt === body.attempt
+                  : result.planningAttempt === body.planningAttempt),
           'assignment failure receipt identity mismatch',
         );
+        if (result.failureClass === 'workspace_unavailable') {
+          this.workspaceBackoffByMessage.set(
+            String(result.replacementInvitationMessageId),
+            this.now() + 10_000,
+          );
+        }
         job.pending = undefined;
         job.done = true;
         job.waiting = false;

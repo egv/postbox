@@ -352,7 +352,7 @@ async function harness(store: Store) {
         request: store.getSharedRequest(tenant, 'contributor', operation, requestId),
       });
     },
-    async older(taskCount = 1, description = '🧾'.repeat(1500)) {
+    async older(taskCount = 1) {
       const runId = await admit(30);
       const job = await claim(runId);
       const keys = Array.from({ length: taskCount }, (_, index) =>
@@ -366,7 +366,7 @@ async function harness(store: Store) {
           contracts: [contract],
           tasks: keys.map((key, index) =>
             task(key, {
-              description: 'Create the charge table. ' + description,
+              description: 'Create the charge table. ' + '🧾'.repeat(700),
               integration: index === taskCount - 1,
               dependsOn: index === taskCount - 1 ? keys.slice(0, -1) : [],
               territory: ['src/billing/schema.ts'],
@@ -672,10 +672,36 @@ describe.each(['memory', 'sqlite'] as const)('%s cross-crew blackboard acceptanc
     ['Unicode', '🧾'.repeat(1500)],
     ['escaped markup', '<T>&'.repeat(1500)],
   ])(
-    'keeps a large %s peer plan bounded and identical across transports and the prompt',
+    'keeps a legacy large %s peer plan bounded and identical across transports and the prompt',
     async (_label, description) => {
-      const older = await h.older(26, description);
+      const older = await h.older(20);
       const runA = older.assignment.runId;
+      // Older persisted plans can exceed today's submission limits. Seed that
+      // historical state directly while keeping the initial HTTP plan valid.
+      const metadata = h.store.getSharedRun(tenant, runA)!;
+      const original = h.store.getTask(tenant, h.nativeId(runA, 'billing-schema'))!;
+      const addedIds = Array.from({ length: 6 }, (_, index) => `${runA}:legacy-${index}`);
+      for (const entry of h.store.listTasks(runA))
+        h.store.updateTask({
+          ...entry,
+          description: 'Create the charge table. ' + description,
+          dependsOn: metadata.taskLabels[entry.id]!.integration
+            ? [...entry.dependsOn, ...addedIds]
+            : entry.dependsOn,
+        });
+      for (const [index, id] of addedIds.entries()) {
+        h.store.insertTask({
+          ...original,
+          id,
+          description: 'Create the charge table. ' + description,
+        });
+        metadata.taskLabels[id] = {
+          ...metadata.taskLabels[original.id]!,
+          key: 'extra-' + (20 + index),
+          title: 'extra-' + (20 + index),
+        };
+      }
+      h.store.putSharedRun(metadata);
       const runB = await h.admit(31);
       const job = await h.claim(runB);
       const snapshot = (await h.pair('blackboard', {
