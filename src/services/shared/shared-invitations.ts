@@ -19,6 +19,7 @@ import { canonicalCrewPayload, type Store } from '../../store/store';
 import type { ActorService } from '../actors';
 import type { BusService } from '../bus';
 import type { SharedAuthenticationContext, SharedRunContext } from './shared-context';
+import { automaticRetryProducer } from './shared-worker-attention';
 import {
   evaluateWaitingCandidateBaseAuthoritySync,
   sha256,
@@ -131,6 +132,7 @@ export class SharedInvitations {
       | 'getDeliveryForMessageAndRecipient'
       | 'getMessage'
       | 'getTask'
+      | 'getCrewRecord'
       | 'getCrossCrewPact'
       | 'listCrossCrewPacts'
       | 'listSharedRuns'
@@ -672,6 +674,7 @@ export class SharedInvitations {
     const recipients: Array<{ messageId: string; actorId: string }> = [];
     for (const messageId of input.messageIds) {
       let assignment: Coordination.SharedAssignmentRecord | undefined;
+      let retiredWinner = false;
       let actorId: string | undefined;
       let metadata: Coordination.SharedRunRecord | undefined;
       for (const run of runs) {
@@ -750,7 +753,17 @@ export class SharedInvitations {
             invitation.state === 'retired' &&
             assignment?.kind === 'coordination' &&
             assignment.state === 'completed';
-          if (invitation.state !== 'claimed' && !completedCoordination)
+          retiredWinner =
+            invitation.kind === 'work' &&
+            invitation.state === 'retired' &&
+            assignment?.kind === 'work' &&
+            assignment.invitationMessageId === messageId &&
+            assignment.sessionId === invitation.sessionId &&
+            assignment.taskId !== undefined &&
+            assignment.taskId === invitation.taskId &&
+            assignment.attempt === invitation.attempt &&
+            automaticRetryProducer(this.store, run, assignment.taskId) === assignment;
+          if (invitation.state !== 'claimed' && !completedCoordination && !retiredWinner)
             throw new PostboxError(
               'STALE_ASSIGNMENT',
               'only current invitation winner may acknowledge',
@@ -856,7 +869,11 @@ export class SharedInvitations {
           throw new PostboxError('CONFLICT', 'durable QA report required before acknowledgement');
       } else {
         const task = this.store.getTask(this.tenantId, assignment.taskId!);
-        if (!task || task.attempt !== assignment.attempt)
+        if (
+          !task ||
+          task.crewRunId !== metadata.runId ||
+          (task.attempt !== assignment.attempt && !(retiredWinner && task.attempt >= 1))
+        )
           throw new PostboxError('STALE_ASSIGNMENT', 'message attempt changed');
         if (assignment.state !== 'completed' && assignment.state !== 'reviewed')
           throw new PostboxError('CONFLICT', 'durable result required before acknowledgement');

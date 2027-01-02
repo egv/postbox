@@ -4155,6 +4155,7 @@ export class SharedRunner {
               })
             : await pool.claimWork({
                 ...attempt,
+                assignmentId: assignment.assignmentId,
                 previousAttempt,
                 previousReviewedSha,
                 requiredPeerShas,
@@ -4306,9 +4307,12 @@ export class SharedRunner {
         }
       }
       if (assignment.kind === 'work' && !correction?.slot) {
-        if (options.rescueSha && !previousReviewedSha) {
+        const rescue =
+          options.rescueSha ??
+          (rework.rescueAssignmentId ? { assignmentId: rework.rescueAssignmentId } : undefined);
+        if (rescue && !previousReviewedSha) {
           try {
-            job.restored = await pool.restoreRescue(slot, options.rescueSha);
+            job.restored = await pool.restoreRescue(slot, rescue);
           } catch {
             throw new WorkerCheckError('rescue restore failed');
           }
@@ -4431,7 +4435,9 @@ export class SharedRunner {
           outcome = {
             outcome: 'failed',
             note: workerFailure(result.outcome.note),
-            evidenceDigest: digest(canonicalCrewPayload(result.outcome)),
+            evidenceDigest: result.outcome.blocker
+              ? object(result.outcome.blocker).evidenceDigest
+              : digest(canonicalCrewPayload(result.outcome)),
             ...(result.outcome.blocker ? { blocker: result.outcome.blocker } : {}),
           };
         }
@@ -4924,7 +4930,11 @@ export class SharedRunner {
   private async turnkeyReworkBase(
     job: Job,
     target: { runId: string; taskId: string; attempt: number },
-  ): Promise<{ previousAttempt?: number; previousReviewedSha?: string | null }> {
+  ): Promise<{
+    previousAttempt?: number;
+    previousReviewedSha?: string | null;
+    rescueAssignmentId?: string;
+  }> {
     const state = await this.gitState({
       ...this.envelope(
         'git-state-rework',
@@ -4939,7 +4949,8 @@ export class SharedRunner {
     });
     let previousReviewedSha = state.previousReviewedSha;
     // Preserve an explicit no-source response so local pins cannot override the coordinator.
-    if (!previousReviewedSha && !state.previousEvidence) return { previousReviewedSha };
+    if (!previousReviewedSha && !state.previousEvidence)
+      return { previousReviewedSha, rescueAssignmentId: state.rescueAssignmentId };
     // Older coordinators only selected the adjacent attempt and omitted this coordinate.
     const previousAttempt =
       state.previousAttempt === undefined ? target.attempt - 1 : state.previousAttempt;

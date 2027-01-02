@@ -398,6 +398,7 @@ const gitStateOutput = Type.Object(
     ]),
     preparationRequirements: Type.Optional(Type.Array(peerPreparationRequirement)),
     previousAttempt: Type.Optional(Type.Union([counter, Type.Null()])),
+    rescueAssignmentId: Type.Optional(id),
     previousReviewedSha: Type.Union([gitSha, Type.Null()]),
     previousEvidence: Type.Union([
       Type.Object({ sourceDigest: digest, artifacts: Type.Array(sharedArtifact) }, closed),

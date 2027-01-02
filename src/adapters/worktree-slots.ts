@@ -59,6 +59,7 @@ interface AttemptIdentity extends RunIdentity {
 }
 
 interface WorkerClaim extends AttemptIdentity {
+  assignmentId?: string;
   previousAttempt?: number;
   // Null is authoritative absence; omitted metadata permits the local fallback.
   previousReviewedSha?: string | null;
@@ -75,6 +76,7 @@ interface ReviewClaim extends AttemptIdentity {
 
 export type WorktreeSlot = Readonly<
   AttemptIdentity & {
+    assignmentId?: string;
     leaseId: string;
     path: string;
     repositoryPath: string;
@@ -102,11 +104,16 @@ function expectedGitAttempt(input: { attempt: number; sourceAttempt?: number }):
   return input.sourceAttempt;
 }
 
+// Kept in the runner's private Git state, never published as reviewed source.
+type LocalAttempt = TaskAttemptGitRecord & {
+  rescuePin?: { assignmentId: string; sha: string };
+};
+
 export interface WorktreeStateStore {
   getRun(identity: RunIdentity): RunGitState | undefined;
   saveRun(state: RunGitState): void;
-  getAttempt(identity: AttemptIdentity): TaskAttemptGitRecord | undefined;
-  saveAttempt(record: TaskAttemptGitRecord): void;
+  getAttempt(identity: AttemptIdentity): LocalAttempt | undefined;
+  saveAttempt(record: LocalAttempt): void;
 }
 
 const runKey = ({ tenantId, runId }: RunIdentity) => JSON.stringify([tenantId, runId]);
@@ -117,7 +124,7 @@ const attemptKey = ({ tenantId, runId, taskId, attempt }: AttemptIdentity) =>
 
 export class MemoryWorktreeStateStore implements WorktreeStateStore {
   private readonly runs = new Map<string, RunGitState>();
-  private readonly attempts = new Map<string, TaskAttemptGitRecord>();
+  private readonly attempts = new Map<string, LocalAttempt>();
 
   getRun(identity: RunIdentity) {
     const state = this.runs.get(runKey(identity));
@@ -130,14 +137,14 @@ export class MemoryWorktreeStateStore implements WorktreeStateStore {
     const record = this.attempts.get(attemptKey(identity));
     return record && { ...record };
   }
-  saveAttempt(record: TaskAttemptGitRecord) {
+  saveAttempt(record: LocalAttempt) {
     this.attempts.set(attemptKey({ ...record, runId: record.crewRunId }), { ...record });
   }
 }
 
 type StoredGitState = {
   runs: Record<string, RunGitState>;
-  attempts: Record<string, TaskAttemptGitRecord>;
+  attempts: Record<string, LocalAttempt>;
 };
 
 export class FileWorktreeStateStore implements WorktreeStateStore {
@@ -200,7 +207,7 @@ export class FileWorktreeStateStore implements WorktreeStateStore {
     return this.read().attempts[attemptKey(identity)];
   }
 
-  saveAttempt(state: TaskAttemptGitRecord) {
+  saveAttempt(state: LocalAttempt) {
     const data = this.read();
     data.attempts[attemptKey({ ...state, runId: state.crewRunId })] = state;
     replacePrivateFile(this.path, JSON.stringify(data));
@@ -1664,12 +1671,32 @@ export class WorktreeSlotPool {
     this.slots.delete(slot.leaseId);
   }
 
-  /** Only an operator-pinned local source for this task on the unchanged base. */
-  restoreRescue(input: WorktreeSlot, pin: string): Promise<boolean> {
+  /** Restore only pinned local edits for this task on the unchanged base. */
+  restoreRescue(input: WorktreeSlot, source: string | { assignmentId: string }): Promise<boolean> {
     return this.serial(async () => {
       const { slot, previousReviewedSha } = await this.held(input, 'worker');
-      if (!slot.attempt || previousReviewedSha || !validSha(pin)) return false;
+      if (!slot.attempt || previousReviewedSha) return false;
       const ref = `refs/postbox/rescue/${slot.runId}/${taskRefSegment(slot.taskId)}/${slot.attempt - 1}`;
+      let pin: string;
+      if (typeof source === 'string') pin = source;
+      else {
+        const prior = this.store.getAttempt({ ...slot, attempt: 0 });
+        if (
+          slot.attempt !== 1 ||
+          prior?.tenantId !== slot.tenantId ||
+          prior.crewRunId !== slot.runId ||
+          prior.taskId !== slot.taskId ||
+          prior.attempt !== 0 ||
+          prior.rescueRef !== ref ||
+          prior.baseSha !== slot.baseSha ||
+          prior.reviewedSha ||
+          !prior.rescuePin ||
+          prior.rescuePin.assignmentId !== source.assignmentId
+        )
+          return false;
+        pin = prior.rescuePin.sha;
+      }
+      if (!validSha(pin)) return false;
       if ((await optionalGitRef(slot.repositoryPath, ref)) !== pin) {
         // A capped review advances once to needs_human and the explicit operator
         // retry advances again. Restore only edits; no checks or verdict carry over.
@@ -1976,7 +2003,7 @@ export class WorktreeSlotPool {
     if (existing && existing.baseSha !== slot.baseSha)
       throw new GitGuardError('STALE_WORKTREE_SLOT', 'Worker slot is stale for this attempt');
     const rescueRef = `refs/postbox/rescue/${slot.runId}/${taskRefSegment(slot.taskId)}/${slot.attempt}`;
-    await preserveRescueRef(slot.path, slot.repositoryPath, rescueRef);
+    const sha = await preserveRescueRef(slot.path, slot.repositoryPath, rescueRef);
     const record = {
       crewRunId: slot.runId,
       tenantId: slot.tenantId,
@@ -1986,6 +2013,9 @@ export class WorktreeSlotPool {
       reviewedSha: existing?.reviewedSha ?? null,
       integratedSha: existing?.integratedSha ?? null,
       rescueRef,
+      ...(slot.assignmentId && slot.attempt === 0 && sha !== slot.baseSha
+        ? { rescuePin: { assignmentId: slot.assignmentId, sha } }
+        : {}),
       updatedAt: now(),
     };
     this.store.saveAttempt(record);

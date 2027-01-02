@@ -29,7 +29,11 @@ import {
   coordinationIdentity,
   restoreBulletins,
 } from './shared/shared-coordination-queue';
-import { SharedLeases } from './shared/shared-leases';
+import {
+  SharedLeases,
+  applySharedWorkerOutcomeFailure,
+  reconcileSharedWorkerAttentionContext,
+} from './shared/shared-leases';
 import { SharedInvitations } from './shared/shared-invitations';
 import { SharedQuestions, waitingOnAuthor } from './shared/shared-questions';
 import { SharedQa } from './shared/shared-qa';
@@ -412,6 +416,8 @@ export class SharedService {
       changes: (runId) => this.planning.changes(runId),
       syncVerificationAlertIntentsInTx: (metadata, nowIso, nowMs) =>
         this.syncVerificationAlertIntentsInTx(metadata, nowIso, nowMs),
+      reconcileWorkerAttention: (context, now, persistCurrent) =>
+        reconcileSharedWorkerAttentionContext(store, context, now, persistCurrent),
       retireInvitation: (invitation, reason) => this.retireInvitation(invitation, reason),
       notify: (scopeId) => this.notify(scopeId),
       hasRole,
@@ -3572,6 +3578,7 @@ export class SharedService {
     correlationId: string,
     operation: SharedOperation,
   ) {
+    reconcileSharedWorkerAttentionContext(this.store, context, this.clock.now().toISOString());
     return this.crossCrewRuntime.refreshReady(credential, context, correlationId, operation);
   }
 
@@ -4776,20 +4783,30 @@ export class SharedService {
       context.coordination.outcomes.push(record);
       context.assignment.state = 'completed';
       context.assignment.updatedAt = now;
-      this.store.updateTask({
+      const submitted: Task = {
         ...task,
         state: input.outcome === 'completed' ? 'completed' : 'failed',
         updatedAt: now,
-      });
+      };
+      this.store.updateTask(submitted);
       const member = this.store.getCrewMember(this.tenantId, context.assignment.memberId)!;
       this.store.updateCrewMember({ ...member, state: 'finished', currentActivity: input.outcome });
       if (input.outcome === 'completed') {
         context.metadata.stage = 'in_review';
-        this.publishInvitation(credential, context, 'review', input.correlationId, 'outcome', {
-          ...task,
-          state: 'completed',
-        });
+        this.publishInvitation(
+          credential,
+          context,
+          'review',
+          input.correlationId,
+          'outcome',
+          submitted,
+        );
       }
+      const failure = applySharedWorkerOutcomeFailure(this.store, context, record, (invitation) =>
+        this.retireInvitation(invitation, 'worker outcome completed'),
+      );
+      if (failure?.action === 'retry')
+        this.refreshReady(credential, context, input.correlationId, 'outcome');
       const activePlanner = context.coordination.assignments.find(
         (a) =>
           a.kind === 'planning' &&
@@ -4816,12 +4833,9 @@ export class SharedService {
       this.store.putSharedRun(context.metadata);
       this.notifyTelemetryInvalidated();
       this.notify(context.scope.scopeId);
-      return this.taskView(
-        context.metadata,
-        context.scope,
-        this.store.getTask(this.tenantId, task.id)!,
-        true,
-      );
+      // The replay receipt belongs to the submitted assignment even after a retry advances work.
+      const receipt = failure?.action === 'attention' ? failure.task! : submitted;
+      return this.taskView(context.metadata, context.scope, receipt, true);
     });
   }
   private async blockReviewAsync(

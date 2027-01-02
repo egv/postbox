@@ -3,7 +3,8 @@ import type { CrossCrewPact } from '../../src/domain/cross-crew';
 import type { SharedGitHubComment } from '../../src/domain/shared';
 import { FactoryOperatorService } from '../../src/services/factory-operator';
 import { installPactQuestionProjection, pactHarness } from '../helpers/cross-crew-pact-059';
-import { envelope, tenant, tokens } from '../helpers/shared-026';
+import { envelope, hash, tenant, tokens } from '../helpers/shared-026';
+import type { Assignment } from '../helpers/shared-026.coordination';
 
 describe.each(['memory', 'sqlite'] as const)('%s pact clarification lifecycle', (kind) => {
   let h: Awaited<ReturnType<typeof pactHarness>>;
@@ -81,6 +82,78 @@ describe.each(['memory', 'sqlite'] as const)('%s pact clarification lifecycle', 
     });
     return pact;
   }
+
+  it.each([1, 3])(
+    'restores worker triage after an unrelated answer until operator retry at cap %i',
+    async (cap) => {
+      const runId = h.newer;
+      const taskId = h.taskId(runId);
+      const crew = run(runId);
+      h.store.updateCrewRun({ ...crew, config: { ...crew.config, reviewIterationCap: cap } });
+      const lastAttempt = cap === 1 ? 0 : 1;
+      for (let attempt = 0; attempt <= lastAttempt; attempt++) {
+        const invitation = metadata(runId).coordination!.invitations.find(
+          (entry) => entry.taskId === taskId && entry.kind === 'work' && entry.state === 'active',
+        )!;
+        const worker = (await h.service.execute('claim', tokens.contributor, {
+          ...envelope('claim-worker-' + attempt),
+          ...h.session,
+          runId,
+          taskId,
+          kind: 'work',
+          expectedAttempt: attempt,
+          invitationMessageId: invitation.messageId,
+          processInstanceId: 'worker-' + attempt,
+        })) as Assignment;
+        await h.service.execute('outcome', tokens.contributor, {
+          ...envelope('fail-worker-' + attempt),
+          ...h.session,
+          runId,
+          taskId,
+          attempt,
+          assignmentId: worker.assignmentId,
+          processInstanceId: worker.processInstanceId,
+          token: worker.token,
+          outcome: 'failed',
+          note: 'tests failed',
+          evidenceDigest: hash('failure-' + attempt),
+        });
+      }
+      expect(metadata(runId).waitReason).toBe('waiting_on_operator_triage');
+      await ask(runId, h.taskId(runId, 'independent'));
+      await h.service.webhooks.runOnce();
+      expect(metadata(runId)).toMatchObject({
+        waitReason: 'waiting_on_github_author',
+        ownerNeeded: true,
+      });
+      answer(runId);
+      await expect(sync(runId)).resolves.toMatchObject({
+        questions: [{ status: 'answered' }],
+        waitReason: 'waiting_on_operator_triage',
+        ownerNeeded: false,
+      });
+      await h.service.webhooks.runOnce();
+      expect(metadata(runId).waitReason).toBe('waiting_on_operator_triage');
+      expect(h.store.getTask(tenant, taskId)).toMatchObject({
+        state: 'needs_human',
+        attempt: lastAttempt,
+      });
+
+      await operator.execute(
+        'factory_task_retry',
+        tokens.operator,
+        { runId, taskId },
+        'retry-worker',
+      );
+      await h.service.webhooks.runOnce();
+      expect(h.store.getTask(tenant, taskId)).toMatchObject({
+        state: 'ready',
+        attempt: lastAttempt + 1,
+      });
+      expect(metadata(runId).waitReason).toBe('none');
+      expect(metadata(runId)).not.toHaveProperty('workerAttention');
+    },
+  );
 
   it('resolves both participants only after an authorized answer and keeps the resolution durable', async () => {
     const pact = await escalate();
