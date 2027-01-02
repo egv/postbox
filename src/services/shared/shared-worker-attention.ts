@@ -282,7 +282,9 @@ export function reconcileSharedWorkerAttention(store: Store, input: WorkerAttent
     });
     const changed = holds.length !== ownership.holds.length;
     if (holds.length) {
-      if (!changed) return;
+      // An intervening wait can clear without changing any of the worker holds.
+      if ((metadata.waitReason ?? 'none') === 'none') metadata.waitReason = triage;
+      else if (!changed) return;
       ownership.holds = holds;
     } else {
       const ownsWait = metadata.waitReason === triage && ownership.previousWaitReason !== triage;

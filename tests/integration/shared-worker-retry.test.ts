@@ -348,6 +348,26 @@ describe.each(['memory', 'sqlite'] as const)('%s shared worker retry helpers', (
     expect(blockers()).toHaveLength(2);
   });
 
+  it('restores a remaining worker hold only after the current verification wait clears', () => {
+    setCap(1);
+    insertTask(store, { id: 'task-b' });
+    fail();
+    fail({ taskId: 'task-b' });
+    store.putSharedRun({ ...metadata(), waitReason: 'waiting_on_verification_checks' });
+    resolve();
+    reconcile();
+    expect(metadata()).toMatchObject({
+      waitReason: 'waiting_on_verification_checks',
+      workerAttention: { holds: [{ taskId: 'task-b', attempt: 0 }] },
+    });
+    store.putSharedRun({ ...metadata(), waitReason: undefined });
+    reconcile();
+    expect(metadata().waitReason).toBe('waiting_on_operator_triage');
+    const write = vi.spyOn(store, 'putSharedRun');
+    reconcile();
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it('clears retained worker triage after a separate manual failure is retried later', () => {
     exhaust();
     insertTask(store, { id: 'manual-task', attempt: 1 });
