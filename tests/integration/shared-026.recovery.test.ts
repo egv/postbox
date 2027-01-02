@@ -469,8 +469,26 @@ describe.each(['memory', 'sqlite'] as const)('%s S7 reconnect safety', (kind) =>
           ...(client ? { mcpClient: client } : {}),
         });
         await runner.step();
-        await vi.waitFor(async () => expect((await h.reportData()).pid).toBeTypeOf('number'));
         const old = h.store.getSharedRun(tenant, h.runId)!.coordination!.assignments[0]!;
+        // step() returns after claim. Cold MCP status validation and provider startup
+        // can exceed waitFor's default second before the child writes its report.
+        const report = await vi.waitFor(() => h.reportData(), { timeout: 5000, interval: 20 });
+        expect(report).toMatchObject({
+          pid: expect.any(Number),
+          context: {
+            assignment: {
+              assignmentId: old.assignmentId,
+              processInstanceId: old.processInstanceId,
+            },
+          },
+        });
+        expect(runner.events).toContainEqual(
+          expect.objectContaining({
+            event: 'provider_started',
+            assignmentId: old.assignmentId,
+            pid: report.pid,
+          }),
+        );
         h.clock.advanceMs(61000);
         await expect(runner.step()).resolves.toBeUndefined();
         await runner.step();
