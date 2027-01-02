@@ -137,6 +137,7 @@ const PRESERVED_PROVIDER_CHECKS_DIR = 'verification-check-evidence';
 const MAX_PRESERVED_PROVIDER_CHECKS_BYTES = 64 * 1024;
 const MAX_WORKER_CHECK_REPAIRS = 2;
 const MAX_WORKER_CHECK_FEEDBACK_LENGTH = 512;
+const MAX_REVIEW_FEEDBACK_LENGTH = 2048;
 
 interface PreservedProviderCheckEvidence {
   scopeId: string;
@@ -4437,7 +4438,8 @@ export class SharedRunner {
       } else if (assignment.kind === 'review') {
         sessions.assertReviewTarget(reviewId!, target);
         job.reviewedSha = review!.reviewedSha;
-        const { decision, feedback, findings, unavailableCheckIds } = result.outcome;
+        const { decision, feedback: rawFeedback, findings, unavailableCheckIds } = result.outcome;
+        const trimmed = typeof rawFeedback === 'string' ? rawFeedback.trim() : '';
         const validUnavailableCheckIds =
           unavailableCheckIds === undefined ||
           (Array.isArray(unavailableCheckIds) &&
@@ -4449,7 +4451,7 @@ export class SharedRunner {
             decision === 'NEEDS_WORK' ||
             decision === 'MAJOR_RETHINK' ||
             decision === 'BLOCKED_VERIFICATION') &&
-            typeof feedback === 'string' &&
+            trimmed.length > 0 &&
             (findings === undefined || Array.isArray(findings)) &&
             validUnavailableCheckIds &&
             (decision !== 'BLOCKED_VERIFICATION' ||
@@ -4471,6 +4473,11 @@ export class SharedRunner {
           job.slotCleanupConfirmed = true;
         }
         slot = undefined;
+        const feedback =
+          trimmed.length > MAX_REVIEW_FEEDBACK_LENGTH
+            ? trimmed.slice(0, MAX_REVIEW_FEEDBACK_LENGTH - 3).replace(/[\uD800-\uDBFF]$/u, '') +
+              '...'
+            : trimmed;
         const verdict = {
           decision,
           feedback,
@@ -4810,7 +4817,7 @@ export class SharedRunner {
             'On failure return ONLY {"outcome":"failed","note":"..."}.',
           ].join(' ')
         : assignment.kind === 'review'
-          ? `Review ${slot.baseSha}...${slot.reviewedSha} without changing files or Git state. Return ONLY a single JSON object (no surrounding prose, no extra keys) matching {"decision":"SHIP"|"NEEDS_WORK"|"MAJOR_RETHINK","feedback":"...","findings":[]}. Each finding (if any) must include: id, severity ("P1"|"P2"|"P3"), filePath (string or null), line (integer >= 1 or null), inDiff (boolean), title, detail.`
+          ? `Review ${slot.baseSha}...${slot.reviewedSha} without changing files or Git state. Return ONLY a single JSON object (no surrounding prose, no extra keys) matching {"decision":"SHIP"|"NEEDS_WORK"|"MAJOR_RETHINK","feedback":"...","findings":[]}. Keep "feedback" concise and nonblank (<= ${MAX_REVIEW_FEEDBACK_LENGTH} characters). Each finding (if any) must include: id, severity ("P1"|"P2"|"P3"), filePath (string or null), line (integer >= 1 or null), inDiff (boolean), title, detail.`
           : assignment.kind === 'qa'
             ? `Verify the integrated run at ${slot.reviewedSha} without changing tracked or untracked files or Git state. Return ONLY a single JSON object (no surrounding prose, no extra keys) matching {"verdict":"QA_PASS"|"QA_FAIL","criteriaChecks":[{"criterion":"...","passed":true,"evidence":"..."}],"commandEvidence":[{"command":"...","exitCode":0,"evidence":"..."}],"findings":[]}. QA_PASS requires non-empty criteriaChecks and non-empty commandEvidence, every criterion passed: true, every command exitCode: 0, and no blocking findings. QA_FAIL requires at least one failed criterion or blocking finding; a nonzero command exitCode alone does not suffice. P1 always blocks and P2 with inDiff: true blocks (explicitly blocking P2 is also recognized where supported; do not add fields outside the closed QA schema). Preserve real failures including nonzero command results; never suppress failures, invent commands or evidence, or coerce a verdict. Record only authoritative verification commands (runner-supplied checks and read-only criteria/Git verification checks) in commandEvidence — exclude ad hoc exploratory search/diff probes (such as rg/grep/diff commands where exitCode 1 merely indicates no matches or expected text differences) or mistyped shell probes. Postbox runs QA on the integrated commit before opening the delivery pull request; PR-creation or PR-summary/PR-body metadata notes in the issue brief are handled automatically by the delivery stage after QA_PASS and must not fail QA because no GitHub pull request exists yet (do not create or edit commits or pull requests during QA, and do not leave untracked non-ignored files in the worktree). When returning QA_FAIL, also include a blocking finding (severity "P1", or "P2" with inDiff: true; each finding requires id, severity, filePath, line, inDiff, title, detail) in findings for each failed criterion naming the exact filePath (or null) and concrete actionable detail so rework workers receive file-level guidance. When running verification commands directly, run the targeted verification commands specified by the issue/task brief and touched packages rather than launching an entire unrelated monorepo test suite (such as an unscoped monorepo make test) when explicit verification commands are defined in the brief.`
             : job.childResults && !job.change
